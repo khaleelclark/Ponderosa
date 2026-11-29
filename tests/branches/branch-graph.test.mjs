@@ -212,18 +212,22 @@ test('gate rejection with no rejection route is skipped and canceled gates canno
  const f=fixture(t,{steps:[{id:'a',label:'',kind:'human_gate',prompt:'Review',editable:false}]});f.branches.advance();
  const gate=f.branches.detail(f.execution.id).gates[0];f.branches.resolveGate(gate.id,{commandKey:'reject',expectedRevision:0,decision:'reject'});
  assert.equal(f.branches.execution(f.execution.id).state,'skipped');
- assert.equal(f.branches.execution(f.execution.id).output,'Approval rejected at a.');
+ assert.equal(f.branches.execution(f.execution.id).output,'Approval rejected.');
  const next=f.branches.accept(f.branch.id,'second','input');f.branches.advance();const second=f.branches.detail(next.id).gates[0];
  f.branches.cancel(next.id);assert.throws(()=>f.branches.resolveGate(second.id,{commandKey:'approve',expectedRevision:0,decision:'approve'}),/conflict/);
 });
 
 test('routed gate rejection preserves proposed text for its rejection path',async t=>{
- const f=fixture(t,{steps:[{id:'a',kind:'human_gate',prompt:'Review',editable:false},script('b')],edges:[edge('rejected','a','b','rejected')]});
- f.branches.advance();const gate=f.branches.detail(f.execution.id).gates[0];
- f.branches.resolveGate(gate.id,{commandKey:'reject-route',expectedRevision:gate.revision,decision:'reject'});await f.branches.unitSaver.drain();f.branches.advance();f.branches.advance();
- const lease=f.branches.claimScript('worker');assert.equal(lease.input,'input');
+ const f=fixture(t,{steps:[{id:'a',kind:'human_gate',prompt:'Review',editable:false},script('b')],edges:[edge('rejected','a','b','rejected')]},{accept:false});
+ const proposal='Approval rejected at a.',execution=f.branches.accept(f.branch.id,'event',proposal);
+ f.branches.advance();const gate=f.branches.detail(execution.id).gates[0];
+ const rejected=f.branches.resolveGate(gate.id,{commandKey:'reject-route',expectedRevision:gate.revision,decision:'reject'});
+ assert.equal(rejected.steps[0].result.output,proposal);
+ assert.equal(rejected.steps[0].resultOutputDisplay,undefined);
+ await f.branches.unitSaver.drain();f.branches.advance();f.branches.advance();
+ const lease=f.branches.claimScript('worker');assert.equal(lease.input,proposal);
  f.branches.settleScript(lease,{failed:false,output:'Handled rejection'});f.branches.advance();
- assert.equal(f.branches.execution(f.execution.id).output,'Handled rejection');
+ assert.equal(f.branches.execution(execution.id).output,'Handled rejection');
 });
 
 test('bounded retry preserves failed attempts and does not run before its durable due time',t=>{

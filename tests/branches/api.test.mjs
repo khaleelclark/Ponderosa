@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {AgentStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
 import {CAPABILITY_IDS,AGENT_PACKAGE_MAX_BYTES,AGENT_PACKAGE_METADATA_MAX_BYTES} from '@ponderosa/core';
@@ -11,6 +11,40 @@ import {inertCodex} from '../shared/inert-codex.mjs';
 
 const branch=async(f,name)=>f.ok(await f.api('POST','/api/branches',{name,idempotencyKey:randomUUID()}));
 const chat=async(f,owner,key=randomUUID())=>f.ok(await f.api('POST',`/api/branches/${owner.id}/chats`,{label:owner.name,defaultEngine:'codex'},{'idempotency-key':key}));
+
+test('unlabeled rejection history displays readable Results and keeps the recorded seal',async t=>{
+ let store;
+ await withFixture(t,async f=>{
+  const post=async(path,body)=>f.ok(await f.api('POST',path,body));
+  const owner=await branch(f,'Saved rejection'),stepId='historical-approval-'+('x'.repeat(125));
+  const published=await post('/api/branches/deploy',{branchId:owner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
+   definition:{schema:'ponderosa.branch.v1',name:owner.name,entry:stepId,trigger:{kind:'manual'},controls:[],edges:[],
+    steps:[{kind:'human_gate',id:stepId,prompt:'Review the result',editable:false}],
+    policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
+  const run=await post(`/api/branches/${published.id}/executions`,{input:'Proposal',occurrenceKey:randomUUID()});
+  const url=`/api/branch-executions/${run.id}`,read=async(path='')=>f.ok(await f.api('GET',url+path));
+  const gate=await until(async()=>(await read()).gates.find(g=>g.state==='waiting'),'waiting approval');
+  const resolved=await post(`/api/branch-gates/${gate.id}/resolve`,{commandKey:randomUUID(),expectedRevision:gate.revision,decision:'reject'});
+  const seal=resolved.sealedResults[0],output=`Approval rejected at ${stepId}.`;
+  const oldResult={failed:false,output},json=JSON.stringify(oldResult),hash=createHash('sha256').update(json).digest('hex');
+  // Recreate the previous release's persisted output and result rows in the disposable fixture.
+  store.sqlite.transaction(()=>{
+   store.sqlite.prepare('UPDATE branch_executions SET output_text=? WHERE id=?').run(output,run.id);
+   store.sqlite.prepare('UPDATE branch_paths SET result_json=? WHERE id=?').run(json,seal.pathId);
+   store.sqlite.prepare('UPDATE branch_step_executions SET result_json=? WHERE id=?').run(json,seal.stepExecutionId);
+   store.sqlite.prepare('UPDATE branch_attempts SET result_json=? WHERE id=?').run(json,seal.terminalAttemptId);
+   store.sqlite.prepare('UPDATE branch_sealed_results SET result_json=?,content_hash=? WHERE id=?').run(json,hash,seal.id);
+  })();
+  const history=await read(),evidence=await read('/full-detail');
+  assert.equal(history.execution.output,'Approval rejected.');
+  assert.equal(history.executionOutputTruncated,undefined);
+  assert.equal(history.steps[0].result.output,'Approval rejected.');
+  assert.equal(history.steps[0].resultInRun,true);
+  assert.equal(evidence.steps[0].stepId,stepId);
+  assert.deepEqual(evidence.sealedResults[0],{...seal,result:oldResult,contentHash:hash});
+  assert.equal((await read('/result')).output,output);
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
+});
 
 test('Run once rejects a stale first submission and replays an accepted reviewed version after publication',async t=>{
  await withFixture(t,async f=>{

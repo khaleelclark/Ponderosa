@@ -73,9 +73,27 @@ try{
     const owner=previous??await write('/api/branches',{name,idempotencyKey:randomUUID()});
     return write('/api/branches/deploy',{branchId:owner.id,chatId:previous?.chatId??'',expectedVersionId:previous?.versionId??'',idempotencyKey:randomUUID(),
      bindings:{agents:{},directories:{}},definition:{schema:'ponderosa.branch.v1',name,entry:'verdict',trigger:{kind:'manual'},controls:[],edges:[],
-      steps:[{id:'verdict',label,kind:'human_gate',prompt,choices,editable:false}],
+      steps:[{id:'verdict',...(label===null?{}:{label}),kind:'human_gate',prompt,choices,editable:false}],
       policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}}});
    }
+   const unlabeled=await deploy('Unlabeled approval','Approve this document?',undefined,undefined,null);
+   const authored='Approval rejected at verdict.';
+   const authoredRun=await launch(unlabeled,authored);
+   await activate(approve);
+   const results=selected.getByRole('region',{name:'Results',exact:true});
+   await results.getByText(authored,{exact:true}).waitFor();
+   assert.equal((await fullResult(authoredRun.id)).output,authored);
+   const rejectedRun=await launch(unlabeled,'Review the document.');
+   await deploy('Unlabeled approval','Approve this document?',undefined,unlabeled,'Current approval title');
+   await activate(reject);
+   await results.getByText('Approval rejected.',{exact:true}).waitFor();
+   assert.doesNotMatch(await results.innerText(),/verdict|Current approval title/);
+   assert.equal((await fullResult(rejectedRun.id)).output,'Approval rejected.');
+   await activate(selected.locator('summary').filter({hasText:/^Technical Details/}));
+   await activate(selected.locator('summary').filter({hasText:/^Step IDs$/}));
+   await selected.locator('code').getByText('verdict',{exact:true}).waitFor();
+   console.log('Unlabeled rejection, authored result, and technical ID passed at '+viewport.width+' × '+viewport.height);
+
    const benchmark=await deploy('Disposable blind verdict',longPrompt,['A','No winner']);
    const run=await launch(benchmark,scorecard);
    const gate=selected.getByRole('region',{name:gateLabel});

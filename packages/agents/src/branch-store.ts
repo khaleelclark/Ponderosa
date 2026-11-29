@@ -61,6 +61,12 @@ import { CapabilityPolicyStore } from "./capability-policy-store.js";
 import {activeAgentProductSql} from './product-scope-sql.js';
 
 type Row = Record<string, any>;
+function approvalRejectionText(step:{label?:string}):string {
+  return step.label?.trim()? `Approval rejected at ${step.label}.` : 'Approval rejected.';
+}
+function recordedApprovalRejectionText(step:{id:string;label?:string}):string {
+  return `Approval rejected at ${step.label||step.id}.`;
+}
 const MERGE_TARGET_STATES:readonly string[]=['queued','running','waiting','completed'];
 /** Durable diagnostic key for a Branch's final deletion step. */
 export const branchDeletionErrorResourceId=(id:string):string=>`branch-finalize:${id}`;
@@ -1087,7 +1093,13 @@ export class BranchStore {
         const event=this.row("SELECT evidence_json FROM branch_checkpoints WHERE execution_id=? AND transition_key=? AND kind='gate_resolved'",next.id,`gate-resolved:${gate.id}:${gate.revision}`);
         if(row.revision!==gate.revision+1||row.resolution_key!==`${next.id}:${response.commandKey}`||!command||command.input_hash!==payloadHash({gateId:gate.id,...response})||
           event?.evidence_json!==stableJson({gateId:gate.id,revision:gate.revision,decision:response.decision,output}))throw Error('Destination gate resolution proof differs');
-        const routed=response.decision==='approve'||definition.edges.some(edge=>edge.from===node.id&&edge.on==='rejected'),result=stableJson({failed:false,output:routed?output:`Approval rejected at ${node.label||node.id}.`});
+        const routed=response.decision==='approve'||definition.edges.some(edge=>edge.from===node.id&&edge.on==='rejected');
+        let result=stableJson({failed:false,output:routed?output:approvalRejectionText(node)});
+        // Previously sealed outcomes must still verify against their exact receipts.
+        if(!routed){
+          const recorded=stableJson({failed:false,output:recordedApprovalRejectionText(node)});
+          if(step.result_json===recorded)result=recorded;
+        }
         const attempt=this.row('SELECT * FROM branch_attempts WHERE id=? AND step_execution_id=?',gate.attempt_id,step.id),seal=this.row('SELECT * FROM branch_sealed_results WHERE execution_id=? AND step_execution_id=?',next.id,step.id);
         const settled=this.row("SELECT evidence_json FROM branch_checkpoints WHERE execution_id=? AND transition_key=? AND kind='step_settled'",next.id,`settled:${gate.attempt_id}`);
         if(step.state!=='completed'||step.result_json!==result||attempt?.state!=='completed'||attempt.result_json!==result||!seal||seal.path_id!==step.path_id||seal.terminal_attempt_id!==gate.attempt_id||seal.result_json!==result||seal.content_hash!==createHash('sha256').update(result).digest('hex')||
@@ -2706,17 +2718,35 @@ export class BranchStore {
         AND json_extract(evidence_json,'$.action')='resolve_script'`,id).map(row=>row.attempt_id));
       return !operatorRecordedAttempts.has(attemptId);
     };
+    const rejectionDisplay=(sealId:string|undefined,output?:string):string|undefined=>{
+      if(!sealId||!output?.startsWith('Approval rejected at '))return;
+      const rejected=this.row(`SELECT s.step_id, r.result_json FROM branch_sealed_results r
+        JOIN branch_step_executions s ON s.id=r.step_execution_id
+        JOIN branch_gates g ON g.step_execution_id=s.id AND g.attempt_id=r.terminal_attempt_id
+        WHERE r.id=? AND r.execution_id=? AND g.purpose='approval' AND g.state='resolved'
+          AND json_extract(g.response_json,'$.decision')='reject'`,sealId,id);
+      if(!rejected||JSON.parse(rejected.result_json).output!==output)return;
+      const step=definition.steps.find(node=>node.id===rejected.step_id);
+      if(step?.kind!=='human_gate'||step.label?.trim()||output!==recordedApprovalRejectionText(step)
+        ||definition.edges.some(edge=>edge.from===step.id&&edge.on==='rejected'))return;
+      return approvalRejectionText(step);
+    };
     // The root path identifies the last sealed result even when its attempt is outside this page.
-    const rootResult=execution.output&&structuredOutput.test(execution.output)&&this.row(`SELECT r.terminal_attempt_id, r.result_json
+    const rootResult=execution.output&&(structuredOutput.test(execution.output)||execution.state==='skipped'&&execution.output.startsWith('Approval rejected at '))&&this.row(`SELECT r.id, r.terminal_attempt_id, r.result_json
       FROM branch_paths p JOIN branch_sealed_results r ON r.id=p.last_result_id
       WHERE p.execution_id=? AND p.parent_path_id IS NULL`,id);
     const executionOutputTechnical=Boolean(rootResult&&JSON.parse(rootResult.result_json).output===execution.output&&
       technicalScriptOutput(execution.output,rootResult.terminal_attempt_id));
-    return { execution, ...(executionOutputTechnical?{executionOutputTechnical:true}:{}), liveOutputs:readBranchLiveOutputs(this.sqlite,id,attempts.map(attempt=>attempt.id)), ...inspectBranchExecution(this.sqlite,execution,definition,this.bindings(execution),decisions), ...(nextCursor?{nextCursor}:{}),
+    const executionOutputDisplay=rootResult&&execution.state==='skipped'?rejectionDisplay(rootResult.id,execution.output):undefined;
+    return { execution, ...(executionOutputDisplay?{executionOutputDisplay}:{}), ...(executionOutputTechnical?{executionOutputTechnical:true}:{}), liveOutputs:readBranchLiveOutputs(this.sqlite,id,attempts.map(attempt=>attempt.id)), ...inspectBranchExecution(this.sqlite,execution,definition,this.bindings(execution),decisions), ...(nextCursor?{nextCursor}:{}),
       sealedResults:sealedResults.map(r=>({id:r.id,executionId:id,pathId:r.path_id,stepExecutionId:r.step_execution_id,terminalAttemptId:r.terminal_attempt_id,result:JSON.parse(r.result_json),contentHash:r.content_hash,createdAt:r.created_at})),
       maps:maps.map(r=>({id:r.id,mapId:r.map_id,parentPathId:r.parent_path_id,joinId:r.join_id,...(r.source_result_id?{sourceResultId:r.source_result_id}:{}),itemCount:r.item_count,itemsHash:r.items_hash,state:r.state})),
       mapItems:mapItems.map(r=>({id:r.id,mapInvocationId:r.map_invocation_id,mapId:this.row('SELECT map_id FROM branch_map_invocations WHERE id=?',r.map_invocation_id)!.map_id,index:r.item_index,pathId:r.path_id,input:r.input_text,inputHash:r.input_hash,state:r.path_state,...(r.path_result_json?{result:JSON.parse(r.path_result_json)}:{}),...(r.step_execution_id?{stepExecutionId:r.step_execution_id,...this.mapItemAttemptSummary(r.step_execution_id)}:{attemptCount:0}),...(r.step_execution_id&&this.row('SELECT id FROM branch_sealed_results WHERE step_execution_id=?',r.step_execution_id)?{sealedResultId:this.row('SELECT id FROM branch_sealed_results WHERE step_execution_id=?',r.step_execution_id)!.id}:{})})),
-      steps: steps.map(r => this.stepDto(r,technicalScriptOutput)), attempts: attemptDetails,
+      steps: steps.map(r => {
+        const step=this.stepDto(r,technicalScriptOutput);
+        const resultOutputDisplay=rejectionDisplay(step.sealedResultId,step.result?.output);
+        return resultOutputDisplay?{...step,resultOutputDisplay}:step;
+      }), attempts: attemptDetails,
       resources: resources.map(r=>({stepExecutionId:r.step_execution_id,templateRef:r.template_ref,state:r.state,...(r.root_agent_id?{rootAgentId:r.root_agent_id}:{}),agentIds:this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=?",r.step_execution_id).map(m=>m.agent_id),...((r.error??this.resourceCompletionError(r))?{error:r.error??this.resourceCompletionError(r)}:{})})),
       paths: paths.map(r => ({ id: r.id, state: r.state, input: r.input_text, ...(r.node_id ? { nodeId: r.node_id } : {}), ...(r.step_execution_id?{stepExecutionId:r.step_execution_id}:{}), ...(r.parent_path_id ? { parentPathId: r.parent_path_id } : {}), ...(r.fork_invocation_id ? { forkInvocationId: r.fork_invocation_id, edgeId: r.edge_id } : {}), ...(r.last_result_id?{lastResultId:r.last_result_id}:{}), ...(r.result_json ? { result: JSON.parse(r.result_json) } : {}) })),
       gates: gates.map(r => this.gateDto(execution,definition,r)) };
@@ -3731,7 +3761,8 @@ export class BranchStore {
     return this.command(gate.execution_id, input.commandKey, { gateId: id, ...input }, () => {
       const current = this.row("SELECT * FROM branch_gates WHERE id = ?", id)!;
       if (current.state !== "waiting" || current.revision !== input.expectedRevision || this.row("SELECT cancel_requested FROM branch_executions WHERE id = ?", gate.execution_id)!.cancel_requested) throw new Error("Gate resolution conflict");
-      const execution = this.execution(gate.execution_id)!, step = this.definition(execution).steps.find(s => s.id === gate.step_id)!;
+      const execution = this.execution(gate.execution_id)!, definition = this.definition(execution);
+      const step = definition.steps.find(s => s.id === gate.step_id)!;
       let output = current.proposal_text;
       if (current.purpose === "recovery") {
         if (!["retry", "reject"].includes(input.decision) || input.output !== undefined || input.choice !== undefined) throw new Error("Recovery gates support retry or reject");
@@ -3759,8 +3790,8 @@ export class BranchStore {
         }
         this.aggregate(execution.id, now);
       } else {
-        const routed=input.decision==='approve'||this.definition(execution).edges.some(edge=>edge.from===step.id&&edge.on==='rejected');
-        this.finish(current.attempt_id,{failed:false,output:routed?output:`Approval rejected at ${step.label||step.id}.`},now,input.decision==='approve'?'approved':'rejected');
+        const routed=input.decision==='approve'||definition.edges.some(edge=>edge.from===step.id&&edge.on==='rejected');
+        this.finish(current.attempt_id,{failed:false,output:routed?output:approvalRejectionText(step)},now,input.decision==='approve'?'approved':'rejected');
       }
     }, now);
   }

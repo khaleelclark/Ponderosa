@@ -35,7 +35,8 @@ export function previewBranchExecutionDetail(detail: BranchExecutionDetailDto): 
   };
   const result = (value: BranchResult | undefined): BranchResult | undefined =>
     previewResult(value,text);
-  const executionOutputTruncated = detail.execution.output !== undefined && Array.from(detail.execution.output).length > INLINE_CODE_POINTS;
+  const executionOutput=detail.executionOutputDisplay??detail.execution.output;
+  const executionOutputTruncated = executionOutput !== undefined && Array.from(executionOutput).length > INLINE_CODE_POINTS;
   const executionInputTruncated = Array.from(detail.execution.input).length > INLINE_CODE_POINTS;
   const publication = branchPublishedResult(detail.execution.output)?.publication;
   const publishedResult = publication && detail.steps.some(step =>
@@ -44,7 +45,7 @@ export function previewBranchExecutionDetail(detail: BranchExecutionDetailDto): 
     ...detail,
     observedAt: new Date().toISOString(),
     ...(publishedResult ? { publishedResult } : {}),
-    execution: { ...detail.execution, ...(executionInputTruncated ? { input: text(detail.execution.input) } : {}), ...(executionOutputTruncated ? { output: text(detail.execution.output!) } : {}), ...(detail.execution.waitReason ? { waitReason: text(detail.execution.waitReason) } : {}) },
+    execution: { ...detail.execution, ...(executionInputTruncated ? { input: text(detail.execution.input) } : {}), ...(executionOutput===undefined?{}:{output:text(executionOutput)}), ...(detail.execution.waitReason ? { waitReason: text(detail.execution.waitReason) } : {}) },
     ...(executionOutputTruncated ? { executionOutputTruncated: true } : {}),
     ...(executionInputTruncated ? { executionInputTruncated: true } : {}),
     waits: detail.waits?.map(wait => ({ ...wait, message: text(wait.message), ...(wait.reason ? {reason:text(wait.reason)} : {}) })),
@@ -53,15 +54,15 @@ export function previewBranchExecutionDetail(detail: BranchExecutionDetailDto): 
     sealedResults: detail.sealedResults?.map(row => ({ ...row, result: result(row.result)! })),
     mapItems: detail.mapItems?.map(row => ({ ...row, input: text(row.input), ...(row.result ? { result: result(row.result) } : {}) })),
     steps: detail.steps.map(row=>{
-      const output = row.result?.output;
+      const output = row.resultOutputDisplay??row.result?.output;
       const published = row.state === 'completed' && row.sealedResultId;
       const publication = published ? branchPublishedResult(output)?.publication : undefined;
       const files = published ? branchResultFiles(row.result) : [];
-      const step = previewStep(row, text);
+      const step = previewStep(row.result&&row.resultOutputDisplay?{...row,result:{...row.result,output}}:row, text);
       return {...step,
         ...(publication ? { publishedResult: publication } : {}),
         ...(files.length ? { resultFiles: files } : {}),
-        ...(output && output === detail.execution.output ? { resultInRun: true } : {}),
+        ...(output && output === executionOutput ? { resultInRun: true } : {}),
         ...(output !== step.result?.output ? { resultOutputTruncated: true } : {}),
       };
     }),

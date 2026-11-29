@@ -150,6 +150,8 @@ export interface BranchStepExecutionDto {
   resultFiles?: BranchResultFileDto[];
   /** Presentation of complete stored output before history text is shortened. */
   resultInRun?: boolean;
+  /** Readable history wording for a verified system-generated approval rejection. */
+  resultOutputDisplay?: string;
   resultOutputTechnical?: boolean;
   resultOutputTruncated?: boolean;
 }
@@ -183,6 +185,8 @@ export interface BranchExecutionDetailDto {
   decisions?: BranchDecisionDto[];
   /** Large evidence is previewed here; inspect one Step to load its complete text. */
   largeEvidenceOmitted?: boolean;
+  /** Readable history wording for a verified system-generated approval rejection. */
+  executionOutputDisplay?: string;
   executionOutputTruncated?: boolean;
   executionOutputTechnical?: boolean; executionInputTruncated?: boolean;
   /** Opaque cursor for older audit rows. Each collection is independently bounded. */
