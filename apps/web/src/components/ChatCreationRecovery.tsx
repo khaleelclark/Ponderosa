@@ -23,7 +23,7 @@ export function ChatCreationRecovery({ activeCreationKey, owner, importOnly = fa
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const retained = attempts.filter(item => sameCreationOwner(item.owner,owner) && item.key !== activeCreationKey && (!item.chat || item.opening || item.draft || item.continuation) && (!importOnly || item.origin === "import_destination"));
+  const retained = attempts.filter(item => item.origin !== "workflow_agent_setup" && sameCreationOwner(item.owner,owner) && item.key !== activeCreationKey && (!item.chat || item.opening || item.draft || item.continuation) && (!importOnly || item.origin === "import_destination"));
   const reveal = (chat: Pick<ConversationDto, "id" | "projectId">, attempt: ChatCreationAttempt) => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all }).catch(() => {});
     void queryClient.invalidateQueries({ queryKey: queryKeys.workspaceDirectory.all }).catch(() => {});

@@ -108,8 +108,8 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       setError("No provider is configured. Configure a provider, then open a new Chat.");
       return;
     }
-    if (saved?.origin === "import_destination") {
-      setError("Use Recover import destination to review this saved request.");
+    if (saved?.origin) {
+      setError(saved.origin === "import_destination" ? "Use Recover import destination to review this saved request." : "Open New Agent to resume this workflow Chat request.");
       return;
     }
     const snapshot = !saved && request ? snapshotRef.current?.() : undefined;

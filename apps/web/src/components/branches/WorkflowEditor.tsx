@@ -61,10 +61,12 @@ function BranchTriggerSource({kind,config,onChange,onInvalid}:{kind:'schedule'|'
  useEffect(()=>()=>callbacks.current.onInvalid(false),[]);
  return <TriggerSourceFields sourceKind={kind} draft={draft}/>;
 }
-export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDefinition,onBindings,onPendingEdits,branchId,chatId,validationIssues=[],intake,triggerDirty=false,inspectorTarget,inspectorPane,onInspectorPane,inspectorActive,validationRequest=0,firstStepRequest=0,onProviderSetup,variablesSettingsHref,onVariablesSettings,active=true,onInvalidStep,onSettingsIssue,onDraft,undoRedo,canvasViews,saveControl}:{editing?:boolean;saveControl:ReactNode;variablesSettingsHref:string;onVariablesSettings():void;onDraft(value:{definition?:BranchDefinition;bindings?:BranchBindings}):void;undoRedo:WorkflowUndoRedo;canvasViews:Map<string,CanvasViewState>;branchId:string;validationIssues?:import("@ponderosa/core").BranchValidationIssue[];active?:boolean;firstStepRequest?:number;onProviderSetup?():void;onInvalidStep?():void;onSettingsIssue?(field?:string):void;intake?:ReactNode;triggerDirty?:boolean;inspectorTarget:HTMLElement|null;inspectorPane?:'trigger'|'step'|'json'|'variables';onInspectorPane(pane?:'trigger'|'step'|'json'|'variables'):void;inspectorActive:boolean;validationRequest?:number;onPendingEdits?(pending:boolean):void;definition:BranchDefinition;bindings:BranchBindings;chatId:string;contexts:ConversationDto[];agents:AgentDto[];engines:EngineDto[];existing:boolean;onDefinition(value:BranchDefinition):void;onBindings(value:BranchBindings):void;onChat(id:string):void}):JSX.Element{
+export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDefinition,onBindings,onPendingEdits,onAgentSetupPending,branchId,chatId,validationIssues=[],intake,triggerDirty=false,inspectorTarget,inspectorPane,onInspectorPane,inspectorActive,validationRequest=0,firstStepRequest=0,onProviderSetup,variablesSettingsHref,onVariablesSettings,active=true,onInvalidStep,onSettingsIssue,onDraft,undoRedo,canvasViews,saveControl}:{editing?:boolean;saveControl:ReactNode;variablesSettingsHref:string;onVariablesSettings():void;onDraft(value:{definition?:BranchDefinition;bindings?:BranchBindings}):void;undoRedo:WorkflowUndoRedo;canvasViews:Map<string,CanvasViewState>;branchId:string;validationIssues?:import("@ponderosa/core").BranchValidationIssue[];active?:boolean;firstStepRequest?:number;onProviderSetup?():void;onInvalidStep?():void;onSettingsIssue?(field?:string):void;intake?:ReactNode;triggerDirty?:boolean;inspectorTarget:HTMLElement|null;inspectorPane?:'trigger'|'step'|'json'|'variables';onInspectorPane(pane?:'trigger'|'step'|'json'|'variables'):void;inspectorActive:boolean;validationRequest?:number;onPendingEdits?(pending:boolean):void;onAgentSetupPending?(pending:boolean):void;definition:BranchDefinition;bindings:BranchBindings;chatId:string;contexts:ConversationDto[];agents:AgentDto[];engines:EngineDto[];existing:boolean;onDefinition(value:BranchDefinition):void;onBindings(value:BranchBindings):void;onChat(id:string):void}):JSX.Element{
  const retainedTemplates=useRef<NonNullable<BranchDefinition['templates']>>({});retainedTemplates.current={...retainedTemplates.current,...definition.templates,...Object.fromEntries(definition.steps.flatMap(step=>{const template=step.kind==='agent'&&'templateRef'in step.target?definition.templates?.[step.target.templateRef]:undefined;return template?[[step.id+'_'+template.kind+'_template',template]]:[]}))};
  const [setup,setSetup]=useState<AgentSetupRequest>(),[setupPending,setSetupPending]=useState(false),[setupNotice,setSetupNotice]=useState(''),[issueFocus,setIssueFocus]=useState(0),[chosenIssue,setChosenIssue]=useState<import('@ponderosa/core').BranchValidationIssue>();
  useBranchDraftGuard('workflow-agent-setup',setupPending);
+ const reportSetupPending=(pending:boolean)=>{setSetupPending(pending);onAgentSetupPending?.(pending)};
+ useEffect(()=>()=>onAgentSetupPending?.(false),[onAgentSetupPending]);
  const owner=useRef({branchId,definition,bindings,onDefinition,onBindings,onDraft,active});owner.current={branchId,definition,bindings,onDefinition,onBindings,onDraft,active};
  const mounted=useRef(true);useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
  const finishSetup=(agent:AgentDto)=>{
@@ -74,7 +76,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
   if(node?.kind==='agent'&&JSON.stringify(node.target)===JSON.stringify(setup.target)){
    current.onDraft({definition:changeAgentTarget(current.definition,node,{kind:setup.kind==='organization'?'persistent_organization':'persistent_agent',ref:node.id}),bindings:{...current.bindings,agents:{...current.bindings.agents,[node.id]:agent.id}}});
   }else setSetupNotice('The Agent Was Created. The Step Changed, So Choose It From The Agent Picker When Ready.');
-  setSetup(undefined);setSetupPending(false);restoreSetupFocus();
+  setSetup(undefined);reportSetupPending(false);restoreSetupFocus();
  };
  const applyRequest=useRef(0),currentDefinition=useRef(definition);currentDefinition.current=definition;
  const [triggerInvalid,setTriggerInvalid]=useState(false),[retainTrigger,setRetainTrigger]=useState(false);
@@ -99,10 +101,22 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  const dismissedInsertion=useRef<ReturnType<typeof workflowInsertionAnchor>|null>(null);
  const addButton=useRef<HTMLButtonElement>(null),triggerButton=useRef<HTMLButtonElement>(null),canvas=useRef<HTMLDivElement>(null);
  const expandedPane=useRef<typeof inspectorPane>(),stepPanel=useRef<HTMLDivElement>(null),stepScroll=useRef(0);
- const setupButton=useRef<HTMLElement>();
+ const setupButton=useRef<HTMLElement>(),setupReturnFocus=useRef(false);
+ const restoreSetupFocus=()=>{setupReturnFocus.current=true};
+ useLayoutEffect(()=>{
+  if(setup||!setupReturnFocus.current)return;
+  setupReturnFocus.current=false;
+  const frame=requestAnimationFrame(()=>{
+   const opener=setupButton.current;
+   if(opener&&opener!==document.body&&opener.isConnected&&opener.getClientRects().length){
+    opener.focus({preventScroll:true});
+    if(document.activeElement===opener)return;
+   }
+   stepPanel.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus({preventScroll:true});
+  });
+  return()=>cancelAnimationFrame(frame);
+ },[setup]);
  const providerOrigin=useRef<{button:HTMLElement;scrollTop:number}>();
-
- const restoreSetupFocus=()=>requestAnimationFrame(()=>setupButton.current?.focus({preventScroll:true}));
  useEffect(()=>{
   if(inspectorPane==='trigger')setRetainTrigger(true);
   else triggerView.current=undefined;
@@ -178,7 +192,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  };
  const restricted=guidedInsertionRestriction(definition,insertionTarget);
  useEffect(()=>{if(!validationRequest||validationIssues.some(issue=>issue.nodeId))return;const missing=definition.steps.find(step=>advancedSettingsNeedAttention(step,bindings)||step.kind==='script'&&(!step.source.trim()||!bindings.directories[step.cwdRef]?.trim())||step.kind==='agent'&&'ref'in step.target&&!bindings.agents[step.target.ref]||step.kind==='human_gate'&&!step.prompt.trim()||step.kind==='branch_call'&&!bindings.branches?.[step.branchRef]);if(missing){openEditor(missing.id);onInvalidStep?.()}else if(!definition.steps.length){onInvalidStep?.();(view==='outline'?outlineEntry:addButton).current?.focus()}},[validationRequest]);
- useEffect(()=>{onPendingEdits?.(setupPending||triggerInvalid||(advanced!==undefined&&advanced!==JSON.stringify(definition,null,2)))},[advanced,definition,onPendingEdits,triggerInvalid,setupPending]);
+ useEffect(()=>{onPendingEdits?.(triggerInvalid||(advanced!==undefined&&advanced!==JSON.stringify(definition,null,2)))},[advanced,definition,onPendingEdits,triggerInvalid]);
  useEffect(()=>()=>onPendingEdits?.(false),[onPendingEdits]);
  useEffect(()=>{if(!active){setAddAnchor(null);setStepMenu(undefined)}},[active]);
  const closeEditor=()=>{onInspectorPane();setFocusRequest(value=>value+1)};
@@ -308,7 +322,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
      }:undefined} onDraft={value=>{if(canEditInspector())owner.current.onDraft(value)}} validationRequest={active?validationRequest+issueFocus:0} retainedTemplates={retainedTemplates.current} branchId={branchId} onSetup={value=>{if(canEditInspector()){setupButton.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;setSetup(value)}}} validationIssue={chosenIssue?.nodeId===selectedNode.id?chosenIssue:validationIssues.find(issue=>issue.nodeId===selectedNode.id)} definition={definition} nodeId={selectedNode.id} onChange={value=>{if(canEditInspector())owner.current.onDefinition(value)}} onRemove={id=>{if(canEditInspector())removeSelected(id)}} bindings={bindings} onBindings={value=>{if(canEditInspector())owner.current.onBindings(value)}} contexts={contexts} agents={agents} engines={engines}/>
     </WorkflowInspectorPage>
    </Box>}
-   {setup&&<Box hidden={!inspectorActive||inspectorPane!=='step'} sx={{height:'100%'}}><Suspense fallback={<Typography role="status">Loading Agent Setup…</Typography>}><WorkflowAgentSetup key={`${branchId}:${setup.nodeId}:${setup.kind}`} branchId={branchId} chatId={setup.chatId??chatId??''} request={setup} engines={engines} onComplete={finishSetup} onClose={()=>{setSetup(undefined);setSetupPending(false);restoreSetupFocus()}} onPendingChange={setSetupPending}/></Suspense></Box>}
+   {setup&&<Box hidden={!inspectorActive||inspectorPane!=='step'} sx={{height:'100%'}}><Suspense fallback={<Typography role="status">Loading Agent Setup…</Typography>}><WorkflowAgentSetup key={`${branchId}:${setup.nodeId}:${setup.kind}`} branchId={branchId} chatId={setup.chatId??chatId??''} request={setup} engines={engines} onComplete={finishSetup} onClose={()=>{setSetup(undefined);reportSetupPending(false);restoreSetupFocus()}} onPendingChange={reportSetupPending}/></Suspense></Box>}
    {inspectorActive&&inspectorPane==='json'&&<WorkflowInspectorPage title="Edit Workflow JSON" onBack={()=>onInspectorPane()}>
     <Stack spacing={1} sx={{pt:1}}>{jsonError&&<Alert severity="error">{jsonError}</Alert>}<TextField label="Definition JSON" multiline minRows={10} maxRows={24} value={advanced??JSON.stringify(definition,null,2)} onChange={e=>{applyRequest.current++;setAdvanced(e.target.value)}} slotProps={{htmlInput:{spellCheck:false},input:{sx:{fontFamily:'monospace',fontSize:12}}}}/><Button onClick={async()=>{const requestId=++applyRequest.current,startedDefinition=definition;try{const parsed=await requestJson<{definition:BranchDefinition}>('/api/branches/import-preview',{method:'POST',body:JSON.stringify({schema:'ponderosa.branch-package.v1',exportedAt:new Date().toISOString(),definition:JSON.parse(advanced??JSON.stringify(definition))})});if(requestId!==applyRequest.current)return;if(startedDefinition!==currentDefinition.current){setJsonError('The workflow changed while validating. Your JSON is retained; review it before applying again.');return;}onDefinition(parsed.definition);setAdvanced(undefined);setJsonError('')}catch(error){setJsonError(error instanceof Error?error.message:'Invalid JSON')}}}>Apply Definition</Button><Button onClick={()=>{applyRequest.current++;setAdvanced(undefined);setJsonError('')}}>Discard Advanced Edits</Button></Stack>
    </WorkflowInspectorPage>}

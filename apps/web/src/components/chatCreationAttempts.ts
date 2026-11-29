@@ -13,7 +13,7 @@ export const sameCreationOwner = (a?: ChatCreationOwner, b?: ChatCreationOwner):
 export const sameCreationAttempt = (a: ChatCreationAttempt, b: ChatCreationAttempt): boolean => a.key === b.key && sameCreationOwner(a.owner, b.owner);
 /** Generic New Chat actions must not silently resume an import destination. */
 export const isOrdinaryPendingChatAttempt = (item:ChatCreationAttempt,owner?:ChatCreationOwner):boolean =>
-  sameCreationOwner(item.owner,owner)&&!item.chat&&item.origin!=="import_destination";
+  sameCreationOwner(item.owner,owner)&&!item.chat&&!item.origin;
 
 /** The persisted owner chooses transport, including recovery after reload. */
 export const submitCreationAttempt = (attempt: ChatCreationAttempt): Promise<ConversationDto> => attempt.owner
@@ -27,7 +27,7 @@ export type ChatCreationContinuation =
 export interface ChatCreationAttempt {
   key: string;
   owner?: ChatCreationOwner;
-  origin?: "import_destination";
+  origin?: "import_destination" | "workflow_agent_setup";
   input: CreateProjectRequest;
   chat?: Pick<ConversationDto, "id" | "projectId">;
   continuation?: ChatCreationContinuation;
@@ -216,7 +216,7 @@ export function readCreationAttempts(): ChatCreationAttempt[] {
     if (!Array.isArray(items)) return [];
     return items.filter((item): item is ChatCreationAttempt => item && typeof item.key === "string" &&
       (item.owner === undefined || (item.owner?.product === "branches" && typeof item.owner.branchId === "string" && item.owner.branchId.length > 0)) &&
-      (item.origin === undefined || item.origin === "import_destination") &&
+      (item.origin === undefined || item.origin === "import_destination" || item.origin === "workflow_agent_setup" && Boolean(item.owner)) &&
       (item.continuation === undefined || (!item.owner && !item.origin && !item.opening &&
         (isConversationDetailView(item.continuation?.view) || conversationHeaderActions.includes(item.continuation?.initialAction)))) &&
       (item.draft === undefined || (!item.owner && !item.origin &&
