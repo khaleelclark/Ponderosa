@@ -1200,11 +1200,11 @@ for(const kind of ['duplicateIds','emptyId','nonArrayIds','rootOutsideSet'])test
 });
 
 // Written for the consolidated implementation run; not executed in this source slice.
-for(const mode of ['async','sync','exit'])test(`standalone human gate ${mode}: immutable review frontier recreates fresh gates and resumes with edited state`,async t=>{
+for(const [mode,decision] of [['async','approve'],['sync','approve'],['exit','approve'],['async','reject']])test(`standalone human gate ${mode} ${decision}: immutable review frontier recreates fresh gates and resumes with the result`,async t=>{
  const dir=mkdtempSync(join(tmpdir(),'human-rewind-'));const store=new AgentStore(dir),branches=new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite));
  t.after(async()=>{await branches.unitSaver.drain();store.close();rmSync(dir,{recursive:true,force:true});});
  const branch=branches.create('Review frontier',randomUUID());
- const definition={schema:'ponderosa.branch.v1',name:'Review frontier',trigger:{kind:'manual'},entry:'review',steps:[{id:'review',kind:'human_gate',prompt:'Review the supplied state',editable:true},{id:'next',kind:'human_gate',prompt:'Review Again',editable:true}],controls:[],edges:[{id:'approved',from:'review',to:'next',on:'approved'}],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
+ const definition={schema:'ponderosa.branch.v1',name:'Review frontier',trigger:{kind:'manual'},entry:'review',steps:[{id:'review',kind:'human_gate',prompt:'Review the supplied state',editable:true},{id:'next',kind:'human_gate',prompt:'Review Again',editable:true}],controls:[],edges:[{id:'next',from:'review',to:'next',on:decision==='approve'?'approved':'rejected'}],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
  branches.deploy({chatId:'',branchId:branch.id,expectedVersionId:'',idempotencyKey:randomUUID(),definition,bindings:{agents:{},directories:{}}});
  if(mode!=='async')branches.configure(branch.id,{...branches.configuration(branch.id),checkpointMode:mode},0);
  const source=branches.accept(branch.id,randomUUID(),'original state');
@@ -1220,9 +1220,11 @@ for(const mode of ['async','sync','exit'])test(`standalone human gate ${mode}: i
  assert.equal(store.sqlite.prepare('SELECT COUNT(*) n FROM branch_gate_notifications WHERE gate_id=? AND state=\'pending\'').get(restored.id).n,1);
  assert.ok(branches.detail(next.id).attempts.every(a=>!a.requestId&&a.fence===0));
  for(let i=0;i<8&&branches.execution(next.id).state==='queued';i++){branches.advance();await branches.unitSaver.drain();}
- branches.resolveGate(restored.id,{commandKey:'edited',expectedRevision:0,decision:'approve',output:'edited state'});
+ const output=decision==='approve'?'edited state':'Approval rejected at review.';
+ const resolved=branches.resolveGate(restored.id,{commandKey:'resolve-fresh',expectedRevision:0,decision,output});
+ assert.equal(resolved.steps[0].resultOutputDisplay,undefined);
  for(let i=0;i<12&&branches.detail(next.id).gates.length<2;i++){branches.advance();await branches.unitSaver.drain();}
- const second=branches.detail(next.id).gates.find(g=>g.id!==restored.id);assert.equal(second.proposal,'edited state');
+ const second=branches.detail(next.id).gates.find(g=>g.id!==restored.id);assert.equal(second.proposal,output);
  if(mode==='exit')await branches.unitSaver.completeExits();
  assert.ok(branches.historicalCheckpoints(branch.id,next.id).some(c=>c.restoreSupported),'A restored/resolved prefix remains checkpointable');
  assert.equal(branches.detail(source.id).gates[0].state,'canceled');

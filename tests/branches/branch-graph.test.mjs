@@ -212,7 +212,8 @@ test('gate rejection with no rejection route is skipped and canceled gates canno
  const f=fixture(t,{steps:[{id:'a',label:'',kind:'human_gate',prompt:'Review',editable:false}]});f.branches.advance();
  const gate=f.branches.detail(f.execution.id).gates[0];f.branches.resolveGate(gate.id,{commandKey:'reject',expectedRevision:0,decision:'reject'});
  assert.equal(f.branches.execution(f.execution.id).state,'skipped');
- assert.equal(f.branches.execution(f.execution.id).output,'Approval rejected.');
+ assert.equal(f.branches.execution(f.execution.id).output,'Approval rejected at a.');
+ assert.equal(f.branches.detail(f.execution.id).executionOutputDisplay,'Approval rejected.');
  const next=f.branches.accept(f.branch.id,'second','input');f.branches.advance();const second=f.branches.detail(next.id).gates[0];
  f.branches.cancel(next.id);assert.throws(()=>f.branches.resolveGate(second.id,{commandKey:'approve',expectedRevision:0,decision:'approve'}),/conflict/);
 });

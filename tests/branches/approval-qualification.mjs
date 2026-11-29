@@ -88,11 +88,16 @@ try{
    await activate(reject);
    await results.getByText('Approval rejected.',{exact:true}).waitFor();
    assert.doesNotMatch(await results.innerText(),/verdict|Current approval title/);
-   assert.equal((await fullResult(rejectedRun.id)).output,'Approval rejected.');
+   assert.equal((await fullResult(rejectedRun.id)).output,authored);
    await activate(selected.locator('summary').filter({hasText:/^Technical Details/}));
    await activate(selected.locator('summary').filter({hasText:/^Step IDs$/}));
    await selected.locator('code').getByText('verdict',{exact:true}).waitFor();
-   console.log('Unlabeled rejection, authored result, and technical ID passed at '+viewport.width+' × '+viewport.height);
+   if(phone)await activate(page.getByRole('button',{name:'Back to Run History',exact:true}));
+   const history=page.getByRole('region',{name:'Run History',exact:true});
+   await history.getByText('Approval rejected.',{exact:true}).waitFor();
+   await history.getByText(authored,{exact:true}).waitFor();
+   assert.equal(await history.getByText(authored,{exact:true}).count(),1,'Only the authored run shows the literal text');
+   console.log('Unlabeled rejection in Results and Run History, authored result, and technical ID passed at '+viewport.width+' × '+viewport.height);
 
    const benchmark=await deploy('Disposable blind verdict',longPrompt,['A','No winner']);
    const run=await launch(benchmark,scorecard);

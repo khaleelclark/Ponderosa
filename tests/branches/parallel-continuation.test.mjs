@@ -177,6 +177,36 @@ test('waiting human review alongside a Map remains an explicit fresh review afte
  await approve(next.id);assert.equal(f.branches.execution(next.id).output,f.branches.execution(f.source.id).output);
 });
 
+test('unrouted rejection on a Fork arm keeps every saved active suffix restorable',async t=>{
+ const f=fixture(t,{nested:true,transform:d=>{
+  d.steps[d.steps.findIndex(step=>step.id==='sibling')]={id:'sibling',kind:'human_gate',prompt:'Review this item',editable:false};
+  d.edges.find(edge=>edge.id==='sibling-return').on='approved';
+  d.controls.find(control=>control.id==='joined').onUnmet='continue';
+ }});
+ let gate;
+ for(let n=0;n<20&&!gate;n++){await f.tick();gate=f.branches.detail(f.source.id).gates.find(g=>g.state==='waiting');}
+ assert.ok(gate);
+ const resolved=f.branches.resolveGate(gate.id,{expectedRevision:gate.revision,decision:'reject',commandKey:'reject'});
+ for(let n=0;n<6;n++)await f.tick();
+ const read=f.store.sqlite.prepare('SELECT snapshot_json,content_hash FROM branch_unit_snapshots WHERE id=?');
+ const cuts=f.branches.historicalCheckpoints(f.branch.id,f.source.id).filter(cp=>{
+  const selected=JSON.parse(read.get(cp.id).snapshot_json).selected;
+  return selected?.execution[0].state==='running'&&selected.gates.some(g=>g.id===gate.id&&g.state==='resolved');
+ });
+ assert.ok(cuts.length>1);
+ for(const cp of cuts)assert.equal(cp.restoreSupported,true,cp.eligibility);
+ assert.equal(resolved.steps.find(step=>step.stepId==='sibling').resultOutputDisplay,'Approval rejected.');
+ const cut=cuts[0],before=read.get(cut.id);
+ await f.finish(f.source.id);
+ const rewind=()=>f.branches.rewindHistorical(f.branch.id,f.source.id,cut.id,cut.contentHash,'restore-rejection');
+ const restored=rewind();
+ await f.finish(restored.id);
+ assert.equal(f.branches.execution(restored.id).output,f.branches.execution(f.source.id).output);
+ await f.reopen();
+ assert.equal(rewind().id,restored.id);
+ assert.deepEqual(f.store.sqlite.prepare('SELECT snapshot_json,content_hash FROM branch_unit_snapshots WHERE id=?').get(cut.id),before);
+});
+
 test('route choice and per-path loop counts are reconstructed before parallel restoration',async t=>{
  const f=fixture(t,{nested:true,transform:d=>{
   d.edges.find(e=>e.id==='right').input={kind:'literal',text:'repeat'};d.edges.find(e=>e.id==='sibling-return').to='route';

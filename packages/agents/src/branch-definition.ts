@@ -34,6 +34,10 @@ export function branchGateResolutionOutput(step:Extract<BranchDefinition['steps'
   if(response.output!==undefined){if(!step.editable)throw Error('Gate text is not editable');output=branchText(response.output);}
   return output;
 }
+/** Canonical output for a rejection with no outgoing rejection edge. */
+export function branchApprovalRejectionOutput(step:{id:string;label?:string}):string {
+  return `Approval rejected at ${step.label||step.id}.`;
+}
 function boundedInteger(value: unknown, min: number, max: number, name: string): void {
   if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) throw new Error(`${name} must be a whole number from ${min} to ${max}.`);
 }
