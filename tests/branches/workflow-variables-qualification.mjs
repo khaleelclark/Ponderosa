@@ -66,7 +66,7 @@ try{
    assert.equal(await field.inputValue(),source.slice(0,start)+reference(name)+source.slice(end));
   }
   async function openRun(input){
-   await activate(button('Run once'));
+   await activate(page.getByRole('button',{name:/^(Run once|Run published version)$/}));
    await text('Run Input').fill(input);
    const submit=await inspector.getByRole('button',{name:/^(Run once|Run Published Workflow)$/}).count();
    assert.equal(submit,1);
@@ -138,7 +138,7 @@ process.stdout.write(JSON.stringify({input, cwd:process.cwd(), parameters}));`;
    await activate(back);
    await editStep('Match starting input','Condition');
    await insert('Comparison value','old text',0,8);
-   await activate(button('Advanced',inspector));
+   await activate(inspector.locator('summary').filter({hasText:'Connection options'}).first());
    await insert('Explicit Input','Report: ',8,8);
    await activate(back);
    await editStep('Compose report');
@@ -148,6 +148,7 @@ process.stdout.write(JSON.stringify({input, cwd:process.cwd(), parameters}));`;
    const example=await page.evaluate(()=>navigator.clipboard.readText());
    assert.match(example,/JSON\.parse\(process\.env\.PONDEROSA_PARAMETERS/);
    await insert('Working Directory',f.root,0,f.root.length,'folder');
+   await activate(inspector.locator('summary').filter({hasText:'Connection options'}));
    await inspector.getByText('This is the text the Notification sends.',{exact:true}).waitFor();
    await insert('Explicit Input','Ready: ',7,7);
    await activate(back);

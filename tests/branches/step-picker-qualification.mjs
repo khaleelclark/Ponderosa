@@ -114,7 +114,7 @@ try{
    await activate(button('Every 10 minutes',outline));
    const every=inspector.getByRole('spinbutton',{name:'Every'});
    await every.fill('15');
-   await inspector.getByText('Draft · Every 15 minutes',{exact:true}).waitFor();
+   await inspector.getByText('Modified · Publish to save',{exact:true}).waitFor();
    await activate(back);
    const step=outline.getByRole('button',{name:/^Review request/});
    await activate(step);
@@ -138,7 +138,7 @@ try{
    assert.deepEqual(draft,{...originalVersion.definition,entry:'',steps:[],controls:[],edges:[]});
    await activate(back);
 
-   await activate(button('Every 15 minutes · Draft',outline));
+   await activate(button('Every 15 minutes · Modified',outline));
    assert.equal(await every.inputValue(),'15');
    await activate(back);
    await activate(button('Review changes',outline));

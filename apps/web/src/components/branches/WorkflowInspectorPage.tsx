@@ -2,8 +2,8 @@ import {Box,IconButton,Stack,Tooltip,Typography} from '@mui/material';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import {useLayoutEffect,useRef,type ReactNode} from 'react';
 
-export function WorkflowInspectorPage({title,onBack,headerAction,backLabel='Back to workflow',pending=false,children,actions}:{
- title:ReactNode;onBack():void;headerAction?:ReactNode;backLabel?:string;pending?:boolean;children:ReactNode;actions?:ReactNode;
+export function WorkflowInspectorPage({title,status,onBack,headerAction,backLabel='Back to workflow',pending=false,children,actions}:{
+ title:ReactNode;status?:string;onBack():void;headerAction?:ReactNode;backLabel?:string;pending?:boolean;children:ReactNode;actions?:ReactNode;
 }):JSX.Element {
  const back=useRef<HTMLButtonElement>(null),page=useRef<HTMLDivElement>(null);
  useLayoutEffect(()=>{
@@ -17,7 +17,10 @@ export function WorkflowInspectorPage({title,onBack,headerAction,backLabel='Back
      <IconButton ref={back} data-inspector-back aria-label={backLabel} color="inherit" disabled={pending} onClick={onBack} sx={{width:44,height:44}}><ArrowBackIcon/></IconButton>
     </Box>
    </Tooltip>
-   <Typography component="h2" variant="h6" sx={{flex:1,minWidth:0,overflowWrap:'anywhere'}}>{title}</Typography>
+   {status===undefined?<Typography component="h2" variant="h6" sx={{flex:1,minWidth:0,overflowWrap:'anywhere'}}>{title}</Typography>:<Box sx={{flex:1,minWidth:0,overflowWrap:'anywhere'}}>
+    <Typography component="h2" variant="h6">{title}</Typography>
+    <Typography role="status" variant="caption" color="warning.main">{status}</Typography>
+   </Box>}
    {headerAction}
   </Stack>
   <Box data-inspector-scroll sx={{flex:1,minHeight:0,overflow:'auto',overscrollBehavior:'contain',p:2,overflowWrap:'anywhere'}}>{children}</Box>

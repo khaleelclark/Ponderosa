@@ -42,12 +42,11 @@ try{
    await activate(page.getByRole('option',{name:'Seconds',exact:true}));
    await interval.fill('1.5');
    await inspector.getByText('Enter a positive whole number of seconds.',{exact:true}).waitFor();
-   await inspector.getByText('Correct the trigger fields before reviewing publication.',{exact:true}).waitFor();
    assert.equal((await trigger()).sourceConfig.everyMs,60000);
    await interval.fill('1');
-   await inspector.getByText('Draft · Every 1 second',{exact:true}).waitFor();
+   await inspector.getByText('Modified · Publish to save',{exact:true}).waitFor();
    await interval.fill('2');
-   await inspector.getByText('Draft · Every 2 seconds',{exact:true}).waitFor();
+   await inspector.getByText('Modified · Publish to save',{exact:true}).waitFor();
    await activate(back);
    await activate(review);
    await inspector.getByText('After publishing · Every 2 seconds · Automatic runs on',{exact:true}).waitFor();

@@ -1,3 +1,4 @@
+import {secondaryAction} from './secondaryAction';
 import {useCallback,type ReactNode,type RefObject} from 'react';
 import DataUsageOutlined from '@mui/icons-material/DataUsageOutlined';
 import {PrimaryHeaderActionsOutlet} from '../PrimaryHeaderActions';
@@ -28,8 +29,8 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
  </Box></Tooltip>;
  const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
  const tabs={idPrefix:'branch',value:tab,label:'Workflow Views',onChange:onTab,items:branchTabs.map(value=>({value,...tabItems[value]}))};
- const runAction=onRun&&<Button ref={runButton} variant="outlined" disabled={runPending||runDisabled} aria-describedby={runDisabled&&published?'branch-availability-feedback':undefined}
-  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{minHeight:44,whiteSpace:'nowrap',px:{xs:1,sm:1.5},'& .MuiButton-startIcon':{display:{xs:'none',sm:'inline-flex'}}}}>{runPending?'Submitting…':runLabel}</Button>;
+ const runAction=onRun&&<Button ref={runButton} variant={runLabel==='Publish to run'?'text':'outlined'} disabled={runPending||runDisabled} aria-describedby={runDisabled&&published?'branch-availability-feedback':undefined}
+  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{minHeight:44,whiteSpace:'nowrap',px:{xs:1,sm:1.5},'& .MuiButton-startIcon':{display:{xs:'none',sm:'inline-flex'}},...(runLabel==='Publish to run'?secondaryAction:{})}}>{runPending?'Submitting…':runLabel}</Button>;
  return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name} compactMobile collapsedIconTabs retainCollapsedActions statusBeforePrimaryActions
   titleControl={<Stack sx={{minWidth:0}}><Typography component="h1" variant="body2" fontWeight={800} noWrap title={name}>{name}</Typography><Stack direction="row" useFlexGap flexWrap="wrap" alignItems="flex-start" gap={.5}>
    {availability}{dirty&&<Tooltip describeChild title="Unpublished Changes"><Typography component="span" tabIndex={0} aria-label="Editing" variant="caption" color="warning.main" sx={{alignSelf:'center'}}>Editing</Typography></Tooltip>}

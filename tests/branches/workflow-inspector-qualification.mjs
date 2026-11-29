@@ -1,9 +1,10 @@
+import '../shared/workspace-resolution.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {AgentStore,BranchStore,CoordinationV3Store} from '../../packages/agents/dist/index.js';
-import {fixture} from '../shared/fixture.mjs';
+const {fixture}=await import('../shared/fixture.mjs');
 import {serveFixture} from '../shared/serve-ui-fixture.mjs';
 
 const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
@@ -120,20 +121,20 @@ try{
    }
    const interval=inspector.getByRole('spinbutton',{name:'Every'});
    await interval.fill('');
-   await inspector.getByText('Correct the trigger fields before reviewing publication.').waitFor();
+   await inspector.getByText('Choose an interval of at least 1 minute.').waitFor();
    await back.click();
    assert.equal(await page.getByRole('button',{name:'Review changes',exact:true}).isDisabled(),true);
    if(mobile)await activate(page.getByRole('button',{name:'Fit Workflow',exact:true}));
    await start.click();
    assert.equal(await interval.inputValue(),'');
    await interval.fill('15');
-   await inspector.getByText('Draft · Every 15 minutes',{exact:true}).waitFor();
+   await inspector.getByText('Modified · Publish to save',{exact:true}).waitFor();
    await inspector.getByText('Published · Every 10 minutes',{exact:true}).waitFor();
    await activate(back);
    await inspector.waitFor({state:'hidden'});
    await start.evaluate(assertFocus);
    const outline=page.getByRole('region',{name:'Workflow Outline',exact:true});
-   const outlineStart=outline.getByRole('button',{name:'Every 15 minutes · Draft',exact:true});
+   const outlineStart=outline.getByRole('button',{name:'Every 15 minutes · Modified',exact:true});
    await activate(page.getByRole('button',{name:'Outline',exact:true}));
    await activate(outlineStart);
    assert.equal(await interval.inputValue(),'15');

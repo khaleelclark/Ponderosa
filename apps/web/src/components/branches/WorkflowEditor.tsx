@@ -100,6 +100,8 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  const addButton=useRef<HTMLButtonElement>(null),triggerButton=useRef<HTMLButtonElement>(null),canvas=useRef<HTMLDivElement>(null);
  const expandedPane=useRef<typeof inspectorPane>(),stepPanel=useRef<HTMLDivElement>(null),stepScroll=useRef(0);
  const setupButton=useRef<HTMLElement>();
+ const providerOrigin=useRef<{button:HTMLElement;scrollTop:number}>();
+
  const restoreSetupFocus=()=>requestAnimationFrame(()=>setupButton.current?.focus({preventScroll:true}));
  useEffect(()=>{
   if(inspectorPane==='trigger')setRetainTrigger(true);
@@ -109,6 +111,18 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  const selectedNode=[...definition.steps,...definition.controls].find(node=>node.id===selected);
  const [insertionTarget,setInsertionTarget]=useState<GuidedInsertionTarget>({kind:'entry'}),[insertError,setInsertError]=useState('');
  const editorVisible=active&&inspectorActive&&inspectorPane==='step'&&!setup&&Boolean(selectedNode);
+ useLayoutEffect(()=>{
+  const origin=providerOrigin.current;
+  if(!editorVisible||!origin)return;
+  const frame=requestAnimationFrame(()=>{
+   if(!origin.button.getClientRects().length)return;
+   providerOrigin.current=undefined;
+   const scroll=stepPanel.current?.querySelector('[data-inspector-scroll]');
+   if(scroll)scroll.scrollTop=origin.scrollTop;
+   origin.button.focus({preventScroll:true});
+  });
+  return()=>cancelAnimationFrame(frame);
+ },[editorVisible]);
  const editorAuthority=useRef({visible:editorVisible,branchId,nodeId:selectedNode?.id});editorAuthority.current={visible:editorVisible,branchId,nodeId:selectedNode?.id};
  const openEditor=(id:string)=>{if(setupPending)return;if(setup&&id!==selected)setSetup(undefined);setSelected(id);onInspectorPane('step');setExpanded(false);setEditorReveal(value=>value+1)};
  const toggleExpanded=()=>{
@@ -141,7 +155,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
    if(!button?.getClientRects().length||button.closest('[aria-busy="true"]'))return;
    servedFirstStep.current=firstStepRequest;
    button.focus({preventScroll:true});
-   openAdd({kind:'entry'},button);
+   openAdd({kind:'entry'},button,undefined,'Add your first step before publishing');
    observer.disconnect();
   };
   const observer=new MutationObserver(focusFirstStep);
@@ -191,7 +205,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
    if(mounted.current&&owner.current.active)(origin==='outline'?outlineTrigger:triggerButton).current?.focus({preventScroll:true});
   });
  };
- const triggerControl=(ref:React.RefObject<HTMLButtonElement>)=><Tooltip describeChild title="Edit trigger settings"><Button ref={ref} color={triggerInvalid?'error':'inherit'} variant="outlined" startIcon={<PlayArrowOutlinedIcon/>} endIcon={<ExpandMoreIcon/>} onClick={()=>{triggerView.current=view;setExpanded(false);onInspectorPane('trigger')}} sx={{minHeight:44,maxWidth:'100%',bgcolor:'background.paper',borderRadius:'12px',whiteSpace:'normal',textAlign:'left','& .MuiButton-startIcon, & .MuiButton-endIcon':{flexShrink:0}}}>{workflowTriggerSummary(definition.trigger.kind,sourceConfig)}{triggerDirty?' · Draft':''}</Button></Tooltip>;
+ const triggerControl=(ref:React.RefObject<HTMLButtonElement>)=><Tooltip describeChild title="Edit trigger settings"><Button ref={ref} color={triggerInvalid?'error':'inherit'} variant="outlined" startIcon={<PlayArrowOutlinedIcon/>} endIcon={<ExpandMoreIcon/>} onClick={()=>{triggerView.current=view;setExpanded(false);onInspectorPane('trigger')}} sx={{minHeight:44,maxWidth:'100%',bgcolor:'background.paper',borderRadius:'12px',whiteSpace:'normal',textAlign:'left','& .MuiButton-startIcon, & .MuiButton-endIcon':{flexShrink:0}}}>{workflowTriggerSummary(definition.trigger.kind,sourceConfig)}{triggerDirty?' · Modified':''}</Button></Tooltip>;
  const focusViewSelector=useRef(false);
  const restoreViewFocus=useCallback((group:HTMLDivElement|null)=>{
   if(!group||!focusViewSelector.current)return;
@@ -262,7 +276,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
   </Box>}
   {inspectorTarget&&createPortal(<>
    {retainTrigger||inspectorPane==='trigger'?<Box hidden={!inspectorActive||inspectorPane!=='trigger'} sx={{height:'100%'}}>
-    <WorkflowInspectorPage title="Trigger settings" onBack={closeTrigger}>
+    <WorkflowInspectorPage title="Trigger settings" status={triggerDirty?'Modified · Publish to save':''} onBack={closeTrigger}>
   <Stack component="section" aria-label="How It Starts" spacing={1.5}>
    <FormControl>
     <FormLabel id={startsLabel}>How it starts</FormLabel>
@@ -275,9 +289,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
     </RadioGroup>
    </FormControl>
    {intake}
-   {triggerDirty&&<Typography fontWeight={600}>Draft · {workflowTriggerSummary(definition.trigger.kind,sourceConfig)}</Typography>}
    {definition.trigger.kind!=='manual'&&sourceConfig&&<BranchTriggerSource key={definition.trigger.kind} kind={definition.trigger.kind} config={sourceConfig} onChange={setSource} onInvalid={setTriggerInvalid}/>}
-   {triggerInvalid&&<Alert severity="error">Correct the trigger fields before reviewing publication.</Alert>}
    {source&&definition.trigger.kind!=='manual'&&<Box>
     <FormControlLabel control={<Switch checked={source.enabled} inputProps={{'aria-describedby':startsLabel+'-publish'}} onChange={(_,enabled)=>{if(definition.trigger.kind!=='manual')onBindings({...bindings,triggers:{...bindings.triggers,[definition.trigger.configRef]:{...source,enabled}}})}}/>} label="Allow automatic runs in this draft"/>
     <Typography id={startsLabel+'-publish'} variant="body2" color="text.secondary">Review changes shows whether automatic runs will be on or paused after publishing.</Typography>
@@ -290,7 +302,10 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
    </WorkflowInspectorPage>}
    {selectedNode&&<Box ref={stepPanel} hidden={!editorVisible} {...(!editorVisible?{inert:''}:{})} sx={{height:'100%'}}>
     <WorkflowInspectorPage title={selectedNode.kind==='condition'?'Condition':'Step Settings'} onBack={closeEditor} headerAction={<IconButton aria-label="Expand Workflow" onClick={toggleExpanded} sx={{width:44,height:44}}><OpenInFullIcon/></IconButton>}>
-     <NodeEditor active={editorVisible} key={selectedNode.id} onProviderSetup={onProviderSetup} onDraft={value=>{if(canEditInspector())owner.current.onDraft(value)}} validationRequest={active?validationRequest+issueFocus:0} retainedTemplates={retainedTemplates.current} branchId={branchId} onSetup={value=>{if(canEditInspector()){setupButton.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;setSetup(value)}}} validationIssue={chosenIssue?.nodeId===selectedNode.id?chosenIssue:validationIssues.find(issue=>issue.nodeId===selectedNode.id)} definition={definition} nodeId={selectedNode.id} onChange={value=>{if(canEditInspector())owner.current.onDefinition(value)}} onRemove={id=>{if(canEditInspector())removeSelected(id)}} bindings={bindings} onBindings={value=>{if(canEditInspector())owner.current.onBindings(value)}} contexts={contexts} agents={agents} engines={engines}/>
+     <NodeEditor active={editorVisible} key={selectedNode.id} onProviderSetup={onProviderSetup?button=>{
+      providerOrigin.current={button,scrollTop:stepPanel.current?.querySelector('[data-inspector-scroll]')?.scrollTop??0};
+      onProviderSetup();
+     }:undefined} onDraft={value=>{if(canEditInspector())owner.current.onDraft(value)}} validationRequest={active?validationRequest+issueFocus:0} retainedTemplates={retainedTemplates.current} branchId={branchId} onSetup={value=>{if(canEditInspector()){setupButton.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;setSetup(value)}}} validationIssue={chosenIssue?.nodeId===selectedNode.id?chosenIssue:validationIssues.find(issue=>issue.nodeId===selectedNode.id)} definition={definition} nodeId={selectedNode.id} onChange={value=>{if(canEditInspector())owner.current.onDefinition(value)}} onRemove={id=>{if(canEditInspector())removeSelected(id)}} bindings={bindings} onBindings={value=>{if(canEditInspector())owner.current.onBindings(value)}} contexts={contexts} agents={agents} engines={engines}/>
     </WorkflowInspectorPage>
    </Box>}
    {setup&&<Box hidden={!inspectorActive||inspectorPane!=='step'} sx={{height:'100%'}}><Suspense fallback={<Typography role="status">Loading Agent Setup…</Typography>}><WorkflowAgentSetup key={`${branchId}:${setup.nodeId}:${setup.kind}`} branchId={branchId} chatId={setup.chatId??chatId??''} request={setup} engines={engines} onComplete={finishSetup} onClose={()=>{setSetup(undefined);setSetupPending(false);restoreSetupFocus()}} onPendingChange={setSetupPending}/></Suspense></Box>}

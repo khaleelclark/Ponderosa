@@ -1,3 +1,4 @@
+import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import {createClientId} from "../clientId";
 import {LifecyclePanel} from './lifecycle/LifecyclePanel';
 import {AssistantSettings} from './AssistantSettings';
@@ -87,10 +88,12 @@ function SettingsHeader({
   profile = false,
   onReturn,
   returnLabel,
+  returnFirst,
 }: {
   profile?: boolean;
   onReturn?(): void;
   returnLabel?: string;
+  returnFirst?: boolean;
 }): JSX.Element {
   return (
     <Stack
@@ -106,6 +109,9 @@ function SettingsHeader({
         borderColor: "divider",
       }}
     >
+      {onReturn && returnFirst && <Box sx={{width:{xs:"100%",sm:"auto"}}}>
+        <Button startIcon={<ArrowBackIcon />} onClick={onReturn} sx={{minHeight:44}}>{returnLabel}</Button>
+      </Box>}
       <MobileNavigationButton />
       <Box sx={{ minWidth: 0, flex: 1, flexBasis: { xs: "calc(100% - 56px)", sm: 0 } }}>
         <IconTitle
@@ -119,7 +125,7 @@ function SettingsHeader({
             : "Workspace appearance, notifications, providers, and Agent defaults"}
         </Typography>
       </Box>
-      {onReturn ? <Button onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
+      {onReturn && !returnFirst ? <Button onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
       <PrimaryHeaderActionsOutlet showMobileUsageLabel />
     </Stack>
   );
@@ -905,6 +911,7 @@ export function WorkspaceSettingsView({
   activityWorkflows=false,
   onReturn,
   returnLabel,
+  returnFirst,
 }: {
   showHeader?:boolean;
   preferences: WorkspacePreferencesDto;
@@ -921,6 +928,7 @@ export function WorkspaceSettingsView({
   activityWorkflows?: boolean;
   onReturn?(): void;
   returnLabel?: string;
+  returnFirst?: boolean;
 }): JSX.Element {
   const queryClient = useQueryClient();
   const saveFeedback=useSettingsSaveFeedback();
@@ -1099,7 +1107,7 @@ export function WorkspaceSettingsView({
   };
   return (
     <Box className="ponderosa-scroll workspace-settings" sx={{ minHeight: 0, overflow: "auto", overscrollBehavior: "contain" }}>
-      {showHeader&&<SettingsHeader onReturn={onReturn} returnLabel={returnLabel} />}
+      {showHeader&&<SettingsHeader onReturn={onReturn} returnLabel={returnLabel} returnFirst={returnFirst} />}
       <Box sx={{ maxWidth: 920, width: "100%", mx: "auto", p: { xs: 2, md: 4 }, pb: "max(32px, env(safe-area-inset-bottom, 0px))" }}>
         {section === "profile" ? (
           <OperatorProfileSettingsSection

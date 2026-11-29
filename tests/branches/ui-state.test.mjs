@@ -1790,21 +1790,22 @@ test('shared permission Settings expose durable before/after audit records for b
  }
 });
 
-test('reusable expert job handling distinguishes legacy behavior, results and guidance delivery',async()=>{
+test('Agent step modes explain result, confirmed delivery and copy behavior',async()=>{
  const {AgentJobHandlingField}=await import('../../apps/web/src/components/branches/AgentStepFields.tsx');
- const render=value=>renderToStaticMarkup(React.createElement(AgentJobHandlingField,{value,onChange(){}}));
- const legacy=render(undefined);
- assert.match(legacy,/Existing Behavior · Steer Or Run/);assert.match(legacy,/Steer when busy; otherwise start work/);
- assert.match(render('queue'),/Queued jobs keep separate results/);
- assert.match(render('queue'),/schedules may combine triggers before the queue/);
- const steer=render('steer');assert.match(steer,/without a separate result/);
- const copy=render('copy');assert.match(copy,/Make A Temporary Agent Copy/);assert.match(copy,/fresh workspace and separate result/);assert.match(copy,/without source working-folder files/);
+ const render=(value,instructionsUnavailable)=>renderToStaticMarkup(React.createElement(AgentJobHandlingField,{value,instructionsUnavailable,onChange(){}}));
+ assert.match(render(),/value="task"[^>]*checked|checked=""[^>]*value="task"/);
+ assert.match(render('queue'),/Let the Agent finish its current work/);
+ assert.match(render('steer'),/continues once they’re received/);
+ assert.match(render('copy'),/Working-folder files stay with the original/);
+ const blocked=render('task','A following step uses this step’s result.');
+ assert.match(blocked,/disabled=""[^>]*value="steer"|value="steer"[^>]*disabled=""/);
+ assert.match(blocked,/A following step uses this step’s result/);
 });
-test('new expert jobs queue explicitly while editing legacy and switching targets preserves intended semantics',async()=>{
+test('new Agent jobs use tracked tasks and preserve saved modes on persistent rebinding',async()=>{
  const {newDefinition,addNode,changeAgentTarget,changeAgentJobHandling}=await import('../../apps/web/src/components/branches/model.ts');
  const created=addNode(newDefinition(),'agent').definition;
- assert.equal(created.steps[0].jobHandling,'queue');
- const mapped=addNode(newDefinition(),'for_each').definition;assert.equal(mapped.steps[0].jobHandling,'queue');
+ assert.equal(created.steps[0].jobHandling,undefined);
+ const mapped=addNode(newDefinition(),'for_each').definition;assert.equal(mapped.steps[0].jobHandling,undefined);
  const legacy=structuredClone(created);delete legacy.steps[0].jobHandling;
  const node=legacy.steps[0],before=structuredClone(legacy);
  const rebound=changeAgentTarget(legacy,node,{kind:'persistent_agent',ref:'another'});
@@ -1812,13 +1813,14 @@ test('new expert jobs queue explicitly while editing legacy and switching target
  for(const mode of ['queue','steer','copy']){
   const changed=changeAgentJobHandling(legacy,node,mode);
   assert.equal(changed.steps[0].jobHandling,mode);assert.deepEqual(changed.steps[0].target,node.target);
+  assert.equal(Object.hasOwn(changeAgentJobHandling(changed,changed.steps[0],'task').steps[0],'jobHandling'),false);
   assert.deepEqual(changed.edges,legacy.edges);assert.deepEqual(changed.policy,legacy.policy);
   assert.equal(changeAgentTarget(changed,changed.steps[0],{kind:'persistent_agent',ref:'another'}).steps[0].jobHandling,mode);
   for(const target of [{kind:'persistent_organization',ref:'team'},{kind:'ephemeral_agent',templateRef:'temporary'}]){
    const other=changeAgentTarget(changed,changed.steps[0],target);
    assert.equal(Object.hasOwn(other.steps[0],'jobHandling'),false);
    assert.equal(changeAgentJobHandling(other,other.steps[0],'copy'),other);
-   assert.equal(changeAgentTarget(other,other.steps[0],node.target).steps[0].jobHandling,'queue');
+   assert.equal(changeAgentTarget(other,other.steps[0],node.target).steps[0].jobHandling,undefined);
   }
  }
  assert.deepEqual(legacy,before,'editing helpers preserve the saved definition');
@@ -1832,7 +1834,7 @@ test('steering exposes no result selector and preserves existing dependent edges
  const snapshot=structuredClone(second.edges),changed=changeAgentJobHandling(second,second.steps[0],'steer');
  assert.deepEqual(changed.edges,snapshot,'choosing guidance cannot silently discard authored downstream work');
  const render=(input,noResult)=>renderToStaticMarkup(React.createElement(StepInputField,{input,noResult,onChange(){}}));
- assert.match(render(undefined,true),/Unavailable — Steering Has No Output/);
+ assert.match(render(undefined,true),/Unavailable — No Agent Result/);
  assert.match(render(undefined,true),/aria-invalid="true"/);
  assert.match(render({kind:'literal',text:'Independent input'},true),/aria-invalid="false"/);
  assert.match(render(undefined,false),/This Step’s Output/);
