@@ -1,4 +1,4 @@
-import {useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {useLayoutEffect,useRef,useState,type MutableRefObject,type ReactNode} from 'react';
 import {Box} from '@mui/material';
 import FocusTrap from '@mui/material/Unstable_TrapFocus';
 
@@ -8,8 +8,8 @@ const canvasWidth=380;
 const dividerWidth=12;
 const limitWidth=(width:number,max:number)=>Math.min(max,Math.max(minimumWidth,Math.round(width)));
 
-export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,children,content}:{
- open:boolean;pane?:string;mobile?:boolean;fallbackFocus():HTMLElement|null;children:ReactNode;content:ReactNode;
+export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,restoredFocus,children,content}:{
+ open:boolean;pane?:string;mobile?:boolean;fallbackFocus():HTMLElement|null;restoredFocus:MutableRefObject<HTMLElement|undefined>;children:ReactNode;content:ReactNode;
 }):JSX.Element {
  const root=useRef<HTMLDivElement>(null),panel=useRef<HTMLDivElement>(null),previous=useRef<HTMLElement>(),wasOpen=useRef(false);
  const drag=useRef<{start:number;width:number}>();
@@ -22,11 +22,14 @@ export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,children
  useLayoutEffect(()=>{
   const node=root.current;if(!node)return;
   const observer=new ResizeObserver(([entry])=>{if(entry)setWorkspaceWidth(Math.floor(entry.contentRect.width))});
-  const track=(event:FocusEvent)=>{if(!wasOpen.current&&event.target instanceof HTMLElement&&!panel.current?.contains(event.target))previous.current=event.target};
+  const track=(event:FocusEvent)=>{
+   restoredFocus.current=undefined;
+   if(!wasOpen.current&&event.target instanceof HTMLElement&&!panel.current?.contains(event.target))previous.current=event.target;
+  };
   document.addEventListener('focusin',track);
   observer.observe(node);return()=>{observer.disconnect();document.removeEventListener('focusin',track)};
 
- },[]);
+ },[restoredFocus]);
  useLayoutEffect(()=>{
   if(open&&!wasOpen.current&&document.activeElement instanceof HTMLElement&&document.activeElement!==document.body&&!panel.current?.contains(document.activeElement))previous.current=document.activeElement;
   if(!open&&wasOpen.current){
@@ -35,7 +38,9 @@ export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,children
     if(wasOpen.current)return;
     const active=document.activeElement;
     if(active!==document.body&&!panel.current?.contains(active))return;
-    (target?.isConnected&&target.getClientRects().length?target:fallbackFocus())?.focus({preventScroll:true});
+    const destination=target?.isConnected&&target.getClientRects().length?target:fallbackFocus();
+    destination?.focus({preventScroll:true});
+    if(destination&&destination===document.activeElement)restoredFocus.current=destination;
    });
   }
   wasOpen.current=open;

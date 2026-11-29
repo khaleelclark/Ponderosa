@@ -46,6 +46,35 @@ try{
   const button=(name,owner=page)=>owner.getByRole('button',{name,exact:true});
   const inspector=page.getByRole(mobile?'dialog':'region',{name:'Workflow inspector',exact:true});
   const back=button('Back to workflow',inspector);
+  const publish=button('Publish workflow',inspector);
+  const settingsTab=page.getByRole('tab',{name:'Settings',exact:true});
+  async function publishWithDelayedReadback(path,{previousVersion,moveFocus=false,ready}){
+   const versionReadback=new RegExp(path+'/versions/'+(previousVersion?'(?!'+previousVersion+'$)':'')+'[^/]+$');
+   const readbackGate=Promise.withResolvers();
+   await page.route(versionReadback,async route=>{
+    await readbackGate.promise;
+    await route.continue();
+   });
+   try{
+    const reading=page.waitForRequest(versionReadback);
+    await click(publish);
+    await reading;
+    await inspector.waitFor({state:'hidden'});
+    if(moveFocus){
+     await settingsTab.focus();
+     assert.equal(await settingsTab.evaluate(node=>node===document.activeElement),true);
+    }
+    readbackGate.resolve();
+    await ready();
+    if(moveFocus){
+     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+     assert.equal(await settingsTab.evaluate(node=>node===document.activeElement),true);
+    }
+   }finally{
+    readbackGate.resolve();
+    await page.unroute(versionReadback);
+   }
+  }
   const branchId=()=>new URL(page.url()).searchParams.get('branch');
   const runId=()=>new URL(page.url()).searchParams.get('execution');
   const steps=[];
@@ -205,11 +234,11 @@ try{
    await click(back);
    await click(button('Publish to run'));
    await inspector.getByText('Publishing makes this workflow ready to run. It starts only when you choose Run once.',{exact:true}).waitFor();
-   await click(button('Publish workflow',inspector));
+   const manualPath=`/api/branches/${blankId}`;
+   await click(publish);
    await inspector.waitFor({state:'hidden'});
    await page.waitForFunction(()=>document.activeElement?.textContent==='Run once');
    assert.equal(await button('Run once').isEnabled(),true);
-   const manualPath=`/api/branches/${blankId}`;
    const firstVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.deepEqual(f.ok(await f.api('GET',manualPath+'/executions')),[]);
    await click(button('Run once'));
@@ -271,14 +300,14 @@ try{
    assert.equal(await prompt.inputValue(),draftPrompt);
    await click(back);
    await click(reviewPublish);
-   const publish=button('Publish workflow',inspector);
    await page.route('**/api/branches/deploy',route=>route.fulfill({status:409,json:{error:'Fixture refused publication'}}),{times:1});
    await click(publish);
    await inspector.getByRole('alert').getByText('Fixture refused publication',{exact:true}).waitFor();
    assert.equal(f.ok(await f.api('GET',manualPath)).versionId,firstVersion);
-   await click(publish);
-   await inspector.waitFor({state:'hidden'});
-   await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
+   await publishWithDelayedReadback(manualPath,{previousVersion:firstVersion,ready:async()=>{
+    await reviewPublish.waitFor({state:'hidden'});
+    await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
+   }});
    const secondVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.notEqual(secondVersion,firstVersion);
    await click(button('Run once'));
@@ -288,35 +317,13 @@ try{
    assert.equal(f.ok(await f.api('GET',`/api/branch-executions/${runId()}`)).execution.versionId,secondVersion);
    steps.push('Dirty draft stays editable while Run uses published prompt, then successful publication restores focus and uses the edited prompt');
 
-   if(!mobile){
-    await click(page.getByRole('tab',{name:'Workflow',exact:true}));
-    await click(approval);
-    await prompt.fill('Publish while focus moves elsewhere.');
-    await click(back);
-    await click(reviewPublish);
-    const versionReadback=new RegExp(manualPath+'/versions/(?!'+secondVersion+'$)[^/]+$');
-    const readbackGate=Promise.withResolvers();
-    await page.route(versionReadback,async route=>{
-     await readbackGate.promise;
-     await route.continue();
-    });
-    try{
-     const reading=page.waitForRequest(versionReadback);
-     await click(publish);
-     await reading;
-     await inspector.waitFor({state:'hidden'});
-     const settingsTab=page.getByRole('tab',{name:'Settings',exact:true});
-     await settingsTab.focus();
-     readbackGate.resolve();
-     await reviewPublish.waitFor({state:'hidden'});
-     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-     assert.equal(await settingsTab.evaluate(node=>node===document.activeElement),true);
-    }finally{
-     readbackGate.resolve();
-     await page.unroute(versionReadback);
-    }
-    steps.push('Publication readback preserves focus moved to Settings');
-   }
+   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   await click(approval);
+   await prompt.fill('Publish while focus moves elsewhere.');
+   await click(back);
+   await click(reviewPublish);
+   await publishWithDelayedReadback(manualPath,{previousVersion:secondVersion,moveFocus:true,ready:()=>reviewPublish.waitFor({state:'hidden'})});
+   steps.push('Republication readback preserves focus moved to Settings');
 
    const file=(name,content)=>({name,mimeType:'application/json',buffer:Buffer.from(content)});
    const choose=async(control,value)=>{
@@ -383,6 +390,14 @@ try{
    await click(button('Create',creation));
    await page.getByRole('heading',{name:'Untitled Workflow',exact:true}).waitFor();
    steps.push('Home form creates the default name');
+   await click(button('Add your first step'));
+   await click(page.getByRole('menuitem',{name:'Approval',exact:true}));
+   await prompt.fill('Keep focus in Settings on first publish.');
+   await click(back);
+   await click(button('Publish to run'));
+   await publishWithDelayedReadback(`/api/branches/${branchId()}`,{moveFocus:true,ready:()=>button('Run once').waitFor()});
+   steps.push('First publication readback preserves focus moved to Settings');
+
 
    assert.deepEqual(dialogs,[]);
    assert.deepEqual(errors,[]);

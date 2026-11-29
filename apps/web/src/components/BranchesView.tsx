@@ -149,6 +149,8 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  const [sidebarPresentation,setSidebarPresentation]=useState(()=>{try{return restoreWorkspaceSidebarState(localStorage.getItem(BRANCHES_SIDEBAR_STORAGE_KEY))}catch{return restoreWorkspaceSidebarState(null)}});
  const feedback=useRef<HTMLDivElement>(null);
  const [runOpen,setRunOpen]=useState(false),[runVersion,setRunVersion]=useState<string>(),runButton=useRef<HTMLButtonElement>(null);
+ const restoredInspectorFocus=useRef<HTMLElement>();
+ const publicationFocus=useRef<{route:BranchRoute;versionId:BranchDto['versionId'];first:boolean}>();
  const [firstStepRequest,setFirstStepRequest]=useState({selection:0,count:0}),[providerReturn,setProviderReturn]=useState<string>();
  const [importProblem,setImportProblem]=useState<{name:string;message:string;update:boolean;owner:BranchRoute}>(),importAttempt=useRef(0);
  const [rerunVersion,setRerunVersion]=useState<string>();
@@ -307,15 +309,14 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
   const leaving=workflowLeave.current?.attempt===attempt?workflowLeave.current:undefined;let synchronized=false;
   const publicationRoute=routeOwner.current;
   const owned=publicationRoute.branchId===branch.id&&!publicationRoute.global;
-  if(owned)setPreview(undefined);
+  if(owned){
+   restoredInspectorFocus.current=undefined;
+   setPreview(undefined);
+  }
   const readback=owned&&attempt.draftRevision===draftRevision.current&&!pendingAdvanced.current?select(branch,true,attempt.draftRevision,true):undefined;
   client.setQueryData<BranchDto>(['branch',branch.id],branch);
   if(owned){if(readback){synchronized=await readback;if(synchronized){
-    if(!leaving)requestAnimationFrame(()=>{
-     if(routeOwner.current!==publicationRoute)return;
-     if(!attempt.input.expectedVersionId)runButton.current?.focus({preventScroll:true});
-     else if(document.activeElement===document.body)document.getElementById('branch-workflow-tab')?.focus({preventScroll:true});
-    });
+    if(!leaving)publicationFocus.current={route:publicationRoute,versionId:branch.versionId,first:!attempt.input.expectedVersionId};
     if(attempt.input.expectedVersionId||leaving)notify({message:'Workflow Saved',key:`workflow-save:${branch.id}`});
    }}else setDeployedUpdate({branch,reason:'dirty'})}
   if(leaving)finishWorkflowLeave(synchronized,leaving);
@@ -606,6 +607,18 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  const variablesSettingsRoute={...route,tab:'settings',settingsSection:'variables'} as const;
  const localInspector=ownedInspector&&editorAvailable&&!externalPane&&Boolean(inspectorPane&&tab==='workflow');
  const activePane=ownedInspector?(externalPane??(localInspector?inspectorPane:undefined)):undefined;
+ useEffect(()=>{
+  const intent=publicationFocus.current;
+  if(!deploy.isSuccess||!intent)return;
+  publicationFocus.current=undefined;
+  if(activePane||intent.route!==route||intent.versionId!==draft.expectedVersionId||draftRevision.current!==savedDraft.current)return;
+  // After readback commits, promote the inspector's automatic return on first publish.
+  const focused=document.activeElement;
+  if(focused!==document.body&&(!intent.first||focused!==restoredInspectorFocus.current))return;
+  const workflowTab=document.getElementById('branch-workflow-tab');
+  const target=intent.first&&runButton.current&&!runButton.current.disabled?runButton.current:workflowTab;
+  target?.focus({preventScroll:true});
+ },[deploy.isSuccess,activePane,route,draft.expectedVersionId]);
  const draftTrigger=draft.definition.trigger;
  const liveOverlap=scheduleOverlapSummary(trigger.data?.sourceConfig);
  const draftOverlap=draftTrigger.kind==='schedule'?scheduleOverlapSummary(draft.bindings.triggers?.[draftTrigger.configRef]?.sourceConfig):undefined;
@@ -718,7 +731,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
    <WorkspaceQueryError initial={failedOpening} read={{owner:`workflow:${workflowReadOwner}`,resource:"Workflow",error:workflowReadError&&workflowReadError.owner===workflowReadOwner?workflowReadError.error:undefined,hasData:Boolean(route.branchId&&draft.branchId===route.branchId),success:Boolean(route.branchId&&draft.branchId===route.branchId&&!workflowReadError),retry:()=>{if(failedOpening){setOpeningLink(true);setOpeningAttempt(value=>value+1);return;}return reloadWorkflow(route.branchId!)}}}/>
 
 
-   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)}
+   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)}
     content={<><Box ref={setInspectorTarget} hidden={!localInspector} sx={{height:'100%',minHeight:0}}/><Box ref={setDeletionTarget} hidden={externalPane!=='delete'} sx={{height:'100%',minHeight:0}}/>{externalPane&&<Box key={externalPane} sx={{height:'100%',minHeight:0}}>{inspectorContent}</Box>}</>}>
    {route.global&&(preferences.data?<LazyBranchGlobalSettings view={route.global} preferences={preferences.data} engines={engines.data??[]} colorMode={colorMode} onToggleColorMode={onToggleColorMode} onClose={()=>navigate({...route,global:undefined})} returnLabel={providerReturn===draft.branchId&&draft.branchId?'Back to step settings':'Back to Workflows'}/>:preferences.error?<WorkspaceQueryError initial read={workspaceRead("workspace","Preferences",preferences,false)}/>:<Typography role="status">Loading settings…</Typography>)}
    {(!route.global||Boolean(providerReturn&&providerReturn===draft.branchId))&&<Stack hidden={Boolean(route.global)} spacing={home||tab==='workflow'||tab==='executions'?0:{xs:1.5,md:2}} sx={{display:route.global?'none':undefined,p:home||tab==='workflow'||tab==='executions'?0:tab==='chats'?1:{xs:1.5,sm:2,md:3},flex:1,minWidth:0,minHeight:0,overflowY:home||tab==='workflow'||tab==='chats'||tab==='executions'?'hidden':'auto',overflowX:'hidden'}}>
