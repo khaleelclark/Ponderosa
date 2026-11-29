@@ -1,4 +1,4 @@
-import {MIN_SCHEDULE_INTERVAL_MS,nextIntervalTime} from "@ponderosa/core";
+import {nextIntervalTime} from "@ponderosa/core";
 import {useId,useState} from 'react';
 import {Button,FormControl,FormControlLabel,FormLabel,InputLabel,Select,MenuItem,Radio,RadioGroup,Stack,TextField,Typography} from '@mui/material';
 import type {TriggerScheduleConfig,TriggerScheduleWhenRunning,TriggerSourceConfig,TriggerSourceKind} from '@ponderosa/core';
@@ -13,8 +13,9 @@ export function intervalSourceConfig(everyMs: number, original?: { startsAt: str
   return { scheduleKind: "interval", everyMs, startsAt: original?.startsAt ?? new Date().toISOString() };
 }
 
-export type IntervalUnit = "minutes" | "hours" | "days" | "weeks";
+export type IntervalUnit = "seconds" | "minutes" | "hours" | "days" | "weeks";
 export const INTERVAL_UNIT_MS: Record<IntervalUnit, number> = {
+  seconds: 1_000,
   minutes: 60_000,
   hours: 3_600_000,
   days: 86_400_000,
@@ -22,7 +23,7 @@ export const INTERVAL_UNIT_MS: Record<IntervalUnit, number> = {
 };
 
 export function intervalParts(everyMs: number): { value: string; unit: IntervalUnit } {
-  for (const unit of ["weeks", "days", "hours"] as const) {
+  for (const unit of ["weeks", "days", "hours", "minutes", "seconds"] as const) {
     const value = everyMs / INTERVAL_UNIT_MS[unit];
     if (Number.isInteger(value)) return { value: String(value), unit };
   }
@@ -61,9 +62,10 @@ export function useTriggerSourceDraft(initial?:TriggerSourceConfig){
   const [quietSeconds, setQuietSeconds] = useState(String((files?.quietMs??1000)/1000));
   const [maxWindowSeconds, setMaxWindowSeconds] = useState(String((files?.maxWindowMs??10000)/1000));
   const filesystemErrors=filesystemWindowErrors(quietSeconds,maxWindowSeconds);
-  const intervalMs=Number(intervalValue)*INTERVAL_UNIT_MS[intervalUnit];
+  const interval=Number(intervalValue),intervalMs=interval*INTERVAL_UNIT_MS[intervalUnit];
   let intervalError: string | undefined;
-  if(!intervalValue.trim()||intervalMs<MIN_SCHEDULE_INTERVAL_MS)intervalError="Choose an interval of at least 1 minute.";
+  if(intervalUnit==='seconds'&&(!Number.isInteger(interval)||interval<1))intervalError="Enter a positive whole number of seconds.";
+  else if(intervalUnit!=='seconds'&&intervalMs<INTERVAL_UNIT_MS.minutes)intervalError="Choose an interval of at least 1 minute.";
   else try{
    const now=Date.now(),startsAt=schedule?.scheduleKind==='interval'?new Date(schedule.startsAt).getTime():now;
    nextIntervalTime(Math.round(intervalMs),startsAt,now);
@@ -103,8 +105,8 @@ export function TriggerSourceFields({sourceKind,draft}:{sourceKind:TriggerSource
           </RadioGroup>
         </FormControl>}
         {scheduleKind === "interval" ? <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
-          <TextField fullWidth label="Every" type="number" value={intervalValue} onChange={(event) => setIntervalValue(event.target.value)} inputProps={{ min: 1, step: 1 }} error={intervalInvalid} helperText={intervalError??"At least 1 minute"} />
-          <FormControl fullWidth><InputLabel id="trigger-interval-unit-label">Unit</InputLabel><Select labelId="trigger-interval-unit-label" label="Unit" value={intervalUnit} onChange={(event) => setIntervalUnit(event.target.value as IntervalUnit)}><MenuItem value="minutes">Minutes</MenuItem><MenuItem value="hours">Hours</MenuItem><MenuItem value="days">Days</MenuItem><MenuItem value="weeks">Weeks</MenuItem></Select></FormControl>
+          <TextField fullWidth label="Every" type="number" value={intervalValue} onChange={(event) => setIntervalValue(event.target.value)} inputProps={{ min: 1, step: 1 }} error={intervalInvalid} helperText={intervalError??(intervalUnit==='seconds'?"Whole seconds":"At least 1 minute")} />
+          <FormControl fullWidth><InputLabel id="trigger-interval-unit-label">Unit</InputLabel><Select labelId="trigger-interval-unit-label" label="Unit" value={intervalUnit} onChange={(event) => setIntervalUnit(event.target.value as IntervalUnit)}><MenuItem value="seconds">Seconds</MenuItem><MenuItem value="minutes">Minutes</MenuItem><MenuItem value="hours">Hours</MenuItem><MenuItem value="days">Days</MenuItem><MenuItem value="weeks">Weeks</MenuItem></Select></FormControl>
         </Stack> : null}
         {scheduleKind === "cron" ? <><TextField label="Cron Expression" value={cronExpression} onChange={(event) => setCronExpression(event.target.value)} error={Boolean(cronFormatError)} helperText={cronFormatError ?? "Five fields; minimum frequency is once per minute."} /><TextField label="IANA Timezone" value={timezone} onChange={(event) => setTimezone(event.target.value)} error={Boolean(timezoneError)} helperText={timezoneError} /></> : null}
         {scheduleKind !== "once" && <FormControl>

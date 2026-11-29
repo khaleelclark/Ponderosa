@@ -133,3 +133,72 @@ for(const engine of ['codex','claude'])test(`scheduled updates use the existing 
  }
  passed=true;
 });
+
+for(const whenRunning of ['queue_all','run_latest','update_current'])test(`auto-enabled two-second schedule dispatches with ${whenRunning} while a Run is active`,{timeout:30000},async t=>{
+ let store,passed=false;
+ const f=await serverFixture({storeFactory:dir=>(store=new AgentStore(dir))});
+ t.after(async()=>{await f.dispose(passed)});
+ const owner=f.ok(await f.api('POST','/api/branches',{name:'Seconds cadence',idempotencyKey:randomUUID()}));
+ const path=`/api/branches/${owner.id}`,read=async()=>f.ok(await f.api('GET',path+'/trigger'));
+ const chat=f.ok(await f.api('POST',path+'/chats',{label:'Timer team',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
+ const agent=f.ok(await f.api('POST',`/api/branches/engine/projects/${chat.projectId}/agents`,
+  {title:'Timer worker',engine:'codex',conversationId:chat.id,idempotencyKey:randomUUID()}));
+ f.plans.set(agent.id,[{hold:true,output:false}]);
+ const everyMs=2000,startsAt=new Date(Date.now()+3000).toISOString(),config={scheduleKind:'interval',everyMs,startsAt,whenRunning};
+ const definition={schema:'ponderosa.branch.v1',name:owner.name,trigger:{kind:'schedule',configRef:'source'},entry:'work',
+  steps:[{id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Review this check'}],
+  controls:[],edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
+ const deployment=sourceConfig=>({branchId:owner.id,expectedVersionId:'',chatId:'',idempotencyKey:randomUUID(),definition,
+  bindings:{agents:{worker:agent.id},directories:{},triggers:{source:{enabled:false,sourceConfig}}}});
+ if(whenRunning==='queue_all'){
+  const invalid=deployment({...config,everyMs:1500});
+  for(const route of ['preview','deploy']){
+   const rejected=await f.api('POST',`/api/branches/${route}`,invalid);
+   assert.equal(rejected.status,400);assert.match(rejected.body.error,/positive whole seconds/);
+  }
+ }
+ const input=deployment(config),preview=f.ok(await f.api('POST','/api/branches/preview',input));
+ assert.deepEqual(preview.triggerChange.after.sourceConfig,config);
+ const branch=f.ok(await f.api('POST','/api/branches/deploy',input)),paused=await read();
+ assert.deepEqual(paused.sourceConfig,config);assert.equal(paused.enabled,false);
+ assert.equal(f.ok(await f.api('PUT',path+'/availability',{enabled:true})).enabled,true);
+ const live=f.ok(await f.api('PATCH',path+'/trigger',{enabled:true,reviewedTrigger:paused}));
+ const triggers=new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite)).triggers;
+ const occurrences=()=>triggers.listTriggerOccurrences(branch.triggerId);
+ const runs=()=>store.sqlite.prepare('SELECT id,admission_source FROM branch_executions WHERE branch_id=? ORDER BY rowid').all(branch.id);
+ const original=await until(()=>store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running' AND prompt_injection_state='injected'").get(agent.id),'automatic provider Run');
+ const originalExecution=runs()[0];
+ assert.equal(originalExecution.admission_source,'automatic');
+ await until(()=>occurrences().length>=3,'three automatic schedule checks');
+ const checks=occurrences().sort((a,b)=>a.payload.scheduledTimes[0].localeCompare(b.payload.scheduledTimes[0]));
+ assert.deepEqual(checks.map(o=>Date.parse(o.payload.scheduledTimes[0])),
+  checks.map((_,i)=>Date.parse(live.nextFireAt)+i*everyMs));
+ assert.equal(Date.parse((await read()).nextFireAt)%everyMs,Date.parse(startsAt)%everyMs);
+ if(whenRunning==='queue_all'){
+  assert.ok(checks.every(o=>o.state==='activated'&&o.branchExecutionId));
+  assert.equal(new Set(checks.map(o=>o.branchExecutionId)).size,checks.length);
+ }else if(whenRunning==='run_latest'){
+  assert.deepEqual(runs(),[originalExecution]);assert.equal(f.steers.length,0);
+  const pending=checks.filter(o=>o.state==='pending');
+  assert.equal(pending.length,1);assert.equal(pending[0].schedule.eventCount,checks.length-1);
+  const session=f.sessions.get(agent.id);
+  const result=await session.tool('ponderosa_update_request',{text:'Completed the automatic check'});
+  assert.equal(result.success,true,result.text);session.finish();
+  await until(()=>runs().length>=2,'latest scheduled Run activates after the current result');
+ }else{
+  await until(()=>occurrences().some(o=>o.schedule?.delivery==='updated'),'existing provider Run accepts a schedule update');
+  assert.deepEqual(runs(),[originalExecution]);
+  assert.ok(f.steers.some(steer=>steer.agentId===agent.id));
+  assert.equal(store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running'").get(agent.id)?.id,original.id);
+ }
+ const wrongReview=await f.api('PATCH',path+'/trigger',{enabled:false,reviewedTrigger:{...live,sourceConfig:{...config,everyMs:3000}}});
+ assert.equal(wrongReview.status,409);
+ const stopped=f.ok(await f.api('PATCH',path+'/trigger',{enabled:false,reviewedTrigger:live}));
+ assert.equal(stopped.enabled,false,'Clock progress does not invalidate a reviewed Pause');
+ assert.notEqual(stopped.lastFiredAt,live.lastFiredAt);
+ const manual=f.ok(await f.api('POST',path+'/executions',{occurrenceKey:randomUUID(),input:'Run once independently'}));
+ assert.equal(manual.admissionSource,'manual');assert.equal(manual.input,'Run once independently');
+ assert.ok(!occurrences().some(o=>o.branchExecutionId===manual.id));
+ assert.deepEqual(await read(),stopped,'Run once leaves the automatic schedule untouched');
+ passed=true;
+});

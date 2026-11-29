@@ -128,7 +128,8 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const configure=(enabled:boolean)=>act(()=>requestJson('/api/branches/assistant',{method:'POST',body:JSON.stringify({enabled})}));
  useEffect(()=>{if(assistant&&status.data&&!status.data.initialized)void act(()=>requestJson('/api/branches/assistant',{method:'POST',body:JSON.stringify({initialize:true})}),'',undefined,'initialize',false);},[assistant,status.data?.initialized]);
  const scheduleSource=settings?scheduleBase:app;
- const editableInterval=scheduleSource?.triggerKind==='manual'||scheduleSource?.schedule?.scheduleKind==='interval';
+ const shortInterval=scheduleSource?.schedule?.scheduleKind==='interval'&&scheduleSource.schedule.everyMs<60_000?scheduleSource.schedule.everyMs/1000:undefined;
+ const editableInterval=scheduleSource?.triggerKind==='manual'||scheduleSource?.schedule?.scheduleKind==='interval'&&shortInterval===undefined;
  const intervalChanged=Boolean(editableInterval&&scheduleSource&&Number(minutes)!==(scheduleSource.everyMs??600000)/60000);
  const interval=Number(minutes);let intervalError:string|undefined;
  if(editableInterval){
@@ -205,7 +206,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
      <Box component="section" aria-label="Automatic Checks"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Automatic Checks</Typography>
      {assistant&&<Typography variant="body2" color="text.secondary">Automatic checks inspect permitted project status at the chosen interval.</Typography>}
      <FormControlLabel control={<Switch disabled={busy} checked={automatic} onChange={(_,value)=>{setSaved('');setAutomatic(value);}}/>} label="Run Automatically"/>
-     {editableInterval?<TextField disabled={busy} label="Check Every (Minutes)" type="number" value={minutes} onChange={event=>{setSaved('');setMinutes(event.target.value);}} error={!validInterval} helperText={intervalError} inputProps={{min:1,step:'any'}}/>:<Typography>{scheduleSource?.schedule?.scheduleKind==='cron'?`Cron schedule: ${scheduleSource?.schedule.expression} (${scheduleSource?.schedule.timezone})`:scheduleSource?.schedule?.scheduleKind==='once'?`Once at ${scheduleSource?.schedule.at}`:scheduleSource?.triggerKind==='filesystem'?'When files change':'When a webhook event arrives'}</Typography>}
+     {editableInterval?<TextField disabled={busy} label="Check Every (Minutes)" type="number" value={minutes} onChange={event=>{setSaved('');setMinutes(event.target.value);}} error={!validInterval} helperText={intervalError} inputProps={{min:1,step:'any'}}/>:<Typography>{shortInterval!==undefined?`Every ${shortInterval} ${shortInterval===1?'second':'seconds'}`:scheduleSource?.schedule?.scheduleKind==='cron'?`Cron schedule: ${scheduleSource?.schedule.expression} (${scheduleSource?.schedule.timezone})`:scheduleSource?.schedule?.scheduleKind==='once'?`Once at ${scheduleSource?.schedule.at}`:scheduleSource?.triggerKind==='filesystem'?'When files change':'When a webhook event arrives'}</Typography>}
      <Button disabled={busy||!validInterval||!scheduleChanged} onClick={saveSchedule}>Save Schedule</Button></Stack></Box>
      {!assistant&&<Button href={`/branches?branch=${encodeURIComponent(app.branchId)}&tab=workflow`}>More Options</Button>}
      {settingsStale&&<Box><Typography variant="body2">Reload replaces only the Name, Model and Automatic Checks edits in this dialog; message drafts and attachments are kept.</Typography><Button disabled={busy} onClick={()=>void retryRefresh(true)}>Reload Saved Settings</Button></Box>}

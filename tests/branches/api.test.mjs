@@ -455,7 +455,7 @@ test('Output saves a 730-day interval through the public API and refuses unsafe 
   const trigger=branches.trigger(saved.branchId);assert.equal(trigger.sourceConfig.everyMs,everyMs);assert.equal(trigger.nextFireAt,trigger.sourceConfig.startsAt);
   assert.ok(Date.parse(trigger.nextFireAt)>=started+everyMs&&Date.parse(trigger.nextFireAt)<=Date.now()+everyMs);
   assert.deepEqual((await read()).schedule,saved.schedule);assert.equal(branches.triggers.listTriggerOccurrences(trigger.id).length,0);
-  for(const [invalid,reason] of [[60000.5,/Invalid schedule settings/],[Number.MAX_SAFE_INTEGER+1,/Invalid schedule settings/],[Number.MAX_SAFE_INTEGER,/outside the supported range/]]){
+  for(const [invalid,reason] of [[1000,/at least 1 minute/],[60000.5,/Invalid schedule settings/],[Number.MAX_SAFE_INTEGER+1,/Invalid schedule settings/],[Number.MAX_SAFE_INTEGER,/outside the supported range/]]){
    const response=await f.api('PUT',url+'/schedule',{expectedVersionId:saved.versionId,expectedSettingsRevision:saved.settingsRevision,automatic:true,everyMs:invalid});
    assert.equal(response.status,409);assert.match(response.body.error,reason);
    const retained=await read();assert.equal(retained.versionId,saved.versionId);assert.equal(retained.settingsRevision,saved.settingsRevision);assert.deepEqual(retained.schedule,saved.schedule);

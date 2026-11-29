@@ -248,6 +248,7 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       // In particular, disabling a past one-time schedule must not revalidate its date.
       store.sqlite.transaction(()=>{
         if(changeCadence){
+          if(everyMs!<60_000)throw new Error('Interval must be at least 1 minute.');
           const now=Date.now(),startsAt=new Date(nextIntervalTime(everyMs!,now,now)).toISOString();
           const whenRunning=schedule&&'scheduleKind'in schedule&&schedule.scheduleKind!=='once'?schedule.whenRunning:'update_current';
           const config={scheduleKind:'interval' as const,everyMs:everyMs!,startsAt,...(whenRunning?{whenRunning}:{})};
@@ -517,7 +518,16 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       if(typeof body.enabled!=='boolean'||!body.reviewedTrigger)throw new Error('An enabled switch and reviewed trigger snapshot are required');
       assertEditable(request.params.id);
       const current=branches.trigger(request.params.id);if(!current)return reply.code(404).send({error:'Trigger not found'});
-      if(stableJson(current)!==stableJson(body.reviewedTrigger))return reply.code(409).send({error:'Branch trigger changed; refresh before editing intake'});
+      const reviewed=validatedObject(body.reviewedTrigger,'Reviewed Branch trigger');
+      const config=current.sourceConfig;
+      // A short interval can fire between review and Pause. Its clock cursor is telemetry.
+      const comparable=(trigger:Record<string,unknown>)=>{
+        const {nextFireAt,lastFiredAt,updatedAt,...definition}=trigger;
+        return definition;
+      };
+      const shortInterval='scheduleKind'in config&&config.scheduleKind==='interval'&&config.everyMs<60_000;
+      if(stableJson(shortInterval?comparable({...current}):current)!==stableJson(shortInterval?comparable(reviewed):reviewed))
+        return reply.code(409).send({error:'Branch trigger changed; refresh before editing intake'});
       const normalized=body.enabled&&!current.enabled?normalizeTriggerSourceConfig(current.sourceKind,current.sourceConfig):undefined;
       const trigger=branches.triggers.updateTriggerDefinition(current.id,{enabled:body.enabled,...(normalized?{sourceConfig:normalized.config,nextFireAt:normalized.nextFireAt??null}:{})});
       await sources.applyDefinitionChange(current,trigger);await sources.refresh();notify();return trigger;

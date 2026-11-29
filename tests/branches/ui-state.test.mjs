@@ -1417,6 +1417,25 @@ test('the shared trigger draft accepts 730 days, preserves rounding and blocks u
  assert.equal(f.invalid,false);assert.equal(f.config.everyMs,60000,'Existing UI unit rounding still produces whole milliseconds');f.unmount();
 });
 
+test('Seconds accepts only positive integers and reloads the exact saved cadence',async()=>{
+ const original={scheduleKind:'interval',everyMs:60000,startsAt:'2030-01-01T00:00:00.000Z',whenRunning:'update_current'};
+ const f=await branchTriggerDraftFixture('schedule',original);
+ f.input('intervalUnit','seconds');
+ assert.equal(f.invalid,false);assert.deepEqual(f.calls.at(-1),{...original,everyMs:1000});
+ const saved=f.config,count=f.calls.length;
+ for(const value of ['', '0', '-1', '1.5', '60.5']){
+  f.input('intervalValue',value);assert.equal(f.invalid,true);assert.match(f.draft.intervalError,/positive whole number of seconds/);
+  assert.equal(f.calls.length,count);assert.equal(f.config,saved);
+ }
+ f.setConfig({...original,everyMs:45000});
+ assert.equal(f.draft.intervalUnit,'seconds');assert.equal(f.draft.intervalValue,'45');assert.equal(f.invalid,false);
+ assert.equal(f.calls.length,count);
+ f.setConfig({...original,everyMs:60001});
+ assert.equal(f.draft.intervalUnit,'minutes');assert.equal(f.draft.intervalValue,String(60001/60000));
+ assert.equal(f.calls.length,count);assert.equal(f.invalid,false);
+ f.unmount();
+});
+
 test('trigger draft same-kind Undo/Redo reloads displayed schedule fields without emitting the displaced values',async()=>{
  const original={scheduleKind:'interval',everyMs:3600000,startsAt:'2030-01-01T00:00:00.000Z'},f=await branchTriggerDraftFixture('schedule',original);
  assert.equal(f.calls.length,0);f.input('intervalValue','2');assert.equal(f.calls.length,1);assert.equal(f.draft.intervalValue,'2');assert.equal(f.config.everyMs,7200000);assert.equal(f.config.startsAt,original.startsAt);

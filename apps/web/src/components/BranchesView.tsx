@@ -236,7 +236,12 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  useEffect(()=>{if(current)void client.invalidateQueries({queryKey:['branch-settings',current.id]})},[current?.id,current?.versionId,client]);
  const publishedVersion=useQuery({queryKey:['branch-version',current?.versionId],queryFn:()=>requestJson<BranchVersionDto>(`/api/branches/${current!.id}/versions/${current!.versionId}`),enabled:Boolean((preview||tab==='settings')&&current?.versionId)});
  const dirty=advancedDirty||Boolean(savedDraft.current&&savedDraft.current!==branchDraftRevision(draft));
- const trigger=useQuery({queryKey:['branch-trigger',current?.triggerId],queryFn:()=>requestJson<TriggerDefinitionDto>(`/api/branches/${current!.id}/trigger`),enabled:Boolean(current?.triggerId),refetchInterval:5000});
+ const trigger=useQuery({queryKey:['branch-trigger',current?.triggerId],queryFn:()=>requestJson<TriggerDefinitionDto>(`/api/branches/${current!.id}/trigger`),enabled:Boolean(current?.triggerId),refetchInterval:query=>{
+  const source=query.state.data;
+  const config=source?.sourceConfig;
+  return tab==='workflow'&&inspectorPane==='trigger'&&current?.enabled&&source?.enabled&&config&&'scheduleKind'in config&&config.scheduleKind==='interval'
+   ?Math.min(5000,config.everyMs):5000;
+ }});
  const lifecycle=useQuery({queryKey:['branch-lifecycle-summary',current?.id],queryFn:()=>requestJson<BranchLifecycleDto>(`/api/branches/${current!.id}/lifecycle`),enabled:Boolean(current?.id),refetchInterval:3000});
  const changeChat=(chatId:string)=>setDraft(d=>{const chat=contexts.data?.find(c=>c.id===chatId);return {...d,chatId,bindings:{...d.bindings,agents:{},directories:Object.fromEntries(d.definition.steps.filter(s=>s.kind==='script').map(s=>[s.cwdRef,chat?.workingDirectory??''])),engines:{...d.bindings.engines,default:chat?.defaultEngine??engines.data?.[0]?.id??''}}}});
  const resetWorkflowBaseline=(next:Draft,retainEditor=false)=>{setWorkflowReadError(undefined);savedDraft.current=branchDraftRevision(next);if(!retainEditor)draftHistory.current=emptyWorkflowHistory();setDraft(next,false);pendingAdvanced.current=false;setAdvancedDirty(false);setDeployedUpdate(undefined);if(!retainEditor)setEditorKey(k=>k+1)};

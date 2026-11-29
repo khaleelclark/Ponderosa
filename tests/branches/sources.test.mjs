@@ -72,8 +72,8 @@ test('an unavailable bound workspace disables its inert source and reports a vis
  assert.equal(f.triggers.getTriggerDefinition(f.branch.triggerId).enabled,false);assert.equal(f.failures.length,1);assert.match(f.failures[0].error,/workspace is unavailable/);f.noProviderWork();f.pass();
 });
 
-test('source configuration validates exact current fields and preserves the minute-level schedule ceiling',()=>{
- for(const value of [{scheduleKind:'interval',everyMs:1000,startsAt:new Date().toISOString()},{scheduleKind:'cron',expression:'* * * * * *',timezone:'UTC'}])assert.throws(()=>normalizeTriggerSourceConfig('schedule',value));
+test('source configuration validates exact current fields and preserves the cron frequency limit',()=>{
+ assert.throws(()=>normalizeTriggerSourceConfig('schedule',{scheduleKind:'cron',expression:'* * * * * *',timezone:'UTC'}),/five fields/);
  assert.deepEqual(triggerSourceConfig('webhook',{}),{});assert.throws(()=>triggerSourceConfig('webhook',{replayWindowSeconds:300}),/unknown/);assert.throws(()=>triggerSourceConfig('webhook',{extraAuthority:true}),/unknown/);assert.throws(()=>normalizeTriggerSourceConfig('filesystem',{include:['../outside'],exclude:[],quietMs:100,maxWindowMs:500}),/relative/);
  const normalized=normalizeTriggerSourceConfig('schedule',{scheduleKind:'cron',expression:'0 9 * * *',timezone:'America/New_York'},new Date('2026-03-07T15:00:00Z'));assert.equal(normalized.nextFireAt,'2026-03-08T13:00:00.000Z');
 });
@@ -99,7 +99,12 @@ test('a 730-day interval stays future, admits one exact occurrence and preserves
 test('interval normalization rejects unsafe or fractional milliseconds and unrepresentable computed dates explicitly',()=>{
  const now=new Date('2030-01-01T00:00:00.000Z'),base={scheduleKind:'interval',startsAt:now.toISOString()};
  for(const everyMs of [NaN,Infinity,Number.MAX_SAFE_INTEGER+1,60000.5])assert.throws(()=>normalizeTriggerSourceConfig('schedule',{...base,everyMs},now),/finite, safe whole milliseconds/);
- assert.throws(()=>normalizeTriggerSourceConfig('schedule',{...base,everyMs:59999},now),/at least 1 minute/);
+ for(const everyMs of [-1000,0,500,1500,59999])
+  assert.throws(()=>normalizeTriggerSourceConfig('schedule',{...base,everyMs},now),/positive whole seconds/);
+ for(const everyMs of [1000,2000,59000,60000,60001]){
+  const config={...base,everyMs};
+  assert.deepEqual(normalizeTriggerSourceConfig('schedule',config,now),{config,nextFireAt:new Date(now.getTime()+everyMs).toISOString()});
+ }
  assert.throws(()=>normalizeTriggerSourceConfig('schedule',{...base,everyMs:60000,startsAt:'not-a-date'},now),/ISO timestamp/);
  assert.throws(()=>normalizeTriggerSourceConfig('schedule',{...base,everyMs:Number.MAX_SAFE_INTEGER},now),/outside the supported range/);
 });
