@@ -85,10 +85,10 @@ try{
    destinationGate.resolve();
    await inspector.getByText('Fixture could not load workflow Chats',{exact:true}).waitFor();
    await inspector.getByText('Fixture could not load providers',{exact:true}).waitFor();
-   failRead=false;
    failProvider=false;
-   await click(button('Retry Chat'));
    await click(button('Retry providers'));
+   failRead=false;
+   await click(button('Retry Chat'));
    assert.equal(await name.inputValue(),'Workflow briefing agent');
    assert.equal(await role.inputValue(),'Prepare a short briefing on the inputs.');
    await click(button('Create Agent'));
