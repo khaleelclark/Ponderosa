@@ -112,7 +112,9 @@ try{
   try{
    const approvalRun=await run(reviewed,'Enter the final structured decision.');
    await open(reviewed,approvalRun.id);
-   await activate(selected.getByText('If approved · Edit proposed result',{exact:true}));
+   await selected.getByRole('region',{name:'Proposed result',exact:true}).getByText('Replace this initial proposal.',{exact:true}).waitFor();
+   assert.equal(await selected.getByRole('textbox',{name:'Proposed Result'}).count(),0);
+   await activate(button('Edit result'));
    const proposed=selected.getByRole('textbox',{name:'Proposed Result'});
    await proposed.fill(approvedJson);
    await activate(button('Approve Edited Text'));

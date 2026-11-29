@@ -68,12 +68,12 @@ try{
    const promptEnding=' End of review prompt.';
    const longPrompt=prompt.slice(0,800-promptEnding.length)+promptEnding;
    const gateLabel='Record a blind verdict';
-   async function deploy(description,prompt,choices){
+   async function deploy(description,prompt,choices,previous,label=gateLabel){
     const name=description+' '+viewport.width;
-    const owner=await write('/api/branches',{name,idempotencyKey:randomUUID()});
-    return write('/api/branches/deploy',{branchId:owner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
+    const owner=previous??await write('/api/branches',{name,idempotencyKey:randomUUID()});
+    return write('/api/branches/deploy',{branchId:owner.id,chatId:previous?.chatId??'',expectedVersionId:previous?.versionId??'',idempotencyKey:randomUUID(),
      bindings:{agents:{},directories:{}},definition:{schema:'ponderosa.branch.v1',name,entry:'verdict',trigger:{kind:'manual'},controls:[],edges:[],
-      steps:[{id:'verdict',label:gateLabel,kind:'human_gate',prompt,choices,editable:false}],
+      steps:[{id:'verdict',label,kind:'human_gate',prompt,choices,editable:false}],
       policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}}});
    }
    const benchmark=await deploy('Disposable blind verdict',longPrompt,['A','No winner']);
@@ -146,6 +146,56 @@ try{
    assert.equal(maxResult.gates[0].resolution.choice,maxLabel);
    assert.equal((await fullResult(maxRun.id)).output,maxLabel);
    console.log('30 choices and a 10,000-character label passed at '+viewport.width+' × '+viewport.height);
+   const oldTitle='Review the saved report',newTitle='Review the renamed report';
+   const readonly=await deploy('Read-only report',longPrompt,undefined,undefined,oldTitle);
+   const readonlyRun=await write('/api/branches/'+readonly.id+'/executions',{input:scorecard,occurrenceKey:randomUUID()});
+   await wait(readonlyRun.id,'waiting');
+   const renamed=await deploy('Read-only report',longPrompt,undefined,readonly,newTitle);
+   assert.notEqual(renamed.versionId,readonly.versionId);
+   const versionPath=web.origin+`/api/branches/${readonly.id}/versions/${readonly.versionId}`;
+   let requests=0,releaseVersion;
+   const heldVersion=new Promise(resolve=>{releaseVersion=resolve;});
+   await page.route(versionPath,async route=>{requests++;await heldVersion;await route.continue();});
+   try{
+    await page.goto(web.origin+'/branches?'+new URLSearchParams({branch:readonly.id,tab:'executions',execution:readonlyRun.id}));
+    const fallback=selected.getByRole('region',{name:'Approval required',exact:true});
+    await fallback.getByRole('heading',{name:'Approval required',exact:true}).waitFor();
+    assert.equal(requests,1);
+    assert.equal(await fallback.getByText('verdict',{exact:true}).count(),0);
+    assert.equal(await selected.getByRole('heading',{name:newTitle,exact:true}).count(),0);
+    const preview=fallback.getByRole('region',{name:'Proposed result',exact:true});
+    await preview.getByRole('heading',{name:'Blind scorecard',exact:true}).waitFor();
+    const prompt=fallback.getByRole('region',{name:'Review prompt',exact:true});
+    assert.equal(await prompt.getByText(longPrompt,{exact:true}).textContent(),longPrompt);
+    assert.equal(await fallback.getByRole('button',{name:'Edit result',exact:true}).count(),0);
+    assert.equal(await fallback.getByRole('textbox',{name:'Proposed Result'}).count(),0);
+    const preceding=await preview.evaluate(node=>{
+     const controls=[...node.parentElement.querySelectorAll('button')].filter(button=>['Approve','Reject'].includes(button.textContent));
+     return controls.length===2&&controls.every(button=>Boolean(node.compareDocumentPosition(button)&Node.DOCUMENT_POSITION_FOLLOWING));
+    });
+    assert.equal(preceding,true);
+    const scrollable=preview.getByRole('region',{name:'Scrollable proposed result'});
+    assert.ok(await scrollable.evaluate(node=>node.scrollHeight>node.clientHeight&&node.scrollWidth===node.clientWidth));
+    releaseVersion();
+    const historical=selected.getByRole('region',{name:oldTitle,exact:true});
+    await historical.getByRole('heading',{name:oldTitle,exact:true}).waitFor();
+    assert.equal(await selected.getByRole('heading',{name:newTitle,exact:true}).count(),0);
+    await activate(historical.getByRole('button',{name:'Show full result',exact:true}));
+    await historical.getByRole('table').getByRole('cell',{name:'Failed',exact:true}).waitFor();
+    const tail=historical.getByText('End of scorecard evidence.',{exact:true});
+    await tail.scrollIntoViewIfNeeded();
+    assert.ok(await tail.evaluate(node=>{const rect=node.getBoundingClientRect();return rect.top>=0&&rect.bottom<=innerHeight;}));
+    await activate(historical.getByRole('button',{name:'Show less',exact:true}));
+    await activate(historical.getByRole('button',{name:'Approve',exact:true}));
+    assert.equal((await wait(readonlyRun.id,'completed')).gates[0].resolution.decision,'approve');
+    assert.equal((await fullResult(readonlyRun.id)).output,scorecard);
+    const technical=selected.locator('summary').filter({hasText:/^Technical Details/});
+    await activate(technical);
+    const ids=selected.locator('summary').filter({hasText:/^Step IDs$/});
+    await activate(ids);
+    await selected.locator('code').getByText('verdict',{exact:true}).waitFor();
+   }finally{releaseVersion();await page.unroute(versionPath);}
+   console.log('Long read-only proposal, pinned step title, and exact approved result passed at '+viewport.width+' × '+viewport.height);
    console.log('Short and long approval prompts, both decisions, and Markdown scorecard passed at '+viewport.width+' × '+viewport.height);
   }finally{await context.close()}
  }

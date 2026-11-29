@@ -24,20 +24,26 @@ import {ConfirmDialog} from '../ConfirmationDialogs';
 import {DecisionCard} from '../decisions/DecisionCard';
 import type {DecisionPrompt} from '../../decisions';
 import {ChatMessageBody} from '../chat/ChatMessages';
-import {currentFailedInvocations,nodeName} from './model';
+import {currentFailedInvocations} from './model';
 import {SemanticStatus} from '../SemanticStatus';
 import {branchExecutionStatus} from './branchRunStatus';
 import {branchStepStatus,controlStates,currentExecutionActions,mapItemStatus,shouldPollOperations} from './executionPresentation';
 // A valid same-Run actions page may arrive before matching execution details.
 class RunActionsRevisionPending extends Error {}
 const INITIAL_STEP_RESULTS=5;
-function Gate({gate,label,onChanged,disabled=false,refreshing=false}:{gate:BranchGateDto;label:string;onChanged():void;disabled?:boolean;refreshing?:boolean}):JSX.Element{
+function Gate({gate,label,visit,onChanged,disabled=false,refreshing=false}:{gate:BranchGateDto;label:string;visit:string;onChanged():void;disabled?:boolean;refreshing?:boolean}):JSX.Element{
  const [text,setText]=useState(gate.proposal),[choice,setChoice]=useState(gate.choices?.[0]??''),[key,setKey]=useState(()=>createClientId());
+ const [editing,setEditing]=useState(false),[expanded,setExpanded]=useState(false);
  const choiceLabel=useId(),choices=gate.choices??[];
  const changeChoice=(value:string)=>{setChoice(value);setKey(createClientId())};
  const resolve=useMutation({mutationFn:(decision:BranchGateResolution['decision'])=>requestJson(`/api/branch-gates/${gate.id}/resolve`,{method:'POST',body:JSON.stringify({commandKey:key,expectedRevision:gate.revision,decision,...(decision==='approve'?(gate.choices?.length?{choice}:gate.editable?{output:text}:{}):{})} satisfies BranchGateResolution)}),onSuccess:onChanged});
  const choicePending=disabled||resolve.isPending||resolve.isSuccess;
- const editable=!choices.length&&gate.editable&&gate.purpose==='approval';
+ const approval=gate.purpose==='approval';
+ const editable=!choices.length&&gate.editable&&approval;
+ const proposed=editable?text:gate.proposal;
+ const longProposal=proposed.length>320||proposed.split('\n',7).length>6;
+ const approveLabel=resolve.isPending?'Saving Decision…':approval?text!==gate.proposal?'Approve Edited Text':'Approve':'Retry Step';
+ const editLabel=editing?'Done editing':'Edit result';
  return <Paper component="section" aria-labelledby={choiceLabel+'-step'} variant="outlined" sx={{p:{xs:1.25,sm:2},borderColor:'warning.main',minWidth:0}}>
   <Stack spacing={1}>
    {choices.length>1&&<Typography variant="caption" sx={{display:{xs:'block',sm:'none'}}}>Review prompt · {choices.length} choices</Typography>}
@@ -59,15 +65,29 @@ function Gate({gate,label,onChanged,disabled=false,refreshing=false}:{gate:Branc
      </TextField>
     )}
    </Stack>
+   {approval&&!choices.length&&proposed.trim()&&<Box component="section" aria-label="Proposed result" sx={{minWidth:0,overflowWrap:'anywhere'}}>
+    <Typography variant="subtitle2">Proposed result</Typography>
+    <Box id={choiceLabel+'-proposal'} tabIndex={longProposal&&!expanded?0:undefined}
+     aria-label={longProposal&&!expanded?'Scrollable proposed result':undefined}
+     role={longProposal&&!expanded?'region':undefined}
+     sx={longProposal&&!expanded?{maxHeight:{xs:'5rem',sm:'8rem'},overflow:'auto'}:undefined}>
+     <EvidenceText text={proposed} markdownFallback/>
+    </Box>
+    {longProposal&&<Button size="small" aria-expanded={expanded} aria-controls={choiceLabel+'-proposal'}
+     onClick={()=>setExpanded(value=>!value)}>{expanded?'Show less':'Show full result'}</Button>}
+   </Box>}
+   {editable&&editing&&<TextField autoFocus fullWidth label="Proposed Result" disabled={choicePending} multiline minRows={3} maxRows={8} value={text}
+    onChange={e=>{setText(e.target.value);setKey(createClientId())}}/>}
    <Stack direction="row" gap={1} flexWrap="wrap">
-    <Button variant="contained" disabled={choicePending} onClick={()=>resolve.mutate(gate.purpose==='recovery'?'retry':'approve')} sx={{minHeight:44}}>{resolve.isPending?'Saving Decision…':gate.purpose==='recovery'?'Retry Step':text!==gate.proposal?'Approve Edited Text':'Approve'}</Button>
-    <Button color="error" disabled={choicePending} onClick={()=>resolve.mutate('reject')} sx={{minHeight:44}}>Reject</Button>
+    <Button variant="contained" aria-label={visit?approveLabel+visit:undefined} disabled={choicePending} onClick={()=>resolve.mutate(approval?'approve':'retry')} sx={{minHeight:44}}>{approveLabel}</Button>
+    <Button color="error" aria-label={visit?'Reject'+visit:undefined} disabled={choicePending} onClick={()=>resolve.mutate('reject')} sx={{minHeight:44}}>Reject</Button>
+    {editable&&<Button aria-expanded={editing} aria-label={visit?editLabel+visit:undefined}
+     disabled={choicePending} onClick={()=>setEditing(value=>!value)} sx={{minHeight:44}}>{editLabel}</Button>}
    </Stack>
    {resolve.error&&<Alert severity="error">{/revision|stale|conflict/i.test(resolve.error.message)?'This decision changed while you were reviewing it. Refresh the execution and try again. ':''}{resolve.error.message}</Alert>}
-   {(editable||gate.proposal.trim())&&<Box component="details" sx={{minWidth:0,overflowWrap:'anywhere'}}>
-    <Typography component="summary" variant="body2" sx={{cursor:'pointer',minHeight:44,py:1.5}}>{editable?'If approved · Edit proposed result':choices.length||gate.purpose==='recovery'?'Supporting evidence':'If approved'}</Typography>
-    {editable?<TextField fullWidth label="Proposed Result" disabled={choicePending} multiline minRows={3} maxRows={8} value={text} onChange={e=>{setText(e.target.value);setKey(createClientId())}}/>:
-     <EvidenceText text={gate.proposal} markdownFallback/>}
+   {(!approval||choices.length>0)&&gate.proposal.trim()&&<Box component="details" sx={{minWidth:0,overflowWrap:'anywhere'}}>
+    <Typography component="summary" variant="body2" sx={{cursor:'pointer',minHeight:44,py:1.5}}>Supporting evidence</Typography>
+    <EvidenceText text={gate.proposal} markdownFallback/>
    </Box>}
   </Stack>
  </Paper>;
@@ -287,7 +307,13 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   if(!waits.some(wait=>wait.requestId===agent.requestId))
    waits.push({kind:'agent',requestId:agent.requestId,stepId:agent.stepId,stepExecutionId:agent.stepExecutionId,message:agent.label});
  }
- const stepLabel=(id:string)=>{const node=definition?.steps.find(step=>step.id===id);return node?nodeName(node):id;};
+ const stepLabel=(id:string,fallback='Step')=>definition?.steps.find(step=>step.id===id)?.label?.trim()||fallback;
+ const visitedSteps=[...detail.steps,...waitingGates.map(({step})=>step),...attentionAttempts.map(({step})=>step)];
+ const repeated=new Set(visitedSteps.filter(step=>step.invocation>1).map(step=>JSON.stringify([step.pathId,step.stepId])));
+ const visitSuffix=(step:BranchStepExecutionDto)=>step.invocation>1||repeated.has(JSON.stringify([step.pathId,step.stepId]))?` · Visit ${step.invocation}`:'';
+ const visitLabel=(step:BranchStepExecutionDto)=>stepLabel(step.stepId)+visitSuffix(step);
+ const gateLabel=(gate:BranchGateDto,step:BranchStepExecutionDto)=>
+  stepLabel(step.stepId,gate.purpose==='approval'?'Approval required':'Review failed step')+visitSuffix(step);
  const providerSettings=branchRoutePath({branchId:execution.branchId,tab:'executions',executionId:execution.id,global:'providers'});
  const stepStatus=(step:BranchStepExecutionDto)=>{
   const wait=waits.find(item=>item.stepExecutionId===step.id);
@@ -352,7 +378,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   const retryAt=held||operational?.state==='context_recovering'?undefined:operational?.nextRetryAt??wait.availableAt;
   return <Alert key={wait.requestId??wait.stepExecutionId??wait.message} severity={manual||held?'warning':'info'}>
    {primaryBlock&&operational===primaryBlock?<SemanticStatus status="needs_attention" label={`Blocked · ${stepLabel(operational.stepId)}`}/>:
-    <Typography fontWeight={600}>{operational&&wait.stepId?`${stepLabel(wait.stepId)} · ${operational.label}`:wait.message}</Typography>}
+    <Typography fontWeight={600}>{wait.kind==='approval'?stepLabel(wait.stepId??'','Approval required'):operational&&wait.stepId?`${stepLabel(wait.stepId)} · ${operational.label}`:wait.message}</Typography>}
    {(operational?.reason??wait.reason??(primaryBlock&&operational===primaryBlock?wait.message:undefined))&&<Typography variant="body2">{operational?.reason??wait.reason??wait.message}</Typography>}
    {retryAt?<Typography variant="body2">Retry eligible {new Date(retryAt).toLocaleString()}.</Typography>
     :operational?.state==='retry_pending'&&operational.label!=='Retry scheduled'&&<Typography variant="body2">An automatic retry is pending.</Typography>}
@@ -372,7 +398,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  <Stack spacing={2} sx={{minWidth:0,...(summaryStep?{display:'none',[sideBySide]:{display:'flex'}}:{})}}>
   {execution.runtimeData&&<BranchRuntimeOwnerReadback key={`${execution.id}:${execution.runtimeData.manifestSha256}`} planId={execution.runtimeData.planId} branchId={execution.branchId} executionId={execution.id} sourceExecutionId={execution.runtimeData.sourceExecutionId} manifestSha256={execution.runtimeData.manifestSha256}/>}
   {(waitingGates.length>1||Boolean(gateSearch))&&<TextField size="small" label="Find Waiting Decision" value={gateSearch} onChange={event=>setGateSearch(event.target.value)} sx={{maxWidth:340}}/>}
-  {waitingGates.filter(item=>!gateSearch.trim()||(item.gate.prompt+' '+stepLabel(item.step.stepId)).toLowerCase().includes(gateSearch.trim().toLowerCase())).map(({gate,step})=><Gate key={gate.id+':'+gate.revision} gate={gate} disabled={!actionsCurrent} refreshing={!actionsCurrent} label={stepLabel(step.stepId)} onChanged={refresh}/>)}
+  {waitingGates.filter(item=>!gateSearch.trim()||(item.gate.prompt+' '+gateLabel(item.gate,item.step)).toLowerCase().includes(gateSearch.trim().toLowerCase())).map(({gate,step})=><Gate key={gate.id+':'+gate.revision} gate={gate} disabled={!actionsCurrent} refreshing={!actionsCurrent} label={gateLabel(gate,step)} visit={visitSuffix(step)} onChanged={refresh}/>)}
   <Stack spacing={1}>
    <Typography variant="body2" color="text.secondary">{new Date(execution.admittedAt??execution.createdAt).toLocaleString()} · {execution.runtimeData?'Imported held data':execution.admissionSource==='automatic'?'Triggered':execution.admissionSource==='call'?'Called by another workflow':'Manual'}</Typography>
    <Stack direction="row" gap={1} alignItems="center" justifyContent="space-between" flexWrap="wrap">
@@ -392,7 +418,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      onClick={()=>onRerun(execution,fullInput.data?.input??execution.input)}>Run again with edited input</Button>}
    </Stack>
    {recordedApproval?.resolution&&<Typography variant="body2">
-    {recordedApprovalStep&&`${stepLabel(recordedApprovalStep.stepId)} · `}{recordedApproval.resolution.decision==='reject'?'Rejected':recordedApproval.resolution.choice?`Approved · ${recordedApproval.resolution.choice}`:'Approved'}
+    {recordedApprovalStep&&`${visitLabel(recordedApprovalStep)} · `}{recordedApproval.resolution.decision==='reject'?'Rejected':recordedApproval.resolution.choice?`Approved · ${recordedApproval.resolution.choice}`:'Approved'}
    </Typography>}
    {recordedReason&&<Typography variant="body2" sx={{overflowWrap:'anywhere'}}>{notificationPreviewText(recordedReason)}</Typography>}
    {execution.state==='canceled'&&detail.executionInputTruncated&&fullInput.error&&<Alert severity="warning" action={<Button onClick={()=>void fullInput.refetch()}>Retry</Button>}>Previous input could not be loaded.</Alert>}
@@ -416,7 +442,30 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   {scheduleUpdates.map(update=><Paper key={update.occurrenceId+':'+update.injectionId} variant="outlined" sx={{p:2,borderColor:'warning.main'}}><Stack spacing={1}><Typography fontWeight={650}>Scheduled Update Needs Reconciliation</Typography><Typography>Scheduled delivery uncertain · inspect Agent work + external effects before reconciliation</Typography><Typography variant="caption" color="text.secondary">{update.eventCount} scheduled event{update.eventCount===1?'':'s'} · Latest: {new Date(update.lastScheduledAt).toLocaleString()}</Typography><Button sx={{alignSelf:'start'}} disabled={!actionsCurrent} onClick={()=>open({action:'resolve_schedule_update',occurrenceId:update.occurrenceId})}>Reconcile Scheduled Update</Button></Stack></Paper>)}
   {!execution.runtimeData&&pendingDecisions.map(decision=><DecisionCard key={decision.id} decision={decision} onRetentionChange={retainDecisionForm} onResolved={()=>{retainDecisionForm(decision,false);refresh()}}/>)}
 
-  {attentionAttempts.map(({attempt,step,current})=>{const node=definition?.steps.find(node=>node.id===step.stepId),unknown=attempt.state==='outcome_unknown'||attempt.requestOutcomeUnknown,snapshotRetry=attempt.state==='prepared'&&!unknown&&(attempt as typeof attempt&{snapshotRetryAvailable?:boolean}).snapshotRetryAvailable===true;return <Paper key={attempt.id} variant="outlined" sx={{p:2,borderColor:unknown?'warning.main':'error.main'}}><Stack spacing={1}><Typography fontWeight={650}>{node?nodeName(node):step.stepId} · {unknown?'Outcome Needs Reconciliation':snapshotRetry?'Copy Preparation Needs Retry':current?'Step Failed':'Earlier Step Failure'}</Typography><Typography sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{attemptReason(attempt)||(step.resultOutputTechnical?undefined:step.result?.output)||(unknown?'The operation may already have changed files or external systems. Inspect and reconcile its effects before retrying.':'The Step did not complete successfully.')}</Typography>{attempt.retryBlockedReason&&<Typography variant="body2" color="text.secondary">{attempt.retryBlockedReason}</Typography>}{attempt.childExecutionId&&<Button sx={{alignSelf:'start'}} href={branchRoutePath({tab:'executions',executionId:attempt.childExecutionId})}>Open {attempt.calledBranch?.name??'Called Workflow'} Run</Button>}<Stack direction="row" gap={1} flexWrap="wrap"><Button onClick={event=>openStep(step,event.currentTarget)}>Inspect Details</Button>{current&&!attempt.retryBlockedReason&&(attempt.state!=='prepared'||snapshotRetry)&&<><Button disabled={!actionsCurrent} onClick={()=>open({action:'retry',attemptId:attempt.id,unknown,snapshotRetry})}>{snapshotRetry?'Retry Preparing Copy':unknown?'Retry Anyway':'Retry Step'}</Button>{node?.kind==='script'&&attempt.state==='outcome_unknown'&&<Button disabled={!actionsCurrent} onClick={()=>open({action:'resolve_script',attemptId:attempt.id,unknown:true})}>Mark Observed Result</Button>}</>}</Stack></Stack></Paper>})}
+  {attentionAttempts.map(({attempt,step,current})=>{
+   const node=definition?.steps.find(node=>node.id===step.stepId);
+   const unknown=attempt.state==='outcome_unknown'||attempt.requestOutcomeUnknown;
+   const snapshotRetry=attempt.state==='prepared'&&!unknown&&(attempt as typeof attempt&{snapshotRetryAvailable?:boolean}).snapshotRetryAvailable===true;
+   const retryLabel=snapshotRetry?'Retry Preparing Copy':unknown?'Retry Anyway':'Retry Step';
+   const label=visitLabel(step),visit=visitSuffix(step);
+   return <Paper key={attempt.id} variant="outlined" sx={{p:2,borderColor:unknown?'warning.main':'error.main'}}>
+    <Stack spacing={1}>
+     <Typography fontWeight={650}>{label} · {unknown?'Outcome Needs Reconciliation':snapshotRetry?'Copy Preparation Needs Retry':current?'Step Failed':'Earlier Step Failure'}</Typography>
+     <Typography sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>
+      {attemptReason(attempt)||(step.resultOutputTechnical?undefined:step.result?.output)||(unknown?'The operation may already have changed files or external systems. Inspect and reconcile its effects before retrying.':'The Step did not complete successfully.')}
+     </Typography>
+     {attempt.retryBlockedReason&&<Typography variant="body2" color="text.secondary">{attempt.retryBlockedReason}</Typography>}
+     {attempt.childExecutionId&&<Button sx={{alignSelf:'start'}} href={branchRoutePath({tab:'executions',executionId:attempt.childExecutionId})}>Open {attempt.calledBranch?.name??'Called Workflow'} Run</Button>}
+     <Stack direction="row" gap={1} flexWrap="wrap">
+      <Button aria-label={visit?'Inspect Details for '+label:undefined} onClick={event=>openStep(step,event.currentTarget)}>Inspect Details</Button>
+      {current&&!attempt.retryBlockedReason&&(attempt.state!=='prepared'||snapshotRetry)&&<>
+       <Button aria-label={visit?retryLabel+' · '+label:undefined} disabled={!actionsCurrent} onClick={()=>open({action:'retry',attemptId:attempt.id,unknown,snapshotRetry})}>{retryLabel}</Button>
+       {node?.kind==='script'&&attempt.state==='outcome_unknown'&&<Button aria-label={visit?'Mark Observed Result for '+label:undefined} disabled={!actionsCurrent} onClick={()=>open({action:'resolve_script',attemptId:attempt.id,unknown:true})}>Mark Observed Result</Button>}
+      </>}
+     </Stack>
+    </Stack>
+   </Paper>;
+  })}
   {detail.resources?.filter(resource=>resource.error).map(resource=><Alert key={resource.stepExecutionId} id={`branch-resource-${resource.stepExecutionId}`} tabIndex={-1} severity="warning"
    action={<BranchResourceReview branchId={execution.branchId} executionId={execution.id} stepId={resource.stepExecutionId} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>}>
     <Typography fontWeight={600}>{stepLabel(detail.steps.find(step=>step.id===resource.stepExecutionId)?.stepId??resource.templateRef)}</Typography>
@@ -444,7 +493,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   </>}</Box>}
 
 
-    {resultSteps.slice(0,showAllResults?undefined:INITIAL_STEP_RESULTS).map(step=><StepResult key={step.id} step={step} execution={execution} label={stepLabel(step.stepId)}/>)}
+    {resultSteps.slice(0,showAllResults?undefined:INITIAL_STEP_RESULTS).map(step=><StepResult key={step.id} step={step} execution={execution} label={visitLabel(step)}/>)}
     {resultSteps.length>INITIAL_STEP_RESULTS&&<Button sx={{alignSelf:'start'}} onClick={()=>setShowAllResults(value=>!value)}>{showAllResults?'Show Fewer Step Outputs':'Show All Loaded Step Outputs'}</Button>}
    </Stack>
   </Paper>:technicalOutput?<Typography variant="body2" color="text.secondary">No readable result was produced. <Button size="small" href="#branch-run-steps" onClick={event=>{event.preventDefault();document.getElementById('branch-run-steps')?.focus()}}>See Steps</Button></Typography>:
@@ -456,15 +505,15 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      const target=resultTarget(step);
      const outcome=step.resultOutputTechnical&&!target?'Technical output':undefined;
      return <Box component="li" key={step.id} sx={{display:'flex',alignItems:'center',flexWrap:'wrap',gap:{xs:0,sm:1},borderBottom:1,borderColor:'divider'}}>
-      <ButtonBase onClick={event=>openStep(step,event.currentTarget)} aria-label={`Details for ${stepLabel(step.stepId)}`} aria-expanded={summaryStepId===step.id}
+      <ButtonBase onClick={event=>openStep(step,event.currentTarget)} aria-label={`Details for ${visitLabel(step)}`} aria-expanded={summaryStepId===step.id}
        sx={{display:'flex',flex:'1 0 min(100%, 11rem)',minWidth:0,gap:1,py:1.25,textAlign:'left',justifyContent:'space-between','&:focus-visible':{outline:'2px solid',outlineColor:'primary.main'}}}>
        <Box sx={{minWidth:0,overflowWrap:'anywhere'}}>
-        <Typography fontWeight={600}>{stepLabel(step.stepId)}{step.invocation>1?` · Visit ${step.invocation}`:''}</Typography>
+        <Typography fontWeight={600}>{visitLabel(step)}</Typography>
         {outcome&&<Typography variant="caption" color="text.secondary">{outcome}</Typography>}
        </Box>
        <SemanticStatus {...stepStatus(step)}/>
       </ButtonBase>
-      {target&&target!==mainResultTarget&&<Button size="small" aria-label={`View result for ${stepLabel(step.stepId)}`} onClick={()=>openResult(target)}>View result</Button>}
+      {target&&target!==mainResultTarget&&<Button size="small" aria-label={`View result for ${visitLabel(step)}`} onClick={()=>openResult(target)}>View result</Button>}
      </Box>;
     })}
    </Stack>
@@ -487,6 +536,12 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      <BranchGroupReview detail={detail} definition={definition} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>
      <BranchDisclosureReview branchId={execution.branchId} executionId={execution.id} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh} resourceStepIds={detail.resources?.map(resource=>resource.stepExecutionId)??[]}/>
     </Stack>}
+    {visitedSteps.length>0&&<Box component="details" sx={{overflowWrap:'anywhere'}}>
+     <Typography component="summary" sx={{cursor:'pointer'}}>Step IDs</Typography>
+     {[...new Map(visitedSteps.map(step=>[step.id,step])).values()].map(step=><Typography key={step.id} variant="body2">
+      {visitLabel(step)} · <code>{step.stepId}</code> · <code>{step.id}</code>
+     </Typography>)}
+    </Box>}
     {evidenceControls}
     {ongoing&&<BranchLiveOutputs targets={detail.liveOutputs??[]} labels={Object.fromEntries((definition?.steps??[]).map(step=>[step.id,step.label??step.id]))}/>}
   {calls.length>0&&<Accordion disableGutters expanded={callsExpanded} onChange={(_,expanded)=>setCallsExpanded(expanded)}><AccordionSummary expandIcon={<ExpandMoreIcon/>}><Typography fontWeight={650}>Called Branches · {calls.length}{calls.length>8?` (${calls.filter(a=>a.childExecution?.state==='waiting').length} Waiting)`: ''}</Typography></AccordionSummary><AccordionDetails>{calls.map(a=>{const step=detail.steps.find(step=>step.id===a.stepExecutionId),item=detail.mapItems?.find(item=>item.pathId===step?.pathId);return <Stack key={a.id} direction="row" alignItems="center" gap={1} flexWrap="wrap"><Typography variant="body2">{definition?.steps.find(s=>s.id===step?.stepId)?.label??'Branch Call'}{item?` · For Each item ${item.index+1}: ${item.input.slice(0,80)}`:''} · Attempt {a.number}</Typography>{a.calledBranch&&<Button href={`/branches?branch=${a.calledBranch.id}`}>{a.calledBranch.name}</Button>}{a.childExecutionId?<Button href={`/branches?execution=${a.childExecutionId}`}>Child {a.childExecutionId.slice(0,8)} · {a.childExecution?.state??a.state}</Button>:<Typography>{a.calledBranch?.enabled===false?'Waiting for Branch to be enabled':a.state}</Typography>}</Stack>})}</AccordionDetails></Accordion>}
@@ -539,7 +594,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   sx={{p:1.5,minWidth:0,alignSelf:'start',gridRow:1,[sideBySide]:{gridColumn:2,position:'sticky',top:0,maxHeight:'75dvh',overflowY:'auto',overscrollBehavior:'contain'}}}>
   <Stack spacing={1.5}>
    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere'}}>{stepLabel(summaryStep.stepId)}</Typography>
+    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere'}}>{visitLabel(summaryStep)}</Typography>
     <Button size="small" startIcon={<ArrowBackIcon sx={{[sideBySide]:{display:'none'}}}/>} onClick={()=>setSummaryStepId('')}>
      <Box component="span" sx={{[sideBySide]:{display:'none'}}}>Back to Steps</Box>
      <Box component="span" sx={{display:'none',[sideBySide]:{display:'inline'}}}>Close</Box>
@@ -576,7 +631,7 @@ function StepResult({step,execution,label}:{step:BranchStepExecutionDto;executio
  const [expanded,setExpanded]=useState(false);
  const output=useQuery({...stepEvidenceQuery(execution,step.id),enabled:expanded});
  return <Box id={`branch-result-${step.id}`} tabIndex={-1} sx={{minWidth:0,overflowWrap:'anywhere'}}>
-  <Typography variant="subtitle2">{label}{step.invocation>1?` · Visit ${step.invocation}`:''}</Typography>
+  <Typography variant="subtitle2">{label}</Typography>
   <EvidenceText text={output.data?.result?.output??step.result?.output??''} markdownFallback/>
   {step.resultOutputTruncated&&!expanded&&<Button size="small" onClick={()=>setExpanded(true)}>Read full result</Button>}
   {expanded&&output.isPending&&<Typography variant="body2" role="status">Loading full result…</Typography>}

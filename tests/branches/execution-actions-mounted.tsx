@@ -50,6 +50,7 @@ export async function executionActionsRevisionSyncRegression():Promise<void>{
   render();await until(()=>Boolean(button('Approve')&&button('Retry Step')&&!button('Retry Step').disabled),'Initial actions did not load');
   assert(button('Approve')&&!host.textContent?.includes('1 waiting for review'),'Fresh Gate has one approval prompt');
   assert(!/0 (steps? completed|running|retrying)/i.test(host.textContent??''),'Run progress shows only nonzero counts');
+  button('Edit result').click();await until(()=>Boolean(gateInput()),'Result editor did not open');
   const proposal=gateInput();input(proposal,'Gate draft retained Ω');await until(()=>Boolean(button('Approve Edited Text')),'Gate edit not applied');
   button('Answer').click();await until(()=>Boolean(document.querySelector('[role="dialog"] textarea:not([aria-hidden="true"])')),'Decision dialog missing');
   const answer=document.querySelector('[role="dialog"] textarea:not([aria-hidden="true"])') as HTMLTextAreaElement;
