@@ -179,8 +179,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  const [preview,setPreview]=useState<DeploymentReview>();
  const [inspectorPane,setInspectorPane]=useState<'trigger'|'step'|'json'|'variables'>();
  const [inspectorTarget,setInspectorTarget]=useState<HTMLDivElement|null>(null);
- const [disableId,setDisableId]=useState<string>(),[deletionOpen,setDeletionOpen]=useState(false);
- const [deletionTarget,setDeletionTarget]=useState<HTMLDivElement|null>(null);
+ const [disableId,setDisableId]=useState<string>();
  const currentDraft=useRef(draft);currentDraft.current=draft;
  const workflowLeave=useRef<{kind:'save'|'discard';branchId:string;draft:Draft;revision:string;complete(success:boolean):void;attempt?:NonNullable<typeof preview>;discard?:DiscardIntent}>();
  const finishWorkflowLeave=(success=false,intent=workflowLeave.current)=>{if(!intent||workflowLeave.current!==intent)return;workflowLeave.current=undefined;intent.complete(success&&routeOwner.current.branchId===intent.branchId&&!routeOwner.current.global&&currentDraft.current.branchId===intent.branchId&&!pendingAdvanced.current&&draftRevision.current===savedDraft.current)};
@@ -611,8 +610,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
   runOpen?'run':
   disableId&&disableId===current?.id?'disable':
   renameId&&renameId===draft.branchId?'rename':
-  historyBranch&&historyBranch===draft.branchId?'history':
-  deletionOpen&&tab==='settings'?'delete':undefined;
+  historyBranch&&historyBranch===draft.branchId?'history':undefined;
  const variablesSettingsRoute={...route,tab:'settings',settingsSection:'variables'} as const;
  const localInspector=ownedInspector&&editorAvailable&&!externalPane&&Boolean(inspectorPane&&tab==='workflow');
  const activePane=ownedInspector?(externalPane??(localInspector?inspectorPane:undefined)):undefined;
@@ -741,7 +739,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
 
 
    <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)}
-    content={<><Box ref={setInspectorTarget} hidden={!localInspector} sx={{height:'100%',minHeight:0}}/><Box ref={setDeletionTarget} hidden={externalPane!=='delete'} sx={{height:'100%',minHeight:0}}/>{externalPane&&<Box key={externalPane} sx={{height:'100%',minHeight:0}}>{inspectorContent}</Box>}</>}>
+    content={<><Box ref={setInspectorTarget} hidden={!localInspector} sx={{height:'100%',minHeight:0}}/>{externalPane&&<Box key={externalPane} sx={{height:'100%',minHeight:0}}>{inspectorContent}</Box>}</>}>
    {route.global&&(preferences.data?<LazyBranchGlobalSettings view={route.global} preferences={preferences.data} engines={engines.data??[]} colorMode={colorMode} onToggleColorMode={onToggleColorMode} onClose={()=>navigate({...route,global:undefined})} returnToStep={Boolean(providerReturn&&providerReturn===draft.branchId)}/>:preferences.error?<WorkspaceQueryError initial read={workspaceRead("workspace","Preferences",preferences,false)}/>:<Typography role="status">Loading settings…</Typography>)}
    {(!route.global||Boolean(providerReturn&&providerReturn===draft.branchId))&&<Stack hidden={Boolean(route.global)} spacing={home||tab==='workflow'||tab==='executions'?0:{xs:1.5,md:2}} sx={{display:route.global?'none':undefined,p:home||tab==='workflow'||tab==='executions'?0:tab==='chats'?1:{xs:1.5,sm:2,md:3},flex:1,minWidth:0,minHeight:0,overflowY:home||tab==='workflow'||tab==='chats'||tab==='executions'?'hidden':'auto',overflowX:'hidden'}}>
     {importProblem?.owner===route&&<Alert severity="error" onClose={()=>setImportProblem(undefined)} sx={{flexShrink:0}}>
@@ -776,7 +774,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
      <Box role="tabpanel" id="branch-chats-panel" aria-labelledby="branch-chats-tab" hidden={tab!=='chats'} sx={{display:tab==='chats'?'flex':'none',flex:1,minHeight:0}}>{tab==='chats'&&draft.branchId&&<BranchChats key={draft.branchId} branchId={draft.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} executionId={route.executionId} branchRoute={route} onNavigate={navigate}/>}</Box>
 
     </>}
-    {current&&route.branchId===draft.branchId&&current.id===draft.branchId&&<Box role="tabpanel" id="branch-settings-panel" aria-labelledby="branch-settings-tab" hidden={tab!=='settings'||loading||openingLink||deployedUpdate?.reason==='failed'}><RetainedBranchSettings executionSettingsError={executionSettingsIssue?.message} executionSettings={<LazyWorkflowExecutionSettings validationIssue={settingsActive?executionSettingsIssue:undefined} definition={draft.definition} bindings={draft.bindings} agents={agents.data?.items??[]} contexts={contexts.data??[]} onDefinition={definition=>{if(editorGeneration===selection.current)setDraft(d=>({...d,definition}))}} onBindings={bindings=>{if(editorGeneration===selection.current)setDraft(d=>({...d,bindings}))}}/>} key={current.id} branch={current} definition={!publishedVersion.error&&publishedVersion.data?.id===current.versionId&&publishedVersion.data.branchId===current.id?publishedVersion.data.definition:undefined} active={settingsActive} focusVariables={route.settingsSection==='variables'} focusExecutionControls={route.settingsSection==='execution-controls'} variablesFeedback={current.versionId&&(publishedVersion.error?<WorkspaceQueryError active={tab==='settings'} read={workspaceRead(`branch:${draft.branchId}`,"Published Variables",publishedVersion)}/>:publishedVersion.isPending?<Typography role="status">Loading published variables…</Typography>:undefined)} deletionTarget={deletionTarget} onDeletionOpen={setDeletionOpen} onDeleted={()=>branchDeleted(current.id,editorGeneration)}/></Box>}
+    {current&&route.branchId===draft.branchId&&current.id===draft.branchId&&<Box role="tabpanel" id="branch-settings-panel" aria-labelledby="branch-settings-tab" hidden={tab!=='settings'||loading||openingLink||deployedUpdate?.reason==='failed'}><RetainedBranchSettings executionSettingsError={executionSettingsIssue?.message} executionSettings={<LazyWorkflowExecutionSettings validationIssue={settingsActive?executionSettingsIssue:undefined} definition={draft.definition} bindings={draft.bindings} agents={agents.data?.items??[]} contexts={contexts.data??[]} onDefinition={definition=>{if(editorGeneration===selection.current)setDraft(d=>({...d,definition}))}} onBindings={bindings=>{if(editorGeneration===selection.current)setDraft(d=>({...d,bindings}))}}/>} key={current.id} branch={current} definition={!publishedVersion.error&&publishedVersion.data?.id===current.versionId&&publishedVersion.data.branchId===current.id?publishedVersion.data.definition:undefined} active={settingsActive} focusVariables={route.settingsSection==='variables'} focusExecutionControls={route.settingsSection==='execution-controls'} variablesFeedback={current.versionId&&(publishedVersion.error?<WorkspaceQueryError active={tab==='settings'} read={workspaceRead(`branch:${draft.branchId}`,"Published Variables",publishedVersion)}/>:publishedVersion.isPending?<Typography role="status">Loading published variables…</Typography>:undefined)} onDeleted={()=>branchDeleted(current.id,editorGeneration)}/></Box>}
    </Stack>}
    </WorkflowInspector>
   </Box>

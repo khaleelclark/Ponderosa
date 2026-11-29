@@ -335,10 +335,61 @@ try{
    await activate(saveLimits);
    await saveLimits.waitFor({state:'hidden'});
    assert.equal(f.ok(await f.api('GET',path+'/settings')).configuration.limits.maxTraversals,321);
-   await page.getByRole('button',{name:'Delete Workflow…',exact:true}).click();
-   await inspector.getByRole('heading',{name:/Delete workflow/i}).waitFor();
-   assert.equal(await inspector.getByRole('button',{name:'Delete workflow',exact:false}).isDisabled(),true);
-   await back.click();
+   const deleteWorkflow=page.getByRole('button',{name:'Delete Workflow…',exact:true});
+   const deletion=page.getByRole('dialog',{name:`Delete “${name} renamed”?`,exact:true});
+   const cancelDeletion=deletion.getByRole('button',{name:'Cancel',exact:true});
+   const confirmDeletion=deletion.getByRole('button',{name:'Delete workflow',exact:true});
+   if(mobile)await page.setViewportSize({width:390,height:420});
+   await deleteWorkflow.scrollIntoViewIfNeeded();
+   const settingsScroll=()=>deleteWorkflow.evaluate(button=>{
+    const offsets=[];
+    for(let node=button.parentElement;node;node=node.parentElement)offsets.push(node.scrollTop);
+    return offsets;
+   });
+   const beforeDeleteScroll=await settingsScroll();
+   await activate(deleteWorkflow);
+   await cancelDeletion.evaluate(assertFocus);
+   assert.equal(await confirmDeletion.isDisabled(),true);
+   await deletion.getByText(/owned Chats · \d+ active executions/).waitFor();
+   await deletion.getByText(/Source folders and their files/).waitFor();
+   if(mobile){
+    const footer=await cancelDeletion.boundingBox();
+    const confirm=await confirmDeletion.boundingBox();
+    assert.ok(footer.y+footer.height<=420&&confirm.y+confirm.height<=420);
+    const content=deletion.locator('.MuiDialogContent-root');
+    assert.ok(await content.evaluate(node=>node.scrollHeight>node.clientHeight));
+   }
+   await page.keyboard.press('Escape');
+   await deletion.waitFor({state:'hidden'});
+   await deleteWorkflow.evaluate(assertFocus);
+   assert.deepEqual(await settingsScroll(),beforeDeleteScroll);
+   await activate(deleteWorkflow);
+   await activate(cancelDeletion);
+   await deletion.waitFor({state:'hidden'});
+   await deleteWorkflow.evaluate(assertFocus);
+   assert.deepEqual(await settingsScroll(),beforeDeleteScroll);
+   let deleteRequests=0;
+   const refuseDeletion=route=>{
+    if(route.request().method()!=='DELETE')return route.continue();
+    deleteRequests++;
+    return route.fulfill({status:409,json:{error:'Controlled deletion failure'}});
+   };
+   await page.route('**'+path,refuseDeletion);
+   await activate(deleteWorkflow);
+   const acknowledgement=deletion.getByRole('checkbox');
+   await activate(acknowledgement);
+   await activate(confirmDeletion);
+   await deletion.getByText('Controlled deletion failure',{exact:true}).waitFor();
+   assert.equal(await confirmDeletion.isDisabled(),true);
+   await activate(acknowledgement);
+   const retried=page.waitForResponse(response=>response.url()===web.origin+path&&response.request().method()==='DELETE');
+   await activate(confirmDeletion);
+   assert.equal((await retried).status(),409);
+   assert.equal(deleteRequests,2);
+   await cancelDeletion.click();
+   await deletion.waitFor({state:'hidden'});
+   await page.unroute('**'+path,refuseDeletion);
+   if(mobile)await page.setViewportSize({width:390,height:844});
    assert.equal(f.ok(await f.api('GET',path)).id,branch.id);
 
    const beforeTriggerChoice=f.ok(await f.api('GET',path+'/trigger'));

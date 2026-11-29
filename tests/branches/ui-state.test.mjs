@@ -567,9 +567,20 @@ test('changed workflow counts or blockers require fresh acknowledgement without 
 
 test('uncertain deletion reads back canonical pending cleanup without retrying DELETE; exact 404 retires once',async()=>{
  const f=await deletionActionFixture();f.scope.deleteError=new Error('Response lost');const request=f.scope.requestJson;f.scope.requestJson=async(path,init)=>{if(init?.method==='DELETE')f.scope.serverLife={...f.scope.serverLife,deleting:true};return request(path,init)};
- f.scope.acknowledged=true;f.scope.confirmDeletion();await f.scope.remove.pending;assert.equal(f.scope.deleteOpen,false);assert.equal(f.scope.deleted,undefined);assert.equal(f.calls.filter(c=>c.method==='DELETE').length,1);assert.equal(f.scope.deletionBlocked,true);
+ f.scope.acknowledged=true;f.scope.confirmDeletion();await f.scope.remove.pending;assert.equal(f.scope.deleteOpen,true);assert.equal(f.scope.deleted,undefined);assert.equal(f.calls.filter(c=>c.method==='DELETE').length,1);assert.equal(f.scope.deletionBlocked,true);
  f.scope.lifecycle.error=new f.ApiRequestError(503,'Unavailable');f.scope.checkRemoval();assert.equal(f.scope.deleted,undefined,'Service failure is not deletion proof');
  f.scope.lifecycle.error=new f.ApiRequestError(404,'Branch not found');f.scope.checkRemoval();f.scope.checkRemoval();assert.equal(f.scope.deleted,1);
+});
+
+test('accepted workflow cleanup keeps the confirmation open and prevents another DELETE',async()=>{
+ const f=await deletionActionFixture();
+ f.scope.deleteResult={deleted:false,pending:true};
+ f.scope.acknowledged=true;f.scope.confirmDeletion();await f.scope.remove.pending;
+ assert.equal(f.scope.deleteOpen,true);assert.equal(f.scope.deletionBlocked,true);
+ f.scope.acknowledged=true;f.scope.confirmDeletion();
+ assert.equal(f.calls.filter(c=>c.method==='DELETE').length,1);
+ f.scope.lifecycle.error=new f.ApiRequestError(404,'Branch not found');f.scope.checkRemoval();
+ assert.equal(f.scope.deleteOpen,false);assert.equal(f.scope.deleted,1);
 });
 
 test('failed deletion readback stays blocked and late owner cleanup cannot delete or clear another workflow',async()=>{
@@ -594,7 +605,7 @@ test('canonical workflow deletion defers navigation until cleanup and fences bot
 });
 
 test('a fresh deletion owner resumes durable pending cleanup and leaves only on canonical absence',async()=>{
- const f=await deletionActionFixture({deleting:true});assert.equal(f.scope.deleteOpen,false);assert.equal(f.scope.deletionBlocked,true);assert.equal(f.scope.deleted,undefined);assert.equal(f.calls.some(c=>c.method==='DELETE'),false);
+ const f=await deletionActionFixture({deleting:true});assert.equal(f.scope.deleteOpen,true);assert.equal(f.scope.deletionBlocked,true);assert.equal(f.scope.deleted,undefined);assert.equal(f.calls.some(c=>c.method==='DELETE'),false);
  f.scope.lifecycle.error=new f.ApiRequestError(404,'Branch not found');f.scope.checkRemoval();assert.equal(f.scope.deleted,1);
 });
 
