@@ -94,6 +94,15 @@ try{
    }
 
    await act(button('Every 3 hours'));
+   await every.fill('0');
+   const invalidStatus=inspector.getByText('Modified · Correct the highlighted fields before publishing',{exact:true});
+   await invalidStatus.waitFor();
+   await act(back);
+   await act(button('Every 3 hours · Modified'));
+   assert.equal(await every.inputValue(),'0');
+   await invalidStatus.waitFor();
+   await every.fill('3');
+   await invalidStatus.waitFor({state:'hidden'});
    await every.fill('4');
    await modified.waitFor();
    await act(back);

@@ -91,6 +91,12 @@ try{
    await click(button('Retry Chat'));
    assert.equal(await name.inputValue(),'Workflow briefing agent');
    assert.equal(await role.inputValue(),'Prepare a short briefing on the inputs.');
+   await role.fill('x'.repeat(8001));
+   await inspector.getByText('Agent Role must be 8000 characters or fewer',{exact:true}).waitFor();
+   assert.equal(await button('Create Agent').isDisabled(),true);
+   assert.deepEqual(chats,[]);
+   assert.deepEqual(agents,[]);
+   await role.fill('Prepare a short briefing on the inputs.');
    await click(button('Create Agent'));
    await inspector.getByText('Preparing workflow Chat…',{exact:true}).waitFor();
    assert.equal(await back.isDisabled(),true);
@@ -103,6 +109,10 @@ try{
    assert.equal(await back.isDisabled(),true);
    agentGate.resolve();
    await button('Retry Create Agent').waitFor();
+   await click(back);
+   await picker.waitFor();
+   await open();
+   assert.equal(await name.inputValue(),'Workflow briefing agent');
    assert.equal(await role.inputValue(),'Prepare a short briefing on the inputs.');
    await click(button('Retry Create Agent'));
    await picker.waitFor();

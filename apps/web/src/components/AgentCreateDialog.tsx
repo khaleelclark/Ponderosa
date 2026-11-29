@@ -19,6 +19,7 @@ import {
 } from "@mui/material";
 import type { SelectChangeEvent } from "@mui/material/Select";
 import type { AgentDto, ConversationDto, EngineDto, ProjectDto, CreateAgentRequest } from "@ponderosa/core";
+import { normalizeAgentRole } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
@@ -48,6 +49,21 @@ import {
 
 const UNSET = "";
 
+type WorkflowAgentAttempt = {
+  target: string;
+  destination: { projectId: string; id: string };
+  options: Omit<CreateAgentRequest, "conversationId">;
+};
+
+function readWorkflowAgentAttempt(key: string): WorkflowAgentAttempt | undefined {
+  const stored = window.localStorage.getItem(key);
+  if (stored === null) return undefined;
+  const attempt = JSON.parse(stored) as WorkflowAgentAttempt;
+  if (!attempt?.destination?.id || !attempt.destination.projectId || !attempt.options?.idempotencyKey || !attempt.target)
+    throw new Error("The saved Agent request could not be read.");
+  return attempt;
+}
+
 export interface AgentCreateFormProps {
   projects: ProjectDto[];
   engines: EngineDto[];
@@ -67,6 +83,8 @@ export interface AgentCreateFormProps {
   workflowSetup?: boolean;
   workflowDestination?: {
     ready: boolean;
+    attemptKey: string;
+    target: string;
     chat?: ConversationDto;
     providerFeedback?: ReactNode;
     chatFeedback?: ReactNode;
@@ -138,7 +156,12 @@ export function AgentCreateForm({
   const chats = chatsQuery.data ?? [];
   const fixedConversation = verifiedFixedConversation;
   const presets = presetsQuery.data ?? [];
-  const [title, setTitle] = useState(initialName ?? "");
+  const attemptKey = workflowDestination?.attemptKey;
+  const [savedAttempt] = useState(() => {
+    try { return attemptKey ? readWorkflowAgentAttempt(attemptKey) : undefined; }
+    catch { return undefined; }
+  });
+  const [title, setTitle] = useState(savedAttempt?.options.title ?? initialName ?? "");
   const [engine, setEngine] = useState(UNSET);
   const [model, setModel] = useState(UNSET);
   const [effort, setEffort] = useState(UNSET);
@@ -149,14 +172,14 @@ export function AgentCreateForm({
   const { conversationId, managerAgentId } = ownership;
   const [presetId, setPresetId] = useState(UNSET);
   const [initialMessage, setInitialMessage] = useState("");
-  const [role, setRole] = useState("");
+  const [role, setRole] = useState(savedAttempt?.options.role ?? "");
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
   const titleEditedRef = useRef(Boolean(initialName));
   const conversationEditedRef = useRef(false);
   const managerEditedRef = useRef(false);
   const pendingRef = useRef(false);
   const [phase, setPhase] = useState<"prepare" | "create">();
-  const workflowAttempt = useRef<{ destination: { projectId: string; id: string }; options: Omit<CreateAgentRequest, "conversationId"> }>();
+  const workflowAttempt = useRef(savedAttempt);
   const createAttemptRef = useRef<IdempotentAttempt<undefined> | undefined>(undefined);
   const initializedRef = useRef(false);
   const previousProjectIdRef = useRef(projectId);
@@ -201,25 +224,25 @@ export function AgentCreateForm({
     }
     initializedRef.current = true;
     previousProjectIdRef.current = projectId;
-    titleEditedRef.current = Boolean(initialName);
+    titleEditedRef.current = Boolean(savedAttempt || initialName);
     conversationEditedRef.current = false;
     managerEditedRef.current = false;
-    setTitle(initialName ?? pickAgentName([]));
+    setTitle(savedAttempt?.options.title ?? initialName ?? pickAgentName([]));
     setEngine(
-      initialEngine ??
+      savedAttempt?.options.engine ?? initialEngine ??
         (deferredWorkflowChat ? "" : project?.defaultEngine) ??
         soleAvailableEngineId(engines) ??
         UNSET,
     );
-    setModel(initialModel ?? (workflowSetup ? UNSET : project?.defaultModel) ?? UNSET);
-    setEffort(initialEffort ?? (workflowSetup ? UNSET : project?.defaultEffort) ?? UNSET);
+    setModel(savedAttempt?.options.model ?? initialModel ?? (workflowSetup ? UNSET : project?.defaultModel) ?? UNSET);
+    setEffort(savedAttempt?.options.effort ?? initialEffort ?? (workflowSetup ? UNSET : project?.defaultEffort) ?? UNSET);
     setOwnership({
       conversationId: fixedConversationId ?? UNSET,
       managerAgentId: UNSET,
     });
     setPresetId(UNSET);
     setInitialMessage("");
-    setRole("");
+    setRole(savedAttempt?.options.role ?? "");
   }, [
     engines,
     effectiveFixedConversationId,
@@ -228,6 +251,7 @@ export function AgentCreateForm({
     initialEngine,
     initialModel,
     initialName,
+    savedAttempt,
     workflowSetup,
     deferredWorkflowChat,
     project?.defaultEffort,
@@ -282,13 +306,34 @@ export function AgentCreateForm({
     effectiveFixedConversationId ||
     chats.some(chat => chat.id === conversationId && !chat.deletedAt),
   );
+  let normalizedRole: string | undefined, roleError: string | undefined;
+  if (workflowSetup) {
+    try { normalizedRole = normalizeAgentRole(role); }
+    catch (error) { roleError = (error as Error).message; }
+  }
+  const settleWorkflowAttempt = () => {
+    const attempt = workflowAttempt.current;
+    if (attemptKey && attempt) {
+      try {
+        if (readWorkflowAgentAttempt(attemptKey)?.options.idempotencyKey === attempt.options.idempotencyKey)
+          window.localStorage.removeItem(attemptKey);
+      } catch { /* A retained key still replays the same request. */ }
+    }
+    workflowAttempt.current = undefined;
+  };
   const create = useMutation({
     mutationFn: async () => {
-      if (workflowAttempt.current) {
-        const { destination, options } = workflowAttempt.current;
+      const saved = attemptKey ? readWorkflowAgentAttempt(attemptKey) : undefined;
+      if (saved) {
+        if (saved.target !== workflowDestination?.target)
+          throw new Error("Return this step to its original Agent target to retry its saved request.");
+        workflowAttempt.current = saved;
+        const { destination, options } = saved;
         setPhase("create");
         return { agent: await api.createAgent(destination.projectId, destination.id, options), projectId: destination.projectId };
       }
+      if (workflowAttempt.current) throw new Error("This saved request has been settled. Return to step settings and check the Agent picker.");
+      if (roleError) throw new Error(roleError);
       const options = {
         title: title.trim(),
         engine: selectedEngine,
@@ -300,7 +345,7 @@ export function AgentCreateForm({
           : undefined,
         presetId: presetId || undefined,
         managerAgentId: managerAgentId || undefined,
-        ...(workflowSetup ? { role: role.trim() || undefined } : { initialMessage: initialMessage.trim() || undefined }),
+        ...(workflowSetup ? { role: normalizedRole } : { initialMessage: initialMessage.trim() || undefined }),
       };
       if (workflowDestination) setPhase("prepare");
       const destination = workflowDestination
@@ -314,14 +359,17 @@ export function AgentCreateForm({
       );
       const payload = { ...options, idempotencyKey: createAttemptRef.current.idempotencyKey };
       if (workflowDestination) {
-        workflowAttempt.current = { destination, options: payload };
+        const key = workflowDestination.attemptKey;
+        if (readWorkflowAgentAttempt(key)) throw new Error("An Agent request is already saved for this step. Retry to resume it.");
+        const attempt = { target: workflowDestination.target, destination: { id: destination.id, projectId: destination.projectId }, options: payload };
+        window.localStorage.setItem(key, JSON.stringify(attempt));
+        workflowAttempt.current = attempt;
         setPhase("create");
       }
       return { agent: await api.createAgent(destination.projectId, destination.id, payload), projectId: destination.projectId };
     },
     onSuccess: ({ agent, projectId }) => {
       createAttemptRef.current = undefined;
-      workflowAttempt.current = undefined;
       if ("recovering" in agent) {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.agents.project(projectId),
@@ -338,10 +386,11 @@ export function AgentCreateForm({
         });
       }
       onCreated(projectId, agent);
+      settleWorkflowAttempt();
     },
     onError: error => {
-      if (workflowAttempt.current && error instanceof ApiRequestError && error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status)) {
-        workflowAttempt.current = undefined;
+      if (workflowAttempt.current && error instanceof ApiRequestError && [400, 422].includes(error.status)) {
+        settleWorkflowAttempt();
         createAttemptRef.current = undefined;
       }
     },
@@ -365,6 +414,7 @@ export function AgentCreateForm({
     pendingRef.current = false;
     onPendingChange?.(false);
     onCreated(agent.projectId, agent);
+    settleWorkflowAttempt();
   }, [recoveringId, recovered.data, queryClient, onCreated, onPendingChange]);
 
   const workflowFieldsLocked = Boolean(workflowDestination && (create.isPending || workflowAttempt.current));
@@ -496,7 +546,7 @@ export function AgentCreateForm({
         fullWidth
       />
       {workflowSetup ? <>
-        <TextField label="Agent Role" placeholder="Describe This Agent’s Standing Responsibilities" multiline minRows={3} disabled={workflowFieldsLocked} value={role} onChange={event => setRole(event.target.value)} />
+        <TextField label="Agent Role" placeholder="Describe This Agent’s Standing Responsibilities" multiline minRows={3} disabled={workflowFieldsLocked} value={role} error={Boolean(roleError)} helperText={roleError} onChange={event => setRole(event.target.value)} />
         <Accordion disableGutters expanded={aiSettingsOpen || Boolean(activeEngine && !engineIsAvailable(activeEngine))} onChange={(_, open) => setAiSettingsOpen(open)}><AccordionSummary expandIcon={<ExpandMoreIcon />}>AI Settings</AccordionSummary><AccordionDetails><Stack spacing={2}>{runtimeFields}</Stack></AccordionDetails></Accordion>
         {workflowDestination?.providerFeedback}
       </> : runtimeFields}
@@ -593,6 +643,8 @@ export function AgentCreateForm({
       ) : null}
       {create.isError ? (
         <Alert severity="error">{String(create.error)}{workflowAttempt.current && " Retry will use the original Agent details."}</Alert>
+      ) : savedAttempt && !create.isPending && !recoveringId ? (
+        <Alert severity="info">Retry to confirm the earlier Agent request using the original details.</Alert>
       ) : null}
       <Stack direction="row" spacing={1} sx={{
         justifyContent: "flex-end",
@@ -622,7 +674,7 @@ export function AgentCreateForm({
           disabled={
             create.isPending || (!workflowAttempt.current && (
               (workflowDestination ? !workflowDestination.ready : !projectId || !conversationId || !conversationAvailable || fixedConversationLoading) ||
-              !title.trim() || !engineIsAvailable(activeEngine)
+              !title.trim() || Boolean(roleError) || !engineIsAvailable(activeEngine)
             ))
           }
           onClick={() => {
@@ -632,7 +684,7 @@ export function AgentCreateForm({
             create.mutate();
           }}
         >
-          {create.isPending ? "Creating…" : workflowDestination && create.isError ? "Retry Create Agent" : "Create Agent"}
+          {create.isPending ? "Creating…" : workflowDestination && (create.isError || workflowAttempt.current) ? "Retry Create Agent" : "Create Agent"}
         </Button>
       </Stack>
     </Stack>

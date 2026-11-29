@@ -18,14 +18,14 @@ import {engineIsAvailable} from '../../conversationEngine';
 import type {AgentSetupRequest} from './AgentStepFields';
 /** Real-resource creation composes the shared Chat, Agent and team owners; it never publishes a workflow. */
 interface WorkflowAgentSetupProps {
- branchId:string;chatId:string;request:AgentSetupRequest;engines:EngineDto[];
+ branchId:string;chatId:string;request:AgentSetupRequest;targetBinding?:string;engines:EngineDto[];
  onComplete(agent:AgentDto):void;onClose():void;onPendingChange(pending:boolean):void;
 }
 export function WorkflowAgentSetup(props:WorkflowAgentSetupProps):JSX.Element {
  return props.request.kind==='agent'?<NewWorkflowAgent {...props}/>:<WorkflowTeamSetup {...props}/>;
 }
 
-function NewWorkflowAgent({branchId,chatId,onComplete,onClose,onPendingChange}:WorkflowAgentSetupProps):JSX.Element {
+function NewWorkflowAgent({branchId,chatId,request,targetBinding,onComplete,onClose,onPendingChange}:WorkflowAgentSetupProps):JSX.Element {
  const client=useQueryClient(),locked=useRef(false),[pending,setPending]=useState(false);
  const owner={product:'branches' as const,branchId};
  const belongs=(item:ChatCreationAttempt)=>item.origin==='workflow_agent_setup'&&sameCreationOwner(item.owner,owner);
@@ -75,7 +75,9 @@ function NewWorkflowAgent({branchId,chatId,onComplete,onClose,onPendingChange}:W
  return <WorkflowInspectorPage title="New Agent" onBack={close} backLabel="Back to step settings" pending={pending}>
   <Stack spacing={2}>
    <AgentCreateForm projects={[]} engines={providers.data??[]} fixedProjectId={chat?.projectId} fixedConversationId={chat?.id} workflowSetup
-    workflowDestination={{ready,chat,prepare,providerFeedback,chatFeedback}} onPendingChange={reportPending} onCancel={close}
+    workflowDestination={{ready,chat,prepare,providerFeedback,chatFeedback,
+     attemptKey:'ponderosa.workflow-agent-attempt:'+JSON.stringify([branchId,request.nodeId]),
+     target:JSON.stringify([request.target,targetBinding])}} onPendingChange={reportPending} onCancel={close}
     onCreated={(projectId,agent)=>{
      try{
       const journal=readDurableChatAttempts();
