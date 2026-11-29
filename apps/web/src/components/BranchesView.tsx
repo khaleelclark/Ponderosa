@@ -305,15 +305,18 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  const review=useMutation({mutationFn:async(startedDraft:Draft)=>{const sequence=selection.current,payload={...startedDraft,bindings:bindDefinitionDirectories(startedDraft.definition,startedDraft.bindings,contexts.data?.find(c=>c.id===startedDraft.chatId)?.workingDirectory),idempotencyKey:createClientId()};return {sequence,draftRevision:branchDraftRevision(startedDraft),input:payload,result:await requestJson<BranchDeploymentPreviewDto>('/api/branches/preview',{method:'POST',body:JSON.stringify(payload)})}},onSuccess:(result,startedDraft)=>{const leaving=workflowLeave.current?.kind==='save'&&workflowLeave.current.draft===startedDraft?workflowLeave.current:undefined;if(result.sequence===selection.current&&result.draftRevision===draftRevision.current&&!pendingAdvanced.current){if(leaving)leaving.attempt=result;setPreview(result)}else if(leaving)finishWorkflowLeave(false,leaving)},onError:(_error,startedDraft)=>{if(workflowLeave.current?.draft===startedDraft)finishWorkflowLeave()},onSettled:()=>actionLocks.current.delete('review')});
  const deploy=useMutation({mutationFn:(attempt:NonNullable<typeof preview>)=>requestJson<DeployBranchResponse>('/api/branches/deploy',{method:'POST',body:JSON.stringify(attempt.input)}),onSuccess:async(branch,attempt)=>{
   const leaving=workflowLeave.current?.attempt===attempt?workflowLeave.current:undefined;let synchronized=false;
-  const owned=routeOwner.current.branchId===branch.id&&!routeOwner.current.global;
+  const publicationRoute=routeOwner.current;
+  const owned=publicationRoute.branchId===branch.id&&!publicationRoute.global;
   if(owned)setPreview(undefined);
   const readback=owned&&attempt.draftRevision===draftRevision.current&&!pendingAdvanced.current?select(branch,true,attempt.draftRevision,true):undefined;
   client.setQueryData<BranchDto>(['branch',branch.id],branch);
   if(owned){if(readback){synchronized=await readback;if(synchronized){
-    if(!attempt.input.expectedVersionId&&!leaving)requestAnimationFrame(()=>{
-     if(routeOwner.current.branchId===branch.id&&!routeOwner.current.global)runButton.current?.focus({preventScroll:true});
+    if(!leaving)requestAnimationFrame(()=>{
+     if(routeOwner.current!==publicationRoute)return;
+     if(!attempt.input.expectedVersionId)runButton.current?.focus({preventScroll:true});
+     else if(document.activeElement===document.body)document.getElementById('branch-workflow-tab')?.focus({preventScroll:true});
     });
-    else notify({message:'Workflow Saved',key:`workflow-save:${branch.id}`});
+    if(attempt.input.expectedVersionId||leaving)notify({message:'Workflow Saved',key:`workflow-save:${branch.id}`});
    }}else setDeployedUpdate({branch,reason:'dirty'})}
   if(leaving)finishWorkflowLeave(synchronized,leaving);
   void client.invalidateQueries({queryKey:['branches']});void client.invalidateQueries({queryKey:['branch-versions',branch.id]});void client.invalidateQueries({queryKey:['branch-trigger']});void client.invalidateQueries({queryKey:['branch',branch.id]})
@@ -756,11 +759,18 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
    </WorkflowInspector>
   </Box>
   {(mobileWorkspace||mobileNavigationMounted)&&<SwipeableDrawer open={mobileWorkspace&&mobileNavOpen&&!leaveConfirmationOpen} onOpen={()=>{if(mobileWorkspace&&!leaveConfirmationOpen)setMobileNavOpen(true)}} onClose={closeMobileNavigation} ModalProps={{disableRestoreFocus:true}} SlideProps={{onExited:restoreMobileNavigationFocus}} disableDiscovery disableSwipeToOpen={!mobileWorkspace} swipeAreaWidth={24} SwipeAreaProps={{style:{touchAction:'pan-y'},onTouchStart:()=>{if(mobileWorkspace)setMobileNavigationMounted(true)}}} hysteresis={0.25} PaperProps={{sx:{width:'auto',maxWidth:'100vw',height:'100dvh',overflow:'hidden'}}}>{(mobileNavOpen||mobileNavigationMounted)&&<BranchesSidebar profile={preferences.data?.profile} onGlobal={onGlobal} onHome={()=>{navigate({tab:'workflow'},false,closeMobileNavigation)}} onSearch={openGlobalSearch} notifications={<BranchNotifications onNavigate={next=>{navigate(next,false,closeMobileNavigation)}}/>} drawer panel={sidebarPanel(true)} onDismiss={closeMobileNavigation}/>}</SwipeableDrawer>}
-  <TextInputDialog open={Boolean(creationForm&&creationForm===route)} title="New Workflow" label="Workflow Name" confirmLabel="Create" focusConfirm={false}
+  <TextInputDialog open={Boolean(creationForm&&creationForm===route)} title="New Workflow" label="Workflow Name" confirmLabel="Create" focusConfirm={false} disableRestoreFocus
    initialValue={creation.current.blank?.name??newDefinition().name}
    validate={value=>validateWorkflowName(value)??(creation.current.blank&&value.trim()!==creation.current.blank.name?'Retry the previous creation before choosing another name.':undefined)}
    onCancel={()=>setCreationForm(undefined)}
-   onExited={()=>{if(!leaveConfirmationOpen&&document.activeElement===document.body)restoreOverlayFocus(creationOpener.current);creationOpener.current=undefined}}
+   onExited={()=>{
+    const opener=creationOpener.current;
+    creationOpener.current=undefined;
+    // The dialog can still hold focus until the exit transition unmounts it.
+    requestAnimationFrame(()=>{
+     if(!leaveConfirmationOpen&&document.activeElement===document.body)restoreOverlayFocus(opener);
+    });
+   }}
    onConfirm={name=>{setCreationForm(undefined);void createBranch('blank',false,name.trim())}}/>
   <GlobalChatSearch open={globalSearchOpen} onClose={()=>setGlobalSearchOpen(false)} onExited={restoreSearchTrigger} onSelect={selection=>void openGlobalSearchSelection(selection)}/>
   {fullExport&&<BranchPackageExportDialog key={fullExport.branchId} source={fullExport} pending={exportPending} error={exportError} onCancel={()=>setFullExport(undefined)} onConfirm={confirmFullExport}/>}

@@ -123,18 +123,29 @@ try{
    assert.equal(requests.filter(path=>path===samplePath+'/executions').length,1);
    assert.equal(requests.filter(path=>path.endsWith('/resolve')).length,1);
 
-   if(mobile)await click(navButton);
    const navigation=page.getByRole('complementary',{name:'Workflows Navigation'});
    const directoryCreate=button('New Workflow',navigation);
-   await click(directoryCreate);
-   await name.waitFor();
-   assert.equal(await name.evaluate(node=>node===document.activeElement),true);
-   await click(button('Cancel',creation));
-   await creation.waitFor({state:'hidden'});
    const returnTarget=mobile?navButton:directoryCreate;
-   await page.waitForFunction(label=>document.activeElement?.textContent===label||document.activeElement?.getAttribute('aria-label')===label,mobile?'Open Workspace Navigation':'New Workflow');
-   assert.equal(await returnTarget.evaluate(node=>node===document.activeElement),true);
+   for(const cancel of mobile?['immediate','after drawer exit','keyboard']:['immediate']){
+    if(mobile)await click(navButton);
+    await click(directoryCreate);
+    await name.waitFor();
+    assert.equal(await name.evaluate(node=>node===document.activeElement),true);
+    if(cancel!=='immediate')await page.locator('.MuiDrawer-root').waitFor({state:'hidden'});
+    if(cancel==='keyboard')await page.keyboard.press('Escape');
+    else await click(button('Cancel',creation));
+    await creation.waitFor({state:'hidden'});
+    await page.waitForFunction(label=>document.activeElement?.textContent===label||document.activeElement?.getAttribute('aria-label')===label,mobile?'Open Workspace Navigation':'New Workflow');
+    assert.equal(await returnTarget.evaluate(node=>node===document.activeElement),true);
+    assert.equal(runId(),executionId);
+    if(mobile){
+     assert.equal(await navButton.evaluate(node=>getComputedStyle(node).outlineStyle),cancel==='keyboard'?'solid':'none');
+     await page.keyboard.press('Tab');
+     assert.ok(await page.evaluate(()=>document.activeElement?.closest('main')));
+    }
+   }
    assert.equal(requests.filter(path=>path==='/api/branches').length,mobile?1:2);
+   steps.push('Cancel New Workflow from a selected run restores focus without creating a workflow');
    if(mobile)await click(navButton);
    await click(directoryCreate);
    await name.fill('  Quarterly report approval  ');
@@ -260,8 +271,14 @@ try{
    assert.equal(await prompt.inputValue(),draftPrompt);
    await click(back);
    await click(reviewPublish);
-   await click(button('Publish workflow',inspector));
+   const publish=button('Publish workflow',inspector);
+   await page.route('**/api/branches/deploy',route=>route.fulfill({status:409,json:{error:'Fixture refused publication'}}),{times:1});
+   await click(publish);
+   await inspector.getByRole('alert').getByText('Fixture refused publication',{exact:true}).waitFor();
+   assert.equal(f.ok(await f.api('GET',manualPath)).versionId,firstVersion);
+   await click(publish);
    await inspector.waitFor({state:'hidden'});
+   await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
    const secondVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.notEqual(secondVersion,firstVersion);
    await click(button('Run once'));
@@ -269,8 +286,37 @@ try{
    await page.waitForURL(url=>url.searchParams.get('execution')!==pinnedRun.execution.id&&url.searchParams.get('tab')==='executions');
    await manualDetails.getByText(draftPrompt,{exact:true}).waitFor();
    assert.equal(f.ok(await f.api('GET',`/api/branch-executions/${runId()}`)).execution.versionId,secondVersion);
-   steps.push('Dirty draft stays editable while Run uses published prompt, then published edit takes effect');
+   steps.push('Dirty draft stays editable while Run uses published prompt, then successful publication restores focus and uses the edited prompt');
 
+   if(!mobile){
+    await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+    await click(approval);
+    await prompt.fill('Publish while focus moves elsewhere.');
+    await click(back);
+    await click(reviewPublish);
+    const versionReadback=new RegExp(manualPath+'/versions/(?!'+secondVersion+'$)[^/]+$');
+    const readbackGate=Promise.withResolvers();
+    await page.route(versionReadback,async route=>{
+     await readbackGate.promise;
+     await route.continue();
+    });
+    try{
+     const reading=page.waitForRequest(versionReadback);
+     await click(publish);
+     await reading;
+     await inspector.waitFor({state:'hidden'});
+     const settingsTab=page.getByRole('tab',{name:'Settings',exact:true});
+     await settingsTab.focus();
+     readbackGate.resolve();
+     await reviewPublish.waitFor({state:'hidden'});
+     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+     assert.equal(await settingsTab.evaluate(node=>node===document.activeElement),true);
+    }finally{
+     readbackGate.resolve();
+     await page.unroute(versionReadback);
+    }
+    steps.push('Publication readback preserves focus moved to Settings');
+   }
 
    const file=(name,content)=>({name,mimeType:'application/json',buffer:Buffer.from(content)});
    const choose=async(control,value)=>{

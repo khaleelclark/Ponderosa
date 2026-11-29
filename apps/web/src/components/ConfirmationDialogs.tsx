@@ -27,6 +27,7 @@ interface FormDialogShellProps {
   focusCancel?: boolean;
   focusConfirm?: boolean;
   disableBackdropClose?: boolean;
+  disableRestoreFocus?: boolean;
   maxWidth?: DialogProps["maxWidth"];
   secondaryAction?: { label: string; onClick(): void; disabled?: boolean };
   onCancel(): void;
@@ -49,6 +50,7 @@ function FormDialogShell({
   focusCancel = false,
   focusConfirm = true,
   disableBackdropClose = false,
+  disableRestoreFocus,
   maxWidth = "xs",
   secondaryAction,
   onCancel,
@@ -96,7 +98,7 @@ function FormDialogShell({
   return (
     <Dialog open={open} onClose={(_event, reason) => {
       if (reason !== "backdropClick" || !disableBackdropClose) close();
-    }} fullWidth maxWidth={maxWidth}
+    }} fullWidth maxWidth={maxWidth} disableRestoreFocus={disableRestoreFocus}
       aria-busy={pending || undefined} slotProps={{ transition: { onExited } }}>
       <DialogTitle>{title}</DialogTitle>
       <DialogContent sx={secondary ? { overflowWrap: "anywhere" } : undefined}>{body}</DialogContent>
@@ -125,6 +127,7 @@ export interface ConfirmDialogProps {
   focusCancel?: boolean;
   focusConfirm?: boolean;
   disableBackdropClose?: boolean;
+  disableRestoreFocus?: boolean;
   secondaryAction?: FormDialogShellProps["secondaryAction"];
   maxWidth?: DialogProps["maxWidth"];
   onCancel(): void;
