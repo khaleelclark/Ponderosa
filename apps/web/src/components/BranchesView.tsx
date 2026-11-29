@@ -137,7 +137,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  const connection=useWorkspaceStream({projectPreferences:value=>preferenceWriter.current!.projectCanonical(value)});
  const preferences=useWorkspacePreferences(preferenceWriter.current);
  useWorkspaceFont(preferences.data?.fontFamily);
- const onGlobal=(global:NonNullable<BranchRoute['global']>)=>{navigate({...route,global},false,()=>setMobileNavOpen(false))};
+ const onGlobal=(global:NonNullable<BranchRoute['global']>)=>{navigate({...route,global},false,()=>{if(!route.global)setProviderReturn(undefined);setMobileNavOpen(false)})};
  const health=useQuery({queryKey:queryKeys.health.all,queryFn:()=>realApi.getHealth(),enabled:Boolean(route.global),staleTime:60000});
  const theme=useTheme(),mobileWorkspace=useMediaQuery(theme.breakpoints.down('md'));
  const [mobileNavOpen,setMobileNavOpen]=useState(false),[globalSearchOpen,setGlobalSearchOpen]=useState(false);
