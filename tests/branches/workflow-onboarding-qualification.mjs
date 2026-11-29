@@ -413,7 +413,7 @@ try{
    assert.deepEqual(errors,[]);
    console.log(JSON.stringify({viewport,passed:true,steps}));
   }catch(error){
-   console.error(JSON.stringify({url:page.url(),dialogs,errors,visible:(await page.locator('body').innerText()).slice(-2200)}));
+   console.error(JSON.stringify({url:page.url(),dialogs,errors,focused:await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,700)),visible:(await page.locator('body').innerText()).slice(-2200)}));
    throw error;
   }finally{
    await context.close();

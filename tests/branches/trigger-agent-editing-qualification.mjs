@@ -130,7 +130,7 @@ try{
    assert.equal(await steer.isDisabled(),true);
    await inspector.getByText(/A following step uses this step’s result/).waitFor();
    await act(inspector.locator('summary').filter({hasText:'Connection options'}));
-   const nextInput=inspector.getByRole('combobox',{name:'Text passed to the next step',exact:true});
+   const nextInput=inspector.getByRole('combobox',{name:/^Text passed to the next step/});
    await act(nextInput);
    await act(page.getByRole('option',{name:'Explicit Text',exact:true}));
    await inspector.getByRole('textbox',{name:'Explicit Input',exact:true}).fill('Independent input');
@@ -153,6 +153,9 @@ try{
    await explicit.waitFor();
    await page.waitForFunction(()=>document.activeElement?.tagName==='TEXTAREA'&&document.activeElement.value==='Independent input');
    console.log(`PASS ${viewport.width}×${viewport.height} trigger draft, publication, undo, failed publish, discard, four saved Agent modes and radio layout`);
+  }catch(error){
+   console.error({viewport,url:page.url(),visible:(await page.locator('body').innerText()).slice(-2200)});
+   throw error;
   }finally{await context.close()}
  }
  passed=true;
