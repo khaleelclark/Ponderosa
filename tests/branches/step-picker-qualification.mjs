@@ -164,8 +164,8 @@ try{
    assert.deepEqual(await read(path+'/versions/'+original.versionId),originalVersion);
    assert.deepEqual(await read(path+'/trigger'),originalTrigger);
    assert.equal((await read(runPath)).execution.output,'Retain this result');
-   await activate(button('Run once'));
-   await inspector.getByText('Run uses published version '+original.versionId+' · unpublished edits excluded',{exact:true}).waitFor();
+   await activate(button('Run published version'));
+   await inspector.getByText('This run uses the last published version. Your edits are still a draft.',{exact:true}).waitFor();
    await activate(back);
 
    await activate(button(add,outline));

@@ -1255,8 +1255,8 @@ test('expanded Branch actions share the title row while ordinary frame defaults 
  scope.useWorkspaceHeaderCollapse=()=>({collapsed:true,toggleCollapsed(){}});const collapsed=render({...props,statusBeforePrimaryActions:true});assert.equal(collapsed.props.primaryActions,props.primaryActions,'Collapsed and expanded Branch headers keep one usage destination contract');assert.equal(collapsed.props.singleRow,false,'Ordinary defaults keep their existing compact layout');assert.equal(render({...props,collapsedSingleRow:true}).props.singleRow,true,'Branches explicitly opts into one collapsed row');
  const compact=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='CompactWorkspaceHeader'),renderCompact=vm.runInNewContext(ts.transpile(`(${compact.getText(ast).replace(/^export /,'')})`,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope);
  const ordinaryCompact=renderCompact({...props,tabs:React.createElement('div')}),single=renderCompact({...props,tabs:React.createElement('div'),singleRow:true});
- assert.match(ordinaryCompact.props.children.props.sx['@container (max-width: 40rem)'].gridTemplateAreas,/".*" "/,'Other consumers retain their current two-row narrow arrangement');
- assert.equal(single.props.children.props.sx['@container (max-width: 40rem)'].gridTemplateAreas,undefined,'The Branch narrow override retains the single-row areas');assert.match(single.props.children.props.sx['@container (max-width: 40rem)'].gridTemplateColumns,/44px/,'A scrollable tab remains a full touch target');
+ assert.match(ordinaryCompact.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateAreas,/".*" "/,'Other consumers retain their current two-row narrow arrangement');
+ assert.equal(single.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateAreas,undefined,'The Branch narrow override retains the single-row areas');assert.match(single.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateColumns,/44px/,'A scrollable tab remains a full touch target');
 });
 
 
@@ -1586,7 +1586,7 @@ async function workflowRunFixture(t,submit=async()=>({id:'accepted-run',branchId
  let intent=0;s.createClientId=()=>`new-run-intent-${++intent}`;const readWorkflow=s.requestJson;s.currentDraft.current=s.draft;s.requestJson=async(path,init)=>{if(!init?.body)return readWorkflow(path,init);f.requests.push({path,body:JSON.parse(init.body)});return submit()};
  const client=new QueryClient({defaultOptions:{mutations:{retry:false,gcTime:Infinity}}});let observer;
  s.useMutation=options=>{observer=new MutationObserver(client,options);return observer.getCurrentResult()};f.load('run');const unsubscribe=observer.subscribe(()=>{});t.after(()=>{unsubscribe();client.clear()});
- const primitive=({children})=>React.createElement('div',null,children),mui=Object.fromEntries(['Alert','DialogActions','DialogContent','DialogTitle','Stack'].map(name=>[name,primitive]));
+ const primitive=({children})=>React.createElement('div',null,children),mui=Object.fromEntries(['Alert','Box','DialogActions','DialogContent','DialogTitle','Stack','Typography'].map(name=>[name,primitive]));
  mui.Alert=props=>React.createElement('div',null,props.children,props.action);mui.Dialog=props=>{dialogs.push(props);return props.open?React.createElement('section',null,props.children):null};mui.Button=props=>{buttons.push(props);return React.createElement('button',{disabled:props.disabled},props.children)};mui.TextField=props=>{fields.push(props);return null};
  const exports={};f.vm.runInNewContext(f.ts.transpile(readFileSync(new URL('../../apps/web/src/components/ConfirmationDialogs.tsx',import.meta.url),'utf8'),{module:f.ts.ModuleKind.CommonJS,target:f.ts.ScriptTarget.ES2022,jsx:f.ts.JsxEmit.React}),{exports,React,require:name=>name==='@mui/material'?mui:name.endsWith('/WorkflowInspectorPage')?{WorkflowInspectorPage:props=>{dialogs.push({...props,onClose:props.onBack});return React.createElement('section',null,props.children,props.actions)}}:require(name)});
  Object.assign(s,mui,{ConfirmDialog:exports.ConfirmDialog});let dialog;
@@ -1597,7 +1597,7 @@ async function workflowRunFixture(t,submit=async()=>({id:'accepted-run',branchId
 
 test('header Run uses the published workflow without changing its schedule, fences duplicate clicks and opens the accepted run',async t=>{
  let finish;const f=await workflowRunFixture(t,()=>new Promise(resolve=>{finish=resolve})),s=f.scope;s.draft.definition.trigger={kind:'schedule',configRef:'schedule'};const trigger=JSON.stringify(s.draft.definition.trigger);
- f.render();s.openRun();const key=s.occurrenceKey;f.render();assert.equal(f.dialogs[0].title,'Run Published Workflow');assert.equal(f.button('Run Published Workflow').disabled,false);assert.match(f.render(),/unpublished edits excluded/);
+ f.render();s.openRun();const key=s.occurrenceKey;f.render();assert.equal(f.dialogs[0].title,'Run Published Workflow');assert.equal(f.button('Run Published Workflow').disabled,false);assert.match(f.render(),/This run uses the last published version/);
  const click=f.button('Run Published Workflow').onClick,pending=click();assert.equal(click(),undefined);f.dialogs[0].onClose({},'escapeKeyDown');assert.equal(s.runOpen,true,'The shared shell fences immediate dismissal before mutation pending renders');
  await new Promise(resolve=>setImmediate(resolve));f.render();assert.equal(f.button('Submitting…').disabled,true);assert.equal(f.dialogs[0].pending,true);assert.equal(f.field().disabled,true);assert.equal(f.requests.length,1);
  assert.deepEqual(JSON.parse(JSON.stringify(f.requests[0])),{path:'/api/branches/owner/executions',body:{occurrenceKey:key,input:'  First line\r\nSecond line 😀  ',expectedVersionId:s.current.versionId}});assert.equal(JSON.stringify(s.draft.definition.trigger),trigger,'Run never changes the saved trigger or publishes the draft');
@@ -1613,15 +1613,15 @@ test('Run confirmation keeps the reviewed version when a newer workflow is publi
  }),s=f.scope;
  const reviewed=s.current.versionId;
  f.render();s.openRun();const key=s.occurrenceKey;
- assert.ok(f.render().includes('published version '+reviewed));
+ assert.ok(f.render().includes('Published version: '+reviewed));
  s.current={...s.current,versionId:'newly-published'};
  const click=f.button('Run Published Workflow').onClick;
  await assert.rejects(click(),/published workflow version changed/);
  assert.deepEqual(f.requests[0].body,{occurrenceKey:key,input:s.input,expectedVersionId:reviewed});
- assert.ok(f.render().includes('published version '+reviewed));
+ assert.ok(f.render().includes('Published version: '+reviewed));
  assert.equal(f.navigations.length,0);
  f.dialogs[0].onClose();f.render();s.openRun();
- assert.ok(f.render().includes('published version newly-published'));
+ assert.ok(f.render().includes('Published version: newly-published'));
  await f.button('Run Published Workflow').onClick();
  assert.equal(f.requests[1].body.expectedVersionId,'newly-published');
  assert.notEqual(f.requests[1].body.occurrenceKey,key);
@@ -1633,12 +1633,12 @@ test('canceled rerun opens the existing form with copied input and submits the r
  s.routeOwner.current={branchId:'owner',tab:'executions',executionId:'canceled-run'};
  const priorKey=s.occurrenceKey;
  f.render();s.openRerun({id:'canceled-run',branchId:'owner',versionId:'earlier-version'},'Previous input');
- assert.match(f.render(),/new run will use published version/);
+ assert.match(f.render(),/new run will use the last published version/);
  assert.equal(f.field().value,'Previous input');
  assert.notEqual(s.occurrenceKey,priorKey);
  const reviewed=s.current.versionId;
  f.field().onChange({target:{value:'My revised input'}});s.current={...s.current,versionId:'newly-published'};
- assert.ok(f.render().includes('published version '+reviewed));
+ assert.ok(f.render().includes('Published version: '+reviewed));
  await f.button('Start new run').onClick();
  assert.equal(f.requests[0].body.input,'My revised input');
  assert.equal(f.requests[0].body.expectedVersionId,reviewed);

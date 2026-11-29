@@ -123,6 +123,7 @@ try{
    await inspector.getByText('Correct the trigger fields before reviewing publication.').waitFor();
    await back.click();
    assert.equal(await page.getByRole('button',{name:'Review changes',exact:true}).isDisabled(),true);
+   if(mobile)await activate(page.getByRole('button',{name:'Fit Workflow',exact:true}));
    await start.click();
    assert.equal(await interval.inputValue(),'');
    await interval.fill('15');
@@ -151,9 +152,9 @@ try{
    await stepHeader.getByRole('button',{name:'Expand Workflow',exact:true}).waitFor();
    await inspector.getByRole('textbox',{name:'Name',exact:true}).fill('Review edited request');
    await back.click();
-   await activate(run);
-   await inspector.getByText('Run uses published version '+initial.versionId+' · unpublished edits excluded',{exact:true}).waitFor();
-   await activate(back);
+   await activate(page.getByRole('button',{name:'Run published version',exact:true}));
+   await inspector.getByText('This run uses the last published version. Your edits are still a draft.',{exact:true}).waitFor();
+   await back.press('Escape');
    const reviewButton=page.getByRole('button',{name:'Review changes',exact:true});
    await page.route('**/api/branches/preview',route=>route.fulfill({status:400,json:{error:'Fixture review validation failed'}}),{times:1});
    await reviewButton.click();

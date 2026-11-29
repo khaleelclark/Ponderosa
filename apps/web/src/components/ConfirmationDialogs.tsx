@@ -25,6 +25,7 @@ interface FormDialogShellProps {
   confirmDisabled?: boolean;
   cancelLabel?: string;
   focusCancel?: boolean;
+  focusConfirm?: boolean;
   disableBackdropClose?: boolean;
   maxWidth?: DialogProps["maxWidth"];
   secondaryAction?: { label: string; onClick(): void; disabled?: boolean };
@@ -46,6 +47,7 @@ function FormDialogShell({
   confirmDisabled = false,
   cancelLabel = "Cancel",
   focusCancel = false,
+  focusConfirm = true,
   disableBackdropClose = false,
   maxWidth = "xs",
   secondaryAction,
@@ -65,7 +67,7 @@ function FormDialogShell({
   const secondary = secondaryAction && <Button onClick={secondaryAction.onClick} disabled={pending || secondaryAction.disabled}>{secondaryAction.label}</Button>;
   const confirm = (
     <Button
-          autoFocus={!inWorkflowInspector && !focusCancel}
+          autoFocus={!inWorkflowInspector && !focusCancel && focusConfirm}
           color={confirmColor}
           variant="contained"
           disabled={pending || confirmDisabled}
@@ -121,6 +123,7 @@ export interface ConfirmDialogProps {
   confirmDisabled?: boolean;
   cancelLabel?: string;
   focusCancel?: boolean;
+  focusConfirm?: boolean;
   disableBackdropClose?: boolean;
   secondaryAction?: FormDialogShellProps["secondaryAction"];
   maxWidth?: DialogProps["maxWidth"];

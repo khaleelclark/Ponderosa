@@ -103,6 +103,7 @@ export interface TabbedWorkspaceFrameProps<T extends string> {
   actions?: ReactNode;
   /** Reuse the persistent usage owner through an owner-specific action menu. */
   primaryActions?: ReactNode;
+  actionRow?: ReactNode;
   /** A collapsed owner may reuse shared controls through its own action menu. */
   collapsedActions?: ReactNode;
   /** Chat/Agent mobile chrome gives controls priority over title width. */
@@ -200,6 +201,7 @@ export function CompactWorkspaceHeader({
   tabs,
   collapseAction,
   primaryActions,
+  actionRow,
   singleRow = false,
 }: {
   icon: ReactElement;
@@ -212,6 +214,7 @@ export function CompactWorkspaceHeader({
   tabs?: ReactNode;
   collapseAction?: ReactNode;
   primaryActions?: ReactNode;
+  actionRow?: ReactNode;
   singleRow?: boolean;
 }): JSX.Element {
   const primary = primaryActions === undefined ? <PrimaryHeaderActionsOutlet /> : primaryActions;
@@ -300,6 +303,7 @@ export function CompactWorkspaceHeader({
           <Box sx={{gridArea:"toggle",justifySelf:"end"}}>{collapseAction}</Box>
         </> : <>{primary}{action}</>}
       </Stack>
+      {actionRow}
     </Box>
   );
 }
@@ -318,6 +322,7 @@ export function TabbedWorkspaceFrame<T extends string>({
   status,
   actions,
   primaryActions,
+  actionRow,
   collapsedActions,
   compactMobile = false,
   actionsInMobileTabs = false,
@@ -362,6 +367,7 @@ export function TabbedWorkspaceFrame<T extends string>({
       status={statusBeforePrimaryActions ? status : undefined}
       context={collapsedIconTabs ? undefined : activeLabel}
       tabs={collapsedIconTabs ? <WorkspaceTabBar {...tabs} compact /> : undefined}
+      actionRow={actionRow}
       primaryActions={collapsedActions === undefined ? primaryActions : null}
       collapseAction={collapsedIconTabs ? toggle : undefined}
       action={collapsedIconTabs ? retainedActions : <>{retainedActions}{toggle}</>}
@@ -439,6 +445,7 @@ export function TabbedWorkspaceFrame<T extends string>({
           </Tooltip>
         </Box>
       </Box>
+      {actionRow}
       <Box sx={{ display: "flex", alignItems: "center", minWidth: 0, borderBottom: 1, borderColor: "divider" }}>
         <Box sx={{ flex: 1, minWidth: 0 }}><WorkspaceTabBar {...tabs} /></Box>
         {compact && actionsInMobileTabs ? <Box sx={{ flexShrink: 0 }}>{actions}</Box> : null}

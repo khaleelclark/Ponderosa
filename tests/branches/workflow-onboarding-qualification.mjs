@@ -8,21 +8,32 @@ const {chromium}=createRequire(new URL('../../apps/server/package.json',import.m
 
 const browser=await chromium.launch({executablePath:process.env.CHROME_BIN??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
 try{
- for(const mobile of [false,true]){
+ for(const viewport of [{width:1440,height:900},{width:390,height:844},{width:320,height:640}]){
+  const mobile=viewport.width<900;
   const f=await fixture({providerInstalled:()=>false,providerAuthStatus:()=>({authenticated:false})});
   const web=await serveFixture(f);
-  const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1440,height:900},isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
+  const context=await browser.newContext({viewport,isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
   const page=await context.newPage();
   page.setDefaultTimeout(12000);
-  const errors=[],requests=[],sampleCommands=[],dialogs=[];
-  let firstSampleId;
+  const errors=[],requests=[],sampleCommands=[],namedCommands=[],dialogs=[];
+  let firstSampleId,firstNamedId;
   page.on('dialog',dialog=>{dialogs.push(dialog.message());void dialog.dismiss()});
   page.on('pageerror',error=>errors.push(error.message));
   page.on('request',request=>{if(request.method()==='POST')requests.push(new URL(request.url()).pathname)});
   await context.route('**/*',route=>new URL(route.request().url()).origin===web.origin?route.continue():route.abort());
   await page.route('**/api/branches',async route=>{
    const request=route.request();
-   if(request.method()!=='POST'||request.postDataJSON()?.example!=='approval')return route.continue();
+   if(request.method()!=='POST')return route.continue();
+   const command=request.postDataJSON();
+   if(command.name==='Quarterly report approval'){
+    namedCommands.push(command);
+    if(mobile||namedCommands.length!==1)return route.continue();
+    const committed=await route.fetch();
+    assert.equal(committed.status(),200);
+    firstNamedId=(await committed.json()).id;
+    return route.abort('failed');
+   }
+   if(command.example!=='approval')return route.continue();
    sampleCommands.push(request.postDataJSON().idempotencyKey);
    if(mobile||sampleCommands.length!==1)return route.continue();
    const committed=await route.fetch();
@@ -47,6 +58,22 @@ try{
    assert.equal(await sidebar.getByRole('link',{name:'Workflows',exact:true}).count(),0);
    await page.goto(web.origin+'/branches');
    await page.getByRole('heading',{name:'Workflows',exact:true}).last().waitFor();
+   const homeCreate=button('New Workflow',page.getByRole('main'));
+   const creation=page.getByRole('dialog',{name:'New Workflow',exact:true});
+   const name=creation.getByRole('textbox',{name:'Workflow Name'});
+   await click(homeCreate);
+   await name.waitFor();
+   assert.equal(await name.inputValue(),'Untitled Workflow');
+   assert.equal(await name.evaluate(node=>node===document.activeElement),true);
+   await name.fill('   ');
+   assert.equal(await button('Create',creation).isDisabled(),true);
+   await name.fill('x'.repeat(241));
+   assert.equal(await button('Create',creation).isDisabled(),true);
+   await click(button('Cancel',creation));
+   await creation.waitFor({state:'hidden'});
+   await page.waitForFunction(()=>document.activeElement?.textContent==='New Workflow');
+   assert.equal(await homeCreate.evaluate(node=>node===document.activeElement),true);
+   assert.equal(requests.filter(path=>path==='/api/branches').length,0);
    const example=button('Try an example');
    await example.waitFor();
    assert.ok((await example.getAttribute('class')).includes('MuiButton-contained'));
@@ -73,7 +100,7 @@ try{
 
    await click(button('Run once'));
    await button('Run once',inspector).waitFor();
-   await inspector.getByText('Optional. Leave blank if this workflow needs no input.',{exact:true}).waitFor();
+   await inspector.getByText('Optional. For example, enter Review the quarterly report.',{exact:true}).waitFor();
    assert.equal(await inspector.getByRole('textbox',{name:'Run Input'}).evaluate(node=>node===document.activeElement),false);
    await click(button('Run once',inspector));
    await page.waitForURL(url=>url.searchParams.has('execution'));
@@ -98,9 +125,39 @@ try{
 
    if(mobile)await click(navButton);
    const navigation=page.getByRole('complementary',{name:'Workflows Navigation'});
-   await click(button('New Workflow',navigation));
-   await page.getByRole('heading',{name:'Untitled Workflow',exact:true}).waitFor();
+   const directoryCreate=button('New Workflow',navigation);
+   await click(directoryCreate);
+   await name.waitFor();
+   assert.equal(await name.evaluate(node=>node===document.activeElement),true);
+   await click(button('Cancel',creation));
+   await creation.waitFor({state:'hidden'});
+   const returnTarget=mobile?navButton:directoryCreate;
+   await page.waitForFunction(label=>document.activeElement?.textContent===label||document.activeElement?.getAttribute('aria-label')===label,mobile?'Open Workspace Navigation':'New Workflow');
+   assert.equal(await returnTarget.evaluate(node=>node===document.activeElement),true);
+   assert.equal(requests.filter(path=>path==='/api/branches').length,mobile?1:2);
+   if(mobile)await click(navButton);
+   await click(directoryCreate);
+   await name.fill('  Quarterly report approval  ');
+   if(mobile)await click(button('Create',creation));
+   else {
+    await name.press('Enter');
+    await button('Retry creation').waitFor();
+    await click(directoryCreate);
+    await name.waitFor();
+    assert.equal(await name.inputValue(),'Quarterly report approval');
+    await name.fill('Different workflow name');
+    assert.equal(await button('Create',creation).isDisabled(),true);
+    await click(button('Cancel',creation));
+    await click(button('Retry creation'));
+   }
+   await page.getByRole('heading',{name:'Quarterly report approval',exact:true}).waitFor();
+   await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
    const blankId=branchId();
+   if(!mobile){
+    assert.equal(blankId,firstNamedId);
+    assert.equal(namedCommands.length,2);
+    assert.deepEqual(namedCommands[0],namedCommands[1]);
+   }
    assert.notEqual(blankId,sampleId);
    assert.equal(await button('Run once').count(),0);
    assert.equal(await page.getByRole('switch',{name:'Workflow availability'}).count(),0);
@@ -136,12 +193,16 @@ try{
    assert.equal(await inspector.getByRole('switch',{name:'Allow automatic runs in this draft'}).count(),0);
    await click(back);
    await click(button('Publish to run'));
-   await inspector.getByText('This workflow starts only when you choose Run once.',{exact:true}).waitFor();
+   await inspector.getByText('Publishing makes this workflow ready to run. It starts only when you choose Run once.',{exact:true}).waitFor();
    await click(button('Publish workflow',inspector));
    await inspector.waitFor({state:'hidden'});
    await page.waitForFunction(()=>document.activeElement?.textContent==='Run once');
    assert.equal(await button('Run once').isEnabled(),true);
+   const manualPath=`/api/branches/${blankId}`;
+   const firstVersion=f.ok(await f.api('GET',manualPath)).versionId;
+   assert.deepEqual(f.ok(await f.api('GET',manualPath+'/executions')),[]);
    await click(button('Run once'));
+   await inspector.getByRole('textbox',{name:'Run Input'}).fill('Review the quarterly report.');
    await click(button('Run once',inspector));
    await page.waitForURL(url=>url.searchParams.has('execution')&&url.searchParams.get('branch')===blankId);
    const manualDetails=page.getByRole('region',{name:'Selected Run'});
@@ -153,8 +214,63 @@ try{
    await manualDetails.getByRole('region',{name:'Results'}).getByText('Publish sample',{exact:true}).first().waitFor();
    const manualRun=f.ok(await f.api('GET',`/api/branch-executions/${runId()}`));
    assert.equal(manualRun.execution.admissionSource,'manual');
+   assert.equal(manualRun.execution.input,'Review the quarterly report.');
+   assert.equal(manualRun.execution.versionId,firstVersion);
    assert.equal(manualRun.steps[0].result.output,'Publish sample');
    steps.push('Create manual workflow → publish → Run once → choose an inline approval result → Results');
+
+   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   const approval=page.getByLabel('Select Review Result',{exact:true});
+   await click(approval);
+   const draftPrompt='Review the revised quarterly report.';
+   const prompt=inspector.getByRole('textbox',{name:'Review Prompt',exact:true});
+   await prompt.fill(draftPrompt);
+   await click(back);
+   const actions=page.getByRole('group',{name:'Workflow publication actions'});
+   const runPublished=button('Run published version',actions);
+   const reviewPublish=button('Review and publish changes',actions);
+   const fitActions=async()=>{
+    for(const control of [runPublished,reviewPublish]){
+     const box=await control.boundingBox();
+     assert.ok(box&&box.x>=0&&box.x+box.width<=viewport.width&&box.y+box.height<=viewport.height);
+    }
+   };
+   await fitActions();
+   const expandHeader=button('Expand Workspace Header');
+   if(await expandHeader.isVisible()){
+    await click(expandHeader);
+    await fitActions();
+   }
+   await click(button('Collapse Workspace Header'));
+   await fitActions();
+   await click(expandHeader);
+   await click(runPublished);
+   await inspector.getByText('This run uses the last published version. Your edits are still a draft.',{exact:true}).waitFor();
+   const versionText=inspector.getByText('Published version: '+firstVersion,{exact:true});
+   assert.equal(await versionText.isVisible(),false);
+   await click(inspector.getByText('Technical Details',{exact:true}));
+   await versionText.waitFor();
+   await click(button('Run Published Workflow',inspector));
+   await page.waitForURL(url=>url.searchParams.get('execution')!==manualRun.execution.id&&url.searchParams.get('tab')==='executions');
+   await manualDetails.getByText('Choose what the manual workflow returns.',{exact:true}).waitFor();
+   const pinnedRun=f.ok(await f.api('GET',`/api/branch-executions/${runId()}`));
+   assert.equal(pinnedRun.execution.versionId,firstVersion);
+   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   await click(approval);
+   assert.equal(await prompt.inputValue(),draftPrompt);
+   await click(back);
+   await click(reviewPublish);
+   await click(button('Publish workflow',inspector));
+   await inspector.waitFor({state:'hidden'});
+   const secondVersion=f.ok(await f.api('GET',manualPath)).versionId;
+   assert.notEqual(secondVersion,firstVersion);
+   await click(button('Run once'));
+   await click(button('Run once',inspector));
+   await page.waitForURL(url=>url.searchParams.get('execution')!==pinnedRun.execution.id&&url.searchParams.get('tab')==='executions');
+   await manualDetails.getByText(draftPrompt,{exact:true}).waitFor();
+   assert.equal(f.ok(await f.api('GET',`/api/branch-executions/${runId()}`)).execution.versionId,secondVersion);
+   steps.push('Dirty draft stays editable while Run uses published prompt, then published edit takes effect');
+
 
    const file=(name,content)=>({name,mimeType:'application/json',buffer:Buffer.from(content)});
    const choose=async(control,value)=>{
@@ -197,9 +313,34 @@ try{
    assert.equal(await first.inputValue(),f.root);
    assert.equal(await second.inputValue(),f.root);
    steps.push('Invalid file blocks import; missing paths block review; invalid path has field feedback; Back retains both paths');
+   await click(review);
+   await click(button('Confirm Import',dialog));
+   const importedHeading=page.getByRole('main').getByRole('heading',{name:'Check import folders',exact:true});
+   await importedHeading.waitFor();
+   assert.notEqual(branchId(),blankId);
+   const importPath=`/api/branches/${branchId()}`;
+   const imported=f.ok(await f.api('GET',importPath));
+   assert.deepEqual(f.ok(await f.api('GET',importPath+'/executions')),[]);
+   await click(button('Run once'));
+   await inspector.getByRole('textbox',{name:'Run Input'}).fill('First imported run');
+   await click(button('Run once',inspector));
+   await page.waitForURL(url=>url.searchParams.has('execution'));
+   const importedRun=f.ok(await f.api('GET',`/api/branch-executions/${runId()}`));
+   assert.equal(importedRun.execution.versionId,imported.versionId);
+   assert.equal(importedRun.execution.input,'First imported run');
+   steps.push('First run after import uses the imported published version and input');
+
+   await page.goto(web.origin+'/branches');
+   await click(homeCreate);
+   await name.waitFor();
+   assert.equal(await name.inputValue(),'Untitled Workflow');
+   await click(button('Create',creation));
+   await page.getByRole('heading',{name:'Untitled Workflow',exact:true}).waitFor();
+   steps.push('Home form creates the default name');
+
    assert.deepEqual(dialogs,[]);
    assert.deepEqual(errors,[]);
-   console.log(JSON.stringify({viewport:mobile?'390×844':'1440×900',passed:true,steps}));
+   console.log(JSON.stringify({viewport,passed:true,steps}));
   }catch(error){
    console.error(JSON.stringify({url:page.url(),dialogs,errors,visible:(await page.locator('body').innerText()).slice(-2200)}));
    throw error;
