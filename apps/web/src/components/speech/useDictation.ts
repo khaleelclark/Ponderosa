@@ -38,7 +38,7 @@ export function useDictation(
   endOnSpeechEnd: boolean | (() => boolean) = false,
   recordingInput?: { track(): MediaStreamTrack | undefined },
   recoverableErrors: readonly string[] = [],
-  callCapture?: { owner: object; acceptResult(words: string, final: boolean): boolean; onStart?(): void },
+  callCapture?: { owner: object; acceptResult(words: string, final: boolean): boolean; onStart?(): void; onSpeechEnd?(): void },
 ): DictationController {
   const unavailableReason = dictationUnavailableReason();
   const [status, setStatus] = useState<DictationStatus>("ready");
@@ -275,6 +275,8 @@ export function useDictation(
       // Ordinary dictation retains its existing continuous/manual behavior.
       activeRecognition.onspeechstart=call?()=>{if(generationRef.current===generation)speechEnded=false;}:null;
       activeRecognition.onspeechend = finishOnSpeechEnd ? () => {
+        if(generationRef.current!==generation)return;
+        callCaptureRef.current?.onSpeechEnd?.();
         speechEnded=true;
         if(!call||acceptedCallSpeech)finishUtterance();
       } : null;

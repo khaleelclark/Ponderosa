@@ -15,7 +15,7 @@ import { productApiPath, currentProductScope } from "../../api/productScope";
 import { useWorkspacePreferences } from "../../hooks/queries";
 import { queryKeys } from "../../queryKeys";
 import { publishConversationMessageReceipt } from "../../conversationMessageReceipt";
-import { dictationUnavailableReason, speechSynthesisUnavailableReason } from "./browserSpeech";
+import { androidTrackRecognitionUnqualified, dictationUnavailableReason, speechSynthesisUnavailableReason } from "./browserSpeech";
 import { speechSnapshot, startSpeech, primeSpeechFromUserGesture, startSpeechQueue, stopSpeech, subscribeSpeech, type SpeechQueue } from "./speechCoordinator";
 import { monitorSpeechSurfaceAccessibility, speechSurfaceIsAccessible } from "./speechSurfaceAccessibility";
 import { isSpokenEcho, speakableMessageText } from "./speechText";
@@ -26,7 +26,7 @@ import { voiceReplyInWindow } from "./voiceReply";
 import { VOICE_ATTEMPT_TTL, prepareVoiceCallAttempt, restoreVoiceCallAttempt, retainVoiceCallAttempt, settleVoiceCallAttempt, voiceCallAttemptCanRetry, type VoiceCallAttempt, type VoiceRoute } from "./voiceCallAttempt";
 
 type Phase = "ready" | "capture" | "review" | "sending" | "queued" | "waiting" | "loading" | "speaking" | "paused";
-type CallDraft = {text:string;voice:boolean;settled?:number};
+type CallDraft = {text:string;timing:VoiceTiming};
 export interface VoiceConversationContext {
   projectId: string; conversationId: string; agents: AgentDto[];
   selectedAgentId?: string; lockAgent?: boolean; standalone?: boolean;
@@ -34,6 +34,7 @@ export interface VoiceConversationContext {
   steeringOnly?: boolean;
   /** Only an explicit handset opening gesture may request initial capture. */
   startOnOpen?: boolean;
+  startRequestedAt?: number;
   onOpenRecovery?(agentId:string):void;
 }
 const CALL_RECOVERABLE_ERRORS = ["no-speech", "network"] as const;
@@ -44,7 +45,7 @@ export function VoiceConversation(props: VoiceConversationContext & { open: bool
   const product = productApiPath("/api/conversations");
   return <>{props.open && <VoiceSession key={JSON.stringify([product, props.projectId, props.conversationId, props.selectedAgentId])} {...props} product={product} />}</>;
 }
-function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lockAgent, onClose, product, standalone, startOnOpen, steeringOnly=false,onOpenRecovery }: VoiceConversationContext & { onClose(): void; product: string }): JSX.Element {
+function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lockAgent, onClose, product, startOnOpen, startRequestedAt, steeringOnly=false,onOpenRecovery }: VoiceConversationContext & { onClose(): void; product: string }): JSX.Element {
   const phone = useMediaQuery('(max-width:599.95px)');
   const ownerId = useId();
   const openingCaptureAttempted=useRef(false);
@@ -73,7 +74,8 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     const eligible = agents.filter(a => member(a, projectId, conversationId));
     return selectedAgentId ?? (eligible.length === 1 ? eligible[0]!.id : "");
   });
-  const [expanded, setExpanded] = useState(Boolean(standalone && dictationUnavailableReason()));
+  const sttUnavailable = androidTrackRecognitionUnqualified() ? "Hands-free voice calls are unavailable on this device. You can still type and hear replies." : dictationUnavailableReason();
+  const [expanded, setExpanded] = useState(Boolean(sttUnavailable));
   const [phase, setPhase] = useState<Phase>("ready");
   const phaseRef = useRef(phase);
   const changePhase = useCallback((next: Phase) => { phaseRef.current = next; setPhase(next); }, []);
@@ -97,11 +99,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   }, [cancelListenRetry, releaseCapture]);
   const listenRef = useRef<() => void>(() => {});
   const timing = useRef<VoiceTiming>();
-  const recognitionSettled = useRef<number>();
-  const voiceDraft = useRef(false);
-  const receiptEligible = useRef(false);
-  const receiptForMessage = useRef<string>();
-  const receiptQueued = useRef(new Set<string>());
+  const captureTiming = useRef<VoiceTiming>({});
   const replyElement = useRef<HTMLElement | null>(null);
   const [renderReply, setRenderReply] = useState<{ generation: number; inputId: string; runId: string; text: string; canonicalId?: string }>();
   const [latency, setLatency] = useState<string>();
@@ -133,7 +131,6 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const observedRun = useRef<string>();
   const canonicalReplyId = useRef<string>();
   const [delivery,setDelivery]=useState<{messageId:string;receipt:NonNullable<ConversationMessageDto['deliveryReceipts']>[number]}>();
-  const [audioPurpose,setAudioPurpose]=useState<"answer"|"acknowledgement"|"receipt">();
   const suppressedAudio = useRef<number>();
   const spokenSpans = useRef<string[]>([]);
   const interruptRef = useRef<() => boolean>(() => true);
@@ -153,18 +150,18 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const playback = useSyncExternalStore(subscribeSpeech, speechSnapshot);
   const preferences = workspace?.speech ?? DEFAULT_SPEECH_PREFERENCES;
   const preferencesRef = useRef(preferences); preferencesRef.current = preferences;
-  const sttUnavailable = dictationUnavailableReason();
   const ttsUnavailable = speechSynthesisUnavailableReason();
   const live = agents.some(a => a.id === agentId && member(a, projectId, conversationId));
   const liveRef = useRef(live); liveRef.current = live;
   const dictation = useDictation(words => {
     if (alive.current && liveRef.current && handsFreeRef.current && !mutedRef.current) {
-      voiceDraft.current = true;
+      captureTiming.current.transcriptFinal = performance.now();
       textRef.current = [textRef.current, words].filter(Boolean).join(" "); setText(textRef.current);
     }
   }, () => {}, root, true, () => handsFreeRef.current, callInput.current, CALL_RECOVERABLE_ERRORS, {
     owner:captureOwner.current,
-    onStart:()=>{const state=speechSnapshot();if(state.ownerId!==ownerId||!['loading','speaking'].includes(state.status))spokenSpans.current=[];},
+    onSpeechEnd:()=>{captureTiming.current.speechEnded=performance.now();},
+    onStart:()=>{captureTiming.current.recognitionReady=performance.now();const state=speechSnapshot();if(state.ownerId!==ownerId||!['loading','speaking'].includes(state.status))spokenSpans.current=[];},
     acceptResult:words=>{
       if(!alive.current||!liveRef.current||!handsFreeRef.current||mutedRef.current||!ownsPageCapture(captureOwner.current))return false;
       const audio=speechSnapshot();
@@ -180,14 +177,15 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     setAcknowledgement("");
     dictationRef.current.abandon();
     stopSpeech(ownerId);
-    releaseCapture(); setAudioPurpose(undefined);
+    releaseCapture();
   }, [ownerId,releaseCapture]);
   const suspend = useCallback(() => {
-    stopAutomatic(); abandon(); voiceDraft.current = false; setText(""); changePhase("paused"); setChecked(false);
+    stopAutomatic(); abandon(); setText(""); changePhase("paused"); setChecked(false);
     textRef.current='';finishedDrafts.current=[];setUnsentDrafts([]);
+    captureTiming.current={};
     setNotice("Call interrupted. Unsent words were discarded. Accepted work continues in Chat; reconnect when ready.");
   }, [abandon, changePhase, stopAutomatic]);
-  const end = () => { stopAutomatic(); alive.current = false; attempt.current = undefined; finishedDrafts.current=[];voiceDraft.current = false; setText(""); abandon(); onClose(); };
+  const end = () => { stopAutomatic(); alive.current = false; attempt.current = undefined; finishedDrafts.current=[]; setText(""); abandon(); onClose(); };
   const validateDetail = (detail: ConversationDetailDto) => {
     const chat = detail.conversation;
     return chat.id === conversationId && chat.projectId === projectId &&
@@ -227,7 +225,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   }, [suspend, surfaceEpoch]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; attempt.current = undefined; cancelListenRetry(); abandon(); }; }, [abandon, cancelListenRetry]);
   useEffect(() => {
-    if (dictation.status === "error") { stopAutomatic(); abandon(); changePhase("paused"); setError(dictation.error); }
+    if (dictation.status === "error") { stopAutomatic(); abandon(); changePhase("paused"); setExpanded(true); setError(dictation.error); }
     else if (dictation.status === "stopped" && phaseRef.current === "capture" && !handsFreeRef.current) changePhase("review");
   }, [dictation.status, dictation.error, changePhase, stopAutomatic, abandon]);
   useEffect(() => {
@@ -240,30 +238,46 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     }
   }, [playback, ownerId, changePhase, stopAutomatic, abandon]);
   const listen = async () => {
-    if (!live || !checked || mutedRef.current || blocked || deliveryBlocked.current || recovering || !handsFreeRef.current || microphoneOpening.current ||
+    if (sttUnavailable || !live || !checked || mutedRef.current || blocked || deliveryBlocked.current || recovering || !handsFreeRef.current || microphoneOpening.current ||
         ['starting','listening','pausing','stopping'].includes(dictationRef.current.status)) return;
     if (!speechSurfaceIsAccessible(root.current)) { suspend(); return; }
     if (!captureLease.current || !ownsPageCapture(captureOwner.current)) captureLease.current=claimPageCapture(suspend,captureOwner.current);
     const epoch=++microphoneEpoch.current;
+    const capture = captureTiming.current;
+    capture.captureRequested ??= performance.now();
     microphoneOpening.current=true;setOpeningMicrophone(true);
     try {
       if(!microphone.current?.getAudioTracks().some(track=>track.readyState==='live')){
         if(!navigator.mediaDevices?.getUserMedia)throw Error('Microphone capture is unavailable in this browser.');
+        const permissionStarted=performance.now();
+        let prompt=false, permissionFinished:number|undefined;
+        void navigator.permissions?.query?.({name:"microphone"}).then(status=>{
+          prompt=status.state==="prompt";
+          if(prompt&&permissionFinished!==undefined)capture.permissionMs=permissionFinished-permissionStarted;
+        }).catch(()=>{});
         const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
         if(!alive.current||epoch!==microphoneEpoch.current||mutedRef.current||!handsFreeRef.current||!ownsPageCapture(captureOwner.current)||!speechSurfaceIsAccessible(root.current)){stream.getTracks().forEach(track=>track.stop());return;}
         microphone.current=stream;
+        permissionFinished=performance.now();
+        if(prompt)capture.permissionMs=permissionFinished-permissionStarted;
       }
       if(epoch!==microphoneEpoch.current||!ownsPageCapture(captureOwner.current))return;
       setLocked(true); setError(undefined); setNotice(undefined);
       if(!replyPendingRef.current&&!submissionPending.current&&!['loading','speaking'].includes(phaseRef.current))changePhase('capture');
       dictationRef.current.start();
     } catch(cause) {
-      if(alive.current&&epoch===microphoneEpoch.current){stopAutomatic();abandon();changePhase('paused');setError(cause instanceof Error?cause.message:'Microphone capture failed.');}
+      if(alive.current&&epoch===microphoneEpoch.current){
+        stopAutomatic();abandon();changePhase('paused');setExpanded(true);
+        setError(cause instanceof DOMException&&cause.name==="NotAllowedError"
+          ? "Microphone permission was denied. Allow access in browser settings, then reconnect."
+          : "Could not open the microphone. Check the browser’s audio input, reconnect, or type in Transcript.");
+      }
     } finally {if(epoch===microphoneEpoch.current){microphoneOpening.current=false;setOpeningMicrophone(false);}}
   };
   listenRef.current = listen;
-  const startCall = () => { if (textRef.current.trim()||attempt.current||submissionPending.current) return; handsFreeRef.current = true; setHandsFree(true); void listen(); };
+  const startCall = (requestedAt = performance.now()) => { if (sttUnavailable||textRef.current.trim()||attempt.current||submissionPending.current) return; captureTiming.current={captureRequested:requestedAt}; handsFreeRef.current = true; setHandsFree(true); void listen(); };
   const resume = async () => {
+    const requestedAt=performance.now();
     const current = ++generation.current;
     try {
       const detail = await api.getConversation(conversationId, 20);
@@ -271,7 +285,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
       if (!validateDetail(detail)) throw new Error("This Agent or Chat is unavailable.");
       setSurfaceEpoch(value => value + 1); setChecked(true); setError(undefined);
       const hasDraft = Boolean(textRef.current.trim() || attempt.current || finishedDrafts.current.length);
-      if (!hasDraft && !sttUnavailable) { resumeCaptureRequested.current=true;handsFreeRef.current = true; setHandsFree(true); }
+      if (!hasDraft && !sttUnavailable) { captureTiming.current={captureRequested:requestedAt};resumeCaptureRequested.current=true;handsFreeRef.current = true; setHandsFree(true); }
       changePhase(hasDraft ? "review" : "ready");
     } catch (failure) { if (alive.current && current === generation.current) setError(String(failure)); }
   };
@@ -303,22 +317,21 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const play = (spoken: string, current = generation.current) => {
     if (!alive.current || !liveRef.current || current !== generation.current || tombstoned.current === current || phaseRef.current === "capture") return;
     if (ttsUnavailable) { stopAutomatic(); changePhase("ready"); setNotice("Read the reply in Chat, then start the call deliberately."); return; }
-    suppressedAudio.current=undefined;setAudioPurpose("answer");
+    suppressedAudio.current=undefined;
     changePhase("loading");
     startSpeech(ownerId, spoken, preferencesRef.current, () => root.current, () => {
       if (alive.current && current === generation.current) {
-        setAudioPurpose(undefined);
         changePhase("ready");
         if (handsFreeRef.current) listenRef.current();
       }
     }, () => {
-      spokenSpans.current=[...spokenSpans.current,spoken].slice(-8);setAudioPurpose('answer');
+      spokenSpans.current=[...spokenSpans.current,spoken].slice(-8);
       audioStarted(current);
     },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined);
   };
   const interruptLocalSpeech = () => {
     suppressedAudio.current=generation.current;
-    const settled=stopSpeech(ownerId);setAudioPurpose(undefined);
+    const settled=stopSpeech(ownerId);
     if(!settled){stopAutomatic();abandon();changePhase("paused");setError(speechSnapshot().error??"Audio cleanup could not be confirmed. Review Transcript before continuing.");return false;}
     return true;
   };
@@ -342,9 +355,9 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     let draft:CallDraft|undefined;
     if(!attempt.current){
       draft=finishedDrafts.current.shift();setUnsentDrafts([...finishedDrafts.current]);
-      if(!draft){draft={text:textRef.current.trim(),voice:voiceDraft.current,settled:recognitionSettled.current};textRef.current='';setText('');voiceDraft.current=false;}
+      if(!draft){draft={text:textRef.current.trim(),timing:{...captureTiming.current}};textRef.current='';setText('');captureTiming.current={};}
     }
-    if (!attempt.current) { receiptEligible.current = draft!.voice; receiptForMessage.current = undefined; timing.current = { settled: draft!.settled }; recognitionSettled.current = undefined; setLatency(undefined); setAcknowledgement(""); setRenderReply(undefined); setProvisionalReply(""); observedRun.current = undefined; canonicalReplyId.current = undefined; setDelivery(undefined); }
+    if (!attempt.current) { timing.current = draft!.timing; setLatency(undefined); setAcknowledgement(""); setRenderReply(undefined); setProvisionalReply(""); observedRun.current = undefined; canonicalReplyId.current = undefined; setDelivery(undefined); }
     observationCleanup.current?.();
     setReplyPending(false);setMessageId(undefined);setDelivery(undefined);
     let capturedText=draft?.text;draft=undefined;
@@ -378,11 +391,9 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
       pending = undefined;capturedText=undefined;
       const response = await responsePromise;
       // Settlement is independent of the view generation. Never erase another attempt.
-      const acceptedVoiceUtterance = receiptEligible.current;
       settleVoiceCallAttempt(marker);
       if (attempt.current?.marker === marker) {
         attempt.current = undefined;
-        receiptEligible.current = false;
         if (alive.current) setRetryable(false);
       }
       void publishConversationMessageReceipt(queryClient, marker.route.conversationId, response.message);
@@ -393,8 +404,6 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
       if (response.unavailableRecipients?.length) throw new Error("This Agent is unavailable. Check Chat.");
       const acceptedMessageId = response.message?.communicationEventId ?? response.messageId;
       if (!acceptedMessageId) throw new Error("The accepted message could not be identified. Check Chat.");
-      receiptForMessage.current = acceptedVoiceUtterance ? acceptedMessageId : undefined;
-      receiptEligible.current = false;
       setMessageId(acceptedMessageId);
       setReplyPending(true);
       if (response.message) setTranscript(items => [...items.filter(i => i.id !== response.message!.id), response.message!].slice(-20));
@@ -424,9 +433,8 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
         return;
       }
       networkFailures.current = 0; setNotice(undefined);
-      recognitionSettled.current = performance.now();
-      finishedDrafts.current.push({text:textRef.current.trim(),voice:voiceDraft.current,settled:recognitionSettled.current});setUnsentDrafts([...finishedDrafts.current]);
-      textRef.current='';setText('');voiceDraft.current=false;
+      finishedDrafts.current.push({text:textRef.current.trim(),timing:{...captureTiming.current,settled:performance.now()}});setUnsentDrafts([...finishedDrafts.current]);
+      textRef.current='';setText('');captureTiming.current={};
       // Bound private, not-yet-submitted speech; this is not an accepted-work queue.
       if(finishedDrafts.current.length>=8){stopAutomatic();closeMicrophone();changePhase('review');setNotice('Review Your Unsent Messages in Transcript.');return;}
       if(!submissionPending.current&&!attempt.current)void send();
@@ -464,7 +472,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     } };
     const buffers = new VoiceReplyBuffers();
     const buffer = buffers.answer;
-    const queuedPurposes: Array<"answer" | "acknowledgement" | "receipt"> = [];
+    const queuedPurposes: Array<"answer" | "acknowledgement"> = [];
     let queue: SpeechQueue | undefined;
     let streaming = false;
     let streamFailed = false;
@@ -472,36 +480,42 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     let exposure: import("@ponderosa/core").VoiceReplyStatus["memoryExposure"];
     let canonicalSeen = false;
     let validationVersion = 0;
-    const append = (phrases: string[], purpose: "answer" | "acknowledgement" | "receipt" = "answer") => {
+    let validatedRun: string | undefined;
+    let answerReady = false;
+    const append = (phrases: string[], purpose: "answer" | "acknowledgement" = "answer") => {
       if (!valid() || !phrases.length || suppressedAudio.current===current) return;
-      if (purpose === "answer" && timing.current) { timing.current.firstSpeakable ??= performance.now(); publishTiming(); }
+      if (purpose === "answer") {
+        answerReady = true;
+        if(queuedPurposes[0] === "acknowledgement")queue?.skipUnstarted?.();
+        if(timing.current){timing.current.firstSpeakable ??= performance.now(); publishTiming();}
+      }
       if (ttsUnavailable) return;
       if (!queue) {
         changePhase("loading");
         queue = startSpeechQueue(ownerId, preferencesRef.current, () => root.current, () => {
           if (!alive.current || current !== generation.current) return;
-          dispose();setAudioPurpose(undefined);
+          dispose();
           changePhase("ready");
           if (handsFreeRef.current) listenRef.current();
         }, text => {
           if(!valid()||suppressedAudio.current===current)return;
-              const purpose = queuedPurposes.shift();
-          setAudioPurpose(purpose);spokenSpans.current=[...spokenSpans.current,text].slice(-8);
+          const purpose = queuedPurposes.shift();
+          spokenSpans.current=[...spokenSpans.current,text].slice(-8);
           if (purpose === "acknowledgement") buffers.acknowledgement.started();
           else if (purpose === "answer") { buffer.started(); audioStarted(current); }
         }, async () => {
           if (!valid()) return false;
-          // Receipt speaks only for the accepted input; provider phrases still
-          // require their exact Run and memory-exposure gate.
-          if (queuedPurposes[0] === "receipt") {
-            if (mutedRef.current || phaseRef.current === "capture") return "skip";
-            return receiptForMessage.current === messageId;
-          }
-          const permitted = await refreshStatus();
+          const shouldSkip = () => queuedPurposes[0] === "acknowledgement" && answerReady;
+          if (shouldSkip()) return "skip";
+          const targetRun = observedRun.current;
+          let permitted = await refreshStatus();
+          if(valid() && targetRun && validatedRun !== targetRun)permitted = await refreshStatus();
+          permitted = permitted && Boolean(targetRun && validatedRun === targetRun);
           if (!valid()) return false;
+          if (shouldSkip()) return "skip";
           if (!permitted) fail("Memory context could not be validated. Check Chat before continuing.");
           return permitted && valid();
-        }, () => { queuedPurposes.shift(); },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined, () => queuedPurposes[0] === "receipt");
+        }, () => { queuedPurposes.shift(); },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined);
       }
       for (const phrase of phrases) {
         const queuedAt = performance.now();
@@ -516,6 +530,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
           reply.agentId !== agentId || reply.messageId !== messageId) return;
       if (observedRun.current && observedRun.current !== reply.runId) { fail("The reply changed while this call was open. Check Chat before continuing."); return; }
       observedRun.current = reply.runId;
+      if(validatedRun !== reply.runId)void refreshStatus();
       if (reply.publication && (reply.publication.kind !== "message" || reply.publication.intent !== "direct_to_user" || reply.publication.recipientAgentIds?.length)) return;
       const isAcknowledgement = reply.purpose === "acknowledgement";
       if (!isAcknowledgement && timing.current) {
@@ -536,7 +551,6 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
       }
       if (streamFailed) return;
       if (isAcknowledgement) {
-        if (receiptQueued.current.has(messageId)) return;
         try {
           const accepted = buffers.accept(reply);
           if (accepted.phrases.length) { setAcknowledgement(reply.text); append(accepted.phrases, accepted.purpose); }
@@ -579,6 +593,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
           fail("Memory context changed during this reply. Check Chat before continuing."); return false;
         }
         exposure = next;
+        validatedRun = status.runId;
         if (status.reply && !canonicalSeen) accept(status.reply);
         return valid() && ["disabled", "valid"].includes(next.state);
       }).catch(() => { fail("Memory context validation is unavailable. Check Chat before continuing."); return false; }).finally(() => { statusRead = undefined; });
@@ -587,11 +602,6 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
       statusRead = request.then(permitted => valid() && version !== validationVersion ? refreshStatus() : permitted);
       return statusRead;
     };
-    if (receiptForMessage.current === messageId && !receiptQueued.current.has(messageId) &&
-        !mutedRef.current && phaseRef.current !== "capture" && !ttsUnavailable) {
-      receiptQueued.current.add(messageId);
-      append(["Got your message."], "receipt");
-    }
     const stream = api.subscribeAgent(agentId, undefined, {
       onOpen: refreshStatus, onStatus: () => refreshStatus(),
       onEvent: envelope => {
@@ -687,8 +697,8 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
         !live || !checked || recovering || blocked || attempt.current || sttUnavailable ||
         phase !== "ready" || muted || document.visibilityState === "hidden") return;
     openingCaptureAttempted.current=true;
-    startCall();
-  }, [startOnOpen, live, checked, recovering, blocked, sttUnavailable, phase, muted, surfaceEpoch]);
+    startCall(startRequestedAt);
+  }, [startOnOpen, startRequestedAt, live, checked, recovering, blocked, sttUnavailable, phase, muted, surfaceEpoch]);
   useEffect(() => {
     // Only a deliberate Reconnect waits for its fresh eligibility render.
     // Automatic utterance/silence cycles restart through their own native end.
@@ -704,11 +714,11 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const needsRecovery=!hasAnswer&&Boolean(currentReceipt?.contextRecoveryRequired||currentReceipt?.settingsTransitionHold||currentReceipt?.contextRolloverHold||currentReceipt?.taskDecisionRepairHold);
   const needsReview=!hasAnswer&&Boolean(currentReceipt&&['unconfirmed','waiting_for_run','run_unconfirmed','retry_exhausted','undelivered','failed'].includes(currentReceipt.state));
   const speaking=playback.ownerId===ownerId&&playback.status==='speaking'&&suppressedAudio.current!==generation.current;
-  const status = phase==='paused'?'Call Interrupted':needsRecovery?'Session Needs Recovery':needsReview?'Message Needs Review'
-    : text.trim()&&recording?'Listening to You':speaking?audioPurpose==='receipt'?'Message Received':audioPurpose==='acknowledgement'?'Acknowledging Your Message':audioPurpose==='answer'?'Speaking to You':'Preparing Audio'
-    : submissionPending.current?'Sending Your Message':replyPending?'Waiting for a Reply':muted?'Microphone Muted'
-    : openingMicrophone||dictation.status==='starting'?'Opening Microphone':recording?dictation.status==='stopping'?'Finishing Your Words':'Listening to You'
-    : unsentDrafts.length||text.trim()?'Ready to Send':handsFree?'Listening Again Shortly':'Ready When You Are';
+  const status = phase==='paused'?'Call interrupted':needsRecovery?'Session needs recovery':needsReview?'Message needs review'
+    : submissionPending.current?'Sending…':speaking?'Speaking'
+    : dictation.status==='stopping'?'Finishing transcript…':replyPending?'Waiting for reply':muted?'Microphone muted'
+    : openingMicrophone||dictation.status==='starting'?'Starting microphone…':dictation.status==='listening'?'Listening'
+    : unsentDrafts.length||text.trim()?'Ready to send':handsFree?'Reconnecting microphone…':'Ready';
   const availableAgents = agents.filter(a => member(a, projectId, conversationId));
   const agentName = availableAgents.find(a => a.id === agentId)?.title ?? "Choose an Agent";
   const initials=agentName.split(/\s+/u).filter(Boolean).slice(0,2).map(word=>word[0]).join("").toLocaleUpperCase();
@@ -716,7 +726,10 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const toggleMute = () => {
     mutedRef.current = !muted;
     if(!muted) cancelListenRetry();
-    if(!muted){dictation.abandon();closeMicrophone();voiceDraft.current = false;textRef.current='';setText('');}
+    if(!muted){
+      dictation.abandon();releaseCapture();interruptLocalSpeech();
+      if(textRef.current.trim())setExpanded(true);
+    }
     setMuted(value=>!value);
     if(muted){if(handsFreeRef.current&&finishedDrafts.current.length&&!attempt.current&&!submissionPending.current)void sendRef.current();void listen();}
   };
@@ -764,7 +777,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
           <Stack direction="row" spacing={1} sx={{flexWrap:"wrap",gap:1,"& button":{minHeight:44}}}>
             {recording && <Button disabled={dictation.status==="stopping"} onClick={dictation.stop}>Done Speaking</Button>}
             {(text.trim()||unsentDrafts.length>0)&&!recording && <Button startIcon={<SendRoundedIcon/>} disabled={!live||!checked||submissionPending.current||recovering||blocked||Boolean(attempt.current)} onClick={()=>{void send();}}>Send</Button>}
-            {text.trim()&&!recording&&!inFlight && <Button disabled={Boolean(attempt.current)||blocked} onClick={()=>{voiceDraft.current=false;setText("");}}>Clear Draft</Button>}
+            {text.trim()&&!recording&&!inFlight && <Button disabled={Boolean(attempt.current)||blocked} onClick={()=>{captureTiming.current={};textRef.current="";setText("");}}>Clear Draft</Button>}
             {handsFree&&recording&&<Button onClick={()=>{stopAutomatic();dictation.abandon();changePhase("review");}}>Review Before Sending</Button>}
             {(phase==="loading"||phase==="speaking")&&<Button onClick={interruptLocalSpeech}>Stop Speaking</Button>}
             {playText&&!inFlight&&!recording&&!ttsUnavailable&&<Button onClick={()=>play(playText)}>Play Reply</Button>}

@@ -67,6 +67,11 @@ export function speechRecognitionConstructor():
   );
 }
 
+/** Chromium does not enable its recognized-track overload by default on Android. */
+export function androidTrackRecognitionUnqualified(userAgent = navigator.userAgent): boolean {
+  return /\bAndroid\b/iu.test(userAgent);
+}
+
 export function dictationUnavailableReason(): string | undefined {
   if (typeof window === "undefined") return "Dictation is unavailable.";
   if (!window.isSecureContext) {

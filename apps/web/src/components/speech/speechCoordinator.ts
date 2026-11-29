@@ -82,7 +82,7 @@ export function primeSpeechFromUserGesture(): void {
     window.speechSynthesis.speak(utterance);
   } catch { /* Playback can still be requested from the transcript. */ }
 }
-export interface SpeechQueue { append(text: string): boolean; finish(): void; stop(): void }
+export interface SpeechQueue { append(text: string): boolean; finish(): void; stop(): void; skipUnstarted?(): void }
 /** One owner across all phrases, including gaps; capture never resumes between them. */
 export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, surface: () => HTMLElement | null, onComplete?: () => void, onStart?: (text: string) => void, beforePhrase?: () => Promise<boolean | "skip">, onSkipped?: () => void, captureOwner?: object, canSkipAudioError?: () => boolean): SpeechQueue {
   if (captureOwner && !ownsPageCapture(captureOwner)) return { append: () => false, finish() {}, stop() {} };
@@ -153,6 +153,16 @@ export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, 
       if (active !== owner || owner.finished || !text.trim()) return false;
       if (owner.queue!.length >= 64) { fail(owner); return false; }
       owner.queue!.push(text); pump(); return active === owner;
+    },
+    skipUnstarted() {
+      const utterance = owner.utterance;
+      if (active !== owner || !utterance || owner.started) return;
+      clearTimeout(owner.startTimer);
+      owner.utterance = undefined;
+      utterance.onstart = null; utterance.onend = null; utterance.onerror = null;
+      try { window.speechSynthesis.cancel(); } catch { fail(owner); return; }
+      onSkipped?.();
+      void pump();
     },
     finish() { if (active === owner) { owner.finished = true; pump(); } },
     stop() { if (active === owner) stopSpeech(id); },
