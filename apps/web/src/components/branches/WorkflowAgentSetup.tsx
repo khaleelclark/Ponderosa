@@ -70,10 +70,12 @@ function NewWorkflowAgent({branchId,chatId,onComplete,onClose,onPendingChange}:W
   void client.invalidateQueries({queryKey:['branch-chats',branchId]});
   return created;
  };
+ const providerFeedback=providers.error?<Alert severity="error" action={<Button onClick={()=>void providers.refetch()}>Retry providers</Button>}>{providers.error.message}</Alert>:providers.isPending?<Typography role="status">Checking providers…</Typography>:!providers.data?.some(engineIsAvailable)?<Alert severity="warning">Configure an available AI provider before creating an Agent.</Alert>:null;
+ const chatFeedback=destinationError?<Alert severity="error" action={<Button onClick={()=>void (contextError?context.refetch():contexts.refetch())}>Retry Chat</Button>}>{destinationError.message}</Alert>:waiting?<Typography role="status">Checking workflow Chats…</Typography>:null;
  return <WorkflowInspectorPage title="New Agent" onBack={close} backLabel="Back to step settings" pending={pending}>
   <Stack spacing={2}>
    <AgentCreateForm projects={[]} engines={providers.data??[]} fixedProjectId={chat?.projectId} fixedConversationId={chat?.id} workflowSetup
-    workflowDestination={{ready,chat,prepare}} onPendingChange={reportPending} onCancel={close}
+    workflowDestination={{ready,chat,prepare,providerFeedback,chatFeedback}} onPendingChange={reportPending} onCancel={close}
     onCreated={(projectId,agent)=>{
      try{
       const journal=readDurableChatAttempts();
@@ -83,8 +85,6 @@ function NewWorkflowAgent({branchId,chatId,onComplete,onClose,onPendingChange}:W
      void client.invalidateQueries({queryKey:queryKeys.agents.health(projectId)});
      onComplete(agent);
     }}/>
-   {providers.error?<Alert severity="error" action={<Button onClick={()=>void providers.refetch()}>Retry providers</Button>}>{providers.error.message}</Alert>:providers.isPending?<Typography role="status">Checking providers…</Typography>:!providers.data?.some(engineIsAvailable)?<Alert severity="warning">Configure an available AI provider before creating an Agent.</Alert>:null}
-   {destinationError?<Alert severity="error" action={<Button onClick={()=>void (contextError?context.refetch():contexts.refetch())}>Retry Chat</Button>}>{destinationError.message}</Alert>:waiting?<Typography role="status">Checking workflow Chats…</Typography>:null}
   </Stack>
  </WorkflowInspectorPage>;
 }

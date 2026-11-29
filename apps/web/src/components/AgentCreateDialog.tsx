@@ -20,7 +20,7 @@ import {
 import type { SelectChangeEvent } from "@mui/material/Select";
 import type { AgentDto, ConversationDto, EngineDto, ProjectDto, CreateAgentRequest } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
@@ -68,6 +68,8 @@ export interface AgentCreateFormProps {
   workflowDestination?: {
     ready: boolean;
     chat?: ConversationDto;
+    providerFeedback?: ReactNode;
+    chatFeedback?: ReactNode;
     prepare(engine: CreateAgentRequest["engine"]): Promise<{ projectId: string; id: string }>;
   };
 }
@@ -496,6 +498,7 @@ export function AgentCreateForm({
       {workflowSetup ? <>
         <TextField label="Agent Role" placeholder="Describe This Agent’s Standing Responsibilities" multiline minRows={3} disabled={workflowFieldsLocked} value={role} onChange={event => setRole(event.target.value)} />
         <Accordion disableGutters expanded={aiSettingsOpen || Boolean(activeEngine && !engineIsAvailable(activeEngine))} onChange={(_, open) => setAiSettingsOpen(open)}><AccordionSummary expandIcon={<ExpandMoreIcon />}>AI Settings</AccordionSummary><AccordionDetails><Stack spacing={2}>{runtimeFields}</Stack></AccordionDetails></Accordion>
+        {workflowDestination?.providerFeedback}
       </> : runtimeFields}
       {fixedConversationInvalid ? (
         <Alert
@@ -550,6 +553,7 @@ export function AgentCreateForm({
           size="small"
         />
       )}
+      {workflowDestination?.chatFeedback}
       {(!workflowDestination || fixedConversation) && <FormControl fullWidth size="small" disabled={workflowFieldsLocked}>
         <InputLabel id="create-agent-manager-label">{workflowSetup ? "Delegated Under" : "Delegated Under"}</InputLabel>
         <Select
