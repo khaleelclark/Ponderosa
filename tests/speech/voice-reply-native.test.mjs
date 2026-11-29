@@ -30,6 +30,30 @@ test('candidate bytes cannot precede an exact explicit-success normalized acknow
  s.observeWork({type:'tool_result',id:'authorize',output:'',isError:false,voiceReplyStreamId:'s'});
  assert.equal(s.accept(candidate('complete','Forbidden'),'at'),false);assert.equal(s.finalText(),undefined);
 });
+test('voice publishes the first sentence while the next sentence is partial',()=>{
+ const stream=armedStream();stream.accept(candidate('start'),'start');
+ assert.equal(stream.accept(candidate('delta','The'),'fragment'),true);
+ assert.equal(stream.snapshot.firstSentenceAt,undefined);
+ assert.equal(stream.accept(candidate('delta',' second test reached you. This'),'sentence'),true);
+ assert.equal(stream.snapshot.text,'The second test reached you. This');
+ assert.equal(stream.snapshot.firstSentenceAt,'sentence');
+ assert.equal(stream.snapshot.firstSentencePublishedAt,'sentence');
+ assert.equal(stream.accept(candidate('delta',' follows once. More'),'remainder'),false);
+ assert.equal(stream.snapshot.text,'The second test reached you. This');
+});
+test('voice distinguishes decimal fragments, abbreviations and unresolved Markdown',()=>{
+ const stream=armedStream();stream.accept(candidate('start'),'start');
+ stream.accept(candidate('delta','Dr. Smith measured 3.'),'fragment');
+ assert.equal(stream.accept(candidate('delta','14. **Details'),'complete'),true);
+ assert.equal(stream.snapshot.text,'Dr. Smith measured 3.14. **Details');
+ assert.equal(stream.snapshot.firstSentenceAt,'complete');
+ for (const opening of ['[Link (','`code. ','**Details. ']) {
+  const markup=armedStream();markup.accept(candidate('start'),'start');
+  markup.accept(candidate('delta',opening),'first');
+  assert.equal(markup.accept(candidate('delta','unfinished text'),'second'),false);
+  assert.equal(markup.snapshot.firstSentenceAt,undefined);
+ }
+});
 test('stream orders one item, reconciles completion and bounds text/events',()=>{
  const s=armedStream();s.accept(candidate('start'),'at');
  s.accept(candidate('delta','First sentence. '),'first');s.accept(candidate('delta','Tail'),'second');
@@ -385,6 +409,20 @@ for(const operation of ['update','forget'])test(`memory ${operation} invalidates
  const successor=f.submitted[1];const selected=successor.sourceManifest.sources.filter(x=>x.kind==='memory');
  assert.equal(selected.length,0,'private.6 is explicit tool memory; no automatic recall is synthesized');
  assert.ok(!successor.exactPrompt.includes('Synthetic voice input remembers the OLD value'),'fresh turn never silently retains a memory packet');
+ let recovered;
+ const deadline=Date.now()+7000;
+ do {
+  recovered=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();
+  if(recovered.canonicalReplyEventId)break;
+  assert.equal(recovered.recoveryState,'recovering');
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }while(Date.now()<deadline);
+ assert.equal(recovered.recoveryState,'recovered');
+ assert.ok(recovered.canonicalReplyEventId);
+ assert.equal(recovered.runId,early.runId,'recovery does not change playback authority of the original turn');
+ const correspondence=f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent');
+ assert.equal(correspondence.length,1);
+ assert.equal(correspondence[0].id,recovered.canonicalReplyEventId);
  console.log('MEMORY STREAM ORACLE',JSON.stringify({operation,runId:early.runId,failedSequence:failure.seq,originalCanonicalReplies:original.length}));
 }));
 

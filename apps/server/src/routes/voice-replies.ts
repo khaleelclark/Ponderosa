@@ -61,11 +61,20 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
     if (!run.voiceReply) {
       const t=c.store.sqlite.prepare("SELECT created_at,started_at FROM scheduler_runs WHERE id=? AND agent_id=?").get(cap.runId,cap.agentId) as {created_at:string;started_at:string|null}|undefined;
       if(!t)return reply.code(409).send({error:"reply Run unavailable"});
+      const turnTiming = presentation === "voice" && injection
+        ? c.coordinationV3.voiceReplyRunTiming(source.messageId, cap.agentId)
+        : undefined;
       run.voiceReply = new VoiceReplyStream({ presentation,purpose,publication:source.publication,
         ...(source.publication.kind==="message"?{replyIntent:source.publication.intent,recipientAgentIds:source.publication.recipientAgentIds}:{}),
         projectId:source.projectId,conversationId:source.conversationId,agentId:cap.agentId,messageId:source.messageId,
         runId:cap.runId,fence:cap.v3FencingToken,steeringInjectionId:injection,streamId:randomUUID(),sequence:0,text:"",state:"open",acceptedAt:source.acceptedAt,
-        leasedAt:t.created_at,...(t.started_at?{runStartedAt:t.started_at}:{}),...run.voiceReplyTiming },c.coordinationV3.steeringInjectionIds(cap.runId),typeof operationId==="string"?operationId:undefined,args.acknowledgement);
+        leasedAt:t.created_at,...(t.started_at?{runStartedAt:t.started_at}:{}),...run.voiceReplyTiming,
+        ...(presentation === "voice" && injection ? {
+          submittedAt: undefined, firstModelTextAt: undefined,
+          steeringSubmittedAt: turnTiming?.steeringSubmittedAt,
+          steeringAcknowledgedAt: turnTiming?.steeringAcknowledgedAt,
+        } : {}),
+      },c.coordinationV3.steeringInjectionIds(cap.runId),typeof operationId==="string"?operationId:undefined,args.acknowledgement);
       c.publish(cap.agentId,c.store.appendEvent(cap.agentId,{type:"voice_reply",reply:{...run.voiceReply.snapshot}}));
     }
     const result = run.voiceReply.authorizationResult();
@@ -104,8 +113,23 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       const activationId=presentation==="text" ? sourceActivationId : runtime?.activations?.find(a=>a.agentId===agentId)?.id;
       const obligation=t?.runId && activationId ? c.coordinationV3.requiredReplyObligationsForRun(t.runId)
         .find(o=>o.sourceActivationId===activationId) : undefined;
-      const canonicalReplyEventId=presentation==="text"?s?.canonicalReplyEventId:obligation?.satisfiedCommunicationId ?? obligation?.interimCommunicationId;
-      return { messageId, acceptedAt: reportSource?.created_at??input!.createdAt, ...t, ...(canonicalReplyEventId ? {canonicalReplyEventId} : {}),
+      const requiredRecovery = presentation === "voice" && t.runId && activationId && obligation?.recoveryActivationId
+        ? c.coordinationV3.voiceRequiredReplyRecovery(t.runId, activationId) : undefined;
+      const delivery = presentation === "voice" && activationId && !requiredRecovery &&
+        !obligation?.satisfiedCommunicationId && t.runStatus && !["leased", "running"].includes(t.runStatus)
+        ? c.coordinationV3.deliveryReceiptsForCommunication(chat.projectId, messageId).find(item => item.targetAgentId === agentId)
+        : undefined;
+      const steeringRecovery = delivery?.recoveryExecutionId && delivery.recoveryActivationId
+        ? c.coordinationV3.requiredReplyObligationsForRun(delivery.recoveryExecutionId)
+          .find(item => item.sourceActivationId === delivery.recoveryActivationId)
+        : undefined;
+      const recoveryState = requiredRecovery?.state ?? (steeringRecovery?.satisfiedCommunicationId ? "recovered"
+        : delivery && ["recovering", "recovery_queued", "waiting_for_run"].includes(delivery.state) && delivery.recoveryAt
+          ? "recovering" : undefined);
+      const canonicalReplyEventId = presentation === "text" ? s?.canonicalReplyEventId
+        : requiredRecovery?.canonicalReplyEventId ?? steeringRecovery?.satisfiedCommunicationId ?? obligation?.satisfiedCommunicationId
+          ?? (recoveryState ? undefined : obligation?.interimCommunicationId);
+      return { ...(recoveryState ? { recoveryState } : {}), messageId, acceptedAt: reportSource?.created_at??input!.createdAt, ...t, ...(canonicalReplyEventId ? {canonicalReplyEventId} : {}),
         memoryExposure:await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false}, { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId,sourceKind:reportSource?'request':'communication' }),
         ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
     });

@@ -173,6 +173,8 @@ export function ProjectShell({
   const openAgent = useEventCallback((agentId: string, view?: "technical" | "settings", technicalFocusId?: string) =>
     navigate({ kind: "agent", projectId, agentId, view, technicalFocusId, chatReturn: getChatReturn() }));
 
+  const openVoiceReply = useEventCallback((agentId: string, focusMessageId?: string, voiceDraft?: { id: string; text: string }) =>
+    navigate({ kind: "agent", projectId, agentId, view: "chat", focusMessageId, voiceDraft, chatReturn: getChatReturn() }));
   const openAgentReview = useEventCallback((agentId: string, executionId?: string) => {
     navigate({ kind: "review", projectId, agentId, ...(executionId ? { executionId } : {}), returnTo: routeToPath(route) });
   });
@@ -279,6 +281,7 @@ export function ProjectShell({
         onOpenProject={() => navigate({ kind: "home" })}
         onOpenProjectBrowser={() => projectBrowser.open()}
         onOpenAgent={openAgent}
+        onOpenVoiceReply={openVoiceReply}
         onOpenProviderError={openProviderError}
         onAgentsDeleted={(agentIds) =>
           agentIds.forEach(agentId =>
@@ -330,6 +333,8 @@ export function ProjectShell({
           conversations: conversations,
           onOpenProject: () => navigate({ kind: "home" }),
           onOpenAgent: openAgent,
+          onOpenVoiceReply: openVoiceReply,
+          voiceDraft: route.voiceDraft,
           onOpenAgentSettings: (agentId) =>
           openAgent(agentId, "settings"),
           onOpenCommunicationSource: (conversationId, communicationEventId, channel) => navigate({

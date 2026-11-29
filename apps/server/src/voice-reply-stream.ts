@@ -1,4 +1,4 @@
-import { canonicalizeProviderText, LONG_TEXT_MAX_UTF8_BYTES, utf8ByteLength, type AgentEvent, type VoiceReplySnapshot } from "@ponderosa/core";
+import { canonicalizeProviderText, voicePlainPrefix, voiceSentenceBoundary, LONG_TEXT_MAX_UTF8_BYTES, utf8ByteLength, type AgentEvent, type VoiceReplySnapshot } from "@ponderosa/core";
 
 /** The tool chooses the reply route before any candidate bytes can be exposed.
  * Candidate events alone never authorize publication. State belongs to one ActiveRun. */
@@ -10,6 +10,8 @@ export class VoiceReplyStream {
   private broken = false;
   private acknowledged = false;
   private rawText = "";
+  private firstSentenceEnd = 0;
+  private firstSentenceConfirmed = false;
   constructor(initial: VoiceReplySnapshot, private readonly steeringIds: readonly string[] = [], private readonly authorizingOperationId?: string, private readonly acknowledgementText?: string) { this.snapshot = initial; }
   receiptAccepted(): boolean { return this.acknowledged && !this.broken; }
   matchesAuthorization(operationId: string | undefined, acknowledgement: string | undefined): boolean {
@@ -47,7 +49,7 @@ export class VoiceReplyStream {
     }
     return ["work_start", "command", "file_change", "tool_call", "tool_result", "error"].includes(event.type) && this.invalidate();
   }
-  accept(event: Extract<AgentEvent, { type: "response_text" }>, now: string): boolean {
+  accept(event: Extract<AgentEvent, { type: "response_text" }>, now: string, publishingAt = now): boolean {
     const s = this.snapshot;
     if (this.snapshot.purpose === "acknowledgement" || event.phase === "commentary" || this.broken) return false;
     if (!this.acknowledged) return this.invalidate();
@@ -63,9 +65,25 @@ export class VoiceReplyStream {
       // Unknown phase cannot start speech; its completed snapshot is the fallback.
       if (event.phase !== "final_answer") return false;
       this.rawText += event.text;
-      s.text = canonicalizeProviderText(this.rawText, this.steeringIds).trimStart();
-      if (s.text && !s.firstTextAt) s.firstTextAt = now;
-      if (s.text.length - this.emittedLength < 80 && !/[.!?;]["”']?\s*$/u.test(s.text) && this.emittedLength) return false;
+      const text = canonicalizeProviderText(this.rawText, this.steeringIds).trimStart();
+      if (text && !s.firstTextAt) s.firstTextAt = now;
+      const plain = s.presentation === "text" || this.firstSentenceConfirmed ? "" : voicePlainPrefix(text);
+      const sentence = voiceSentenceBoundary(plain);
+      const candidate = sentence || (plain.length === text.length ? voiceSentenceBoundary(plain, true) : 0);
+      const firstSentenceReady = Boolean(sentence && !this.firstSentenceConfirmed);
+      if (s.presentation === "text") s.text = text;
+      if (!firstSentenceReady && text.length - this.emittedLength < 80 && !/[.!?;]["”']?\s*$/u.test(text) && this.emittedLength) return false;
+      // Terminal punctuation is a candidate until a later token confirms it.
+      // An extending decimal or abbreviation must not suppress the first actual boundary.
+      if (!this.firstSentenceConfirmed) {
+        if (candidate !== this.firstSentenceEnd) {
+          s.firstSentenceAt = candidate ? now : undefined;
+          s.firstSentencePublishedAt = candidate ? publishingAt : undefined;
+          this.firstSentenceEnd = candidate;
+        }
+        this.firstSentenceConfirmed = Boolean(sentence);
+      }
+      s.text = text;
       s.state = "streaming";
     } else if (event.kind === "complete") {
       if (utf8ByteLength(event.text) > LONG_TEXT_MAX_UTF8_BYTES || !event.text.trim()) { this.invalidate(); return true; }
@@ -74,6 +92,14 @@ export class VoiceReplyStream {
       // Reconcile the authoritative completion; clients check any spoken prefix.
       if (s.state === "failed") return false; // Canonical fallback still owns the complete item.
       if (this.completeText.length > 10_000) { this.failTransport(); return true; }
+      const plain = s.presentation === "text" ? "" : voicePlainPrefix(this.completeText);
+      if (!this.firstSentenceConfirmed) {
+        const boundary = voiceSentenceBoundary(plain, plain === this.completeText);
+        if (boundary !== this.firstSentenceEnd) {
+          s.firstSentenceAt = boundary ? now : undefined;
+          s.firstSentencePublishedAt = boundary ? publishingAt : undefined;
+        }
+      }
       s.text = this.completeText;
     } else return false;
     if (s.sequence >= 255) { this.failTransport(); return true; }

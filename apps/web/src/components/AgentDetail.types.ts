@@ -38,6 +38,8 @@ export interface AgentDetailProps {
   onOpenProject(): void;
   onOpenAgent(agentId: string): void;
   onOpenAgentSettings(agentId: string): void;
+  onOpenVoiceReply?(agentId: string, messageId?: string, draft?: { id: string; text: string }): boolean | void;
+  voiceDraft?: { id: string; text: string };
   onOpenCommunicationSource(
     conversationId: string,
     communicationEventId: string,

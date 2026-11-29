@@ -130,6 +130,7 @@ export function ConversationView({
   onOpenProject,
   onOpenProjectBrowser,
   onOpenAgent,
+  onOpenVoiceReply,
   onOpenProviderError,
   onAgentsDeleted,
   onOpenReview,
@@ -163,6 +164,7 @@ export function ConversationView({
     view?: "technical" | "settings",
     technicalFocusId?: string,
   ): void;
+  onOpenVoiceReply?(agentId: string, messageId?: string, draft?: { id: string; text: string }): boolean | void;
   onOpenProviderError?(agentId: string, runId: string, activityId?: string): void;
   onAgentsDeleted(agentIds: string[]): void;
   onOpenReview?(agentId: string, executionId?: string): void;
@@ -1268,7 +1270,7 @@ onClose: () => setAgentWorkOpen(false)}} />
         <Composer
           enableVoiceDictation
           voiceContext={activeView === "main" && !agentWorkOpen ? {
-            onOpenRecovery: id => onOpenAgent(id),
+            onOpenRecovery: onOpenVoiceReply ?? (id => onOpenAgent(id)),
             projectId: conversation.projectId,
             conversationId,
             agents: routingAgents,

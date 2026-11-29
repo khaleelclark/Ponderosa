@@ -851,6 +851,7 @@ export class CoordinationV3Store {
   /** Exact paired server clocks for voice latency; this read grants no authority. */
   voiceReplyRunTiming(communicationId: string, agentId: string, presentation: "voice" | "text" = "voice"): {
     runId: string; leasedAt: string; runStartedAt?: string; runStatus: string; sourceActivationId?: string;
+    steeringSubmittedAt?: string; steeringAcknowledgedAt?: string;
   } | undefined {
     const communication = this.runtimeCommunicationForEvent(communicationId, agentId);
     const activation = communication?.activations?.find(a => a.agentId === agentId);
@@ -880,8 +881,48 @@ export class CoordinationV3Store {
       FROM scheduler_runs r JOIN scheduler_run_activations a ON a.run_id=r.id
       WHERE a.activation_id=? AND r.agent_id=? ORDER BY r.created_at DESC LIMIT 1`)
       .get(activation.id, agentId) as { id: string; created_at: string; started_at: string | null; status: string } | undefined;
-    return row ? { runId: row.id, leasedAt: row.created_at,
-      ...(row.started_at ? { runStartedAt: row.started_at } : {}), runStatus: row.status } : undefined;
+    if (!row) return undefined;
+    const steering = this.sqlite.prepare(`SELECT submitted_at, acknowledged_at
+      FROM scheduler_prompt_injections AS injection
+      WHERE run_id=? AND kind='steer'
+        AND EXISTS (SELECT 1 FROM json_each(injection.activation_ids_json) WHERE value=?)
+      ORDER BY sequence DESC LIMIT 1`).get(row.id, activation.id) as
+      { submitted_at: string | null; acknowledged_at: string | null } | undefined;
+    return { runId: row.id, leasedAt: row.created_at,
+      ...(row.started_at ? { runStartedAt: row.started_at } : {}), runStatus: row.status,
+      ...(steering?.submitted_at ? { steeringSubmittedAt: steering.submitted_at } : {}),
+      ...(steering?.acknowledged_at ? { steeringAcknowledgedAt: steering.acknowledged_at } : {}) };
+  }
+
+  /** Follow only recovery obligations descended from this exact authored turn. */
+  voiceRequiredReplyRecovery(runId: string, activationId: string): {
+    state: "recovering" | "recovered"; canonicalReplyEventId?: string;
+  } | undefined {
+    const row = this.sqlite.prepare(`
+      WITH RECURSIVE lineage AS (
+        SELECT source_activation_id, recovery_activation_id, run_id, project_id, agent_id,
+          scope_key, reply_authority_json, attempt_count, state, satisfied_communication_id
+        FROM required_reply_obligations WHERE run_id=? AND source_activation_id=?
+        UNION ALL
+        SELECT child.source_activation_id, child.recovery_activation_id, child.run_id, child.project_id,
+          child.agent_id, child.scope_key, child.reply_authority_json, child.attempt_count,
+          child.state, child.satisfied_communication_id
+        FROM lineage parent JOIN required_reply_obligations child
+          ON child.source_activation_id=parent.recovery_activation_id AND child.project_id=parent.project_id
+          AND child.agent_id=parent.agent_id AND child.scope_key=parent.scope_key
+          AND child.reply_authority_json=parent.reply_authority_json AND child.attempt_count=parent.attempt_count+1
+      )
+      SELECT state, satisfied_communication_id, run_id FROM lineage
+      ORDER BY attempt_count DESC, run_id DESC LIMIT 1
+    `).get(runId, activationId) as { state: string; satisfied_communication_id: string | null; run_id: string } | undefined;
+    if (!row) return undefined;
+    if (row.run_id !== runId && row.state === "satisfied" && row.satisfied_communication_id) {
+      return { state: "recovered", canonicalReplyEventId: row.satisfied_communication_id };
+    }
+    if (row.state === "recovery_pending" || row.run_id !== runId && row.state === "pending") {
+      return { state: "recovering" };
+    }
+    return undefined;
   }
 
   /** Same canonical activation lineage as Request update authorization. */

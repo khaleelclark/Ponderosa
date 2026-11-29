@@ -26,13 +26,17 @@ async function fixture(run:(f:{
  recognitions:RecognitionHarness[];utterances:UtteranceHarness[];calls:Array<{conversationId:string;request:Record<string,unknown>}>;
  accepted:()=>void;setAccepted:(value:boolean)=>void;publish:(index:number,text:string)=>void;
  status:(patch:Record<string,unknown>)=>void;receipt:(index:number,patch:Record<string,unknown>)=>void;tracks:Array<{readyState:string}>;recovery:string[];
+ recoveryDetails:Array<{messageId?:string;draft?:string}>;
  emit:(event:AgentEvent)=>boolean;observing:()=>boolean;
  button:(name:string)=>Promise<HTMLButtonElement>;client:QueryClient;host:HTMLDivElement;
-})=>Promise<void>,steeringOnly=false,options:{loseFirstResponse?:boolean;holdAcknowledgement?:boolean}={}):Promise<void>{
+})=>Promise<void>,steeringOnly=false,options:{loseFirstResponse?:boolean;holdAcknowledgement?:boolean;android?:boolean}={}):Promise<void>{
  const speechWindow=window as unknown as {SpeechRecognition?:typeof Recognition;SpeechSynthesisUtterance?:typeof Utterance};
  const nativeRecognition=speechWindow.SpeechRecognition,nativeUtterance=speechWindow.SpeechSynthesisUtterance;
  const tracks:Array<{readyState:string}>=[],recovery:string[]=[];
+ const recoveryDetails:Array<{messageId?:string;draft?:string}>=[];
  const mediaDescriptor=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
+ const userAgentDescriptor=Object.getOwnPropertyDescriptor(navigator,'userAgent');
+ if(options.android)Object.defineProperty(navigator,'userAgent',{configurable:true,value:'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/155.0.0.0'});
  Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{const track={kind:'audio',readyState:'live',stop(){track.readyState='ended';}};tracks.push(track);return {getAudioTracks:()=>[track],getTracks:()=>[track]};}}});
  const synthesisDescriptor=Object.getOwnPropertyDescriptor(window,'speechSynthesis');
  const recognitions:Recognition[]=[],utterances:Utterance[]=[],calls:Array<{conversationId:string;request:Record<string,unknown>}>=[];
@@ -91,12 +95,17 @@ async function fixture(run:(f:{
   void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});
  };
  try{
-  root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation {...agent} steeringOnly={steeringOnly} agents={[agent as never]} selectedAgentId={agent.id} lockAgent open startOnOpen onOpenRecovery={id=>recovery.push(id)} onClose={()=>root.render(null)}/></QueryClientProvider></ThemeProvider></StrictMode>);
-  await until(()=>recognitions.length===1?true:undefined,'Opening Call did not start one real dictation cycle');
-  await run({recognitions,utterances,calls,tracks,recovery,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
+  root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation {...agent} steeringOnly={steeringOnly} agents={[agent as never]} selectedAgentId={agent.id} lockAgent open startOnOpen onOpenRecovery={(id,messageId,draft)=>{recovery.push(id);recoveryDetails.push({messageId,draft:draft?.text});}} onClose={()=>root.render(null)}/></QueryClientProvider></ThemeProvider></StrictMode>);
+  if(options.android)await until(()=>document.querySelector('[data-ponderosa-call] textarea')??undefined,'Android typed fallback did not open immediately');
+  else await until(()=>recognitions.length===1?true:undefined,'Opening Call did not start one real dictation cycle');
+  await run({recognitions,utterances,calls,tracks,recovery,recoveryDetails,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
    observing:()=>subscribers.size>0,emit:event=>{for(const handlers of subscribers)handlers.onEvent?.({agentId:agent.id,seq:1,ts:new Date().toISOString(),event});return subscribers.size>0;}});
  }catch(error){throw new Error(String(error)+' '+JSON.stringify({recognitions:recognitions.map(r=>({stopped:r.stopped,aborted:r.aborted})),calls:calls.length,utterances:utterances.map(u=>u.text),surface:document.querySelector('[data-ponderosa-call]')?.textContent}),{cause:error});}finally{
   root.unmount();client.clear();host.remove();Object.assign(api,original);
+  if(options.android){
+   if(userAgentDescriptor)Object.defineProperty(navigator,'userAgent',userAgentDescriptor);
+   else Reflect.deleteProperty(navigator,'userAgent');
+  }
   if(mediaDescriptor)Object.defineProperty(navigator,'mediaDevices',mediaDescriptor);else delete (navigator as unknown as {mediaDevices?:unknown}).mediaDevices;
   if(nativeRecognition)speechWindow.SpeechRecognition=nativeRecognition;else delete speechWindow.SpeechRecognition;
   if(nativeUtterance)speechWindow.SpeechSynthesisUtterance=nativeUtterance;else delete speechWindow.SpeechSynthesisUtterance;
@@ -134,6 +143,27 @@ export async function voiceCallMountedSessionRegression():Promise<void>{
   (await f.button('End Call')).click();await until(()=>!document.querySelector('[data-ponderosa-call]')?true:undefined,'End did not close Call');
   assert(f.calls.length===2,'Mute or End submitted extra speech');
  });
+}
+
+export async function voiceCallAndroidTypedFallbackRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();
+  for(let index=0;index<2;index++){
+   const editor=await until(()=>document.querySelector<HTMLTextAreaElement>('[data-ponderosa-call] textarea:not([aria-hidden])')??undefined,'Android composer disappeared');
+   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(editor,'Typed turn '+index);
+   editor.dispatchEvent(new Event('input',{bubbles:true}));
+   const send=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(button=>button.textContent==='Send'&&!button.disabled),'Typed send was not available');
+   send.click();
+   await until(()=>f.calls.length===index+1&&f.observing()?true:undefined,'Android typed turn was not accepted');
+   f.publish(index,'Answer '+index+'.');
+   const utterance=await until(()=>f.utterances.find(item=>item.text==='Answer '+index+'.'),'Android typed reply did not reach browser playback');
+   utterance.finish();
+  }
+  assert(f.recognitions.length===0&&f.tracks.length===0,'Android typed fallback opened the microphone');
+  (await f.button('End Call')).click();
+  await until(()=>!document.querySelector('[data-ponderosa-call]')?true:undefined,'Ending the Android call did not close its audio surface');
+  assert(f.calls.length===2&&f.utterances.length===2,'The call repeated an accepted turn or reply');
+ },false,{android:true});
 }
 
 export async function voiceCallNaturalInterruptionRegression():Promise<void>{
@@ -286,6 +316,30 @@ export async function voiceCallContextAttributionRegression():Promise<void>{
  });
 }
 
+export async function voiceCallExactRecoveryTargetRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();
+  const first=f.recognitions[0]!;
+  first.result('Original accepted turn.');
+  first.onspeechend?.();first.end();
+  await until(()=>f.calls.length===1&&f.observing()&&f.recognitions.length>=2?true:undefined,'Accepted turn was not observed');
+  const draft=f.recognitions.at(-1)!;
+  draft.result('Keep this unsent follow-up.');
+  f.status({recoveryState:'recovering'});
+  f.emit({type:'memory_changed',projectId:agent.projectId,conversationId:agent.conversationId,runId:'run-one',scope:'chat'});
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Recovering your reply'?true:undefined,'Recovery did not show the exact accepted turn is still pending');
+  f.status({recoveryState:'recovered',canonicalReplyEventId:'exact-recovered-reply'});
+  await f.client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Reply available in Chat'?true:undefined,'Recovered reply target was not exposed');
+  const open=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(button=>button.textContent==='Open Chat');
+  assert(open,'Recovery navigation is missing');
+  open.click();
+  assert(f.recoveryDetails[0]?.messageId==='exact-recovered-reply','Recovery opened a different reply');
+  assert(f.recoveryDetails[0]?.draft==='Keep this unsent follow-up.','Navigation lost the unsent follow-up');
+  assert(f.calls.length===1&&f.utterances.length===0,'Recovery resent or spoke the fenced turn');
+ });
+}
+
 export async function voiceCallMountedProlongedSilenceRegression():Promise<void>{
  await fixture(async f=>{
   // Repeated quiet cycles must never grow into a multi-second deaf interval.
@@ -321,6 +375,7 @@ export async function voiceCallMountedBackoffRegression():Promise<void>{
   }
   await f.button('Reconnect Call');
   assert(f.calls.length===0,'Repeated browser network errors submitted work');
+  assert(document.querySelector('[data-ponderosa-call] textarea'),'Typed fallback must open after reconnect gives up');
   (await f.button('Reconnect Call')).click();
   await until(()=>f.recognitions.length===5?true:undefined,'Explicit reconnect did not reset the network retry budget');
   f.recognitions[4]!.end();

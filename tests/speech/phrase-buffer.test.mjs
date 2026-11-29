@@ -81,6 +81,18 @@ test('timing keeps capture, submission and provider stages on their recording cl
   assert.ok(text.includes(expected),expected);
  }
 });
+test('steering timing reports the exact message rather than the original Run start',()=>{
+ const text=voiceTimingText({acceptedAt:'2026-11-29T00:00:05.000Z',runStartedAt:'2026-11-29T00:00:01.000Z',
+  steeringSubmittedAt:'2026-11-29T00:00:05.050Z',steeringAcknowledgedAt:'2026-11-29T00:00:05.200Z',
+  firstTextAt:'2026-11-29T00:00:05.500Z',firstSentenceAt:'2026-11-29T00:00:05.650Z',
+  firstSentencePublishedAt:'2026-11-29T00:00:05.650Z',firstSentenceReceived:800,firstSpeakable:810,
+  authorizationWait:5,firstAudio:840,acknowledgementReceived:700,acknowledgementAudio:720});
+ for (const label of ['steering submission 50 ms','acknowledgement 150 ms','speakable sentence 150 ms','published snapshot 0 ms',
+  'phrase ready 10 ms','authorization wait 5 ms','browser speech start 30 ms','Acknowledgement receipt → browser speech start 20 ms']){
+  assert.ok(text.includes(label),label);
+ }
+ assert.doesNotMatch(text,/acceptance → prompt submission|Acceptance → Run start/);
+});
 test('Android Chrome and PWA user agents take the same conservative track policy',()=>{
  assert.equal(androidTrackRecognitionUnqualified('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/155.0.0.0'),true);
  assert.equal(androidTrackRecognitionUnqualified('Mozilla/5.0 (X11; Linux x86_64) Chrome/155.0.0.0'),false);

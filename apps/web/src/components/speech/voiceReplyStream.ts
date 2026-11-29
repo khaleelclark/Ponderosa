@@ -1,4 +1,4 @@
-import type { VoiceReplySnapshot } from "@ponderosa/core";
+import { voicePlainPrefix, voiceSentenceBoundary, type VoiceReplySnapshot } from "@ponderosa/core";
 import { speakableMessageText } from "./speechText.js";
 
 /** Ordered cumulative snapshots make reconnect gaps repairable without token replay. */
@@ -40,20 +40,11 @@ export class VoicePhraseBuffer {
       const tail = this.text.slice(this.consumed);
       // An unresolved Markdown token cannot retroactively change a completed
       // plain sentence before it. Scan only that safe prefix.
-      const markup = tail.search(/[`\[\]<>*_#|~]|https?:\/\//u);
-      const plain = markup < 0 ? tail : tail.slice(0, markup);
+      const plain = voicePlainPrefix(tail);
       let end = final ? tail.length : 0;
       if (!final) {
-        // A model may pause immediately after punctuation, before sending
-        // separating whitespace. Only the existing stability timer may flush
-        // that terminal boundary; ordinary snapshots still hold it.
-        const sentence = stable && markup < 0 ? /[!?;](?:["”']?)(?=\s|$)|\.(?:["”']?)(?=\s|$)/gu
-          : /[!?;](?:["”']?)(?=\s)|\.(?:["”']?)(?=\s)/gu;
-        for (const m of plain.matchAll(sentence)) {
-          const prefix = plain.slice(0, m.index);
-          if (/\b(?:Mr|Mrs|Dr|Ms|Prof|e\.g|i\.e)$/iu.test(prefix) || /(?:^|\s)[A-Z]$/u.test(prefix)) continue;
-          end = m.index! + m[0].length; break;
-        }
+        // A trailing punctuation mark needs the existing stability window.
+        end = voiceSentenceBoundary(plain, stable && plain.length === tail.length);
         if (!end && (plain.length >= 240 || timed && plain.length >= 80)) {
           const bounded = plain.slice(0, 240);
           const comma = bounded.lastIndexOf(", ");
@@ -114,6 +105,10 @@ export class VoiceReplyBuffers {
 export interface VoiceTiming {
   acceptedAt?: string; runStartedAt?: string; leasedAt?: string; firstTextAt?: string; completedAt?: string;
   submittedAt?: string; firstModelTextAt?: string;
+  firstSentenceAt?: string; firstSentencePublishedAt?: string;
+  steeringSubmittedAt?: string; steeringAcknowledgedAt?: string;
+  firstSentenceReceived?: number; authorizationWait?: number;
+  acknowledgementReceived?: number; acknowledgementAudio?: number;
   captureRequested?: number; recognitionReady?: number; permissionMs?: number; speechEnded?: number; transcriptFinal?: number;
   settled?: number; firstPhraseStart?: number; firstSpeakable?: number; firstQueued?: number;
   firstReceived?: number; firstCommitted?: number; firstAudio?: number; sentObserved?: number; acceptedObserved?: number;
@@ -135,5 +130,18 @@ export function voiceTimingText(t: VoiceTiming): string {
     ? `${Math.round(t.firstAudio - t.acceptedObserved)}–${Math.round(t.firstAudio - t.sentObserved)} ms` : "unavailable";
   const browserStage = (end?: number, start = t.firstReceived) => start !== undefined && end !== undefined && end >= start ? `${Math.round(end-start)} ms` : "unavailable";
   const permission = t.permissionMs===undefined?"unavailable":`${Math.round(t.permissionMs)} ms`;
-  return `Tap or capture request → recognition ready ${browserStage(t.recognitionReady,t.captureRequested??NaN)} · first-time permission window ${permission} · end of speech → final transcript ${browserStage(t.transcriptFinal,t.speechEnded??NaN)} · final transcript → observed acceptance ${browserStage(t.acceptedObserved,t.transcriptFinal??NaN)} · acceptance → prompt submission ${paired(t.acceptedAt,t.submittedAt)} · acceptance → first eligible answer text ${paired(t.acceptedAt,t.firstTextAt)} · actual audible onset unavailable. Model submission → first normalized model text ${paired(t.submittedAt, t.firstModelTextAt)} (host receipt; may include Work log) · submission → first qualified backend text ${paired(t.submittedAt, t.firstTextAt)} · first reply receipt → speakable phrase ${browserStage(t.firstSpeakable)} · phrase → native speech queue ${browserStage(t.firstQueued,t.firstSpeakable)} (queue receipt, not audio-ready) · native TTS preparation/audio-ready unavailable. Recognition settled → first phrase start ${t.settled !== undefined && t.firstPhraseStart !== undefined && t.firstPhraseStart >= t.settled ? `${Math.round(t.firstPhraseStart-t.settled)} ms` : "unavailable"} (browser onstart). Acceptance → Run start ${paired(t.acceptedAt, t.runStartedAt)} (lease ${paired(t.acceptedAt, t.leasedAt)}; preparation ${paired(t.leasedAt, t.runStartedAt)}) · Run start → first reply text ${paired(t.runStartedAt, t.firstTextAt)} · visible reply DOM commit → browser audio start ${local} · first reply text receipt → browser audio start ${receipt} · acceptance → canonical completion ${paired(t.acceptedAt, t.completedAt)}. Acceptance → browser audio start ${window} (HTTP acceptance window, browser clock). Observed acceptance → browser audio start ${browserTotal} (network arrival excluded).`;
+  const intake = t.steeringSubmittedAt
+    ? `acceptance → steering submission ${paired(t.acceptedAt, t.steeringSubmittedAt)} · steering submission → acknowledgement ${paired(t.steeringSubmittedAt, t.steeringAcknowledgedAt)}`
+    : `acceptance → prompt submission ${paired(t.acceptedAt, t.submittedAt)}`;
+  const timingSummary = [
+    `Tap or capture request → recognition ready ${browserStage(t.recognitionReady, t.captureRequested ?? NaN)} · first-time permission window ${permission} · end of speech → final transcript ${browserStage(t.transcriptFinal, t.speechEnded ?? NaN)}`,
+    `${t.transcriptFinal === undefined ? "Typed send" : "Final transcript"} → observed acceptance ${browserStage(t.acceptedObserved, t.transcriptFinal ?? t.sentObserved ?? NaN)} · ${intake}`,
+    `Acceptance → first eligible answer text ${paired(t.acceptedAt, t.firstTextAt)} · first answer text → speakable sentence ${paired(t.firstTextAt, t.firstSentenceAt)} · sentence → published snapshot ${paired(t.firstSentenceAt, t.firstSentencePublishedAt)}`,
+    `Sentence snapshot receipt → phrase ready ${browserStage(t.firstSpeakable, t.firstSentenceReceived ?? NaN)} · answer authorization wait ${t.authorizationWait === undefined ? "unavailable" : `${Math.round(t.authorizationWait)} ms`} · phrase ready → browser speech start ${browserStage(t.firstAudio, t.firstSpeakable ?? NaN)} · actual audible onset unavailable`,
+    `Acknowledgement receipt → browser speech start ${browserStage(t.acknowledgementAudio, t.acknowledgementReceived ?? NaN)}`,
+  ];
+  const detail = t.steeringSubmittedAt
+    ? "Run startup occurred separately from this steering turn"
+    : `Acceptance → Run start ${paired(t.acceptedAt, t.runStartedAt)} · Run start → first reply text ${paired(t.runStartedAt, t.firstTextAt)}`;
+  return `${timingSummary.join(". ")}. ${detail} · visible reply DOM commit → browser audio start ${local} · first reply text receipt → browser audio start ${receipt} · acceptance → canonical completion ${paired(t.acceptedAt, t.completedAt)}. Acceptance → browser audio start ${window} (HTTP acceptance window). Observed acceptance → browser audio start ${browserTotal}.`;
 }

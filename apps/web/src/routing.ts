@@ -75,7 +75,7 @@ export type Route =
   | { kind: "projectWork"; projectId: string; conversationId?: string; focusId?: string }
   | { kind: "browser"; projectId: string; agentId?: string; runId?: string; conversationId?: string }
   | { kind: "conversation"; projectId: string; conversationId: string; focusMessageId?: string; channel?: ConversationChannel; view?: ConversationDetailView; initialAction?: ConversationHeaderAction; urlDriven?: boolean }
-  | { kind: "agent"; projectId: string; agentId: string; focusMessageId?: string; focusTelemetry?: AgentTelemetryFocus; technicalFocusId?: string; view?: AgentDetailView; chatReturn?: AgentChatReturn; urlDriven?: boolean }
+  | { kind: "agent"; projectId: string; agentId: string; focusMessageId?: string; focusTelemetry?: AgentTelemetryFocus; technicalFocusId?: string; view?: AgentDetailView; chatReturn?: AgentChatReturn; urlDriven?: boolean; voiceDraft?: { id: string; text: string } }
   | { kind: "review"; projectId: string; agentId: string; path?: string; executionId?: string; returnTo?: string };
 
 function decodeRouteSegment(value: string): string | undefined {
