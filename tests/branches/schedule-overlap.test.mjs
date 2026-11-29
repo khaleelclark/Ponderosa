@@ -54,7 +54,17 @@ test('schedule policy-only publication preserves the exact fire cursor',async t=
  const f=await serverFixture();let passed=false;t.after(async()=>{await f.dispose(passed)});const owner=f.ok(await f.api('POST','/api/branches',{name:'Cadence',idempotencyKey:randomUUID()}));
  const config={scheduleKind:'interval',everyMs:60000,startsAt:new Date(Date.now()+600000).toISOString()},definition={schema:'ponderosa.branch.v1',name:'Cadence',trigger:{kind:'schedule',configRef:'source'},entry:'review',steps:[{id:'review',kind:'human_gate',prompt:'Review',editable:false}],controls:[],edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings={agents:{},directories:{},triggers:{source:{enabled:true,sourceConfig:config}}};
  let input={branchId:owner.id,expectedVersionId:'',chatId:'',idempotencyKey:randomUUID(),definition,bindings},branch=f.ok(await f.api('POST','/api/branches/deploy',input));const before=f.ok(await f.api('GET',`/api/branches/${branch.id}/trigger`));
- input={...input,expectedVersionId:branch.versionId,idempotencyKey:randomUUID(),bindings:{...bindings,triggers:{source:{enabled:true,sourceConfig:{...config,whenRunning:'run_latest'}}}}};branch=f.ok(await f.api('POST','/api/branches/deploy',input));const after=f.ok(await f.api('GET',`/api/branches/${branch.id}/trigger`));assert.equal(after.nextFireAt,before.nextFireAt);assert.equal(after.sourceConfig.whenRunning,'run_latest');passed=true;
+ input={...input,expectedVersionId:branch.versionId,idempotencyKey:randomUUID(),bindings:{...bindings,triggers:{source:{enabled:true,sourceConfig:{...config,whenRunning:'run_latest'}}}}};branch=f.ok(await f.api('POST','/api/branches/deploy',input));const after=f.ok(await f.api('GET',`/api/branches/${branch.id}/trigger`));assert.equal(after.nextFireAt,before.nextFireAt);assert.equal(after.sourceConfig.whenRunning,'run_latest');
+ const readTrigger=async()=>f.ok(await f.api('GET',`/api/branches/${branch.id}/trigger`));
+ const threeHours={...after.sourceConfig,everyMs:3*60*60*1000};
+ const draft={...input,expectedVersionId:branch.versionId,idempotencyKey:randomUUID(),
+  bindings:{...bindings,triggers:{source:{enabled:true,sourceConfig:threeHours}}}};
+ const preview=f.ok(await f.api('POST','/api/branches/preview',draft));
+ assert.deepEqual(preview.triggerChange.after.sourceConfig,threeHours);
+ assert.deepEqual(await readTrigger(),after,'preview keeps the live cadence and cursor unchanged');
+ branch=f.ok(await f.api('POST','/api/branches/deploy',draft));
+ assert.deepEqual((await readTrigger()).sourceConfig,threeHours);
+ passed=true;
 });
 
 
