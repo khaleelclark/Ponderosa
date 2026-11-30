@@ -31,7 +31,7 @@ export function ConversationWorkspaceFiles({ conversationId, projectId }: { conv
     </Stack>
     <Typography variant="caption" color="text.secondary">Chat folder · Browsing does not add Agent context.</Typography>
     <Stack direction="row" alignItems="center" spacing={1} sx={{ my: 1 }}>
-      {path && <Button size="small" onClick={() => setPath(path.split("/").slice(0, -1).join("/"))}>Up</Button>}
+      {path && <Button color="inherit" variant="text" size="small" onClick={() => setPath(path.split("/").slice(0, -1).join("/"))}>Up</Button>}
       <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{path || "Chat folder"}</Typography>
     </Stack>
     {directory.isError ? <Alert severity="error">Could not load this folder. Try Refresh.</Alert> : directory.isLoading ? <Typography variant="body2">Loading files…</Typography> : null}

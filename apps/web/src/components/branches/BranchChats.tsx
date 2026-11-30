@@ -96,7 +96,7 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  };
  const composedChatTitle=mobile&&!standalone&&!executionId&&!creationKey&&Boolean(chat)&&workspaceRoute?.kind==='conversation';
  const pickerPaperProps:ChatOptionsPaperProps={footer:<Stack spacing={0.5} onMouseDown={event=>event.preventDefault()}>
-  {composedChatTitle&&<Button startIcon={<AddIcon/>} onClick={()=>{setPicker(false);startChat()}}>New Chat</Button>}
+  {composedChatTitle&&<Button variant="contained" startIcon={<AddIcon/>} onClick={()=>{setPicker(false);startChat()}}>New Chat</Button>}
   {choices.isFetchingNextPage&&<Typography role="status" sx={{px:2,py:1}}>Loading more Chats…</Typography>}
   {choices.hasNextPage&&<Button disabled={choices.isFetching} onClick={()=>void choices.fetchNextPage()}>Load More Chats</Button>}
  </Stack>};
@@ -112,8 +112,8 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  return <Stack spacing={1} sx={{flex:1,minHeight:0,minWidth:0,overflow:'hidden'}}>
   {!standalone&&!composedChatTitle&&<Stack direction="row" gap={1} alignItems="center" sx={{flexShrink:0,minWidth:0,pt:1}}>
    {chatPicker}
-   {!executionId&&<Button size="small" startIcon={<AddIcon/>} disabled={Boolean(creationKey)} onClick={startChat} sx={{flexShrink:0,whiteSpace:'nowrap'}}>New Chat</Button>}
-   {executionId&&<Button size="small" onClick={()=>onNavigate({...branchRoute,executionId:undefined,chatId:undefined,workspace:undefined})}>Persistent Chats</Button>}{notificationAction}
+   {!executionId&&<Button variant="contained" size="small" startIcon={<AddIcon/>} disabled={Boolean(creationKey)} onClick={startChat} sx={{flexShrink:0,whiteSpace:'nowrap'}}>New Chat</Button>}
+   {executionId&&<Button color="inherit" variant="text" size="small" onClick={()=>onNavigate({...branchRoute,executionId:undefined,chatId:undefined,workspace:undefined})}>Persistent Chats</Button>}{notificationAction}
   </Stack>}
   {searchText&&<WorkspaceQueryError read={workspaceRead(`branch:${branchId}:search:${searchText}`,"Chat Search",searches)}/>}
   {creationKey&&<NewChatComposer key={creationKey} creationKey={creationKey} owner={creationOwner} inline engines={engines} enginesLoaded={enginesLoaded} onCreated={created} onCancel={()=>onNavigate({...branchRoute,creationKey:undefined},true)} onConfigureProvider={()=>onNavigate({...branchRoute,global:'providers'})}/>}

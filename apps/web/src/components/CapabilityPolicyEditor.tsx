@@ -173,6 +173,6 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
         {history.hasNextPage&&<Button disabled={history.isFetchingNextPage} onClick={()=>void history.fetchNextPage()}>Load Earlier Changes</Button>}
       </Stack></AccordionDetails>
     </Accordion>
-    {!immediateSave&&<Stack direction="row" gap={1}><Button variant="contained" disabled={!dirty||conflict||save.isPending} onClick={()=>save.mutate(draft!)}>{save.isPending?"Saving…":"Save Capabilities"}</Button>{dirty&&<Button disabled={save.isPending} onClick={()=>setDraft({restricted:query.data!.policy.restrictedCapabilityIds,baseline:query.data!.policy.restrictedCapabilityIds,revision:query.data!.policy.revision})}>Discard</Button>}</Stack>}
+    {!immediateSave&&<Stack direction="row" gap={1}><Button variant="contained" disabled={!dirty||conflict||save.isPending} onClick={()=>save.mutate(draft!)}>{save.isPending?"Saving…":"Save Capabilities"}</Button>{dirty&&<Button color="error" disabled={save.isPending} onClick={()=>setDraft({restricted:query.data!.policy.restrictedCapabilityIds,baseline:query.data!.policy.restrictedCapabilityIds,revision:query.data!.policy.revision})}>Discard</Button>}</Stack>}
   </Stack>;
 }

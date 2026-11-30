@@ -39,7 +39,7 @@ export function WorkspaceConnectionNotice({ connection, hasSavedData }: { connec
     : phaseIssues.length ? `${phaseIssues.join(" / ")} Delayed` : "Refresh Delayed";
   useEffect(() => { if (!visible) setAnchor(null); }, [visible]);
   return <>
-    {visible ? <Button
+    {visible ? <Button variant="text"
       size="small" color="inherit" startIcon={<SyncProblemOutlinedIcon fontSize="small" />}
       title={label} aria-label={label} aria-haspopup="dialog" aria-expanded={Boolean(anchor)} aria-controls={anchor ? detailsId : undefined}
       onClick={event => setAnchor(event.currentTarget)}

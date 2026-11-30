@@ -515,7 +515,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
           const project = projects.find((candidate) => candidate.id === group.projectId);
           return <Box key={group.key} sx={{ borderBottom: 1, borderColor: "divider", overflow: "hidden" }}>
             <Stack direction="row" sx={{ alignItems: "center", borderBottom: 1, borderColor: "divider" }}>
-            <Button fullWidth disabled={!project} onClick={() => { if (project) { onClose(); onNavigate({ kind: "home" }); } }} sx={{ justifyContent: "flex-start", px: 1.5, py: 1.1, textAlign: "left", borderRadius: 0 }}>
+            <Button color="inherit" variant="text" fullWidth disabled={!project} onClick={() => { if (project) { onClose(); onNavigate({ kind: "home" }); } }} sx={{ justifyContent: "flex-start", px: 1.5, py: 1.1, textAlign: "left", borderRadius: 0 }}>
               <Box sx={{ width: 32, height: 32, mr: 1.25, borderRadius: 1, bgcolor: "action.selected", color: "secondary.main", display: "grid", placeItems: "center", flex: "0 0 auto" }}><FolderOutlinedIcon fontSize="small" /></Box>
               <Stack spacing={.1} sx={{ minWidth: 0, flex: 1 }}>
                 <Typography variant="overline" color="text.secondary" fontWeight={650} lineHeight={1.25} noWrap>{project?.label ?? (group.projectId ? "Unknown Project" : "Ponderosa")}</Typography>

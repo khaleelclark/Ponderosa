@@ -12,7 +12,7 @@ export function GitStorageBindingsEditor({agents,value,onChange,available,disabl
    <TextField select disabled={disabled||!available} label="Storage-Folder Agent" value={binding.storageAgentId} onChange={event=>update(index,{storageAgentId:event.target.value})}><MenuItem value="">Choose Agent</MenuItem>{agents.map(agent=><MenuItem key={agent.id} value={agent.id}>{label(agent)}</MenuItem>)}</TextField>
    <TextField select disabled={disabled||!available} label="Git Folder Type" value={binding.role} onChange={event=>update(index,{role:event.target.value as GitStorageSelection['role']})}><MenuItem value="common">Shared Repository Files</MenuItem><MenuItem value="private">Private Worktree Files</MenuItem><MenuItem value="module">Module Repository Files</MenuItem></TextField>
    <TextField disabled={disabled||!available} label="Git Folder Inside The Storage Agent’s Folder" value={binding.relativePath} onChange={event=>update(index,{relativePath:event.target.value})} helperText="Relative path, such as .git; use . for the folder itself."/>
-   <Button disabled={disabled} onClick={()=>onChange(value.filter((_,i)=>i!==index))}>Remove Git Mapping</Button>
+   <Button color="error" disabled={disabled} onClick={()=>onChange(value.filter((_,i)=>i!==index))}>Remove Git Mapping</Button>
   </Stack>)}
   <Button disabled={disabled||!available||value.length>=1000} onClick={()=>onChange([...value,{id:createClientId(),worktreeAgentId:agents[0]?.id??'',storageAgentId:agents[0]?.id??'',relativePath:'.git',role:'common'}])}>Add Git Folder Mapping</Button>
  </Stack>;

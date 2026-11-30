@@ -44,7 +44,7 @@ export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, on
    {query.hasNextPage?<Button sx={{alignSelf:'flex-start'}} disabled={query.isFetchingNextPage} onClick={()=>void query.fetchNextPage({cancelRefetch:false})}>{query.isFetchingNextPage?'Loading…':query.isFetchNextPageError?'Retry Next Page':section==='activeExecutions'?'Load More Active Executions':'Load More Outcomes'}</Button>:null}
   </Stack>;
  };
- const newWorkflow=<Button startIcon={<AddIcon/>} disabled={creating} onClick={event=>onCreate(event.currentTarget)} sx={{alignSelf:'flex-start',minHeight:44}}>New Workflow</Button>;
+ const newWorkflow=<Button variant="contained" startIcon={<AddIcon/>} disabled={creating} onClick={event=>onCreate(event.currentTarget)} sx={{alignSelf:'flex-start',minHeight:44}}>New Workflow</Button>;
  return <BranchNotifications onNavigate={onNavigate}>{({openInbox,openNotification})=><HomeLayout fill title="Workflows" context="Across your workflows" loading={loading} status={loading?'Loading Home summary':initialError?'Home summary unavailable':partialError?'Home summary could not be fully loaded':refreshError?'Home refresh failed. Last loaded results are still available.':'Home summary loaded'}>
    {Boolean(data?.workflowCount)&&newWorkflow}
    <Box sx={homeSummaryGridSx}>

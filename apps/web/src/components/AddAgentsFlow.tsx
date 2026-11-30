@@ -94,14 +94,14 @@ export function AddAgentsFlow({
       <DialogTitle>Add Agents</DialogTitle>
       <DialogContent>
         <Stack spacing={1.5} sx={{ pt: 1 }}>
-          <Button variant="outlined" startIcon={<AddIcon />} onClick={() => { onClose(); onCreate(); }}>
+          <Button startIcon={<AddIcon />} onClick={() => { onClose(); onCreate(); }}>
             Create New Agent
           </Button>
-          <Button variant="outlined" startIcon={<ContentCopyOutlinedIcon />} disabled={!fixedProjectId && !projects.length}
+          <Button startIcon={<ContentCopyOutlinedIcon />} disabled={!fixedProjectId && !projects.length}
             onClick={() => setStep("pick-source")}>
             Duplicate Existing Agent
           </Button>
-          <Button variant="outlined" startIcon={<FileUploadOutlinedIcon />} disabled={!fixedProjectId && !projects.length}
+          <Button startIcon={<FileUploadOutlinedIcon />} disabled={!fixedProjectId && !projects.length}
             onClick={() => setStep("import")}>
             Import Agent Package
           </Button>
@@ -157,7 +157,7 @@ export function AddAgentsFlow({
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button onClick={() => setStep("choose")}>Back</Button>
+        <Button color="inherit" variant="text" onClick={() => setStep("choose")}>Back</Button>
         <Button variant="contained" disabled={!source || !chats.length || agentsQuery.isFetching || chatsQuery.isFetching}
           onClick={() => setStep("duplicate")}>Continue</Button>
       </DialogActions>

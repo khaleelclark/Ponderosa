@@ -118,7 +118,6 @@ class LazyRouteErrorBoundary extends Component<{
             </Typography>
             <Button
               color="inherit"
-              variant="outlined"
               size="small"
               onClick={canRetry ? this.props.onRetry : this.props.onReload}
               sx={{ alignSelf: "flex-start" }}

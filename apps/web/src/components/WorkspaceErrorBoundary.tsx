@@ -43,7 +43,7 @@ export class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProp
         <Stack spacing={1}>
           <Typography fontWeight={800}>{this.props.title ?? "This Workspace View Could Not Be Displayed."}</Typography>
           <Typography variant="body2">Ponderosa navigation remains available while you retry this workspace view.</Typography>
-          <Button color="inherit" variant="outlined" size="small" onClick={this.reset} sx={{ alignSelf: "flex-start" }}>Try Again</Button>
+          <Button color="inherit" size="small" onClick={this.reset} sx={{ alignSelf: "flex-start" }}>Try Again</Button>
         </Stack>
       </Alert>
     </Box>;

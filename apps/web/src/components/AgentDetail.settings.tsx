@@ -89,7 +89,7 @@ export function AgentRoleSettings({ agent, onSaved }: { agent: AgentDto; onSaved
     <TextField label="Agent Role" multiline minRows={3} value={role} disabled={save.isPending} onChange={event => setRole(event.target.value)} placeholder="Describe This Agent’s Standing Responsibilities" />
     <Typography variant="caption" color="text.secondary">Applies when the next Run starts. Active work keeps its accepted instructions.</Typography>
     <MutationErrorDetails title="Agent Role Needs Review" error={save.error}/>
-    <Button variant="outlined" disabled={save.isPending || role === (agent.role ?? "")} onClick={() => { if (pending.current) return; pending.current = true; save.mutate({ id: agent.id, role }); }}>{save.isPending ? "Saving…" : "Save Agent Role"}</Button>
+    <Button variant="contained" disabled={save.isPending || role === (agent.role ?? "")} onClick={() => { if (pending.current) return; pending.current = true; save.mutate({ id: agent.id, role }); }}>{save.isPending ? "Saving…" : "Save Agent Role"}</Button>
   </Stack>;
 }
 
@@ -283,7 +283,6 @@ function AgentBrowserProfileSettings({ agent }: { agent: AgentDto }): JSX.Elemen
           inputProps={{ maxLength: 80 }}
         />
         <Button
-          variant="outlined"
           disabled={!newProfileName.trim() || createProfile.isPending}
           onClick={() => createProfile.mutate(newProfileName)}
         >
@@ -430,7 +429,6 @@ export function AgentSettingsPane({
           </Typography>
         </Box>
         <Button
-          variant="outlined"
           startIcon={<RestartAltIcon />}
           onClick={onStartFreshSession}
           disabled={freshSessionPending}
@@ -532,7 +530,6 @@ export function AgentSettingsPane({
             or promote descendants.
           </Typography>
           <Button
-            variant="outlined"
             startIcon={<AccountTreeOutlinedIcon />}
             onClick={onChangeReportingLine}
           >

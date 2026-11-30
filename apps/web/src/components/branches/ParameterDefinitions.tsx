@@ -23,7 +23,7 @@ export function ParameterDefinitions({definition,onChange,settingsHref,onSetting
    <Button sx={{alignSelf:'start',minHeight:44}} disabled={!valid} onClick={()=>{update(name,{type:'text'});setName('')}}>Add variable</Button>
   </Stack>
   {Object.entries(parameters).map(([key,p])=><Paper variant="outlined" key={key} sx={{p:2}}><Stack spacing={1.5}>
-   <Stack direction="row" alignItems="center" gap={1}><Typography sx={{flex:1,overflowWrap:'anywhere'}}>{key}</Typography><Button aria-label={`Remove variable ${key}`} onClick={()=>{const next={...parameters};delete next[key];onChange({...definition,parameters:next})}}>Remove</Button></Stack>
+   <Stack direction="row" alignItems="center" gap={1}><Typography sx={{flex:1,overflowWrap:'anywhere'}}>{key}</Typography><Button color="error" aria-label={`Remove variable ${key}`} onClick={()=>{const next={...parameters};delete next[key];onChange({...definition,parameters:next})}}>Remove</Button></Stack>
    <Stack direction={{xs:'column',sm:'row'}} gap={1}><TextField fullWidth label={`Label for ${key}`} value={p.label??''} onChange={e=>update(key,{...p,label:e.target.value})}/><TextField fullWidth select label={`Type for ${key}`} value={p.type} onChange={e=>{const {default:discarded,...rest}=p;void discarded;update(key,{...rest,type:e.target.value as BranchParameter['type']})}}>{Object.entries(typeLabels).map(([type,label])=><MenuItem key={type} value={type}>{label}</MenuItem>)}</TextField></Stack>
    <TextField label={`Help for ${key}`} value={p.help??''} onChange={e=>update(key,{...p,help:e.target.value})}/>
    {p.type==='path'&&<Typography variant="body2" color="text.secondary">A path names a location. A step must open it to read its contents.</Typography>}

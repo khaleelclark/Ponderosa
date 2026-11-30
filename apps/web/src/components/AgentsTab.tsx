@@ -645,7 +645,6 @@ export function AgentsTab({
       </Button>
       <Button
         color="error"
-        variant="outlined"
         size="small"
         disabled={selectedAgentIds.size === 0}
         onClick={beginSelectedDeletion}
@@ -670,7 +669,6 @@ export function AgentsTab({
       {!selectionMode && selectionAllowed && agents.length > 0 ? (
         <Button
           size="small"
-          variant="outlined"
           color="inherit"
           onClick={() => setSelectionMode(true)}
         >
@@ -691,7 +689,6 @@ export function AgentsTab({
         <Button
           size="small"
           color="error"
-          variant="outlined"
           disabled={stoppingAll}
           onClick={() => void stopAll()}
         >
@@ -732,7 +729,7 @@ export function AgentsTab({
           reorderHint={
             organizationView === "flat" && Boolean(onReorder)
           }
-          compactControls={<Button color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent Filters And View" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
+          compactControls={<Button variant="text" color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent Filters And View" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
         >
           {toolbarControls}
               <Stack

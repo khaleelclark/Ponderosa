@@ -72,7 +72,7 @@ export function ArtifactsPane({
     return (
       <Box sx={{ p: 2 }}>
         <Alert severity="info">No files or results yet.</Alert>
-        <Button component="a" href={routeLinkPath({ kind: "agent", projectId, agentId, view: "technical" })}>Open {agentTitle}’s Technical Details</Button>
+        <Button color="inherit" variant="text" component="a" href={routeLinkPath({ kind: "agent", projectId, agentId, view: "technical" })}>Open {agentTitle}’s Technical Details</Button>
       </Box>
     );
   }

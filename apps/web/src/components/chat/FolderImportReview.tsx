@@ -39,7 +39,7 @@ export function FolderImportReview({ imports, files, disabled }: {
         </Stack> : null}
       </DialogContent>
       <DialogActions sx={{ flexWrap: "wrap" }}>
-        <Button disabled={disabled || imports.preparing || loadingArchive} onClick={() => report && imports.remove(report)}>Remove Folder</Button>
+        <Button color="error" disabled={disabled || imports.preparing || loadingArchive} onClick={() => report && imports.remove(report)}>Remove Folder</Button>
         <Button onClick={() => imports.review(undefined)}>Close</Button>
         <input hidden multiple type="file" aria-label="Reselect Folder" ref={element => { folderInput.current = element; if (element) element.webkitdirectory = true; }} onChange={event => {
           const request = reselect.current; reselect.current = undefined;

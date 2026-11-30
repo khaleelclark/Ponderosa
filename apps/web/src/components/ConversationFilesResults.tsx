@@ -285,7 +285,7 @@ export function ConversationFilesResults({
                       />
                       </ListItemButton>
                       {artifact.downloadUrl ? (
-                        <Button
+                        <Button color="inherit" variant="text"
                           component="a"
                           href={artifact.downloadUrl}
                           download

@@ -32,7 +32,7 @@ function NativeTaskPanel({agent,scope}:{agent:AgentDto;scope:string}) {
   const value=await requestJson<unknown>(`${base}/stop`,{method:'POST',body:JSON.stringify(command)});accept(command,value);setNotice('Native receipt recorded · source completion unchanged');
  });
  return <Paper variant="outlined" sx={{p:2}}><Stack spacing={1}>
-  <Typography variant="subtitle1">Native Tasks</Typography><Button onClick={()=>setOpen(true)}>Inspect Native Tasks</Button>
+  <Typography variant="subtitle1">Native Tasks</Typography><Button color="inherit" variant="text" onClick={()=>setOpen(true)}>Inspect Native Tasks</Button>
   <Dialog open={open} onClose={()=>!busy&&setOpen(false)} fullWidth maxWidth="md"><DialogTitle>Native Tasks</DialogTitle><DialogContent><Stack spacing={2} sx={{pt:1}}>
    <Typography variant="body2">Per-task control · Run Stop remains in the Agent header.</Typography>
    <Alert severity="info">Native acknowledgment does not establish source effects or Run completion · process drain unobserved</Alert>
@@ -44,6 +44,6 @@ function NativeTaskPanel({agent,scope}:{agent:AgentDto;scope:string}) {
    })}</>}
    {commands.map(command=><Paper key={command.idempotencyKey} variant="outlined" sx={{p:1}}><Stack spacing={1}><Typography sx={{overflowWrap:'anywhere'}}>Original command {command.idempotencyKey} · Run {command.runId} · fence {command.sourceFence} · session {command.sessionId} · task {command.taskKey}</Typography><Typography>Outcome {receipts[command.idempotencyKey]?.outcome??'unknown'} · processDrainObserved: false</Typography><Button disabled={busy} onClick={()=>recover(command)}>Read Original Receipt</Button></Stack></Paper>)}
   </Stack></DialogContent><DialogActions><Button disabled={busy} onClick={()=>setOpen(false)}>Close</Button></DialogActions></Dialog>
-  <Dialog open={!!confirm} onClose={()=>!busy&&setConfirm(undefined)}><DialogTitle>Stop This Native Task?</DialogTitle><DialogContent><Typography sx={{overflowWrap:'anywhere'}}>{confirm?.taskKey}</Typography><Typography>One native stop request · external effects remain · original Run may continue</Typography></DialogContent><DialogActions><Button disabled={busy} onClick={()=>setConfirm(undefined)}>Cancel</Button><Button color="error" disabled={busy||readOnly} onClick={()=>confirm&&stop(confirm)}>Stop Task</Button></DialogActions></Dialog>
+  <Dialog open={!!confirm} onClose={()=>!busy&&setConfirm(undefined)}><DialogTitle>Stop This Native Task?</DialogTitle><DialogContent><Typography sx={{overflowWrap:'anywhere'}}>{confirm?.taskKey}</Typography><Typography>One native stop request · external effects remain · original Run may continue</Typography></DialogContent><DialogActions><Button disabled={busy} onClick={()=>setConfirm(undefined)}>Cancel</Button><Button variant="contained" color="error" disabled={busy||readOnly} onClick={()=>confirm&&stop(confirm)}>Stop Task</Button></DialogActions></Dialog>
  </Stack></Paper>;
 }

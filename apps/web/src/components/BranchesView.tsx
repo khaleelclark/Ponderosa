@@ -581,7 +581,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
       onLoadMore={branchPages.hasNextPage?()=>void branchPages.fetchNextPage():undefined}
       loadingMore={branchPages.isFetchingNextPage}
       topContent={<Box sx={{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:.5,mb:1,'& .MuiButton-root':{minWidth:0,minHeight:44,px:.75,fontSize:12,color:'text.secondary'},'& .MuiButton-startIcon':{ml:0,mr:.5},'& .MuiButton-startIcon > *':{fontSize:18}}}>
-       <Button color="inherit" startIcon={<AddIcon/>} disabled={creating||loading||openingLink} onClick={event=>{requestNewWorkflow(drawer?(sharedNavigationButton.current??event.currentTarget):event.currentTarget);if(drawer)closeMobileNavigation()}}>{creating?'Creating Workflow…':'New Workflow'}</Button>
+       <Button startIcon={<AddIcon/>} disabled={creating||loading||openingLink} onClick={event=>{requestNewWorkflow(drawer?(sharedNavigationButton.current??event.currentTarget):event.currentTarget);if(drawer)closeMobileNavigation()}}>{creating?'Creating Workflow…':'New Workflow'}</Button>
        <Button color="inherit" startIcon={<FileUploadOutlinedIcon/>} onClick={()=>workflowImportInput.current?.click()}>Import Workflow</Button>
       </Box>}
       drawer={drawer}
@@ -764,7 +764,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
          </>} onMoreResults={detailPages.hasNextPage?()=>void detailPages.fetchNextPage():undefined} loadingMoreResults={detailPages.isFetchingNextPage} evidenceControls={<>
           <WorkspaceQueryError read={workspaceRead(`execution:${executionId}`,"Run Graph",pinned)}/>{pinned.isPending?<Typography role="status">Loading the published Run Graph…</Typography>:null}
           {detailPages.isFetchNextPageError?<Alert severity="warning" action={<Button disabled={detailPages.isFetchingNextPage} onClick={()=>{setDetailLoadTarget(0);void detailPages.fetchNextPage()}}>Retry Older Details</Button>}>Older evidence could not be loaded.</Alert>
-          :detailPages.hasNextPage&&<Alert severity="info" action={<Stack direction="row" useFlexGap flexWrap="wrap"><Button onClick={()=>void detailPages.fetchNextPage()} disabled={detailPages.isFetchingNextPage||detailLoadTarget>(detailPages.data?.pages.length??0)}>Load Older Details</Button><Button onClick={()=>setDetailLoadTarget((detailPages.data?.pages.length??0)+10)} disabled={detailPages.isFetchingNextPage||detailLoadTarget>(detailPages.data?.pages.length??0)}>Load Next 10 Pages</Button></Stack>}>Search and filters cover loaded evidence.</Alert>}
+          :detailPages.hasNextPage&&<Alert severity="info" action={<Stack direction="row" useFlexGap flexWrap="wrap"><Button color="inherit" variant="text" onClick={()=>void detailPages.fetchNextPage()} disabled={detailPages.isFetchingNextPage||detailLoadTarget>(detailPages.data?.pages.length??0)}>Load Older Details</Button><Button onClick={()=>setDetailLoadTarget((detailPages.data?.pages.length??0)+10)} disabled={detailPages.isFetchingNextPage||detailLoadTarget>(detailPages.data?.pages.length??0)}>Load Next 10 Pages</Button></Stack>}>Search and filters cover loaded evidence.</Alert>}
          </>}/>
 
         </>}

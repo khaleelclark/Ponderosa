@@ -239,7 +239,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
         {onConfigureProvider && <Button disabled={busy} onClick={onConfigureProvider}>Provider Settings</Button>}
       </Stack>
     </> : <CircularProgress size={24} aria-label="Opening New Chat" />}
-    {onCancel && <Button disabled={busy} onClick={onCancel}>Back</Button>}
+    {onCancel && <Button color="inherit" variant="text" disabled={busy} onClick={onCancel}>Back</Button>}
   </Stack>;
 
   const canCreate = Boolean(creationKey && enginesLoaded && engineIsAvailable(selectedEngine));
@@ -292,7 +292,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
             Open Chat With Draft
           </Button>}
         </Stack>}
-        <Button size="small" color="inherit" startIcon={<FolderOutlinedIcon />}
+        <Button variant="text" size="small" color="inherit" startIcon={<FolderOutlinedIcon />}
           aria-label={`Choose working folder: ${folder ?? "Automatic working folder"}`}
           aria-haspopup="dialog" aria-expanded={Boolean(folderAnchor)}
           title={folder ?? "Automatic working folder"} disabled={busy || retryNeeded}
@@ -348,10 +348,10 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
           <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{folders.data.path}</Typography>
           <Stack direction="row" useFlexGap flexWrap="wrap">
             <Button onClick={() => { setFolder(folders.data.path); closeFolder(); }}>Use this folder</Button>
-            {folders.data.parentPath && <Button onClick={() => setBrowsePath(folders.data.parentPath)}>Parent folder</Button>}
+            {folders.data.parentPath && <Button color="inherit" variant="text" onClick={() => setBrowsePath(folders.data.parentPath)}>Parent folder</Button>}
           </Stack>
           <Stack sx={{ maxHeight: "min(240px, 34dvh)", overflow: "auto", width: "100%" }} alignItems="flex-start">
-            {folders.data.folders.map(entry => <Button key={entry.hostPath} sx={{ overflowWrap: "anywhere" }} onClick={() => setBrowsePath(entry.hostPath)}>{entry.name}</Button>)}
+            {folders.data.folders.map(entry => <Button color="inherit" variant="text" key={entry.hostPath} sx={{ overflowWrap: "anywhere" }} onClick={() => setBrowsePath(entry.hostPath)}>{entry.name}</Button>)}
           </Stack>
         </>}
       </Stack>

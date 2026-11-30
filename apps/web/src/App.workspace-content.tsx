@@ -232,7 +232,7 @@ export function WorkspaceRouteOutlet({
               engines,
               preferences,
               onPreferences,
-              decisionReviewAction: <Button color="inherit" size="small" onClick={onOpenInbox}>View Decision</Button>,
+              decisionReviewAction: <Button variant="text" color="inherit" size="small" onClick={onOpenInbox}>View Decision</Button>,
               navigate: onNavigate,
               browserRequest: projectBrowserRequest,
               onBrowserRequestHandled,
@@ -247,7 +247,7 @@ export function WorkspaceRouteOutlet({
             <Alert
               severity="warning"
               action={
-                <Button onClick={() => onNavigate({ kind: "home" })}>
+                <Button color="inherit" variant="text" onClick={() => onNavigate({ kind: "home" })}>
                   Go Home
                 </Button>
               }

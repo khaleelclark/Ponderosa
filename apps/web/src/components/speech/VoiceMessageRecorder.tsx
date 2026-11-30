@@ -124,9 +124,9 @@ export function VoiceMessageRecorder({onAttach,onClose,maxBytes}:{onAttach(file:
    {phase==='review'&&<TextField label="Message text" multiline value={transcript} onChange={event=>{transcriptEdited.current=true;setTranscript(event.target.value);}}/>}
    {url&&<AudioMessagePlayer src={url} label="Voice Message Preview" preload="metadata"/>}
    <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-    <Button sx={{minHeight:44}} disabled={phase==='stopping'} onClick={close}>Discard</Button>
+    <Button color="error" sx={{minHeight:44}} disabled={phase==='stopping'} onClick={close}>Discard</Button>
     {phase==='recording'?<Button ref={finishButton} sx={{minHeight:44}} variant="contained" onClick={()=>stop(true)}>Finish Recording</Button>:<Button sx={{minHeight:44}} disabled={phase==='starting'||phase==='stopping'||transcriptionSettling} onClick={()=>void start()}>{file?'Record Again':'Record'}</Button>}
-    {file&&url&&<Button sx={{minHeight:44}} href={url} download={file.name}>Save Audio</Button>}
+    {file&&url&&<Button color="inherit" variant="text" sx={{minHeight:44}} href={url} download={file.name}>Save Audio</Button>}
     {file&&<Button ref={useRecordingButton} sx={{minHeight:44}} variant="contained" onClick={()=>stage(file)}>Use Recording</Button>}
    </Stack>
   </Stack>

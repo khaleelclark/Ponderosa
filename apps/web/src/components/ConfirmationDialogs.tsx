@@ -74,6 +74,8 @@ function FormDialogShell({
           autoFocus={!inWorkflowInspector && !focusCancel && focusConfirm}
           color={confirmColor}
           variant="contained"
+          loading={pending}
+          loadingPosition="start"
           disabled={pending || confirmDisabled}
           onClick={() => {
             if (pending || confirmDisabled || confirming.current) return;

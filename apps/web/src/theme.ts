@@ -5,6 +5,12 @@ import { readBrowserStorage } from "./browserStorage";
 import {COLOR_MODE_STORAGE_KEY, THEME_BACKGROUNDS, resolveColorMode, type ColorMode} from "./browserTheme";
 export {COLOR_MODE_STORAGE_KEY, type ColorMode} from "./browserTheme";
 
+declare module "@mui/material/Button" {
+  interface ButtonPropsVariantOverrides {
+    soft: true;
+  }
+}
+
 const ponderosaFocusIndicator = {
   light: "#123126",
   dark: "#9ED4AA",
@@ -86,7 +92,7 @@ const ponderosaColorTokens = {
     textSecondary: "#B4BAB6",
     textMuted: "#818A85",
     brand: "#315C48",
-    brandHover: "#4D8065",
+    brandHover: "#416F58",
     accent: "#4D8065",
     highlight: "#7CBF8A",
     activityLabel: "#68A97C",
@@ -131,6 +137,13 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
   const colors = ponderosaColorTokens[mode];
   const dark = mode === "dark";
   const focusIndicator = ponderosaFocusIndicator[mode];
+  const filledButton = (backgroundColor: string, color: string, hover: string, pressed: string) => ({
+    backgroundColor, color, boxShadow: "none",
+    "@media (hover: hover)": { "&:hover": { backgroundColor: hover, boxShadow: "none" } },
+    "&:active, &[aria-pressed='true']": { backgroundColor: pressed, boxShadow: "none" },
+    "&.Mui-disabled": { backgroundColor: colors.hover, color: colors.textMuted },
+    "&.MuiButton-loading.MuiButton-loadingPositionCenter": { color: "transparent" },
+  });
 
   return createTheme({
     palette: {
@@ -252,17 +265,11 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
         },
       },
       MuiButton: {
+        defaultProps: { variant: "soft" },
         styleOverrides: {
           root: { minHeight: 44, borderRadius: 10, paddingInline: 16, transition: "background-color 180ms ease, border-color 180ms ease, color 180ms ease" },
-          containedPrimary: {
-            backgroundColor: colors.brand,
-            color: "#FFFFFF",
-            boxShadow: "none",
-            "&:hover": {
-              backgroundColor: colors.brandHover,
-              boxShadow: "none",
-            },
-          },
+          containedPrimary: filledButton(colors.brand, "#FFFFFF", colors.brandHover, dark ? "#284A3A" : "#0D261D"),
+          containedError: filledButton(dark ? "#A33931" : "#A02F28", "#FFFFFF", dark ? "#B04438" : "#8E2923", dark ? "#8C3028" : "#77221D"),
           outlined: {
             borderColor: colors.border,
             "&:hover": {
@@ -271,6 +278,18 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
             },
           },
         },
+        variants: [
+          {
+            props: { variant: "soft" },
+            style: filledButton(colors.selected, colors.textPrimary, dark ? "#30483B" : "#C5D8CB", dark ? "#395747" : "#B9D0C0"),
+          },
+          {
+            props: { variant: "soft", color: "error" },
+            style: dark
+              ? filledButton("#492C29", "#FFB4AA", "#5C3530", "#6B3C35")
+              : filledButton("#F6DCD8", "#842D25", "#F0CCC5", "#E9BBB3"),
+          },
+        ],
       },
       MuiPaper: {
         styleOverrides: {

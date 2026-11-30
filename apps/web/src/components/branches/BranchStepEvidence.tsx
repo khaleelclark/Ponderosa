@@ -72,8 +72,8 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
     {attempt.error&&<Alert severity="warning" sx={{overflowWrap:'anywhere'}}>{attempt.error}</Alert>}
     {script?.error&&script.error!==attempt.error&&<Alert severity="error">{script.error}</Alert>}
     {attempt.availableAt&&attempt.state==='prepared'&&<Typography variant="caption">Eligible after {new Date(attempt.availableAt).toLocaleString()}</Typography>}
-    {attempt.calledBranch&&<Button size="small" href={branchRoutePath({branchId:attempt.calledBranch.id,tab:'workflow'})}>{attempt.calledBranch.name}</Button>}
-    {attempt.childExecutionId&&<Button size="small" href={branchRoutePath({tab:'executions',executionId:attempt.childExecutionId})}>Open Child Run</Button>}
+    {attempt.calledBranch&&<Button color="inherit" variant="text" size="small" href={branchRoutePath({branchId:attempt.calledBranch.id,tab:'workflow'})}>{attempt.calledBranch.name}</Button>}
+    {attempt.childExecutionId&&<Button color="inherit" variant="text" size="small" href={branchRoutePath({tab:'executions',executionId:attempt.childExecutionId})}>Open Child Run</Button>}
     {Boolean(attemptOutput)&&!sameAsResult&&<Box>
      <Typography variant="body2" fontWeight={600}>Attempt Output</Typography>
      <EvidenceText text={attemptOutput!}/>

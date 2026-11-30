@@ -27,7 +27,7 @@ export function ForgottenMemory({ chatId }: { chatId?: string }): JSX.Element {
     onSuccess: () => { setSelected(undefined); void query.refetch(); },
   });
   return <Stack spacing={1}>
-    <Button onClick={() => setOpened(value => !value)}>{opened ? "Hide forgotten memory" : "Show forgotten memory"}</Button>
+    <Button color="inherit" variant="text" onClick={() => setOpened(value => !value)}>{opened ? "Hide forgotten memory" : "Show forgotten memory"}</Button>
     {opened && query.isFetching && <Typography role="status">Loading forgotten memory…</Typography>}
     {opened && query.error && <Alert severity="error">{query.error.message}</Alert>}
     {opened && query.data?.items.length === 0 && <Typography>No forgotten entries.</Typography>}

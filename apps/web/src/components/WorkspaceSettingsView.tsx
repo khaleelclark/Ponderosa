@@ -110,7 +110,7 @@ function SettingsHeader({
       }}
     >
       {onReturn && returnFirst && <Box sx={{width:{xs:"100%",sm:"auto"}}}>
-        <Button startIcon={<ArrowBackIcon />} onClick={onReturn} sx={{minHeight:44}}>{returnLabel}</Button>
+        <Button color="inherit" variant="text" startIcon={<ArrowBackIcon />} onClick={onReturn} sx={{minHeight:44}}>{returnLabel}</Button>
       </Box>}
       <MobileNavigationButton />
       <Box sx={{ minWidth: 0, flex: 1, flexBasis: { xs: "calc(100% - 56px)", sm: 0 } }}>
@@ -125,7 +125,7 @@ function SettingsHeader({
             : "Workspace appearance, notifications, providers, and Agent defaults"}
         </Typography>
       </Box>
-      {onReturn && !returnFirst ? <Button onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
+      {onReturn && !returnFirst ? <Button color="inherit" variant="text" onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
       <PrimaryHeaderActionsOutlet showMobileUsageLabel />
     </Stack>
   );
@@ -214,7 +214,7 @@ function GeneralSettingsSection({
           Appearance
         </Typography>
         <Stack direction={{ xs: "column", md: "row" }} spacing={1.5}>
-          <Button variant="outlined" onClick={onToggleColorMode} sx={{ flexShrink: 0, whiteSpace: "nowrap" }}>
+          <Button onClick={onToggleColorMode} sx={{ flexShrink: 0, whiteSpace: "nowrap" }}>
             Use {colorMode === "dark" ? "Light" : "Dark"} Mode
           </Button>
           <FormControl fullWidth>
@@ -412,7 +412,7 @@ function NotificationSettingsSection({
           <Tooltip title={enableBlockReason ?? ""}>
             <span>
               <Button
-                variant="outlined"
+                variant="contained"
                 disabled={pushBusy || Boolean(enableBlockReason)}
                 onClick={onEnablePush}
               >
@@ -546,7 +546,7 @@ function ClaudeModelOptionsSettings({
             </Box>
             <Button
               size="small"
-              color="inherit"
+              color="error"
               onClick={() =>
                 onPreferences({
                   claudeModelOptions: preferences.claudeModelOptions.filter(
@@ -577,7 +577,6 @@ function ClaudeModelOptionsSettings({
             error={Boolean(normalizedId && idAlreadyExists)}
           />
           <Button
-            variant="outlined"
             disabled={!projectId || !normalizedId || idAlreadyExists || validateModel.isPending}
             onClick={() => void addModel()}
             sx={{ alignSelf: { xs: "stretch", sm: "flex-start" }, minHeight: 56 }}
@@ -618,7 +617,7 @@ function ProviderModelCheck({ engine, projectId, model }: { engine: EngineDto; p
     <Typography variant="caption" color="text.secondary">
       Sends a small request; Agent settings stay unchanged.
     </Typography>
-    <Button variant="outlined" sx={{ alignSelf: { xs: "stretch", sm: "flex-start" } }}
+    <Button sx={{ alignSelf: { xs: "stretch", sm: "flex-start" } }}
       disabled={!projectId || !model || !engineCanDiscover(engine) || check.isPending}
       onClick={() => check.mutate({ projectId: projectId!, modelId: model })}>
       {check.isPending ? "Testing Model…" : "Test Selected Model"}

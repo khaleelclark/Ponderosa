@@ -645,7 +645,7 @@ export function ChatMessageBody({ text, citations, collaborationRecipients, agen
         </VisualizationContext.Provider>
       </div>
       {collapsible ? (
-        <Button
+        <Button variant="text"
           className="chat-text-navigation"
           size="small"
           color="inherit"

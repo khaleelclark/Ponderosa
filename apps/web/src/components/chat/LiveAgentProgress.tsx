@@ -28,7 +28,7 @@ function ProgressText({ text, truncated, expanded, onToggle }: {
       ...(!expanded ? { display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 4, overflow: "hidden" } : {}) }}>
       {text}{truncated ? "…" : ""}
     </Typography>
-    {expanded || clipped ? <Button className="chat-text-navigation" size="small" aria-expanded={expanded} onClick={onToggle}
+    {expanded || clipped ? <Button color="inherit" variant="text" className="chat-text-navigation" size="small" aria-expanded={expanded} onClick={onToggle}
       sx={{ minHeight: 28, py: 0.25 }}>{expanded ? "Collapse Update" : "Show Full Update"}</Button> : null}
   </>;
 }
@@ -54,7 +54,7 @@ function ProgressCard({ receipt, onOpenAgent }: {
         "& > button, & > span": { display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }}>
         <AgentMention agentId={receipt.targetAgentId} label={progress.recipientHandle} onOpenAgent={onOpenAgent} />
       </Box>
-      <Button className="chat-text-navigation" size="small" aria-expanded={!collapsed} aria-controls={bodyId}
+      <Button color="inherit" variant="text" className="chat-text-navigation" size="small" aria-expanded={!collapsed} aria-controls={bodyId}
         aria-label={`${collapsed ? "Expand" : "Collapse"} ${progress.recipientHandle} Progress: ${activity}`}
         onClick={() => {
           setCollapsed(!collapsed);

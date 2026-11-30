@@ -356,29 +356,24 @@ export function MessageDeliveryStatus({
           </Box>
         </Tooltip>
         {!readOnly && projectId && !receipt.contextRolloverHold && !receipt.settingsTransitionHold && !receipt.taskDecisionRepairHold && receipt.injectionKind === "steer" && receipt.injectionId && (receipt.state === "unconfirmed" || receipt.state === "waiting_for_run") ? <>
-          <Button color="warning" variant="text" size="small" onClick={() => setReviewContinuation(receipt)} sx={{ minHeight: 28, py: 0.25 }}>Review Interrupted Work</Button>
+          <Button size="small" onClick={() => setReviewContinuation(receipt)} sx={{ minHeight: 28, py: 0.25 }}>Review Interrupted Work</Button>
           <Typography variant="caption" color="text.secondary">Review may close the earlier Run’s idle session.</Typography>
         </> : null}
-        {receipt.queueWaitReason === "authentication_required" ? <Button component="a" href={routeLinkPath({ kind: "settings", section: "providers" })} color="warning" variant="text" size="small" sx={{ minHeight: 28, py: 0.25 }}>Provider Settings</Button> : null}
+        {receipt.queueWaitReason === "authentication_required" ? <Button component="a" href={routeLinkPath({ kind: "settings", section: "providers" })} size="small" sx={{ minHeight: 28, py: 0.25 }}>Provider Settings</Button> : null}
         {!readOnly && !receipt.taskDecisionRepairHold && !receipt.settingsTransitionHold && receipt.canLetCurrentRunFinish && receipt.injectionId ? <Button
-          color="warning"
-          variant="text"
           size="small"
           disabled={pendingInjectionId === receipt.injectionId}
           onClick={() => void letRunFinish(receipt)}
           sx={{ minHeight: 28, py: 0.25 }}
         >Let Current Run Finish</Button> : null}
         {!readOnly && !receipt.contextRecoveryRequired && !receipt.taskDecisionRepairHold && receipt.settingsTransitionHold !== "review_required" && receipt.canRetry && projectId ? <Button
-          color="error"
-          variant="text"
           size="small"
           disabled={pendingRetryId === receipt.activationId}
           onClick={() => receipt.retryMayDuplicate ? setConfirmRetry(receipt) : void retryDelivery(receipt)}
           sx={{ minHeight: 28, py: 0.25 }}
         >{pendingRetryId === receipt.activationId ? "Trying Again…" : receipt.providerAcknowledged ? "Try Work Again" : "Try Delivery Again"}</Button> : null}
         {!readOnly && !hideCancelAction && !receipt.contextRolloverHold && !receipt.settingsTransitionHold && !receipt.taskDecisionRepairHold && receipt.canRetry && projectId ? <Button
-          color="inherit"
-          variant="text"
+          color={receipt.providerAcknowledged ? "inherit" : "error"}
           size="small"
           disabled={pendingCancelId === receipt.activationId}
           onClick={() => void cancelDelivery(receipt)}

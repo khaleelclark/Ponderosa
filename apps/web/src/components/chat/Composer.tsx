@@ -3280,7 +3280,7 @@ export function Composer({
       }}
     >
       <Box sx={{ display: "contents" }}>
-      {assistantMessages && queueReviewHref && durableRetryAction === "queue" && <Button href={queueReviewHref} size="small">Review Retained Queue Submission In Agent Chat</Button>}
+      {assistantMessages && queueReviewHref && durableRetryAction === "queue" && <Button color="inherit" variant="text" href={queueReviewHref} size="small">Review Retained Queue Submission In Agent Chat</Button>}
       {preparingFolder ? <Typography role="status" variant="caption" sx={{ px: 1.5, pt: 0.5 }}>Preparing folder ZIP…</Typography> : null}
       <ComposerDestinationBar
         destinationError={destinationError}

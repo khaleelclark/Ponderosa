@@ -1,4 +1,3 @@
-import {secondaryAction} from './secondaryAction';
 import {VariableTextField} from './VariableTextField';
 import {branchRoutePath} from '../../branchesRouting';
 import {isUnmodifiedPrimaryClick} from '../../nativeNavigation';
@@ -76,8 +75,8 @@ export function AgentStepFields({branchId,node,definition,bindings,onDefinition,
   <Stack spacing={.5} alignItems="flex-start">
    <Typography variant="body2" color="text.secondary">{providerNote}</Typography>
    <Stack direction="row" gap={1} useFlexGap flexWrap="wrap">
-    {onProviderSetup&&<Button size="small" href={branchRoutePath({branchId,tab:'workflow',global:'providers'})} onClick={event=>{if(isUnmodifiedPrimaryClick(event)){event.preventDefault();onProviderSetup(event.currentTarget)}}} sx={secondaryAction}>Provider settings</Button>}
-    {current&&'ref'in node.target&&<Button size="small" sx={secondaryAction} onClick={()=>onSetup({kind:'edit',nodeId:node.id,target:node.target,agent:current})}>Edit Agent</Button>}
+    {onProviderSetup&&<Button size="small" href={branchRoutePath({branchId,tab:'workflow',global:'providers'})} onClick={event=>{if(isUnmodifiedPrimaryClick(event)){event.preventDefault();onProviderSetup(event.currentTarget)}}}>Provider settings</Button>}
+    {current&&'ref'in node.target&&<Button size="small" onClick={()=>onSetup({kind:'edit',nodeId:node.id,target:node.target,agent:current})}>Edit Agent</Button>}
    </Stack>
   </Stack>
   {pages.error&&<Alert severity="error" action={<Button onClick={()=>void pages.refetch()}>Retry</Button>}>Agents Could Not Be Loaded. {pages.error.message}</Alert>}

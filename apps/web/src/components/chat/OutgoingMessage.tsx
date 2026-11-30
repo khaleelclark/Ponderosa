@@ -146,7 +146,7 @@ function CapturedRecovery({item,canonicalObserved=false}:{item:CapturedSubmissio
   return <Box sx={{display:"flex",alignItems:"center",flexWrap:"wrap",gap:.5,minWidth:0}}>
     {earlier&&activity!=="remove"?<Link role="status" href={`#${encodeURIComponent(capturedMessageAnchor(earlier.pending.idempotencyKey))}`} variant="caption">Waiting</Link>:<Typography role="status" variant="caption" color="text.secondary">{status}</Typography>}
     {!earlier&&!running?<Button size="small" onClick={()=>window.dispatchEvent(new CustomEvent("ponderosa-submission-retry",{detail:item.pending.idempotencyKey}))}>Retry</Button>:null}
-    {removable?<Button size="small" disabled={running||!navigator.locks} onClick={()=>window.dispatchEvent(new CustomEvent("ponderosa-submission-discard",{detail:item.pending.idempotencyKey}))}>Remove</Button>:null}
+    {removable?<Button color="error" size="small" disabled={running||!navigator.locks} onClick={()=>window.dispatchEvent(new CustomEvent("ponderosa-submission-discard",{detail:item.pending.idempotencyKey}))}>Remove</Button>:null}
     {!running&&!earlier?<Tooltip title="Technical Details"><IconButton size="small" aria-label="Technical Details" onClick={()=>setDetails(true)}><InfoOutlinedIcon fontSize="inherit"/></IconButton></Tooltip>:null}
     <Dialog open={details} onClose={()=>setDetails(false)} fullWidth maxWidth="sm">
       <DialogTitle>Technical Details</DialogTitle><DialogContent>

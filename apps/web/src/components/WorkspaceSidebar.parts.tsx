@@ -324,7 +324,7 @@ function SharedSidebarPanel({
         }}
       >
         {newLabel && onNew ? (
-          <Button
+          <Button variant="text"
             fullWidth
             color="inherit"
             startIcon={newIcon ?? <AddIcon />}
@@ -345,7 +345,7 @@ function SharedSidebarPanel({
           </Button>
         ) : null}
         {viewAllLabel && onViewAll ? (
-          <Button
+          <Button color="inherit" variant="text"
             fullWidth
             startIcon={viewAllIcon}
             onClick={onViewAll}
@@ -387,7 +387,7 @@ function SidebarPagination({
   return (
     <Stack ref={sentinelRef} spacing={0.5} sx={{ mt: 1 }}>
       {loading ? <LoadingState resource={title} variant="inline" /> : null}
-      <Button
+      <Button variant="text"
         fullWidth
         color="inherit"
         disabled={loading}

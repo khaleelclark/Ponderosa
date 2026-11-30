@@ -57,7 +57,7 @@ export function WorkflowOutline({definition,bindings,agents,issues,active,select
  const nodes=useMemo(()=>new Map([...definition.steps,...definition.controls].map(node=>[node.id,node])),[definition]);
  const indent=(depth:number)=>depth<4?1.25:.5;
  const guide=(depth:number)=>({ml:depth<4?1:0,pl:indent(depth),borderLeft:1,borderColor:'divider',minWidth:0});
- const link=(id:string,label:string,key:string,failure=false)=><Button key={key} size="small" color="inherit" onClick={()=>showRow(id,true)} sx={[{...rowHeight,minHeight:30},actionStyle,{alignSelf:'start',px:1,fontWeight:400,color:failure?'warning.main':'text.secondary','&:hover':{textDecoration:'underline'}}]}>{label}</Button>;
+ const link=(id:string,label:string,key:string,failure=false)=><Button variant="text" key={key} size="small" color="inherit" onClick={()=>showRow(id,true)} sx={[{...rowHeight,minHeight:30},actionStyle,{alignSelf:'start',px:1,fontWeight:400,color:failure?'warning.main':'text.secondary','&:hover':{textDecoration:'underline'}}]}>{label}</Button>;
  const disclosure=(heading:string,summary?:string,warm=false)=><Box component="summary" onClick={event=>{
   const header=event.currentTarget,details=header.parentElement as HTMLDetailsElement,region=scroll.current;
   if(!region)return;
@@ -129,7 +129,7 @@ export function WorkflowOutline({definition,bindings,agents,issues,active,select
    onKeyDown={event=>{if(isContextMenuKey(event)){event.preventDefault();event.stopPropagation();onStepMenu(node.id,event.target as HTMLElement)}}}
    sx={theme=>({borderBottom:decision||parallel||join?0:1,borderTop:join?1:0,borderColor:'divider',borderRadius:decision ? .75 : 0,
     mt:parallel ? .75 : 0,mb:join ? .375 : 0,bgcolor:chosen?'action.selected':decision?alpha(theme.palette.primary.main,.10):undefined,minWidth:0})}>
-   <Button ref={element=>{if(element)rows.current.set(node.id,element);else rows.current.delete(node.id)}} aria-pressed={chosen} onClick={event=>{event.currentTarget.focus({preventScroll:true});onSelect(node.id)}} color="inherit" sx={[rowHeight,actionStyle,{flex:1,minWidth:0,gap:.5,px:1,py:.5,justifyContent:'space-between',
+   <Button variant="text" ref={element=>{if(element)rows.current.set(node.id,element);else rows.current.delete(node.id)}} aria-pressed={chosen} onClick={event=>{event.currentTarget.focus({preventScroll:true});onSelect(node.id)}} color="inherit" sx={[rowHeight,actionStyle,{flex:1,minWidth:0,gap:.5,px:1,py:.5,justifyContent:'space-between',
     '@container (max-width: 440px)':{minHeight:44,flexWrap:'wrap',rowGap:0}}]}>
     <Box component="span" sx={{display:'flex',alignItems:'baseline',gap:1,minWidth:0,overflowWrap:'anywhere',fontWeight:Icon?600:500,color:join?'primary.main':undefined}}>
      {Icon&&<Icon sx={{fontSize:16,alignSelf:'center',flexShrink:0,color:'primary.main'}}/>}
@@ -149,7 +149,7 @@ export function WorkflowOutline({definition,bindings,agents,issues,active,select
   <Box ref={scroll} onScroll={event=>{if(active)scrollPosition.current=event.currentTarget.scrollTop}} sx={{flex:1,minHeight:0,overflowY:'auto',overscrollBehavior:'contain',overflowAnchor:'none',p:{xs:1.5,sm:2}}}>
    <Stack spacing={.75} sx={{maxWidth:760,mx:'auto',containerType:'inline-size'}}>
     <Box sx={{alignSelf:'start'}}>{startControl}</Box>
-    {!guidedInsertionRestriction(definition,{kind:'entry'})&&<Button ref={entryButtonRef} variant={definition.entry?'text':'outlined'} startIcon={<AddIcon/>} onClick={event=>onInsert({kind:'entry'},event.currentTarget)} sx={{alignSelf:'start',minHeight:44}}>
+    {!guidedInsertionRestriction(definition,{kind:'entry'})&&<Button ref={entryButtonRef} variant={definition.entry?'soft':'contained'} startIcon={<AddIcon/>} onClick={event=>onInsert({kind:'entry'},event.currentTarget)} sx={{alignSelf:'start',minHeight:44}}>
      {definition.entry?'Insert before the first step':'Add your first step'}
     </Button>}
     <Stack>{render(items)}</Stack>

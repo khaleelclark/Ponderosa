@@ -860,7 +860,6 @@ function ScopedAgentCreateSurface({
           </Typography>
         </div>
         <Button
-          variant="outlined"
           startIcon={<UploadFileOutlinedIcon />}
           disabled={pending}
           onClick={() => setMode("import")}

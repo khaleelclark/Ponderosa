@@ -22,9 +22,9 @@ export function LocalBrowserSetup({ projectId, session, onConnected, onClose }: 
     <Typography variant="body2">Use Chrome/Edge with Ponderosa extension 0.4.1.</Typography>
     <TextField size="small" label="Ponderosa Address" value={window.location.origin} inputProps={{ readOnly: true }} />
     {pair.data ? <><TextField size="small" label="Pairing Code — Valid For 5 Minutes" value={pair.data.code} inputProps={{ readOnly: true }} onFocus={event => event.target.select()} /><Typography variant="caption">Paste this code in the extension, then choose Connect this window.</Typography></> : null}
-    <Button variant="outlined" disabled={pair.isPending} onClick={() => pair.mutate()}>{pair.data ? "Create A New Code" : "Create Pairing Code"}</Button>
+    <Button disabled={pair.isPending} onClick={() => pair.mutate()}>{pair.data ? "Create A New Code" : "Create Pairing Code"}</Button>
     {(connections.data ?? []).filter(item => item.connected && !item.claimed).map(item => <Button key={item.id} variant="contained" disabled={connect.isPending} onClick={() => connect.mutate(item.id)}>Use Window: {item.title || "Connected Browser"}</Button>)}
     {error ? <Alert severity="error">{error instanceof Error ? error.message : "Connection failed"}</Alert> : null}
-    <Button onClick={onClose}>Back To Browser</Button>
+    <Button color="inherit" variant="text" onClick={onClose}>Back To Browser</Button>
   </Stack></Box>;
 }

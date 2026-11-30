@@ -123,7 +123,7 @@ export function BranchRunHistory({runs,selectedId,selectedRun,filters=[],onFilte
     {hasMore&&<Button disabled={loadingMore} onClick={onMore} sx={{mt:1,flexShrink:0}}>{loadingMore?'Loading…':'Load Older Runs'}</Button>}
    </Box>
    <Box ref={detailScroll} onScroll={event=>{scroll.current.detail=event.currentTarget.scrollTop}} component="section" aria-label="Selected Run" tabIndex={-1} sx={{display:showHistory?'none':'block',minWidth:0,minHeight:0,overflow:'auto',p:{xs:1.5,sm:2},[desktopLayout]:{display:hasDetails?'block':'none'}}}>
-    <Button startIcon={<ArrowBackIcon/>} onClick={()=>{returnToHistory.current=true;setShowHistory(true)}} sx={{mb:1,minHeight:44,[desktopLayout]:{display:'none'},'section:has([data-branch-step-tray]) > &':{display:'none'}}}>Back to Run History</Button>
+    <Button color="inherit" variant="text" startIcon={<ArrowBackIcon/>} onClick={()=>{returnToHistory.current=true;setShowHistory(true)}} sx={{mb:1,minHeight:44,[desktopLayout]:{display:'none'},'section:has([data-branch-step-tray]) > &':{display:'none'}}}>Back to Run History</Button>
     {selectedId?children:loading?<Stack role="status" aria-label="Loading Run Details"><Skeleton height={32}/><Skeleton height={80}/><Skeleton height={80}/></Stack>:runs.length?<Typography color="text.secondary">Choose a Run from history to view its result.</Typography>:null}
    </Box>
   </Box>

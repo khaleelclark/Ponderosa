@@ -60,7 +60,7 @@ export function ContextRecoveryPanel({agentId}:{agentId:string}):JSX.Element {
   finally{await client.invalidateQueries({queryKey:['context-recovery',agentId]});changeLock.current=false;setChanging(false);}
  };
  return <Paper variant="outlined" sx={{m:1,p:1.5}}><Stack spacing={1}>
-  <Button onClick={()=>setOpen(value=>!value)} aria-expanded={open}>Context Recovery</Button>
+  <Button color="inherit" variant="text" onClick={()=>setOpen(value=>!value)} aria-expanded={open}>Context Recovery</Button>
   {open&&<>
    {status.isFetching&&<Typography role="status">Reading recovery status…</Typography>}
    {(restored.error||error||status.error)&&<Alert severity="error">{restored.error||error||status.error?.message}</Alert>}
@@ -81,7 +81,7 @@ export function ContextRecoveryPanel({agentId}:{agentId:string}):JSX.Element {
     {request&&<>
      {starting&&!request.progress&&<Typography role="status">Recovery request pending · reading exact operation status</Typography>}
      {request.progress?.phase==='context_accepted'&&<Alert severity="info"><Stack spacing={0.5}><Typography>{stopped?'Context measurement accepted · earlier task stays stopped':'Context measurement accepted · original work/effects unknown'}</Typography><Typography>New independent work · explicit hold dismissal + runtime admission required</Typography></Stack></Alert>}
-     {active&&<Button disabled={changing||status.isError} onClick={()=>void change('stop')}>Stop Exact Recovery</Button>}
+     {active&&<Button color="error" disabled={changing||status.isError} onClick={()=>void change('stop')}>Stop Exact Recovery</Button>}
      {settled&&<><FormControlLabel control={<Checkbox checked={dismissAck===request.id} onChange={event=>setDismissAck(event.target.checked?request.id:'')}/>} label={stopped?"I understand the earlier task stays stopped and dismissal does not replay it":"I understand dismissal leaves original work unresolved and does not replay it"}/><Button disabled={changing||starting||status.isError||dismissAck!==request.id} onClick={()=>void change('dismiss')}>Dismiss Settled Hold</Button></>}
     </>}
     {boundary&&!request&&!key&&!restored.error&&<>

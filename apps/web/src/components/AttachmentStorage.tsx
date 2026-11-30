@@ -18,7 +18,7 @@ export function AttachmentStorage({ id, owner }: { id: string; owner: "agents" |
     onSuccess: () => { setSelected(undefined); void usage.refetch(); },
   });
   return <Stack spacing={1}>
-    <Button onClick={() => setOpen(value => !value)}>{open ? "Hide attachment storage" : "Attachment storage"}</Button>
+    <Button color="inherit" variant="text" onClick={() => setOpen(value => !value)}>{open ? "Hide attachment storage" : "Attachment storage"}</Button>
     {open && usage.isFetching && <Typography role="status">Reading attachment usage…</Typography>}
     {open && usage.error && <Alert severity="error">{usage.error.message}</Alert>}
     {open && usage.data && <>
@@ -26,7 +26,7 @@ export function AttachmentStorage({ id, owner }: { id: string; owner: "agents" |
       <Typography variant="body2" color="text.secondary">Remove unsent uploads to reclaim space. Sent attachments are part of message history.</Typography>
       {usage.data.unsent.map(file => <Stack key={file.id} direction="row" alignItems="center" justifyContent="space-between" gap={1}>
         <Typography sx={{ overflowWrap: "anywhere" }}>{file.name} · {sizeLabel(file.size)}</Typography>
-        <Button onClick={() => { remove.reset(); setSelected(file); }}>Remove</Button>
+        <Button color="error" onClick={() => { remove.reset(); setSelected(file); }}>Remove</Button>
       </Stack>)}
       {usage.data.hasMore && <Typography>Remove an unused upload to reveal more.</Typography>}
     </>}

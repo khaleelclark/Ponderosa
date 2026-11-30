@@ -175,9 +175,9 @@ function DecisionAnswerDialog({
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose} disabled={pending}>Cancel</Button>
-        {decision.questions && activeQuestion > 0 ? <Button disabled={pending} onClick={() => setActiveQuestion(index => index - 1)}>Back</Button> : null}
+        {decision.questions && activeQuestion > 0 ? <Button color="inherit" variant="text" disabled={pending} onClick={() => setActiveQuestion(index => index - 1)}>Back</Button> : null}
         {decision.questions && activeQuestion < decision.questions.length - 1
-          ? <Button disabled={pending} onClick={() => setActiveQuestion(index => index + 1)}>Next</Button>
+          ? <Button variant="contained" disabled={pending} onClick={() => setActiveQuestion(index => index + 1)}>Next</Button>
           : <Button variant="contained" disabled={pending || Boolean(readError) || !draft.ready || preparing || !draft.uploadsComplete || (!decision.questions && !text.trim() && !draft.attachmentIds.length)} onClick={() => void submit()}>
               {pending ? "Sending…" : decision.questions ? "Submit Answers" : "Send Response"}
             </Button>}

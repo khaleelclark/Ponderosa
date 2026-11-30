@@ -58,7 +58,7 @@ export function PendingAgentImportRecovery({entry,initialBlob,disabled=false,onA
   {notice&&<Alert severity="info">{notice}</Alert>}
   <Button disabled={busy||disabled} onClick={()=>void check()}>Check Import Status</Button>
   {held?.state==='reserved'&&<><Alert severity="warning">If the server can prove this request never began an import, you can retire it. The old request cannot be used again; its files stay preserved. A new import would require your separate choice.</Alert>
-   <Button disabled={busy||disabled} onClick={()=>void retire()}>Retire Held Request</Button></>}
+   <Button color="error" disabled={busy||disabled} onClick={()=>void retire()}>Retire Held Request</Button></>}
   {held?.state==='retired'&&<Button disabled={busy||disabled} onClick={dismissRetired}>Dismiss Retired Request</Button>}
   {held?.state==='destination_deleted'&&<><Alert severity="warning">The import outcome and any effects remain unknown. Any retained evidence stays on the server. Review any existing files before starting another import.</Alert>
    <Typography variant="body2">Request reference: {entry.requestId}</Typography>
