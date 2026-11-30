@@ -180,6 +180,7 @@ export function HomeView({
                       statusLabel={presentation.label}
                       statusAccessibleLabel={presentation.accessibleLabel}
                       statusDetail={presentation.detail}
+                      statusBelow
                       onClick={() => onNavigate({ kind: "agent", projectId: item.project.id, agentId: item.agent.id })}
                     />
                   );

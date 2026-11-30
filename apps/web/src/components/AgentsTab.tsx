@@ -68,7 +68,7 @@ import {
   orderedAgentOrganization,
   type AgentStatus,
 } from "../agents";
-import { SemanticStatus } from "./SemanticStatus";
+import { SemanticStatus, SemanticStatusCircle, semanticStatusColorToken } from "./SemanticStatus";
 import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   agentHasCollapsedAncestor,
@@ -1000,6 +1000,8 @@ export function AgentsTab({
                 phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
                 agentNameForId: agentId => agentNamesById.get(agentId),
               });
+              const projectName = projectByAgentId?.get(agent.id)?.label;
+              const compact = "@container agent-row (max-width: 52rem)";
               const profile = agentRoleProfile(agent);
               const organizationParent = resolveAgentRelationshipParent(
                 agent,
@@ -1037,6 +1039,8 @@ export function AgentsTab({
                         : 0,
                     pl: organizationView === "hierarchy" && depth ? 0.75 : 0,
                     opacity: contextOnly ? 0.62 : 1,
+                    containerType: "inline-size",
+                    containerName: "agent-row",
                     "& > .MuiPaper-root": {
                       borderLeftWidth:
                         organizationView === "hierarchy" && depth ? 3 : 1,
@@ -1062,6 +1066,7 @@ export function AgentsTab({
                     label={agentNamesById.get(agent.id) ?? agent.title}
                     description={
                       <>
+                        {projectName && <Box component="span" sx={{ display: "none", [compact]: { display: "inline" } }}>{projectName} · </Box>}
                         {ownerConversationByAgentId ? `Chat: ${conversationName(agent)} · ` : null}
                         {orphaned
                           ? organizationDataComplete
@@ -1126,13 +1131,8 @@ export function AgentsTab({
                       <Stack
                         direction="row"
                         spacing={1.25}
-                        sx={{ alignItems: "center", minWidth: 0 }}
+                        sx={{ alignItems: "center", minWidth: 0, pr: 1, [compact]: { display: "none" } }}
                       >
-                        <SemanticStatus
-                          status={statusPresentation.status}
-                          label={statusPresentation.label}
-                          detail={`${statusPresentation.accessibleLabel}. ${statusPresentation.detail}`}
-                        />
                         <Typography
                           variant="caption"
                           color="text.secondary"
@@ -1142,8 +1142,7 @@ export function AgentsTab({
                             width: 150,
                           }}
                         >
-                          {projectByAgentId?.get(agent.id)?.label ??
-                            conversationName(agent)}
+                          {projectName ?? conversationName(agent)}
                         </Typography>
                         <Typography
                           variant="caption"
@@ -1161,6 +1160,19 @@ export function AgentsTab({
                           hideBelow="lg"
                         />
                       </Stack>
+                    }
+                    controls={
+                      <Tooltip title={statusPresentation.detail} describeChild>
+                        <Box component="span" role="img" tabIndex={0} aria-label={statusPresentation.accessibleLabel}
+                          sx={{ display: "inline-flex", alignItems: "center", mx: .75, minHeight: 24, color: theme => semanticStatusColorToken(statusPresentation.status, theme.palette.mode) }}>
+                          {statusPresentation.status !== "needs_decision" && <Box component="span" sx={{ display: "none", [compact]: { display: "inline-flex" } }}>
+                            <SemanticStatusCircle />
+                          </Box>}
+                          <Box component="span" aria-hidden="true" sx={{ display: "inline-flex", ...(statusPresentation.status === "needs_decision" ? {} : { [compact]: { display: "none" } }) }}>
+                            <SemanticStatus status={statusPresentation.status} label={statusPresentation.label} />
+                          </Box>
+                        </Box>
+                      </Tooltip>
                     }
                     starAction={
                       !selectionMode && onToggleStar ? (

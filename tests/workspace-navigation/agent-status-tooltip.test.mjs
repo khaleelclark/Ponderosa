@@ -4,6 +4,7 @@ import '../shared/web-typescript-loader.mjs';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { summarizeWorkspaceActivity } from '@ponderosa/core';
+const { agentStatusPresentation } = await import('../../apps/web/src/agents.ts');
 const { SidebarActivityBadge } = await import('../../apps/web/src/components/SidebarActivityBadge.tsx');
 const { SidebarResourceRow } = await import('../../apps/web/src/components/SidebarResourceRow.tsx');
 
@@ -12,7 +13,7 @@ test('individual Agent status is concise for every canonical phase, unknown and 
   for (const [health, label] of [
     [{ status: 'running', executionId: 'run' }, 'Working'],
     [{ status: 'running' }, 'Waiting'],
-    [{ status: 'needs_decision' }, 'Needs Decision'],
+    [{ status: 'needs_decision' }, 'Needs your review'],
     [{ status: 'compacting' }, 'Recovering'],
     [{ status: 'blocked',reason:'context_recovery_required' }, 'Cannot Respond Yet'],
     [{ status: 'blocked',reason:'context_recovery_cleanup' }, 'Connecting'],
@@ -21,11 +22,29 @@ test('individual Agent status is concise for every canonical phase, unknown and 
     [undefined, 'Unknown'],
   ]) {
     for (const fresh of [true, false]) {
-      const html = render({ agent: { title: 'Boston', health }, activity: summarizeWorkspaceActivity([health], '2026-10-23T12:00:00Z'), fresh, showLabel: true });
+      const html = render({ agent: { title: 'Boston', health }, activity: summarizeWorkspaceActivity([health], '2026-10-23T12:00:00Z'), fresh });
       assert.ok(html.includes(`aria-label="Boston · ${label}${fresh ? '' : ' · Status Updates Delayed'}"`), label);
       assert.doesNotMatch(html, /Last confirmed|2026-10-23|private_diagnostic_code|0 waiting|1 working/);
     }
   }
+});
+
+test('background commands are Working in shared status and a labeled dot in the sidebar', () => {
+  const health = { status: 'waiting', reason: 'waiting_on_background_tasks' };
+  const presentation = agentStatusPresentation(health);
+  assert.equal(presentation.status, 'working');
+  assert.equal(presentation.label, 'Working');
+  for (const detail of [presentation.accessibleLabel, presentation.detail]) {
+    assert.match(detail, /Background command still running/);
+  }
+  const activity = summarizeWorkspaceActivity([health]);
+  assert.equal(activity.status, 'working');
+  assert.equal(activity.runningCount, 1);
+  assert.equal(activity.waitingCount, 0);
+  const html = render({ agent: { title: 'Boston', health }, fresh: true });
+  assert.match(html, /aria-label="Boston · Working; Background command still running"/);
+  assert.match(html, /data-agent-status="working"/);
+  assert.doesNotMatch(html, />Working</, 'the tight row displays the dot alone');
 });
 
 test('one-member groups retain aggregate counts instead of becoming Agent tooltips', () => {
@@ -37,10 +56,11 @@ test('one-member groups retain aggregate counts instead of becoming Agent toolti
 test('row navigation and status have separate tooltip/focus regions', () => {
   const html = renderToStaticMarkup(React.createElement(SidebarResourceRow, {
     id: 'agent:one', href: '/agents/one', label: 'Open Boston in First Chat', title: 'Boston', detail: 'First Chat · #boston', icon: null,
-    starred: false, onOpen() {}, onStar() {}, status: React.createElement(SidebarActivityBadge, { agent: { title: 'Boston', health: { status: 'needs_decision' } }, fresh: true, showLabel: true }),
+    starred: false, onOpen() {}, onStar() {}, status: React.createElement(SidebarActivityBadge, { agent: { title: 'Boston', health: { status: 'needs_decision' } }, fresh: true }),
   }));
   assert.match(html, /href="\/agents\/one"/);
   assert.match(html, /aria-label="Open Boston in First Chat"/);
   assert.ok(html.indexOf('</a>') < html.indexOf('data-agent-status='), 'status must not nest inside the identity tooltip');
-  assert.match(html, /aria-label="Boston · Needs Decision" tabindex="0"/);
+  assert.match(html, /aria-label="Boston · Needs your review" tabindex="0"/);
+  assert.match(html, />Needs your review</);
 });

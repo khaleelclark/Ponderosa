@@ -114,11 +114,12 @@ function AgentRunState({
     <Typography component="span" variant="caption" noWrap>{presentation.label}</Typography>
     <Box component="span" aria-hidden="true" sx={{width:7,height:7,flex:'0 0 7px',borderRadius:'50%',bgcolor:theme=>semanticStatusColorToken(presentation.status,theme.palette.mode)}}/>
   </Box></Tooltip>;
+  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision";
   if (mobile && !paused) return <>
     <Tooltip title={accessibleDetail}><IconButton size="small" aria-label={accessibleDetail}
-      onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: visibleMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: visibleMobileLabel ? 1 : "50%" }}>
+      onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: showMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: showMobileLabel ? 1 : "50%" }}>
       <Box component="span" sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: theme => semanticStatusColorToken(presentation.status, theme.palette.mode) }} />
-      {visibleMobileLabel && <Typography component="span" variant="caption" noWrap>{visibleLabel}</Typography>}
+      {showMobileLabel && <Typography component="span" variant="caption" noWrap>{presentation.label}</Typography>}
     </IconButton></Tooltip>
     <Popover open={Boolean(detailAnchor)} anchorEl={detailAnchor} onClose={() => setDetailAnchor(null)}
       anchorOrigin={{ vertical: "bottom", horizontal: "right" }} transformOrigin={{ vertical: "top", horizontal: "right" }}>
@@ -130,7 +131,8 @@ function AgentRunState({
       <SemanticStatus
         status={presentation.status}
         label={visibleLabel}
-        detail={`${presentation.accessibleLabel}${elapsed ? `; ${elapsed}` : ""}; ${connectionState.toLocaleLowerCase()}. ${details}`}
+        accessibleLabel={presentation.accessibleLabel}
+        detail={accessibleDetail}
       />
 
     </Stack>
