@@ -8,7 +8,7 @@ export function makeTemplate(organization:boolean):AgentPortablePackageDto{
  const permissions={allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false};
  return {schema:'ponderosa.agent-package.v1',mode:'template',kind:organization?'organization':'agent',exportedAt:new Date().toISOString(),sourceLabel:'Workflow Team',rootRef:'lead',agents:[{ref:'lead',title:organization?'Team Lead':'Agent',engine:'default',managementPermissions:permissions},...(organization?[{ref:'worker',title:'Specialist',engine:'default',managerRef:'lead',managementPermissions:permissions}]:[])]};
 }
-export function newDefinition():BranchDefinition{return {schema:'ponderosa.branch.v1',name:'Untitled workflow',trigger:{kind:'manual'},entry:'',steps:[],controls:[],edges:[],policy:{maxConcurrentExecutions:2,maxPathInstances:1000,maxStepInvocations:1000,maxEphemeralAgents:100,failure:{action:'stop'}}}}
+export function newDefinition():BranchDefinition{return {schema:'ponderosa.branch.v1',name:'Untitled Workflow',trigger:{kind:'manual'},entry:'',steps:[],controls:[],edges:[],policy:{maxConcurrentExecutions:2,maxPathInstances:1000,maxStepInvocations:1000,maxEphemeralAgents:100,failure:{action:'stop'}}}}
 export function addNode(definition:BranchDefinition,kind:BranchStep['kind']|'parallel'|'for_each',after?:string):{definition:BranchDefinition;selected:string}{
  const d=structuredClone(definition),id='step_'+createClientId(),previous=after?[...d.steps,...d.controls].find(n=>n.id===after):undefined;
  if(!d.steps.length&&!d.controls.length)d.entry=id;
@@ -22,10 +22,10 @@ export function addNode(definition:BranchDefinition,kind:BranchStep['kind']|'par
  }else if(kind==='for_each'){
   const join=id+'_join',worker=id+'_worker';
   d.controls.push({id,kind:'map',label:'For Each Item',joinId:join,workerId:worker,source:'interpret',maxItems:100,maxConcurrentItems:4},{id:join,kind:'join',label:'Wait For Items',forkId:id,mode:'all',remainder:'finish',inputOrder:[]});
-  d.steps.push({id:worker,label:'Review Item',kind:'agent',target:{kind:'persistent_agent',ref:worker},jobHandling:'queue',instructions:''} as ReusableAgentStep);
+  d.steps.push({id:worker,label:'Review Item',kind:'agent',target:{kind:'persistent_agent',ref:worker},instructions:''});
   d.edges.push({id:id+'_item',from:id,to:worker,on:'selected'});link(worker,join);if(forward)link(join,forward.to);
  }else{
-  const node:BranchStep=kind==='branch_call'?{id,label:'Run Branch',kind,branchRef:id}:kind==='script'?makeScript(id):kind==='human_gate'?{id,label:'Review Result',kind,prompt:'Review the proposed result.',editable:true}:kind==='action'?{id,label:'Notify Me',kind,action:'notify',configRefs:[]}:{id,label:'Agent Work',kind:'agent',target:{kind:'persistent_agent',ref:id},jobHandling:'queue',instructions:''} as ReusableAgentStep;
+  const node:BranchStep=kind==='branch_call'?{id,label:'Run Branch',kind,branchRef:id}:kind==='script'?makeScript(id):kind==='human_gate'?{id,label:'Review Result',kind,prompt:'Review the proposed result.',editable:true}:kind==='action'?{id,label:'Notify Me',kind,action:'notify',configRefs:[]}:{id,label:'Agent Work',kind:'agent',target:{kind:'persistent_agent',ref:id},instructions:''};
   d.steps.push(node);if(forward)link(id,forward.to,kind==='human_gate'?'approved':'success');
  }
  if(previous&&!['fork','map','condition','route'].includes(previous.kind))link(previous.id,id,outcome);
@@ -54,15 +54,15 @@ export function routeBefore(definition:BranchDefinition,nodeId:string):{definiti
 }
 
 export type WorkflowNodeRemoval =
- | {ok:true;definition:BranchDefinition;nextSelected:string}
+ | {ok:true;definition:BranchDefinition;nextSelected?:string}
  | {ok:false;reason:string};
 
-/** Remove a Step while preserving the graph invariants required by deployment. */
+/** Remove a Step while preserving the draft graph and its required paths. */
 export function removeWorkflowNode(definition:BranchDefinition,nodeId:string):WorkflowNodeRemoval{
  const nodes=[...definition.steps,...definition.controls],node=nodes.find(item=>item.id===nodeId);
  if(!node)return {ok:false,reason:'This Step no longer exists.'};
  if(node.kind==='fork'||node.kind==='join'||node.kind==='map'||definition.controls.some(c=>c.kind==='map'&&c.workerId===nodeId))return {ok:false,reason:'Edit the complete parallel or For Each group in the advanced definition before removing one of its required parts.'};
- if(nodes.length<=1)return {ok:false,reason:'Every workflow needs at least one Step. Add another Step before removing this one.'};
+ if(nodes.length===1)return {ok:true,definition:{...definition,entry:'',steps:[],controls:[],edges:[]}};
  const successorEdge=definition.edges.find(edge=>edge.from===nodeId&&(edge.on==='success'||edge.on==='approved'));
  const successor=successorEdge?.to!==nodeId&&nodes.some(item=>item.id===successorEdge?.to)?successorEdge?.to:undefined;
  const fallbackOwners=definition.controls.filter(control=>(control.kind==='condition'||control.kind==='route')&&control.otherwise===nodeId);
@@ -147,23 +147,28 @@ export function effectiveStepFailure(definition:BranchDefinition,node:BranchStep
 export function setStepFailure(definition:BranchDefinition,nodeId:string,failure:BranchStep['failure']):BranchDefinition {
  return {...definition,steps:definition.steps.map(step=>step.id===nodeId?{...step,failure}:step),edges:definition.edges.filter(edge=>edge.from!==nodeId||edge.on!=='failure')};
 }
+export function conditionOutcomeLabel(node:Extract<WorkflowNode,{kind:'condition'}>,outcome:BranchDefinition['edges'][number]['on']):string|undefined {
+ return (outcome==='selected'?node.matchLabel:node.otherwiseLabel)?.trim()||undefined;
+}
+
 export function workflowIncoming(definition:BranchDefinition,nodeId:string):Array<{id:string;label:string;custom:boolean}> {
  const nodes=[...definition.steps,...definition.controls];
  return [...(definition.entry===nodeId?[{id:'workflow-input',label:'Workflow Input',custom:false}]:[]),...definition.edges.filter(edge=>edge.to===nodeId).map(edge=>({id:edge.id,label:nodeName(nodes.find(node=>node.id===edge.from)??{id:edge.from} as WorkflowNode),custom:edge.input?.kind==='literal'}))];
 }
-export type AgentJobHandling='queue'|'steer'|'copy';
-export type ReusableAgentStep=Extract<BranchStep,{kind:'agent'}>&{jobHandling?:AgentJobHandling};
-export const isSteeringAgent=(node:WorkflowNode):boolean=>node.kind==='agent'&&(node as ReusableAgentStep).jobHandling==='steer';
+export type AgentJobHandling=NonNullable<Extract<BranchStep,{kind:'agent'}>['jobHandling']>|'task';
+type ReusableAgentStep=Extract<BranchStep,{kind:'agent'}>;
+export const isSteeringAgent=(node:WorkflowNode):boolean=>node.kind==='agent'&&node.jobHandling==='steer';
 /** Job handling changes only this step; the original Agent binding and graph remain intact. */
 export function changeAgentJobHandling(definition:BranchDefinition,node:ReusableAgentStep,jobHandling:AgentJobHandling):BranchDefinition{
  if(node.target.kind!=='persistent_agent')return definition;
- return {...definition,steps:definition.steps.map(step=>step.id===node.id?{...node,jobHandling}:step)};
+ const next={...node};
+ if(jobHandling==='task')delete next.jobHandling;else next.jobHandling=jobHandling;
+ return {...definition,steps:definition.steps.map(step=>step.id===node.id?next:step)};
 }
 /** Remove a displaced template only when no other step uses it; the editor retains its unpublished form values. */
 export function changeAgentTarget(definition:BranchDefinition,node:Extract<BranchStep,{kind:'agent'}>,target:Extract<BranchStep,{kind:'agent'}>['target']):BranchDefinition {
  const next:ReusableAgentStep={...node,target};
  if(target.kind!=='persistent_agent')delete next.jobHandling;
- else if(node.target.kind!=='persistent_agent')next.jobHandling='queue';
  const steps=definition.steps.map(step=>step.id===node.id?next:step),templates={...definition.templates};
  if('templateRef'in node.target&&!steps.some(step=>step.kind==='agent'&&'templateRef'in step.target&&step.target.templateRef===('templateRef'in node.target?node.target.templateRef:'')))delete templates[node.target.templateRef];
  return {...definition,steps,...(definition.templates?{templates}:{})};

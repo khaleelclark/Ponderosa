@@ -45,6 +45,7 @@ export function DictationControls({
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const restoreRecordingFocus=useRef(false);
   const callInvoker=useRef<{node:HTMLButtonElement;owner:string}>();
+  const callRequestedAt=useRef<number>();
   const restoreCallFocus=useRef<{node:HTMLButtonElement;owner:string}>();
   const menuId = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -116,6 +117,7 @@ export function DictationControls({
   const callDisabled=disabled || callOpen || recordingOpen || active || paused || !callEligible;
   const openCall=(invoker:HTMLButtonElement|null)=>{
     if(callDisabled || !invoker)return;
+    callRequestedAt.current=performance.now();
     primeSpeechFromUserGesture();
     callInvoker.current={node:invoker,owner:callOwner};
     setAnchor(null);setOpenedCallOwner(callOwner);
@@ -195,7 +197,7 @@ export function DictationControls({
         </MenuItem>
       </Menu>
       {recordingOpen&&!disabled&&onVoiceAttachment&&recordingContainer&&createPortal(<VoiceMessageRecorder onAttach={(file,transcript)=>{const failure=onVoiceAttachment(file);if(!failure&&transcript)onFinalTranscript(transcript,false);return failure;}} maxBytes={maxRecordingBytes} onClose={()=>{restoreRecordingFocus.current=recordingContainer.contains(document.activeElement);setOpenedRecordingOwner(undefined);}}/>,recordingContainer)}
-      {voiceContext && callOpen && !disabled && <VoiceConversation {...voiceContext} startOnOpen standalone={voiceContext.standalone??isOutputAppPath(window.location.pathname)} open onClose={closeCall} />}
+      {voiceContext && callOpen && !disabled && <VoiceConversation {...voiceContext} startOnOpen startRequestedAt={callRequestedAt.current} standalone={voiceContext.standalone??isOutputAppPath(window.location.pathname)} open onClose={closeCall} />}
       {active || paused ? (
         <Tooltip title="Stop Voice Dictation">
           <span>

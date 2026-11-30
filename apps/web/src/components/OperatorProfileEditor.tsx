@@ -152,7 +152,7 @@ export function OperatorProfileEditor({
 }): JSX.Element {
   const avatar = <Stack direction="row" spacing={avatarSize > 60 ? 2 : 1.5} sx={{ alignItems: "center" }}>
     <OperatorAvatar profile={{ displayName: form.name || "User", handle: form.handle || "operator", avatarId: form.avatarId }} size={avatarSize} />
-    <Button component="label" variant="outlined" startIcon={<PhotoCameraOutlinedIcon />} disabled={form.busy}>
+    <Button component="label" startIcon={<PhotoCameraOutlinedIcon />} disabled={form.busy}>
       {form.busy ? "Uploading…" : "Upload Picture"}
       <input hidden type="file" accept={IMAGE_ACCEPT} onChange={(event) => {
         const file = event.target.files?.[0];

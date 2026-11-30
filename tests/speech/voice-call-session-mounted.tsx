@@ -26,13 +26,17 @@ async function fixture(run:(f:{
  recognitions:RecognitionHarness[];utterances:UtteranceHarness[];calls:Array<{conversationId:string;request:Record<string,unknown>}>;
  accepted:()=>void;setAccepted:(value:boolean)=>void;publish:(index:number,text:string)=>void;
  status:(patch:Record<string,unknown>)=>void;receipt:(index:number,patch:Record<string,unknown>)=>void;tracks:Array<{readyState:string}>;recovery:string[];
- emit:(event:AgentEvent)=>boolean;
+ recoveryDetails:Array<{messageId?:string;draft?:string}>;
+ emit:(event:AgentEvent)=>boolean;observing:()=>boolean;
  button:(name:string)=>Promise<HTMLButtonElement>;client:QueryClient;host:HTMLDivElement;
-})=>Promise<void>,steeringOnly=false):Promise<void>{
+})=>Promise<void>,steeringOnly=false,options:{loseFirstResponse?:boolean;holdAcknowledgement?:boolean;android?:boolean}={}):Promise<void>{
  const speechWindow=window as unknown as {SpeechRecognition?:typeof Recognition;SpeechSynthesisUtterance?:typeof Utterance};
  const nativeRecognition=speechWindow.SpeechRecognition,nativeUtterance=speechWindow.SpeechSynthesisUtterance;
  const tracks:Array<{readyState:string}>=[],recovery:string[]=[];
+ const recoveryDetails:Array<{messageId?:string;draft?:string}>=[];
  const mediaDescriptor=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
+ const userAgentDescriptor=Object.getOwnPropertyDescriptor(navigator,'userAgent');
+ if(options.android)Object.defineProperty(navigator,'userAgent',{configurable:true,value:'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/155.0.0.0'});
  Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{const track={kind:'audio',readyState:'live',stop(){track.readyState='ended';}};tracks.push(track);return {getAudioTracks:()=>[track],getTracks:()=>[track]};}}});
  const synthesisDescriptor=Object.getOwnPropertyDescriptor(window,'speechSynthesis');
  const recognitions:Recognition[]=[],utterances:Utterance[]=[],calls:Array<{conversationId:string;request:Record<string,unknown>}>=[];
@@ -61,20 +65,26 @@ async function fixture(run:(f:{
  const subscribers=new Set<Parameters<typeof api.subscribeAgent>[2]>();
  const original={getConversation:api.getConversation,getWorkspacePreferences:api.getWorkspacePreferences,sendMultiAgentDirectMessage:api.sendMultiAgentDirectMessage,getVoiceReplyStatus:api.getVoiceReplyStatus,subscribeAgent:api.subscribeAgent};
  const detail=()=>({conversation:{id:agent.conversationId,projectId:agent.projectId},agents:[agent],messages:messages.map(message=>({...message,deliveryReceipts:(message.deliveryReceipts as unknown[]|undefined)?.map(receipt=>({...receipt}))}))});
- const currentStatus=()=>{const last=calls.length-1,reply=messages.find(message=>message.id==='answer-'+last);return {messageId:'input-'+last,runId:'run-one',runStatus:'running',memoryExposure:{state:'disabled',runId:'run-one'},...(reply?{canonicalReplyEventId:reply.id}:{}),...statusPatch};};
+ const currentStatus=()=>{const last=options.loseFirstResponse?0:calls.length-1,reply=messages.find(message=>message.id==='answer-'+last);return {messageId:'input-'+last,runId:'run-one',runStatus:'running',memoryExposure:{state:'disabled',runId:'run-one'},...(reply?{canonicalReplyEventId:reply.id}:{}),...statusPatch};};
  Object.assign(api,{
   getConversation:async()=>detail(),getWorkspacePreferences:async()=>({speech:DEFAULT_SPEECH_PREFERENCES}),
   sendMultiAgentDirectMessage:async(conversationId:string,request:Record<string,unknown>)=>{
    calls.push({conversationId,request});await until(()=>accepted?true:undefined,'Synthetic accepted POST was not released',20000);
+   const retry=options.loseFirstResponse&&calls.length===2;
+   if(retry){
+    assert(JSON.stringify(calls[0])===JSON.stringify(calls[1]),'Lost-response retry changed the submission');
+    return {messageId:'input-0',message:messages[0],unavailableRecipients:[]};
+   }
    const index=calls.length-1,id='input-'+index;
    const message={id,communicationEventId:id,conversationId,role:'user',text:request.text,createdAt:new Date().toISOString(),deliveryReceipts:[{targetAgentId:agent.id,state:'started',executionId:'run-one',injectionKind:'steer',providerAcknowledged:true}]};
-   messages.push(message);return {messageId:id,message,unavailableRecipients:[]};
+   messages.push(message);if(options.loseFirstResponse&&index===0)throw Error('Simulated lost response after acceptance');
+   return {messageId:id,message,unavailableRecipients:[]};
   },
   getVoiceReplyStatus:async()=>currentStatus(),subscribeAgent:(_id:string,_seq:unknown,handlers:Parameters<typeof api.subscribeAgent>[2])=>{subscribers.add(handlers);return {close(){subscribers.delete(handlers);}};},
  });
  speechWindow.SpeechRecognition=Recognition;
  speechWindow.SpeechSynthesisUtterance=Utterance;
- Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{paused:false,cancel(){},pause(){},resume(){},speak(utterance:Utterance){if(!utterance.text.trim()){assert(utterance.volume===0,'Audio priming must be silent');return;}utterances.push(utterance);queueMicrotask(()=>utterance.onstart?.());}}});
+ Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{paused:false,cancel(){},pause(){},resume(){},speak(utterance:Utterance){if(!utterance.text.trim()){assert(utterance.volume===0,'Audio priming must be silent');return;}utterances.push(utterance);if(!options.holdAcknowledgement||utterance.text!=='I will check.')queueMicrotask(()=>utterance.onstart?.());}}});
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false}}});
  client.setQueryData(queryKeys.workspacePreferences.all,{speech:DEFAULT_SPEECH_PREFERENCES});
  const button=(name:string)=>until(()=>document.querySelector<HTMLButtonElement>(`[data-ponderosa-call] button[aria-label="${name}"]`)??undefined,'Missing '+name+' call button');
@@ -85,12 +95,17 @@ async function fixture(run:(f:{
   void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});
  };
  try{
-  root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation {...agent} steeringOnly={steeringOnly} agents={[agent as never]} selectedAgentId={agent.id} lockAgent open startOnOpen onOpenRecovery={id=>recovery.push(id)} onClose={()=>root.render(null)}/></QueryClientProvider></ThemeProvider></StrictMode>);
-  await until(()=>recognitions.length===1?true:undefined,'Opening Call did not start one real dictation cycle');
-  await run({recognitions,utterances,calls,tracks,recovery,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
-   emit:event=>{for(const handlers of subscribers)handlers.onEvent?.({agentId:agent.id,seq:1,ts:new Date().toISOString(),event});return subscribers.size>0;}});
+  root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation {...agent} steeringOnly={steeringOnly} agents={[agent as never]} selectedAgentId={agent.id} lockAgent open startOnOpen onOpenRecovery={(id,messageId,draft)=>{recovery.push(id);recoveryDetails.push({messageId,draft:draft?.text});}} onClose={()=>root.render(null)}/></QueryClientProvider></ThemeProvider></StrictMode>);
+  if(options.android)await until(()=>document.querySelector('[data-ponderosa-call] textarea')??undefined,'Android typed fallback did not open immediately');
+  else await until(()=>recognitions.length===1?true:undefined,'Opening Call did not start one real dictation cycle');
+  await run({recognitions,utterances,calls,tracks,recovery,recoveryDetails,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
+   observing:()=>subscribers.size>0,emit:event=>{for(const handlers of subscribers)handlers.onEvent?.({agentId:agent.id,seq:1,ts:new Date().toISOString(),event});return subscribers.size>0;}});
  }catch(error){throw new Error(String(error)+' '+JSON.stringify({recognitions:recognitions.map(r=>({stopped:r.stopped,aborted:r.aborted})),calls:calls.length,utterances:utterances.map(u=>u.text),surface:document.querySelector('[data-ponderosa-call]')?.textContent}),{cause:error});}finally{
   root.unmount();client.clear();host.remove();Object.assign(api,original);
+  if(options.android){
+   if(userAgentDescriptor)Object.defineProperty(navigator,'userAgent',userAgentDescriptor);
+   else Reflect.deleteProperty(navigator,'userAgent');
+  }
   if(mediaDescriptor)Object.defineProperty(navigator,'mediaDevices',mediaDescriptor);else delete (navigator as unknown as {mediaDevices?:unknown}).mediaDevices;
   if(nativeRecognition)speechWindow.SpeechRecognition=nativeRecognition;else delete speechWindow.SpeechRecognition;
   if(nativeUtterance)speechWindow.SpeechSynthesisUtterance=nativeUtterance;else delete speechWindow.SpeechSynthesisUtterance;
@@ -110,9 +125,8 @@ export async function voiceCallMountedSessionRegression():Promise<void>{
   await tick();assert(f.calls.length===1&&f.utterances.length===0,'A duplicate final or pending POST played or submitted early');
   first.result('First synthetic request');first.end();await tick();assert(f.calls.length===1,'Repeated final history resubmitted a turn');
   f.accepted();
-  await until(()=>f.utterances.length===1?true:undefined,'Accepted POST did not produce one short receipt');
-  assert(f.utterances[0]!.text==='Got your message.','Receipt speech did not match the brief accepted-turn confirmation');
-  f.utterances[0]!.finish();await tick();assert(f.utterances.length===1,'Receipt replayed before canonical answer');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Waiting for reply'?true:undefined,'Accepted POST did not show waiting');
+  assert(f.utterances.length===0,'Accepted POST must be silent');
   f.publish(0,'First canonical answer.');
   await until(()=>f.utterances.some(item=>item.text==='First canonical answer.')?true:undefined,'Exact canonical answer did not reach speech coordinator');
   f.utterances.find(item=>item.text==='First canonical answer.')!.finish();
@@ -121,16 +135,35 @@ export async function voiceCallMountedSessionRegression():Promise<void>{
   await until(()=>f.calls.length===2?true:undefined,'Second utterance did not submit');
   assert(f.calls[1]!.conversationId===agent.conversationId&&f.calls[1]!.request.idempotencyKey!==f.calls[0]!.request.idempotencyKey,'Second call turn lost conversation or reused submission identity');
   f.publish(1,'Second canonical answer.');
-  await until(()=>f.utterances.filter(item=>item.text==='Got your message.').length===2?true:undefined,'Second accepted turn did not get its own receipt');
-  f.utterances.filter(item=>item.text==='Got your message.')[1]!.onerror?.();
-  await until(()=>f.utterances.some(item=>item.text==='Second canonical answer.')?true:undefined,'Optional receipt failure paused the second canonical answer');
-  for(const item of f.utterances.slice(2))item.finish();
+  await until(()=>f.utterances.some(item=>item.text==='Second canonical answer.')?true:undefined,'Second canonical answer did not play');
+  f.utterances.find(item=>item.text==='Second canonical answer.')!.finish();
   await until(()=>f.recognitions.length===4?true:undefined,'Second answer did not return to capture');
   (await f.button('Mute Microphone')).click();await f.button('Unmute Microphone');
   const count=f.recognitions.length;await new Promise(resolve=>setTimeout(resolve,350));assert(f.recognitions.length===count,'Muted call restarted microphone');
   (await f.button('End Call')).click();await until(()=>!document.querySelector('[data-ponderosa-call]')?true:undefined,'End did not close Call');
   assert(f.calls.length===2,'Mute or End submitted extra speech');
  });
+}
+
+export async function voiceCallAndroidTypedFallbackRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();
+  for(let index=0;index<2;index++){
+   const editor=await until(()=>document.querySelector<HTMLTextAreaElement>('[data-ponderosa-call] textarea:not([aria-hidden])')??undefined,'Android composer disappeared');
+   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(editor,'Typed turn '+index);
+   editor.dispatchEvent(new Event('input',{bubbles:true}));
+   const send=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(button=>button.textContent==='Send'&&!button.disabled),'Typed send was not available');
+   send.click();
+   await until(()=>f.calls.length===index+1&&f.observing()?true:undefined,'Android typed turn was not accepted');
+   f.publish(index,'Answer '+index+'.');
+   const utterance=await until(()=>f.utterances.find(item=>item.text==='Answer '+index+'.'),'Android typed reply did not reach browser playback');
+   utterance.finish();
+  }
+  assert(f.recognitions.length===0&&f.tracks.length===0,'Android typed fallback opened the microphone');
+  (await f.button('End Call')).click();
+  await until(()=>!document.querySelector('[data-ponderosa-call]')?true:undefined,'Ending the Android call did not close its audio surface');
+  assert(f.calls.length===2&&f.utterances.length===2,'The call repeated an accepted turn or reply');
+ },false,{android:true});
 }
 
 export async function voiceCallNaturalInterruptionRegression():Promise<void>{
@@ -145,14 +178,11 @@ export async function voiceCallNaturalInterruptionRegression():Promise<void>{
   await until(()=>f.calls.length===2?true:undefined,'Completed second utterance was lost during first HTTP settlement');
   assert(f.calls[0]!.request.text==='Keep my opening words.'&&f.calls[1]!.request.text==='Steer while the first response is pending.','HTTP settlement erased or combined separate utterances');
   assert(f.calls[0]!.request.idempotencyKey!==f.calls[1]!.request.idempotencyKey,'Separate finished utterances need separate identities');
-  await until(()=>f.utterances.some(u=>u.text==='Got your message.')?true:undefined,'Accepted voice receipt did not play');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Waiting for reply'?true:undefined,'The second turn did not reach waiting');
   const active=f.recognitions.at(-1)!;
-  active.interim('Got your message.');active.result('Got your message.');active.onspeechend?.();
-  await tick();assert(f.calls.length===2,'Own receipt audio created a self-reply');
-  for(const utterance of f.utterances)utterance.finish();
   f.publish(1,'Yes, here is the answer.');
   await until(()=>f.utterances.some(u=>u.text==='Yes, here is the answer.')?true:undefined,'Canonical answer did not play');
-  assert(document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking to You','Answer playback needs its own truthful status');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking'?true:undefined,'Answer playback needs its own truthful status');
   const answer=f.utterances.find(u=>u.text==='Yes, here is the answer.')!;
   active.interim('Actually keep this beginning');
   active.result('Actually keep this beginning and change direction.');active.onspeechend?.();active.end();
@@ -170,16 +200,16 @@ export async function voiceCallQuietDeliveryRegression():Promise<void>{
  await fixture(async f=>{
   f.accepted();const recognition=f.recognitions[0]!;
   recognition.result('Synthetic quiet transition.');recognition.onspeechend?.();recognition.end();
-  await until(()=>f.utterances.length===1?true:undefined,'Receipt did not play');
-  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Message Received'?true:undefined,'Receipt falsely claimed an Agent answer');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Waiting for reply'?true:undefined,'Accepted turn should wait silently');
+  assert(f.utterances.length===0,'Acceptance is visual only');
   f.receipt(0,{state:'queued',steeringWaitReason:'context_refresh'});
-  await tick();f.utterances[0]!.finish();
-  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Waiting for a Reply'?true:undefined,'Context preparation must use one compact factual status');
+  await tick();
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Waiting for reply'?true:undefined,'Context preparation must use one compact factual status');
   assert(!document.querySelector('[data-ponderosa-call] [role="alert"]'),'Routine context preparation raised an Alert');
   const reply={projectId:agent.projectId,conversationId:agent.conversationId,agentId:agent.id,messageId:'input-0',runId:'run-one',fence:1,streamId:'stream',itemId:'answer-item',providerTurnId:'provider-turn',sequence:1,text:'An incomplete answer. ',state:'streaming' as const};
   assert(f.emit({type:'voice_reply',reply}),'Stream was not attached');
   await until(()=>f.utterances.some(u=>u.text==='An incomplete answer.')?true:undefined,'Streamed answer did not play');
-  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking to You'?true:undefined,'Native playback start commits the current Speaking to You status');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking'?true:undefined,'Native playback start commits the current Speaking to You status');
   f.receipt(0,{contextRecoveryRequired:true,state:'waiting_for_run'});
   await until(()=>Array.from(document.querySelectorAll('[data-ponderosa-call] button')).find(b=>b.textContent==='Open Chat')??undefined,'Partial streamed output hid the canonical recovery action');
   assert(!document.querySelector('[data-ponderosa-call]')?.textContent?.includes('Refreshing the connection'),'Internal transition was mislabeled a connection refresh');
@@ -193,12 +223,11 @@ export async function voiceCallQuietDeliveryRegression():Promise<void>{
 export async function voiceCallEchoOwnershipRegression():Promise<void>{
  await fixture(async f=>{
   f.accepted();const first=f.recognitions[0]!;first.result('Synthetic echo boundary.');first.onspeechend?.();first.end();
-  await until(()=>f.utterances.length===1&&f.recognitions.length===2?true:undefined,'Call did not admit concurrent owned input and audio');
-  f.utterances[0]!.finish();
+  await until(()=>f.recognitions.length===2&&f.observing()?true:undefined,'Call did not resume owned capture while waiting');
   const reply={projectId:agent.projectId,conversationId:agent.conversationId,agentId:agent.id,messageId:'input-0',runId:'run-one',fence:1,streamId:'stream',itemId:'answer-item',providerTurnId:'provider-turn',sequence:1,text:'Yes, here is the answer. ',state:'streaming' as const};
   assert(f.emit({type:'voice_reply',reply}),'Reply stream missing');
-  await until(()=>f.utterances.length===2?true:undefined,'Streaming phrase did not start');
-  f.utterances[1]!.finish();
+  await until(()=>f.utterances.length===1?true:undefined,'Streaming phrase did not start');
+  f.utterances[0]!.finish();
   const active=f.recognitions.at(-1)!;active.result('Yes, here is the answer.');active.onspeechend?.();await tick();
   assert(f.calls.length===1,'Delayed own phrase in an unfinished queue created a self-reply');
   await new Promise(resolve=>setTimeout(resolve,550));
@@ -216,9 +245,9 @@ export async function voiceCallEchoOwnershipRegression():Promise<void>{
 export async function voiceCallUnknownRecoveryRegression():Promise<void>{
  await fixture(async f=>{
   f.accepted();const first=f.recognitions[0]!;first.result('Synthetic unknown reply.');first.onspeechend?.();first.end();
-  await until(()=>f.utterances.length===1?true:undefined,'Receipt missing');f.utterances[0]!.finish();
+  await until(()=>f.observing()?true:undefined,'Accepted turn was not observed');
   f.emit({type:'voice_reply',reply:{projectId:agent.projectId,conversationId:agent.conversationId,agentId:agent.id,messageId:'input-0',runId:'run-one',fence:1,streamId:'stream',itemId:'answer-item',providerTurnId:'provider-turn',sequence:1,text:'Partial answer. ',state:'streaming'}});
-  await until(()=>f.utterances.length===2?true:undefined,'Partial answer missing');
+  await until(()=>f.utterances.length===1?true:undefined,'Partial answer missing');
   f.status({runStatus:'outcome_unknown'});
   await f.button('Reconnect Call');
   f.receipt(0,{state:'run_unconfirmed',contextRecoveryRequired:true});await tick();
@@ -232,15 +261,15 @@ export async function voiceCallUnknownRecoveryRegression():Promise<void>{
 export async function voiceCallDeliberateReplayRegression():Promise<void>{
  await fixture(async f=>{
   f.accepted();const first=f.recognitions[0]!;first.result('Synthetic deliberate replay.');first.onspeechend?.();first.end();
-  await until(()=>f.utterances.length===1&&f.recognitions.length===2?true:undefined,'Concurrent input and receipt missing');f.utterances[0]!.finish();
+  await until(()=>f.recognitions.length===2&&f.observing()?true:undefined,'Capture did not resume while waiting');
   f.emit({type:'voice_reply',reply:{projectId:agent.projectId,conversationId:agent.conversationId,agentId:agent.id,messageId:'input-0',runId:'run-one',fence:1,streamId:'stream',itemId:'answer-item',providerTurnId:'provider-turn',sequence:1,text:'An answer to replay. ',state:'streaming'}});
-  await until(()=>f.utterances.length===2?true:undefined,'Answer playback missing');
+  await until(()=>f.utterances.length===1?true:undefined,'Answer playback missing');
   f.recognitions.at(-1)!.interim('Interrupt without submitting');
   (await f.button('Mute Microphone')).click();f.publish(0,'An answer to replay.');
   (await f.button('Transcript')).click();
   const play=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(b=>b.textContent==='Play Reply')??undefined,'Canonical answer must remain available after local interruption');
-  play.click();await until(()=>f.utterances.length===3?true:undefined,'Deliberate replay did not speak');
-  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking to You'?true:undefined,'Suppressed automatic audio hid the deliberate replay status');
+  play.click();await until(()=>f.utterances.length===2?true:undefined,'Deliberate replay did not speak');
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Speaking'?true:undefined,'Suppressed automatic audio hid the deliberate replay status');
   assert(f.calls.length===1,'Manual playback repeated accepted work');(await f.button('End Call')).click();
  });
 }
@@ -259,7 +288,7 @@ export async function voiceCallMountedFatalRegression():Promise<void>{
   await f.button('Reconnect Call');
   const count=f.recognitions.length;await new Promise(resolve=>setTimeout(resolve,700));
   assert(f.recognitions.length===count&&f.calls.length===0,'Backgrounded Call silently restarted or sent');
-  (await f.button('Transcript')).click();
+  const transcript=await f.button('Transcript');if(transcript.getAttribute('aria-expanded')!=='true')transcript.click();
   await until(()=>document.querySelector<HTMLTextAreaElement>('[data-ponderosa-call] textarea')??undefined,'Transcript editor did not open');
   assert(!document.querySelector<HTMLTextAreaElement>('[data-ponderosa-call] textarea')?.value.includes('Discard this interrupted private phrase'),'Interrupted words remained in the draft despite the discard notice');
   (await f.button('Reconnect Call')).click();
@@ -284,6 +313,30 @@ export async function voiceCallContextAttributionRegression():Promise<void>{
   await until(()=>f.recognitions.length===2?true:undefined,'Explicit reconnect did not resume capture');
   assert(f.calls.length===1,'Reconnect replayed the interrupted turn');
   (await f.button('End Call')).click();
+ });
+}
+
+export async function voiceCallExactRecoveryTargetRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();
+  const first=f.recognitions[0]!;
+  first.result('Original accepted turn.');
+  first.onspeechend?.();first.end();
+  await until(()=>f.calls.length===1&&f.observing()&&f.recognitions.length>=2?true:undefined,'Accepted turn was not observed');
+  const draft=f.recognitions.at(-1)!;
+  draft.result('Keep this unsent follow-up.');
+  f.status({recoveryState:'recovering'});
+  f.emit({type:'memory_changed',projectId:agent.projectId,conversationId:agent.conversationId,runId:'run-one',scope:'chat'});
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Recovering your reply'?true:undefined,'Recovery did not show the exact accepted turn is still pending');
+  f.status({recoveryState:'recovered',canonicalReplyEventId:'exact-recovered-reply'});
+  await f.client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});
+  await until(()=>document.querySelector('[data-ponderosa-call] [role="status"]')?.textContent==='Reply available in Chat'?true:undefined,'Recovered reply target was not exposed');
+  const open=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(button=>button.textContent==='Open Chat');
+  assert(open,'Recovery navigation is missing');
+  open.click();
+  assert(f.recoveryDetails[0]?.messageId==='exact-recovered-reply','Recovery opened a different reply');
+  assert(f.recoveryDetails[0]?.draft==='Keep this unsent follow-up.','Navigation lost the unsent follow-up');
+  assert(f.calls.length===1&&f.utterances.length===0,'Recovery resent or spoke the fenced turn');
  });
 }
 
@@ -322,6 +375,7 @@ export async function voiceCallMountedBackoffRegression():Promise<void>{
   }
   await f.button('Reconnect Call');
   assert(f.calls.length===0,'Repeated browser network errors submitted work');
+  assert(document.querySelector('[data-ponderosa-call] textarea'),'Typed fallback must open after reconnect gives up');
   (await f.button('Reconnect Call')).click();
   await until(()=>f.recognitions.length===5?true:undefined,'Explicit reconnect did not reset the network retry budget');
   f.recognitions[4]!.end();
@@ -338,7 +392,7 @@ export async function voiceCallMountedPartialErrorRegression():Promise<void>{
  await fixture(async f=>{
   f.recognitions[0]!.result('Keep this partial utterance for review');
   f.recognitions[0]!.network();
-  (await f.button('Transcript')).click();
+  const transcript=await f.button('Transcript');if(transcript.getAttribute('aria-expanded')!=='true')transcript.click();
   await until(()=>document.querySelector<HTMLTextAreaElement>('[data-ponderosa-call] textarea')?.value.includes('Keep this partial utterance for review')?true:undefined,'Finalized partial words were lost after a network error');
   await new Promise(resolve=>setTimeout(resolve,1000));
   assert(f.calls.length===0&&f.recognitions.length===1,'Partial error silently submitted or restarted capture');
@@ -362,7 +416,7 @@ export async function voiceCallMountedMutedReceiptRegression():Promise<void>{
   const recognition=f.recognitions[0]!;recognition.result('Muted synthetic request');recognition.onspeechend?.();recognition.end();
   await until(()=>f.calls.length===1?true:undefined,'Muted-receipt turn did not reach pending POST');
   (await f.button('Mute Microphone')).click();f.accepted();
-  await until(()=>document.querySelector('[data-ponderosa-call]')?.textContent?.includes('Waiting for a Reply')?true:undefined,'Accepted muted turn did not await its reply');
+  await until(()=>document.querySelector('[data-ponderosa-call]')?.textContent?.includes('Waiting for reply')?true:undefined,'Accepted muted turn did not await its reply');
   await new Promise(resolve=>setTimeout(resolve,300));
   assert(f.utterances.length===0,'Muted accepted turn spoke an unwanted receipt');
   (await f.button('End Call')).click();
@@ -410,4 +464,37 @@ export async function voiceCallMountedAssistantSteeringRegression():Promise<void
   assert(f.calls[0]!.request.text==='An ordinary Assistant voice follow-up'&&f.calls[0]!.request.activeRunDelivery==='steer','Assistant voice keeps exact words and existing steering path');
   (await f.button('End Call')).click();
  },true);
+}
+
+export async function voiceCallLostResponseRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();const recognition=f.recognitions[0]!;
+  recognition.result('A single accepted utterance');recognition.onspeechend?.();recognition.end();
+  const retry=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ponderosa-call] button')).find(button=>button.textContent==='Retry Sending'&&!button.disabled),'Same-turn retry was unavailable');
+  assert(f.calls.length===1&&f.utterances.length===0,'A missing response retried or spoke without confirmation');
+  retry.click();await until(()=>f.calls.length===2&&f.observing()?true:undefined,'Exact retry did not settle');
+  f.publish(0,'The only canonical answer.');
+  await until(()=>f.utterances.length===1?true:undefined,'Accepted reply did not play');
+  assert(f.utterances[0]?.text==='The only canonical answer.','The accepted turn did not play exactly one answer');
+  (await f.button('End Call')).click();
+ },false,{loseFirstResponse:true});
+}
+
+export async function voiceCallAnswerPriorityRegression():Promise<void>{
+ await fixture(async f=>{
+  f.accepted();const recognition=f.recognitions[0]!;
+  recognition.result('Please check the fixture');recognition.onspeechend?.();recognition.end();
+  await until(()=>f.observing()?true:undefined,'Accepted turn was not observed');
+  const scope={projectId:agent.projectId,conversationId:agent.conversationId,agentId:agent.id,messageId:'input-0',runId:'run-one',fence:1,providerTurnId:'provider-turn',sequence:1,state:'streaming' as const};
+  f.emit({type:'voice_reply',reply:{...scope,streamId:'ack',itemId:'ack-item',purpose:'acknowledgement',text:'I will check.'}});
+  await until(()=>f.utterances.length===1?true:undefined,'Meaningful acknowledgement was not queued');
+  f.emit({type:'voice_reply',reply:{...scope,streamId:'answer',itemId:'answer-item',text:'Ready now. **Details'}});
+  await until(()=>f.utterances.length===2?true:undefined,'Opening sentence did not play before canonical completion');
+  assert(f.utterances[1]!.text==='Ready now.','Queued acknowledgement or incomplete Markdown delayed the answer');
+  f.utterances[1]!.finish();
+  f.publish(0,'Ready now. **Details** follow');
+  await until(()=>f.utterances.length===3?true:undefined,'Canonical tail did not play');
+  assert(f.utterances[2]!.text==='Details follow','Canonical reply repeated an already spoken prefix');
+  (await f.button('End Call')).click();
+ },false,{holdAcknowledgement:true});
 }

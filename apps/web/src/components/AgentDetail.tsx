@@ -119,6 +119,8 @@ export function AgentDetail({
   conversations,
   onOpenProject,
   onOpenAgent,
+  onOpenVoiceReply,
+  voiceDraft,
   onOpenAgentSettings,
   onOpenCommunicationSource,
   onOpenMaster,
@@ -1005,7 +1007,7 @@ export function AgentDetail({
       ) : null}
 
       {pause?.reason === "access_restricted" && <Alert severity="warning" sx={{ mx: { xs: 1, sm: 2 }, mt: 1 }}
-        action={<Stack direction="row" spacing={1}><Button color="inherit" size="small" onClick={() => changeTab("chat")}>View Chat</Button><Button color="inherit" size="small" onClick={() => openTechnicalDetails()}>View Work Log</Button></Stack>}>
+        action={<Stack direction="row" spacing={1}><Button variant="text" color="inherit" size="small" onClick={() => changeTab("chat")}>View Chat</Button><Button variant="text" color="inherit" size="small" onClick={() => openTechnicalDetails()}>View Work Log</Button></Stack>}>
         Work is paused because an access restriction was requested. Resume is unavailable while earlier context and uncertain effects require review. Review the existing Chat and Work log.
       </Alert>}
 
@@ -1109,8 +1111,9 @@ export function AgentDetail({
             agents: [detail.agent],
             selectedAgentId: detail.agent.id,
             lockAgent: true,
-            onOpenRecovery: () => setTab('chat'),
+            onOpenRecovery: onOpenVoiceReply ?? (() => setTab('chat')),
           } : undefined,
+          insertTextRequest: voiceDraft,
           onCapabilitiesOpen: () =>
             onRefreshCapabilities({ engineId: engine?.id, model, agentId }),
           projectId: detail.agent.projectId,

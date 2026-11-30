@@ -177,6 +177,7 @@ export function MutationNotificationProvider({
     // root can interpret feedback dismissal as closing a draft.
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
+      if (event.target instanceof Element && event.target.closest("[data-prioritize-escape]")) return;
       const notice = activeNotice.current;
       if (!escapeHeld.current && (!notice || notice.progress)) return;
       event.preventDefault();

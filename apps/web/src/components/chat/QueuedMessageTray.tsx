@@ -12,7 +12,7 @@ import { capturedSubmissionRunning, readCapturedSubmissions, saveCapturedSubmiss
 import {capturedQueueReceipt,reconcileAcceptedCapture} from './capturedDraftSubmissions';
 import {useMessageDeliveryReceipts} from '../useMessageDeliveryReceipts';
 import { productApiPath } from "../../api/productScope";
-import { composerSurfaceWidth } from "./Composer.styles";
+import { composerTraySx } from "./Composer.styles";
 
 function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.startsWith('agent:')?undefined:scope, attachmentNamesForMessage, busy, onSteer, onEdit, onDelete }: {
   messages: QueuedConversationMessageDto[];
@@ -146,14 +146,7 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
           (Array.from(rootRef.current?.querySelectorAll("[data-delivery-id]")??[]).at(-1)?.contains(event.target as Node) || rootRef.current?.querySelector("[data-queue-row]:last-child")?.contains(event.target as Node))) revealRows();
     }}
     sx={theme => ({
-      width: Object.fromEntries(Object.entries(composerSurfaceWidth).map(([breakpoint, width]) =>
-        [breakpoint, `calc(${width} - ${breakpoint === "xs" ? 8 : 16}px)`])),
-      position: "relative",
-      zIndex: 2,
-      minWidth: 0,
-      maxWidth: "100%",
-      mx: "auto",
-      mb: -1,
+      ...composerTraySx,
       pb: 0.5,
       pt: 0.5,
       px: 0.75,
@@ -165,12 +158,9 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
       "& .queued-message-text": { ...theme.typography.body2, m: 0, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
       "@media (pointer: coarse)": { "& .MuiIconButton-root, & .MuiButton-root": { minHeight: 44, minWidth: 44 }, "& [data-queue-row]": { minHeight: 44 } },
       overflowY: "auto",
-      borderRadius: "14px 14px 8px 8px",
       borderColor: alpha(theme.palette.divider, 0.55),
       // Reserve the overlap outside the scrollport, including while mid-scroll.
-      borderBottomWidth: 12,
       borderBottomColor: "transparent",
-      bgcolor: `var(--ponderosa-surface-secondary, ${theme.palette.background.paper})`,
       boxShadow: "none",
     })}
   >
@@ -206,7 +196,7 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
           /> : <Tooltip disableInteractive title={item?.error??text}><p tabIndex={0} className="MuiTypography-root MuiTypography-body2 MuiTypography-noWrap queued-message-text" aria-label={!message?rejected?"Not Queued":item?.status==="accepted"?"Queue Accepted; Checking Delivery":"Awaiting Queue Confirmation":undefined}>{rejected?"Not Queued · ":""}{text||attachmentNames.join(", ")}</p></Tooltip>}
           {!editing && attachmentCount ? <Tooltip disableInteractive title={attachmentNames.join(", ")||`${attachmentCount} Attachments`}><Typography tabIndex={0} variant="caption" aria-label={`${attachmentCount} Attachments`}>+{attachmentCount}</Typography></Tooltip> : null}
           {editing ? <>
-            <Button size="small" disabled={busy || !editingText.trim()} onClick={() => run(() => onEdit(message!, editingText.trim()), () => setEditingId(undefined))}>Save</Button>
+            <Button variant="contained" size="small" disabled={busy || !editingText.trim()} onClick={() => run(() => onEdit(message!, editingText.trim()), () => setEditingId(undefined))}>Save</Button>
             <Button size="small" color="inherit" disabled={busy} onClick={() => setEditingId(undefined)}>Cancel</Button>
           </> : <>
             <Tooltip disableInteractive title={message?'Steer Now':retryable?'Check This Exact Queued Message':'Awaiting Queue Confirmation'}><span><Button size="small" disabled={busy||(!message&&!retryable)} aria-label={message?`Steer Queued Message ${label}`:retryable?'Retry Queued Message':'Steer Queued Message Pending'} startIcon={<SubdirectoryArrowRightIcon fontSize="small"/>} sx={{flexShrink:0,minWidth:64}} onClick={()=>message?run(()=>onSteer(message)):window.dispatchEvent(new CustomEvent('ponderosa-submission-retry',{detail:id}))}>{retryable?'Retry':'Steer'}</Button></span></Tooltip>

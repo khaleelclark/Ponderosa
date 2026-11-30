@@ -8,7 +8,8 @@ import {CodexResponseText,mapCodexAppServerNotification} from '../../../packages
 import {PONDEROSA_VOICE_REPLY_TOOL} from '@ponderosa/core';
 import {createServer} from '../dist/app.js';import {createProviderDynamicToolHandler} from '../dist/routes/provider-dynamic-tool-handler.js';
 const root=fileURLToPath(new URL('../../..',import.meta.url)),require=createRequire(root+'/apps/web/package.json');
-const {createRsbuild}=await import(pathToFileURL(require.resolve('@rsbuild/core'))),{pluginReact}=await import(pathToFileURL(require.resolve('@rsbuild/plugin-react'))),{chromium}=await import(process.env.PONDEROSA_PLAYWRIGHT_PATH);
+const {createRsbuild}=await import(pathToFileURL(require.resolve('@rsbuild/core'))),{pluginReact}=await import(pathToFileURL(require.resolve('@rsbuild/plugin-react')));
+const {chromium}=createRequire(import.meta.url)(process.env.PONDEROSA_PLAYWRIGHT_PATH ?? 'playwright-core');
 const area=await mkdtemp(path.join(process.env.VOICE_FIXTURE_DATA_ROOT??tmpdir(),'incremental-browser-'));console.log('OWN ROOT',area);
 let browser,chroma;const reports=[];
 async function memoryBackend(){
@@ -33,19 +34,22 @@ try{
   await writeFile(stem+'-bindings.json',JSON.stringify({capturedBeforeFixtureCleanup:true,head:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),bindings,assets,runtimeBuilds},null,2)+'\n');
  }
  browser=await chromium.launch({headless:true,executablePath:process.env.PONDEROSA_CHROMIUM_PATH,chromiumSandbox:true});
- const scenarios=process.env.VOICE_LIFETIME_ONLY?['post-final-forget','post-final-update','fallback-forget','post-final-reset','post-final-revoke','missed-sse-regrant','guard-denied','delayed-valid-stop','delayed-valid-reset','late-valid-memory','post-final-native-error','post-final-external-stop']:['delayed','memory-update'];
+ const scenarios=process.env.VOICE_LIFETIME_ONLY?['post-final-forget','post-final-update','fallback-forget','post-final-reset','post-final-revoke','missed-sse-regrant','guard-denied','delayed-valid-stop','delayed-valid-reset','late-valid-memory','post-final-native-error','post-final-external-stop']:['delayed','memory-update','end-call','close-tab','stop-speaking'];
  const selected=process.env.VOICE_SCENARIOS?.split(',')??scenarios;assert.ok(selected.every(s=>scenarios.includes(s)),'only named scenarios may be selected');
  for(const surface of ['branches','standalone'])for(const scenario of selected){
+  const detachedPlayback=['end-call','close-tab','stop-speaking'].includes(scenario);
+  const useMemory=scenario!=='delayed'&&!detachedPlayback;
   const dir=area+'/'+surface+'-'+scenario;const store=new AgentStore(dir+'/data'),coord=new CoordinationV3Store(store.sqlite),token=randomBytes(32).toString('hex'),headers={authorization:'Bearer '+token};
   const project=store.createProject({label:'Inert incremental '+surface,hostPath:area,defaultEngine:'fixture'}),chat=store.createConversation(project.id,{title:'Inert private call'}),agent=store.createAgent(project.id,{engine:'fixture',conversationId:chat.id,title:'Fixture Voice'});
   const branch=new BranchStore(store.sqlite,coord).create('Inert voice Branch','fixture');store.sqlite.prepare('UPDATE conversations SET branch_id=? WHERE id=?').run(branch.id,chat.id);
   const append=store.appendEvent.bind(store);
   store.appendEvent=(...args)=>{try{return append(...args);}catch(error){console.log('APPEND FAILURE',args[1]?.type,error.stack);throw error;}};
   const host=[];let release,app,finished,memory;const hold=new Promise(r=>release=r),done=new Promise(r=>finished=r);
-  const finalText='A short sentence. Café 😀 你好. Final tail.';
+  const firstPhrase=scenario==='delayed'?'The second test reached you.':'A short sentence.';
+  const finalText=firstPhrase+(scenario==='delayed'?' This follows once. Final tail.':' Café 😀 你好. Final tail.');
   const run=async function*(opts){try{
    host.push({stage:'adapter_submission',at:performance.now()});
-   if(scenario!=='delayed'){
+   if(useMemory){
     const read=await app.inject({method:'POST',url:'/api/agent-local-memory',headers:{authorization:'Bearer '+opts.environment.PONDEROSA_AGENT_MESSAGE_TOKEN},payload:{operation:'get',chunk_id:memory.chunk_id,source:'global'}});
     assert.equal(read.statusCode,200,read.body);assert.equal(read.json().structuredContent.result.found,true);
    }
@@ -67,14 +71,14 @@ try{
    const mapper=new CodexResponseText('thread');mapper.map('turn/started',{threadId:'thread',turn:{id:'provider-turn'}});
    const item={type:'agentMessage',id:'item',phase:'final_answer',text:''};
    yield* mapper.map('item/started',{threadId:'thread',turnId:'provider-turn',item});
-   for(const delta of ['A short',' sentence.']){await new Promise(r=>setTimeout(r,60));host.push({stage:'model_delta',at:performance.now(),text:delta});yield* mapper.map('item/agentMessage/delta',{threadId:'thread',turnId:'provider-turn',itemId:'item',delta});}
+   for(const delta of scenario==='delayed'?['The',' second test reached you. This']:['A short',' sentence.']){await new Promise(r=>setTimeout(r,60));host.push({stage:'model_delta',at:performance.now(),text:delta});yield* mapper.map('item/agentMessage/delta',{threadId:'thread',turnId:'provider-turn',itemId:'item',delta});}
    await hold;
-   for(const delta of [' Café \ud83d','\ude00 你好. ','Final tail.'])yield* mapper.map('item/agentMessage/delta',{threadId:'thread',turnId:'provider-turn',itemId:'item',delta});
+   for(const delta of scenario==='delayed'?[' follows once. ','Final tail.']:[' Café \ud83d','\ude00 你好. ','Final tail.'])yield* mapper.map('item/agentMessage/delta',{threadId:'thread',turnId:'provider-turn',itemId:'item',delta});
    yield* mapper.map('item/completed',{threadId:'thread',turnId:'provider-turn',item:{...item,text:finalText}});
    host.push({stage:'model_final_completion',at:performance.now()});yield {type:'turn_done'};
   }finally{finished();}};
   const adapter={id:'fixture',displayName:'Inert delayed chunks',trustedSystemPromptChannel:'developer',supportsVoiceReplyStream:scenario!=='fallback-forget',listModels:()=>[],listEfforts:()=>[],seed:run,continue:run};
-  app=createServer({dataDir:dir+'/data',store,authToken:token,engines:[{adapter,authStatus:async()=>({authenticated:true})}],logger:false,...(scenario!=='delayed'?{localMemory:{chromaUrl:await memoryBackend(),collectionPrefix:'browser_'+branch.id.replaceAll('-',''),modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR ?? path.join(tmpdir(),'unconfigured-memory-models'),stateDirectory:dir+'/memory-policy',provision:true}}:{}),communicationV3:{pollMs:10}});
+  app=createServer({resourceAdmissionObservation:{sample:async()=>({availableBytes:8*1024**3,memoryFullPercent:0,ioFullPercent:0,source:'linux_host'})},dataDir:dir+'/data',store,authToken:token,engines:[{adapter,authStatus:async()=>({authenticated:true})}],logger:false,...(useMemory?{localMemory:{chromaUrl:await memoryBackend(),collectionPrefix:'browser_'+branch.id.replaceAll('-',''),modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR ?? path.join(tmpdir(),'unconfigured-memory-models'),stateDirectory:dir+'/memory-policy',provision:true}}:{}),communicationV3:{pollMs:10}});
   app.get('/fixture-context',async()=>({projectId:project.id,conversationId:chat.id,agents:[agent],selectedAgentId:agent.id,lockAgent:true}));
   for(const url of ['/','/branches/fixture'])app.get(url,async(_r,reply)=>reply.type('text/html').send(await readFile(area+'/web/index.html')));
   app.get('/static/*',async(request,reply)=>{const pathname=new URL(request.url,'http://localhost').pathname;assert.ok(!pathname.includes('..'));return reply.type(pathname.endsWith('.js')?'text/javascript':'text/css').send(await readFile(area+'/web'+pathname));});
@@ -82,7 +86,7 @@ try{
   try{
    await app.listen({host:'127.0.0.1',port:0});const origin='http://127.0.0.1:'+app.server.address().port;
    const memoryUrl='/api/branches/engine/local-memory/global',grantUrl='/api/branches/engine/local-memory/grants/'+chat.id;
-   if(scenario!=='delayed'){
+   if(useMemory){
     const grant=await app.inject({method:'PUT',url:grantUrl,headers,payload:{readGlobal:true,expectedRevision:0}});assert.equal(grant.statusCode,200,grant.body);
     const saved=await app.inject({method:'POST',url:memoryUrl,headers,payload:{operation:'save',text:'Synthetic voice input OLD',destination:'global'}});assert.equal(saved.statusCode,200,saved.body);memory=saved.json().structuredContent.result;
    }
@@ -91,13 +95,13 @@ try{
    await page.waitForFunction(()=>window.incrementalFixture);await page.getByRole('dialog').waitFor();
    if(scenario==='post-final-forget')for(const mode of ['stop','replacement'])assert.deepEqual(await page.evaluate(mode=>window.incrementalFixture.guardRace(mode),mode),{checks:1,queued:0},'serialized valid async guard after '+mode+' never starts old speech');
    await page.getByRole('button',{name:'Transcript',exact:true}).click();
-   await page.getByLabel('Type a turn').fill('Synthetic voice input');await page.getByRole('button',{name:'Send turn',exact:true}).click();
+   await page.getByLabel('Type A Message').fill('Synthetic voice input');await page.getByRole('button',{name:'Send',exact:true}).click();
    if(process.env.VOICE_LIFETIME_ONLY){
     if(scenario!=='fallback-forget')await page.waitForFunction(()=>window.incrementalFixture.receipts.some(x=>x.stage==='onstart_mock'),null,{timeout:7000});
     release();await done;
     const end=Date.now()+7000;while(coord.activeAgentRun(agent.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,10));assert.equal(coord.activeAgentRun(agent.id),undefined);
     await page.evaluate(()=>window.incrementalFixture.wake());
-    await page.getByLabel('Call transcript').getByText(finalText,{exact:false}).first().waitFor({timeout:7000});
+    await page.getByLabel('Call Transcript').getByText(finalText,{exact:false}).first().waitFor({timeout:7000});
     await page.waitForFunction(()=>window.incrementalFixture.receipts.some(x=>x.stage==='onstart_mock'));
     await page.evaluate(()=>{window.saved=window.incrementalFixture.saveLate();});
     const before=await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text));
@@ -115,16 +119,16 @@ try{
      assert.deepEqual(await page.evaluate(()=>window.incrementalFixture.observation()),{streams:0,exposureTimers:0,conversationObservers:0});
      assert.equal(coord.runtimeCommunications(project.id).filter(x=>x.payload.communication?.sender.kind==='agent').length,1,'canonical history survives native queue failure');
      // Deliberate replay is independent of the fenced automatic queue.
-     await page.getByRole('button',{name:'Play reply',exact:true}).click();
+     await page.getByRole('button',{name:'Play Reply',exact:true}).click();
      await page.waitForFunction(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').length===2);
      assert.equal(await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').at(-1).text),finalText);
      await page.evaluate(()=>window.incrementalFixture.complete());
      await page.waitForFunction(()=>window.incrementalFixture.handlers()===0);
-     await page.getByLabel('Type a turn').fill('Synthetic deliberate turn after native stop');await page.getByRole('button',{name:'Send turn',exact:true}).click();
+     await page.getByLabel('Type A Message').fill('Synthetic deliberate turn after native stop');await page.getByRole('button',{name:'Send',exact:true}).click();
      await page.waitForFunction(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').length>2);
      const nextEnd=Date.now()+7000;while(coord.activeAgentRun(agent.id)&&Date.now()<nextEnd)await new Promise(r=>setTimeout(r,10));assert.equal(coord.activeAgentRun(agent.id),undefined);
      await page.evaluate(()=>window.incrementalFixture.wake());
-     await page.waitForFunction(()=>document.querySelector('[aria-label="Call transcript"]')?.textContent.split('A short sentence.').length===3);
+     await page.waitForFunction(()=>document.querySelector('[aria-label="Call Transcript"]')?.textContent.split('A short sentence.').length===3);
      for(let n=0;n<4;n++){await page.evaluate(()=>window.incrementalFixture.complete());await page.waitForTimeout(100);}
      await page.waitForFunction(()=>{const x=window.incrementalFixture.observation();return !x.streams&&!x.exposureTimers&&!x.conversationObservers;});
      assert.equal(await page.evaluate(()=>window.incrementalFixture.handlers()),0);
@@ -138,7 +142,7 @@ try{
      assert.equal((await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text).join(' '))),finalText);
      const firstPacket=store.getProviderInput(coord.voiceReplyRunTiming(coord.runtimeCommunications(project.id).find(x=>x.payload.communication?.sender.kind==='user').id,agent.id).runId,true);
      const changed=await app.inject({method:'POST',url:memoryUrl,headers,payload:{operation:'forget',chunk_id:memory.chunk_id,destination:'global'}});assert.equal(changed.statusCode,200,changed.body);
-     await page.getByLabel('Type a turn').fill('Synthetic fresh empty-memory turn');await page.getByRole('button',{name:'Send turn',exact:true}).click();
+     await page.getByLabel('Type A Message').fill('Synthetic fresh empty-memory turn');await page.getByRole('button',{name:'Send',exact:true}).click();
      await page.waitForFunction(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').length>3);
      const limit=Date.now()+7000;while(coord.activeAgentRun(agent.id)&&Date.now()<limit)await new Promise(r=>setTimeout(r,10));assert.equal(coord.activeAgentRun(agent.id),undefined);
      const packets=store.sqlite.prepare('SELECT source_manifest_json,provider_prompt FROM provider_inputs WHERE agent_id=? ORDER BY created_at').all(agent.id);assert.equal(packets.length,2);const fresh=JSON.parse(packets[1].source_manifest_json);
@@ -152,7 +156,7 @@ try{
     if(['delayed-valid-stop','delayed-valid-reset','late-valid-memory'].includes(scenario)){
      await page.route('**/voice-replies/**',async route=>{const response=await route.fetch();assert.equal((await response.json()).memoryExposure.state,'valid');held();await statusGate;await route.fulfill({response});});
      let timeout;try{await Promise.race([heldStatus,new Promise((_,reject)=>timeout=setTimeout(()=>reject(new Error('valid status hold timed out')),7000))]);}finally{clearTimeout(timeout);}await page.evaluate(()=>window.incrementalFixture.complete());
-     if(scenario==='delayed-valid-stop')await page.getByRole('button',{name:'Stop speaking',exact:true}).click();
+     if(scenario==='delayed-valid-stop')await page.getByRole('button',{name:'Stop Speaking',exact:true}).click();
      if(scenario==='delayed-valid-reset')await page.evaluate(()=>window.dispatchEvent(new PopStateEvent('popstate')));
     }
     if(['missed-sse-regrant','guard-denied'].includes(scenario))await page.evaluate(()=>{window.incrementalFixture.dropHints();window.incrementalFixture.suppressPoll();});
@@ -184,19 +188,42 @@ try{
    await page.waitForFunction(()=>window.incrementalFixture.receipts.some(x=>x.stage==='ui_text'),null,{timeout:10000});
    await page.waitForFunction(()=>window.incrementalFixture.receipts.some(x=>x.stage==='onstart_mock'),null,{timeout:7000});
    const early=await page.evaluate(()=>window.incrementalFixture.receipts);
-   assert.deepEqual(early.filter(x=>x.stage==='onstart_mock').map(x=>x.text),['A short sentence.']);
+   assert.deepEqual(early.filter(x=>x.stage==='onstart_mock').map(x=>x.text),[firstPhrase]);
    assert.equal(host.some(x=>x.stage==='model_final_completion'),false);
+   if(scenario==='delayed')assert.equal(early.some(x=>x.stage==='onstart_mock'&&x.text==='The'),false);
    assert.equal(coord.runtimeCommunications(project.id).filter(x=>x.payload.communication?.sender.kind==='agent').length,0);
    const snapshots=store.readEvents(agent.id).filter(x=>x.event.type==='voice_reply');const snapshot=snapshots.at(-1).event.reply;
+   if(scenario==='delayed'){
+    assert.equal(snapshot.text,'The second test reached you. This');
+    assert.ok(Date.parse(snapshot.firstSentencePublishedAt)>=Date.parse(snapshot.firstSentenceAt));
+   }
+   if(detachedPlayback){
+    const assertUnspokenTail=async()=>assert.deepEqual(
+     await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text)),[firstPhrase]);
+    if(scenario==='close-tab'){await page.close();page=undefined;}
+    else if(scenario==='end-call')await page.getByRole('button',{name:'End Call',exact:true}).click();
+    else {await page.getByRole('button',{name:'Stop Speaking',exact:true}).click();await assertUnspokenTail();}
+    release();await done;
+    const end=Date.now()+7000;
+    while(coord.activeAgentRun(agent.id)&&Date.now()<end)await new Promise(r=>setTimeout(r,10));
+    assert.equal(coord.activeAgentRun(agent.id),undefined);
+    const replies=coord.runtimeCommunications(project.id).filter(x=>x.payload.communication?.sender.kind==='agent');
+    assert.equal(replies.length,1,'local playback exit preserves exactly one accepted canonical answer');
+    assert.equal(replies[0].payload.communication.text,finalText);
+    if(scenario==='stop-speaking'){await page.evaluate(()=>window.incrementalFixture.wake());await assertUnspokenTail();}
+    reports.push({surface,scenario,canonicalReplies:replies.length,errors});
+    console.log('PASS LOCAL PLAYBACK EXIT',JSON.stringify(reports.at(-1)));
+    continue;
+   }
    const opens=early.filter(x=>x.stage==='sse_open').length;
    await page.evaluate(()=>window.incrementalFixture.reconnect());
    await page.waitForFunction(n=>window.incrementalFixture.receipts.filter(x=>x.stage==='sse_open').length>n,opens);
-   assert.deepEqual(await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text)),['A short sentence.'],'actual SSE reconnect never repeats queued/started phrase');
+   assert.deepEqual(await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text)),[firstPhrase],'actual SSE reconnect never repeats queued/started phrase');
    await page.evaluate(()=>{window.saved=window.incrementalFixture.saveLate();});
    if(scenario==='memory-update'){
     const changed=await app.inject({method:'POST',url:memoryUrl,headers,payload:{operation:'update',chunk_id:memory.chunk_id,text:'Synthetic voice input NEW',destination:'global'}});assert.equal(changed.statusCode,200,changed.body);
-    await page.getByRole('alert').filter({hasText:/Memory (?:or session )?changed/}).waitFor({timeout:7000});
-    assert.equal(await page.getByLabel('Streaming reply').count(),0);assert.equal(await page.evaluate(()=>window.incrementalFixture.handlers()),0);
+    await page.getByRole('alert').filter({hasText:/Memory (?:context |or session )?changed|reply context changed/}).waitFor({timeout:7000});
+    assert.equal(await page.getByLabel('Streaming Reply').count(),0);assert.equal(await page.evaluate(()=>window.incrementalFixture.handlers()),0);
     await page.evaluate(()=>{window.saved.start?.();window.saved.end?.();});
    }else await page.evaluate(()=>window.incrementalFixture.complete());
    release();await done;
@@ -209,10 +236,14 @@ try{
     // Speech may queue the Unicode sentence and final tail separately.
     await page.waitForFunction(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text).join(' ').includes('Final tail.'));await page.evaluate(()=>window.incrementalFixture.complete());
     const spoken=await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text).join(' '));assert.equal(spoken,finalText);
-   }else{assert.equal(replies.length,0);assert.deepEqual(await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text)),['A short sentence.']);}
-   const report={surface,scenario,earlyTextAndMockOnstartBeforeFinal:true,hostClock:host,browserClock:await page.evaluate(()=>window.incrementalFixture.receipts),timingText:await page.getByLabel('Call timing').innerText(),canonicalReplies:replies.length,errors};assert.deepEqual(errors,[]);reports.push(report);console.log('PASS INCREMENTAL',JSON.stringify(report));
+   }else{assert.equal(replies.length,0);assert.deepEqual(await page.evaluate(()=>window.incrementalFixture.receipts.filter(x=>x.stage==='onstart_mock').map(x=>x.text)),[firstPhrase]);}
+   const report={surface,scenario,earlyTextAndMockOnstartBeforeFinal:true,hostClock:host,browserClock:await page.evaluate(()=>window.incrementalFixture.receipts),timingText:await page.locator('[aria-label="Call Timing"]').textContent(),canonicalReplies:replies.length,errors};assert.deepEqual(errors,[]);reports.push(report);console.log('PASS INCREMENTAL',JSON.stringify(report));
    await page.evaluate(()=>window.incrementalFixture.unmount());assert.equal(await page.evaluate(()=>window.incrementalFixture.handlers()),0);
-  }catch(error){console.log('PRIMARY FAILURE',error.stack);console.log('FAILURE BROWSER',JSON.stringify(await page?.evaluate(()=>({receipts:window.incrementalFixture?.receipts,alerts:[...document.querySelectorAll('[role=alert]')].map(x=>x.textContent)})).catch(()=>null)));throw error;}finally{unblockStatus?.();release();await page?.close();try{app.prepareForShutdown();await app.close();assert.equal(app.server.listening,false);}finally{store.close();console.log('OWN STORE CLOSED',surface,scenario);}}
+  }catch(error){
+   console.log('PRIMARY FAILURE',error.stack);
+   console.log('FAILURE HOST',JSON.stringify({scenario,surface,adapterReached:host.some(item=>item.stage==='adapter_submission'),
+    runs:store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE agent_id=?').all(agent.id)}));
+   console.log('FAILURE BROWSER',JSON.stringify(await page?.evaluate(()=>({receipts:window.incrementalFixture?.receipts,alerts:[...document.querySelectorAll('[role=alert]')].map(x=>x.textContent)})).catch(()=>null)));throw error;}finally{unblockStatus?.();release();await page?.close();try{app.prepareForShutdown();await app.close();assert.equal(app.server.listening,false);}finally{store.close();console.log('OWN STORE CLOSED',surface,scenario);}}
  }
  if(process.env.VOICE_TIMING_REPORT)await writeFile(process.env.VOICE_TIMING_REPORT,JSON.stringify(reports,null,2)+'\n');
 }finally{await browser?.close();if(chroma){chroma.child.kill('SIGTERM');await chroma.exit;}await rm(area,{recursive:true,force:true});console.log('RELEASED ROOT',area);}

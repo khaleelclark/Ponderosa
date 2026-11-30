@@ -1,8 +1,11 @@
+import {VariableTextField} from './VariableTextField';
+import {branchRoutePath} from '../../branchesRouting';
+import {isUnmodifiedPrimaryClick} from '../../nativeNavigation';
 import {effortLabel} from '../ComposerRuntimeSelector';
 import {normalizeResetPages} from '../../collections';
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
 import {useInfiniteQuery,useQuery} from '@tanstack/react-query';
-import {Accordion,AccordionDetails,AccordionSummary,Alert,Autocomplete,Box,Button,CircularProgress,MenuItem,Stack,TextField,Typography} from '@mui/material';
+import {Accordion,AccordionDetails,AccordionSummary,Alert,Autocomplete,Box,Button,CircularProgress,FormControl,FormControlLabel,FormLabel,MenuItem,Radio,RadioGroup,Stack,TextField,Typography} from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import type {AgentDto,BranchAgentChoiceDto,AgentPortablePackageDto,BranchBindings,BranchDefinition,BranchStep,ConversationDto,EngineDto} from '@ponderosa/core';
 import {realApi,requestCollectionPage} from '../../api/real';
@@ -11,17 +14,37 @@ import {effortOptionsForModel,modelSelectionIsCompatible,engineIsAvailable,engin
 import {changeAgentTarget,selectTemporaryAgent,changeAgentJobHandling,type AgentJobHandling} from './model';
 export type AgentSetupRequest={kind:'agent'|'organization'|'edit';nodeId:string;target:Extract<BranchStep,{kind:'agent'}>['target'];agent?:AgentDto;chatId?:string};
 type Choice={id:string;label:string;kind:Extract<BranchStep,{kind:'agent'}>['target']['kind']|'new_agent'|'new_organization';agent?:AgentDto&Partial<BranchAgentChoiceDto>};
-export function AgentJobHandlingField({value,onChange}:{value?:AgentJobHandling;onChange(value:AgentJobHandling):void}):JSX.Element{
- const hint=value===undefined?'Steer when busy; otherwise start work.':value==='queue'?'Queued jobs keep separate results; schedules may combine triggers before the queue.':value==='steer'?'Guide current work without a separate result.':'Use a fresh workspace and separate result without source working-folder files.';
- return <TextField data-branch-field="jobHandling" select size="small" label="Job Handling" value={value??''} helperText={hint} SelectProps={{displayEmpty:true}} InputLabelProps={{shrink:true}} onChange={event=>{if(event.target.value)onChange(event.target.value as AgentJobHandling)}}>
-  {value===undefined&&<MenuItem value="" disabled>Existing Behavior · Steer Or Run</MenuItem>}
-  <MenuItem value="queue">Wait Its Turn</MenuItem>
-  <MenuItem value="steer">Steer Current Work</MenuItem>
-  <MenuItem value="copy">Make A Temporary Agent Copy</MenuItem>
- </TextField>;
+const agentStepModes = [
+ ['task','Give the Agent a task','Continue when this task’s result is ready.'],
+ ['queue','Wait for a separate run','Let the Agent finish its current work, then start this task and wait for its result.'],
+ ['steer','Send instructions and continue','The workflow sends your instructions to the Agent and continues once they’re received.'],
+ ['copy','Use a temporary Agent copy','Use this Agent’s context in a fresh workspace and wait for the copy’s result.'],
+] as const;
+
+export function AgentJobHandlingField({value='task',instructionsUnavailable,onChange}:{value?:AgentJobHandling;instructionsUnavailable?:string;onChange(value:AgentJobHandling):void}):JSX.Element {
+ const id=useId();
+ return <FormControl component="fieldset" data-branch-field="jobHandling">
+  <FormLabel component="legend" id={id}>How this step runs</FormLabel>
+  <RadioGroup aria-labelledby={id} value={value} onChange={(_,mode)=>onChange(mode as AgentJobHandling)}>
+   {agentStepModes.map(([mode,label,description])=>{
+    const unavailable=mode==='steer'?instructionsUnavailable:undefined;
+    const detail=id+'-'+mode;
+    return <Stack key={mode} sx={{py:.75,borderBottom:1,borderColor:'divider'}}>
+     <FormControlLabel disabled={Boolean(unavailable)} value={mode} label={label} control={<Radio size="small" inputProps={{'aria-describedby':detail}}/>}
+      sx={{m:0,minHeight:44,alignItems:'center','& .MuiRadio-root':{flexShrink:0}}}/>
+     <Typography id={detail} variant="body2" color="text.secondary" sx={{pl:5}}>
+      {description}{unavailable&&<Typography component="span" display="block" variant="body2" color={value===mode?'error.main':'text.secondary'}>{unavailable}</Typography>}
+      {mode==='copy'&&value===mode&&<Typography component="span" display="block" variant="body2">
+       The copy can carry Agent history and artifacts. Working-folder files stay with the original. Review the options for copying Memory or writing findings back before it runs.
+      </Typography>}
+     </Typography>
+    </Stack>;
+   })}
+  </RadioGroup>
+ </FormControl>;
 }
 /** One scoped picker; creation is owned above the responsive editor so switching surfaces cannot lose it. */
-export function AgentStepFields({branchId,node,definition,bindings,onDefinition,agents,contexts,engines,validationRequest,validationIssue,onSetup,retainedTemplates={},onDraft}:{onDraft(value:{definition?:BranchDefinition;bindings?:BranchBindings}):void;retainedTemplates?:NonNullable<BranchDefinition['templates']>;branchId:string;node:Extract<BranchStep,{kind:'agent'}>;definition:BranchDefinition;bindings:BranchBindings;onDefinition(value:BranchDefinition):void;agents:AgentDto[];contexts:ConversationDto[];engines:EngineDto[];validationIssue?:import("@ponderosa/core").BranchValidationIssue;validationRequest:number;onSetup(request:AgentSetupRequest):void}):JSX.Element {
+export function AgentStepFields({branchId,node,definition,bindings,onDefinition,agents,contexts,engines,validationRequest,validationIssue,onSetup,onProviderSetup,retainedTemplates={},onDraft}:{onDraft(value:{definition?:BranchDefinition;bindings?:BranchBindings}):void;retainedTemplates?:NonNullable<BranchDefinition['templates']>;branchId:string;node:Extract<BranchStep,{kind:'agent'}>;definition:BranchDefinition;bindings:BranchBindings;onDefinition(value:BranchDefinition):void;agents:AgentDto[];contexts:ConversationDto[];engines:EngineDto[];validationIssue?:import("@ponderosa/core").BranchValidationIssue;validationRequest:number;onSetup(request:AgentSetupRequest):void;onProviderSetup?(button:HTMLElement):void}):JSX.Element {
  const setup=useRef<HTMLDivElement>(null);
  useEffect(()=>{if(validationIssue?.section!=='agent_setup')return;const member=Array.from(setup.current?.querySelectorAll<HTMLElement>('[data-template-member]')??[]).find(element=>element.dataset.templateMember===validationIssue.templateMemberRef)??setup.current;const field=Array.from(member?.querySelectorAll<HTMLElement>('[data-branch-field]')??[]).find(element=>element.dataset.branchField===validationIssue.field);const invalid=member?.querySelector<HTMLElement>('[aria-invalid="true"], :invalid');const input=field?.querySelector<HTMLElement>('input:not([aria-hidden]), textarea, [role="combobox"]')??invalid??member?.querySelector<HTMLElement>('input:not([aria-hidden]), textarea, [role="combobox"]');input?.focus();input?.scrollIntoView({block:'center'})},[validationIssue,validationRequest]);
  const [aiOpen,setAiOpen]=useState<Record<string,boolean>>({});
@@ -38,6 +61,10 @@ export function AgentStepFields({branchId,node,definition,bindings,onDefinition,
  const template='templateRef'in node.target?definition.templates?.[node.target.templateRef]:undefined;
  const setTemplate=(next:AgentPortablePackageDto)=>{if('templateRef'in node.target)onDefinition({...definition,templates:{...definition.templates,[node.target.templateRef]:next}})};
  const showErrors=touched||validationRequest>0;
+ const ready=engines.some(engineIsAvailable),assigned=current&&engines.find(engine=>engine.id===current.activeEngine);
+ const instructionsUnavailable=node.requireUserCommunication?'This step requires an Agent reply.':node.stateWrites?.length?'This step writes workflow state.':definition.edges.some(edge=>edge.from===node.id&&edge.input?.kind!=='literal')?'A following step uses this step’s result. Change the connection’s input to explicit text to use this option.':undefined;
+ const providerNote=assigned?(`${assigned.displayName} · ${engineUnavailableReason(assigned)??'Ready'}`):ready?'Agent steps require a configured AI provider.':engines.length?`Agent steps require an available AI provider. ${engines.map(engine=>`${engine.displayName}: ${engineUnavailableReason(engine)}`).join(' · ')}`:'Agent steps require an installed, signed-in AI provider.';
+
  return <>
   <Autocomplete options={choices} value={value} open={open} onOpen={()=>setOpen(true)} onClose={()=>{setOpen(false);setSearch('');setTouched(true)}} getOptionLabel={choice=>choice.label} getOptionKey={choice=>choice.id} isOptionEqualToValue={(a,b)=>a.id===b.id} filterOptions={options=>options} inputValue={open?search:value?.label??''} onInputChange={(_event,text,reason)=>{if(reason==='input')setSearch(text)}} loading={pages.isFetching} disableClearable={Boolean(value)}
    onChange={(_event,choice)=>{if(!choice)return;if(choice.kind==='new_agent'||choice.kind==='new_organization'){onSetup({kind:choice.kind==='new_agent'?'agent':'organization',nodeId:node.id,target:node.target,chatId:current?.conversationId});return;}if(choice.kind==='ephemeral_agent'||choice.kind==='ephemeral_organization'){onDraft({definition:selectTemporaryAgent(definition,node,choice.kind==='ephemeral_organization',retainedTemplates),...(!bindings.engines?.default?{bindings:{...bindings,engines:{...bindings.engines,default:engines.find(engine=>engineIsAvailable(engine))?.id??''}}}:{})})}else if(choice.agent){onDraft({definition:changeAgentTarget(definition,node,{kind:choice.kind as 'persistent_agent'|'persistent_organization',ref:node.id}),bindings:{...bindings,agents:{...bindings.agents,[node.id]:choice.agent.id}}})}}}
@@ -45,13 +72,19 @@ export function AgentStepFields({branchId,node,definition,bindings,onDefinition,
    slotProps={{listbox:{onScroll:event=>{const list=event.currentTarget;if(list.scrollHeight-list.scrollTop-list.clientHeight<32&&pages.hasNextPage&&!pages.isFetching&&!pages.error)void pages.fetchNextPage()}}}}
    renderOption={({key,...props},choice)=><Box component="li" key={key} {...props}><Box sx={{minWidth:0}}><Typography sx={{overflowWrap:'anywhere'}}>{choice.label}</Typography>{choice.agent&&<Typography variant="caption" color="text.secondary">{choice.agent.chatTitle??contexts.find(chat=>chat.id===choice.agent!.conversationId)?.title??'Branch Chat'}{choice.agent.managerAgentId?` · Reports To ${choice.agent.managerTitle??rows.find(agent=>agent.id===choice.agent!.managerAgentId)?.title??'Organization Lead'}`:''}</Typography>}</Box></Box>}
    renderInput={params=><TextField {...params} size="small" label="Agent" required error={showErrors&&'ref'in node.target&&!selectedId} helperText={showErrors&&'ref'in node.target&&!selectedId?'Choose an Agent':undefined} placeholder="Search Agents And Organizations" slotProps={{htmlInput:{...params.inputProps,maxLength:200}}} InputProps={{...params.InputProps,endAdornment:<>{pages.isFetching&&<CircularProgress size={16} aria-label="Loading Agents"/>}{params.InputProps.endAdornment}</>}}/>}/>
+  <Stack spacing={.5} alignItems="flex-start">
+   <Typography variant="body2" color="text.secondary">{providerNote}</Typography>
+   <Stack direction="row" gap={1} useFlexGap flexWrap="wrap">
+    {onProviderSetup&&<Button size="small" href={branchRoutePath({branchId,tab:'workflow',global:'providers'})} onClick={event=>{if(isUnmodifiedPrimaryClick(event)){event.preventDefault();onProviderSetup(event.currentTarget)}}}>Provider settings</Button>}
+    {current&&'ref'in node.target&&<Button size="small" onClick={()=>onSetup({kind:'edit',nodeId:node.id,target:node.target,agent:current})}>Edit Agent</Button>}
+   </Stack>
+  </Stack>
   {pages.error&&<Alert severity="error" action={<Button onClick={()=>void pages.refetch()}>Retry</Button>}>Agents Could Not Be Loaded. {pages.error.message}</Alert>}
   {open&&pages.hasNextPage&&<Button disabled={pages.isFetching} onClick={()=>void pages.fetchNextPage()}>Load More Agents</Button>}
   {selected.error&&<Alert severity="warning">The Selected Agent Is Unavailable. {selected.error.message}</Alert>}
-  {current&&'ref'in node.target&&<Button size="small" sx={{alignSelf:'flex-start'}} onClick={()=>onSetup({kind:'edit',nodeId:node.id,target:node.target,agent:current})}>Edit Agent…</Button>}
   {current&&node.target.kind==='persistent_organization'&&<Button size="small" sx={{alignSelf:'flex-start'}} onClick={()=>onSetup({kind:'organization',nodeId:node.id,target:node.target,agent:current,chatId:current.conversationId})}>Team Setup…</Button>}
-  {node.target.kind==='persistent_agent'&&<Stack ref={setup}><AgentJobHandlingField value={(node as typeof node&{jobHandling?:AgentJobHandling}).jobHandling} onChange={mode=>onDefinition(changeAgentJobHandling(definition,node,mode))}/></Stack>}
-  <TextField label="Agent Instructions" placeholder={(node as typeof node&{jobHandling?:AgentJobHandling}).jobHandling==='steer'?'Describe Guidance For The Agent’s Current Work':'Describe The Work And Expected Result For This Step'} onBlur={()=>setTouched(true)} multiline minRows={4} value={node.instructions} onChange={event=>update({...node,instructions:event.target.value})}/>
+  {node.target.kind==='persistent_agent'&&selectedId&&<Stack ref={setup}><AgentJobHandlingField value={node.jobHandling} instructionsUnavailable={instructionsUnavailable} onChange={mode=>onDefinition(changeAgentJobHandling(definition,node,mode))}/></Stack>}
+  <VariableTextField parameters={definition.parameters} label="Agent Instructions" placeholder={node.jobHandling==='steer'?'Enter the instructions to send':'Describe The Work And Expected Result For This Step'} multiline minRows={4} value={node.instructions} onValueChange={instructions=>update({...node,instructions})}/>
   {template&&<Stack ref={setup} component="section" aria-label={template.kind==='organization'?'Team Setup':'Agent Setup'} spacing={1.5}><Typography variant="subtitle2">{template.kind==='organization'?'Team Setup':'Agent Setup'}</Typography>
    {template.agents.map(member=>{const engine=engines.find(item=>item.id===bindings.engines?.[member.engine]),resolvedModel=member.model??engine?.defaultModel??'',runtime=runtimeControlState(engine,{model:resolvedModel,effort:member.effort??''}),defaultEffort=engine?.models.find(item=>item.id===resolvedModel)?.defaultEffort??engine?.defaultEffort;const change=(patch:Partial<typeof member>)=>setTemplate({...template,agents:template.agents.map(item=>item.ref===member.ref?{...item,...patch}:item)});const invalid=!engineIsAvailable(engine)||!modelSelectionIsCompatible(engine,member.model??'')||Boolean(member.effort&&!runtime.efforts.some(option=>option.id===member.effort&&!option.disabled));
     return <Stack key={member.ref} data-template-member={member.ref} spacing={1.5} sx={{pb:1,borderBottom:template.kind==='organization'?'1px solid':undefined,borderColor:'divider'}}>

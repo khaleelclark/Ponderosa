@@ -49,7 +49,7 @@ export function ResponseFileActivity({
               direction="row"
               sx={{ alignItems: "center", minWidth: 0 }}
             >
-              <Button
+              <Button variant="text"
                 size="small"
                 color="inherit"
                 onClick={() => onOpenFile?.(file)}
@@ -64,7 +64,7 @@ export function ResponseFileActivity({
                 <OpenInNewIcon sx={{ ml: 0.5, fontSize: 14, flexShrink: 0 }} />
               </Button>
               {root ? <>
-                <Button size="small" component="a" href={`${root}/preview`} target="_blank" rel="noreferrer" sx={{ minWidth: 0, px: .75 }}>Preview</Button>
+                <Button color="inherit" variant="text" size="small" component="a" href={`${root}/preview`} target="_blank" rel="noreferrer" sx={{ minWidth: 0, px: .75 }}>Preview</Button>
                 <Button size="small" component="a" href={`${root}/download`} download sx={{ minWidth: 0, px: .75 }}>Download</Button>
               </> : null}
             </Stack>;

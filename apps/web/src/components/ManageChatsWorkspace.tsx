@@ -270,8 +270,8 @@ export function ManageChatsWorkspace({
             spacing={1}
             sx={{ alignItems: "center", minWidth: 0, flexWrap: "wrap" }}
           >
-            <Button color="inherit" size="small" onClick={() => setArchivesOpen(true)}>Archived Chats</Button>
-            <Button color="inherit" size="small" onClick={() => setStorageOpen(true)}>Chat Storage</Button>
+            <Button variant="text" color="inherit" size="small" onClick={() => setArchivesOpen(true)}>Archived Chats</Button>
+            <Button variant="text" color="inherit" size="small" onClick={() => setStorageOpen(true)}>Chat Storage</Button>
             <Button
               color="inherit"
               size="small"

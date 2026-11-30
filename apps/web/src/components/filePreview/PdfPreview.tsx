@@ -99,14 +99,14 @@ export default function PdfPreview({ url, title }: { url: string; title: string 
   return <Box ref={container} sx={{ minWidth: 0, p: 1 }} aria-label={`PDF Preview: ${title}`}>
     {error ? <Alert severity="error" action={<Button color="inherit" onClick={() => setAttempt(value => value + 1)}>Try Again</Button>}>{error}</Alert> : null}
     {document ? <Stack direction="row" spacing={1} role="group" aria-label="PDF Page Controls" tabIndex={-1} sx={{ alignItems: "center", justifyContent: "center", mb: 1 }}>
-      <Button disabled={pageNumber === 1 || Boolean(error)} onClick={event => {
+      <Button color="inherit" variant="text" disabled={pageNumber === 1 || Boolean(error)} onClick={event => {
         // WebKit drops focus to body when the clicked button becomes disabled.
         // Keep Escape inside the modal at the first/last page boundary.
         if (pageNumber === 2) event.currentTarget.parentElement?.focus({ preventScroll: true });
         setPageNumber(value => value - 1);
       }}>Previous Page</Button>
       <Typography variant="caption">Page {pageNumber} of {document.numPages}</Typography>
-      <Button disabled={pageNumber === document.numPages || Boolean(error)} onClick={event => {
+      <Button color="inherit" variant="text" disabled={pageNumber === document.numPages || Boolean(error)} onClick={event => {
         if (pageNumber === document.numPages - 1) event.currentTarget.parentElement?.focus({ preventScroll: true });
         setPageNumber(value => value + 1);
       }}>Next Page</Button>

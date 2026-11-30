@@ -1755,7 +1755,7 @@ export function InboxView({
           }
           enableVoiceDictation
           voiceContext={activeReplyTarget && composerConversationId ? {
-            onOpenRecovery: id => onNavigate({kind:'agent',projectId:activeReplyTarget.projectId,agentId:id}),
+            onOpenRecovery: (id, focusMessageId, voiceDraft) => onNavigate({kind:'agent',projectId:activeReplyTarget.projectId,agentId:id,focusMessageId,voiceDraft}),
             projectId: activeReplyTarget.projectId,
             conversationId: composerConversationId,
             agents: projectAgentsQuery.data ?? [],

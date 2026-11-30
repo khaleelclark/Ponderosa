@@ -91,7 +91,6 @@ export function BrowserArtifactUpload({
             ))}
           </TextField>
           <Button
-            variant="outlined"
             startIcon={<UploadFileIcon />}
             disabled={disabled || pending || !artifactId}
             onClick={() => onUpload(artifactId)}

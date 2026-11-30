@@ -36,7 +36,7 @@ const STATUS_FILTERS: Array<{
   { value: "running", label: "Running" },
   { value: "preparing", label: "Preparing" },
   { value: "waiting", label: "Waiting" },
-  { value: "needs_decision", label: "Needs Decision" },
+  { value: "needs_decision", label: "Needs your review" },
   { value: "blocked", label: "Blocked" },
   { value: "stalled", label: "Stalled" },
   { value: "interrupted", label: "Interrupted" },

@@ -195,7 +195,7 @@ export function RuntimeElicitationActions({
           >
             Connect {provider}
           </Button>
-          <Button size="small" variant="outlined" disabled={pending} onClick={() => void onRespond({ optionId: "accept" })}>
+          <Button size="small" disabled={pending} onClick={() => void onRespond({ optionId: "accept" })}>
             I&apos;ve Connected
           </Button>
           <Button size="small" color="inherit" disabled={pending} onClick={() => void onRespond({ optionId: "decline" })}>
@@ -298,7 +298,7 @@ export function RuntimeElicitationActions({
               ? "Allow Once"
               : "Submit"}
         </Button>
-        {allowForRun ? <Button size="small" variant="outlined" disabled={pending} onClick={() => void onRespond({ optionId: "allow_run" })}>Allow For This Run</Button> : null}
+        {allowForRun ? <Button size="small" disabled={pending} onClick={() => void onRespond({ optionId: "allow_run" })}>Allow For This Run</Button> : null}
         <Button size="small" color="inherit" disabled={pending} onClick={() => void onRespond({ optionId: "decline" })}>Not Now</Button>
         <Button size="small" color="inherit" disabled={pending} onClick={() => setOtherOpen(true)}>Other</Button>
       </Stack>

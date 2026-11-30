@@ -35,7 +35,7 @@ const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
 client.setQueryData(queryKeys.workspacePreferences.all,await api.getWorkspacePreferences());
 const context=await(await fetch('/fixture-context')).json();
 document.body.innerHTML='<div id="root"></div>';
-const observer=new MutationObserver(()=>{const node=document.querySelector('[aria-label="Streaming reply"]');if(node?.textContent&&!receipts.some(x=>x.stage==='ui_text'))receipts.push({stage:'ui_text',at:performance.now(),text:node.textContent});});
+const observer=new MutationObserver(()=>{const node=document.querySelector('[aria-label="Streaming Reply"]');if(node?.textContent&&!receipts.some(x=>x.stage==='ui_text'))receipts.push({stage:'ui_text',at:performance.now(),text:node.textContent});});
 observer.observe(document.body,{subtree:true,childList:true,characterData:true});
 const app=createRoot(document.getElementById('root')!);
 app.render(<ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation open {...context} standalone={standalone} onClose={()=>app.unmount()}/></QueryClientProvider></ThemeProvider>);

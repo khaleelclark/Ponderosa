@@ -1,6 +1,7 @@
 import '../shared/web-typescript-loader.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { androidTrackRecognitionUnqualified } from '../../apps/web/src/components/speech/browserSpeech.ts';
 import { VoicePhraseBuffer, voiceTimingText } from '../../apps/web/src/components/speech/voiceReplyStream.ts';
 const reply=(text,sequence=1,patch={})=>({messageId:'m',agentId:'a',runId:'r',fence:1,streamId:'s',itemId:'i',providerTurnId:'p',sequence,text,state:'streaming',...patch});
 test('stable sentence chunks order, dedupe and reconnect snapshot repair without repeated speech',()=>{
@@ -53,4 +54,46 @@ test('short terminal sentence flushes after stability delay without needing anot
  for(const text of ['Dr.','Mr.','Prof.','An unfinished phrase']){
   const a=new VoicePhraseBuffer();a.accept(reply(text),0);assert.deepEqual(a.flush(900),[]);
  }
+});
+
+test('plain opening plays before unresolved Markdown and the canonical tail is spoken once',()=>{
+ for(const opening of ['**Details','[Details](', '`snippet', '```js\nsecret()', '~~~js\nsecret()', 'https://example.com/partial']){
+  const buffer=new VoicePhraseBuffer();
+  assert.deepEqual(buffer.accept(reply('Ready now. '+opening)),['Ready now.']);
+  assert.deepEqual(buffer.accept(reply('Ready now. '+opening,2)),[]);
+  buffer.started();
+ }
+ const buffer=new VoicePhraseBuffer();
+ assert.deepEqual(buffer.accept(reply('Ready now. **Details')),['Ready now.']);
+ buffer.started();
+ assert.deepEqual(buffer.finish('Ready now. **Details** and [a link](https://example.com)\n```js\nsecret()\n```\nA final tail'),['Details and a link A final tail']);
+ assert.deepEqual(buffer.accept(reply('Ready now. **Details**',2)),[]);
+});
+
+test('timing keeps capture, submission and provider stages on their recording clocks',()=>{
+ const text=voiceTimingText({captureRequested:100,recognitionReady:900,permissionMs:600,
+  speechEnded:1200,transcriptFinal:1300,acceptedObserved:1450,firstReceived:3200,firstAudio:3250,
+  acceptedAt:'2026-11-29T00:00:00.000Z',submittedAt:'2026-11-29T00:00:00.500Z',
+  firstTextAt:'2026-11-29T00:00:02.000Z'});
+ for(const expected of ['recognition ready 800 ms','permission window 600 ms','final transcript 100 ms',
+  'observed acceptance 150 ms','prompt submission 500 ms','first eligible answer text 2000 ms',
+  'first reply text receipt → browser audio start 50 ms','actual audible onset unavailable']){
+  assert.ok(text.includes(expected),expected);
+ }
+});
+test('steering timing reports the exact message rather than the original Run start',()=>{
+ const text=voiceTimingText({acceptedAt:'2026-11-29T00:00:05.000Z',runStartedAt:'2026-11-29T00:00:01.000Z',
+  steeringSubmittedAt:'2026-11-29T00:00:05.050Z',steeringAcknowledgedAt:'2026-11-29T00:00:05.200Z',
+  firstTextAt:'2026-11-29T00:00:05.500Z',firstSentenceAt:'2026-11-29T00:00:05.650Z',
+  firstSentencePublishedAt:'2026-11-29T00:00:05.650Z',firstSentenceReceived:800,firstSpeakable:810,
+  authorizationWait:5,firstAudio:840,acknowledgementReceived:700,acknowledgementAudio:720});
+ for (const label of ['steering submission 50 ms','acknowledgement 150 ms','speakable sentence 150 ms','published snapshot 0 ms',
+  'phrase ready 10 ms','authorization wait 5 ms','browser speech start 30 ms','Acknowledgement receipt → browser speech start 20 ms']){
+  assert.ok(text.includes(label),label);
+ }
+ assert.doesNotMatch(text,/acceptance → prompt submission|Acceptance → Run start/);
+});
+test('Android Chrome and PWA user agents take the same conservative track policy',()=>{
+ assert.equal(androidTrackRecognitionUnqualified('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/155.0.0.0'),true);
+ assert.equal(androidTrackRecognitionUnqualified('Mozilla/5.0 (X11; Linux x86_64) Chrome/155.0.0.0'),false);
 });

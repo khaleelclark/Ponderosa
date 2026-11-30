@@ -20,7 +20,7 @@ export function voiceReply(
   if (!executionId) return undefined;
   // Steering can share a Run with previous calls. Only the exact obligation
   // receipt can select its answer; never reuse another answer from that Run.
-  if (receipt.injectionKind === "steer" && !canonicalReplyEventId) return undefined;
+  if ((receipt.injectionKind === "steer" || receipt.state === "recovered") && !canonicalReplyEventId) return undefined;
   const replies = messages.filter(message =>
     (!canonicalReplyEventId || message.communicationEventId === canonicalReplyEventId || message.id === canonicalReplyEventId) && message.conversationId === sent.conversationId &&
     message.role === "assistant" && message.communicationIntent === "user_dm" &&

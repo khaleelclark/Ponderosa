@@ -194,7 +194,7 @@ function GroupedActivityRow({
     sx={{ pr: 0.5, borderBottom: 1, borderColor: "divider", "&:last-child": { borderBottom: 0 } }}
   >
     <Stack direction="row" spacing={0.75} sx={{ py: 0.35, alignItems: "center", minWidth: 0 }}>
-      <Button
+      <Button variant="text"
         color="inherit"
         startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
         aria-expanded={expanded}
@@ -326,7 +326,7 @@ export function ActionGroupRow({
       spacing={1}
       sx={{ py: 0.7, alignItems: "center", borderBottom: 1, borderColor: "divider" }}
     >
-      <Button
+      <Button variant="text"
         color="inherit"
         startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
         aria-expanded={expanded}
@@ -370,7 +370,7 @@ function CollapsibleCode({ value, maxLines }: { value: string; maxLines: number 
         maskImage: "linear-gradient(to bottom, black calc(100% - 2em), transparent)",
       } : {}),
     }}>{value}</Box>
-    {collapsible ? <Button
+    {collapsible ? <Button variant="text"
       size="small"
       color="inherit"
       startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -393,7 +393,7 @@ function ThinkingText({ text }: { text: string }): JSX.Element {
         maskImage: "linear-gradient(to bottom, black calc(100% - 2.5em), transparent)",
       } : {}),
     }}>{text}</Typography>
-    {collapsible ? <Button size="small" color="inherit" onClick={() => setExpanded((value) => !value)}>
+    {collapsible ? <Button variant="text" size="small" color="inherit" onClick={() => setExpanded((value) => !value)}>
       {expanded ? "Show Less" : "Show More"}
     </Button> : null}
   </Box>;
@@ -411,7 +411,7 @@ export function ThinkingRow({
     if (focusId === entry.id) setExpanded(true);
   }, [entry.id, focusId]);
   return <Row entry={entry} focusId={focusId} stream="runOutput">
-    <Button
+    <Button variant="text"
       color="inherit"
       startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
       aria-expanded={expanded}

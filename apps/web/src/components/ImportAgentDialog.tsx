@@ -481,14 +481,14 @@ export function ImportAgentForm({
               Give prompt to Agent → paste or upload resulting JSON
             </Typography>
           </Stack>
-          <Button size="small" variant="outlined" startIcon={<ContentCopyOutlinedIcon />} onClick={() => void copyExternalPrompt()} sx={{ flexShrink: 0 }}>
+          <Button size="small" startIcon={<ContentCopyOutlinedIcon />} onClick={() => void copyExternalPrompt()} sx={{ flexShrink: 0 }}>
             Copy Conversion Prompt
           </Button>
         </Stack>
       </Paper>
       <Typography variant="body2" color="text.secondary">Agent and organization packages: up to {AGENT_PACKAGE_LIMIT_LABEL}, with up to {AGENT_PACKAGE_ARTIFACT_LIMIT_LABEL} embedded artifacts · large imports: choose file</Typography>
       <Stack direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ alignItems: { sm: "center" } }}>
-        <Button component="label" variant="outlined" startIcon={<UploadFileOutlinedIcon />}>
+        <Button component="label" startIcon={<UploadFileOutlinedIcon />}>
           Choose JSON File
           <input hidden type="file" accept="application/json,.json" onChange={(event) => {
             const file = event.target.files?.[0];
@@ -513,7 +513,7 @@ export function ImportAgentForm({
               {inspecting ? inspectionPhase ?? "Inspecting" : packagePreview ? "Ready to import" : error ? "Could not inspect" : "Selected"}
             </Typography>
           </Stack>
-          <Button size="small" color="inherit" onClick={clearPackageDraft}>Remove</Button>
+          <Button size="small" color="error" onClick={clearPackageDraft}>Remove</Button>
         </Paper> : <>
           <Typography variant="body2" color="text.secondary">{fileName ?? "No file selected"}</Typography>
           {fileName && !jsonText ? <Button size="small" color="inherit" onClick={clearPackageDraft}>Clear</Button> : null}

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AgentStore, CoordinationV3Store, BranchStore, CapabilityPolicyStore } from '@ponderosa/agents';
+import { AgentStore, CoordinationV3Store, BranchStore, CapabilityPolicyStore, exportBranchPackage, importBranchPackage } from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
 import {captureBranchHostCut} from '../../packages/agents/dist/branch-host-cut.js';
@@ -44,6 +44,23 @@ test('duplicate intake pins accepted version and restart never creates another R
  f.reopen();f.branches.advance();
  assert.equal(f.branches.detail(e.id).attempts[0].requestId,request);
  assert.equal(f.store.sqlite.prepare('SELECT count(*) n FROM coordination_requests WHERE id=?').get(request).n,1);
+});
+test('a canceled run can start a fresh execution with edited input and the reviewed version',t=>{
+ const f=fixture(t),original=f.branches.accept(f.branch.id,'original','original input');
+ f.branches.cancel(original.id);
+ const published=f.branches.deploy({...f.deployment,branchId:f.branch.id,expectedVersionId:f.branch.versionId,
+  idempotencyKey:'new-version',definition:{...f.deployment.definition,name:'New version'}});
+ assert.throws(()=>f.branches.accept(f.branch.id,'rerun','edited input',undefined,original.versionId),/version changed/);
+ const rerun=f.branches.accept(f.branch.id,'rerun','edited input',undefined,published.versionId);
+ assert.notEqual(rerun.id,original.id);
+ assert.equal(rerun.versionId,published.versionId);
+ assert.equal(rerun.input,'edited input');
+ f.branches.deploy({...f.deployment,branchId:f.branch.id,expectedVersionId:published.versionId,
+  idempotencyKey:'another-version',definition:{...f.deployment.definition,name:'Another version'}});
+ assert.equal(f.branches.accept(f.branch.id,'rerun','edited input',undefined,published.versionId).id,rerun.id);
+ assert.throws(()=>f.branches.accept(f.branch.id,'rerun','edited input',undefined,original.versionId),/idempotency/);
+ assert.equal(f.branches.execution(original.id).state,'canceled');
+ assert.equal(f.branches.execution(original.id).input,'original input');
 });
 test('Branch directory status reports availability, automatic intake, and active work',t=>{
  const f=fixture(t);
@@ -333,6 +350,77 @@ test("legacy persistent-Agent steps keep their original steer-or-run policy",t=>
  assert.equal(activation.dispatch_policy,"steer_or_run");assert.equal(JSON.parse(activation.payload_json).dispatch,undefined);
 });
 
+for (const jobHandling of [undefined, 'queue']) test(`persistent Agent work with ${jobHandling ?? 'implicit handling'} returns its exact Request result through the server`, {timeout:30000}, async t=>{
+ let store;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Workflow work'),agent=await f.createIdleAgent(chat,'Specialist');
+  let session=await f.hold(agent.id);
+  const originalRun=(await f.detail(agent.id)).runs[0].id;
+  const coordination=new CoordinationV3Store(store.sqlite),branches=new BranchStore(store.sqlite,coordination);
+  const step={id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'expert'},instructions:'Review the supplied document',
+   ...(jobHandling ? {jobHandling} : {})};
+  const definition={schema:'ponderosa.branch.v1',name:'Document review',trigger:{kind:'manual'},entry:'work',
+   steps:[step],controls:[],edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
+  const branch=branches.deploy({chatId:chat.id,idempotencyKey:'publish',definition,bindings:{agents:{expert:agent.id},directories:{}}});
+  const job=branches.accept(branch.id,'review','Document A');
+  const requestId=await until(()=>branches.detail(job.id)?.attempts[0]?.requestId,'workflow Request');
+  assert.deepEqual(branches.detail(job.id).sealedResults,[]);
+  let runId=originalRun, resultArgs={requestId,text:'Exact workflow result'};
+  if(jobHandling==='queue'){
+   assert.equal(coordination.requestDelivery(requestId).deliveryState,'queued_behind_active_run');
+   assert.deepEqual(coordination.requestIdsAttachedToRun(originalRun,agent.id),[]);
+   assert.notEqual((await f.tool(session,'ponderosa_update_request',resultArgs)).status,200);
+   assert.equal(f.steers.length,0);
+   assert.equal(f.turns.length,1);
+   f.plans.set(agent.id,[{hold:true}]);
+   f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Original task completed'}));
+   session.finish();
+   const next=await until(()=>f.turns[1],'separate provider turn');
+   const runs=(await f.detail(agent.id)).runs;
+   runId=runs.find(run=>run.id!==originalRun)?.id;
+   assert.ok(runId);
+   assert.equal(runs.find(run=>run.id===originalRun)?.status,'completed');
+   assert.equal(f.steers.length,0);
+   session=f.sessions.get(agent.id);
+   assert.ok(next.input.prompt.includes(requestId));
+   assert.match(next.input.prompt,/Review the supplied document/);
+   assert.match(next.input.prompt,/Document A/);
+  }else{
+   const steer=await until(()=>f.steers[0],'workflow Request steered to the active provider');
+   assert.equal(steer.agentId,agent.id);
+   assert.ok(steer.input.prompt.includes(requestId));
+   assert.match(steer.input.prompt,/Review the supplied document/);
+   assert.match(steer.input.prompt,/Document A/);
+   assert.equal(f.turns.length,1);
+   assert.equal(f.sessions.get(agent.id),session);
+   assert.deepEqual((await f.detail(agent.id)).runs.map(run=>run.id),[originalRun]);
+   resultArgs={...resultArgs,steeringInjectionId:steer.input.clientMessageId};
+  }
+  const acknowledged=store.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections injection,json_each(injection.activation_ids_json) member
+   JOIN activation_sources source ON source.activation_id=member.value AND source.source_kind='request'
+   WHERE injection.run_id=? AND injection.state='acknowledged' AND source.source_id=?`);
+  await until(()=>acknowledged.get(runId,requestId),'exact workflow Request acknowledged');
+  assert.deepEqual(coordination.requestIdsAttachedToRun(runId,agent.id),[requestId]);
+  assert.equal(coordination.getRequest(requestId).state,'open','delivery alone does not complete tracked work');
+  f.ok(await f.tool(session,'ponderosa_update_request',resultArgs));
+  await until(()=>branches.execution(job.id).state==='completed','workflow consumes its Request result');
+  assert.equal(coordination.getRequest(requestId).state,'completed');
+  assert.equal(branches.execution(job.id).output,'Exact workflow result');
+  assert.deepEqual(branches.detail(job.id).sealedResults.map(seal=>seal.result),[{failed:false,output:'Exact workflow result'}]);
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
+});
+
+test('workflow package import preserves implicit and explicit persistent Agent job handling',t=>{
+ const f=fixture(t),base=f.deployment.definition;
+ const original={...base.steps[0],target:{kind:'persistent_agent',ref:'reviewer'}};
+ for(const jobHandling of [undefined,'queue','steer','copy']){
+  const step=jobHandling ? {...original,jobHandling} : original;
+  const portable=exportBranchPackage({...base,steps:[step],edges:[]});
+  const restored=importBranchPackage(JSON.parse(JSON.stringify(portable))).definition;
+  assert.deepEqual(restored.steps,[step]);
+ }
+});
+
 test("job handling validates persistent-Agent scope",t=>{
  const f=fixture(t),base=f.deployment.definition,step={id:"agent",kind:"agent",target:{kind:"persistent_agent",ref:"reviewer"},instructions:"Work"};
  for(const [target,jobHandling] of [[{kind:"persistent_agent",ref:"reviewer"},"wrong"],[{kind:"persistent_agent",ref:"reviewer"},["queue"]],[{kind:"persistent_agent",ref:"reviewer"},{}],[{kind:"persistent_organization",ref:"reviewer"},"queue"]]){
@@ -359,7 +447,9 @@ test('workflow guidance steers a busy Run and records delivery without inventing
  const attempt=f.branches.detail(job.id).attempts[0];assert.equal(attempt.requestId,undefined);
  const lease=f.coordination.leaseNextSteering({workerId:'steer'});assert.ok(lease);f.coordination.preparePromptInjection({...lease,prompt:'Change priority: detail'});
  f.branches.advance();assert.equal(f.branches.execution(job.id).state,'waiting');
- f.coordination.markPromptSubmitted(lease);f.coordination.acknowledgePromptInjection(lease);for(let i=0;i<3;i++)f.branches.advance();
+ f.coordination.markPromptSubmitted(lease);
+ f.branches.advance();assert.equal(f.branches.execution(job.id).state,'waiting','submission alone does not confirm delivery');
+ f.coordination.acknowledgePromptInjection(lease);for(let i=0;i<3;i++)f.branches.advance();
  const result=f.branches.execution(job.id);assert.equal(result.state,'completed');assert.equal(result.output,undefined);
  assert.equal(f.store.sqlite.prepare("SELECT count(*) n FROM branch_checkpoints WHERE execution_id=? AND kind='guidance_delivered'").get(job.id).n,1);
  assert.equal(f.store.sqlite.prepare("SELECT count(*) n FROM coordination_requests WHERE id=?").get(`branch:${attempt.id}`).n,0);
@@ -401,6 +491,9 @@ test('guidance cannot supply imagined Agent output or state to downstream work',
  const literal={...base,name:'Literal guidance',steps:[step,script],edges:[{id:'next-edge',from:'agent',to:'next',on:'success',input:{kind:'literal',text:'Independent input'}}]};
  assert.ok(f.branches.deploy({...f.deployment,idempotencyKey:'literal-guidance',definition:literal}));
  assert.throws(()=>f.branches.deploy({...f.deployment,idempotencyKey:'bad-guidance-communication',definition:{...base,steps:[{...step,requireUserCommunication:true}],edges:[]}}),/cannot supply/);
+ const state={notes:{initial:[],reducer:'append'}};
+ assert.throws(()=>f.branches.deploy({...f.deployment,idempotencyKey:'bad-guidance-writes',
+  definition:{...base,state,steps:[{...step,stateWrites:['notes']}],edges:[]}}),/cannot supply a separate Agent result or state update/);
 });
 
 test('guidance cancellation after submission marking is fenced at final provider write',t=>{

@@ -40,14 +40,14 @@ export const AGENT_DETAIL_TABS: Array<{
   label: string;
   icon: JSX.Element;
 }> = [
-  { value: "chat", label: "Chat", icon: <ChatBubbleOutlineIcon /> },
-  { value: "subagents", label: "Subagents", icon: <AccountTreeOutlinedIcon /> },
+  { value: "chat", label: "Chat", icon: <ChatBubbleOutlineIcon fontSize="small" /> },
+  { value: "subagents", label: "Subagents", icon: <AccountTreeOutlinedIcon fontSize="small" /> },
   {
     value: "artifacts",
     label: "Files & Results",
-    icon: <Inventory2OutlinedIcon />,
+    icon: <Inventory2OutlinedIcon fontSize="small" />,
   },
-  { value: "settings", label: "Settings", icon: <SettingsOutlinedIcon /> },
+  { value: "settings", label: "Settings", icon: <SettingsOutlinedIcon fontSize="small" /> },
 ];
 
 function AgentRunState({
@@ -114,11 +114,12 @@ function AgentRunState({
     <Typography component="span" variant="caption" noWrap>{presentation.label}</Typography>
     <Box component="span" aria-hidden="true" sx={{width:7,height:7,flex:'0 0 7px',borderRadius:'50%',bgcolor:theme=>semanticStatusColorToken(presentation.status,theme.palette.mode)}}/>
   </Box></Tooltip>;
+  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision";
   if (mobile && !paused) return <>
     <Tooltip title={accessibleDetail}><IconButton size="small" aria-label={accessibleDetail}
-      onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: visibleMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: visibleMobileLabel ? 1 : "50%" }}>
+      onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: showMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: showMobileLabel ? 1 : "50%" }}>
       <Box component="span" sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: theme => semanticStatusColorToken(presentation.status, theme.palette.mode) }} />
-      {visibleMobileLabel && <Typography component="span" variant="caption" noWrap>{visibleLabel}</Typography>}
+      {showMobileLabel && <Typography component="span" variant="caption" noWrap>{presentation.label}</Typography>}
     </IconButton></Tooltip>
     <Popover open={Boolean(detailAnchor)} anchorEl={detailAnchor} onClose={() => setDetailAnchor(null)}
       anchorOrigin={{ vertical: "bottom", horizontal: "right" }} transformOrigin={{ vertical: "top", horizontal: "right" }}>
@@ -130,7 +131,8 @@ function AgentRunState({
       <SemanticStatus
         status={presentation.status}
         label={visibleLabel}
-        detail={`${presentation.accessibleLabel}${elapsed ? `; ${elapsed}` : ""}; ${connectionState.toLocaleLowerCase()}. ${details}`}
+        accessibleLabel={presentation.accessibleLabel}
+        detail={accessibleDetail}
       />
 
     </Stack>
@@ -207,10 +209,11 @@ export function AgentDetailHeader({
   // Pause/Resume and Stop live only in the composer's Run Controls menu.
   if(standalone)return <><Stack direction="row" spacing={1} sx={{alignItems:'center',px:1,minWidth:0,flexWrap:'wrap',...(conversationChrome?.statusHost&&tab==='chat'?{height:0,minHeight:0,overflow:'hidden'}:{})}}>
     {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
-    {tab!=='chat'&&<Button onClick={()=>onTabChange('chat')}>Back To Chat</Button>}
+    {tab!=='chat'&&<Button color="inherit" variant="text" onClick={()=>onTabChange('chat')}>Back To Chat</Button>}
   </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
   return (
     <TabbedWorkspaceFrame
+      collapsedIconTabs
       compactMobile
       actionsInMobileTabs
       icon={<SmartToyOutlinedIcon />}
@@ -220,7 +223,7 @@ export function AgentDetailHeader({
           direction="row"
           spacing={0.5}
           useFlexGap
-          sx={{ alignItems: "center", minWidth: 0, overflow: "hidden" }}
+          sx={{ alignItems: "center", minWidth: 0 }}
         >
           <AgentHeaderRelationships
             projectLabel={projectLabel}
@@ -237,7 +240,7 @@ export function AgentDetailHeader({
               >
                 ·
               </Typography>
-              <Typography variant="caption" color="text.secondary" noWrap>
+              <Typography variant="caption" color="text.secondary" noWrap sx={{ minWidth: 0 }}>
                 {lineageLabel}{" "}
                 {lineageAgent ? (
                   <Link

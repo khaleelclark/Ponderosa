@@ -68,7 +68,7 @@ import {
   orderedAgentOrganization,
   type AgentStatus,
 } from "../agents";
-import { SemanticStatus } from "./SemanticStatus";
+import { SemanticStatus, SemanticStatusCircle, semanticStatusColorToken } from "./SemanticStatus";
 import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   agentHasCollapsedAncestor,
@@ -645,7 +645,6 @@ export function AgentsTab({
       </Button>
       <Button
         color="error"
-        variant="outlined"
         size="small"
         disabled={selectedAgentIds.size === 0}
         onClick={beginSelectedDeletion}
@@ -670,7 +669,6 @@ export function AgentsTab({
       {!selectionMode && selectionAllowed && agents.length > 0 ? (
         <Button
           size="small"
-          variant="outlined"
           color="inherit"
           onClick={() => setSelectionMode(true)}
         >
@@ -691,7 +689,6 @@ export function AgentsTab({
         <Button
           size="small"
           color="error"
-          variant="outlined"
           disabled={stoppingAll}
           onClick={() => void stopAll()}
         >
@@ -732,7 +729,7 @@ export function AgentsTab({
           reorderHint={
             organizationView === "flat" && Boolean(onReorder)
           }
-          compactControls={<Button color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent Filters And View" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
+          compactControls={<Button variant="text" color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent Filters And View" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
         >
           {toolbarControls}
               <Stack
@@ -1000,6 +997,8 @@ export function AgentsTab({
                 phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
                 agentNameForId: agentId => agentNamesById.get(agentId),
               });
+              const projectName = projectByAgentId?.get(agent.id)?.label;
+              const compact = "@container agent-row (max-width: 52rem)";
               const profile = agentRoleProfile(agent);
               const organizationParent = resolveAgentRelationshipParent(
                 agent,
@@ -1037,6 +1036,8 @@ export function AgentsTab({
                         : 0,
                     pl: organizationView === "hierarchy" && depth ? 0.75 : 0,
                     opacity: contextOnly ? 0.62 : 1,
+                    containerType: "inline-size",
+                    containerName: "agent-row",
                     "& > .MuiPaper-root": {
                       borderLeftWidth:
                         organizationView === "hierarchy" && depth ? 3 : 1,
@@ -1062,6 +1063,7 @@ export function AgentsTab({
                     label={agentNamesById.get(agent.id) ?? agent.title}
                     description={
                       <>
+                        {projectName && <Box component="span" sx={{ display: "none", [compact]: { display: "inline" } }}>{projectName} · </Box>}
                         {ownerConversationByAgentId ? `Chat: ${conversationName(agent)} · ` : null}
                         {orphaned
                           ? organizationDataComplete
@@ -1126,13 +1128,8 @@ export function AgentsTab({
                       <Stack
                         direction="row"
                         spacing={1.25}
-                        sx={{ alignItems: "center", minWidth: 0 }}
+                        sx={{ alignItems: "center", minWidth: 0, pr: 1, [compact]: { display: "none" } }}
                       >
-                        <SemanticStatus
-                          status={statusPresentation.status}
-                          label={statusPresentation.label}
-                          detail={`${statusPresentation.accessibleLabel}. ${statusPresentation.detail}`}
-                        />
                         <Typography
                           variant="caption"
                           color="text.secondary"
@@ -1142,8 +1139,7 @@ export function AgentsTab({
                             width: 150,
                           }}
                         >
-                          {projectByAgentId?.get(agent.id)?.label ??
-                            conversationName(agent)}
+                          {projectName ?? conversationName(agent)}
                         </Typography>
                         <Typography
                           variant="caption"
@@ -1161,6 +1157,19 @@ export function AgentsTab({
                           hideBelow="lg"
                         />
                       </Stack>
+                    }
+                    controls={
+                      <Tooltip title={statusPresentation.detail} describeChild>
+                        <Box component="span" role="img" tabIndex={0} aria-label={statusPresentation.accessibleLabel}
+                          sx={{ display: "inline-flex", alignItems: "center", mx: .75, minHeight: 24, color: theme => semanticStatusColorToken(statusPresentation.status, theme.palette.mode) }}>
+                          {statusPresentation.status !== "needs_decision" && <Box component="span" sx={{ display: "none", [compact]: { display: "inline-flex" } }}>
+                            <SemanticStatusCircle />
+                          </Box>}
+                          <Box component="span" aria-hidden="true" sx={{ display: "inline-flex", ...(statusPresentation.status === "needs_decision" ? {} : { [compact]: { display: "none" } }) }}>
+                            <SemanticStatus status={statusPresentation.status} label={statusPresentation.label} />
+                          </Box>
+                        </Box>
+                      </Tooltip>
                     }
                     starAction={
                       !selectionMode && onToggleStar ? (

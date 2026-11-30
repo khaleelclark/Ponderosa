@@ -22,7 +22,7 @@ export function AssistantSettings():JSX.Element {
  const name=status.data?.app?.title??'Assistant';
  return <Stack spacing={1}>
   <FormControlLabel label={status.data?.enabled?`${name} Enabled`:`${name} Disabled`} control={<Switch checked={status.data?.enabled??false} disabled={busy||status.isPending||status.isError} onChange={(_,value)=>void change(value)}/>}/>
-  <Button href="/assistant" sx={{alignSelf:'start'}}>Open {name}</Button>
+  <Button color="inherit" variant="text" href="/assistant" sx={{alignSelf:'start'}}>Open {name}</Button>
   {(error||status.isError)&&<Alert severity="error" action={status.isError?<Button onClick={()=>void status.refetch()}>Retry</Button>:undefined}>{error||status.error?.message}</Alert>}
  </Stack>;
 }

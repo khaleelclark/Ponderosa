@@ -23,6 +23,27 @@ function forkGraph(mode='all',remainder='finish') {
 }
 function runTwo(f) {f.branches.advance();return [f.branches.claimScript('worker'),f.branches.claimScript('worker')]}
 
+test('condition route labels are normalized and retained in the published definition',t=>{
+ const condition={id:'choose',kind:'condition',predicate:{source:'input',equals:'input'},otherwise:'b',
+  matchLabel:'  Source-only receipt  ',otherwiseLabel:'Full audit'};
+ const f=fixture(t,{entry:'choose',steps:[script('a'),script('b')],controls:[condition],
+  edges:[edge('matched','choose','a','selected'),edge('fallback','choose','b','failure')]},{accept:false});
+ f.reopen();
+ const read=versionId=>f.branches.version(f.branch.id,versionId).definition;
+ const first=read(f.branch.versionId);
+ assert.deepEqual(first.controls,[{...condition,matchLabel:'Source-only receipt'}]);
+ const publish=otherwiseLabel=>f.branches.deploy({branchId:f.branch.id,chatId:f.chat.id,expectedVersionId:f.branch.versionId,
+  idempotencyKey:'edit-label',definition:{...first,controls:[{...first.controls[0],otherwiseLabel}]},
+  bindings:{agents:{worker:f.agent.id},directories:{root:f.dir}}});
+ assert.throws(()=>publish(42),/Branch text must be a string/);
+ const {versionId}=publish('   ');
+ f.reopen();
+ const saved=read(versionId);
+ assert.equal(saved.controls[0].matchLabel,'Source-only receipt');
+ assert.ok(!Object.hasOwn(saved.controls[0],'otherwiseLabel'));
+ assert.deepEqual(saved.edges,first.edges);
+});
+
 function wideForkGraph(count,{condition=false}={}) {
  const steps=Array.from({length:count},(_,i)=>script(`s${i}`));
  const armIds=steps.map((_,i)=>`arm${i}`);
@@ -192,17 +213,22 @@ test('gate rejection with no rejection route is skipped and canceled gates canno
  const gate=f.branches.detail(f.execution.id).gates[0];f.branches.resolveGate(gate.id,{commandKey:'reject',expectedRevision:0,decision:'reject'});
  assert.equal(f.branches.execution(f.execution.id).state,'skipped');
  assert.equal(f.branches.execution(f.execution.id).output,'Approval rejected at a.');
+ assert.equal(f.branches.detail(f.execution.id).executionOutputDisplay,'Approval rejected.');
  const next=f.branches.accept(f.branch.id,'second','input');f.branches.advance();const second=f.branches.detail(next.id).gates[0];
  f.branches.cancel(next.id);assert.throws(()=>f.branches.resolveGate(second.id,{commandKey:'approve',expectedRevision:0,decision:'approve'}),/conflict/);
 });
 
 test('routed gate rejection preserves proposed text for its rejection path',async t=>{
- const f=fixture(t,{steps:[{id:'a',kind:'human_gate',prompt:'Review',editable:false},script('b')],edges:[edge('rejected','a','b','rejected')]});
- f.branches.advance();const gate=f.branches.detail(f.execution.id).gates[0];
- f.branches.resolveGate(gate.id,{commandKey:'reject-route',expectedRevision:gate.revision,decision:'reject'});await f.branches.unitSaver.drain();f.branches.advance();f.branches.advance();
- const lease=f.branches.claimScript('worker');assert.equal(lease.input,'input');
+ const f=fixture(t,{steps:[{id:'a',kind:'human_gate',prompt:'Review',editable:false},script('b')],edges:[edge('rejected','a','b','rejected')]},{accept:false});
+ const proposal='Approval rejected at a.',execution=f.branches.accept(f.branch.id,'event',proposal);
+ f.branches.advance();const gate=f.branches.detail(execution.id).gates[0];
+ const rejected=f.branches.resolveGate(gate.id,{commandKey:'reject-route',expectedRevision:gate.revision,decision:'reject'});
+ assert.equal(rejected.steps[0].result.output,proposal);
+ assert.equal(rejected.steps[0].resultOutputDisplay,undefined);
+ await f.branches.unitSaver.drain();f.branches.advance();f.branches.advance();
+ const lease=f.branches.claimScript('worker');assert.equal(lease.input,proposal);
  f.branches.settleScript(lease,{failed:false,output:'Handled rejection'});f.branches.advance();
- assert.equal(f.branches.execution(f.execution.id).output,'Handled rejection');
+ assert.equal(f.branches.execution(execution.id).output,'Handled rejection');
 });
 
 test('bounded retry preserves failed attempts and does not run before its durable due time',t=>{

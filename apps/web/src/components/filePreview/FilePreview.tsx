@@ -87,7 +87,7 @@ export function FilePreview(props: FilePreviewProps): JSX.Element {
   const capability = previewCapability(props);
   const errorMessage = props.error instanceof Error ? props.error.message : typeof props.error === "string" ? props.error : undefined;
   const actions = <>
-    {props.previewUrl ? <Button component="a" href={props.previewUrl} target="_blank" rel="noreferrer" size="small" startIcon={<OpenInNewOutlinedIcon />}>Open</Button> : null}
+    {props.previewUrl ? <Button color="inherit" variant="text" component="a" href={props.previewUrl} target="_blank" rel="noreferrer" size="small" startIcon={<OpenInNewOutlinedIcon />}>Open</Button> : null}
     {props.downloadUrl ? <Button component="a" href={props.downloadUrl} download size="small" startIcon={<DownloadOutlinedIcon />}>Download</Button> : null}
   </>;
 

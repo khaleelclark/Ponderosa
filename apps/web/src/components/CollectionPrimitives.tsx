@@ -109,7 +109,7 @@ export function CollectionProgressiveFooter({
   const nextCount = Math.min(batchSize, remaining);
   return (
     <Box sx={{ display: "flex", justifyContent: "center", py: 1 }}>
-      <Button size="small" color="inherit" onClick={onShowMore}>
+      <Button variant="text" size="small" color="inherit" onClick={onShowMore}>
         {`Show ${nextCount} More ${resourceLabel} · ${remaining} Remaining`}
       </Button>
     </Box>

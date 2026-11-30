@@ -14,7 +14,7 @@ import {createHash} from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {BranchConfiguration,BranchDefinition} from '@ponderosa/core';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
-import {branchText,branchGateResolutionOutput} from './branch-definition.js';
+import {branchText,branchGateResolutionOutput,branchApprovalRejectionOutput} from './branch-definition.js';
 import {interpolateBranchText,validateBranchConfiguration} from './branch-parameters.js';
 import type {BranchHostCut} from './branch-host-cut.js';
 import {issuedRequestFrontierSupported,issuedResourceFrontierSupported,retainedAgentResult} from './branch-issued-continuation.js';
@@ -624,7 +624,7 @@ function replayScriptCutCore(source:ScriptReplaySource,executionId:string,select
             if(!gate||!decision)return false;
             const response=JSON.parse(gate.response_json),output=branchGateResolutionOutput(node,gate.proposal_text,response,0);
             const routed=decision==='approve'||definition.edges.some(edge=>edge.from===node.id&&edge.on==='rejected');
-            if(stableJson(v.result)!==stableJson({failed:false,output:routed?output:`Approval rejected at ${node.label||node.id}.`}))return false;
+            if(stableJson(v.result)!==stableJson({failed:false,output:routed?output:branchApprovalRejectionOutput(node)}))return false;
           }
           settled=true;break;
         }

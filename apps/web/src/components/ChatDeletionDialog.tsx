@@ -36,7 +36,7 @@ export function ChatDeletionDialog({
     </DialogContent>
     <DialogActions>
       <Button onClick={onClose}>Cancel</Button>
-      <Button href={`/branches?branch=${encodeURIComponent(conversation.branchId)}&tab=settings`}>Open Workflow Settings</Button>
+      <Button color="inherit" variant="text" href={`/branches?branch=${encodeURIComponent(conversation.branchId)}&tab=settings`}>Open Workflow Settings</Button>
     </DialogActions>
   </Dialog>;
 

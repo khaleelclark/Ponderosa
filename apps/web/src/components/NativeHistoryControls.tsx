@@ -93,7 +93,7 @@ function NativeHistoryPanel({scope,agent,onOpenAgent}:{scope:string;agent:AgentD
   if(operation==='fork')setConfirm({boundary:inventory.boundary,body:{operation:'fork',idempotencyKey:createClientId('native-fork:'),boundaryHash:inventory.boundaryHash,targetAgentId:target,throughId:cut,acknowledgeHistoryCopy:true}});
  };
  return <Paper variant="outlined" sx={{p:2}}>
-  <Button onClick={()=>setOpen(true)}>Native File History & Transcript Fork</Button>
+  <Button color="inherit" variant="text" onClick={()=>setOpen(true)}>Native File History & Transcript Fork</Button>
   <Dialog open={open} onClose={()=>{if(!busy)setOpen(false);}} fullWidth maxWidth="md">
    <DialogTitle>Native File History & Transcript Fork</DialogTitle>
    <DialogContent><Stack spacing={1.5} sx={{minWidth:0}}>
@@ -131,7 +131,7 @@ function NativeHistoryPanel({scope,agent,onOpenAgent}:{scope:string;agent:AgentD
      <Typography variant="caption">Preparation uses the source boundary as it was when saved</Typography>
      <Typography variant="caption">A new human message to the target starts its scheduler Run</Typography>
      <Button onClick={()=>onOpenAgent(saved.body.operation==='fork'?saved.body.targetAgentId:'')}>Open Target Agent</Button>
-     <Button disabled={busy||readOnly||!!storageError||receipt.state!=='prepared'} onClick={()=>setConfirm('cancel')}>Cancel Unstarted Preparation</Button>
+     <Button color="error" disabled={busy||readOnly||!!storageError||receipt.state!=='prepared'} onClick={()=>setConfirm('cancel')}>Cancel Unstarted Preparation</Button>
     </>:null}
     {saved&&receipt&&terminal(receipt)?<Button disabled={busy||readOnly} onClick={()=>{try{localStorage.removeItem(key);setSaved(undefined);setReceipt(undefined);setInventory(undefined);setCheckpoint('');setCut('');setTarget('');setRewindAck(false);setForkAck(false);setNotice('Inspect current catalog for a separate operation');}catch{setStorageError('Original command could not be cleared · actions held');}}}>Start A New Review</Button>:null}
     {storageError?<Alert severity="error">{storageError}</Alert>:null}
@@ -143,7 +143,7 @@ function NativeHistoryPanel({scope,agent,onOpenAgent}:{scope:string;agent:AgentD
   <Dialog open={!!confirm} onClose={()=>{if(!busy)setConfirm(undefined);}} fullWidth maxWidth="sm">
    <DialogTitle>{confirm==='cancel'?(receipt?.state==='started'?'Release Uncertain Operation?':'Cancel Unstarted Preparation?'):confirm?.body.operation==='rewind'?'Restore Or Delete Tracked Files?':'Prepare Transcript Fork?'}</DialogTitle>
    <DialogContent><Stack spacing={1}>{confirm==='cancel'?<><Evidence label="Original Command Key" value={saved?.body.idempotencyKey}/>{receipt?.state==='started'?<Typography>Prior effects may have occurred. Release this hold only after reviewing the files and Agent activity.</Typography>:null}</>:confirm?<><Evidence label="Exact Boundary Hash" value={confirm.body.boundaryHash}/>{confirm.body.operation==='rewind'?<><Evidence label="Checkpoint / preview key" value={`${confirm.body.checkpointId} / ${confirm.body.previewKey}`}/><Typography variant="body2">Tracked files may be restored or deleted</Typography><Typography variant="caption">Conversation and external effects unchanged · independent host writers are not locked</Typography></>:confirm.body.operation==='fork'?<><Evidence label="Completed Native Boundary" value={confirm.body.throughId}/><Evidence label="Empty Target Agent" value={confirm.body.targetAgentId}/><Typography variant="body2">Prepare context at the current source boundary</Typography><Typography variant="caption">Send a separate new human message to start the target</Typography></>:null}</>:null}</Stack></DialogContent>
-   <DialogActions><Button disabled={busy} onClick={()=>setConfirm(undefined)}>Back</Button><Button disabled={busy||readOnly} onClick={()=>{if(confirm==='cancel')cancel();else if(confirm)send(confirm);}}>Confirm Native Action</Button></DialogActions>
+   <DialogActions><Button color="inherit" variant="text" disabled={busy} onClick={()=>setConfirm(undefined)}>Back</Button><Button disabled={busy||readOnly} onClick={()=>{if(confirm==='cancel')cancel();else if(confirm)send(confirm);}}>Confirm Native Action</Button></DialogActions>
   </Dialog>
  </Paper>;
 }

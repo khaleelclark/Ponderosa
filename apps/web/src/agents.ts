@@ -164,15 +164,16 @@ export function agentStatusPresentation(
   const displayStatus = agentDisplayStatus(health);
   const blocker = health && "admissionBlocker" in health ? health.admissionBlocker : undefined;
   const coarseLabel = health.reason==='context_recovery_required'?'Cannot Respond Yet'
-    : health.reason === 'waiting_on_background_tasks' && status === 'waiting' ? 'Waiting on background tasks'
     : ['context_recovery_cleanup','context_recovery_running'].includes(health.reason??'')?'Connecting':AGENT_DISPLAY_STATUS_LABELS[displayStatus];
+  const backgroundWork = health.reason === "waiting_on_background_tasks" && displayStatus === "working";
+  const accessibleLabel = `Agent Status: ${coarseLabel}${backgroundWork ? "; Background command still running" : ""}`;
   const coarse = {
     status: displayStatus,
     label: coarseLabel,
-    accessibleLabel: `Agent Status: ${coarseLabel}`,
+    accessibleLabel,
     detail: blocker && status === "blocked"
       ? `${coarseLabel}; queued for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ?? "unavailable"}.`
-      : `Agent Status: ${coarseLabel}`,
+      : accessibleLabel,
   };
   const phase = health?.phase;
   if (

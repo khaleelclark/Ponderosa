@@ -142,7 +142,7 @@ export function ComposerNotices({
               <Button size="small" disabled={mutationLocked} onClick={() => onRetryDraftContent(item.id)}>
                 Retry
               </Button>
-              <Button size="small" disabled={mutationLocked} onClick={() => onRemoveDraftContent(item.id)}>
+              <Button color="error" size="small" disabled={mutationLocked} onClick={() => onRemoveDraftContent(item.id)}>
                 Remove
               </Button>
             </Stack>
@@ -154,7 +154,7 @@ export function ComposerNotices({
           sx={{ mb: 1 }}
           action={
             <Stack direction="row" spacing={0.5}>
-              <Button size="small" disabled={restoringDraft || mutationLocked} onClick={onDiscardDraft}>
+              <Button color="error" size="small" disabled={restoringDraft || mutationLocked} onClick={onDiscardDraft}>
                 Discard
               </Button>
               <Button size="small" disabled={restoringDraft || mutationLocked} onClick={onRestoreDraft}>
@@ -454,7 +454,7 @@ export function ComposerCapabilityPicker({
             }}
           >
             {showCapabilities && <Box sx={{ p: 1, borderBottom: 1, borderColor: "divider", flexShrink: 0 }}>
-              {mobile && <Button size="small" onClick={() => { setBrowseCapabilities(false); onFilterChange(""); }}>← Back</Button>}
+              {mobile && <Button color="inherit" variant="text" size="small" onClick={() => { setBrowseCapabilities(false); onFilterChange(""); }}>← Back</Button>}
               <TextField
                 autoFocus={!mobile}
                 fullWidth

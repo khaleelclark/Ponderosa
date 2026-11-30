@@ -180,7 +180,7 @@ export function ProviderUsageCard({
             </Button>
           ) : null}
           {onClose ? (
-            <Button size="small" aria-label="Close Provider Usage" onClick={onClose}>
+            <Button color="inherit" variant="text" size="small" aria-label="Close Provider Usage" onClick={onClose}>
               <CloseIcon fontSize="small" />
             </Button>
           ) : null}

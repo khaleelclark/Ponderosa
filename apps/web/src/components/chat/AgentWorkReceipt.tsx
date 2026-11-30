@@ -144,7 +144,7 @@ export function AgentWorkReceipt({
       >
         <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
           {hasVisibleActivity ? (
-            <Button
+            <Button variant="text"
               color="inherit"
               startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
               onClick={() => setExpanded(current => !current)}

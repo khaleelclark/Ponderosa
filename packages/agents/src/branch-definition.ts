@@ -34,6 +34,10 @@ export function branchGateResolutionOutput(step:Extract<BranchDefinition['steps'
   if(response.output!==undefined){if(!step.editable)throw Error('Gate text is not editable');output=branchText(response.output);}
   return output;
 }
+/** Canonical output for a rejection with no outgoing rejection edge. */
+export function branchApprovalRejectionOutput(step:{id:string;label?:string}):string {
+  return `Approval rejected at ${step.label||step.id}.`;
+}
 function boundedInteger(value: unknown, min: number, max: number, name: string): void {
   if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) throw new Error(`${name} must be a whole number from ${min} to ${max}.`);
 }
@@ -85,9 +89,13 @@ function validateDefinition(value: unknown): BranchDefinition {
   }
   const policy = keys(d.policy, ["maxConcurrentExecutions", "maxPathInstances", "maxStepInvocations", "maxEphemeralAgents", "pauseOnSpeakerRemoval", "failure"]);
   if (policy.pauseOnSpeakerRemoval !== undefined && typeof policy.pauseOnSpeakerRemoval !== "boolean") throw new BranchValidationError("pauseOnSpeakerRemoval must be a boolean", {section:"settings",field:"pauseOnSpeakerRemoval"});
-  boundedInteger(policy.maxConcurrentExecutions, 1, 1000, "Branch concurrency");
+  const policyInteger = (field: string, max: number, label = field) => {
+    try { boundedInteger(policy[field], 1, max, label); }
+    catch (error) { throw new BranchValidationError((error as Error).message, { section: "settings", field }); }
+  };
+  policyInteger("maxConcurrentExecutions", 1000, "Branch concurrency");
   try { failurePolicy(policy.failure); } catch (error) { throw new BranchValidationError((error as Error).message, { ...(error instanceof BranchValidationError ? error.issue : {}), section: 'settings' }); }
-  for (const key of ["maxPathInstances", "maxStepInvocations", "maxEphemeralAgents"]) if (policy[key] !== undefined) boundedInteger(policy[key], 1, 100_000, key);
+  for (const key of ["maxPathInstances", "maxStepInvocations", "maxEphemeralAgents"]) if (policy[key] !== undefined) policyInteger(key, 100_000);
   if (!Array.isArray(d.steps) || !d.steps.length || d.steps.length > 100) throw new Error("Branch requires 1–100 steps");
   if (!Array.isArray(d.controls) || d.controls.length > 100) throw new Error("Invalid control nodes");
   const nodes = new Map<string, Record<string, unknown>>();
@@ -144,7 +152,14 @@ function validateDefinition(value: unknown): BranchDefinition {
     const c = record(raw);
     try {
     if (c.kind === "condition") {
-      keys(c, ["id", "label", "kind", "predicate", "otherwise"]);
+      keys(c, ["id", "label", "kind", "predicate", "otherwise", "matchLabel", "otherwiseLabel"]);
+      for (const field of ["matchLabel", "otherwiseLabel"]) {
+        if (c[field] === undefined) continue;
+        const label = branchText(c[field]).trim();
+        if (label.length > 240) throw new Error("Condition route label is too long");
+        if (label) c[field] = label;
+        else delete c[field];
+      }
       const predicate = keys(c.predicate, ["source", "equals"]);
       if (predicate.source !== "input") throw new Error("Conditions read their explicit input; use a Script to transform it");
       predicate.equals = branchText(predicate.equals); branchKey(c.otherwise);

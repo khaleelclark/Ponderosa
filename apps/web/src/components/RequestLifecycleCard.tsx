@@ -88,7 +88,7 @@ function ResultArtifact({
           </Typography>
         </Box>
         {artifact.previewUrl ? (
-          <Button
+          <Button color="inherit" variant="text"
             component="a"
             href={artifact.previewUrl}
             target="_blank"
@@ -205,7 +205,7 @@ function RequestUpdate({
         </Typography>
       ) : null}
       {textIsLong ? (
-        <Button
+        <Button color="inherit" variant="text"
           size="small"
           sx={{ mt: 0.5 }}
           aria-expanded={showFullText}

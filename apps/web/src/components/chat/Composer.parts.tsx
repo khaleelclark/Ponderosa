@@ -60,7 +60,7 @@ export function ComposerProjectDestinationAction({
           disabled={disabled}
           size="small"
           variant="text"
-          color="primary"
+          color="inherit"
           onClick={toggleNewAgent}
           aria-label={`Reply To ${replyDestination}; switch to a new Agent`}
           sx={{

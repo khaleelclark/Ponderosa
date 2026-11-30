@@ -115,7 +115,7 @@ export function HomeView({
           <Section
             title="Needs Attention"
             description="Decisions, blockers, and failures that still need you."
-            action={!attentionLoading && attentionCount ? <Button onClick={onOpenInbox}>View All</Button> : undefined}
+            action={!attentionLoading && attentionCount ? <Button color="inherit" variant="text" onClick={onOpenInbox}>View All</Button> : undefined}
           >
             {attention.length ? (
               <Box sx={homeItemsGridSx}>
@@ -180,6 +180,7 @@ export function HomeView({
                       statusLabel={presentation.label}
                       statusAccessibleLabel={presentation.accessibleLabel}
                       statusDetail={presentation.detail}
+                      statusBelow
                       onClick={() => onNavigate({ kind: "agent", projectId: item.project.id, agentId: item.agent.id })}
                     />
                   );

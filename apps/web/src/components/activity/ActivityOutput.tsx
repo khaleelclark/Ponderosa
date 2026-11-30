@@ -90,7 +90,7 @@ export function ActivityOutput({
             >{displayOutput || "(no output)"}</Typography>}
     </Box>
     {collapsible ? <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.25 }}>
-      <Button size="small" color="inherit" onClick={() => setOpen((value) => !value)}>
+      <Button variant="text" size="small" color="inherit" onClick={() => setOpen((value) => !value)}>
         {open ? "Show Less" : `Show More · ${byteLabel(totalBytes)}`}
       </Button>
       {open && reference && canonicalOutput ? <Typography variant="caption" color="text.secondary">
@@ -129,7 +129,7 @@ export function RunOutputFullText({
   });
   if (!reference) return render(segment.text);
   return <Box>
-    <Button size="small" color="inherit" onClick={() => setOpen((value) => !value)} sx={{ mt: 0.5 }}>
+    <Button variant="text" size="small" color="inherit" onClick={() => setOpen((value) => !value)} sx={{ mt: 0.5 }}>
       {open ? "Show Preview" : `Load Full Text · ${byteLabel(reference.totalUtf8Bytes)}`}
     </Button>
     {open && query.isLoading ? <CircularProgress size={18} role="status" aria-label="Loading Full Text" sx={{ ml: 1 }} /> : null}

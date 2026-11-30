@@ -54,6 +54,7 @@ export async function voiceMessageRecordingRegression():Promise<void> {
   assert(recordingSurface()?.querySelector('[role="status"]')?.getAttribute('aria-atomic')==='false'&&recordingSurface()?.querySelector('[aria-live="off"]'),'Elapsed timer must not be live-announced every second');
   firstFinish.click();
   await until(()=>stopped>0?true:undefined,'Finishing did not release microphone tracks');
+  (await button('Use Recording')).click();
   await until(()=>document.body.textContent?.includes('Draft is full')?true:undefined,'Finish staging refusal was not shown');
   assert(!closed&&!attached&&attachmentCalls===1,'rejected Finish must retain review and never send');
   assert((await button('Record Again'))!==undefined,'Refused audio must remain re-recordable');
@@ -126,13 +127,14 @@ export async function voiceMessageRecordingRegression():Promise<void> {
   permission=undefined;(await recordButton()).click();
   (await until(()=>permission,'Partial-review recording did not request permission'))(stream);
   (await button('Finish Recording')).click();
+  (await button('Use Recording')).click();
   await until(()=>document.body.textContent?.includes('Owned draft busy')?true:undefined,'Inline staging refusal was not retained');
   assert(captureBlocked&&recordingSlot.contains(recordingSurface()),'unresolved partial audio remains inline and blocks submission');
   refuseOwnedDraft=false;const usePartial=await button('Use Recording');usePartial.focus();usePartial.click();await closedRecorder();
   await until(()=>!captureBlocked?true:undefined,'Staging the retained recording did not release the Send gate');
   await until(()=>document.activeElement===document.querySelector('button[aria-label="Voice Options"]')?true:undefined,'Closing inline capture did not restore its toolbar trigger');
   permission=undefined;(await recordButton()).click();(await until(()=>permission,'Final focus-preservation recording did not request permission'))(stream);
-  (await button('Finish Recording')).click();nextEditor.focus();await closedRecorder();await tick();
+  (await button('Finish Recording')).click();const review=await button('Use Recording');nextEditor.focus();review.click();await closedRecorder();await tick();
   assert(document.activeElement===nextEditor&&nextEditor.value==='Keep this newer editor interaction','Finishing must not steal focus or content from a newer editor interaction');
 
   // Assistant reuses this same recorder through its single waveform menu.
@@ -143,7 +145,7 @@ export async function voiceMessageRecordingRegression():Promise<void> {
   const recordChoice=await until(()=>Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(node=>node.textContent?.includes('Record Voice Message')),'Waveform recording choice missing');
   permission=undefined;recordChoice.click();assert(captureBlocked,'Waveform recording synchronously gates submission');
   (await until(()=>permission,'Waveform recording did not request permission'))(stream);
-  const beforeWaveAttachment=attachmentCalls;(await button('Finish Recording')).click();await closedRecorder();
+  const beforeWaveAttachment=attachmentCalls;(await button('Finish Recording')).click();(await button('Use Recording')).click();await closedRecorder();
   assert(attachmentCalls===beforeWaveAttachment+1,'Waveform recording stages through the existing draft attachment callback once');
   await until(()=>document.activeElement===waveform?true:undefined,'Closing waveform recording restores its actual trigger');
   permission=undefined;(await recordButton()).click();

@@ -1,3 +1,4 @@
+import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import {createClientId} from "../clientId";
 import {LifecyclePanel} from './lifecycle/LifecyclePanel';
 import {AssistantSettings} from './AssistantSettings';
@@ -87,10 +88,12 @@ function SettingsHeader({
   profile = false,
   onReturn,
   returnLabel,
+  returnFirst,
 }: {
   profile?: boolean;
   onReturn?(): void;
   returnLabel?: string;
+  returnFirst?: boolean;
 }): JSX.Element {
   return (
     <Stack
@@ -106,6 +109,9 @@ function SettingsHeader({
         borderColor: "divider",
       }}
     >
+      {onReturn && returnFirst && <Box sx={{width:{xs:"100%",sm:"auto"}}}>
+        <Button color="inherit" variant="text" startIcon={<ArrowBackIcon />} onClick={onReturn} sx={{minHeight:44}}>{returnLabel}</Button>
+      </Box>}
       <MobileNavigationButton />
       <Box sx={{ minWidth: 0, flex: 1, flexBasis: { xs: "calc(100% - 56px)", sm: 0 } }}>
         <IconTitle
@@ -119,7 +125,7 @@ function SettingsHeader({
             : "Workspace appearance, notifications, providers, and Agent defaults"}
         </Typography>
       </Box>
-      {onReturn ? <Button onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
+      {onReturn && !returnFirst ? <Button color="inherit" variant="text" onClick={onReturn}>{returnLabel ?? "Back To Home"}</Button> : null}
       <PrimaryHeaderActionsOutlet showMobileUsageLabel />
     </Stack>
   );
@@ -208,7 +214,7 @@ function GeneralSettingsSection({
           Appearance
         </Typography>
         <Stack direction={{ xs: "column", md: "row" }} spacing={1.5}>
-          <Button variant="outlined" onClick={onToggleColorMode} sx={{ flexShrink: 0, whiteSpace: "nowrap" }}>
+          <Button onClick={onToggleColorMode} sx={{ flexShrink: 0, whiteSpace: "nowrap" }}>
             Use {colorMode === "dark" ? "Light" : "Dark"} Mode
           </Button>
           <FormControl fullWidth>
@@ -406,7 +412,7 @@ function NotificationSettingsSection({
           <Tooltip title={enableBlockReason ?? ""}>
             <span>
               <Button
-                variant="outlined"
+                variant="contained"
                 disabled={pushBusy || Boolean(enableBlockReason)}
                 onClick={onEnablePush}
               >
@@ -540,7 +546,7 @@ function ClaudeModelOptionsSettings({
             </Box>
             <Button
               size="small"
-              color="inherit"
+              color="error"
               onClick={() =>
                 onPreferences({
                   claudeModelOptions: preferences.claudeModelOptions.filter(
@@ -571,7 +577,6 @@ function ClaudeModelOptionsSettings({
             error={Boolean(normalizedId && idAlreadyExists)}
           />
           <Button
-            variant="outlined"
             disabled={!projectId || !normalizedId || idAlreadyExists || validateModel.isPending}
             onClick={() => void addModel()}
             sx={{ alignSelf: { xs: "stretch", sm: "flex-start" }, minHeight: 56 }}
@@ -612,7 +617,7 @@ function ProviderModelCheck({ engine, projectId, model }: { engine: EngineDto; p
     <Typography variant="caption" color="text.secondary">
       Sends a small request; Agent settings stay unchanged.
     </Typography>
-    <Button variant="outlined" sx={{ alignSelf: { xs: "stretch", sm: "flex-start" } }}
+    <Button sx={{ alignSelf: { xs: "stretch", sm: "flex-start" } }}
       disabled={!projectId || !model || !engineCanDiscover(engine) || check.isPending}
       onClick={() => check.mutate({ projectId: projectId!, modelId: model })}>
       {check.isPending ? "Testing Model…" : "Test Selected Model"}
@@ -905,6 +910,7 @@ export function WorkspaceSettingsView({
   activityWorkflows=false,
   onReturn,
   returnLabel,
+  returnFirst,
 }: {
   showHeader?:boolean;
   preferences: WorkspacePreferencesDto;
@@ -921,6 +927,7 @@ export function WorkspaceSettingsView({
   activityWorkflows?: boolean;
   onReturn?(): void;
   returnLabel?: string;
+  returnFirst?: boolean;
 }): JSX.Element {
   const queryClient = useQueryClient();
   const saveFeedback=useSettingsSaveFeedback();
@@ -1099,7 +1106,7 @@ export function WorkspaceSettingsView({
   };
   return (
     <Box className="ponderosa-scroll workspace-settings" sx={{ minHeight: 0, overflow: "auto", overscrollBehavior: "contain" }}>
-      {showHeader&&<SettingsHeader onReturn={onReturn} returnLabel={returnLabel} />}
+      {showHeader&&<SettingsHeader onReturn={onReturn} returnLabel={returnLabel} returnFirst={returnFirst} />}
       <Box sx={{ maxWidth: 920, width: "100%", mx: "auto", p: { xs: 2, md: 4 }, pb: "max(32px, env(safe-area-inset-bottom, 0px))" }}>
         {section === "profile" ? (
           <OperatorProfileSettingsSection

@@ -1,3 +1,19 @@
+/** First plain sentence boundary whose following bytes cannot change its reading. */
+export function voiceSentenceBoundary(plain: string, stable = false): number {
+  const sentence = stable ? /[.!?;]["”']?(?=\s|$)/gu : /[.!?;]["”']?(?=\s)/gu;
+  for (const match of plain.matchAll(sentence)) {
+    const prefix = plain.slice(0, match.index);
+    if (/\b(?:Mr|Mrs|Dr|Ms|Prof|e\.g|i\.e)$/iu.test(prefix) || /(?:^|\s)[A-Z]$/u.test(prefix)) continue;
+    if (/[\p{L}\p{N}]/u.test(prefix)) return match.index! + match[0].length;
+  }
+  return 0;
+}
+
+export function voicePlainPrefix(text: string): string {
+  const markup = text.search(/[`\[\]<>*_#|~]|https?:\/\//u);
+  return markup < 0 ? text : text.slice(0, markup);
+}
+
 /** Host-authored link between a text stream and its exact canonical publication.
  * Presentation metadata only; never a delivery receipt or publication grant. */
 export interface ReplyStreamCorrelation { streamId:string;sourceId:string;runId:string;fence:number;steeringInjectionId?:string }
@@ -38,6 +54,8 @@ export interface VoiceReplySnapshot {
   canonicalRequestUpdateId?: string;
   /** Host receipt clocks, never browser monotonic timestamps. */
   submittedAt?: string; firstModelTextAt?: string;
+  firstSentenceAt?: string; firstSentencePublishedAt?: string;
+  steeringSubmittedAt?: string; steeringAcknowledgedAt?: string;
   /** Memory authority changed; automatic canonical fallback must stay silent. */
   failureReason?: "context_changed";
 }
@@ -47,8 +65,10 @@ export interface VoiceReplyEvent { type: "voice_reply"; reply: VoiceReplySnapsho
 export interface VoiceReplyStatus {
   messageId: string; acceptedAt: string;
   runId?: string; leasedAt?: string; runStartedAt?: string; runStatus?: string;
+  steeringSubmittedAt?: string; steeringAcknowledgedAt?: string;
   /** Exact canonical reply bound to this source obligation, including shared Runs. */
   canonicalReplyEventId?: string;
+  recoveryState?: "recovering" | "recovered";
   memoryExposure?: { state: "disabled" | "pending" | "valid" | "invalid"; runId?: string; sessionResetSeq?: number; projectGeneration?: number; globalGeneration?: number };
   reply?: VoiceReplySnapshot;
 }

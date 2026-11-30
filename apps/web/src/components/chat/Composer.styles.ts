@@ -7,6 +7,21 @@ export const composerSurfaceWidth = {
   xl: "min(1240px, calc(100% - 64px))",
 } as const;
 
+export const composerTraySx = {
+  width: Object.fromEntries(Object.entries(composerSurfaceWidth).map(([breakpoint, width]) =>
+    [breakpoint, `calc(${width} - ${breakpoint === "xs" ? 8 : 16}px)`])),
+  position: "relative",
+  zIndex: 2,
+  minWidth: 0,
+  maxWidth: "100%",
+  mx: "auto",
+  mb: -1,
+  borderRadius: "14px 14px 8px 8px",
+  borderBottomWidth: 12,
+  borderBottomColor: "transparent",
+  bgcolor: "var(--ponderosa-surface-secondary, var(--ponderosa-surface))",
+} as const;
+
 export const composerSurfaceSx = {
   position: "relative",
   zIndex: 3,

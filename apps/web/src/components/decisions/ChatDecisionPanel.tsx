@@ -1,4 +1,5 @@
-import { Box, Typography } from "@mui/material";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
+import { Box, Paper, Typography } from "@mui/material";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DecisionDto } from "@ponderosa/core";
@@ -7,7 +8,7 @@ import { productApiPath } from "../../api/productScope";
 import { queryKeys } from "../../queryKeys";
 import { workspaceRead } from "../../workspaceAvailability";
 import { WorkspaceQueryError } from "../WorkspaceQueryError";
-import { composerSurfaceWidth } from "../chat/Composer.styles";
+import { composerTraySx } from "../chat/Composer.styles";
 import type { DecisionPrompt } from "../../decisions";
 import { DecisionCard } from "./DecisionCard";
 
@@ -43,8 +44,21 @@ function PendingQuestion({ decision, active, focused, title, onRetentionChange }
       } else if (element.current?.contains(document.activeElement)) summary.current?.focus({ preventScroll: true });
     }}
     onInputCapture={resetIdle} onPointerDownCapture={resetIdle} onKeyDownCapture={resetIdle} onFocusCapture={resetIdle} onScrollCapture={resetIdle}
-    sx={{ minWidth: 0, '& > summary': { cursor: 'pointer', minHeight: 44, display: 'flex', alignItems: 'center', px: 1.5, outlineOffset: -2 }, '& + details': { borderTop: 1, borderColor: 'divider' } }}>
-    <summary ref={summary}><Typography component="span" variant="body2">{expanded ? `Question From ${title}` : 'Answer Question'}</Typography></summary>
+    sx={{
+      minWidth: 0,
+      "& > summary": {
+        cursor: "pointer", minHeight: 32, display: "flex", alignItems: "center",
+        justifyContent: "space-between", gap: 1, px: 1.25, outlineOffset: -2,
+        "&::-webkit-details-marker": { display: "none" },
+        "@media (pointer: coarse)": { minHeight: 44 },
+      },
+      "&[open] > summary svg": { transform: "rotate(180deg)" },
+      "& + details": { borderTop: 1, borderColor: "divider" },
+    }}>
+    <summary ref={summary}>
+      <Typography component="span" variant="body2" fontWeight={650} sx={{ overflowWrap: "anywhere" }}>Question from {title}</Typography>
+      <ExpandMoreIcon fontSize="small" />
+    </summary>
     <DecisionCard decision={decision} inline onRetentionChange={onRetentionChange} onDismiss={() => {
       summary.current?.focus({ preventScroll: true }); setExpanded(false);
     }} />
@@ -63,11 +77,17 @@ function ScopedDecisionPanel({ projectId, conversationId, agentId, active = true
   }), []);
   const pending = (decisions ?? query.data ?? []).filter(decision => decision.status === 'pending' && decision.projectId === projectId && (decision.conversationId === conversationId || (!decision.conversationId && agentId && decision.agentId === agentId)) && (!agentId || decision.agentId === agentId));
   const questions = [...new Map<string, DecisionPrompt>([...retained, ...pending.map(decision => [decision.id, decision] as const)]).values()];
-  return <Box role="region" aria-label="Chat Questions" hidden={!active} sx={{ display: active ? 'block' : 'none', width: composerSurfaceWidth, mx: 'auto', minWidth: 0, maxHeight: 'min(45dvh, max(44px, calc(var(--ponderosa-app-viewport-block-size, 100dvh) - 12rem)))', overflowY: 'auto', overflowX: 'hidden', bgcolor: 'background.paper' }}>
+  if (!questions.length && (decisions !== undefined || !query.isError)) return null;
+  return <Paper variant="outlined" role="region" aria-label="Chat Questions" hidden={!active} sx={{
+    ...composerTraySx,
+    display: active ? "block" : "none",
+    maxHeight: "min(45dvh, max(76px, calc(var(--ponderosa-app-viewport-block-size, 100dvh) - 12rem)))",
+    overflowY: "auto", overflowX: "hidden", overscrollBehavior: "contain",
+  }}>
     {decisions === undefined && <WorkspaceQueryError read={workspaceRead(`questions:${conversationId}`, 'Questions', query)} />}
     {questions.map(decision => <PendingQuestion key={decision.id} decision={decision} active={active} focused={focusDecisionId === decision.id}
       title={agentTitle?.(decision.agentId ?? '') ?? 'Agent'} onRetentionChange={retain} />)}
-  </Box>;
+  </Paper>;
 }
 
 /** Ownership changes remount presentation, never another Chat's answer draft. */

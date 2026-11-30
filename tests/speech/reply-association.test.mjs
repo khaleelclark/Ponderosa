@@ -24,7 +24,11 @@ test('voice waits for processing and pauses on unsuccessful delivery', () => {
 test('recovery uses only its canonical recovery execution', () => {
   const item = sent(); Object.assign(item.deliveryReceipts[0], { state: 'recovered', recoveryExecutionId: 'recovery-run' });
   assert.equal(voiceReply(item, [reply()], 'agent'), undefined);
-  assert.deepEqual(voiceReply(item, [{ ...reply(), executionId: 'recovery-run' }], 'agent'), { text: 'The exact reply.' });
+  const recovered = { ...reply(), executionId: 'recovery-run' };
+  const later = { ...recovered, id: 'later', text: 'A different turn on the same Run.' };
+  assert.equal(voiceReply(item, [later], 'agent'), undefined);
+  assert.equal(voiceReply(item, [later], 'agent', recovered.id), undefined);
+  assert.deepEqual(voiceReply(item, [recovered, later], 'agent', recovered.id), { text: 'The exact reply.' });
 });
 test('ambiguous and artifact-backed replies pause instead of reading a stub', () => {
   assert.ok(voiceReply(sent(), [reply(), { ...reply(), id: 'second' }], 'agent').error);
