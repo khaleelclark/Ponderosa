@@ -65,7 +65,7 @@ try{
      const chat=await f.createChat('Question Panel Qualification');agent=await f.createIdleAgent(chat,'Real Question Owner');session=await f.hold(agent.id);
      target=view==='agent'?`/projects/${chat.projectId}/agents/${agent.id}?view=chat`:`/projects/${chat.projectId}/chats/${chat.id}?view=team`;
     }
-    const asked=f.ok(await f.tool(session,'ponderosa_decision',{idempotencyKey:randomUUID(),question:'Full exact question λ😀. What should the Agent do? '+promptFields[0].text,context:promptFields[1].text,mode:'text',blocking:false}));
+    const asked=f.ok(await f.tool(session,'ponderosa_decision',{idempotencyKey:randomUUID(),question:'Full exact question λ😀. What should the Agent do? '+promptFields[0].text+'\n\n'+Array.from({length:24},(_,index)=>'Detail '+(index+1)+': Review the attached notes before answering.').join('\n\n'),context:promptFields[1].text,mode:'text',blocking:false}));
     if(view==='chat')target+='&message='+encodeURIComponent('decision:'+asked.id);
     const notificationEntry=view==='chat'&&width===1440&&mode==='light'?await f.createChat('Different Notification Chat'):undefined;
     const origin=await f.listen();assert.equal(new URL(origin).hostname,'127.0.0.1');
@@ -96,10 +96,15 @@ try{
     });
     row.checks.push('Answer form opens both link forms from both fields and retains the unfinished draft');
     const uploaded=page.waitForResponse(response=>response.request().method()==='POST'&&new URL(response.url()).pathname.endsWith('/draft-attachments')&&response.ok());
-    const chooser=page.waitForEvent('filechooser');await question.getByRole('button',{name:'Attach Files',exact:true}).click();await(await chooser).setFiles({name:'question-evidence.txt',mimeType:'text/plain',buffer:Buffer.from('Exact question evidence λ😀')});const asset=await(await uploaded).json();await question.getByRole('button',{name:'Remove question-evidence.txt',exact:true}).waitFor();
+    const chooser=page.waitForEvent('filechooser');await question.getByRole('button',{name:'Attach files',exact:true}).click();await(await chooser).setFiles({name:'question-evidence.txt',mimeType:'text/plain',buffer:Buffer.from('Exact question evidence λ😀')});const asset=await(await uploaded).json();await question.getByRole('button',{name:'Remove question-evidence.txt',exact:true}).waitFor();
     await question.getByRole('button',{name:'Cancel',exact:true}).click();await until(async()=>!(await question.evaluate(el=>el.open)),'Cancel collapses native panel');assert.equal(posts.length,0);
     if(notificationEntry){await page.getByRole('button',{name:/^Notifications(?:,|$)/}).click();await page.getByRole('button',{name:'Answer Question',exact:true}).first().click();}else await question.locator('summary').click();await expectFocus(answer,page);assert.equal(await answer.inputValue(),draft);
-    const composer=page.locator('.ponderosa-composer');row.geometry={panel:await panel.boundingBox(),composer:await composer.boundingBox()};assert(row.geometry.panel.y+row.geometry.panel.height<=row.geometry.composer.y+1,'Bottom panel stays above composer');
+    const composer=page.locator('.ponderosa-composer');
+    row.geometry=await checkTray(panel,composer);
+    assert(await panel.evaluate(el=>el.scrollHeight>el.clientHeight),'Long question scrolls in the tray');
+    const send=question.getByRole('button',{name:'Send Response',exact:true});
+    await send.scrollIntoViewIfNeeded();
+    assert((await send.boundingBox()).y+(await send.boundingBox()).height<=row.geometry.composer.y,'Response actions clear the overlap');
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'No horizontal page overflow');
     await page.screenshot({animations:'disabled',path:path.join(out,row.name+'-draft.png')});
     await until(async()=>{const result=f.ok(await f.api('GET',`${prefix}/conversations/${encodeURIComponent('agent:'+agent.id)}/draft?ownerId=${asked.id}`));return result.text===draft&&result.attachmentIds.includes(asset.id);},'same canonical draft and file retained');
@@ -113,6 +118,23 @@ try{
     await checkQuestionLinks(page,originalQuestion,width===390,async()=>assert(await originalQuestion.isVisible()));
     assert.deepEqual(browserRequests,[],'Question links never open a hosted browser session');
     row.checks.push('Answered View Question opens both link forms from both fields and remains open');
+    await originalQuestion.getByRole('button',{name:'Close Question',exact:true}).click();
+    const short=f.ok(await f.tool(session,'ponderosa_decision',{idempotencyKey:randomUUID(),question:'Which design should I use?',mode:'text',blocking:false}));
+    await page.reload({waitUntil:'domcontentloaded'});
+    const shortQuestion=panel.locator(`details[id="decision:${short.id}"]`);
+    await shortQuestion.getByRole('button',{name:'Answer',exact:true}).click();
+    const shortAnswer=shortQuestion.getByRole('textbox',{name:'Your Answer',exact:true});
+    await shortAnswer.fill('Use the compact card.');
+    await checkTray(panel,composer);
+    assert.equal(await shortQuestion.locator('summary').innerText(),`Question from ${agent.title}`);
+    assert(!await shortQuestion.getByText('Answer Decision',{exact:true}).count(),'Only the tray header is visible');
+    assert(await panel.evaluate(el=>el.scrollHeight===el.clientHeight),'One-line answer needs no scrollbar');
+    const oneLineHeight=(await shortAnswer.boundingBox()).height;
+    await shortAnswer.fill('Use the compact card.\nKeep the actions on the same row.');
+    assert((await shortAnswer.boundingBox()).height>oneLineHeight,'Answer grows to fit a second line');
+    await shortAnswer.fill('Use the compact card.');
+    await page.screenshot({animations:'disabled',path:path.join(out,row.name+'-short.png')});
+    row.checks.push('Rounded inset tray overlaps composer with no short-answer scrollbar and one scroll area for a long prompt');
     assert.deepEqual(row.errors,[]);row.checks.push('Actual owner route, forced Main from Team, inline form and keyboard focus','Cancel/reopen/reload retains canonical text and File','Exact existing response, one continuation, no modal or cross-owner mutation');row.passed=true;console.log('PASS '+row.name);
    }catch(error){row.error=error.stack??String(error);row.fixture=f?.root;if(page){row.dom=(await page.locator('body').innerText()).slice(-4000);await page.screenshot({animations:'disabled',path:path.join(out,row.name+'-FAIL.png')}).catch(()=>{});}throw error;}
    finally{await context?.close();context=undefined;await f?.dispose(false);f=undefined;await save();}
@@ -121,3 +143,13 @@ try{
  }
 }finally{await context?.close();await browser?.close();await f?.dispose(false);await save();console.log(out);}
 async function expectFocus(locator,page){await until(async()=>locator.evaluate(el=>el===document.activeElement),'Visible real editor receives focus');}
+
+async function checkTray(panel,composer) {
+ const geometry={panel:await panel.boundingBox(),composer:await composer.boundingBox()};
+ const {panel:tray,composer:dock}=geometry;
+ assert(tray.x>dock.x && tray.x+tray.width<dock.x+dock.width,'Question tray is inset on both composer edges');
+ assert(Math.abs((tray.x+tray.width/2)-(dock.x+dock.width/2))<=1,'Tray is centered over composer');
+ assert(tray.y+tray.height>dock.y && tray.y+tray.height<=dock.y+12,'Question tray tucks behind the composer');
+ assert(await panel.evaluate(el=>parseFloat(getComputedStyle(el).borderTopLeftRadius)>0 && parseFloat(getComputedStyle(el).borderTopRightRadius)>0),'Tray has rounded top corners');
+ return geometry;
+}

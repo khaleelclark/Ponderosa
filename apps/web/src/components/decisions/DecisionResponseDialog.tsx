@@ -1,3 +1,5 @@
+import AttachFileIcon from "@mui/icons-material/AttachFile";
+import FolderOpenIcon from "@mui/icons-material/FolderOpen";
 import {useMutationNotification,MutationErrorDetails} from "../MutationNotifications";
 import {
   Alert,
@@ -7,8 +9,10 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
   Stack,
   TextField,
+  Tooltip,
   Typography,
 } from "@mui/material";
 import { useQuery } from "@tanstack/react-query";
@@ -22,7 +26,7 @@ import type { DecisionPrompt, DecisionResponse } from "../../decisions";
 import { validateDecisionResponse } from "../../decisions";
 import { ComposerAttachment } from "../chat/ComposerAttachment";
 import { filesFromClipboard } from "../chat/composerUtils";
-import { droppedAttachmentEntries, FOLDER_PICKER_NOTE } from "../chat/folderAttachments";
+import { droppedAttachmentEntries } from "../chat/folderAttachments";
 import { useDecisionAnswerDraft } from "./useDecisionAnswerDraft";
 import { useFolderImports } from "../chat/useFolderImports";
 import { FolderImportReview } from "../chat/FolderImportReview";
@@ -101,11 +105,39 @@ function DecisionAnswerDialog({
     await onRespond(response);
   };
 
+  const Content = inline ? Box : DialogContent;
+  const Actions = inline ? Box : DialogActions;
+  const showAttachments = draft.canAttach && answer?.status !== "skipped";
+  const folderPickerSupported = showAttachments && "webkitdirectory" in HTMLInputElement.prototype;
+  const attachmentActions = inline && showAttachments ? <>
+    <Tooltip title="Attach files"><span>
+      <IconButton aria-label="Attach files" disabled={!canEdit.current || preparing} onClick={() => fileInput.current?.click()}>
+        <AttachFileIcon />
+      </IconButton>
+    </span></Tooltip>
+    {folderPickerSupported ? <Tooltip title="Attach folder"><span>
+      <IconButton aria-label="Attach folder" disabled={!canEdit.current || preparing} onClick={() => folderInput.current?.click()}>
+        <FolderOpenIcon />
+      </IconButton>
+    </span></Tooltip> : null}
+  </> : null;
+
+  const responseActions = <>
+    <Button variant="soft" onClick={onClose} disabled={pending}>Cancel</Button>
+    {decision.questions && activeQuestion > 0 ? <Button color="inherit" variant="text" disabled={pending} onClick={() => setActiveQuestion(index => index - 1)}>Back</Button> : null}
+    {decision.questions && activeQuestion < decision.questions.length - 1
+      ? <Button variant="contained" disabled={pending} onClick={() => setActiveQuestion(index => index + 1)}>Next</Button>
+      : <Button variant="contained" disabled={pending || Boolean(readError) || !draft.ready || preparing || !draft.uploadsComplete || (!decision.questions && !text.trim() && !draft.attachmentIds.length)} onClick={() => void submit()}>
+          {pending ? "Sending…" : decision.questions ? "Submit Answers" : "Send Response"}
+        </Button>}
+  </>;
+
   return (
-    <DecisionResponseSurface inline={inline} open={open} onClose={pending ? undefined : onClose} labelledBy={titleId}>
-      <DialogTitle id={titleId}>{decision.mode === "text" ? "Answer Decision" : "Something Else"}</DialogTitle>
-      <DialogContent>
-        <Stack spacing={2} sx={{ pt: 0.5 }}>
+    <DecisionResponseSurface inline={inline} open={open} onClose={pending ? undefined : onClose}
+      labelledBy={inline ? undefined : titleId} label={inline ? "Answer Decision" : undefined}>
+      {!inline && <DialogTitle id={titleId}>{decision.mode === "text" ? "Answer Decision" : "Something Else"}</DialogTitle>}
+      <Content>
+        <Stack spacing={inline ? 0.75 : 2} useFlexGap={inline} sx={inline ? { "& > :empty": { display: "none" } } : { pt: 0.5 }}>
           {readError ? <MutationErrorDetails title="Question Read Needs Review" error={readError}><Button onClick={onRetryRead}>Retry</Button></MutationErrorDetails> : null}
           {decision.questions && decision.questions.length > 1 ? <Stack spacing={0.5}>
             <Typography role="status">Question {activeQuestion + 1} of {decision.questions.length}</Typography>
@@ -132,39 +164,41 @@ function DecisionAnswerDialog({
             event.preventDefault(); event.stopPropagation();
             void importFiles(droppedAttachmentEntries(event.dataTransfer));
           }}>
-          <TextField
-            autoFocus
-            inputRef={answerInput}
-            fullWidth
-            multiline
-            minRows={3}
-            label={prompt.mode === "text" ? "Your Answer" : "Alternative Direction"}
-            disabled={!draft.ready || pending || Boolean(readError)}
-            helperText={draft.canAttach ? `Paste or drop images and files into your answer. ${FOLDER_PICKER_NOTE}` : undefined}
-            onPaste={event => {
-              const files = filesFromClipboard(event.clipboardData.items, event.clipboardData.files);
-              if (!files.length) return;
-              event.preventDefault(); event.stopPropagation();
-              if (canEdit.current && draft.canAttach) draft.addFiles(files, question?.id);
-            }}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            inputProps={{ maxLength: 10_000 }}
-          />
-          {draft.canAttach ? <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
-            <Button disabled={!canEdit.current || preparing} onClick={() => fileInput.current?.click()}>Attach Files</Button>
-            {"webkitdirectory" in HTMLInputElement.prototype ? <Button disabled={!canEdit.current || preparing} onClick={() => folderInput.current?.click()}>Attach Folder</Button> : null}
-            <input ref={fileInput} hidden multiple type="file" aria-label="Choose Files" onChange={event => {
-              void importFiles(Array.from(event.target.files ?? [])); event.target.value = "";
-            }} />
-            <input ref={element => { folderInput.current = element; if (element) element.webkitdirectory = true; }} hidden multiple type="file" aria-label="Choose Folder" onChange={event => {
-              void importFiles(Array.from(event.target.files ?? [])); event.target.value = "";
-            }} />
-          </Stack> : null}
-          <Stack direction="row" useFlexGap flexWrap="wrap" spacing={1} sx={{ mt: 1 }}>
-            {questionFiles.map(({file, index}) => <ComposerAttachment key={JSON.stringify(fileSelectionFingerprint([file]))} file={file}
-              {...draft.uploads.uploadStates.get(file)} disabled={pending || Boolean(readError)} onRetry={() => draft.uploads.retryUpload(file)} onRemove={() => draft.uploads.removeFile(index)} />)}
-          </Stack>
+            <TextField
+              autoFocus
+              inputRef={answerInput}
+              fullWidth
+              multiline
+              minRows={inline ? 1 : 3}
+              size={inline ? "small" : undefined}
+              label={prompt.mode === "text" ? "Your Answer" : "Alternative Direction"}
+              disabled={!draft.ready || pending || Boolean(readError)}
+              onPaste={event => {
+                const files = filesFromClipboard(event.clipboardData.items, event.clipboardData.files);
+                if (!files.length) return;
+                event.preventDefault(); event.stopPropagation();
+                if (canEdit.current && draft.canAttach) draft.addFiles(files, question?.id);
+              }}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              inputProps={{ maxLength: 10_000 }}
+            />
+            {showAttachments ? <>
+              {!inline && <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+                <Button disabled={!canEdit.current || preparing} onClick={() => fileInput.current?.click()}>Attach Files</Button>
+                {folderPickerSupported ? <Button disabled={!canEdit.current || preparing} onClick={() => folderInput.current?.click()}>Attach Folder</Button> : null}
+              </Stack>}
+              <input ref={fileInput} hidden multiple type="file" aria-label="Choose Files" onChange={event => {
+                void importFiles(Array.from(event.target.files ?? [])); event.target.value = "";
+              }} />
+              <input ref={element => { folderInput.current = element; if (element) element.webkitdirectory = true; }} hidden multiple type="file" aria-label="Choose Folder" onChange={event => {
+                void importFiles(Array.from(event.target.files ?? [])); event.target.value = "";
+              }} />
+            </> : null}
+            {questionFiles.length > 0 && <Stack direction="row" useFlexGap flexWrap="wrap" spacing={0.5} sx={{ mt: 0.5 }}>
+              {questionFiles.map(({file, index}) => <ComposerAttachment key={JSON.stringify(fileSelectionFingerprint([file]))} file={file}
+                {...draft.uploads.uploadStates.get(file)} disabled={pending || Boolean(readError)} onRetry={() => draft.uploads.retryUpload(file)} onRemove={() => draft.uploads.removeFile(index)} />)}
+            </Stack>}
           </Box> : null}
           {preparing ? <Typography role="status">Preparing files…</Typography> : null}
           <FolderImportReview imports={folderImports} files={questionFiles.map(item => item.file)} disabled={!canEdit.current || preparing} />
@@ -172,17 +206,19 @@ function DecisionAnswerDialog({
           <MutationErrorDetails title="Decision Draft Save Needs Review" error={draft.saveError}><Button onClick={draft.retry}>Retry Draft Save</Button></MutationErrorDetails>
           {validationError?<Alert severity="error">{validationError}</Alert>:<MutationErrorDetails title="Decision Response Needs Review" error={error}/>}
         </Stack>
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose} disabled={pending}>Cancel</Button>
-        {decision.questions && activeQuestion > 0 ? <Button color="inherit" variant="text" disabled={pending} onClick={() => setActiveQuestion(index => index - 1)}>Back</Button> : null}
-        {decision.questions && activeQuestion < decision.questions.length - 1
-          ? <Button variant="contained" disabled={pending} onClick={() => setActiveQuestion(index => index + 1)}>Next</Button>
-          : <Button variant="contained" disabled={pending || Boolean(readError) || !draft.ready || preparing || !draft.uploadsComplete || (!decision.questions && !text.trim() && !draft.attachmentIds.length)} onClick={() => void submit()}>
-              {pending ? "Sending…" : decision.questions ? "Submit Answers" : "Send Response"}
-            </Button>}
-
-      </DialogActions>
+      </Content>
+      <Actions sx={inline ? { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 0.5, mt: 0.5 } : undefined}>
+        {attachmentActions && <Box className="chat-message-actions chat-message-action-buttons" sx={{
+          mt: 0, "@media (pointer: coarse)": { "& .MuiIconButton-root": { minWidth: 44, minHeight: 44 } },
+        }}>{attachmentActions}</Box>}
+        {inline ? <Box sx={{
+          display: "flex", gap: 0.5, flexWrap: "wrap", justifyContent: "flex-end", ml: "auto",
+          "& .MuiButton-root": { px: 1.25, minHeight: 32 },
+          "@media (pointer: coarse)": { "& .MuiButton-root": { minHeight: 44 } },
+        }}>
+          {responseActions}
+        </Box> : responseActions}
+      </Actions>
     </DecisionResponseSurface>
   );
 }

@@ -23,8 +23,10 @@ export function DecisionCard({
   onDismiss?(): void;
 }): JSX.Element {
   return (
-    <Paper variant="outlined" component="section" aria-label="Decision" sx={{ p: 1.5 }}>
-      <Stack spacing={1.25}>
+    <Paper variant="outlined" component="section" aria-label="Decision" sx={inline
+      ? { border: 0, bgcolor: "transparent", px: 1.25, pb: 0.75 }
+      : { p: 1.5 }}>
+      <Stack spacing={inline ? 0.5 : 1.25}>
         <DecisionActions decision={decision} onResolved={onResolved} onRetentionChange={onRetentionChange} inline={inline} onOpen={onOpen} onDismiss={onDismiss}>
         <Box>
           {decision.questions ? decision.questions.map((question, index) => <Box key={question.id} sx={{ mt: index ? 2 : 0 }}>

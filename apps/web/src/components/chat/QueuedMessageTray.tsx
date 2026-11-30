@@ -12,7 +12,7 @@ import { capturedSubmissionRunning, readCapturedSubmissions, saveCapturedSubmiss
 import {capturedQueueReceipt,reconcileAcceptedCapture} from './capturedDraftSubmissions';
 import {useMessageDeliveryReceipts} from '../useMessageDeliveryReceipts';
 import { productApiPath } from "../../api/productScope";
-import { composerSurfaceWidth } from "./Composer.styles";
+import { composerTraySx } from "./Composer.styles";
 
 function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.startsWith('agent:')?undefined:scope, attachmentNamesForMessage, busy, onSteer, onEdit, onDelete }: {
   messages: QueuedConversationMessageDto[];
@@ -146,14 +146,7 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
           (Array.from(rootRef.current?.querySelectorAll("[data-delivery-id]")??[]).at(-1)?.contains(event.target as Node) || rootRef.current?.querySelector("[data-queue-row]:last-child")?.contains(event.target as Node))) revealRows();
     }}
     sx={theme => ({
-      width: Object.fromEntries(Object.entries(composerSurfaceWidth).map(([breakpoint, width]) =>
-        [breakpoint, `calc(${width} - ${breakpoint === "xs" ? 8 : 16}px)`])),
-      position: "relative",
-      zIndex: 2,
-      minWidth: 0,
-      maxWidth: "100%",
-      mx: "auto",
-      mb: -1,
+      ...composerTraySx,
       pb: 0.5,
       pt: 0.5,
       px: 0.75,
@@ -165,12 +158,9 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
       "& .queued-message-text": { ...theme.typography.body2, m: 0, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
       "@media (pointer: coarse)": { "& .MuiIconButton-root, & .MuiButton-root": { minHeight: 44, minWidth: 44 }, "& [data-queue-row]": { minHeight: 44 } },
       overflowY: "auto",
-      borderRadius: "14px 14px 8px 8px",
       borderColor: alpha(theme.palette.divider, 0.55),
       // Reserve the overlap outside the scrollport, including while mid-scroll.
-      borderBottomWidth: 12,
       borderBottomColor: "transparent",
-      bgcolor: `var(--ponderosa-surface-secondary, ${theme.palette.background.paper})`,
       boxShadow: "none",
     })}
   >
