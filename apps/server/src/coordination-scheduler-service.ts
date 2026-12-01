@@ -455,6 +455,7 @@ return new CoordinationV3Scheduler(
     workflowOperations: context.workflowOperations,
     maxConcurrentRuns: opts.communicationV3?.maxConcurrentRuns ?? workspace.getPreferences().maxConcurrentAgentRuns,
     pollMs: opts.communicationV3?.pollMs,
+    holdUntilStart: true,
     leaseMs: coordinationV3LeaseMs,
     maxDeliveryFailures: opts.communicationV3?.maxDeliveryFailures,
     dispatchSteering: async (lease, prompt, compilation) => {
