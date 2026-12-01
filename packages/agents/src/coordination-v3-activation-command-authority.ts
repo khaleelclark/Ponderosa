@@ -2,6 +2,7 @@ import { settingsTransitionDeliveryHolds, retrySettingsTransitionHold, unsettled
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import type Database from "better-sqlite3";
 import type { RetryMessageDeliveryResponse } from "@ponderosa/core";
+import { runExitUnprovenSql } from "./coordination-v3-transition-unsubmitted.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import {heldHumanRollover,canRetryHeldHumanRollover} from "./coordination-v3-rollover-held-task.js";
 import { payloadHash, stableJson } from "./coordination-v3-canonical-json.js";
@@ -818,6 +819,30 @@ export class CoordinationV3ActivationCommandAuthority {
   ): void {
     const change = this.queuedMessageCancellationChange(activationId);
     if (!change || change.projectId !== projectId) return;
+    // Cancelling queued work also ends its retry obligation when every
+    // failed attempt is proven unsubmitted and drained.
+    this.sqlite.prepare(`UPDATE required_reply_obligations AS obligation
+      SET state='cancelled', updated_at=?, terminal_at=?
+      WHERE source_activation_id=? AND project_id=? AND agent_id=? AND scope_key=?
+        AND state='retried' AND recovery_activation_id IS NULL
+        AND EXISTS(SELECT 1 FROM agent_activations source WHERE source.id=obligation.source_activation_id
+          AND source.kind='human_message' AND source.scope_key=obligation.scope_key)
+        AND EXISTS(SELECT 1 FROM scheduler_run_activations attached
+          WHERE attached.activation_id=obligation.source_activation_id AND attached.run_id=obligation.run_id)
+        AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations attached
+          LEFT JOIN scheduler_runs run ON run.id=attached.run_id
+          WHERE attached.activation_id=obligation.source_activation_id AND (
+            run.id IS NULL OR run.agent_id<>obligation.agent_id OR run.project_id<>obligation.project_id
+            OR run.scope_key<>obligation.scope_key OR run.status<>'failed' OR run.terminal_at IS NULL
+            OR attached.consumed_at IS NOT NULL OR run.provider_session_id IS NOT NULL
+            OR run.prompt_injection_state<>'not_injected' OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}
+            OR EXISTS(SELECT 1 FROM provider_operation_outbox operation WHERE operation.run_id=run.id AND operation.state<>'completed')))
+        AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection
+          WHERE (injection.run_id IN (SELECT run_id FROM scheduler_run_activations WHERE activation_id=obligation.source_activation_id)
+              OR EXISTS(SELECT 1 FROM json_each(injection.activation_ids_json) member WHERE member.value=obligation.source_activation_id))
+            AND (injection.state<>'cancelled' OR injection.submitted_at IS NOT NULL
+              OR injection.acknowledged_at IS NOT NULL OR injection.provider_turn_id IS NOT NULL))`)
+      .run(now, now, activationId, projectId, change.agentId, `conversation:${change.conversationId}`);
     const canonicalPayload = stableJson({
       activationId: change.activationId,
       projectId: change.projectId,

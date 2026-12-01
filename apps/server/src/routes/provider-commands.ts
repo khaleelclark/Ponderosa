@@ -1260,7 +1260,24 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
   },
 );
 
-app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, reply) => {
+app.post<{ Params: { id: string }; Body: {
+  mode?: string;
+  expectedSessionId?: string;
+  expectedSourceRunId?: string;
+  expectedSourceFence?: number;
+  failedRolloverId?: string;
+  continuationActivationId?: string;
+} }>("/api/agents/:id/compact", async (request, reply) => {
+  const body = request.body;
+  const explicitRefresh = body?.mode === "canonical_refresh";
+  if (body?.mode !== undefined && (!explicitRefresh ||
+      Object.keys(body).some(key => !["mode", "expectedSessionId", "expectedSourceRunId", "expectedSourceFence",
+        "failedRolloverId", "continuationActivationId"].includes(key)) ||
+      [body.expectedSessionId, body.expectedSourceRunId, body.failedRolloverId, body.continuationActivationId]
+        .some(value => typeof value !== "string" || !value.trim() || value.length > 200) ||
+      !Number.isSafeInteger(body.expectedSourceFence) || body.expectedSourceFence! < 1)) {
+    return reply.code(400).send({ error: "Canonical refresh requires an exact session, source Run and fence, failed rollover and queued delivery" });
+  }
   const agent = store.getAgent(request.params.id);
   if (!agent) return reply.code(404).send({ error: "agent not found" });
   if (chatArchiveBlocksAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Restore the Chat before using provider commands" });
@@ -1288,16 +1305,20 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
   }
   const commandBoundary = store.providerCommandContextBoundary(agent.id);
   const unmeasuredContext = !store.acceptedProviderSessionContextUsage(agent.id) && !store.acceptedProviderSessionInputEstimate(agent.id);
-  if (unmeasuredContext && (!commandBoundary || commandBoundary.providerSessionId !== persisted.sessionId ||
+  const canonicalRefresh = unmeasuredContext || explicitRefresh;
+  if (canonicalRefresh && (!commandBoundary || commandBoundary.providerSessionId !== persisted.sessionId ||
       workspace.listDecisions({ projectId: agent.projectId, agentId: agent.id, status: "pending" }).length)) {
     return reply.code(409).send({ error: "Context Refresh is waiting for unfinished work, a Decision or an uncertain outcome. Resolve the existing recovery before refreshing.", retryable: false });
+  }
+  if (explicitRefresh && (unmeasuredContext || body.expectedSessionId !== persisted.sessionId ||
+      body.expectedSourceRunId !== commandBoundary!.executionId || body.expectedSourceFence !== commandBoundary!.fencingToken)) {
+    return reply.code(409).send({ error: "The exact measured context source changed or is unavailable", retryable: false });
   }
   const runtime = persistentRuntimeForTermination(request.params.id);
   let usage: ReturnType<typeof readProviderContextUsage>;
   try {
-    // An opaque native mutation invalidated the old getter as well as durable
-    // occupancy. Explicit idle recovery must not manufacture a new measure.
-    usage = unmeasuredContext ? undefined : readProviderContextUsage(runtime?.session);
+    // Canonical retirement never uses live provider telemetry.
+    usage = canonicalRefresh ? undefined : readProviderContextUsage(runtime?.session);
   } catch {
     return reply.code(409).send({
       error: "Provider returned invalid structured data.",
@@ -1316,7 +1337,7 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
       retryable: false,
     });
   }
-  const sourceRun = unmeasuredContext ? store.getLatestRun(agent.id, commandBoundary!.executionId) : latestRun;
+  const sourceRun = canonicalRefresh ? store.getLatestRun(agent.id, commandBoundary!.executionId) : latestRun;
   if (!sourceRun) return reply.code(409).send({ error: "The exact accepted source Run is unavailable; context was retained.", retryable: false });
   const sourceCommunication = sourceRun.communicationEventId
     ? store.getCommunicationEvent(agent.projectId, sourceRun.communicationEventId)
@@ -1326,6 +1347,34 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
     sourceCommunication?.conversationId,
     Boolean(sourceRun.communicationEventId),
   );
+  if (explicitRefresh) {
+    const memory = localMemoryFor(app);
+    const originRunId = store.providerSessionOriginRunId(agent.id, persisted.sessionId);
+    const policy = new CapabilityPolicyStore(store.sqlite);
+    const restrictions = () => JSON.stringify(runtimeRestrictions(policy.resolveForAgent(agent.id), agent.activeEngine));
+    const expectedRestrictions = restrictions();
+    const sourceScope = store.sqlite.prepare("SELECT scope_key FROM scheduler_runs WHERE id=? AND agent_id=? AND project_id=?")
+      .get(sourceRun.id, agent.id, agent.projectId) as { scope_key: string } | undefined;
+    if (!memory || !originRunId || rolloverConversationId !== agent.conversationId ||
+        sourceScope?.scope_key !== `conversation:${agent.conversationId}`) {
+      return reply.code(409).send({ error: "Exact Chat and earlier memory proof are required for canonical refresh", retryable: false });
+    }
+    const proof = await memory.prepareRetainedInputProof({
+      agentId: agent.id, chatId: agent.conversationId, sessionId: persisted.sessionId,
+      originRunId, sourceRunId: sourceRun.id, currentRunId: sourceRun.id,
+    });
+    const current = store.getAgent(agent.id);
+    if (proof.status !== "valid" || !proof.isCurrent() || restrictions() !== expectedRestrictions ||
+        !current || current.activeEngine !== agent.activeEngine ||
+        current.workingCopy.id !== agent.workingCopy.id || current.workingCopy.rootPath !== agent.workingCopy.rootPath ||
+        JSON.stringify(store.providerCommandContextBoundary(agent.id)) !== JSON.stringify(commandBoundary) ||
+        isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(agent.projectId) ||
+        nativeControlActive(agent.id) || chatArchiveBlocksAgent(store.sqlite, agent.id) ||
+        coordinationV3.contextRecovery.active(agent.id) ||
+        workspace.listDecisions({ projectId: agent.projectId, agentId: agent.id, status: "pending" }).length) {
+      return reply.code(409).send({ error: "Earlier memory, access or the exact source changed. The accepted context was retained.", retryable: false });
+    }
+  }
   let rolloverBoundary: ReturnType<typeof store.bindContextRolloverBoundary>;
   try {
     rolloverBoundary = store.bindContextRolloverBoundary({
@@ -1355,12 +1404,17 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
       ...(usage?.windowTokens !== undefined ? { contextWindow: usage.windowTokens } : {}),
       lowWaterMark: pressure.lowWaterMark,
       triggerKind: "human",
-      ...(unmeasuredContext ? { canonicalOnlyRefresh: { fencingToken: commandBoundary!.fencingToken } } : {}),
+      ...(canonicalRefresh ? { canonicalOnlyRefresh: {
+        fencingToken: commandBoundary!.fencingToken,
+        ...(explicitRefresh ? { afterFailedHandoff: {
+          rolloverId: body.failedRolloverId!, continuationActivationId: body.continuationActivationId!,
+        } } : {}),
+      } } : {}),
       compactionCutoffOrdinal: rolloverBoundary.canonicalOrdinal,
       compactionCutoffEventId: rolloverBoundary.communicationEventId,
       recentTail: rolloverBoundary.recentTail,
-      sourceRunId: unmeasuredContext ? commandBoundary!.executionId : latestRun.id,
-      sourceActivationIds: unmeasuredContext ? coordinationV3.activationIdsAttachedToRun(commandBoundary!.executionId, agent.id) : [],
+      sourceRunId: sourceRun.id,
+      sourceActivationIds: canonicalRefresh ? coordinationV3.activationIdsAttachedToRun(sourceRun.id, agent.id) : [],
       // Scheduler authorization accepts only canonical conversation or Agent
       // scopes. The rollover ID and provider generation already provide durable
       // dedupe; inventing a command-specific scope makes the handoff Activation
@@ -1374,20 +1428,21 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
     });
   } catch (error) {
     return reply.code(409).send({
-      error: unmeasuredContext
+      error: canonicalRefresh
         ? "Context Refresh is waiting for unfinished work or an uncertain outcome. Resolve its existing Request, Decision or recovery before refreshing."
         : error instanceof Error && error.message === "context_refresh_already_underway"
         ? "An automatic context refresh is already underway. Wait for it to finish before requesting a manual refresh."
         : "Context refresh conflicts with an existing durable boundary.",
       code: error instanceof Error && error.message === "context_refresh_already_underway"
         ? "context_refresh_already_underway" : "context_refresh_conflict",
-      retryable: !unmeasuredContext,
+      retryable: !canonicalRefresh,
     });
   }
-  if (unmeasuredContext) {
+  if (canonicalRefresh) {
     try {
-      await retireCompletedContextRolloverSession({ agentId: agent.id, projectId: agent.projectId,
+      const retired = await retireCompletedContextRolloverSession({ agentId: agent.id, projectId: agent.projectId,
         rolloverId: requested.rollover.id, providerSessionGeneration: persisted.sessionId });
+      if (!retired) throw new Error("Canonical refresh retirement was not confirmed");
     } catch {
       return reply.code(409).send({ error: "Context Refresh is recorded, but the old runtime cleanup is still pending. New work remains blocked until cleanup succeeds.", retryable: false });
     }
@@ -1395,7 +1450,7 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
   notifyScheduler();
   return {
     compacted: true,
-    mode: unmeasuredContext ? "canonical_refresh" as const : "durable_rollover" as const,
+    mode: canonicalRefresh ? "canonical_refresh" as const : "durable_rollover" as const,
     rolloverId: requested.rollover.id,
     replayed: !requested.created,
   };

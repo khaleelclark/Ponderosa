@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { AgentStore } from '../../packages/agents/dist/index.js';
+import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { LocalMemoryService, localMemoryFor } from '../../apps/server/dist/local-memory.js';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { inertCodex } from '../shared/inert-codex.mjs';
@@ -82,6 +82,169 @@ test('an independently recovered native thread can receive another instruction',
     localMemoryForRoot: async root => ({
       chromaUrl: await ownedChroma(),
       collectionPrefix: 'interrupted_' + randomUUID().replaceAll('-', ''),
+      modelDir: process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR,
+      stateDirectory: path.join(root, 'memory-policy'),
+      provision: true,
+    }),
+  });
+});
+
+test('measured canonical refresh retires a failed handoff and dispatches only the exact guarded continuation', { timeout: 60000 }, async t => {
+  let store, native, refuseNextOrdinaryRun = false, changePolicy;
+  let refusal;
+  const requestRollover = CoordinationV3Store.prototype.requestContextRollover;
+  t.mock.method(CoordinationV3Store.prototype, 'requestContextRollover', function (input) {
+    try { return requestRollover.call(this, input); }
+    catch (error) {
+      if (input.canonicalOnlyRefresh?.afterFailedHandoff) refusal = error.message;
+      throw error;
+    }
+  });
+  const prepareProof = LocalMemoryService.prototype.prepareRetainedInputProof;
+  t.mock.method(LocalMemoryService.prototype, 'prepareRetainedInputProof', async function (input) {
+    if (refuseNextOrdinaryRun && input.currentRunId !== input.sourceRunId) {
+      refuseNextOrdinaryRun = false;
+      return { status: 'unavailable', isCurrent: () => false };
+    }
+    const proof = await prepareProof.call(this, input);
+    if (input.currentRunId === input.sourceRunId && changePolicy) await changePolicy();
+    return proof;
+  });
+
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Guarded historical recovery');
+    const agent = await f.createIdleAgent(chat, 'Original synthetic owner');
+    const turns = async () => (await native.requests()).filter(x => x.method === 'turn/start');
+    const rows = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
+    const delivery = id => store.sqlite.prepare('SELECT * FROM agent_activations WHERE id=?').get(id);
+    const attachments = id => store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id);
+    const queue = async text => {
+      f.ok(await f.api('POST', `/api/conversations/${chat.id}/direct-messages`, {
+        text, idempotencyKey: randomUUID(), recipients: [{ agentId: agent.id }], activeRunDelivery: 'queue',
+      }));
+      return store.sqlite.prepare(`SELECT id FROM agent_activations WHERE agent_id=? AND kind='human_message'
+        AND json_extract(payload_json, '$.communication.text')=?`).get(agent.id, text).id;
+    };
+
+    await f.send(agent.id, 'Initial synthetic preparation.');
+    await until(async () => (await turns()).length === 1 && rows()[0]?.prompt_injection_state === 'injected', 'initial turn injected');
+    const origin = rows()[0];
+    f.ok(await f.api('POST', `/api/agents/${agent.id}/cancel`, { targetRunId: origin.id, idempotencyKey: randomUUID() }));
+    await until(() => rows()[0]?.status === 'cancelled', 'origin cancelled');
+    await queue('Independently authorized prior follow-up.');
+    await until(async () => (await turns()).length === 2, 'same-thread recovery turn');
+    await native.sendWorkResult('Synthetic measured context.');
+    await until(() => store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(agent.id), 'context measurement');
+    await native.sendTool('ponderosa_message', { text: 'Canonical prior follow-up reply.' });
+    await until(() => rows()[1]?.status === 'completed', 'completed recovered source');
+    const source = rows()[1];
+    assert.equal(source.provider_session_id, origin.provider_session_id);
+    assert.ok(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations x JOIN activation_sources a ON a.activation_id=x.activation_id
+      WHERE x.run_id=? AND a.source_kind='interrupted_provider_switch' AND a.source_id=?`).get(source.id, origin.id));
+    assert.ok(store.acceptedProviderSessionContextUsage(agent.id) || store.acceptedProviderSessionInputEstimate(agent.id));
+
+    refuseNextOrdinaryRun = true;
+    const older = await queue('Older historical delivery to settle.');
+    await until(() => delivery(older).state === 'retry_pending' && attachments(older).length === 1, 'older failed uninjected delivery');
+    assert.equal(rows().find(row => row.id === attachments(older)[0].run_id).prompt_injection_state, 'not_injected');
+    const policyUrl = `/api/agents/${agent.id}/capabilities`;
+    f.ok(await f.api('PUT', policyUrl, { revision: 0, restrictedCapabilityIds: ['browser.interact'] }));
+    const freshText = 'EXACT_NEW_GUARDED_CONTINUATION';
+    const newer = await queue(freshText);
+    await until(() => store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").get(newer), 'newer delivery held');
+    assert.deepEqual(attachments(newer), []);
+
+    const compactUrl = `/api/agents/${agent.id}/compact`;
+    const failed = f.ok(await f.api('POST', compactUrl, {}));
+    assert.equal(failed.mode, 'durable_rollover');
+    const readRollover = id => store.sqlite.prepare('SELECT * FROM context_rollovers WHERE id=?').get(id);
+    await until(() => readRollover(failed.rolloverId)?.state === 'failed', 'incompatible old handoff failed');
+    assert.equal((await turns()).length, 2, 'old handoff reached no native turn');
+    assert.equal(readRollover(failed.rolloverId).handoff_event_id, null);
+    const priorResumes = (await native.requests()).filter(x => x.method === 'thread/resume').length;
+
+    const refresh = {
+      mode: 'canonical_refresh', expectedSessionId: source.provider_session_id, expectedSourceRunId: source.id,
+      expectedSourceFence: source.fencing_token, failedRolloverId: failed.rolloverId, continuationActivationId: newer,
+    };
+    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'older attached delivery blocks retirement');
+    assert.equal(store.resumeSessionState(agent.id).sessionId, source.provider_session_id);
+    const olderAttempt = attachments(older)[0].run_id;
+    const olderObligation = () => store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE run_id=? AND source_activation_id=?')
+      .get(olderAttempt, older).state;
+    const cancellation = { idempotencyKey: randomUUID() };
+    const cancelUrl = `/api/agents/${agent.id}/queued-messages/${older}/cancel`;
+    // Contrary submission evidence must keep the obligation open even when
+    // the operator cancels the queued retry.
+    const submission = store.sqlite.prepare('UPDATE scheduler_prompt_injections SET submitted_at=? WHERE run_id=?');
+    submission.run(new Date().toISOString(), olderAttempt);
+    f.ok(await f.api('POST', cancelUrl, cancellation));
+    assert.equal(olderObligation(), 'retried');
+    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409);
+    submission.run(null, olderAttempt);
+    f.ok(await f.api('POST', cancelUrl, cancellation));
+    assert.equal(olderObligation(), 'cancelled');
+    assert.equal(delivery(older).state, 'cancelled');
+    assert.equal(attachments(older).length, 1, 'old attempt remains in the audit');
+    const preserved = delivery(newer);
+    const authoredEvents = [older, newer].map(id => {
+      const eventId = JSON.parse(delivery(id).payload_json).communication.eventId;
+      return store.getCommunicationEvent(chat.projectId, eventId);
+    });
+
+    assert.equal((await f.api('POST', compactUrl, { ...refresh, expectedSourceFence: source.fencing_token + 1 })).status, 409);
+    assert.equal((await f.api('POST', compactUrl, { ...refresh, continuationActivationId: older })).status, 409);
+    const handoffRun = store.sqlite.prepare(`SELECT attached.run_id FROM activation_sources source
+      JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
+      WHERE source.source_kind='context_rollover' AND source.source_id=?`).get(failed.rolloverId).run_id;
+    submission.run(new Date().toISOString(), handoffRun);
+    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'unsettled handoff evidence fences canonical retirement');
+    submission.run(null, handoffRun);
+    store.sqlite.prepare('UPDATE memory_exposure_runs SET attempted=1 WHERE run_id=?').run(origin.id);
+    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'invalidated memory proof blocks retirement');
+    store.sqlite.prepare('UPDATE memory_exposure_runs SET attempted=0 WHERE run_id=?').run(origin.id);
+    changePolicy = async () => {
+      changePolicy = undefined;
+      f.ok(await f.api('PUT', policyUrl, { revision: 1, restrictedCapabilityIds: ['browser.interact', 'files.import_host'] }));
+    };
+    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'policy drift blocks retirement');
+    f.ok(await f.api('PUT', policyUrl, { revision: 2, restrictedCapabilityIds: ['browser.interact'] }));
+
+    const response = await f.api('POST', compactUrl, refresh);
+    assert.equal(response.status, 200, refusal ?? JSON.stringify(response.body));
+    const result = response.body;
+    assert.equal(result.mode, 'canonical_refresh');
+    assert.equal(readRollover(result.rolloverId).completion_reason, 'no_continuation_required');
+    assert.equal(readRollover(failed.rolloverId).state, 'failed');
+    await until(async () => (await turns()).length === 3, 'preserved continuation dispatches in fresh native thread');
+    const [first, recovered, next] = await turns();
+    assert.equal(first.params.threadId, recovered.params.threadId);
+    assert.notEqual(next.params.threadId, first.params.threadId);
+    assert.equal(JSON.stringify(next.params.input).split(freshText).length - 1, 1);
+    assert.match(JSON.stringify(next.params.input), /Canonical prior follow-up reply/);
+    const currentInstruction = next.params.input[0].text.split('[CURRENT REQUEST | USER CONTENT]').at(-1).trim();
+    assert.equal(currentInstruction, freshText, 'only the new delivery is an active instruction');
+    assert.equal((await native.requests()).filter(x => x.method === 'thread/resume').length, priorResumes);
+    const run = attachments(newer);
+    assert.equal(run.length, 1);
+    const packet = store.getProviderInput(run[0].run_id, true);
+    const contract = packet.sourceManifest.normalRuntimeContract;
+    assert.ok(contract.capabilityRestrictions.restrictedCapabilityIds.includes('browser.interact'));
+    assert.ok(contract.dynamicTools.some(tool => tool.name === 'ponderosa_browser_inspect'));
+    assert.ok(!contract.dynamicTools.some(tool => /^ponderosa_browser_(act|navigate|upload)$/.test(tool.name)));
+    assert.equal(delivery(newer).payload_json, preserved.payload_json);
+    assert.equal(store.getAgent(agent.id).conversationId, chat.id);
+    for (const event of authoredEvents) assert.deepEqual(store.getCommunicationEvent(chat.projectId, event.eventId), event);
+    await native.sendTool('ponderosa_message', { text: 'Canonical guarded continuation reply.' });
+    await until(() => rows().find(row => row.id === run[0].run_id)?.status === 'completed', 'fresh continuation completed');
+    assert.equal((await turns()).length, 3);
+    assert.equal(attachments(newer).length, 1);
+  }, {
+    storeFactory: root => (store = new AgentStore(root)),
+    nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
+    localMemoryForRoot: async root => ({
+      chromaUrl: await ownedChroma(),
+      collectionPrefix: 'canonical_refresh_' + randomUUID().replaceAll('-', ''),
       modelDir: process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR,
       stateDirectory: path.join(root, 'memory-policy'),
       provision: true,

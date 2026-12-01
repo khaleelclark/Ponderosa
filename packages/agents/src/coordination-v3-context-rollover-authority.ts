@@ -345,7 +345,10 @@ export class CoordinationV3ContextRolloverAuthority {
     settingsTransition?: SettingsTransition;
     workingCopyTransition?: WorkingCopyTransition;
     /** Explicit idle recovery with no provider-held unfinished work. */
-    canonicalOnlyRefresh?: { fencingToken: number };
+    canonicalOnlyRefresh?: {
+      fencingToken: number;
+      afterFailedHandoff?: { rolloverId: string; continuationActivationId: string };
+    };
     /** Internal fallback: exact invoked recovery, not permission to replay its work. */
     recoveryReconstruction?: { recoveryId:string };
     sourceRunId: string;
@@ -481,6 +484,34 @@ export class CoordinationV3ContextRolloverAuthority {
             latest.fencing_token !== input.canonicalOnlyRefresh.fencingToken || input.providerSessionGeneration !== input.oldProviderSessionId) {
           throw new Error("canonical context refresh requires the exact completed idle generation");
         }
+        const recovery = input.canonicalOnlyRefresh.afterFailedHandoff;
+        if (recovery) {
+          // Manual compact can record a more recent uninjected failure as its
+          // source. Bind its exact handoff to the generation, and prove the
+          // accepted completed source independently above.
+          const failed = this.sqlite.prepare(`SELECT 1 FROM context_rollovers prior
+            WHERE prior.id=? AND prior.agent_id=? AND prior.project_id=? AND prior.scope_key=?
+              AND prior.conversation_id=? AND prior.old_provider_session_id=?
+              AND prior.provider_session_generation=? AND prior.trigger_kind='human'
+              AND prior.cycle_number=(SELECT max(cycle_number) FROM context_rollovers
+                WHERE agent_id=prior.agent_id AND provider_session_generation=prior.provider_session_generation)
+              AND ${failedSettingsHandoffUnsubmittedSql('prior')}`).get(recovery.rolloverId, input.agentId,
+                input.projectId, input.scopeKey, input.conversationId,
+                input.oldProviderSessionId, input.providerSessionGeneration);
+          const continuation = this.sqlite.prepare(`SELECT id, scope_key, state, kind, dispatch_policy,
+            EXISTS(SELECT 1 FROM scheduler_run_activations WHERE activation_id=activation.id) AS attached
+            FROM agent_activations activation WHERE agent_id=? AND project_id=?
+              AND state IN ('pending','retry_pending','attached') ORDER BY id LIMIT 2`)
+            .all(input.agentId, input.projectId) as Array<{
+              id: string; scope_key: string; state: string; kind: string; dispatch_policy: string; attached: number;
+            }>;
+          const queued = continuation[0];
+          if (!failed || continuation.length !== 1 || queued?.id !== recovery.continuationActivationId ||
+              queued.scope_key !== input.scopeKey || queued.state !== 'pending' ||
+              queued.kind !== 'human_message' || queued.dispatch_policy !== 'next_run' || queued.attached) {
+            throw new Error("Canonical refresh requires the exact failed unsubmitted handoff and sole never-attempted human delivery");
+          }
+        }
         // Only future, never-attempted human input may wait across retirement.
         // All older obligations and ambiguous deliveries retain their owners.
         // A terminal human delivery rejected before every provider boundary is
@@ -540,7 +571,8 @@ export class CoordinationV3ContextRolloverAuthority {
         ORDER BY cycle_number DESC LIMIT 1
       `).get(input.agentId, input.providerSessionGeneration,
         input.compactionCutoffOrdinal, input.compactionCutoffEventId) as RolloverRow | undefined;
-      const existing = input.settingsTransition ? latest : matchingBoundary ?? latest;
+      const existing = input.settingsTransition || input.canonicalOnlyRefresh?.afterFailedHandoff
+        ? latest : matchingBoundary ?? latest;
       // Automatic pressure owns at most one attempt per durable cycle. A
       // restored headroom can start a later cycle in a later Run.
       // Failed handoffs cannot manufacture a rollover loop. A human may retry only

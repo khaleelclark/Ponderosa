@@ -443,6 +443,8 @@ export async function requestSettingsTransition(input: {
     if(known)return hold('A previously used memory source cannot be checked because Local Memory is unavailable. The original work remains queued for context review.');
    }
    const exposure=memory&&await memory.retainedMemoryExposureStatus(agent.id,agent.conversationId,accepted.sessionId,memoryOrigin,boundary.executionId);
+   // An in-flight check of the old generation cannot bind a new hold after retirement.
+   if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
    if(exposure==='changed')
     return hold('A memory source previously used by this Agent was revoked or changed. Prior Agent text cannot yet be attributed safely; the original work remains queued for context review.');
    if(exposure==='unavailable')
