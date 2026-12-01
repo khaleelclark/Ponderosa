@@ -446,10 +446,14 @@ export class DraftService {
     finally { await handle.close(); }
   }
 
-  async reconcileAttachmentCleanup(now = Date.now()): Promise<number> {
+  async reconcileAttachmentCleanup(now = Date.now(), shouldContinue = () => true): Promise<number> {
     let removed = 0;
-    for (const item of this.workspace.draftRecoveryInventory()) this.retireDecisionDraft(item.draftId, item.ownerId);
+    for (const item of this.workspace.draftRecoveryInventory()) {
+      if (!shouldContinue()) return removed;
+      this.retireDecisionDraft(item.draftId, item.ownerId);
+    }
     for (const receipt of this.cleanupAuthority.pendingDraftAttachmentCleanups(now)) {
+      if (!shouldContinue()) break;
       const releaseMutation = this.acquireMutationLease(receipt.draftId);
       if (!releaseMutation) continue;
       try {

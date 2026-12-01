@@ -1642,7 +1642,7 @@ export class AgentStore extends AgentEventSessionFacade {
   }
 
   getConversationAttachmentIds(conversationId: string): Set<string> {
-    return this.conversationProjection.getAttachmentIds(conversationId);
+    return this.communicationProjectionLedger.getConversationAttachmentIds(conversationId);
   }
 
   getConversationMessages(
