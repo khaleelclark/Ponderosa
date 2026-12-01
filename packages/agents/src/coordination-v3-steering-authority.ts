@@ -1,3 +1,4 @@
+import { canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import { settingsTransitionActivationHoldSql } from "./coordination-v3-settings-transition-hold.js";
 import {branchInstallationHoldSql,branchInstallationTables} from './branch-installation-hold.js';
@@ -170,6 +171,7 @@ export class CoordinationV3SteeringAuthority {
           AND r.status = 'running'
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
+          AND ${canonicalRefreshLeaseSql('a')}
           ${installationFence}
           AND a.available_at <= ?
           AND a.dispatch_policy = 'steer_or_run'

@@ -1130,6 +1130,7 @@ export class CodexAppServerSession implements RuntimeSession {
     input.assertCurrent?.();
     this.seedHistory.splice(0);
     const providerModelGeneration = this.providerModelGeneration;
+    input.beforeSubmit?.();
     const response = await this.rpc.request<TurnResponse>("turn/start", {
       threadId: this.engineAgentId,
       input: content,

@@ -709,6 +709,9 @@ export interface MultiAgentDirectMessageResponse {
 }
 
 export interface QueuedConversationMessageDto {
+  /** Exact review pins returned by the owning Agent queue. */
+  canonicalRefreshDeliverySha256?: string;
+  canonicalRefreshPolicySha256?: string;
   /** Canonical accepted per-recipient attachment count, independent of history hydration. */
   attachmentCount?: number;
   /** Exact authored source; presentation correlation, never dispatch authority. */

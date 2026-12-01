@@ -10,6 +10,7 @@ import type {
   WorkspaceStore,
 } from "@ponderosa/agents";
 import {
+  pendingCanonicalRefreshRetirements,
   readManagedArtifactContent,
   removeManagedArtifactContent,
   repairManagedArtifactContent,
@@ -747,6 +748,13 @@ export function registerServerLifecycle(
         agentId: rollover.agentId,
         action: { kind: "open_agent", targetId: rollover.agentId },
       });
+    }
+    for (const pending of pendingCanonicalRefreshRetirements(store.sqlite)) {
+      try {
+        await retireCompletedContextRolloverSession({ agentId: pending.agent_id, projectId: pending.project_id, rolloverId: pending.id });
+      } catch (error) {
+        app.log.warn({ err: error, rolloverId: pending.id }, "Guarded canonical refresh retirement remains held after restart");
+      }
     }
     for (const initial of coordinationV3.activeContextRollovers()) {
       try {

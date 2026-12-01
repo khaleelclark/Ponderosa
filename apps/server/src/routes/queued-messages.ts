@@ -22,7 +22,7 @@ import type {
   SteerQueuedMessageResponse,
 } from "@ponderosa/core";
 import { canonicalizeProviderText } from "@ponderosa/core";
-import { ContextRecoveryConflictError, CoordinationIdempotencyConflictError } from "@ponderosa/agents";
+import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, ContextRecoveryConflictError, CoordinationIdempotencyConflictError } from "@ponderosa/agents";
 import type { AgentStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 import { AssetError } from "../assets.js";
 import { cleanupUncommittedCommunicationArtifact } from "../communication-artifacts.js";
@@ -293,6 +293,7 @@ export function registerQueuedMessageRoutes(
     const agent = store.getAgent(request.params.id);
     if (!agent) return reply.code(404).send({ error: "agent not found" });
     let position = 0;
+    const policySha256 = canonicalRefreshPolicySha256(store.sqlite, agent.id, agent.activeEngine);
     return coordinationV3.pendingActivations(agent.projectId).flatMap((activation) => {
       if (activation.agentId !== agent.id ||
           activation.dispatchPolicy !== "next_run") return [];
@@ -304,6 +305,10 @@ export function registerQueuedMessageRoutes(
       position += 1;
       return [{
         deliveryId: activation.id,
+        ...(policySha256 ? {
+          canonicalRefreshDeliverySha256: canonicalRefreshDeliverySha256(store.sqlite, activation.id),
+          canonicalRefreshPolicySha256: policySha256,
+        } : {}),
         communicationEventId: communication.eventId,
         attachmentCount: (payload?.dispatch as {attachments?:unknown[]}|undefined)?.attachments?.length??0,
         messageId: communication.eventId,

@@ -1,3 +1,4 @@
+import { assertCanonicalRefreshDispatch, canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
@@ -169,19 +170,21 @@ export class CoordinationV3SchedulerLeaseAuthority {
     { activationId:string; agentId:string; projectId:string; scopeKey:string } | undefined {
     const now=input.now ?? new Date().toISOString();
     const excludedAgentIds=[...new Set(input.excludedAgentIds ?? [])];
-    const excludedClause=excludedAgentIds.length
-      ? `AND a.agent_id NOT IN (${excludedAgentIds.map(()=>'?').join(', ')})` : '';
     const branchTables=branchInstallationTables(this.sqlite);
       const installationFence=branchTables==='ready'
         ? `AND NOT ${branchInstallationHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}`
         : branchTables==='partial'?'AND 0':'';
-    const candidate = this.sqlite.prepare(`
+    for (;;) {
+      const excludedClause=excludedAgentIds.length
+        ? `AND a.agent_id NOT IN (${excludedAgentIds.map(()=>'?').join(', ')})` : '';
+      const candidate = this.sqlite.prepare(`
         SELECT a.id activation_id, a.agent_id, a.project_id, a.scope_key
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND ${canonicalRefreshLeaseSql('a')}
           ${installationFence}
           AND NOT ${generationExitHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}
           AND NOT EXISTS(SELECT 1 FROM coordination_destination_admissions d LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.state!='admitted' AND (d.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||d.conversation_id OR EXISTS(SELECT 1 FROM coordination_destination_members m WHERE m.admission_id=d.id AND m.agent_id=a.agent_id)))
@@ -259,8 +262,19 @@ export class CoordinationV3SchedulerLeaseAuthority {
         project_id: string;
         scope_key: string;
       } | undefined;
-    return candidate ? {activationId:candidate.activation_id, agentId:candidate.agent_id,
-      projectId:candidate.project_id, scopeKey:candidate.scope_key} : undefined;
+      if (!candidate) return undefined;
+      const next = {activationId:candidate.activation_id, agentId:candidate.agent_id,
+        projectId:candidate.project_id, scopeKey:candidate.scope_key};
+      try {
+        assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
+          ...next, activationIds: [next.activationId],
+        });
+        return next;
+      } catch {
+        // An invalid review must not block unrelated Agents' eligible work.
+        excludedAgentIds.push(next.agentId);
+      }
+    }
   }
 
   leaseNextRun(input: {
@@ -282,6 +296,14 @@ export class CoordinationV3SchedulerLeaseAuthority {
       if (candidate && input.expectedActivationId !== undefined &&
           candidate.activationId !== input.expectedActivationId) return undefined;
       if (!candidate) return undefined;
+      let guardedRefresh: boolean;
+      try {
+        guardedRefresh = assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
+          ...candidate, activationIds: [candidate.activationId],
+        });
+      } catch {
+        return undefined;
+      }
       const queuedActivations = this.sqlite.prepare(`
         SELECT a.* FROM agent_activations a
         WHERE agent_id = ? AND scope_key = ?
@@ -289,6 +311,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           AND NOT ${chatArchiveActivationSql('a')}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND ${canonicalRefreshLeaseSql('a')}
           AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')
           AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=a.agent_id
             AND pause.state IN ('paused','resume_requested') AND NOT (pause.state='resume_requested'
@@ -414,7 +437,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const candidateIsReviewedSteering = isReviewedSteering(queuedActivations[0]!);
       const historicalSources=new Set(interruptedProviderSwitchSourceIds(this.sqlite,candidate.agentId,candidate.projectId,candidate.scopeKey));
       if(wakesInterruptedProviderWork(this.sqlite,candidate.activationId,historicalSources)) return undefined;
-      const activations = candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
+      const activations = guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
         ? [queuedActivations[0]!]
         : queuedActivations
           .filter((activation) =>

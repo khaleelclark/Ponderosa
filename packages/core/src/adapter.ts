@@ -195,6 +195,8 @@ export interface RuntimeTurnInput {
   nativeAction?: import("./native-turn.js").NativeTurnAction;
   /** Host callback rechecks the exact current Run after asynchronous admission. */
   assertCurrent?: () => void;
+  /** Synchronous host commit immediately before writing a guarded fresh prompt. */
+  beforeSubmit?: () => void;
 }
 
 /** A host-owned tool exposed inside an engine runtime. */

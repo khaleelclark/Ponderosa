@@ -14,6 +14,7 @@ import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@pon
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import { REQUEST_SOURCE_LINEAGE_CTE } from "./coordination-v3-request-lineage.js";
 import type { ContextRolloverState, ContextRolloverV3 } from "./coordination-v3-types.js";
+import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanonicalRefresh } from "./coordination-v3-canonical-refresh.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
@@ -347,7 +348,10 @@ export class CoordinationV3ContextRolloverAuthority {
     /** Explicit idle recovery with no provider-held unfinished work. */
     canonicalOnlyRefresh?: {
       fencingToken: number;
-      afterFailedHandoff?: { rolloverId: string; continuationActivationId: string };
+      afterFailedHandoff?: {
+        rolloverId: string; continuationActivationId: string;
+        deliverySha256: string; policySha256: string; engineId: string;
+      };
     };
     /** Internal fallback: exact invoked recovery, not permission to replay its work. */
     recoveryReconstruction?: { recoveryId:string };
@@ -499,17 +503,29 @@ export class CoordinationV3ContextRolloverAuthority {
                 input.projectId, input.scopeKey, input.conversationId,
                 input.oldProviderSessionId, input.providerSessionGeneration);
           const continuation = this.sqlite.prepare(`SELECT id, scope_key, state, kind, dispatch_policy,
+            json_extract(payload_json,'$.communication.sender.kind') sender_kind,
+            json_extract(payload_json,'$.communication.sender.userId') sender_id,
             EXISTS(SELECT 1 FROM scheduler_run_activations WHERE activation_id=activation.id) AS attached
             FROM agent_activations activation WHERE agent_id=? AND project_id=?
               AND state IN ('pending','retry_pending','attached') ORDER BY id LIMIT 2`)
             .all(input.agentId, input.projectId) as Array<{
               id: string; scope_key: string; state: string; kind: string; dispatch_policy: string; attached: number;
+              sender_kind: string; sender_id: string;
             }>;
           const queued = continuation[0];
           if (!failed || continuation.length !== 1 || queued?.id !== recovery.continuationActivationId ||
               queued.scope_key !== input.scopeKey || queued.state !== 'pending' ||
-              queued.kind !== 'human_message' || queued.dispatch_policy !== 'next_run' || queued.attached) {
+              queued.kind !== 'human_message' || queued.dispatch_policy !== 'next_run' || queued.attached ||
+              queued.sender_kind !== 'user' || queued.sender_id !== 'local-operator') {
             throw new Error("Canonical refresh requires the exact failed unsubmitted handoff and sole never-attempted human delivery");
+          }
+          if (canonicalRefreshDeliverySha256(this.sqlite, queued.id) !== recovery.deliverySha256 ||
+              canonicalRefreshPolicySha256(this.sqlite, input.agentId, recovery.engineId) !== recovery.policySha256) {
+            throw new Error("The reviewed delivery revision or reduced capability policy changed");
+          }
+          if (this.sqlite.prepare(`SELECT 1 FROM context_rollovers WHERE agent_id=? AND state IN
+              ('requested','handoff_committed','session_retiring','continuation_ready','outcome_unknown')`).get(input.agentId)) {
+            throw new Error("Unrelated provider retirement cleanup is still pending");
           }
         }
         // Only future, never-attempted human input may wait across retirement.
@@ -679,6 +695,12 @@ export class CoordinationV3ContextRolloverAuthority {
       if (input.canonicalOnlyRefresh || input.recoveryReconstruction) {
         this.sqlite.prepare(`UPDATE context_rollovers SET state='completed', completion_reason='no_continuation_required',
           terminal_at=? WHERE id=?`).run(now, id);
+        const review = input.canonicalOnlyRefresh?.afterFailedHandoff;
+        if (review) {
+          pinCanonicalRefresh(this.sqlite, { agentId: input.agentId, rolloverId: id, activationId: review.continuationActivationId,
+            deliverySha256: review.deliverySha256, policySha256: review.policySha256, engineId: review.engineId,
+            sourceFence: input.canonicalOnlyRefresh!.fencingToken });
+        }
         return { rollover: this.get(id)!, created: true };
       }
       this.createActivation({

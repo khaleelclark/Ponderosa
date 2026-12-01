@@ -662,6 +662,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     teardownPersistentRuntime,
     teardownPersistentRuntimeInBackground,
   } = createRuntimeAuthority({
+    providerProcessAuthority,
     runtimeAuthorities,
     activeRuns,
     agentMessageCapabilities,

@@ -111,6 +111,10 @@ export {
   type DataDirectoryBackupManifest,
   type WebDeploymentBackupManifest,
 } from "./data-directory-backup.js";
+export {
+  canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256,
+  canonicalRefreshRetirementPending, pendingCanonicalRefreshRetirements,
+} from "./coordination-v3-canonical-refresh.js";
 export { stableJson } from "./coordination-v3-canonical-json.js";
 export {
   artifactContentPath, artifactsDir, managedArtifactsDir, managedArtifactsLogPath, managedArtifactContentPath, managedArtifactStorageFilename, managedArtifactStorageFilenames, attachmentPath, attachmentsDir,

@@ -20,6 +20,7 @@ import type {
 import { publicProviderFailure, runtimeRestrictions } from "@ponderosa/core";
 import {
   CapabilityPolicyStore,
+  canonicalRefreshPolicySha256,
   CoordinationIdempotencyConflictError,
   ContextRecoveryConflictError,
   MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES,
@@ -1267,16 +1268,20 @@ app.post<{ Params: { id: string }; Body: {
   expectedSourceFence?: number;
   failedRolloverId?: string;
   continuationActivationId?: string;
+  expectedDeliverySha256?: string;
+  expectedPolicySha256?: string;
 } }>("/api/agents/:id/compact", async (request, reply) => {
   const body = request.body;
   const explicitRefresh = body?.mode === "canonical_refresh";
   if (body?.mode !== undefined && (!explicitRefresh ||
       Object.keys(body).some(key => !["mode", "expectedSessionId", "expectedSourceRunId", "expectedSourceFence",
-        "failedRolloverId", "continuationActivationId"].includes(key)) ||
+        "failedRolloverId", "continuationActivationId", "expectedDeliverySha256", "expectedPolicySha256"].includes(key)) ||
+      [body.expectedDeliverySha256, body.expectedPolicySha256]
+        .some(hash => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) ||
       [body.expectedSessionId, body.expectedSourceRunId, body.failedRolloverId, body.continuationActivationId]
         .some(value => typeof value !== "string" || !value.trim() || value.length > 200) ||
       !Number.isSafeInteger(body.expectedSourceFence) || body.expectedSourceFence! < 1)) {
-    return reply.code(400).send({ error: "Canonical refresh requires an exact session, source Run and fence, failed rollover and queued delivery" });
+    return reply.code(400).send({ error: "Canonical refresh requires the exact session, source Run and fence, failed rollover, queued delivery and review hashes" });
   }
   const agent = store.getAgent(request.params.id);
   if (!agent) return reply.code(404).send({ error: "agent not found" });
@@ -1291,7 +1296,7 @@ app.post<{ Params: { id: string }; Body: {
     return reply.code(409).send({ error: "cannot compact an agent with an active run", retryable: true });
   }
   try {
-    await retireCompletedContextRolloverSession({
+    if (!explicitRefresh) await retireCompletedContextRolloverSession({
       agentId: agent.id,
       projectId: agent.projectId,
     });
@@ -1350,9 +1355,10 @@ app.post<{ Params: { id: string }; Body: {
   if (explicitRefresh) {
     const memory = localMemoryFor(app);
     const originRunId = store.providerSessionOriginRunId(agent.id, persisted.sessionId);
-    const policy = new CapabilityPolicyStore(store.sqlite);
-    const restrictions = () => JSON.stringify(runtimeRestrictions(policy.resolveForAgent(agent.id), agent.activeEngine));
-    const expectedRestrictions = restrictions();
+    const policyHash = () => canonicalRefreshPolicySha256(store.sqlite, agent.id, agent.activeEngine);
+    if (policyHash() !== body.expectedPolicySha256) {
+      return reply.code(409).send({ error: "The reviewed reduced capability policy changed.", retryable: false });
+    }
     const sourceScope = store.sqlite.prepare("SELECT scope_key FROM scheduler_runs WHERE id=? AND agent_id=? AND project_id=?")
       .get(sourceRun.id, agent.id, agent.projectId) as { scope_key: string } | undefined;
     if (!memory || !originRunId || rolloverConversationId !== agent.conversationId ||
@@ -1364,7 +1370,7 @@ app.post<{ Params: { id: string }; Body: {
       originRunId, sourceRunId: sourceRun.id, currentRunId: sourceRun.id,
     });
     const current = store.getAgent(agent.id);
-    if (proof.status !== "valid" || !proof.isCurrent() || restrictions() !== expectedRestrictions ||
+    if (proof.status !== "valid" || !proof.isCurrent() || policyHash() !== body.expectedPolicySha256 ||
         !current || current.activeEngine !== agent.activeEngine ||
         current.workingCopy.id !== agent.workingCopy.id || current.workingCopy.rootPath !== agent.workingCopy.rootPath ||
         JSON.stringify(store.providerCommandContextBoundary(agent.id)) !== JSON.stringify(commandBoundary) ||
@@ -1408,6 +1414,7 @@ app.post<{ Params: { id: string }; Body: {
         fencingToken: commandBoundary!.fencingToken,
         ...(explicitRefresh ? { afterFailedHandoff: {
           rolloverId: body.failedRolloverId!, continuationActivationId: body.continuationActivationId!,
+          deliverySha256: body.expectedDeliverySha256!, policySha256: body.expectedPolicySha256!, engineId: agent.activeEngine,
         } } : {}),
       } } : {}),
       compactionCutoffOrdinal: rolloverBoundary.canonicalOrdinal,
@@ -1445,6 +1452,16 @@ app.post<{ Params: { id: string }; Body: {
       if (!retired) throw new Error("Canonical refresh retirement was not confirmed");
     } catch {
       return reply.code(409).send({ error: "Context Refresh is recorded, but the old runtime cleanup is still pending. New work remains blocked until cleanup succeeds.", retryable: false });
+    }
+  }
+  if (explicitRefresh) {
+    try {
+      coordinationV3.assertCanonicalRefreshDispatch({
+        agentId: agent.id, projectId: agent.projectId, scopeKey: `conversation:${rolloverConversationId}`,
+        activationIds: [body.continuationActivationId!],
+      });
+    } catch {
+      return reply.code(409).send({ error: "The reviewed continuation changed during retirement and remains held.", retryable: false });
     }
   }
   notifyScheduler();

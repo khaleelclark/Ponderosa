@@ -699,6 +699,8 @@ export class CoordinationV3ActivationCommandAuthority {
             UPDATE agent_activations SET payload_json = ?, updated_at = ?
             WHERE id = ? AND project_id = ? AND state IN ('pending', 'retry_pending')
           `);
+          const clearRevision = this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='queued_message_revision'");
+          const recordRevision = this.sqlite.prepare("INSERT INTO activation_sources(activation_id,source_kind,source_id) VALUES(?,'queued_message_revision',?)");
           for (const update of updates) {
             if (updateActivation.run(
               update!.payload,
@@ -708,6 +710,8 @@ export class CoordinationV3ActivationCommandAuthority {
             ).changes !== 1) {
               throw new Error("queued-message sibling changed during edit");
             }
+            clearRevision.run(update!.id);
+            recordRevision.run(update!.id, input.revisionOwnerId);
           }
           edited = true;
           if (resolvedArtifact) {

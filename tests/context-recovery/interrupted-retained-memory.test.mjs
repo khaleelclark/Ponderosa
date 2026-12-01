@@ -5,6 +5,8 @@ import path from 'node:path';
 import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { LocalMemoryService, localMemoryFor } from '../../apps/server/dist/local-memory.js';
 import { withFixture, until } from '../shared/fixture.mjs';
+import { ProviderProcessAuthority } from '../../apps/server/dist/provider-process-authority.js';
+import { CodexAppServerSession } from '../../packages/engines/dist/index.js';
 import { inertCodex } from '../shared/inert-codex.mjs';
 import { ownedChroma } from '../memory/portability-fixture.mjs';
 
@@ -89,9 +91,28 @@ test('an independently recovered native thread can receive another instruction',
   });
 });
 
-test('measured canonical refresh retires a failed handoff and dispatches only the exact guarded continuation', { timeout: 60000 }, async t => {
+async function exerciseMeasuredRefresh(t, race) {
   let store, native, refuseNextOrdinaryRun = false, changePolicy;
-  let refusal;
+  let refusal, oldRuntimeExit, pauseTurn = false;
+  let exitReached = false, turnReached = false;
+  const releaseExit = Promise.withResolvers();
+  const releaseTurn = Promise.withResolvers();
+  const terminateRun = ProviderProcessAuthority.prototype.terminateRun;
+  if (race.endsWith('during exit')) t.mock.method(ProviderProcessAuthority.prototype, 'terminateRun', async function (runId) {
+    if (oldRuntimeExit === runId) {
+      exitReached = true;
+      await releaseExit.promise;
+    }
+    return terminateRun.call(this, runId);
+  });
+  const validateBilling = CodexAppServerSession.prototype.validateBillingMode;
+  if (race.endsWith('after lease')) t.mock.method(CodexAppServerSession.prototype, 'validateBillingMode', async function () {
+    if (pauseTurn) {
+      turnReached = true;
+      await releaseTurn.promise;
+    }
+    return validateBilling.call(this);
+  });
   const requestRollover = CoordinationV3Store.prototype.requestContextRollover;
   t.mock.method(CoordinationV3Store.prototype, 'requestContextRollover', function (input) {
     try { return requestRollover.call(this, input); }
@@ -118,9 +139,9 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
     const rows = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
     const delivery = id => store.sqlite.prepare('SELECT * FROM agent_activations WHERE id=?').get(id);
     const attachments = id => store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id);
-    const queue = async text => {
+    const queue = async (text, activeRunDelivery = 'queue') => {
       f.ok(await f.api('POST', `/api/conversations/${chat.id}/direct-messages`, {
-        text, idempotencyKey: randomUUID(), recipients: [{ agentId: agent.id }], activeRunDelivery: 'queue',
+        text, idempotencyKey: randomUUID(), recipients: [{ agentId: agent.id }], activeRunDelivery,
       }));
       return store.sqlite.prepare(`SELECT id FROM agent_activations WHERE agent_id=? AND kind='human_message'
         AND json_extract(payload_json, '$.communication.text')=?`).get(agent.id, text).id;
@@ -132,7 +153,8 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
     f.ok(await f.api('POST', `/api/agents/${agent.id}/cancel`, { targetRunId: origin.id, idempotencyKey: randomUUID() }));
     await until(() => rows()[0]?.status === 'cancelled', 'origin cancelled');
     await queue('Independently authorized prior follow-up.');
-    await until(async () => (await turns()).length === 2, 'same-thread recovery turn');
+    await until(async () => (await turns()).length === 2 || rows()[1]?.status === 'failed', 'same-thread recovery turn');
+    assert.equal((await turns()).length, 2, JSON.stringify(rows()[1]));
     await native.sendWorkResult('Synthetic measured context.');
     await until(() => store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(agent.id), 'context measurement');
     await native.sendTool('ponderosa_message', { text: 'Canonical prior follow-up reply.' });
@@ -163,9 +185,16 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
     assert.equal(readRollover(failed.rolloverId).handoff_event_id, null);
     const priorResumes = (await native.requests()).filter(x => x.method === 'thread/resume').length;
 
+    const review = async () => {
+      const queued = f.ok(await f.api('GET', `/api/agents/${agent.id}/queued-messages`)).find(item => item.deliveryId === newer);
+      assert.match(queued.canonicalRefreshDeliverySha256, /^[a-f0-9]{64}$/);
+      assert.match(queued.canonicalRefreshPolicySha256, /^[a-f0-9]{64}$/);
+      return { expectedDeliverySha256: queued.canonicalRefreshDeliverySha256, expectedPolicySha256: queued.canonicalRefreshPolicySha256 };
+    };
     const refresh = {
       mode: 'canonical_refresh', expectedSessionId: source.provider_session_id, expectedSourceRunId: source.id,
       expectedSourceFence: source.fencing_token, failedRolloverId: failed.rolloverId, continuationActivationId: newer,
+      ...await review(),
     };
     assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'older attached delivery blocks retirement');
     assert.equal(store.resumeSessionState(agent.id).sessionId, source.provider_session_id);
@@ -203,19 +232,82 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
     store.sqlite.prepare('UPDATE memory_exposure_runs SET attempted=1 WHERE run_id=?').run(origin.id);
     assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'invalidated memory proof blocks retirement');
     store.sqlite.prepare('UPDATE memory_exposure_runs SET attempted=0 WHERE run_id=?').run(origin.id);
-    changePolicy = async () => {
-      changePolicy = undefined;
-      f.ok(await f.api('PUT', policyUrl, { revision: 1, restrictedCapabilityIds: ['browser.interact', 'files.import_host'] }));
-    };
-    assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'policy drift blocks retirement');
-    f.ok(await f.api('PUT', policyUrl, { revision: 2, restrictedCapabilityIds: ['browser.interact'] }));
+    if (race === 'no concurrent change') {
+      changePolicy = async () => {
+        changePolicy = undefined;
+        f.ok(await f.api('PUT', policyUrl, { revision: 1, restrictedCapabilityIds: ['browser.interact', 'files.import_host'] }));
+      };
+      assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'policy drift blocks retirement');
+      f.ok(await f.api('PUT', policyUrl, { revision: 2, restrictedCapabilityIds: ['browser.interact'] }));
+      assert.equal((await f.api('POST', compactUrl, refresh)).status, 409, 'policy change then revert invalidates the review');
+      Object.assign(refresh, await review());
+    }
 
-    const response = await f.api('POST', compactUrl, refresh);
+    const duringExit = race.endsWith('during exit');
+    if (duringExit) oldRuntimeExit = source.id;
+    if (race.endsWith('after lease')) pauseTurn = true;
+    refusal = undefined;
+    const inFlight = f.api('POST', compactUrl, refresh);
+    if (duringExit) {
+      try {
+        await until(() => exitReached, 'guarded old runtime exit');
+        assert.equal(store.resumeSessionState(agent.id), undefined, 'old accepted session is already cleared');
+        assert.deepEqual(attachments(newer), []);
+        if (race === 'edit during exit') {
+          f.ok(await f.api('PATCH', `/api/agents/${agent.id}/queued-messages/${newer}`, {
+            text: 'EDITED_UNREVIEWED_CONTINUATION', idempotencyKey: randomUUID(),
+          }));
+          assert.notEqual(delivery(newer).payload_json, preserved.payload_json);
+        } else if (race === 'policy during exit') {
+          f.ok(await f.api('PUT', policyUrl, { revision: 1, restrictedCapabilityIds: [] }));
+        } else {
+          store.sqlite.prepare("UPDATE context_rollovers SET state='session_retiring' WHERE id=?").run(failed.rolloverId);
+        }
+      } finally {
+        releaseExit.resolve();
+      }
+    }
+    const response = await inFlight;
+    if (duringExit) {
+      assert.equal(response.status, 409);
+      assert.deepEqual(attachments(newer), []);
+      assert.equal((await turns()).length, 2);
+      return;
+    }
     assert.equal(response.status, 200, refusal ?? JSON.stringify(response.body));
     const result = response.body;
     assert.equal(result.mode, 'canonical_refresh');
     assert.equal(readRollover(result.rolloverId).completion_reason, 'no_continuation_required');
     assert.equal(readRollover(failed.rolloverId).state, 'failed');
+    if (race.endsWith('after lease')) {
+      let targetRun;
+      try {
+        await until(() => attachments(newer).length === 1 && turnReached, 'asynchronous native turn admission');
+        targetRun = attachments(newer)[0].run_id;
+        assert.equal((await turns()).length, 2);
+        if (race === 'attachment after lease') {
+          const revised = JSON.parse(delivery(newer).payload_json);
+          revised.dispatch.recipients[0].attachments = [{ id: 'unreviewed-synthetic-attachment' }];
+          // A queued-edit API would refuse a leased delivery. Simulate a
+          // concurrent attachment revision at the durable intake boundary.
+          store.sqlite.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify(revised), newer);
+          assert.equal(revised.communication.text, freshText);
+        } else if (race === 'competing activation after lease') {
+          const competing = await queue('Competing synthetic activation', 'steer');
+          assert.deepEqual(attachments(competing), []);
+        } else {
+          store.sqlite.prepare('DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?').run(agent.id, chat.id);
+        }
+      } finally {
+        releaseTurn.resolve();
+      }
+      await until(() => rows().find(row => row.id === targetRun)?.status === 'failed', 'guarded admission refusal');
+      assert.equal(store.sqlite.prepare("SELECT submitted_at FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(targetRun).submitted_at, null);
+      assert.equal((await turns()).length, 2);
+      assert.equal(attachments(newer).length, 1);
+      assert.equal(new CoordinationV3Store(store.sqlite).peekNextRunnable(), undefined);
+      return;
+    }
     await until(async () => (await turns()).length === 3, 'preserved continuation dispatches in fresh native thread');
     const [first, recovered, next] = await turns();
     assert.equal(first.params.threadId, recovered.params.threadId);
@@ -235,10 +327,17 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
     assert.equal(delivery(newer).payload_json, preserved.payload_json);
     assert.equal(store.getAgent(agent.id).conversationId, chat.id);
     for (const event of authoredEvents) assert.deepEqual(store.getCommunicationEvent(chat.projectId, event.eventId), event);
+    await native.sendWorkResult('Synthetic fresh context occupancy.');
     await native.sendTool('ponderosa_message', { text: 'Canonical guarded continuation reply.' });
     await until(() => rows().find(row => row.id === run[0].run_id)?.status === 'completed', 'fresh continuation completed');
     assert.equal((await turns()).length, 3);
     assert.equal(attachments(newer).length, 1);
+    const followUp = await queue('Independent synthetic work after acknowledgement.');
+    await until(async () => (await turns()).length === 4, 'next independent work after the guarded receipt');
+    assert.equal((await turns())[3].params.threadId, next.params.threadId);
+    await native.sendTool('ponderosa_message', { text: 'Independent work completed.' });
+    await until(() => rows().find(row => row.id === attachments(followUp)[0]?.run_id)?.status === 'completed',
+      'independent work completed');
   }, {
     storeFactory: root => (store = new AgentStore(root)),
     nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
@@ -250,4 +349,11 @@ test('measured canonical refresh retires a failed handoff and dispatches only th
       provision: true,
     }),
   });
-});
+}
+
+for (const race of [
+  'no concurrent change', 'edit during exit', 'policy during exit', 'unrelated cleanup during exit',
+  'attachment after lease', 'competing activation after lease', 'stale scope after lease',
+]) {
+  test(`measured canonical refresh with ${race}`, { timeout: 60000 }, t => exerciseMeasuredRefresh(t, race));
+}

@@ -1,3 +1,4 @@
+import { assertCanonicalRefreshDispatch } from "./coordination-v3-canonical-refresh.js";
 import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js";
 import type { RuntimeInputFile } from "@ponderosa/core";
 import {payloadHash} from './coordination-v3-canonical-json.js';
@@ -149,6 +150,10 @@ export { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@pon
 /** Transactional authority for Communication V3. Runtime telemetry may mirror
  * these transitions, but scheduler decisions must read this store. */
 export class CoordinationV3Store {
+  assertCanonicalRefreshDispatch(input: Parameters<typeof assertCanonicalRefreshDispatch>[2]): boolean {
+    return assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, input);
+  }
+
   /** Host-only: immutable retained selection, never provider-supplied rows or actors. */
   reviewHostCoordinationCut(branchId:string,executionId:string,input:{checkpointId:number;expectedHash:string},grant:HostArtifactGrant):import('@ponderosa/core').BranchHostGraphReviewDto {
     return new CoordinationV3CutRestorationAuthority(this.sqlite,input=>this.createActivation(input)).review(branchId,executionId,input,grant);
@@ -359,6 +364,7 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority = new CoordinationV3RunLifecycleAuthority(
       sqlite,
       this.support,
+      this.runtimeScopeAuthority,
       this.questionAuthority,
       this.activationLifecycle,
       input => this.updateRequest(input),
