@@ -258,6 +258,34 @@ export class AgentCommunicationProjectionLedger {
       : undefined;
   }
 
+  getConversationAttachmentIds(conversationId: string): Set<string> {
+    const conversation = this.getConversation(conversationId);
+    const ids = new Set<string>();
+    if (!conversation) return ids;
+    const { projectId } = conversation;
+    const events = this.communicationIndex(projectId).byId;
+    const room = (id: string) => id === conversationId ? conversation : undefined;
+    for (const projection of this.projectionIndex(projectId).projections) {
+      if (projection.projectionKey !== conversationId ||
+          (projection.surface !== "conversation" && projection.surface !== "collaboration_view") ||
+          !projection.message) continue;
+      const artifactIds = events.get(projection.eventId)?.artifactIds;
+      if (!projection.message.attachments?.length && !artifactIds?.length) continue;
+      if (!this.communicationProjectionAllowed(projectId, projection, room)) continue;
+      for (const attachment of projection.message.attachments ?? []) {
+        if (attachment.agentId === conversationId) ids.add(attachment.id);
+      }
+      if (artifactIds?.length) {
+        for (const attachment of this.resolveManagedArtifactAttachments(
+          projectId, artifactIds, this.managedArtifactAttachmentMetadataAuthority,
+        )) {
+          if (attachment.agentId === conversationId) ids.add(attachment.id);
+        }
+      }
+    }
+    return ids;
+  }
+
   readProjectedCommunicationMessages(
     projectId: string,
     surface: CommunicationProjection["surface"],

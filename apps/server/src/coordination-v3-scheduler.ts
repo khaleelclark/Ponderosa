@@ -101,6 +101,7 @@ export class CoordinationV3Scheduler {
   private workflowJob?: Promise<void>;
   private contextRecoveryJob?: Promise<void>;
   private stopped = false;
+  private started = false;
   private leasingPaused = false;
   private maintenanceDrains = 0;
   private passFailures = 0;
@@ -135,6 +136,7 @@ export class CoordinationV3Scheduler {
       workerId: string;
       maxConcurrentRuns?: number;
       pollMs?: number;
+      holdUntilStart?: boolean;
       leaseMs?: number;
       coalesceLimit?: number;
       maxDeliveryFailures?: number;
@@ -179,17 +181,19 @@ export class CoordinationV3Scheduler {
 
   start(): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (this.started) return;
     this.store.pruneSettledOutboxes();
     this.store.maintainCommunicationV4NextRunDeliveries();
+    this.started = true;
     this.schedule(0);
   }
 
   notify(): void {
-    if (!this.stopped) this.schedule(0);
+    this.schedule(0);
   }
 
   isLeasingRuns(): boolean {
-    return !this.stopped && !this.leasingPaused;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -593,7 +597,7 @@ export class CoordinationV3Scheduler {
   }
 
   private schedule(delayMs: number): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || (this.options.holdUntilStart && !this.started)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Poll admission independently of slow preparation/provider startup.
