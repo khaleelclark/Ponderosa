@@ -65,6 +65,14 @@ async function fixture(t) {
         return `ext4 ${host.volumeId}\n`;
       }
       if (executable === '/usr/bin/journalctl') {
+        if (args.includes('--user')) {
+          const boot = args.find(arg => arg.startsWith('--boot=')).slice(7);
+          const preboot = args.some(arg => arg.startsWith('--since=@'));
+          assert.equal(boot, (preboot ? oldBoot : host.bootId).replaceAll('-', ''));
+          assert.ok(args.includes('--user-unit=ponderosa-dev.service'));
+          assert.ok(args.includes('--user-unit=ponderosa-browser-dev.service'));
+          return host.writerLogged === (preboot ? 'before-reboot' : 'after-reboot') ? '{"MESSAGE":"writer started"}\n' : '';
+        }
         return JSON.stringify([
           { index: -1, boot_id: host.previousBootId.replaceAll('-', '') },
           { index: 0, boot_id: host.bootId.replaceAll('-', '') },
@@ -91,7 +99,7 @@ test('a new Pine boot archives exact original bytes and can replay an interrupte
   const f = await fixture(t);
   const frozen = f.run(f.freeze);
   assert.deepEqual(f.run(f.freeze), frozen);
-  const apply = { kind: 'apply', approvedPlanSha256: frozen.planSha256 };
+  const apply = { kind: 'apply', approvedPlanSha256: frozen.planSha256, approvedPostbootId: newBoot };
   const rawPlan = await readFile(path.join(f.audit, 'plan.json'));
   assert.equal(sha(rawPlan), frozen.planSha256);
   const plan = JSON.parse(rawPlan);
@@ -103,6 +111,15 @@ test('a new Pine boot archives exact original bytes and can replay an interrupte
   f.host.previousBootId = randomUUID();
   assert.throws(() => f.run(apply), /boot transition does not match/);
   f.host.previousBootId = oldBoot;
+  f.host.bootId = randomUUID();
+  assert.throws(() => f.run(apply), /boot transition does not match/);
+  f.host.bootId = newBoot;
+  for (const phase of ['before-reboot', 'after-reboot']) {
+    f.host.writerLogged = phase;
+    assert.throws(() => f.run(apply), /writer journal entry/);
+    assert.deepEqual(await readdir(f.audit), ['plan.json']);
+  }
+  delete f.host.writerLogged;
   f.failFinalObservation();
   assert.throws(() => f.run(apply), /writer fence became unavailable/);
   assert.equal((await readdir(f.source)).length, 3);
@@ -111,7 +128,7 @@ test('a new Pine boot archives exact original bytes and can replay an interrupte
   assert.equal(JSON.parse(transition).newBootId, newBoot);
 
   f.host.bootId = randomUUID();
-  assert.throws(() => f.run(apply), /observed postboot transition changed/);
+  assert.throws(() => f.run({ ...apply, approvedPostbootId: f.host.bootId }), /observed postboot transition changed/);
   f.host.bootId = newBoot;
   assert.equal(f.run(apply).status, 'retired');
   assert.equal(f.run(apply).status, 'already-retired');
@@ -134,7 +151,7 @@ test('wrong approvals, host, package, active writers and receipt drift keep all 
   finally { writer.close(); }
 
   const { planSha256 } = f.run(f.freeze);
-  const apply = { kind: 'apply', approvedPlanSha256: planSha256 };
+  const apply = { kind: 'apply', approvedPlanSha256: planSha256, approvedPostbootId: newBoot };
   f.host.bootId = newBoot;
   assert.throws(() => f.run({ ...apply, approvedPlanSha256: 'd'.repeat(64) }), /lacks exact approval/);
   const originalHost = { ...f.host };
@@ -157,4 +174,22 @@ test('wrong approvals, host, package, active writers and receipt drift keep all 
   assert.throws(() => f.run(apply), /version-2 custody/);
   assert.equal((await readdir(f.source)).length, 3);
   assert.deepEqual(await readdir(f.audit), ['plan.json']);
+});
+
+
+test('an ext4 mapper renumber can retire the same root while a different inode remains held', options, async t => {
+  const f = await fixture(t);
+  f.run(f.freeze);
+  f.host.bootId = newBoot;
+  const planFile = path.join(f.audit, 'plan.json');
+  const plan = JSON.parse(await readFile(planFile));
+  const [device, inode] = plan.rootIdentity.split(':');
+  const previousDevice = BigInt(device) + 1n;
+  for (const frozenInode of [BigInt(inode) + 1n, inode]) {
+    const rawPlan = JSON.stringify({ ...plan, rootIdentity: `${previousDevice}:${frozenInode}` });
+    await writeFile(planFile, rawPlan);
+    const apply = { kind: 'apply', approvedPlanSha256: sha(rawPlan), approvedPostbootId: newBoot };
+    if (frozenInode === inode) assert.equal(f.run(apply).status, 'retired');
+    else assert.throws(() => f.run(apply), /host, root, release, or boot/);
+  }
 });

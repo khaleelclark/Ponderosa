@@ -10,6 +10,7 @@ import path from "node:path";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const sha256 = /^[a-f0-9]{64}$/u;
 const machineId = /^[a-f0-9]{32}$/u;
+const writerUnits = ["ponderosa-dev.service", "ponderosa-browser-dev.service"];
 const cleanId = /^[a-zA-Z0-9_:-]{1,160}$/u;
 
 interface HostFence {
@@ -40,7 +41,7 @@ interface RecoveryContext {
 
 type Phase =
   | { kind: "freeze"; receiptHashes: readonly string[]; historicalMachineId: string; historicalBootId: string }
-  | { kind: "apply"; approvedPlanSha256: string };
+  | { kind: "apply"; approvedPlanSha256: string; approvedPostbootId: string };
 
 interface FrozenPlan {
   version: 1;
@@ -66,7 +67,7 @@ function digest(body: Buffer): string {
 function observeFrozenHost(dataDir: string, verifyPreviousBoot: boolean): HostFence {
   const runtime = `/run/user/${process.getuid?.()}`;
   const properties = ["LoadState", "UnitFileState", "ActiveState", "SubState", "MainPID", "ControlPID", "NeedDaemonReload"];
-  for (const unit of ["ponderosa-dev.service", "ponderosa-browser-dev.service"]) {
+  for (const unit of writerUnits) {
     const observed = execFileSync("/usr/bin/systemctl", ["--user", "show", ...properties.map(prop => `--property=${prop}`), unit], {
       encoding: "utf8", timeout: 3000, env: { XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus`, LANG: "C" },
     });
@@ -95,6 +96,21 @@ function observeFrozenHost(dataDir: string, verifyPreviousBoot: boolean): HostFe
     host.previousBootId = history[0].boot_id;
   }
   return host;
+}
+
+function verifyWriterHistory(plan: FrozenPlan, host: HostFence): void {
+  if (!Number.isFinite(Date.parse(plan.frozenAt))) refuse("invalid writer freeze time");
+  const units = writerUnits.map(unit => `--user-unit=${unit}`);
+  for (const [bootId, timeFilter] of [
+    [plan.host.bootId, [`--since=@${Math.floor(Date.parse(plan.frozenAt) / 1000)}`]],
+    [host.bootId, []],
+  ] as const) {
+    const entries = execFileSync("/usr/bin/journalctl", [
+      "--user", `--boot=${bootId.replaceAll("-", "")}`, ...timeFilter, ...units,
+      "--quiet", "--no-pager", "--output=json", "--lines=1",
+    ], { encoding: "utf8", timeout: 3000 });
+    if (entries.trim()) refuse("a Pine Dev writer journal entry occurred during the maintenance hold");
+  }
 }
 
 function exists(filename: string): boolean {
@@ -162,7 +178,7 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
 } {
   if (process.platform !== "linux" || !path.isAbsolute(context.dataDir) || !sha256.test(context.packageManifestSha256) ||
       !sha256.test(context.qualificationSha256) ||
-      (phase.kind === "apply" && !sha256.test(phase.approvedPlanSha256))) refuse("missing exact Linux maintenance identity");
+      (phase.kind === "apply" && (!sha256.test(phase.approvedPlanSha256) || !uuid.test(phase.approvedPostbootId)))) refuse("missing exact Linux maintenance identity");
   if (digest(readHostFile(new URL("../../../build-manifest.json", import.meta.url))) !== context.packageManifestSha256) {
     refuse("installed package manifest does not match the reviewed digest");
   }
@@ -210,12 +226,15 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
     const rawPlan = privateFile(planFile);
     if (digest(rawPlan) !== phase.approvedPlanSha256) refuse("freeze plan lacks exact approval");
     const plan = parseCustodyJson(rawPlan) as FrozenPlan;
+    // A device-mapper minor can change across boots. The ext4 UUID and inode bind the root across that change.
     if (plan.version !== 1 || plan.kind !== "pine_legacy_browser_custody" || plan.dataDir !== dataDir ||
-        plan.rootIdentity !== rootIdentity || plan.stateGeneration !== state.generationId ||
+        !/^\d+:\d+$/u.test(plan.rootIdentity) || plan.rootIdentity.split(":")[1] !== rootIdentity.split(":")[1] ||
+        plan.stateGeneration !== state.generationId ||
         plan.packageManifestSha256 !== context.packageManifestSha256 || plan.qualificationSha256 !== context.qualificationSha256 ||
         plan.host?.machineId !== host.machineId || plan.host.volumeId !== host.volumeId ||
         !uuid.test(plan.host.bootId) || plan.host.bootId === host.bootId ||
-        plan.host.bootId.replaceAll("-", "") !== host.previousBootId) refuse("host, root, release, or boot transition does not match");
+        plan.host.bootId.replaceAll("-", "") !== host.previousBootId || host.bootId !== phase.approvedPostbootId) refuse("host, root, release, or boot transition does not match");
+    verifyWriterHistory(plan, host);
     const alreadyRetired = exists(originals);
     if (alreadyRetired === exists(source)) refuse("ambiguous checkpoint and archive locations");
     const receipts = readReceipts(alreadyRetired ? originals : source);
@@ -235,6 +254,7 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
         physicalDirectoryIdentity(dataDir) !== rootIdentity) {
       refuse("writer freeze or host identity changed before disposition");
     }
+    verifyWriterHistory(plan, recheckedHost);
     if (!alreadyRetired) {
       if (JSON.stringify(receipts) !== JSON.stringify(readReceipts(source))) refuse("checkpoint bytes changed before disposition");
       renameSync(source, originals);

@@ -13,6 +13,7 @@ try {
       "historical-boot-id": { type: "string" },
       "receipt-sha256": { type: "string", multiple: true },
       "approved-plan-sha256": { type: "string" },
+      "approved-postboot-id": { type: "string" },
     },
   });
   const [command] = positionals;
@@ -24,14 +25,15 @@ try {
   const historicalBootId = values["historical-boot-id"];
   const receiptHashes = values["receipt-sha256"];
   const approvedPlanSha256 = values["approved-plan-sha256"];
+  const approvedPostbootId = values["approved-postboot-id"];
   if (positionals.length !== 1 || !dataDir || !packageManifestSha256 || !qualification || !qualificationSha256 ||
-      !(command === "freeze" && receiptHashes && historicalMachineId && historicalBootId && !approvedPlanSha256 ||
-        command === "apply" && approvedPlanSha256 && !receiptHashes && !historicalMachineId && !historicalBootId)) {
-    throw new Error("Expected freeze with exact receipt hashes, or apply with an approved freeze-plan digest, plus an exact package and qualification digest");
+      !(command === "freeze" && receiptHashes && historicalMachineId && historicalBootId && !approvedPlanSha256 && !approvedPostbootId ||
+        command === "apply" && approvedPlanSha256 && approvedPostbootId && !receiptHashes && !historicalMachineId && !historicalBootId)) {
+    throw new Error("Expected freeze with exact receipt hashes, or apply with an approved freeze-plan digest and exact first postboot ID, plus an exact package and qualification digest");
   }
   const result = recoverFrozenLegacyBrowserCustody({ dataDir, packageManifestSha256, qualificationFile: qualification, qualificationSha256 },
     command === "freeze" ? { kind: "freeze", receiptHashes: receiptHashes!, historicalMachineId: historicalMachineId!,
-      historicalBootId: historicalBootId! } : { kind: "apply", approvedPlanSha256: approvedPlanSha256! });
+      historicalBootId: historicalBootId! } : { kind: "apply", approvedPlanSha256: approvedPlanSha256!, approvedPostbootId: approvedPostbootId! });
   console.log(JSON.stringify(result));
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Legacy browser recovery refused");
