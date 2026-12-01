@@ -184,6 +184,13 @@
       "origin": "Regression for drained Windows Job false liveness after close"
     },
     {
+      "path": "tests/browser/legacy-browser-recovery.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Linux native state-directory lease, synthetic boot observations"
+    },
+    {
       "path": "tests/browser/retained-custody.test.mjs",
       "feature": "browser",
       "lane": "server",

@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { AgentStore } from '../../packages/agents/dist/index.js';
+import { recoverFrozenLegacyBrowserCustody } from '../../apps/server/dist/browser-legacy-recovery.js';
+
+const options = { skip: process.platform !== 'linux', timeout: 30_000 };
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const oldBoot = randomUUID();
+const newBoot = randomUUID();
+
+async function fixture(t) {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'pbr-legacy-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  new AgentStore(dataDir).close();
+  const source = path.join(dataDir, 'retained-browser-sessions');
+  const audit = path.join(dataDir, 'retained-browser-legacy-cutover');
+  await mkdir(source, { mode: 0o700 });
+  const receipts = [];
+  for (let index = 0; index < 3; index++) {
+    const id = randomUUID();
+    const conversationId = randomUUID();
+    const record = {
+      checkpointVersion: 2, id, owner: { version: 1, kind: 'chat', conversationId }, conversationId,
+      projectId: randomUUID(), agentId: `project-browser:${randomUUID()}`, runId: `browser:${randomUUID()}`,
+      profileMode: 'disposable', openedAt: '2026-11-30T21:00:00.000Z', controlEpoch: index + 1,
+    };
+    const filename = `${id}.json`;
+    const bytes = Buffer.from(JSON.stringify(record));
+    await writeFile(path.join(source, filename), bytes, { mode: 0o600 });
+    receipts.push({ filename, bytes, record });
+  }
+
+  const historicalMachineId = 'a'.repeat(32);
+  const host = { machineId: historicalMachineId, bootId: oldBoot, volumeId: randomUUID() };
+  let observations = 0;
+  const ctx = {
+    dataDir, packageManifestSha256: 'b'.repeat(64), qualificationSha256: 'c'.repeat(64),
+    observeFrozenHost() {
+      if (++observations === interruption) throw new Error('fixture writer fence became unavailable');
+      return { ...host };
+    },
+  };
+  let interruption = -1;
+  const run = phase => recoverFrozenLegacyBrowserCustody(ctx, phase);
+  const freeze = {
+    kind: 'freeze', receiptHashes: receipts.map(receipt => sha(receipt.bytes)),
+    historicalMachineId, historicalBootId: oldBoot,
+  };
+  return { dataDir, source, audit, receipts, host, ctx, run, freeze, failFinalObservation: () => { interruption = observations + 2; } };
+}
+
+test('a new Pine boot archives exact original bytes and can replay an interrupted disposition', options, async t => {
+  const f = await fixture(t);
+  const frozen = f.run(f.freeze);
+  assert.deepEqual(f.run(f.freeze), frozen);
+  const apply = { kind: 'apply', approvedPlanSha256: frozen.planSha256 };
+  const rawPlan = await readFile(path.join(f.audit, 'plan.json'));
+  assert.equal(sha(rawPlan), frozen.planSha256);
+  const plan = JSON.parse(rawPlan);
+  assert.equal(plan.qualificationSha256, f.ctx.qualificationSha256);
+  assert.deepEqual(plan.receipts.map(item => item.ownerId).sort(), f.receipts.map(item => `chat-browser:v1:${item.record.conversationId}`).sort());
+  assert.throws(() => f.run(apply), /boot transition does not match/);
+
+  f.host.bootId = newBoot;
+  f.failFinalObservation();
+  assert.throws(() => f.run(apply), /writer fence became unavailable/);
+  assert.equal((await readdir(f.source)).length, 3);
+  const transitionFile = path.join(f.audit, 'transition.json');
+  const transition = await readFile(transitionFile);
+  assert.equal(JSON.parse(transition).newBootId, newBoot);
+
+  f.host.bootId = randomUUID();
+  assert.throws(() => f.run(apply), /observed postboot transition changed/);
+  f.host.bootId = newBoot;
+  assert.equal(f.run(apply).status, 'retired');
+  assert.equal(f.run(apply).status, 'already-retired');
+  await assert.rejects(readdir(f.source), { code: 'ENOENT' });
+  for (const receipt of f.receipts) {
+    assert.deepEqual(await readFile(path.join(f.audit, 'originals', receipt.filename)), receipt.bytes);
+  }
+  assert.deepEqual(await readFile(transitionFile), transition);
+});
+
+test('wrong approvals, host, package, active writers and receipt drift keep all checkpoints', options, async t => {
+  const f = await fixture(t);
+  assert.throws(() => f.run({ ...f.freeze, historicalBootId: newBoot }), /historical Pine boot/);
+  assert.throws(() => f.run({ ...f.freeze, receiptHashes: ['d'.repeat(64), ...f.freeze.receiptHashes.slice(1)] }), /approved checkpoint hashes differ/);
+  const writer = new AgentStore(f.dataDir);
+  try { assert.throws(() => f.run(f.freeze)); }
+  finally { writer.close(); }
+
+  const { planSha256 } = f.run(f.freeze);
+  const apply = { kind: 'apply', approvedPlanSha256: planSha256 };
+  f.host.bootId = newBoot;
+  assert.throws(() => f.run({ ...apply, approvedPlanSha256: 'd'.repeat(64) }), /lacks exact approval/);
+  const originalHost = { ...f.host };
+  f.host.machineId = 'd'.repeat(32);
+  assert.throws(() => f.run(apply), /host, root, release, or boot/);
+  Object.assign(f.host, originalHost, { volumeId: randomUUID() });
+  assert.throws(() => f.run(apply), /host, root, release, or boot/);
+  Object.assign(f.host, originalHost);
+  f.ctx.packageManifestSha256 = 'd'.repeat(64);
+  assert.throws(() => f.run(apply), /host, root, release, or boot/);
+  f.ctx.packageManifestSha256 = 'b'.repeat(64);
+
+  const [receipt] = f.receipts;
+  const file = path.join(f.source, receipt.filename);
+  await writeFile(file, Buffer.concat([receipt.bytes, Buffer.from('\n')]));
+  assert.throws(() => f.run(apply), /bytes or owner scope changed/);
+  const replacement = { ...receipt.record, checkpointVersion: 3, launchGeneration: randomUUID() };
+  await writeFile(file, JSON.stringify(replacement));
+  assert.throws(() => f.run(apply), /version-2 custody/);
+  assert.equal((await readdir(f.source)).length, 3);
+  assert.deepEqual(await readdir(f.audit), ['plan.json']);
+});
