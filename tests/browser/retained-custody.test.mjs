@@ -15,6 +15,7 @@ import { BrowserLaunchCgroup } from '../../apps/server/dist/browser-launch-cgrou
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { CoordinationV3Scheduler } from '../../apps/server/dist/coordination-v3-scheduler.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
+import { fixture as schedulerFixture, until } from '../shared/fixture.mjs';
 
 const options = { skip: process.platform === 'win32', timeout: 30_000 };
 
@@ -336,25 +337,52 @@ test('resume requires a fresh broker check even with a recently live retained dr
 });
 
 test('broker loss after resume pauses admission and requires explicit resume after recovery', options, async t => {
-  const f = await fixture(t);
-  await f.startBroker();
-  await f.startApp();
-  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
-  const hiddenSocket = `${f.socket}.held`;
-  await rename(f.socket, hiddenSocket);
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-scheduler-'));
+  const socket = path.join(root, 'browser.sock');
+  const hiddenSocket = `${socket}.held`;
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const broker = await startBrowserService(socket, root, async () => assert.fail('Scheduler fixture should never open a browser'));
+  let store;
+  let f;
   try {
-    const deadline = Date.now() + 4_000;
-    while ((await f.api('GET', '/api/launcher/status')).leasingRuns) {
-      assert.ok(Date.now() < deadline, 'named broker socket was lost without pausing leasing');
-      await delay(25);
+    f = await schedulerFixture({ browserServiceSocket: socket, storeFactory: dir => (store = new AgentStore(dir)) });
+    const chat = await f.createChat('Broker outage admission');
+    const agent = await f.createIdleAgent(chat, 'Controlled scheduler worker');
+    const runs = () => store.sqlite.prepare('SELECT id, status FROM scheduler_runs WHERE agent_id = ?').all(agent.id);
+    const injections = () => store.sqlite.prepare(`
+      SELECT injection.id, injection.state FROM scheduler_prompt_injections injection
+      JOIN scheduler_runs run ON run.id = injection.run_id WHERE run.agent_id = ?
+    `).all(agent.id);
+    const paused = async () => !(await f.api('GET', '/api/launcher/status').then(f.ok)).leasingRuns;
+    const assertUndelivered = () => {
+      assert.deepEqual(runs(), []);
+      assert.deepEqual(injections(), []);
+      assert.equal(f.turns.length, 0);
+    };
+
+    assert.equal((await f.api('POST', '/api/deployment/resume').then(f.ok)).leasingRuns, true);
+    await rename(socket, hiddenSocket);
+    try {
+      await f.send(agent.id, 'Complete this queued synthetic activation exactly once.');
+      assert.ok(store.sqlite.prepare('SELECT 1 FROM agent_activations WHERE agent_id = ?').get(agent.id));
+      await until(paused, 'broker outage to pause leasing', 4_000);
+      assert.equal((await f.api('GET', '/api/ready')).status, 503);
+      assertUndelivered();
+    } finally {
+      await rename(hiddenSocket, socket);
     }
-    assert.equal((await f.api('GET', '/api/ready', 503)).checks.retainedBrowserCustody.ok, false);
-    await f.api('PATCH', `/api/conversations/${f.chat.id}`, 200, { title: 'Queued during broker outage', defaultEngine: null });
+    assert.equal(await paused(), true);
+    assertUndelivered();
+    assert.equal((await f.api('POST', '/api/deployment/resume').then(f.ok)).leasingRuns, true);
+    const detail = await f.settled(agent.id);
+    assert.deepEqual(runs().map(run => run.status), ['completed']);
+    assert.deepEqual(injections().map(injection => injection.state), ['acknowledged']);
+    assert.equal(f.turns.length, 1);
+    assert.equal(detail.messages.filter(message => message.role === 'assistant' && message.text === 'Explicit fixture reply').length, 1);
   } finally {
-    await rename(hiddenSocket, f.socket);
+    try { await f?.dispose(); }
+    finally { await broker.close(); }
   }
-  assert.equal((await f.api('GET', '/api/launcher/status')).leasingRuns, false);
-  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
 });
 
 test('broker failure during candidate preflight cannot reach the Run lease transaction', async t => {
