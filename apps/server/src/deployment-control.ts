@@ -13,6 +13,7 @@ import { browserResidueCleanupBlockers, browserResidueCleanupStatus } from "./br
 interface DeploymentControlContext {
   dataDir: string;
   startDrained?: boolean;
+  browserCustodyUnverified(): boolean;
   workflowStatus?():{authorities:number;pendingCleanupOperations:number;retainedTeardownFailures:number;blockers:ReadinessDto['deploymentDrain']['blockers']}|undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -88,8 +89,11 @@ export function createDeploymentControl(
     const projectCleanup = store.listPendingProjectDeletions();
     const committedProjectCleanup = store.listPendingProjectDeletionReceipts();
     const agentCleanup = store.listPendingAgentDeletionReceipts();
+    const retainedBrowserCustody = Math.max(
+      projectBrowserSessions.unresolvedRetainedCustody(browserSessions), Number(context.browserCustodyUnverified()),
+    );
     const browserResidue = browserResidueCleanupStatus(dataDir);
-    const pendingCleanupOperations = runtimeCleanupOperations + browserCleanupOperations + browserResidue.pending +
+    const pendingCleanupOperations = runtimeCleanupOperations + browserCleanupOperations + browserResidue.pending + retainedBrowserCustody +
       projectCleanup.length + committedProjectCleanup.length + agentCleanup.length + workflow.pendingCleanupOperations;
     const retainedTeardownFailures = runtimeFailures + browserFailures + browserResidue.failed +
       projectCleanup.filter((entry) => Boolean(entry.lastError)).length +
@@ -126,6 +130,11 @@ export function createDeploymentControl(
       ...workflow.blockers,
       ...browserSessions.authorityBlockers("run_browser"),
       ...projectBrowserSessions.authorityBlockers("project_browser", deploymentDraining),
+      ...(retainedBrowserCustody ? [{
+        kind: "browser_custody" as const,
+        status: "unresolved",
+        reason: `${retainedBrowserCustody} retained browser checkpoint(s) lack confirmed process custody`,
+      }] : []),
       ...browserResidueCleanupBlockers(dataDir).map((reason) => ({ kind: "browser_residue" as const, reason })),
       ...projectCleanup.map((entry) => ({ kind: "project_cleanup" as const, reason: entry.lastError ? `cleanup failed: ${entry.lastError}` : "cleanup pending", projectId: entry.projectId })),
       ...committedProjectCleanup.map((entry) => ({ kind: "project_cleanup" as const, reason: entry.lastError ? `cleanup failed: ${entry.lastError}` : "cleanup receipt pending", projectId: entry.projectId })),
@@ -141,6 +150,7 @@ export function createDeploymentControl(
       workflowAuthorities:workflow.authorities,
       providerAuthorities,
       browserAuthorities,
+      retainedBrowserCustody,
       pendingCleanupOperations,
       retainedTeardownFailures,
       blockers: blockers.slice(0, 50),

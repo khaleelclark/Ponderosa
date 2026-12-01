@@ -167,6 +167,8 @@ export class CoordinationV3Scheduler {
       onRunLeased?: (lease: SchedulerLease) => void;
       /** Keep durable work queued while its provider is known unavailable. */
       blockedAgentIds?: () => readonly string[] | Promise<readonly string[]>;
+      /** Fresh supervision check before new Run, steering or workflow admission. */
+      checkAdmission?: () => Promise<boolean>;
       /** Preflight exactly the candidate that the subsequent claim may lease. */
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
@@ -305,6 +307,7 @@ export class CoordinationV3Scheduler {
           if (typeof agentId === "string") this.options.onMessageDeliveryChanged?.(agentId);
         }
       }
+      if (this.options.checkAdmission) await this.checkAdmission();
       if (this.isLeasingRuns() && this.options.reconcileContextRecoveries && !this.contextRecoveryJob) {
         const job=this.trackDispatch(async()=>{
           try { await this.options.reconcileContextRecoveries!(); }
@@ -341,6 +344,7 @@ export class CoordinationV3Scheduler {
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
+        if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
@@ -373,6 +377,13 @@ export class CoordinationV3Scheduler {
     // Callers may await this pass's work, but the admission lock is already free.
     await Promise.all(jobs);
     return dispatched;
+  }
+
+  private async checkAdmission(): Promise<void> {
+    if (this.isLeasingRuns() && this.options.checkAdmission && !await this.options.checkAdmission()) {
+      // Set the fence without waiting for this very pass to finish.
+      this.leasingPaused = true;
+    }
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {

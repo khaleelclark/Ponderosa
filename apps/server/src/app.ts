@@ -516,6 +516,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     projectBrowserScope,
     projectBrowserSessions,
     restoreSharedBrowsers,
+    verifyRetainedBrowserCustody,
+    verifyBrowserBrokerLease,
   } = createBrowserAuthority({
     assets,
     dataDir: opts.dataDir,
@@ -822,7 +824,19 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   });
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
-  app.addHook("onReady", restoreSharedBrowsers);
+  let browserRecoveryIncomplete = false;
+  let browserBrokerUnverified = false;
+  app.addHook("onReady", async () => {
+    try { await restoreSharedBrowsers(); }
+    catch (error) {
+      browserRecoveryIncomplete = true;
+      app.log.warn({ err: error }, "Retained browser startup recovery is incomplete.");
+    }
+    if (browserRecoveryIncomplete || projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
+      deploymentControl.setDraining(true);
+      await coordinationV3Scheduler.pauseLeasing();
+    }
+  });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ProjectDeletionInProgressError) {
       return reply.code(409).send({ error: error.message });
@@ -945,6 +959,14 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
+    checkAdmission: verifyBrowserBrokerLease && (async () => {
+      try {
+        if (await verifyBrowserBrokerLease()) return true;
+      } catch { /* Loss of the exact broker lease is a deployment hold. */ }
+      browserBrokerUnverified = true;
+      deploymentControl.setDraining(true);
+      return false;
+    }),
     workflowOperations:{
       tick:async admit=>{
         const codex = engines.get("codex");
@@ -1009,6 +1031,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   deploymentControl = createDeploymentControl(app, {
     dataDir: opts.dataDir,
     startDrained: opts.startDrained,
+    browserCustodyUnverified: () => browserRecoveryIncomplete || browserBrokerUnverified,
     workflowStatus:()=>{
       const scripts=branchScripts?.authorityStatus();
       if(!scripts)return undefined;
@@ -1237,6 +1260,12 @@ app.server.on("upgrade", linkPreviewUpgrade);
     isClosed: () => closed,
     setDeploymentDraining: deploymentControl.setDraining,
     deploymentDrainSnapshot,
+    async verifyBrowserBrokerForResume() {
+      if (browserRecoveryIncomplete) return false;
+      try { browserBrokerUnverified = !await verifyRetainedBrowserCustody(); }
+      catch { browserBrokerUnverified = true; }
+      return !browserBrokerUnverified;
+    },
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,

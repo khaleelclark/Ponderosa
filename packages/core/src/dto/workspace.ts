@@ -1114,11 +1114,13 @@ export interface ReadinessDto {
     workflowAuthorities:number;
     providerAuthorities: number;
     browserAuthorities: number;
+    /** Durable checkpoints without an exact live authority or observed termination. */
+    retainedBrowserCustody: number;
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */
     blockers: Array<{
-      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "project_cleanup" | "agent_cleanup";
+      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "browser_custody" | "project_cleanup" | "agent_cleanup";
       reason: string;
       id?: string;
       projectId?: string;
@@ -1138,6 +1140,7 @@ export interface ReadinessDto {
     processContainment: ReadinessCheckDto;
     /** Browser profile/upload residue awaiting durable cleanup. Diagnostic only. */
     browserResidueCleanup: ReadinessCheckDto;
+    retainedBrowserCustody: ReadinessCheckDto;
     runtimes: ReadinessCheckDto;
     communicationMigration: ReadinessCheckDto;
   };
