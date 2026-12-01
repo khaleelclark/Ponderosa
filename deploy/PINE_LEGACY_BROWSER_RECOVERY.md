@@ -24,7 +24,7 @@ Review the private `retained-browser-legacy-cutover/plan.json` against the appro
 
 ## On the new boot
 
-Keep the writer masks in place. Verify the host, root, installed binaries and qualification again. The tool reads the kernel's boot ID and checks the offline physical-directory lease and the persistent masks in both phases. It accepts the same host and ext4 volume, the original physical root and state generation, the approved plan and exactly matching version-2 bytes and owners.
+Keep the writer masks in place. Verify the host, root, installed binaries and qualification again. The tool reads the kernel's boot ID and checks the offline physical-directory lease and the persistent masks in both phases. The host journal must corroborate the current boot and the immediately preceding reviewed boot. The tool accepts the same host and ext4 volume, the original physical root and state generation, the approved plan and exactly matching version-2 bytes and owners.
 
 ```sh
 "$runtime" "$tool" apply --data-dir "$frozen_root" \

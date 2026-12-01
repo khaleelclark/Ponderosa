@@ -2,7 +2,9 @@ import { inspectCurrentState } from "@ponderosa/agents";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
 import { physicalDirectoryIdentity } from "@ponderosa/native-host";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeJsonAtomic } from "@ponderosa/native-host/fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync as readHostFile } from "node:fs";
 import path from "node:path";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -14,6 +16,7 @@ interface HostFence {
   machineId: string;
   bootId: string;
   volumeId: string;
+  previousBootId?: string;
 }
 
 interface ReceiptScope {
@@ -31,8 +34,8 @@ interface ReceiptScope {
 interface RecoveryContext {
   dataDir: string;
   packageManifestSha256: string;
+  qualificationFile: string;
   qualificationSha256: string;
-  observeFrozenHost(dataDir: string): HostFence;
 }
 
 type Phase =
@@ -58,6 +61,40 @@ function refuse(reason: string): never {
 
 function digest(body: Buffer): string {
   return createHash("sha256").update(body).digest("hex");
+}
+
+function observeFrozenHost(dataDir: string, verifyPreviousBoot: boolean): HostFence {
+  const runtime = `/run/user/${process.getuid?.()}`;
+  const properties = ["LoadState", "UnitFileState", "ActiveState", "SubState", "MainPID", "ControlPID", "NeedDaemonReload"];
+  for (const unit of ["ponderosa-dev.service", "ponderosa-browser-dev.service"]) {
+    const observed = execFileSync("/usr/bin/systemctl", ["--user", "show", ...properties.map(prop => `--property=${prop}`), unit], {
+      encoding: "utf8", timeout: 3000, env: { XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus`, LANG: "C" },
+    });
+    const values = new Set(observed.trim().split("\n"));
+    if (!["LoadState=masked", "UnitFileState=masked", "ActiveState=inactive", "SubState=dead", "MainPID=0", "ControlPID=0", "NeedDaemonReload=no"].every(value => values.has(value))) {
+      refuse("both Pine Dev writer units must be persistently masked and stopped");
+    }
+  }
+  const mount = execFileSync("/usr/bin/findmnt", ["--noheadings", "--raw", "--output", "FSTYPE,UUID", "--target", dataDir], {
+    encoding: "utf8", timeout: 3000,
+  }).trim().split(/\s+/u);
+  if (mount.length !== 2 || mount[0] !== "ext4") refuse("Pine recovery requires the reviewed local ext4 volume");
+  const host: HostFence = {
+    machineId: readHostFile("/etc/machine-id", "utf8").trim(),
+    bootId: readHostFile("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+    volumeId: mount[1]!,
+  };
+  if (verifyPreviousBoot) {
+    const history = JSON.parse(execFileSync("/usr/bin/journalctl", ["--list-boots", "-n", "2", "-o", "json", "--no-pager"], {
+      encoding: "utf8", timeout: 3000,
+    })) as Array<{ index: number; boot_id: string }>;
+    if (history.length !== 2 || history[1]?.index !== 0 || history[0]?.index !== -1 ||
+        history[1].boot_id !== host.bootId.replaceAll("-", "") || !machineId.test(history[0].boot_id)) {
+      refuse("the host journal does not corroborate adjacent kernel boots");
+    }
+    host.previousBootId = history[0].boot_id;
+  }
+  return host;
 }
 
 function exists(filename: string): boolean {
@@ -126,12 +163,18 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
   if (process.platform !== "linux" || !path.isAbsolute(context.dataDir) || !sha256.test(context.packageManifestSha256) ||
       !sha256.test(context.qualificationSha256) ||
       (phase.kind === "apply" && !sha256.test(phase.approvedPlanSha256))) refuse("missing exact Linux maintenance identity");
+  if (digest(readHostFile(new URL("../../../build-manifest.json", import.meta.url))) !== context.packageManifestSha256) {
+    refuse("installed package manifest does not match the reviewed digest");
+  }
+  if (digest(readHostFile(context.qualificationFile)) !== context.qualificationSha256) {
+    refuse("independent provenance qualification does not match the reviewed digest");
+  }
   const state = inspectCurrentState(context.dataDir);
   try {
     const dataDir = realpathSync(state.dataDir);
     if (dataDir !== context.dataDir) refuse("data root is not its exact physical path");
     const rootIdentity = physicalDirectoryIdentity(dataDir);
-    const host = context.observeFrozenHost(dataDir);
+    const host = observeFrozenHost(dataDir, phase.kind === "apply");
     if (!machineId.test(host.machineId) || !uuid.test(host.bootId) || !uuid.test(host.volumeId)) refuse("invalid kernel or host identity");
     const source = path.join(state.dataDir, "retained-browser-sessions");
     const audit = path.join(state.dataDir, "retained-browser-legacy-cutover");
@@ -171,7 +214,8 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
         plan.rootIdentity !== rootIdentity || plan.stateGeneration !== state.generationId ||
         plan.packageManifestSha256 !== context.packageManifestSha256 || plan.qualificationSha256 !== context.qualificationSha256 ||
         plan.host?.machineId !== host.machineId || plan.host.volumeId !== host.volumeId ||
-        !uuid.test(plan.host.bootId) || plan.host.bootId === host.bootId) refuse("host, root, release, or boot transition does not match");
+        !uuid.test(plan.host.bootId) || plan.host.bootId === host.bootId ||
+        plan.host.bootId.replaceAll("-", "") !== host.previousBootId) refuse("host, root, release, or boot transition does not match");
     const alreadyRetired = exists(originals);
     if (alreadyRetired === exists(source)) refuse("ambiguous checkpoint and archive locations");
     const receipts = readReceipts(alreadyRetired ? originals : source);
@@ -186,7 +230,7 @@ export function recoverFrozenLegacyBrowserCustody(context: RecoveryContext, phas
       if (alreadyRetired) refuse("archive lacks its prior transition");
       writeJsonAtomic(transitionFile, transition);
     }
-    const recheckedHost = context.observeFrozenHost(dataDir);
+    const recheckedHost = observeFrozenHost(dataDir, true);
     if (JSON.stringify(host) !== JSON.stringify(recheckedHost) || realpathSync(state.dataDir) !== dataDir ||
         physicalDirectoryIdentity(dataDir) !== rootIdentity) {
       refuse("writer freeze or host identity changed before disposition");

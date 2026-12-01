@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -35,17 +38,48 @@ async function fixture(t) {
   }
 
   const historicalMachineId = 'a'.repeat(32);
-  const host = { machineId: historicalMachineId, bootId: oldBoot, volumeId: randomUUID() };
+  const host = { machineId: historicalMachineId, bootId: oldBoot, volumeId: randomUUID(), previousBootId: oldBoot };
+  const qualification = 'Synthetic deployment record under test.';
+  const manifest = Buffer.from('Synthetic exact package manifest under test.');
+  const qualificationFile = path.join(dataDir, 'qualification.txt');
+  await writeFile(qualificationFile, qualification, { mode: 0o600 });
   let observations = 0;
-  const ctx = {
-    dataDir, packageManifestSha256: 'b'.repeat(64), qualificationSha256: 'c'.repeat(64),
-    observeFrozenHost() {
-      if (++observations === interruption) throw new Error('fixture writer fence became unavailable');
-      return { ...host };
-    },
-  };
   let interruption = -1;
-  const run = phase => recoverFrozenLegacyBrowserCustody(ctx, phase);
+  const ctx = {
+    dataDir, packageManifestSha256: sha(manifest), qualificationSha256: sha(qualification), qualificationFile,
+  };
+  const run = phase => {
+    const realRead = fs.readFileSync;
+    const read = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      if (file instanceof URL && file.pathname.endsWith('/build-manifest.json')) return manifest;
+      if (file === '/etc/machine-id') return host.machineId;
+      if (file === '/proc/sys/kernel/random/boot_id') {
+        if (++observations === interruption) throw new Error('fixture writer fence became unavailable');
+        return host.bootId;
+      }
+      return realRead(file, ...args);
+    });
+    const execute = t.mock.method(childProcess, 'execFileSync', (executable, args) => {
+      if (executable === '/usr/bin/findmnt') {
+        assert.equal(args.at(-1), dataDir);
+        return `ext4 ${host.volumeId}\n`;
+      }
+      if (executable === '/usr/bin/journalctl') {
+        return JSON.stringify([
+          { index: -1, boot_id: host.previousBootId.replaceAll('-', '') },
+          { index: 0, boot_id: host.bootId.replaceAll('-', '') },
+        ]);
+      }
+      assert.equal(executable, '/usr/bin/systemctl');
+      return [
+        'LoadState=masked', `UnitFileState=${host.runtimeMask ? 'masked-runtime' : 'masked'}`,
+        'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'NeedDaemonReload=no',
+      ].join('\n');
+    });
+    syncBuiltinESMExports();
+    try { return recoverFrozenLegacyBrowserCustody(ctx, phase); }
+    finally { read.mock.restore(); execute.mock.restore(); syncBuiltinESMExports(); }
+  };
   const freeze = {
     kind: 'freeze', receiptHashes: receipts.map(receipt => sha(receipt.bytes)),
     historicalMachineId, historicalBootId: oldBoot,
@@ -66,6 +100,9 @@ test('a new Pine boot archives exact original bytes and can replay an interrupte
   assert.throws(() => f.run(apply), /boot transition does not match/);
 
   f.host.bootId = newBoot;
+  f.host.previousBootId = randomUUID();
+  assert.throws(() => f.run(apply), /boot transition does not match/);
+  f.host.previousBootId = oldBoot;
   f.failFinalObservation();
   assert.throws(() => f.run(apply), /writer fence became unavailable/);
   assert.equal((await readdir(f.source)).length, 3);
@@ -88,6 +125,9 @@ test('a new Pine boot archives exact original bytes and can replay an interrupte
 test('wrong approvals, host, package, active writers and receipt drift keep all checkpoints', options, async t => {
   const f = await fixture(t);
   assert.throws(() => f.run({ ...f.freeze, historicalBootId: newBoot }), /historical Pine boot/);
+  f.host.runtimeMask = true;
+  assert.throws(() => f.run(f.freeze), /persistently masked and stopped/);
+  f.host.runtimeMask = false;
   assert.throws(() => f.run({ ...f.freeze, receiptHashes: ['d'.repeat(64), ...f.freeze.receiptHashes.slice(1)] }), /approved checkpoint hashes differ/);
   const writer = new AgentStore(f.dataDir);
   try { assert.throws(() => f.run(f.freeze)); }
@@ -103,9 +143,10 @@ test('wrong approvals, host, package, active writers and receipt drift keep all 
   Object.assign(f.host, originalHost, { volumeId: randomUUID() });
   assert.throws(() => f.run(apply), /host, root, release, or boot/);
   Object.assign(f.host, originalHost);
+  const exactPackage = f.ctx.packageManifestSha256;
   f.ctx.packageManifestSha256 = 'd'.repeat(64);
-  assert.throws(() => f.run(apply), /host, root, release, or boot/);
-  f.ctx.packageManifestSha256 = 'b'.repeat(64);
+  assert.throws(() => f.run(apply), /installed package manifest/);
+  f.ctx.packageManifestSha256 = exactPackage;
 
   const [receipt] = f.receipts;
   const file = path.join(f.source, receipt.filename);
