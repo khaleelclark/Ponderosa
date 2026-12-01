@@ -1403,28 +1403,41 @@ export class ChromeCdpDriver implements BrowserDriver {
 
     const frameControls: Array<Record<string, unknown>> = [];
     const frames: Array<{ selector: string; url: string }> = [];
+    let frameControlsTimedOut = false;
     if (this.playwright) {
       for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
       const current = await this.playwright.page(page.targetId);
       check?.();
       // The top document is already represented by the CDP snapshot. Asking
       // Playwright to enumerate it again can stall while a new popup settles.
-      for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
-        check?.();
-        if (frameControls.length >= 80) break;
-        let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
-        if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
-        frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
-        const controls = await frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
-          index, tag: element.tagName.toLowerCase(), id: element.id,
-          name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
-          type: element.getAttribute('type') ?? '',
-        }))).catch(() => []);
-        check?.();
-        for (const control of controls.slice(0, 80 - frameControls.length)) {
-          const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
-          frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
+      // Child-frame enrichment is optional. Several stalled frame commands
+      // must not exhaust the overall inspection deadline after the main page was read.
+      let frameTimer: ReturnType<typeof setTimeout> | undefined;
+      const frameBudget = new Promise<undefined>(resolve => { frameTimer = setTimeout(() => resolve(undefined), 1_000); });
+      try {
+        for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
+          check?.();
+          if (frameControls.length >= 80) break;
+          let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
+          if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
+          frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
+          const controls = await Promise.race([frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
+            index, tag: element.tagName.toLowerCase(), id: element.id,
+            name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
+            type: element.getAttribute('type') ?? '',
+          }))).catch(() => []), frameBudget]);
+          check?.();
+          if (!controls) {
+            frameControlsTimedOut = true;
+            break;
+          }
+          for (const control of controls.slice(0, 80 - frameControls.length)) {
+            const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
+            frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
+          }
         }
+      } finally {
+        clearTimeout(frameTimer);
       }
     }
     check?.();
@@ -1443,7 +1456,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       removedRegionIds,
       controls: snapshot.controls,
       requestedRegion: snapshot.requestedRegion,
-      truncation: snapshot.truncation,
+      truncation: { ...snapshot.truncation, ...(frameControlsTimedOut ? { frameControlsTimedOut } : {}) },
       contextUsage: {
         uncachedCharacters,
         cachedCharacters,

@@ -1784,6 +1784,14 @@
       "origin": "Verified and legacy handoff source evidence survives a memory-disabled reopen"
     },
     {
+      "path": "tests/context-recovery/interrupted-retained-memory.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, inert Codex and disposable Chroma with the pinned memory model",
+      "origin": "An exact interrupted recovery with witnessed no-use memory admits subsequent native turns"
+    },
+    {
       "path": "tests/context-recovery/retained-memory-admission.test.mjs",
       "feature": "context-recovery",
       "lane": "server",

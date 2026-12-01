@@ -280,6 +280,16 @@ export class LocalMemoryService{
   const e=this.speech.get(runId);if(!e||!this.exposureValid(runId,requireStarted))return false;
   const guard=async()=>{if(!this.exposureValid(runId,requireStarted))throw new MemoryDenied('Speech memory context changed');};
   try{
+   // A witnessed no-use Run has no remote sources to revalidate.
+   const {authority}=e;
+   if(e.refs.size===0 && this.ports.store.sqlite.prepare(`SELECT 1 FROM memory_exposure_runs
+    WHERE run_id=? AND agent_id=? AND chat_id=? AND fencing_token=?
+    AND attempted=0 AND pending=0 AND uncertain=0 AND unverified=0`)
+    .get(runId,authority.actor.id,authority.chatId,authority.fenceToken)){
+    if(authority.readChat)this.core.database.assertScopeSettled(`chat:${authority.chatId}`);
+    if(authority.readGlobal)this.core.database.assertScopeSettled('global');
+    return this.exposureValid(runId,requireStarted);
+   }
    await this.core.database.run({...e.authority,observeExposure:false,guard},async()=>{
     for(const ref of e.refs.values()){const row=await this.core.database.get(ref.id,[ref.scope]);if(!row||this.chunkHash(row)!==ref.hash){this.invalidateSpeech(e,ref.scope==='global'?'global':'chat');throw new MemoryDenied('Speech memory source changed');}}
    });return this.exposureValid(runId,requireStarted);
@@ -694,6 +704,30 @@ export class LocalMemoryService{
   const started=Date.parse(origin.created_at),updated=Date.parse(grant.updated_at);
   return Number.isFinite(started)&&Number.isFinite(updated)&&updated>=started;
  }
+ /** A completed independent recovery can retain an interrupted origin with a durable unused-memory receipt. */
+ private recoveredUnusedMemoryOrigin(originRunId:string,sourceRunId:string):boolean{
+  return Boolean(this.ports.store.sqlite.prepare(`
+   SELECT 1 FROM scheduler_runs origin
+   JOIN memory_exposure_runs receipt ON receipt.run_id=origin.id AND receipt.agent_id=origin.agent_id
+     AND receipt.fencing_token>0 AND receipt.fencing_token<origin.fencing_token
+     AND origin.scope_key='conversation:'||receipt.chat_id
+   JOIN scheduler_runs latest ON latest.id=? AND latest.agent_id=origin.agent_id AND latest.project_id=origin.project_id
+     AND latest.scope_key=origin.scope_key AND latest.provider_session_id=origin.provider_session_id
+   JOIN activation_sources link ON link.source_kind='interrupted_provider_switch' AND link.source_id=origin.id
+   JOIN scheduler_run_activations attached ON attached.activation_id=link.activation_id AND attached.consumed_at IS NOT NULL
+   JOIN scheduler_runs recovered ON recovered.id=attached.run_id AND recovered.agent_id=origin.agent_id
+     AND recovered.project_id=origin.project_id AND recovered.scope_key=origin.scope_key
+     AND recovered.provider_session_id=origin.provider_session_id
+     AND recovered.fencing_token>origin.fencing_token AND recovered.fencing_token<=latest.fencing_token
+   WHERE origin.id=? AND origin.status='cancelled' AND origin.prompt_injection_state='injected'
+     AND recovered.status='completed' AND recovered.prompt_injection_state='injected'
+     AND EXISTS(SELECT 1 FROM scheduler_prompt_injections WHERE run_id=origin.id AND kind='turn' AND state='acknowledged')
+     AND receipt.attempted=0 AND receipt.pending=0 AND receipt.uncertain=0 AND receipt.unverified=0
+     AND receipt.mutation_epoch=receipt.checked_epoch
+     AND NOT EXISTS(SELECT 1 FROM memory_exposure_sources WHERE run_id=origin.id)
+   LIMIT 1`).get(sourceRunId,originRunId));
+ }
+
  /** Inspect the actual previously disclosed sources before reusing a retained
   * provider session after authorization changes. No source text is persisted. */
  async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>()):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
@@ -747,9 +781,10 @@ export class LocalMemoryService{
    if(!rows.length||rows[0].id!==originRunId||rows.at(-1)?.id!==sourceRunId)return incomplete();
    for(const row of rows){
     if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))return 'unavailable';
-    if(row.scope_key!==origin.scope_key||row.status!=='completed'||row.provider_session_id!==sessionId||
+    const recoveredOrigin=row.id===originRunId&&row.status==='cancelled'&&this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId);
+    if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredOrigin)||row.provider_session_id!==sessionId||
      row.prompt_injection_state!=='injected'||row.receipt_agent!==agentId||row.chat_id!==chatId||
-     row.receipt_fence!==row.fencing_token||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
+     (!recoveredOrigin&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
    }
    const refs=db.prepare(`SELECT DISTINCT e.scope,e.source_id,e.content_hash FROM memory_exposure_sources e
     JOIN scheduler_runs r ON r.id=e.run_id WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=?`)
@@ -788,7 +823,8 @@ export class LocalMemoryService{
    if(!agent||agent.conversationId!==chatId||!owner||owner.executionId||!origin||!source||
       origin.scope_key!==source.scope_key||origin.fencing_token>source.fencing_token||
       origin.provider_session_id!==sessionId||source.provider_session_id!==sessionId||
-      origin.status!=='completed'||source.status!=='completed'||origin.prompt_injection_state!=='injected'||source.prompt_injection_state!=='injected'||
+      (origin.status!=='completed'&&!this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId))||
+      source.status!=='completed'||origin.prompt_injection_state!=='injected'||source.prompt_injection_state!=='injected'||
       this.ports.store.resumeSessionState(agentId)?.sessionId!==sessionId)return {status:'unavailable',isCurrent:()=>false};
    const product:ProductScope=owner.branchId?'branches':'dev',initialGrant=this.getGrant(chatId,product);
    const initialReadDenied=new CapabilityPolicyStore(db).resolveForAgent(agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead);
@@ -805,7 +841,8 @@ export class LocalMemoryService{
       (r.status IN ('leased','running') OR (r.status='outcome_unknown' AND r.prompt_injection_state<>'not_injected') OR r.prompt_injection_state='injecting'
        OR EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=r.id AND i.state='outcome_unknown')) LIMIT 1`)
       .get(agentId,source.scope_key,currentRunId,floor);
-    return !uncertain&&memoryLineageStart(this.ports.store,agentId,chatId,originRunId)===floor&&!!current&&current.projectId===agent.projectId&&current.conversationId===chatId&&!!currentOwner&&
+    return !uncertain&&(origin.status!=='cancelled'||this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId))&&
+      memoryLineageStart(this.ports.store,agentId,chatId,originRunId)===floor&&!!current&&current.projectId===agent.projectId&&current.conversationId===chatId&&!!currentOwner&&
       currentOwner.projectId===owner.projectId&&currentOwner.branchId===owner.branchId&&!currentOwner.executionId&&
       this.ports.store.resumeSessionState(agentId)?.sessionId===sessionId&&
       this.ports.store.providerSessionOriginRunId(agentId,sessionId)===originRunId&&
