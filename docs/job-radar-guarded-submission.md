@@ -20,3 +20,11 @@ Return bounded, sanitized driver evidence tied to the exact action and posting. 
 - Verify the guards at the driver boundary for navigation, same-URL reload, same-document replacement and control transfer using ordinary defensive checks with inert fixtures. Concurrent callbacks and a lost response followed by service restart and callback replay yield at most one action. Uncertain attempts produce zero Tracker calls.
 - The isolated approval-to-Tracker lifecycle records the exact accepted application once, including Tracker recovery for a saved receipt. Keep live Ashby submission disabled until the form mapping and exact acceptance signal are qualified. A real employer action requires explicit approval of its exact packet. Live Tracker recording requires separately authorized receipt-scoped authority.
 - Deploy only to Pine Dev on port 10443, based on deployed 7286349. Verify the installed revision, readiness, and one disposable guarded submission.
+
+## Current implementation scope
+
+The opt-in Linux loopback route requires a separately configured callback token digest and is absent by default. Its native transport supports a controlled, script-free main-frame fixture with a specified Content Security Policy, named text controls, one managed file, and multipart form submission to an exact loopback endpoint. Chrome fills and uploads through the bound controls. The driver denies intercepted requests during fill and upload and releases only the bound main-frame POST at submit. It observes the fixture's attempt-bound receipt and prevents redirect continuation. The receiver deduplicates application creation by the stable attempt ID.
+
+The isolated Job Radar nativeApplication integration uses an inert Tracker and forwards the same durable attempt ID to Ponderosa. A separate non-retrying host POST remains a durability fixture. A spent attempt cannot retrieve stored evidence by submitting again. Evidence reconciliation is required after a lost callback response.
+
+Live Ashby mapping and acceptance, separate upload requests, general browser-wide egress isolation, receiver-side deduplication on real sites, and live Tracker recording are outside this fixture's support. Live employer submission stays disabled.

@@ -138,21 +138,24 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
     }
   });
   new AgentStore(dataDir).close();
-  profiles = new BrowserProfileAuthority(dataDir);
-  broker = await startBrowserService(socket, dataDir, chromeBrowserDriverFactory(dataDir, undefined, true));
-  const client = new BrowserServiceClient(socket);
-  await client.claim();
-  const factory = (id, _console, spawned, events, launch) => client.driver(id, events, launch, false, spawned);
-  manager = new BrowserSessionManager(dataDir, factory, () => {}, async (_scope, actor, requested) => {
-    if (actor !== 'agent' || requested !== artifactId) return undefined;
-    return {
-      artifact: { name: 'synthetic.txt', sha256: artifactSha256, size: bytes.length, mediaType: 'text/plain' },
-      content: { readRange: async () => {
-      if (cancelOnRead) admit = false;
-      return alteredBytes ? Buffer.from('different artifact') : bytes;
-    }, close: async () => {} },
-    };
-  }, profiles, () => admit, true);
+  const startBrowser = async () => {
+    profiles = new BrowserProfileAuthority(dataDir);
+    broker = await startBrowserService(socket, dataDir, chromeBrowserDriverFactory(dataDir, undefined, true));
+    const client = new BrowserServiceClient(socket);
+    await client.claim();
+    const factory = (id, _console, spawned, events, launch) => client.driver(id, events, launch, false, spawned);
+    manager = new BrowserSessionManager(dataDir, factory, () => {}, async (_scope, actor, requested) => {
+      if (actor !== 'agent' || requested !== artifactId) return undefined;
+      return {
+        artifact: { name: 'synthetic.txt', sha256: artifactSha256, size: bytes.length, mediaType: 'text/plain' },
+        content: { readRange: async () => {
+        if (cancelOnRead) admit = false;
+        return alteredBytes ? Buffer.from('different artifact') : bytes;
+      }, close: async () => {} },
+      };
+    }, profiles, () => admit, true);
+  };
+  await startBrowser();
   const startApp = async (rootDir = dataDir) => {
     store = new AgentStore(rootDir);
     app = Fastify({ logger: false });
@@ -275,6 +278,28 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   await startApp();
   assert.deepEqual(await request(lost), { status: 'uncertain' });
   assert.equal(actions.length, 3);
+  if (process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE) {
+    const {verifyJobRadarBridge} = await import('./job-radar-bridge-fixture.mjs');
+    await verifyJobRadarBridge(process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE, {
+      root, request, projectId: scope.projectId,
+      actor: {agentId, runId, conversationId, sessionId: session.id, controlEpoch},
+      postingUrl, value, artifactId, artifactSha256, actions,
+      native, openPosting: () => manager.navigate(scope, postingUrl, 'agent', controlEpoch),
+      setDrop: enabled => { drop = enabled; },
+      restartEngine: async () => {
+        await app.close();
+        store.close();
+        await manager.closeAll('fixture_restart');
+        await broker.close();
+        profiles.close();
+        await startBrowser();
+        await startApp();
+      },
+    });
+    t.diagnostic('Job Radar bridge verified: accepted 1, uncertain 1, Tracker writes 1, replay transmissions 0');
+  }
+  const finalActionCount = process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE ? 5 : 3;
+  assert.equal(actions.length, finalActionCount);
   await app.close(); app = undefined;
   store.close(); store = undefined;
   await manager.closeAll('fixture_backup'); manager = undefined;
@@ -308,7 +333,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   assert.deepEqual(JSON.parse(stdout), {
     responses: [{ status: 'uncertain' }, { status: 'blocked' }], dispatchReached: false,
   });
-  assert.equal(actions.length, 3);
+  assert.equal(actions.length, finalActionCount);
   assert.equal(denied, 0);
   assert.deepEqual(JSON.parse(await readFile(path.join(restored, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
 });
