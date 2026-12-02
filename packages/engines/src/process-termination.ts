@@ -140,7 +140,7 @@ export function isRestartRecoverableProcessIdentity(
 /** Fresh, passive proof for a retained diagnostic. A live launcher may still register its scope. */
 export async function observeRetainedDiagnosticExit(identity: RuntimeProcessIdentity): Promise<boolean> {
   if (!isRestartRecoverableProcessIdentity(identity) || recoveredScopedLauncherAlive(identity)) return false;
-  if (identity.scope && await observeSystemdScope(identity.scope)) return false;
+  if (identity.scope && await observeSystemdScope(identity.scope, process.hrtime.bigint())) return false;
   return !recoveredScopedLauncherAlive(identity);
 }
 
