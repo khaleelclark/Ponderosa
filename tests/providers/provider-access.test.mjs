@@ -1109,32 +1109,32 @@ test('UI035: provider status changes wake once per settled probe and never grant
   assert.deepEqual(changed, ['codex'], 'Cached reads cannot re-trigger the wake (no scheduler loop)');
 });
 
-test('Codex proactive refresh shares one probe while verification is fresh and blocks intake at hard expiry',async t=>{
+test('Codex proactive refresh shares one probe and holds intake while its process is owned',async t=>{
  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
  const app=Fastify({logger:false}),auth=new EngineAuthStatusCache();
  const registration=defaultEngineRegistrations().find(r=>r.adapter.id==='codex');
- const refreshes=new Map(),receipts=new Set();
+ const receipts=new Set();
  let enabled=true,deny=false,reads=0,complete;
  registration.isInstalled=()=>true;
  registration.authStatus=async options=>{
   reads++;
   if(!options?.proactiveAuthRefresh)return {authenticated:true};
-  receipts.add('current-probe');refreshes.set('codex','current-probe');
-  return new Promise(resolve=>{complete=value=>{receipts.delete('current-probe');refreshes.delete('codex');resolve(value)}});
+  receipts.add('current-probe');
+  return new Promise(resolve=>{complete=value=>{receipts.delete('current-probe');resolve(value)}});
  };
  const plane=createEngineControlPlane({engines:new Map([['codex',registration]]),store:{listAgents:()=>[]},workspace:{getPreferences:()=>({})},
   engineAuthStatuses:auth,engineAvailability:{get(){},denial(){return deny?{detail:'Credentials expired',failureCategory:'authentication'}:undefined}},providerUsage:{},
   providerEnabled:()=>enabled,applyOperatorModelOptions(){},publishWorkspaceSince(){},appendWorkspace(){},activeRuns:new Map(),app,
-  deletingProjectIds:new Set(),isClosed:()=>false,runningAuthRefreshes:refreshes,
-  providerProcessAuthority:{count({purpose},except){return purpose.includes('authentication')?[...receipts].filter(id=>id!==except).length:0;}}});
+  deletingProjectIds:new Set(),isClosed:()=>false,
+  providerProcessAuthority:{count({purpose}){return purpose.includes('authentication')?receipts.size:0;}}});
  try{
   assert.equal((await plane.runtimeStatus('codex',registration)).intakeReady,true);
   const original=auth.snapshot('codex').observedAt;
   t.mock.timers.tick(25_000);
   const fresh=await Promise.all([plane.runtimeStatus('codex',registration),plane.runtimeStatus('codex',registration)]);
-  assert.ok(fresh.every(status=>status.intakeReady));assert.equal(reads,2);
+  assert.ok(fresh.every(status=>!status.intakeReady));assert.equal(reads,2);
   assert.equal(auth.snapshot('codex').observedAt,original);
-  assert.equal(plane.runtimeAdmissionBlocker('codex',registration),undefined);
+  assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'provider_unavailable');
   receipts.add('retained-cleanup');
   assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'provider_unavailable');
   receipts.delete('retained-cleanup');
@@ -1148,4 +1148,77 @@ test('Codex proactive refresh shares one probe while verification is fresh and b
   assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'authentication_required');
   assert.equal(reads,2);
  }finally{await app.close()}
+});
+
+for (const diagnosticFailure of [undefined, 'cleanup_failed']) {
+ test(`retained diagnostic exit automatically wakes queued Codex work (${diagnosticFailure ?? 'clean sign-in'})`, {timeout:20000,skip:process.platform!=='linux'}, async t=>{
+ let store;
+ let authChecks = 0;
+ await withFixture(t,async f=>{
+   const agent=await f.createIdleAgent(await f.createChat('Diagnostic recovery'), 'Disposable diagnostic canary');
+   assert.equal((await f.api('GET','/api/ready')).status,diagnosticFailure ? 503 : 200);
+   const initialAuthChecks = authChecks;
+   const children=[];
+   try {
+     for(const kind of ['authentication','availability']){
+       const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});
+       const exited=once(child,'exit');
+       children.push({child,exited});
+       await once(child,'spawn');
+       const birth=processBirthMarker(child.pid);
+       assert.match(birth,/^linux:/);
+       store.sqlite.prepare('INSERT INTO provider_process_authority (id,worker_id,purpose,pid,pgid,birth_marker,created_at) VALUES (?,?,?,?,?,?,?)')
+         .run(crypto.randomUUID(),'fixture',`codex ${kind} diagnostic`,child.pid,child.pid,birth,new Date().toISOString());
+     }
+     await f.send(agent.id,'Queued while diagnostic cleanup is pending');
+     assert.equal((await f.api('GET','/api/ready')).status,503);
+     assert.equal(f.turns.length,0);
+     for(const {child,exited} of children){child.kill();await exited;}
+     const settled=await f.settled(agent.id);
+     assert.equal(settled.runs.filter(run=>run.status==='completed').length,1);
+     assert.equal(f.turns.length,1);
+     assert.equal((await f.api('GET','/api/ready')).status,200);
+     assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM provider_process_authority WHERE purpose LIKE 'codex % diagnostic'").get().n,0);
+     assert.equal(authChecks, initialAuthChecks, 'Cleanup should reuse a valid sign-in result');
+   } finally {
+     for(const {child,exited} of children){child.kill();await exited;}
+   }
+ },{
+   storeFactory:dataDir=>store=new AgentStore(dataDir),
+   providerAuthStatus: async () => {
+     authChecks++;
+     return { authenticated: true, billingMode: 'subscription', diagnosticFailure };
+   },
+ });
+});
+}
+
+test('Pine systemd fixture observes quick sign-in and tears down a timed-out descendant', {
+ timeout:20000,skip:process.platform!=='linux'||process.env.PONDEROSA_TEST_SYSTEMD!=='1',
+},async t=>{
+ const {codexAuthStatus}=await import('../../packages/engines/dist/auth.js');
+ const {observeRetainedDiagnosticExit}=await import('../../packages/engines/dist/process-termination.js');
+ const root=await mkdtemp(path.join(tmpdir(),'ponderosa-sign-in-scope-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const bin=path.join(root,'fake-codex');
+ let handle,liveAtTimeout;
+ const options={onRuntimeSpawned:spawned=>{handle=spawned;},onRuntimeTeardown:()=>{liveAtTimeout=handle.isAlive();}};
+ await writeFile(bin,'#!'+process.execPath+'\nconsole.log("Logged in using ChatGPT");\n',{mode:0o700});
+ const env={...process.env,PONDEROSA_CODEX_BIN:bin};
+ const signedIn=await codexAuthStatus(env,options);
+ assert.equal(signedIn.authenticated,true);
+ assert.equal(signedIn.diagnosticFailure,undefined);
+ assert.ok(handle.processIdentity.scope,'Test requires real systemd containment');
+ assert.equal(await observeRetainedDiagnosticExit(handle.processIdentity),true);
+
+ const marker=path.join(root,'descendant');
+ await writeFile(bin,'#!'+process.execPath+'\n'+
+   'const {spawn}=require("node:child_process");const {writeFileSync}=require("node:fs");\n'+
+   'const child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{detached:true,stdio:"ignore"});\n'+
+   'writeFileSync('+JSON.stringify(marker)+',String(child.pid));console.log("Logged in using ChatGPT");setInterval(()=>{},1000);\n',{mode:0o700});
+ const timedOut=await codexAuthStatus(env,options);
+ assert.equal(timedOut.reason,'timeout');
+ assert.equal(liveAtTimeout,true);
+ assert.ok(Number(await readFile(marker,'utf8'))>1);
+ assert.equal(await observeRetainedDiagnosticExit(handle.processIdentity),true);
 });

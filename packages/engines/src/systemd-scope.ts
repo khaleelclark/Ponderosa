@@ -18,32 +18,54 @@ export function validateSystemdScope(scope: Scope): void {
   if (process.platform !== "linux" || !/^ponderosa-agent-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.scope$/u.test(scope.unit) ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(scope.authorityId)) throw Error("invalid durable provider scope identity");
 }
-async function observation(scope: Scope): Promise<boolean> {
+function scopeObservationError(stage: string, error?: unknown): Error {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const detail = typeof code === "number" || (typeof code === "string" && /^[A-Z0-9_]+$/u.test(code)) ? code : "unknown";
+  return new Error(`provider scope observation failed at ${stage} (${detail})`, { cause: error });
+}
+
+async function observation(scope: Scope, deadline = Date.now() + 500, retry = true): Promise<boolean> {
   validateSystemdScope(scope);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw scopeObservationError("unit lookup deadline");
   let stdout: string;
   try { ({ stdout } = await run("systemctl", ["--user", "show", scope.unit, "--property=LoadState", "--property=ActiveState", "--property=Description", "--property=ControlGroup"],
-    { encoding: "utf8", timeout: 500, killSignal: "SIGKILL", maxBuffer: 8192 })); }
+    { encoding: "utf8", timeout: remaining, killSignal: "SIGKILL", maxBuffer: 8192 })); }
   catch (error) {
     const failure = error as { code?: number; stdout?: string; killed?: boolean };
-    if (failure.killed || failure.code !== 1 || !failure.stdout?.includes("LoadState=not-found")) throw Error("provider scope observation unavailable");
+    if (failure.killed || failure.code !== 1 || !failure.stdout?.includes("LoadState=not-found")) throw scopeObservationError("unit lookup", error);
     stdout = failure.stdout;
   }
   const fields = new Map(stdout.trim().split("\n").map(line => { const equals = line.indexOf("="); return [line.slice(0, equals), line.slice(equals + 1)]; }));
-  if (fields.get("LoadState") === "not-found") return false;
+  const state = fields.get("ActiveState");
+  if (fields.get("LoadState") === "not-found" && state === "inactive" && !fields.get("ControlGroup")) return false;
+  if (fields.get("LoadState") !== "loaded") throw Error("provider scope load state cannot be confirmed");
   if (fields.get("Description") !== `Ponderosa process authority ${scope.authorityId}`) throw Error("provider scope ownership cannot be confirmed");
+  if (!state || state === "activating" || state === "reloading" || state === "refreshing") {
+    throw Error("provider scope may still be registering");
+  }
   const group = fields.get("ControlGroup");
   if (!group) {
-    if (["inactive", "failed"].includes(fields.get("ActiveState") ?? "")) return false;
+    if (["inactive", "failed"].includes(state)) return false;
     throw Error("provider scope cgroup cannot be observed");
   }
   if (group.length > 4096 || !group.startsWith("/") || group.includes("..") || !group.endsWith(`/${scope.unit}`)) throw Error("invalid provider scope cgroup");
   try {
-    const counters = await readFile(`/sys/fs/cgroup${group}/cgroup.events`, "utf8");
+    const budget = deadline - Date.now();
+    if (budget <= 0) throw scopeObservationError("cgroup.events deadline");
+    const counters = await readFile(`/sys/fs/cgroup${group}/cgroup.events`, { encoding: "utf8", signal: AbortSignal.timeout(budget) });
+    if (Date.now() >= deadline) throw scopeObservationError("cgroup.events deadline");
     if (counters.length > 1024 || !/^populated [01]$/mu.test(counters)) throw Error("invalid scope population observation");
     return /^populated 1$/mu.test(counters);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT" && ["inactive", "failed"].includes(fields.get("ActiveState") ?? "")) return false;
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (retry && (code === "ENOENT" || code === "ENODEV") && Date.now() < deadline) {
+      try { return await observation(scope, deadline, false); }
+      catch (recheckError) {
+        throw new Error(`provider scope cgroup.events disappeared (${code}); recheck: ${(recheckError as Error).message}`, { cause: recheckError });
+      }
+    }
+    throw scopeObservationError("cgroup.events", error);
   }
 }
 export function observeSystemdScope(scope: Scope): Promise<boolean> {

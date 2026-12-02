@@ -90,3 +90,92 @@ test('native Job lifetime requires actual retained handle observation; restart a
   assert.equal(evidence.receipts[0].receipt.registrations[0].registration.process.kind,'native-job');
  }finally{Object.defineProperty(process,'platform',original);}
 });
+
+test('scope removal races require one fresh, authoritative observation', {skip:process.platform!=='linux'}, async t=>{
+ const {randomUUID}=await import('node:crypto');
+ const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const fs=(await import('node:fs/promises')).default;
+ const {syncBuiltinESMExports}=await import('node:module');
+ const {observeSystemdScope}=await import('../../packages/engines/dist/systemd-scope.js');
+ const directory=mkdtempSync(join(tmpdir(),'ponderosa-scope-observation-'));
+ const previousPath=process.env.PATH;
+ process.env.PATH=directory+':'+previousPath;
+ t.after(()=>{process.env.PATH=previousPath;rmSync(directory,{recursive:true,force:true});});
+ const authorityId=randomUUID();
+ const unit='ponderosa-agent-'+randomUUID()+'.scope';
+ const response=(activeState='active', description='Ponderosa process authority '+authorityId)=>
+   'LoadState=loaded\nActiveState='+activeState+'\nDescription='+description+'\nControlGroup=/fixture/'+unit+'\n';
+ const missing='LoadState=not-found\nActiveState=inactive\nControlGroup=\n';
+ const status=join(directory,'status');
+ const originalRead=fs.readFile;
+ const lookupCount=join(directory,'lookups');
+ const {readFileSync}=await import('node:fs');
+ writeFileSync(join(directory,'systemctl'),'#!/bin/sh\necho lookup >> "'+lookupCount+'"\ncat "'+status+'"\n', {mode:0o700});
+ for(const [code,next,secondRead,expected] of [
+   ['ENOENT',missing,null,false],
+   ['ENODEV',missing,null,false],
+   ['ENOENT',response(),'populated 0',false],
+   ['ENODEV',response(),'populated 1',true],
+   ['ENOENT',response('activating'),null,/registering/],
+   ['ENODEV',response('active','wrong owner'),null,/ownership/],
+   ['ENOENT','LoadState=error\n',null,/load state/],
+   ['ENOENT',response(),null,/ENOENT.*ENOENT/],
+   ['ENODEV',response(),null,/ENODEV.*ENODEV/],
+   ['EACCES',missing,null,/cgroup.events.*EACCES/],
+ ]) {
+   writeFileSync(status,response());
+   writeFileSync(lookupCount,'');
+   let reads=0;
+   fs.readFile=async (path,...args)=>{
+     if(typeof path!=='string'||!path.endsWith('/'+unit+'/cgroup.events'))return originalRead(path,...args);
+     if(++reads===1)writeFileSync(status,next);
+     else if(secondRead!==null)return secondRead+'\n';
+     throw Object.assign(Error('fixture removed cgroup'),{code});
+   };
+   syncBuiltinESMExports();
+   try {
+     const result=observeSystemdScope({unit,authorityId});
+     if(expected instanceof RegExp)await assert.rejects(result,expected);
+     else assert.equal(await result,expected);
+     assert.equal(readFileSync(lookupCount,'utf8').trim().split('\n').length,code==='EACCES'?1:2);
+   } finally {fs.readFile=originalRead;syncBuiltinESMExports();}
+ }
+});
+
+test('retired authentication and availability records are deduplicated without pruning a live group', {skip:process.platform!=='linux'}, async t=>{
+ const {spawn}=await import('node:child_process');
+ const {once}=await import('node:events');
+ const {randomUUID}=await import('node:crypto');
+ const {processBirthMarker}=await import('../../packages/engines/dist/process-termination.js');
+ const {db,authority}=fixture(t);
+ const insert=db.prepare('INSERT INTO provider_process_authority (id,worker_id,purpose,pid,pgid,birth_marker,scope_json,created_at) VALUES (?,?,?,?,?,?,?,?)');
+ const child=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore'});
+ const exited=once(child,'exit');
+ t.after(()=>{child.kill();});
+ const birth=processBirthMarker(child.pid);
+ assert.match(birth,/^linux:/);
+ const auth='codex authentication diagnostic';
+ const availability='codex availability diagnostic';
+ const scope=process.env.PONDEROSA_TEST_SYSTEMD==='1'
+   ? JSON.stringify({unit:'ponderosa-agent-'+randomUUID()+'.scope',authorityId:randomUUID()}) : null;
+ insert.run('auth','worker',auth,child.pid,child.pid,birth,scope,new Date().toISOString());
+ assert.equal(await authority.recheckDiagnostic(auth,assert.fail),0);
+ assert.equal(authority.count({purpose:auth}),1);
+ child.kill();
+ await exited;
+ const other=spawn(process.execPath,['-e',''],{detached:true,stdio:'ignore'});
+ const otherBirth=processBirthMarker(other.pid);
+ assert.match(otherBirth,/^linux:/);
+ await once(other,'exit');
+ insert.run('availability','worker',availability,other.pid,other.pid,otherBirth,scope,new Date().toISOString());
+ for(const purpose of [auth,availability]){
+   const first=authority.recheckDiagnostic(purpose,assert.fail);
+   const second=authority.recheckDiagnostic(purpose,assert.fail);
+   assert.equal(first,second);
+   assert.equal(await first,1);
+   assert.equal(await authority.recheckDiagnostic(purpose,assert.fail),0);
+ }
+ assert.equal(authority.count(),0);
+});

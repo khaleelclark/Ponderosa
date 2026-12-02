@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import type { RuntimeProcessHandle, RuntimeProcessIdentity } from "@ponderosa/core";
 import { hostProcessBirthMarker as processBirthMarker } from "@ponderosa/native-host";
-import { closeSystemdScope, processScope, systemdScopeAlive, validateSystemdScope } from "./systemd-scope.js";
+import { closeSystemdScope, observeSystemdScope, processScope, systemdScopeAlive } from "./systemd-scope.js";
 
 export { processBirthMarker };
 
@@ -35,7 +35,7 @@ export async function terminateProcessGroup(
   if (scope) {
     // Stop the launcher first so it cannot create a scope after cleanup. Then
     // observe the complete owned scope, including setsid/daemon descendants.
-    if (child.exitCode === null && child.signalCode === null) await terminatePosixGroup(child, opts);
+    await terminatePosixGroup(child, opts);
     await closeSystemdScope(scope);
     return;
   }
@@ -137,6 +137,21 @@ export function isRestartRecoverableProcessIdentity(
     (platform === "darwin" && /^darwin:\d+:\d{1,6}$/u.test(identity.birthMarker));
 }
 
+/** Fresh, passive proof for a retained diagnostic. A live launcher may still register its scope. */
+export async function observeRetainedDiagnosticExit(identity: RuntimeProcessIdentity): Promise<boolean> {
+  if (!isRestartRecoverableProcessIdentity(identity) || recoveredScopedLauncherAlive(identity)) return false;
+  if (identity.scope && await observeSystemdScope(identity.scope)) return false;
+  return !recoveredScopedLauncherAlive(identity);
+}
+
+function recoveredScopedLauncherAlive(identity: RuntimeProcessIdentity): boolean {
+  if (recoveredProcessGroupAlive(identity)) return true;
+  try { process.kill(identity.pid, 0); }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  const birth = processBirthMarker(identity.pid);
+  return birth === undefined || birth === identity.birthMarker;
+}
+
 /** Reconstitute a retryable process-group handle after daemon restart. */
 export function recoveredRuntimeProcessHandle(
   identity: RuntimeProcessIdentity,
@@ -145,10 +160,16 @@ export function recoveredRuntimeProcessHandle(
   let termination: Promise<void> | undefined;
   return {
     processIdentity: identity,
-    isAlive: () => { if (identity.scope) { try { return systemdScopeAlive(identity.scope) || recoveredProcessGroupAlive(identity); } catch { return true; } } return recoveredProcessGroupAlive(identity); },
+    isAlive: () => { if (identity.scope) { try { return systemdScopeAlive(identity.scope) || recoveredScopedLauncherAlive(identity); } catch { return true; } } return recoveredProcessGroupAlive(identity); },
     close: () => {
       if (termination) return termination;
-      const attempt = (async () => { await terminateRecoveredProcessGroup(identity, opts); if (identity.scope) { validateSystemdScope(identity.scope); await closeSystemdScope(identity.scope); } })();
+      const attempt = (async () => {
+        await terminateRecoveredProcessGroup(identity, opts);
+        if (identity.scope) {
+          if (recoveredScopedLauncherAlive(identity)) throw Error("provider scope launcher exit unconfirmed");
+          await closeSystemdScope(identity.scope);
+        }
+      })();
       const shared = attempt.catch((error) => {
         if (termination === shared) termination = undefined;
         throw error;

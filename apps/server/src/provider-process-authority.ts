@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readProviderExitEvidence, stableJson } from "@ponderosa/agents";
 import type Database from "better-sqlite3";
 import type { ProviderProcessRegistration, ProviderProcessExitReceipt, RuntimeProcessHandle, RuntimeProcessIdentity } from "@ponderosa/core";
-import { recoveredRuntimeProcessHandle } from "@ponderosa/engines";
+import { observeRetainedDiagnosticExit, recoveredRuntimeProcessHandle } from "@ponderosa/engines";
 
 export interface ProviderProcessScope {
   purpose: string;
@@ -38,6 +38,7 @@ export class ProviderProcessAuthority {
   // Windows Jobs retain their live handle here; kill-on-close supplies restart
   // containment. POSIX continues to use restart-recoverable SQLite identities.
   private readonly nativeHandles = new Map<object, { id:string; handle: RuntimeProcessHandle; scope: ProviderProcessScope }>();
+  private readonly diagnosticRechecks = new Map<string, Promise<number>>();
   constructor(
     private readonly sqlite: Database.Database,
     readonly workerId: string,
@@ -105,6 +106,30 @@ export class ProviderProcessAuthority {
     return this.terminateScope(this.rows("purpose = ?", [purpose]), scope => scope.purpose === purpose, purpose);
   }
 
+  recheckDiagnostic(purpose: string, onError: (error: unknown) => void): Promise<number> {
+    const current = this.diagnosticRechecks.get(purpose);
+    if (current) return current;
+    if (!/ (authentication|availability) diagnostic$/u.test(purpose)) return Promise.resolve(0);
+    const attempt = this.recheckDiagnosticRows(purpose, onError).finally(() => this.diagnosticRechecks.delete(purpose));
+    this.diagnosticRechecks.set(purpose, attempt);
+    return attempt;
+  }
+
+  private async recheckDiagnosticRows(purpose: string, onError: (error: unknown) => void): Promise<number> {
+    let retired = 0;
+    for (const row of this.rows("purpose = ?", [purpose], 8)) {
+      try {
+        if (!await observeRetainedDiagnosticExit(this.identity(row))) continue;
+        // Registration can rebind an existing row while observation is pending.
+        if (!this.sqlite.prepare("SELECT 1 FROM provider_process_authority WHERE id=? AND purpose=? AND scope_json IS ?")
+          .get(row.id, purpose, row.scope_json)) continue;
+        retired += this.observeExit(row.id, "os-not-alive",
+          row.worker_id !== this.workerId || archiveProviderEvidence(purpose, row.agent_id, row.run_id));
+      } catch (error) { onError(error); }
+    }
+    return retired;
+  }
+
   async terminateRun(runId: string): Promise<number> {
     return this.terminateScope(this.rows("run_id = ?", [runId]), scope => scope.runId === runId, `Run ${runId} cancellation`);
   }
@@ -138,15 +163,14 @@ export class ProviderProcessAuthority {
     return removed;
   }
 
-  count(scope: { projectId?: string; agentId?: string; runId?: string; purpose?: string } = {}, exceptId?: string): number {
+  count(scope: { projectId?: string; agentId?: string; runId?: string; purpose?: string } = {}): number {
     const clauses: string[] = [];
     const params: string[] = [];
     if (scope.projectId) { clauses.push("project_id = ?"); params.push(scope.projectId); }
     if (scope.agentId) { clauses.push("agent_id = ?"); params.push(scope.agentId); }
     if (scope.runId) { clauses.push("run_id = ?"); params.push(scope.runId); }
     if (scope.purpose) { clauses.push("purpose = ?"); params.push(scope.purpose); }
-    if (exceptId) { clauses.push("id <> ?"); params.push(exceptId); }
-    const nativeCount = [...this.nativeHandles.values()].filter(({id, scope: owned}) => id !== exceptId &&
+    const nativeCount = [...this.nativeHandles.values()].filter(({scope: owned}) =>
       Object.entries(scope).every(([key, value]) => owned[key as keyof ProviderProcessScope] === value)).length;
     return nativeCount + (this.sqlite.prepare(`SELECT COUNT(*) AS count FROM provider_process_authority${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`)
       .get(...params) as { count: number }).count;
@@ -178,24 +202,27 @@ export class ProviderProcessAuthority {
     return results.reduce((sum, result) => sum + (result.status === "fulfilled" ? result.value : 0), 0);
   }
 
-  private rows(where?: string, params: readonly unknown[] = []): ProviderProcessRow[] {
+  private rows(where?: string, params: readonly unknown[] = [], limit = -1): ProviderProcessRow[] {
     return this.sqlite.prepare(`
       SELECT id, worker_id, purpose, project_id, agent_id, run_id,
         pid, pgid, birth_marker, scope_json, created_at
       FROM provider_process_authority
       ${where ? `WHERE ${where}` : ""}
-      ORDER BY created_at ASC, id ASC
-    `).all(...params) as ProviderProcessRow[];
+      ORDER BY created_at ASC, id ASC LIMIT ?
+    `).all(...params, limit) as ProviderProcessRow[];
   }
 
-  private recover(row: ProviderProcessRow): RuntimeProcessHandle {
-    const identity: RuntimeProcessIdentity = {
+  private identity(row: ProviderProcessRow): RuntimeProcessIdentity {
+    return {
       pid: row.pid,
       pgid: row.pgid,
       birthMarker: row.birth_marker,
       ...(row.scope_json ? { scope: JSON.parse(row.scope_json) } : {}),
     };
-    return recoveredRuntimeProcessHandle(identity, {
+  }
+
+  private recover(row: ProviderProcessRow): RuntimeProcessHandle {
+    return recoveredRuntimeProcessHandle(this.identity(row), {
       label: `${row.purpose} (${row.id})`,
       termGraceMs: 3_000,
       killConfirmationMs: 1_000,

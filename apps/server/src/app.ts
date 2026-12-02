@@ -52,7 +52,7 @@ import { ContextCursorStore } from "./context-cursors.js";
 import { reconcileSettingsTransitionReservations } from "./context-transition-admission.js";
 import { createCoordinationScheduler } from "./coordination-scheduler-service.js";
 import { createDeploymentControl } from "./deployment-control.js";
-import { EngineAuthStatusCache } from "./engine-auth-cache.js";
+import { AUTH_RETRY_BACKOFF_MS, EngineAuthStatusCache } from "./engine-auth-cache.js";
 import { EngineAvailabilityStore } from "./engine-availability-store.js";
 import { ResourceAdmission } from "./resource-admission.js";
 import { providerProcessHandleFacade } from "./provider-session-facade.js";
@@ -293,8 +293,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }, error => app.log.error({ err: error }, "notification reconciliation before push failed"));
   store.recoverInterruptedExecutions();
   let closed = false;
-  const diagnosticOperations = new Set<Promise<unknown>>();
-  const runningAuthRefreshes = new Map<string, string>();
+  const diagnosticOperations = new Map<Promise<unknown>, string>();
+  const trackDiagnostic = (operation: Promise<unknown>, purpose: string): void => {
+    diagnosticOperations.set(operation, purpose);
+    void operation.then(() => diagnosticOperations.delete(operation), () => diagnosticOperations.delete(operation));
+  };
   const engines = new Map(opts.engines.map((engine) => {
     const diagnostic = <T>(kind: string, probe: (options?: import("@ponderosa/core").EngineProbeOptions) => Promise<T>) => (options?: import("@ponderosa/core").EngineProbeOptions): Promise<T> => {
       if (closed) return Promise.reject(new Error("Server is shutting down"));
@@ -303,13 +306,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
         await providerProcessAuthority.terminatePurpose(purpose);
         if (closed) throw new Error("Server is shutting down");
         try {
-          return await probe({ ...options, onRuntimeTeardown: () => runningAuthRefreshes.delete(engine.adapter.id), onRuntimeSpawned: (raw: RuntimeProcessHandle) => {
-            const receipt = providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
-            if (receipt && kind === "authentication" && options?.proactiveAuthRefresh) runningAuthRefreshes.set(engine.adapter.id, receipt);
+          return await probe({ ...options, onRuntimeSpawned: (raw: RuntimeProcessHandle) => {
+            providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
             if (closed) throw new Error("Server is shutting down");
           } });
         } finally {
-          if (kind === "authentication") runningAuthRefreshes.delete(engine.adapter.id);
           // A probe admitted before shutdown may register its native child after
           // an await. Keep storage/cleanup authority until that probe settles.
           if (closed) await providerProcessAuthority.terminatePurpose(purpose);
@@ -319,8 +320,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
           catch { app.log.warn({ engineId: engine.adapter.id, purpose }, "provider diagnostic exit could not be confirmed"); }
         }
       })();
-      diagnosticOperations.add(operation);
-      void operation.then(() => diagnosticOperations.delete(operation), () => diagnosticOperations.delete(operation));
+      trackDiagnostic(operation, purpose);
       return operation;
     };
     return [engine.adapter.id, { ...engine, adapter:providerStarts.wrap(engine.adapter),
@@ -329,7 +329,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }];
   }));
   const drainEngineDiagnostics = async (): Promise<void> => {
-    await Promise.allSettled([...diagnosticOperations]);
+    await Promise.allSettled(diagnosticOperations.keys());
     await providerProcessAuthority.terminateDiagnostics();
   };
   const applyOperatorModelOptions = (): void => {
@@ -880,7 +880,6 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     runtimeAdmissionBlocker,
     validateEngineModel,
   } = createEngineControlPlane({
-    runningAuthRefreshes,
     resourceAdmission,
     engines,
     store,
@@ -943,9 +942,43 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchScripts:BranchScriptService|undefined;
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
+  const nextDiagnosticRecheck = new Map<string, number>();
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
     workflowOperations:{
       tick:async admit=>{
+        for (const [id, engine] of engines) {
+          const purposes = [`${id} authentication diagnostic`, `${id} availability diagnostic`];
+          const cleanup = `${id} diagnostic cleanup`;
+          if (closed || Date.now() < (nextDiagnosticRecheck.get(id) ?? 0) ||
+              [...diagnosticOperations.values()].some(purpose => purpose === cleanup || purposes.includes(purpose)) ||
+              !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) continue;
+          const operation = (async () => {
+            const authBeforeCleanup = engineAuthStatuses.snapshot(id);
+            const [authenticationRetired, availabilityRetired] = await Promise.all(purposes.map(purpose => providerProcessAuthority.recheckDiagnostic(purpose, error => {
+              app.log.warn({ engineId: id, purpose, cleanupDetail: restrictedProviderExceptionLogDetail(error) },
+                "provider diagnostic exit could not be confirmed");
+            })));
+            if (!closed && (authenticationRetired || availabilityRetired) && !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) {
+              if (authenticationRetired && authBeforeCleanup.diagnosticFailure && authBeforeCleanup.observedAt &&
+                  ![...diagnosticOperations.values()].some(purpose => purposes.includes(purpose)) &&
+                  engineAuthStatuses.confirmDiagnosticExit(id, authBeforeCleanup.observedAt)) return;
+              const auth = engineAuthStatuses.snapshot(id);
+              // A valid result can outlive the cleanup hold. Refreshing it here would create another hold.
+              if (admit && engine.authStatus && providerEnabled(id) &&
+                  (auth.state === "unknown" || auth.diagnosticFailure) &&
+                  resourceAdmission?.snapshot(activeRuns.size).state !== "held") {
+                await engineAuthStatuses.refresh(id, engine.authStatus);
+              } else {
+                providerStatusChanged(id);
+              }
+            }
+          })().catch(error => {
+            app.log.warn({ engineId: id, cleanupDetail: restrictedProviderExceptionLogDetail(error) }, "provider diagnostic recheck failed");
+          }).finally(() => {
+            nextDiagnosticRecheck.set(id, Date.now() + AUTH_RETRY_BACKOFF_MS);
+          });
+          trackDiagnostic(operation, cleanup);
+        }
         const codex = engines.get("codex");
         if (admit && codex?.authStatus && providerEnabled("codex") && codex.isInstalled?.() !== false
           && resourceAdmission?.snapshot(activeRuns.size).state !== "held") {
