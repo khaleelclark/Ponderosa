@@ -1154,6 +1154,32 @@ for (const diagnosticFailure of [undefined, 'cleanup_failed']) {
  test(`retained diagnostic exit automatically wakes queued Codex work (${diagnosticFailure ?? 'clean sign-in'})`, {timeout:20000,skip:process.platform!=='linux'}, async t=>{
  let store;
  let authChecks = 0;
+ const root=await mkdtemp(path.join(tmpdir(),'diagnostic-scope-retry-'));
+ const previousPath=process.env.PATH;
+ const unit='ponderosa-agent-'+crypto.randomUUID()+'.scope';
+ const authorityId=crypto.randomUUID();
+ const marker=path.join(root,'lookups');
+ const evidence=[];
+ const warn=console.warn;
+ process.env.PATH=root+':'+previousPath;
+ console.warn=line=>{
+  if(typeof line==='string'&&line.startsWith('{"event":"provider scope observation"'))evidence.push(JSON.parse(line));
+  else warn(line);
+ };
+ t.after(async()=>{
+  process.env.PATH=previousPath;
+  console.warn=warn;
+  await rm(root,{recursive:true,force:true});
+ });
+ await writeFile(path.join(root,'systemctl'),`#!/bin/sh
+[ "$3" = "${unit}" ] || exec /usr/bin/systemctl "$@"
+if [ -s "${marker}" ]; then
+  printf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\n'
+else
+  printf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n'
+fi
+echo lookup >> "${marker}"
+`,{mode:0o700});
  await withFixture(t,async f=>{
    const agent=await f.createIdleAgent(await f.createChat('Diagnostic recovery'), 'Disposable diagnostic canary');
    assert.equal((await f.api('GET','/api/ready')).status,diagnosticFailure ? 503 : 200);
@@ -1167,16 +1193,24 @@ for (const diagnosticFailure of [undefined, 'cleanup_failed']) {
        await once(child,'spawn');
        const birth=processBirthMarker(child.pid);
        assert.match(birth,/^linux:/);
-       store.sqlite.prepare('INSERT INTO provider_process_authority (id,worker_id,purpose,pid,pgid,birth_marker,created_at) VALUES (?,?,?,?,?,?,?)')
-         .run(crypto.randomUUID(),'fixture',`codex ${kind} diagnostic`,child.pid,child.pid,birth,new Date().toISOString());
+       const scope=kind==='authentication' ? JSON.stringify({unit,authorityId}) : null;
+       store.sqlite.prepare('INSERT INTO provider_process_authority (id,worker_id,purpose,pid,pgid,birth_marker,scope_json,created_at) VALUES (?,?,?,?,?,?,?,?)')
+         .run(crypto.randomUUID(),'fixture',`codex ${kind} diagnostic`,child.pid,child.pid,birth,scope,new Date().toISOString());
      }
      await f.send(agent.id,'Queued while diagnostic cleanup is pending');
      assert.equal((await f.api('GET','/api/ready')).status,503);
      assert.equal(f.turns.length,0);
+     const queued=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND state='pending'").get(agent.id);
+     assert.ok(queued,'The original delivery must already be queued');
+     assert.ok(!(await readdir(root)).includes('lookups'),'A live launcher must prevent an exit observation');
      for(const {child,exited} of children){child.kill();await exited;}
      const settled=await f.settled(agent.id);
      assert.equal(settled.runs.filter(run=>run.status==='completed').length,1);
      assert.equal(f.turns.length,1);
+     assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1);
+     assert.equal(await readFile(marker,'utf8'),'lookup\nlookup\n');
+     assert.deepEqual(evidence.map(entry=>entry.lookups.map(lookup=>lookup.controlGroup)),[['missing','empty']]);
+     assert.equal(evidence[0].confirmed,true);
      assert.equal((await f.api('GET','/api/ready')).status,200);
      assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM provider_process_authority WHERE purpose LIKE 'codex % diagnostic'").get().n,0);
      assert.equal(authChecks, initialAuthChecks, 'Cleanup should reuse a valid sign-in result');
