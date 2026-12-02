@@ -981,7 +981,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
                 "provider diagnostic exit could not be confirmed");
             })));
             if (!closed && retired.some(Boolean) && !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) {
+              const auth = engineAuthStatuses.snapshot(id);
+              // A valid result can outlive the cleanup hold. Refreshing it here would create another hold.
               if (admit && engine.authStatus && providerEnabled(id) &&
+                  (auth.state === "unknown" || auth.diagnosticFailure) &&
                   resourceAdmission?.snapshot(activeRuns.size).state !== "held") {
                 await engineAuthStatuses.refresh(id, engine.authStatus);
               } else {
