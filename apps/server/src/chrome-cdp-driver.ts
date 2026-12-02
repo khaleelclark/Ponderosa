@@ -1,7 +1,10 @@
+import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
+import { guardedFixtureOrigin, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingData} from "@ponderosa/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { request as fixtureHttpRequest } from "node:http";
 import { existsSync, promises as fs } from "@ponderosa/native-host/fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -125,6 +128,8 @@ export interface BrowserTerminationHandle {
 }
 
 export interface BrowserDriver extends BrowserTerminationHandle {
+  bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
+  submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
   consoleQuery?(query: BrowserConsoleQuery): Promise<BrowserConsoleResult>;
   recordingStart?(pageId: string): Promise<BrowserRecordingStatus>;
   recordingStop?(id: string): Promise<BrowserRecordingData>;
@@ -408,6 +413,7 @@ interface BrowserPreviewStream {
 }
 
 export class ChromeCdpDriver implements BrowserDriver {
+  private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
   private readonly observations = new BrowserObservationBuffer();
   private recordingTimer?: NodeJS.Timeout;
   private readonly previewStreams = new Map<string, BrowserPreviewStream>();
@@ -1155,6 +1161,130 @@ export class ChromeCdpDriver implements BrowserDriver {
 
   private evaluate<T>(expression: string, check?: () => void): Promise<T> {
     return this.evaluateOn<T>(this.currentPage(), expression, true, check);
+  }
+
+  private guardedTarget(target: GuardedFixtureTarget): boolean {
+    const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+    return Boolean(origin && /^[a-zA-Z0-9_-]{1,120}$/u.test(target.postingId) &&
+      (target.transport === "native") === (process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native") &&
+      target.postingUrl === `${origin}/postings/${target.postingId}` && target.destination === `${target.postingUrl}/submit`);
+  }
+
+  async bindGuardedFixture(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined> {
+    if (!this.guardedTarget(target)) return undefined;
+    await this.eventQueue;
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string }; childFrames?: unknown[] };
+    };
+    if (frameTree.frame.url !== target.postingUrl || frameTree.childFrames?.length || this.currentPage() !== page) return undefined;
+    const id = randomUUID();
+    const { executionContextId: contextId } = await this.connection.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "ponderosa-guarded-fixture",
+    }, page.cdpSessionId) as { executionContextId: number };
+    if (this.currentPage() !== page) return undefined;
+    const result = await this.connection.send("Runtime.evaluate", {
+      contextId,
+      expression: `(() => {
+        const target = ${JSON.stringify(target)};
+        const form = document.forms.length === 1 && document.forms[0];
+        if (location.href !== target.postingUrl || window.frames.length || !form ||
+            form.dataset.ponderosaFixture !== target.postingId || form.method !== "post" ||
+            form.action !== target.destination || form.target) return false;
+        if (target.transport === "native" && (
+          form.enctype !== "multipart/form-data" || document.querySelector("script,iframe,frame,object,embed") ||
+          document.head.firstElementChild?.getAttribute("http-equiv") !== "Content-Security-Policy" ||
+          document.head.firstElementChild?.getAttribute("content") !== ${JSON.stringify(nativeFixturePolicy(target.destination))}
+        )) return false;
+        const buttons = form.querySelectorAll('button[type="submit"]');
+        if (target.transport === "native" && buttons.length !== 1) return false;
+        globalThis.ponderosaFixtureBinding = { id: ${JSON.stringify(id)}, form, button: buttons[0], controls: [...form.elements].filter(element => element.name) };
+        return true;
+      })()`,
+      returnByValue: true,
+    }, page.cdpSessionId) as { result?: { value?: boolean } };
+    if (result.result?.value !== true || this.currentPage() !== page) return undefined;
+    this.fixtureBinding = { id, page, contextId, frameId: frameTree.frame.id, target };
+    return { id, pageId: page.pageId };
+  }
+
+  async submitGuardedFixture(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult> {
+    if (!this.guardedTarget(input)) return { status: "blocked" };
+    await this.eventQueue;
+    const binding = this.fixtureBinding;
+    if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
+        binding.page !== this.currentPage() || binding.target.postingUrl !== input.postingUrl) return { status: "blocked" };
+    this.fixtureBinding = undefined;
+    const verify = () => {
+      check?.();
+      if (this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
+    };
+    if (input.transport === "native") return submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+      binding.frameId, binding.contextId, input, verify);
+    check?.();
+    const expected = {
+      bindingId: input.binding.id, postingUrl: input.postingUrl, postingId: input.postingId, destination: input.destination, fields: input.fields,
+    };
+    const result = await this.connection.send("Runtime.evaluate", {
+      contextId: binding.contextId,
+      returnByValue: true,
+      expression: `(() => {
+        const input = JSON.parse(${JSON.stringify(JSON.stringify(expected))});
+        const bound = globalThis.ponderosaFixtureBinding;
+        delete globalThis.ponderosaFixtureBinding;
+        const form = bound?.form;
+        if (!form || bound.id !== input.bindingId || location.href !== input.postingUrl ||
+            window.frames.length || document.forms.length !== 1 || document.forms[0] !== form ||
+            form.dataset.ponderosaFixture !== input.postingId || form.method !== "post" ||
+            form.action !== input.destination || form.target) return false;
+        const entries = Object.entries(input.fields);
+        const controls = Array.from(form.elements).filter(element => element.name);
+        return controls.length === entries.length && entries.every(([name, value]) => {
+          const matching = controls.filter(element => element.name === name);
+          const element = matching[0];
+          return matching.length === 1 && !element.matches(":disabled") &&
+            (element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement &&
+              ["text", "email", "tel", "url", "search"].includes(element.type))) && element.value === value;
+        });
+      })()`,
+    }, binding.page.cdpSessionId) as { result?: { value?: boolean } };
+    if (result.result?.value !== true || this.currentPage() !== binding.page) return { status: "blocked" };
+    check?.();
+
+    // Chrome can retry a POST when its connection drops. The inert fixture uses
+    // one fresh host HTTP connection after document and form verification.
+    const body = JSON.stringify({ attemptId: input.attemptId, packetSha256: input.packetSha256,
+      postingId: input.postingId, fields: input.fields, artifact: input.artifact });
+    return new Promise(resolve => {
+      const request = fixtureHttpRequest(input.destination, {
+        method: "POST", agent: false, signal: AbortSignal.timeout(8000),
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, response => {
+        const headers = response.headers;
+        const receipt = headers["x-ponderosa-fixture-receipt"];
+        response.once("error", () => resolve({ status: "uncertain" }));
+        response.once("aborted", () => resolve({ status: "uncertain" }));
+        let bytes = 0;
+        response.on("data", (chunk: Buffer) => {
+          if ((bytes += chunk.length) > 4096) response.destroy();
+        });
+        response.once("end", () => {
+          if (!response.complete || response.statusCode !== 201 ||
+              headers["x-ponderosa-fixture-observation"] !== "application-created-v1" ||
+              headers["x-ponderosa-fixture-posting"] !== input.postingId ||
+              headers["x-ponderosa-fixture-attempt"] !== input.attemptId ||
+              headers["x-ponderosa-fixture-packet"] !== input.packetSha256 ||
+              typeof receipt !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(receipt)) {
+            resolve({ status: "uncertain" });
+          } else {
+            resolve({ status: "observed", evidenceId: randomUUID(), fixtureReceiptId: receipt,
+              attemptId: input.attemptId, packetSha256: input.packetSha256, postingId: input.postingId });
+          }
+        });
+      });
+      request.once("error", () => resolve({ status: "uncertain" }));
+      request.end(body);
+    });
   }
 
   async pages(): Promise<BrowserPagesInfo> {

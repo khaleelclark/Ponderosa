@@ -1,0 +1,164 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync, writeJsonAtomic } from "@ponderosa/native-host/fs";
+import path from "node:path";
+import type { BrowserScope, BrowserSessionManager } from "./browser-session-manager.js";
+
+const id = /^[a-zA-Z0-9_-]{1,120}$/u;
+const hex = /^[a-f0-9]{64}$/u;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+export const FIXTURE_ARTIFACT_LIMIT = 64 * 1024;
+
+export function guardedFixtureOrigin(value: string | undefined): string | undefined {
+  return value && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(value) &&
+    Number(value.split(":").at(-1)) <= 65535 ? value : undefined;
+}
+
+export interface GuardedFixtureTarget {
+  postingUrl: string;
+  destination: string;
+  postingId: string;
+  transport?: "native";
+}
+
+export interface GuardedFixtureBinding {
+  id: string;
+  pageId: string;
+}
+
+export interface GuardedFixtureDispatch extends GuardedFixtureTarget {
+  binding: GuardedFixtureBinding;
+  attemptId: string;
+  packetSha256: string;
+  fields: Record<string, string>;
+  artifact: { sha256: string; base64: string };
+}
+
+export type GuardedFixtureResult =
+  | { status: "blocked" | "uncertain" }
+  | { status: "observed"; evidenceId: string; fixtureReceiptId: string; attemptId: string; packetSha256: string; postingId: string };
+
+export function readGuardedFixtureAttempt(dataDir: string, attemptId: string): string | undefined {
+  if (!hex.test(attemptId)) return undefined;
+  const attempts = path.join(dataDir, "guarded-browser-attempts");
+  const directory = lstatSync(attempts, { throwIfNoEntry: false });
+  if (!directory) return undefined;
+  if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077)) {
+    throw new Error("Invalid guarded attempt directory.");
+  }
+  const filename = path.join(attempts, attemptId);
+  if (!lstatSync(filename, { throwIfNoEntry: false })) return undefined;
+  const fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.nlink !== 1 || stat.size !== 64) return "";
+    return readFileSync(fd, "utf8");
+  } finally { closeSync(fd); }
+}
+
+export function registerGuardedFixtureRoute(
+  app: FastifyInstance,
+  dataDir: string,
+  manager: BrowserSessionManager,
+  resolveScope: (agentId: string, runId: string, conversationId: string) => BrowserScope | undefined,
+): void {
+  const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+  const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
+  const expectedToken = Buffer.from(tokenHash, "hex");
+  const attempts = path.join(dataDir, "guarded-browser-attempts");
+  const ensureAttempts = () => {
+    mkdirSync(attempts, { mode: 0o700, recursive: true });
+    const stat = lstatSync(attempts);
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error("Invalid guarded attempt directory.");
+  };
+  const syncDirectory = (directory: string) => {
+    const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  };
+  const consume = (attemptId: string, packetSha256: string): boolean => {
+    ensureAttempts();
+    let fd: number;
+    try { fd = openSync(path.join(attempts, attemptId), "wx", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+    try { writeFileSync(fd, packetSha256); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    syncDirectory(attempts);
+    syncDirectory(dataDir);
+    return true;
+  };
+  app.post<{ Body: unknown }>("/internal/guarded-browser-fixture", {
+    bodyLimit: 24 * 1024,
+    onRequest: async (request, reply) => {
+      const bearer = /^Bearer ([A-Za-z0-9_-]{43,128})$/u.exec(request.headers.authorization ?? "")?.[1];
+      if (request.raw.socket.remoteAddress !== "127.0.0.1" ||
+          request.headers.host !== `127.0.0.1:${request.raw.socket.localPort}` || !bearer ||
+          !timingSafeEqual(createHash("sha256").update(bearer).digest(), expectedToken)) {
+        return reply.code(404).send({ status: "blocked" });
+      }
+    },
+  }, async (request, reply) => {
+    const body = request.body as Record<string, unknown> | null;
+    if (!body || !["bind", "submit"].includes(String(body.kind)) ||
+        ![body.agentId, body.runId, body.conversationId, body.postingId].every(value => typeof value === "string" && id.test(value)) ||
+        typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
+        !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
+      return reply.code(400).send({ status: "blocked" });
+    }
+    const owner = { sessionId: body.sessionId, controlEpoch: body.controlEpoch as number };
+    const postingId = body.postingId as string;
+    const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
+      ...(process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native" ? { transport: "native" } : {}) };
+    try {
+      const scope = resolveScope(body.agentId as string, body.runId as string, body.conversationId as string);
+      if (!scope || scope.conversationId !== body.conversationId ||
+          scope.actorAgentId !== body.agentId || scope.actorRunId !== body.runId) {
+        return reply.code(409).send({ status: "blocked" });
+      }
+      if (body.kind === "bind") return await manager.bindGuardedFixture(scope, owner, target) ?? reply.code(409).send({ status: "blocked" });
+      const binding = body.binding as Partial<GuardedFixtureBinding> | undefined;
+      const fields = body.fields;
+      if (!binding || typeof binding.id !== "string" || !uuid.test(binding.id) ||
+          typeof binding.pageId !== "string" || !uuid.test(binding.pageId) ||
+          typeof body.attemptId !== "string" || !hex.test(body.attemptId) ||
+          !Number.isSafeInteger(body.revision) || Number(body.revision) < 1 ||
+          typeof body.artifactId !== "string" || !id.test(body.artifactId) || typeof body.artifactSha256 !== "string" || !hex.test(body.artifactSha256) ||
+          typeof body.packetSha256 !== "string" || !hex.test(body.packetSha256) || !fields || typeof fields !== "object" || Array.isArray(fields)) {
+        return reply.code(400).send({ status: "blocked" });
+      }
+      const entries = Object.entries(fields);
+      if (!entries.length || entries.length > 16 || entries.some(([key, value]) => !id.test(key) ||
+          (target.transport === "native" && ["artifact", "attemptId", "packetSha256", "postingId"].includes(key)) || typeof value !== "string" || value.length > 1024)) {
+        return reply.code(400).send({ status: "blocked" });
+      }
+      const normalizedFields = Object.fromEntries(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) as Record<string, string>;
+      const packet = {
+        attemptId: body.attemptId, projectId: scope.projectId, agentId: body.agentId, runId: body.runId, conversationId: body.conversationId,
+        sessionId: owner.sessionId, controlEpoch: owner.controlEpoch, bindingId: binding.id, pageId: binding.pageId,
+        ...target, revision: body.revision, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
+      };
+      if (createHash("sha256").update(JSON.stringify(packet)).digest("hex") !== body.packetSha256) {
+        return reply.code(409).send({ status: "blocked" });
+      }
+      const { attemptId, packetSha256 } = body;
+      const prior = readGuardedFixtureAttempt(dataDir, attemptId);
+      if (prior !== undefined) return { status: !hex.test(prior) || prior === packetSha256 ? "uncertain" : "blocked" };
+      let claimedHere = false;
+      const result = await manager.submitGuardedFixture(scope, owner, {
+        ...target, binding: { id: binding.id, pageId: binding.pageId }, attemptId,
+        packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
+      }, () => { claimedHere = consume(attemptId, packetSha256); return claimedHere; });
+      if (result.status === "blocked" && !claimedHere && readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256) return { status: "uncertain" };
+      if (result.status === "observed") {
+        try { writeJsonAtomic(path.join(attempts, `${attemptId}.observed.json`), result); }
+        catch { return { status: "uncertain" }; }
+      }
+      return result;
+    } catch {
+      return reply.code(409).send({ status: "blocked" });
+    }
+  });
+}

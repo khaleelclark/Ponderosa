@@ -1,0 +1,195 @@
+import { createHash, randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promises as fs } from "@ponderosa/native-host/fs";
+import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
+import type { GuardedFixtureDispatch, GuardedFixtureResult } from "./guarded-browser-fixture.js";
+
+export function nativeFixturePolicy(destination: string): string {
+  return `default-src 'none'; base-uri 'none'; form-action ${destination}`;
+}
+
+export async function submitNativeGuardedFixture(
+  connection: BrowserProtocolConnection,
+  sessionId: string,
+  frameId: string,
+  contextId: number,
+  input: GuardedFixtureDispatch,
+  check: () => void,
+): Promise<GuardedFixtureResult> {
+  const command = (method: string, params: Record<string, unknown> = {}) => connection.send(method, params, sessionId);
+  const evaluate = async (expression: string, returnByValue = true) => {
+    check();
+    const response = await command("Runtime.evaluate", { contextId, expression, returnByValue, awaitPromise: true });
+    if (response.exceptionDetails) throw new Error("Guarded fixture document is unavailable.");
+    return response.result as { value?: unknown; objectId?: string };
+  };
+  const bytes = Buffer.from(input.artifact.base64, "base64");
+  if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== input.artifact.sha256) return { status: "blocked" };
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-native-fixture-"));
+  const file = path.join(directory, "fixture-artifact.bin");
+  let enabled = false, bypassed = false, touched = false, permitSubmission = false, blocked = false;
+  let sent: string | undefined;
+  let finish!: (result: GuardedFixtureResult) => void;
+  const receipt = new Promise<GuardedFixtureResult>(resolve => { finish = resolve; });
+  const timer = setTimeout(() => {
+    blocked = true;
+    permitSubmission = false;
+    finish({ status: sent ? "uncertain" : "blocked" });
+  }, 10_000);
+  const dispose = connection.onEvent(event => {
+    if (event.method !== "Fetch.requestPaused" || event.sessionId !== sessionId) return;
+    const eventParams = event.params as {
+      requestId: string; frameId: string; resourceType: string;
+      request: { url: string; method: string }; responseStatusCode?: number;
+      responseHeaders?: { name: string; value: string }[];
+    };
+    void (async () => {
+      const { requestId, request, responseStatusCode } = eventParams;
+      try {
+        const exact = eventParams.frameId === frameId && eventParams.resourceType === "Document" &&
+          request.url === input.destination && request.method === "POST";
+        if (exact && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
+          check();
+          sent = requestId;
+          await command("Fetch.continueRequest", { requestId, interceptResponse: true });
+          return;
+        }
+        let result: GuardedFixtureResult = { status: "uncertain" };
+        if (exact && sent === requestId && responseStatusCode === 201) {
+          check();
+          const headers = new Map(eventParams.responseHeaders?.map(header => [header.name.toLowerCase(), header.value]));
+          const fixtureReceiptId = headers.get("x-ponderosa-fixture-receipt");
+          if (headers.get("x-ponderosa-fixture-observation") === "application-created-v1" &&
+              headers.get("x-ponderosa-fixture-posting") === input.postingId &&
+              headers.get("x-ponderosa-fixture-attempt") === input.attemptId &&
+              headers.get("x-ponderosa-fixture-packet") === input.packetSha256 &&
+              fixtureReceiptId && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(fixtureReceiptId)) {
+            result = { status: "observed", evidenceId: randomUUID(), fixtureReceiptId,
+              attemptId: input.attemptId, packetSha256: input.packetSha256, postingId: input.postingId };
+          }
+        }
+        if (responseStatusCode !== undefined) {
+          // Discard the response body, including any redirect or active content.
+          await command("Fetch.fulfillRequest", { requestId, responseCode: 204 });
+          finish(result);
+        } else {
+          blocked = true;
+          await command("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+          if (permitSubmission) finish({ status: sent ? "uncertain" : "blocked" });
+        }
+      } catch {
+        blocked = true;
+        await command("Fetch.failRequest", { requestId: eventParams.requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
+        finish({ status: sent ? "uncertain" : "blocked" });
+      }
+    })();
+  });
+  const expected = JSON.stringify({
+    bindingId: input.binding.id, postingId: input.postingId, postingUrl: input.postingUrl, destination: input.destination,
+    fields: input.fields, attemptId: input.attemptId, packetSha256: input.packetSha256, sha256: input.artifact.sha256,
+  });
+  const program = (body: string) => `(async () => {
+    const expected = JSON.parse(${JSON.stringify(expected)});
+    const bound = globalThis.ponderosaFixtureBinding;
+    const form = bound?.form;
+    const button = bound?.button;
+    const entries = Object.entries(expected.fields);
+    const controls = form ? [...form.elements].filter(element => element.name) : [];
+    const artifact = controls.find(element => element.name === "artifact");
+    const fields = entries.map(([name]) => controls.filter(element => element.name === name));
+    const validate = () => bound?.id === expected.bindingId && location.href === expected.postingUrl && !window.frames.length &&
+      document.forms.length === 1 && document.forms[0] === form &&
+      form.dataset.ponderosaFixture === expected.postingId && form.method === "post" &&
+      form.action === expected.destination && !form.target && form.enctype === "multipart/form-data" &&
+      button instanceof HTMLButtonElement && button.form === form && button.type === "submit" &&
+      !button.name && !button.matches(":disabled") &&
+      !["formaction", "formmethod", "formenctype", "formtarget", "formnovalidate"].some(name => button.hasAttribute(name)) &&
+      controls.length === bound.controls.length && controls.every((element, index) => bound.controls[index] === element) &&
+      [...form.elements].filter(element => element.name).every((element, index) => controls[index] === element) &&
+      [...form.elements].filter(element => element.name).length === controls.length &&
+      controls.length === entries.length + 1 && artifact instanceof HTMLInputElement && artifact.type === "file" &&
+      !artifact.matches(":disabled") && !artifact.multiple && artifact.form === form &&
+      fields.every(matches => matches.length === 1 && matches[0] !== artifact && matches[0].form === form &&
+        !matches[0].matches(":disabled") && !matches[0].readOnly &&
+        (matches[0] instanceof HTMLTextAreaElement ||
+          (matches[0] instanceof HTMLInputElement && matches[0].type === "text")));
+    if (!validate()) return false;
+    ${body}
+  })()`;
+  try {
+    await fs.writeFile(file, bytes, { mode: 0o600, flag: "wx" });
+    check();
+    const { targetInfos } = await connection.send("Target.getTargets") as { targetInfos?: { type: string; url?: string }[] };
+    // A disposable hosted profile can still expose Chrome's bundled component extensions.
+    if (!targetInfos || targetInfos.some(target => ["worker", "shared_worker", "service_worker"].includes(target.type) &&
+        !target.url?.startsWith("chrome-extension://"))) {
+      return { status: "blocked" };
+    }
+    await command("Network.setBypassServiceWorker", { bypass: true });
+    bypassed = true;
+    await command("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
+    enabled = true;
+    const artifact = await evaluate(program("return artifact;"), false);
+    if (!artifact.objectId || blocked) return { status: "blocked" };
+    touched = true;
+    for (const [index, value] of Object.values(input.fields).entries()) {
+      if ((await evaluate(program(`
+        const control = fields[${index}][0];
+        control.focus();
+        control.select();
+        return validate() && document.activeElement === control;
+      `))).value !== true || blocked) return { status: "blocked" };
+      check();
+      if (value) await command("Input.insertText", { text: value });
+      else {
+        await command("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+        await command("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+      }
+      if (blocked) return { status: "blocked" };
+    }
+    check();
+    await command("DOM.setFileInputFiles", { files: [file], objectId: artifact.objectId });
+    if (blocked) return { status: "blocked" };
+    permitSubmission = true;
+    const submitted = await evaluate(program(`
+      const file = artifact.files?.[0];
+      if (artifact.files?.length !== 1 || !file) return false;
+      const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      if (!validate() || artifact.files[0] !== file ||
+          [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("") !== expected.sha256 ||
+          entries.some(([, value], index) => fields[index][0].value !== value)) return false;
+      for (const name of ["attemptId", "packetSha256", "postingId"]) {
+        const field = document.createElement("input");
+        field.type = "hidden";
+        field.name = name;
+        field.value = expected[name];
+        form.append(field);
+      }
+      HTMLFormElement.prototype.requestSubmit.call(form, button);
+      return true;
+    `)).catch(() => undefined);
+    if (submitted?.value === false) return { status: "blocked" };
+    return await receipt;
+  } catch {
+    return { status: sent ? "uncertain" : "blocked" };
+  } finally {
+    clearTimeout(timer);
+    permitSubmission = false;
+    // Leave the deny rule installed until the populated document is gone.
+    let cleared = !touched;
+    if (touched) {
+      try {
+        await command("Page.navigate", { url: "about:blank" });
+        const frame = await command("Page.getFrameTree") as { frameTree?: { frame?: { url?: string } } };
+        cleared = frame.frameTree?.frame?.url === "about:blank";
+      } catch {}
+    }
+    if (cleared) {
+      if (enabled) await command("Fetch.disable").catch(() => undefined);
+      if (bypassed) await command("Network.setBypassServiceWorker", { bypass: false }).catch(() => undefined);
+      dispose();
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}

@@ -87,19 +87,21 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
    AND NOT EXISTS (SELECT 1 FROM activation_sources other WHERE other.activation_id=a.id
      AND other.source_kind IN ('task_decision','reviewed_steering','context_rollover','context_rollover_recovery'))`)
   .get(activationId,agent.id,agent.projectId,`conversation:${agent.conversationId}`,agent.conversationId)) return true;
+ const activationFilter=activationId==null
+  ? "a.state IN ('pending','retry_pending')"
+  : "a.id=? AND a.state IN ('pending','retry_pending','attached')";
  return Boolean(store.sqlite.prepare(`SELECT 1 FROM agent_activations a
    JOIN activation_sources source ON source.activation_id=a.id AND source.source_kind='communication'
    JOIN runtime_communications c ON c.id=source.source_id AND c.project_id=a.project_id
    WHERE a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message'
-     AND a.prompt_class='human' AND (a.state IN ('pending','retry_pending') OR a.id=? AND a.state='attached')
-     AND (? IS NULL OR a.id=?)
+     AND a.prompt_class='human' AND ${activationFilter}
      AND coalesce(json_extract(a.payload_json,'$.dispatch.engine'),?)=?
      AND json_extract(c.sender_json,'$.kind')='user' AND json_extract(c.sender_json,'$.userId')='local-operator'
      AND c.intent IN ('user_dm','broadcast')
      AND NOT EXISTS (SELECT 1 FROM activation_sources inherited WHERE inherited.activation_id=a.id
        AND inherited.source_kind IN ('task_decision','reviewed_steering','context_rollover','context_rollover_recovery'))
    LIMIT 1`).get(agent.id,agent.projectId,`conversation:${agent.conversationId}`,
-    activationId??null,activationId??null,activationId??null,agent.activeEngine,agent.activeEngine));
+    ...(activationId==null?[]:[activationId]),agent.activeEngine,agent.activeEngine));
 }
 
 export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
@@ -175,11 +177,13 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
 }
 /** Fingerprints release only an admission recheck, never a notification. */
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
- const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM activation_sources held
-  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'`).all() as Array<{id:string;project_id:string;agent_id:string}>;
+ const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state FROM activation_sources held
+  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'`).all() as Array<{id:string;project_id:string;agent_id:string;state:string}>;
  for(const row of rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);
   if(old&&old.status!=='resolved'&&!old.workContext?.activationIds)transitionNotice(ctx,row.project_id,row.agent_id,row.id,old.body);
+  // The notification pass still settles cancelled work. Its reservation has nothing to recheck.
+  if(row.state==='cancelled')continue;
   ctx.coordinationV3.settingsTransitionReservationHeld({projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id)});
  }catch{/* A failed recheck never clears the existing hold. */}
  const terminal=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM context_rollovers r
