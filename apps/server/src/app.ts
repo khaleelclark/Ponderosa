@@ -1,3 +1,4 @@
+import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
 import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
 import {createActiveAccessRevocation} from './active-access-revocation.js';
 import {sealProviderNeverStarted} from '@ponderosa/agents';
@@ -820,14 +821,16 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }
     return undefined;
   });
-  registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, (agentId, runId, conversationId) => {
+  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string) => {
     const run = activeRuns.get(agentId);
     if (!run || run.runId !== runId || run.conversationId !== conversationId || !ownsActiveRun(agentId, run)) return undefined;
     const owner = chatBrowserOwnerId(conversationId);
     const grant = projectBrowserGrants.get(owner);
     if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
     return projectBrowserScope(owner, grant);
-  });
+  };
+  registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
+  registerGuardedHostedSubmit(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
   app.addHook("onReady", restoreSharedBrowsers);

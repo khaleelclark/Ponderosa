@@ -56,6 +56,33 @@ export function readGuardedFixtureAttempt(dataDir: string, attemptId: string): s
   } finally { closeSync(fd); }
 }
 
+export function guardedAttemptConsumer(dataDir: string): (attemptId: string, packetSha256: string) => boolean {
+  const attempts = path.join(dataDir, "guarded-browser-attempts");
+  const ensureAttempts = () => {
+    mkdirSync(attempts, { mode: 0o700, recursive: true });
+    const stat = lstatSync(attempts);
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error("Invalid guarded attempt directory.");
+  };
+  const syncDirectory = (directory: string) => {
+    const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  };
+  return (attemptId: string, packetSha256: string): boolean => {
+    ensureAttempts();
+    let fd: number;
+    try { fd = openSync(path.join(attempts, attemptId), "wx", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+    try { writeFileSync(fd, packetSha256); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    syncDirectory(attempts);
+    syncDirectory(`${dataDir}/.`);
+    return true;
+  };
+}
+
 export function registerGuardedFixtureRoute(
   app: FastifyInstance,
   dataDir: string,
@@ -67,29 +94,7 @@ export function registerGuardedFixtureRoute(
   if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
   const expectedToken = Buffer.from(tokenHash, "hex");
   const attempts = path.join(dataDir, "guarded-browser-attempts");
-  const ensureAttempts = () => {
-    mkdirSync(attempts, { mode: 0o700, recursive: true });
-    const stat = lstatSync(attempts);
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error("Invalid guarded attempt directory.");
-  };
-  const syncDirectory = (directory: string) => {
-    const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(fd); } finally { closeSync(fd); }
-  };
-  const consume = (attemptId: string, packetSha256: string): boolean => {
-    ensureAttempts();
-    let fd: number;
-    try { fd = openSync(path.join(attempts, attemptId), "wx", 0o600); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw error;
-    }
-    try { writeFileSync(fd, packetSha256); fsyncSync(fd); }
-    finally { closeSync(fd); }
-    syncDirectory(attempts);
-    syncDirectory(dataDir);
-    return true;
-  };
+  const consume = guardedAttemptConsumer(dataDir);
   app.post<{ Body: unknown }>("/internal/guarded-browser-fixture", {
     bodyLimit: 24 * 1024,
     onRequest: async (request, reply) => {

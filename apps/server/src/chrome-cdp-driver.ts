@@ -1,3 +1,4 @@
+import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
 import { guardedFixtureOrigin, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
@@ -128,6 +129,8 @@ export interface BrowserTerminationHandle {
 }
 
 export interface BrowserDriver extends BrowserTerminationHandle {
+  bindGuardedHostedSubmit?(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined>;
+  submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
   bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
   submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
   consoleQuery?(query: BrowserConsoleQuery): Promise<BrowserConsoleResult>;
@@ -413,6 +416,7 @@ interface BrowserPreviewStream {
 }
 
 export class ChromeCdpDriver implements BrowserDriver {
+  private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
   private readonly observations = new BrowserObservationBuffer();
   private recordingTimer?: NodeJS.Timeout;
@@ -1161,6 +1165,129 @@ export class ChromeCdpDriver implements BrowserDriver {
 
   private evaluate<T>(expression: string, check?: () => void): Promise<T> {
     return this.evaluateOn<T>(this.currentPage(), expression, true, check);
+  }
+
+  async bindGuardedHostedSubmit(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined> {
+    this.hostedSubmitBinding = undefined;
+    await this.eventQueue;
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string } };
+    };
+    if (new URL(frameTree.frame.url).origin !== new URL(plan.url).origin || this.currentPage() !== page) return undefined;
+    const id = randomUUID();
+    const { executionContextId: contextId } = await this.connection.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "ponderosa-guarded-hosted-submit",
+    }, page.cdpSessionId) as { executionContextId: number };
+    const serialized = JSON.stringify(plan);
+    const response = await this.connection.send("Runtime.evaluate", {
+      contextId, returnByValue: true,
+      expression: `(() => {
+        delete globalThis.ponderosaHostedSubmit;
+        const plan = JSON.parse(${JSON.stringify(serialized)});
+        const unique = (root, selector) => {
+          const nodes = root.querySelectorAll(selector);
+          return nodes.length === 1 ? nodes[0] : null;
+        };
+        const container = unique(document, plan.container);
+        if (!container || location.href !== plan.url) return false;
+        const button = unique(container, plan.submit);
+        const attachment = unique(container, plan.artifact.selector);
+        const fields = plan.fields.map(field => unique(container, field.selector));
+        const checkable = el => el instanceof HTMLInputElement && ["radio", "checkbox"].includes(el.type);
+        const supported = el => el instanceof HTMLTextAreaElement ||
+          (el instanceof HTMLSelectElement && !el.multiple) ||
+          (el instanceof HTMLInputElement && ["text", "email", "tel", "url", "search", "number", "date", "radio", "checkbox"].includes(el.type));
+        if (!(button instanceof HTMLButtonElement || (button instanceof HTMLInputElement && button.type === "submit")) ||
+            !(attachment instanceof HTMLInputElement && attachment.type === "file" && !attachment.multiple) ||
+            fields.some((el, i) => !supported(el) || checkable(el) !== ("checked" in plan.fields[i])) ||
+            new Set([attachment, button, ...fields]).size !== fields.length + 2) return false;
+        const form = button.form;
+        const controls = () => [...container.querySelectorAll("input,select,textarea")].filter(el =>
+          !(el instanceof HTMLInputElement && ["hidden", "button", "reset", "submit", "image"].includes(el.type)));
+        const inventory = controls();
+        if (form && inventory.some(el => el.form !== form)) return false;
+        const shape = el => JSON.stringify([el.tagName, el.type, el.name, el.required, el.multiple,
+          el.getAttribute("aria-label"), el.getAttribute("aria-labelledby"), el.getAttribute("aria-required"),
+          checkable(el) ? el.value : null, Array.from(el.labels || [], label => label.textContent),
+          el instanceof HTMLSelectElement ? Array.from(el.options, option => [option.value, option.text, option.disabled]) : null]);
+        const shapes = inventory.map(shape);
+        const buttonShape = () => JSON.stringify([button.type, button.textContent?.trim(), button.getAttribute("aria-label"),
+          button instanceof HTMLInputElement ? button.value : null, button.getAttribute("formaction"), button.getAttribute("formmethod"),
+          button.getAttribute("formtarget"), button.getAttribute("formenctype"), form?.action, form?.method, form?.target, form?.enctype]);
+        const caption = buttonShape();
+        const verify = () => {
+          if (location.href !== plan.url || unique(document, plan.container) !== container ||
+              unique(container, plan.submit) !== button || button.form !== form || buttonShape() !== caption ||
+              unique(container, plan.artifact.selector) !== attachment ||
+              button.matches(":disabled,[aria-disabled=true]") || attachment.matches(":disabled") ||
+              button.closest("[inert],[hidden]") || !button.getClientRects().length ||
+              (plan.ready && !unique(container, plan.ready))) return false;
+          const current = controls();
+          if (current.length !== inventory.length || current.some((el, i) => el !== inventory[i] || shape(el) !== shapes[i])) return false;
+          if (form?.matches(":invalid") || container.querySelector(":invalid,[aria-invalid=true]")) return false;
+          const unapproved = form ? new Set([...current, ...form.elements]) : current;
+          if ([...unapproved].some(el => supported(el) || (el instanceof HTMLInputElement && el.type === "file")
+              ? !el.matches(":disabled") && el !== attachment && !fields.includes(el) &&
+                  (el.required || (checkable(el) ? el.checked : el.value))
+              : el.matches("[required],[aria-required=true]"))) return false;
+          return plan.fields.every((field, i) => {
+            const el = fields[i];
+            return unique(container, field.selector) === el && !el.matches(":disabled,:read-only:not(select):not([type=radio]):not([type=checkbox])") &&
+              el.value === field.value && (!checkable(el) || el.checked === field.checked);
+          });
+        };
+        globalThis.ponderosaHostedSubmit = { id: ${JSON.stringify(id)}, attachment, button, verify };
+        return true;
+      })()`,
+    }, page.cdpSessionId) as { result?: { value?: boolean } };
+    if (response.result?.value !== true || this.currentPage() !== page) return undefined;
+    this.hostedSubmitBinding = { id, page, contextId, plan: serialized };
+    return { id, pageId: page.pageId };
+  }
+
+  async submitGuardedHosted(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult> {
+    await this.eventQueue;
+    const binding = this.hostedSubmitBinding;
+    if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
+        binding.page !== this.currentPage() || binding.plan !== JSON.stringify(input.plan)) return { status: "blocked" };
+    this.hostedSubmitBinding = undefined;
+    const evaluate = async (expression: string) => {
+      check?.();
+      if (binding.page !== this.currentPage() || Date.now() >= input.expiresAt) throw new Error("Guarded browser authority changed.");
+      const response = await this.connection.send("Runtime.evaluate", {
+        contextId: binding.contextId, returnByValue: true, awaitPromise: true, userGesture: true, expression,
+      }, binding.page.cdpSessionId) as { result?: { value?: boolean } };
+      return response.result?.value === true;
+    };
+    if (!await evaluate(`(async () => {
+      const bound = globalThis.ponderosaHostedSubmit;
+      if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify()) return false;
+      const expected = ${JSON.stringify(input.file)};
+      const file = bound.attachment.files?.[0];
+      if (bound.attachment.files?.length !== 1 || !file || file.name !== expected.name ||
+          file.size !== expected.size || file.type !== expected.mediaType) return false;
+      const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      if (Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("") !==
+          ${JSON.stringify(input.plan.artifact.sha256)}) return false;
+      bound.verifiedFile = file;
+      return true;
+    })()`)) return { status: "blocked" };
+    const dispatched = await evaluate(`(() => {
+      const bound = globalThis.ponderosaHostedSubmit;
+      delete globalThis.ponderosaHostedSubmit;
+      if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify() ||
+          bound.attachment.files?.length !== 1 || bound.attachment.files[0] !== bound.verifiedFile ||
+          Date.now() >= ${input.expiresAt}) return false;
+      bound.button.scrollIntoView({ block: "center", inline: "nearest" });
+      const rect = bound.button.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      if (!bound.button.contains(hit)) return false;
+      bound.button.click();
+      return true;
+    })()`);
+    check?.();
+    return { status: dispatched ? "dispatched" : "blocked" };
   }
 
   private guardedTarget(target: GuardedFixtureTarget): boolean {

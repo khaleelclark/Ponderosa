@@ -1,3 +1,4 @@
+import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { FIXTURE_ARTIFACT_LIMIT, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingArtifact, BrowserOperatorObservationContext, BrowserOperatorRecordingState, BrowserRecordingDestination} from "@ponderosa/core";
 import type {LogEvent} from "@ponderosa/agents";
@@ -185,6 +186,7 @@ type BrowserAuditEvent = Extract<AgentEvent, {
 }> | Extract<LogEvent, {type: "generated_artifact"}>;
 
 interface ManagedSession {
+  guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
   guardedFixtureBinding?: { id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined };
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
   cleanupSource?: RetainedBrowserScope;
@@ -1455,6 +1457,16 @@ export class BrowserSessionManager {
         throw new BrowserSessionError("The staged upload could not be retained safely.", 409, "upload_not_retained");
       }
 
+      // Chromium cannot resolve an Engine-local /proc/self/fd alias.
+      const browserPath = stagedPath.startsWith("/proc/self/fd/") ? await fs.realpath(stagedPath) : stagedPath;
+      if (browserPath !== stagedPath) {
+        const held = await fs.stat(stagedPath, { bigint: true });
+        const named = await fs.lstat(browserPath, { bigint: true });
+        if (!named.isFile() || named.dev !== held.dev || named.ino !== held.ino) {
+          throw new BrowserSessionError("The staged upload could not be retained safely.", 409, "upload_not_retained");
+        }
+      }
+
       let result: { uploaded: BrowserUploadResult; pages: BrowserPagesInfo };
       try {
         result = await this.pageAction(
@@ -1465,7 +1477,7 @@ export class BrowserSessionManager {
           async (driver) => {
             const uploaded = await driver.upload({
               uploadId,
-              stagedPath,
+              stagedPath: browserPath,
               expectedName: safeName,
               expectedSize: artifact.size!,
               expectedMediaType: artifact.mediaType!,
@@ -1627,6 +1639,63 @@ export class BrowserSessionManager {
       this.lifecycle(session, "link_opened_in_new_tab");
       return publicDto(session);
     });
+  }
+
+  async bindGuardedHostedSubmit(
+    scope: BrowserScope, authority: { sessionId: string; controlEpoch: number }, plan: HostedSubmitPlan,
+  ): Promise<GuardedFixtureBinding | undefined> {
+    const session = this.ready(scope);
+    if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
+        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return undefined;
+    return this.pageAction(scope, session, "agent", authority.controlEpoch,
+      async driver => driver.bindGuardedHostedSubmit?.(plan), binding => {
+        session.guardedHostedBinding = binding && { id: binding.id, lifecycleEpoch: session.lifecycleEpoch,
+          controlEpoch: authority.controlEpoch, runId: scope.actorRunId };
+        return binding;
+      });
+  }
+
+  async submitGuardedHosted(
+    scope: BrowserScope, authority: { sessionId: string; controlEpoch: number },
+    input: Omit<HostedSubmitDispatch, "file">, consume: () => boolean,
+  ): Promise<HostedSubmitResult> {
+    let consumed = false;
+    try {
+      const session = this.ready(scope);
+      if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
+          session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return { status: "blocked" };
+      return await this.pageAction(scope, session, "agent", authority.controlEpoch, async driver => {
+        const binding = session.guardedHostedBinding;
+        if (!driver.submitGuardedHosted || !this.resolveUploadArtifact || binding?.id !== input.binding.id ||
+            binding.lifecycleEpoch !== session.lifecycleEpoch || binding.controlEpoch !== authority.controlEpoch ||
+            binding.runId !== scope.actorRunId) return { status: "blocked" };
+        const resolved = await this.resolveUploadArtifact(scope, "agent", input.plan.artifact.id);
+        if (!resolved) return { status: "blocked" };
+        const { artifact, content } = resolved;
+        try {
+          if (artifact.sha256 !== input.plan.artifact.sha256 || !artifact.size || artifact.size > MAX_UPLOAD_BYTES || !artifact.mediaType) {
+            return { status: "blocked" };
+          }
+          validateUploadArtifactName(artifact);
+          validateUploadArtifact(artifact, await content.readRange(MAX_UPLOAD_BYTES + 1));
+        } finally {
+          await content.close();
+        }
+        const check = () => {
+          this.assertLifecycle(scope, session, driver, binding.lifecycleEpoch);
+          this.assertControl(session, "agent", authority.controlEpoch);
+          if (Date.now() >= input.expiresAt) throw new Error("Submission approval expired.");
+        };
+        check();
+        if (!consume()) return { status: "uncertain" };
+        consumed = true;
+        session.guardedHostedBinding = undefined;
+        return driver.submitGuardedHosted({ binding: input.binding, attemptId: input.attemptId, packetSha256: input.packetSha256,
+          expiresAt: input.expiresAt, plan: input.plan, file: { name: uploadDisplayName(artifact), size: artifact.size, mediaType: artifact.mediaType } }, check);
+      });
+    } catch {
+      return { status: consumed ? "uncertain" : "blocked" };
+    }
   }
 
   async bindGuardedFixture(
