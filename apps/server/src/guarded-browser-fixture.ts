@@ -56,16 +56,7 @@ export function readGuardedFixtureAttempt(dataDir: string, attemptId: string): s
   } finally { closeSync(fd); }
 }
 
-export function registerGuardedFixtureRoute(
-  app: FastifyInstance,
-  dataDir: string,
-  manager: BrowserSessionManager,
-  resolveScope: (agentId: string, runId: string, conversationId: string) => BrowserScope | undefined,
-): void {
-  const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
-  const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
-  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
-  const expectedToken = Buffer.from(tokenHash, "hex");
+export function guardedAttemptConsumer(dataDir: string): (attemptId: string, packetSha256: string) => boolean {
   const attempts = path.join(dataDir, "guarded-browser-attempts");
   const ensureAttempts = () => {
     mkdirSync(attempts, { mode: 0o700, recursive: true });
@@ -76,7 +67,7 @@ export function registerGuardedFixtureRoute(
     const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(fd); } finally { closeSync(fd); }
   };
-  const consume = (attemptId: string, packetSha256: string): boolean => {
+  return (attemptId: string, packetSha256: string): boolean => {
     ensureAttempts();
     let fd: number;
     try { fd = openSync(path.join(attempts, attemptId), "wx", 0o600); }
@@ -90,6 +81,20 @@ export function registerGuardedFixtureRoute(
     syncDirectory(`${dataDir}/.`);
     return true;
   };
+}
+
+export function registerGuardedFixtureRoute(
+  app: FastifyInstance,
+  dataDir: string,
+  manager: BrowserSessionManager,
+  resolveScope: (agentId: string, runId: string, conversationId: string) => BrowserScope | undefined,
+): void {
+  const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+  const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
+  const expectedToken = Buffer.from(tokenHash, "hex");
+  const attempts = path.join(dataDir, "guarded-browser-attempts");
+  const consume = guardedAttemptConsumer(dataDir);
   app.post<{ Body: unknown }>("/internal/guarded-browser-fixture", {
     bodyLimit: 24 * 1024,
     onRequest: async (request, reply) => {

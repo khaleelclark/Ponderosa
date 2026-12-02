@@ -2,6 +2,14 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/guarded-hosted-submit.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, delegated cgroup, hosted Chrome and disposable loopback state",
+      "origin": "Approved ordinary hosted form dispatch with managed artifact and durable replay refusal"
+    },
+    {
       "path": "tests/browser/guarded-fixture.test.mjs",
       "feature": "browser",
       "lane": "server",
