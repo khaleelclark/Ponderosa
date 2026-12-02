@@ -1202,6 +1202,84 @@ export class ChromeCdpDriver implements BrowserDriver {
             !(attachment instanceof HTMLInputElement && attachment.type === "file" && !attachment.multiple) ||
             fields.some((el, i) => !supported(el) || checkable(el) !== ("checked" in plan.fields[i])) ||
             new Set([attachment, button, ...fields]).size !== fields.length + 2) return false;
+        const unavailable = el => el.matches(":disabled") || el.closest("[inert],[aria-disabled=true]");
+        const identity = (el, includeText = false) => {
+          const shape = () => JSON.stringify([el.tagName, el.id, el.getAttribute("role"), el.getAttribute("type"), el.getAttribute("name"),
+            el.getAttribute("aria-label"), el.getAttribute("aria-labelledby"), el.getAttribute("aria-autocomplete"),
+            el.getAttribute("aria-controls"), includeText ? el.textContent?.trim() : null,
+            Array.from(el.labels || [], label => label.textContent)]);
+          const original = shape();
+          const labels = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean)
+            .map(id => [id, document.getElementById(id)]).map(([id, node]) => [id, node, node?.textContent]);
+          return () => shape() === original && labels.every(([id, node, text]) =>
+            node && document.getElementById(id) === node && node.textContent === text);
+        };
+        const boundCustom = new Set();
+        const bindChoice = assertion => {
+          const group = unique(container, assertion.group);
+          if (!group) return null;
+          const role = assertion.state;
+          const optionSelector = role === "pressed" ? "button[aria-pressed],[role=button][aria-pressed]" : "[role=" + role + "]";
+          const state = role === "pressed" ? "aria-pressed" : role === "option" ? "aria-selected" : "aria-checked";
+          const options = assertion.options.map(option => unique(group, option.selector));
+          const inventoryMatches = () => {
+            const actual = group.querySelectorAll(optionSelector);
+            return actual.length === options.length && options.every((el, i) => actual[i] === el);
+          };
+          if (!inventoryMatches() || options.includes(button) ||
+              options.some(el => boundCustom.has(el) || !["true", "false"].includes(el.getAttribute(state)) ||
+                (el.matches("input,select,textarea") && (!checkable(el) || !fields.includes(el))))) return null;
+          for (const el of options) boundCustom.add(el);
+          const sameGroup = identity(group), sameOptions = options.map(el => identity(el, true));
+          return () => unique(container, assertion.group) === group && sameGroup() && !unavailable(group) &&
+            inventoryMatches() && assertion.options.every((option, i) => {
+              const el = options[i];
+              return unique(group, option.selector) === el && sameOptions[i]() && !unavailable(el) &&
+                !el.closest("[hidden],[aria-hidden=true]") &&
+                el.getAttribute(state) === String(option.selected) && (!checkable(el) || el.checked === option.selected);
+            });
+        };
+        const bindAutocomplete = assertion => {
+          const widget = unique(container, assertion.widget);
+          if (!widget) return null;
+          const input = unique(widget, assertion.input);
+          const expected = assertion.commitment;
+          const marker = unique(widget, expected.selector);
+          if (!(input instanceof HTMLInputElement) || !["text", "search"].includes(input.type) ||
+              input.getAttribute("role") !== "combobox" || !marker || marker === input || marker === button ||
+              boundCustom.has(input) || boundCustom.has(marker)) return null;
+          const listbox = expected.kind === "option" ? marker.closest("[role=listbox]") : null;
+          if (expected.kind === "option" && (!listbox || !widget.contains(listbox) || !listbox.id ||
+              !(input.getAttribute("aria-controls") || "").split(/\\s+/).includes(listbox.id) ||
+              marker.getAttribute("role") !== "option")) return null;
+          const sameListbox = listbox && identity(listbox);
+          const readCommitment = () => {
+            if (expected.kind === "hidden-value") {
+              return marker instanceof HTMLInputElement && marker.type === "hidden" ? marker.value : null;
+            }
+            if (expected.kind === "option") {
+              if (marker.closest("[role=listbox]") !== listbox || !sameListbox() ||
+                  marker.getAttribute("aria-selected") !== "true" ||
+                  listbox.querySelectorAll('[role=option][aria-selected=true]').length !== 1) return null;
+              return marker.getAttribute("data-value") || marker.id;
+            }
+            return marker.getClientRects().length && !marker.closest("[hidden],[aria-hidden=true],[inert],[role=listbox]")
+              ? marker.getAttribute("data-value") : null;
+          };
+          if (expected.kind === "hidden-value" && !(marker instanceof HTMLInputElement && marker.type === "hidden")) return null;
+          if (expected.kind === "chip" && (!marker.hasAttribute("data-value") || marker.matches("input,textarea,select"))) return null;
+          boundCustom.add(input);
+          boundCustom.add(marker);
+          const sameWidget = identity(widget), sameInput = identity(input), sameMarker = identity(marker, expected.kind !== "hidden-value");
+          return () => unique(container, assertion.widget) === widget && sameWidget() &&
+            unique(widget, assertion.input) === input && sameInput() && !unavailable(input) &&
+            unique(widget, expected.selector) === marker && sameMarker() && !unavailable(marker) &&
+            input.getAttribute("aria-expanded") === "false" && input.value === assertion.value &&
+            readCommitment() === expected.value;
+        };
+        const assertions = (plan.assertions || []).map(assertion =>
+          assertion.kind === "choice" ? bindChoice(assertion) : bindAutocomplete(assertion));
+        if (assertions.some(verify => !verify)) return false;
         const form = button.form;
         const controls = () => [...container.querySelectorAll("input,select,textarea")].filter(el =>
           !(el instanceof HTMLInputElement && ["hidden", "button", "reset", "submit", "image"].includes(el.type)));
@@ -1228,10 +1306,10 @@ export class ChromeCdpDriver implements BrowserDriver {
           if (form?.matches(":invalid") || container.querySelector(":invalid,[aria-invalid=true]")) return false;
           const unapproved = form ? new Set([...current, ...form.elements]) : current;
           if ([...unapproved].some(el => supported(el) || (el instanceof HTMLInputElement && el.type === "file")
-              ? !el.matches(":disabled") && el !== attachment && !fields.includes(el) &&
+              ? !el.matches(":disabled") && el !== attachment && !fields.includes(el) && !boundCustom.has(el) &&
                   (el.required || (checkable(el) ? el.checked : el.value))
               : el.matches("[required],[aria-required=true]"))) return false;
-          return plan.fields.every((field, i) => {
+          return assertions.every(check => check()) && plan.fields.every((field, i) => {
             const el = fields[i];
             return unique(container, field.selector) === el && !el.matches(":disabled,:read-only:not(select):not([type=radio]):not([type=checkbox])") &&
               el.value === field.value && (!checkable(el) || el.checked === field.checked);

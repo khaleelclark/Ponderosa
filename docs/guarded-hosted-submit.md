@@ -28,3 +28,33 @@ Both operations take `agentId`, `runId`, `conversationId`, `sessionId`, `control
 - **Observe.** `{status:"dispatched", attemptId, packetSha256}` records that Chrome acknowledged invoking the bound button. It is evidence of a browser action only. Use the still-open browser and the exact posting's employer-specific confirmation rule to determine acceptance. Persist the affirmative evidence bound to the Radar attempt, destination, revision and packet before calling Tracker. A timeout, inconclusive confirmation, `uncertain`, or missing callback response holds the attempt for reconciliation. A `blocked` response indicates a pre-claim refusal; earlier field or upload activity may still have occurred. Keep existing stable attempt IDs and never resend an uncertain attempt using a new ID. The mode-0600 claim and dispatch record under Engine state provide local reconciliation evidence without retaining answers or file contents.
 
 The supported final click is a native HTML button or submit input in the top-level application DOM, including inside a JavaScript-managed section. The document must still retain the selected file for byte verification. A site that clears the input after upload, hides the required controls in a separate frame or shadow root, needs a trusted pointer event, or changes bound control identity requires an explicit compatibility check and may be held. Each site controls its own script, upload destinations and network behavior. One Ponderosa click can lead to multiple site or Chrome requests. The application-level path never retries a final click.
+
+## Custom controls contract for Job Radar
+
+The authenticated callback accepts `{"kind":"capabilities"}` and returns `{"assertions":"hosted-submit-controls-v1"}`. Require that value before sending a plan with custom controls. An older Engine can ignore unrecognized plan fields. Hold the application if discovery fails. For a custom plan, include the following optional `assertions` alongside the existing plan keys and include them in Job Radar's reviewed packet. Send identical assertion data on bind and submit. Ponderosa canonicalizes the typed assertions and includes them in its durable `hosted-submit-v2` packet digest.
+
+```json
+[
+  {
+    "kind": "choice",
+    "group": "#eligibility",
+    "state": "pressed",
+    "options": [
+      {"selector": "#yes", "selected": false},
+      {"selector": "#no", "selected": true}
+    ]
+  },
+  {
+    "kind": "autocomplete",
+    "widget": "#city-picker",
+    "input": "[role=combobox]",
+    "value": "Example City",
+    "commitment": {"kind": "hidden-value", "selector": "input[type=hidden][name=cityId]", "value": "city-123"}
+  }
+]
+```
+
+- **Choice groups.** The group selector is unique within the application container. List every option of the configured kind in DOM order, with its own unique selector scoped to that group. Use `pressed` for buttons with `aria-pressed`, `radio`, `checkbox` or `switch` for the corresponding explicit role with `aria-checked`, and `option` for `role=option` with `aria-selected`. The option state must explicitly read `true` or `false`. Single choice requires exactly one selected option. Set `"multiple":true` for an intentional multi-choice group and enumerate all selected and unselected options. Include native backing checkboxes or radios in `fields` when they carry an approved answer. A backing checkbox can have the same state for a blank answer and an explicit No, so include the pressed pair too.
+- **Autocomplete and custom selects.** The widget selector is unique within the container. Both the text/search input with `role=combobox` and the separate commitment marker must be unique inside that widget. At submit the input must have `aria-expanded="false"` and the exact approved display value. `hidden-value` checks the value of a native hidden input. `chip` requires a visible marker outside the listbox with an exact `data-value`. `option` requires the sole `aria-selected="true"` option in the widget's listbox referenced by the input's `aria-controls`. The option identity comes from its `data-value` or, if absent or empty, its `id`. Job Radar must establish that the chosen marker tracks a committed selection for the specific widget. A highlighted suggestion and matching typed text alone are insufficient.
+- **Binding.** Resolved group, input, option and marker nodes must exist at bind. Use stable selectors that can resolve before selection when possible, and keep the exact same document and Run grant throughout preparation. When the site creates its marker only upon commitment, bind after approved preparation and verify that the marker persists. A replacement, relabeling, unexpected choice inventory, or changed state holds dispatch. If the widget does not expose a stable marker, keep that picker pending until its behavior is verified.
+- **Outcomes.** Approval, artifact hashing, native checks, and the one-shot click still use the existing callback. An uncertain result spends the attempt. Reconcile it without replay. Job Radar owns employer confirmation and Tracker recording. Qualify the exact employer widget's marker before enabling automated dispatch.

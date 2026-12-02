@@ -10,6 +10,15 @@ const sha256 = /^[a-f0-9]{64}$/u;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+const choiceStates = ["pressed", "radio", "option", "checkbox", "switch"] as const;
+const commitmentKinds = ["option", "chip", "hidden-value"] as const;
+
+type HostedSubmitAssertion =
+  | { kind: "choice"; group: string; state: typeof choiceStates[number]; multiple?: true;
+      options: Array<{ selector: string; selected: boolean }> }
+  | { kind: "autocomplete"; widget: string; input: string; value: string;
+      commitment: { kind: typeof commitmentKinds[number]; selector: string; value: string } };
+
 export interface HostedSubmitPlan {
   url: string;
   container: string;
@@ -17,6 +26,7 @@ export interface HostedSubmitPlan {
   fields: Array<{ selector: string; value: string; checked?: boolean }>;
   artifact: { selector: string; id: string; sha256: string };
   ready?: string;
+  assertions?: HostedSubmitAssertion[];
 }
 
 export interface HostedSubmitDispatch {
@@ -38,6 +48,37 @@ function selector(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 500;
 }
 
+function isOneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
+  return typeof value === "string" && (values as readonly string[]).includes(value);
+}
+
+function parseAssertion(value: unknown): HostedSubmitAssertion | undefined {
+  const a = object(value);
+  if (a?.kind === "choice") {
+    if (!selector(a.group) || !isOneOf(a.state, choiceStates) ||
+        (a.multiple !== undefined && a.multiple !== true) ||
+        !Array.isArray(a.options) || !a.options.length || a.options.length > 50) return;
+    const options: Array<{ selector: string; selected: boolean }> = [];
+    for (const value of a.options) {
+      const option = object(value);
+      if (!selector(option?.selector) || typeof option.selected !== "boolean") return;
+      options.push({ selector: option.selector, selected: option.selected });
+    }
+    if (new Set(options.map(option => option.selector)).size !== options.length ||
+        (!a.multiple && options.filter(option => option.selected).length !== 1)) return;
+    return { kind: "choice", group: a.group, state: a.state,
+      ...(a.multiple ? { multiple: true as const } : {}), options };
+  }
+  if (a?.kind === "autocomplete") {
+    const marker = object(a.commitment);
+    if (!selector(a.widget) || !selector(a.input) || typeof a.value !== "string" || !a.value.trim() || a.value.length > 8000 ||
+        !marker || !selector(marker.selector) || !isOneOf(marker.kind, commitmentKinds) ||
+        typeof marker.value !== "string" || !marker.value.trim() || marker.value.length > 8000) return;
+    return { kind: "autocomplete", widget: a.widget, input: a.input, value: a.value,
+      commitment: { kind: marker.kind, selector: marker.selector, value: marker.value } };
+  }
+}
+
 function parsePlan(value: unknown): HostedSubmitPlan | undefined {
   const p = object(value), artifact = object(p?.artifact);
   if (!p || !artifact || typeof p.url !== "string" || p.url.length > 4096 ||
@@ -55,9 +96,19 @@ function parsePlan(value: unknown): HostedSubmitPlan | undefined {
         (field.checked !== undefined && typeof field.checked !== "boolean")) return;
     fields.push({ selector: field.selector, value: field.value, ...(field.checked === undefined ? {} : { checked: field.checked }) });
   }
+  const assertions: HostedSubmitAssertion[] = [];
+  if (p.assertions !== undefined) {
+    if (!Array.isArray(p.assertions) || !p.assertions.length || p.assertions.length > 50) return;
+    for (const value of p.assertions) {
+      const assertion = parseAssertion(value);
+      if (!assertion) return;
+      assertions.push(assertion);
+    }
+  }
   return { url: p.url, container: p.container, submit: p.submit, fields,
     artifact: { selector: artifact.selector, id: artifact.id, sha256: artifact.sha256 },
-    ...(p.ready === undefined ? {} : { ready: p.ready }) };
+    ...(p.ready === undefined ? {} : { ready: p.ready }),
+    ...(assertions.length ? { assertions } : {}) };
 }
 
 export function registerGuardedHostedSubmit(
@@ -82,6 +133,7 @@ export function registerGuardedHostedSubmit(
     },
   }, async (request, reply) => {
     const body = object(request.body);
+    if (body?.kind === "capabilities") return { assertions: "hosted-submit-controls-v1" };
     if (!body || (body.kind !== "bind" && body.kind !== "submit") ||
         typeof body.agentId !== "string" || !id.test(body.agentId) ||
         typeof body.runId !== "string" || !id.test(body.runId) ||
@@ -108,7 +160,7 @@ export function registerGuardedHostedSubmit(
           typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
         return reply.code(400).send({ status: "blocked" });
       }
-      const packet = { v: "hosted-submit-v1", projectId: scope.projectId, agentId: body.agentId, runId: body.runId,
+      const packet = { v: plan.assertions ? "hosted-submit-v2" : "hosted-submit-v1", projectId: scope.projectId, agentId: body.agentId, runId: body.runId,
         conversationId: body.conversationId, ...owner, binding: { id: binding.id, pageId: binding.pageId },
         attemptId, approvalSha256, expiresAt, plan };
       const packetSha256 = digest(packet);
