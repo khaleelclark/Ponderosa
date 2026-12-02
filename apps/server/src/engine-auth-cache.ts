@@ -1,6 +1,8 @@
 import type { EngineAuthStatus } from "@ponderosa/core";
 import { projectProviderAuthStatus } from "./provider-success-projection.js";
 
+export const AUTH_RETRY_BACKOFF_MS = 5_000;
+
 interface CachedStatus {
   expiresAt: number;
   value?: EngineAuthStatus;
@@ -48,7 +50,7 @@ export class EngineAuthStatusCache {
         const failedAt = Date.now();
         this.entries.set(id, entry.value && entry.expiresAt > failedAt
           ? { ...entry, pending: undefined }
-          : { error, observedAt: failedAt, expiresAt: failedAt + 5_000, lastKnown });
+          : { error, observedAt: failedAt, expiresAt: failedAt + AUTH_RETRY_BACKOFF_MS, lastKnown });
         this.changed(id);
       }
       throw error;
@@ -74,7 +76,7 @@ export class EngineAuthStatusCache {
             }
           }
           const observedAt = Date.now();
-          this.entries.set(id, { value, observedAt, expiresAt: observedAt + (value.status === "unknown" ? 5_000 : 30_000),
+          this.entries.set(id, { value, observedAt, expiresAt: observedAt + (value.status === "unknown" ? AUTH_RETRY_BACKOFF_MS : 30_000),
             ...(value.status === "unknown" ? lastKnown ? { lastKnown } : {} : { lastKnown: { authenticated: value.authenticated, observedAt } }) });
           this.changed(id);
         }
