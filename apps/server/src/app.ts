@@ -976,11 +976,15 @@ app.server.on("upgrade", linkPreviewUpgrade);
               [...diagnosticOperations.values()].some(purpose => purpose === cleanup || purposes.includes(purpose)) ||
               !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) continue;
           const operation = (async () => {
-            const retired = await Promise.all(purposes.map(purpose => providerProcessAuthority.recheckDiagnostic(purpose, error => {
+            const authBeforeCleanup = engineAuthStatuses.snapshot(id);
+            const [authenticationRetired, availabilityRetired] = await Promise.all(purposes.map(purpose => providerProcessAuthority.recheckDiagnostic(purpose, error => {
               app.log.warn({ engineId: id, purpose, cleanupDetail: restrictedProviderExceptionLogDetail(error) },
                 "provider diagnostic exit could not be confirmed");
             })));
-            if (!closed && retired.some(Boolean) && !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) {
+            if (!closed && (authenticationRetired || availabilityRetired) && !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) {
+              if (authenticationRetired && authBeforeCleanup.diagnosticFailure && authBeforeCleanup.observedAt &&
+                  ![...diagnosticOperations.values()].some(purpose => purposes.includes(purpose)) &&
+                  engineAuthStatuses.confirmDiagnosticExit(id, authBeforeCleanup.observedAt)) return;
               const auth = engineAuthStatuses.snapshot(id);
               // A valid result can outlive the cleanup hold. Refreshing it here would create another hold.
               if (admit && engine.authStatus && providerEnabled(id) &&

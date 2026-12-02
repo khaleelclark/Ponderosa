@@ -1150,12 +1150,13 @@ test('Codex proactive refresh shares one probe and holds intake while its proces
  }finally{await app.close()}
 });
 
-test('retained diagnostic exit automatically wakes queued Codex work', {timeout:20000,skip:process.platform!=='linux'}, async t=>{
+for (const diagnosticFailure of [undefined, 'cleanup_failed']) {
+ test(`retained diagnostic exit automatically wakes queued Codex work (${diagnosticFailure ?? 'clean sign-in'})`, {timeout:20000,skip:process.platform!=='linux'}, async t=>{
  let store;
  let authChecks = 0;
  await withFixture(t,async f=>{
    const agent=await f.createIdleAgent(await f.createChat('Diagnostic recovery'), 'Disposable diagnostic canary');
-   assert.equal((await f.api('GET','/api/ready')).status,200);
+   assert.equal((await f.api('GET','/api/ready')).status,diagnosticFailure ? 503 : 200);
    const initialAuthChecks = authChecks;
    const children=[];
    try {
@@ -1186,10 +1187,11 @@ test('retained diagnostic exit automatically wakes queued Codex work', {timeout:
    storeFactory:dataDir=>store=new AgentStore(dataDir),
    providerAuthStatus: async () => {
      authChecks++;
-     return { authenticated: true, billingMode: 'subscription' };
+     return { authenticated: true, billingMode: 'subscription', diagnosticFailure };
    },
  });
 });
+}
 
 test('Pine systemd fixture observes quick sign-in and tears down a timed-out descendant', {
  timeout:20000,skip:process.platform!=='linux'||process.env.PONDEROSA_TEST_SYSTEMD!=='1',

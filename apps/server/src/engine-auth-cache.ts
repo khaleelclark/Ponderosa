@@ -127,6 +127,16 @@ export class EngineAuthStatusCache {
     return this.get(id, load);
   }
 
+  confirmDiagnosticExit(id: string, observedAt: string): boolean {
+    const current = this.entries.get(id);
+    if (!current?.value?.diagnosticFailure || current.pending || current.expiresAt <= Date.now() ||
+        current.observedAt !== Date.parse(observedAt)) return false;
+    const { diagnosticFailure: _resolved, ...value } = current.value;
+    this.entries.set(id, { ...current, value });
+    this.changed(id);
+    return true;
+  }
+
   invalidate(id: string): void {
     // Recheck cannot release a diagnostic/cleanup slot that is still owned.
     const current = this.entries.get(id);
