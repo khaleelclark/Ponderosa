@@ -1,3 +1,4 @@
+import { parseHostedResponse, type HostedResponseObservation, type HostedResponsePolicy } from "./guarded-hosted-response.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { writeJsonAtomic } from "@ponderosa/native-host/fs";
@@ -35,10 +36,12 @@ export interface HostedSubmitDispatch {
   packetSha256: string;
   expiresAt: number;
   plan: HostedSubmitPlan;
+  observe?: HostedResponsePolicy;
   file: { name: string; size: number; mediaType: string };
 }
 
-export type HostedSubmitResult = { status: "blocked" | "uncertain" | "dispatched" };
+export type HostedSubmitResult = { status: "blocked" | "uncertain" } |
+  { status: "dispatched"; observation?: HostedResponseObservation };
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -133,7 +136,7 @@ export function registerGuardedHostedSubmit(
     },
   }, async (request, reply) => {
     const body = object(request.body);
-    if (body?.kind === "capabilities") return { assertions: "hosted-submit-controls-v1" };
+    if (body?.kind === "capabilities") return { assertions: "hosted-submit-controls-v1", observation: "hosted-response-v1" };
     if (!body || (body.kind !== "bind" && body.kind !== "submit") ||
         typeof body.agentId !== "string" || !id.test(body.agentId) ||
         typeof body.runId !== "string" || !id.test(body.runId) ||
@@ -160,11 +163,14 @@ export function registerGuardedHostedSubmit(
           typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
         return reply.code(400).send({ status: "blocked" });
       }
+      const observe = body.observe === undefined ? undefined : parseHostedResponse(body.observe, plan.url);
+      if (body.observe !== undefined && !observe) return reply.code(400).send({ status: "blocked" });
+      if (observe) reply.header("Cache-Control", "no-store");
       const packet = { v: plan.assertions ? "hosted-submit-v2" : "hosted-submit-v1", projectId: scope.projectId, agentId: body.agentId, runId: body.runId,
         conversationId: body.conversationId, ...owner, binding: { id: binding.id, pageId: binding.pageId },
         attemptId, approvalSha256, expiresAt, plan };
       const packetSha256 = digest(packet);
-      const result = await manager.submitGuardedHosted(scope, owner, { ...packet, packetSha256 }, () => {
+      const result = await manager.submitGuardedHosted(scope, owner, { ...packet, packetSha256, observe }, () => {
         if (!resolveScope(packet.agentId, packet.runId, packet.conversationId)) return false;
         claimStarted = true;
         return consume(attemptId, packetSha256);
@@ -172,7 +178,8 @@ export function registerGuardedHostedSubmit(
       if (result.status !== "dispatched") return claimStarted || readGuardedFixtureAttempt(dataDir, attemptId) !== undefined ? { status: "uncertain" } : result;
       const evidence = { status: "dispatched", attemptId, packetSha256 };
       writeJsonAtomic(path.join(dataDir, "guarded-browser-attempts", `${attemptId}.observed.json`), evidence);
-      return evidence;
+      return result.observation && resolveScope(packet.agentId, packet.runId, packet.conversationId)
+        ? { ...evidence, observation: result.observation } : evidence;
     } catch {
       return claimStarted ? { status: "uncertain" } : reply.code(409).send({ status: "blocked" });
     }
