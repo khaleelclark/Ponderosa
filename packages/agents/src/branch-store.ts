@@ -223,12 +223,12 @@ export class BranchStore {
   private resumeCheckpointInvocation(executionId:string,interruptionId?:string):boolean {
     const invocation=this.checkpointInvocationRow(executionId);
     if(!invocation||invocation.interruptionId&&invocation.interruptionId!==interruptionId||!['interrupted','terminal'].includes(invocation.state)||invocation.durability!=='saved')return false;
+    if(this.row("SELECT g.id FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id WHERE s.execution_id=? AND g.state='waiting'",executionId))return false;
     const lastHold=this.row("SELECT kind FROM branch_checkpoints WHERE execution_id=? AND kind IN ('checkpoint_restore_held','checkpoint_interrupt_requested','checkpoint_interrupt_resumed') ORDER BY id DESC LIMIT 1",executionId);
     if(invocation.mode==='exit'&&(invocation.interruptionId||lastHold&&lastHold.kind!=='checkpoint_interrupt_resumed')&&!this.checkpointHoldIdentitySupported(executionId,invocation))return false;
     const ticket=this.unitSaver.status(executionId);
     if(ticket&&(ticket.invocationId!==invocation.id||ticket.state!=='saved'))return false;
     if(!this.unitSaver.currentSavedMatches(executionId,invocation.id,ticket?.savedId??invocation.saved_snapshot_id))return false;
-    if(this.row("SELECT g.id FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id WHERE s.execution_id=? AND g.state='waiting'",executionId))return false;
     this.run('UPDATE branch_executions SET checkpoint_invocation_json=? WHERE id=?',stableJson({id:randomUUID(),ordinal:invocation.ordinal+1,mode:invocation.mode,state:'active',durability:'pending'}),executionId);
     this.selectedWrite(executionId);return true;
   }
@@ -2627,9 +2627,13 @@ export class BranchStore {
     })();
   }
   execution(id: string): BranchExecutionDto | undefined {
+    return this.readExecution(id, true);
+  }
+
+  private readExecution(id: string, includeCheckpointEvidence = false): BranchExecutionDto | undefined {
     const r = this.row("SELECT * FROM branch_executions WHERE id = ?", id);
     const origin=r?JSON.parse(r.provenance_json):undefined;
-    return r && { ...(origin?.source==='portable_runtime_data'?{runtimeData:{planId:origin.planId,sourceExecutionId:origin.sourceExecutionId,manifestSha256:origin.manifestSha256,held:true as const,currentAuthority:false as const}}:{}),checkpointInvocation:this.checkpointInvocation(id), id: r.id, branchId: r.branch_id, versionId: r.version_id, bindingRevisionId: r.binding_revision_id, configuration: JSON.parse(r.configuration_json), callDepth: r.call_depth, ...(r.parent_execution_id?{parentExecutionId:r.parent_execution_id,parentAttemptId:r.parent_attempt_id}:{}), occurrenceKey: r.occurrence_key, input: r.input_text, inputHash: r.input_hash, state: r.state, admissionSource:origin?.source==='portable_runtime_data'?undefined:r.admission_source, ...(r.admitted_at?{admittedAt:r.admitted_at}:{}), ...(r.state==="queued"&&r.budget_wait&&!r.cancel_requested?{budgetWait:{kind:"execution_budget" as const,branchId:r.branch_id}}:{}), budgetExhausted:Boolean(r.budget_exhausted), revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, ...(r.wait_reason ? { waitReason: r.wait_reason } : {}), ...(r.output_text !== null ? { output: r.output_text } : {}), ...(r.merged_into ? { mergedInto: r.merged_into } : {}), ...(r.cancel_requested&&['queued','running','waiting'].includes(r.state)?{stopping:{outcome:r.requested_outcome==='skipped'||r.requested_outcome==='merged'?r.requested_outcome as 'skipped'|'merged':'canceled' as const}}:{}) };
+    return r && { ...(origin?.source==='portable_runtime_data'?{runtimeData:{planId:origin.planId,sourceExecutionId:origin.sourceExecutionId,manifestSha256:origin.manifestSha256,held:true as const,currentAuthority:false as const}}:{}),...(includeCheckpointEvidence ? {checkpointInvocation:this.checkpointInvocation(id)} : {}), id: r.id, branchId: r.branch_id, versionId: r.version_id, bindingRevisionId: r.binding_revision_id, configuration: JSON.parse(r.configuration_json), callDepth: r.call_depth, ...(r.parent_execution_id?{parentExecutionId:r.parent_execution_id,parentAttemptId:r.parent_attempt_id}:{}), occurrenceKey: r.occurrence_key, input: r.input_text, inputHash: r.input_hash, state: r.state, admissionSource:origin?.source==='portable_runtime_data'?undefined:r.admission_source, ...(r.admitted_at?{admittedAt:r.admitted_at}:{}), ...(r.state==="queued"&&r.budget_wait&&!r.cancel_requested?{budgetWait:{kind:"execution_budget" as const,branchId:r.branch_id}}:{}), budgetExhausted:Boolean(r.budget_exhausted), revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, ...(r.wait_reason ? { waitReason: r.wait_reason } : {}), ...(r.output_text !== null ? { output: r.output_text } : {}), ...(r.merged_into ? { mergedInto: r.merged_into } : {}), ...(r.cancel_requested&&['queued','running','waiting'].includes(r.state)?{stopping:{outcome:r.requested_outcome==='skipped'||r.requested_outcome==='merged'?r.requested_outcome as 'skipped'|'merged':'canceled' as const}}:{}) };
   }
   private scriptEvidence(attemptId:string):import('@ponderosa/core').BranchAttemptDto['scriptEvidence'] {
     const evidence=this.row("SELECT evidence_json FROM branch_checkpoints WHERE kind='script_process_exit' AND transition_key GLOB ? ORDER BY id DESC LIMIT 1",`process-exit:${attemptId}:*`);
@@ -3043,7 +3047,7 @@ export class BranchStore {
       for (let turn = 0; turn < 250; turn++) {
         const generation = this.unitGeneration;
         this.unitTransaction(() => {
-          let execution = this.execution(row.id)!;
+          let execution = this.readExecution(row.id)!;
           if(!['queued','running','waiting'].includes(execution.state))return;
           if(this.row("SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key='portable-runtime-data'",execution.id))return;
           const branch = this.getBranch(execution.branchId)!;
@@ -3070,7 +3074,7 @@ export class BranchStore {
           // A full Branch admits no queued sibling either; yield before readiness and FIFO scans.
           if(execution.state==='queued'&&!this.hasRunnableCapacity(execution.id))return;
           if (!this.functionalReady(execution.id)) return;
-          if(execution.state==='queued')execution=this.execution(this.executionBudgets.selectForStart(execution,now,id=>this.hasRunnableCapacity(id)))!;
+          if(execution.state==='queued')execution=this.readExecution(this.executionBudgets.selectForStart(execution,now,id=>this.hasRunnableCapacity(id)))!;
           if (!this.functionalReady(execution.id)) return;
           const definition = this.definition(execution);
           if (execution.state === "queued") {
@@ -3343,7 +3347,7 @@ export class BranchStore {
   }
   private finish(attemptId: string, result: BranchResult, now: string, outcome = result.failed ? "failure" : "success"): void {
     const attempt = this.row("SELECT a.*, s.execution_id, s.step_id, s.path_id, s.input_text FROM branch_attempts a JOIN branch_step_executions s ON s.id = a.step_execution_id WHERE a.id = ?", attemptId)!;
-    const execution = this.execution(attempt.execution_id)!;
+    const execution = this.readExecution(attempt.execution_id)!;
     if (!["running", "waiting"].includes(execution.state) || attempt.cancel_requested) throw new Error("Execution no longer accepts results");
     const definition = this.definition(execution), step = definition.steps.find(s => s.id === attempt.step_id)!;
     result=branchStateResult(definition,this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);
@@ -3424,7 +3428,7 @@ export class BranchStore {
   /** Admit pending items without reserving provider/Script capacity for the full list. */
   private dispatchMaps(executionId:string,now:string):void {
     if(this.row('SELECT cancel_requested FROM branch_executions WHERE id=?',executionId)?.cancel_requested)return;
-    const execution=this.execution(executionId)!;
+    const execution=this.readExecution(executionId)!;
     if(!this.hasRunnableCapacity(executionId))return;
     const definition=this.definition(execution);
     for(const map of this.rows("SELECT * FROM branch_map_invocations WHERE execution_id=? AND state='open'",executionId)){
@@ -3444,7 +3448,7 @@ export class BranchStore {
     }
   }
   private drivePaths(executionId: string, now: string): boolean {
-    const execution = this.execution(executionId)!, definition = this.definition(execution);
+    const execution = this.readExecution(executionId)!, definition = this.definition(execution);
     const cursor = this.functionalCursors.get(executionId)!;
     this.dispatchMaps(executionId,now);
     if(this.unit?.written.size)return true;
@@ -3535,7 +3539,7 @@ export class BranchStore {
     if(mapItem)this.checkpoint(path.execution_id,`map-settled:${mapItem.id}`,outcome==='completed'?'map_item_completed':'map_item_failed',{mapInvocationId:fork.id,itemId:mapItem.id,index:mapItem.item_index,pathId:path.id,outcome},now);
     this.updateMapState(fork.id);
     if (fork.state !== "open") return;
-    const execution = this.execution(path.execution_id)!, definition = this.definition(execution);
+    const execution = this.readExecution(path.execution_id)!, definition = this.definition(execution);
     const join = definition.controls.find(c => c.id === fork.join_id);
     if (join?.kind !== "join") throw new Error("Missing paired join");
     const childCount=this.row('SELECT COUNT(*) n FROM branch_paths WHERE fork_invocation_id=?',fork.id)!.n;
@@ -3597,7 +3601,7 @@ export class BranchStore {
     this.followEdge(fork.parent_path_id, edge, result.output ?? "", result, now);
   }
   private aggregate(id: string, now: string): void {
-    const execution = this.execution(id)!;
+    const execution = this.readExecution(id)!;
     const row = this.row("SELECT cancel_requested, requested_outcome FROM branch_executions WHERE id = ?", id)!;
     const paths = this.rows("SELECT * FROM branch_paths WHERE execution_id = ?", id);
     if (!paths.length && execution.state === "queued" && !row.cancel_requested) return;
@@ -3623,7 +3627,7 @@ export class BranchStore {
     }
     if (execution.state !== state || (execution.waitReason ?? null) !== reason) {
       this.state(id, state, now, reason);
-      if (!["queued", "running", "waiting"].includes(state)) this.checkpoint(id, `terminal:${execution.revision + 1}`, state, { output: this.execution(id)?.output }, now);
+      if (!["queued", "running", "waiting"].includes(state)) this.checkpoint(id, `terminal:${execution.revision + 1}`, state, { output: this.readExecution(id)?.output }, now);
     }
   }
   private openGate(attempt: Row, executionId: string, prompt: string, proposal: string, choices: string[] | undefined, purpose: string, now: string): void {
