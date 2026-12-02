@@ -1691,7 +1691,7 @@ export class BrowserSessionManager {
         consumed = true;
         session.guardedHostedBinding = undefined;
         return driver.submitGuardedHosted({ binding: input.binding, attemptId: input.attemptId, packetSha256: input.packetSha256,
-          expiresAt: input.expiresAt, plan: input.plan, file: { name: uploadDisplayName(artifact), size: artifact.size, mediaType: artifact.mediaType } }, check);
+          expiresAt: input.expiresAt, plan: input.plan, observe: input.observe, file: { name: uploadDisplayName(artifact), size: artifact.size, mediaType: artifact.mediaType } }, check);
       });
     } catch {
       return { status: consumed ? "uncertain" : "blocked" };

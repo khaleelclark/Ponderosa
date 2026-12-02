@@ -1,3 +1,4 @@
+import { armHostedResponse } from "./guarded-hosted-response.js";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
 import { guardedFixtureOrigin, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
@@ -416,7 +417,7 @@ interface BrowserPreviewStream {
 }
 
 export class ChromeCdpDriver implements BrowserDriver {
-  private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; plan: string };
+  private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
   private readonly observations = new BrowserObservationBuffer();
   private recordingTimer?: NodeJS.Timeout;
@@ -1172,7 +1173,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.eventQueue;
     const page = this.currentPage();
     const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
-      frameTree: { frame: { id: string; url: string } };
+      frameTree: { frame: { id: string; url: string; loaderId: string } };
     };
     if (new URL(frameTree.frame.url).origin !== new URL(plan.url).origin || this.currentPage() !== page) return undefined;
     const id = randomUUID();
@@ -1320,7 +1321,8 @@ export class ChromeCdpDriver implements BrowserDriver {
       })()`,
     }, page.cdpSessionId) as { result?: { value?: boolean } };
     if (response.result?.value !== true || this.currentPage() !== page) return undefined;
-    this.hostedSubmitBinding = { id, page, contextId, plan: serialized };
+    this.hostedSubmitBinding = { id, page, contextId, frameId: frameTree.frame.id, loaderId: frameTree.frame.loaderId,
+      plan: serialized };
     return { id, pageId: page.pageId };
   }
 
@@ -1335,10 +1337,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       if (binding.page !== this.currentPage() || Date.now() >= input.expiresAt) throw new Error("Guarded browser authority changed.");
       const response = await this.connection.send("Runtime.evaluate", {
         contextId: binding.contextId, returnByValue: true, awaitPromise: true, userGesture: true, expression,
-      }, binding.page.cdpSessionId) as { result?: { value?: boolean } };
-      return response.result?.value === true;
+      }, binding.page.cdpSessionId) as { result?: { value?: unknown } };
+      return response.result?.value;
     };
-    if (!await evaluate(`(async () => {
+    if (await evaluate(`(async () => {
       const bound = globalThis.ponderosaHostedSubmit;
       if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify()) return false;
       const expected = ${JSON.stringify(input.file)};
@@ -1350,22 +1352,36 @@ export class ChromeCdpDriver implements BrowserDriver {
           ${JSON.stringify(input.plan.artifact.sha256)}) return false;
       bound.verifiedFile = file;
       return true;
-    })()`)) return { status: "blocked" };
-    const dispatched = await evaluate(`(() => {
-      const bound = globalThis.ponderosaHostedSubmit;
-      delete globalThis.ponderosaHostedSubmit;
-      if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify() ||
-          bound.attachment.files?.length !== 1 || bound.attachment.files[0] !== bound.verifiedFile ||
-          Date.now() >= ${input.expiresAt}) return false;
-      bound.button.scrollIntoView({ block: "center", inline: "nearest" });
-      const rect = bound.button.getBoundingClientRect();
-      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-      if (!bound.button.contains(hit)) return false;
-      bound.button.click();
-      return true;
-    })()`);
-    check?.();
-    return { status: dispatched ? "dispatched" : "blocked" };
+    })()`) !== true) return { status: "blocked" };
+    const checkDocument = () => {
+      check?.();
+      if (binding.page !== this.currentPage()) throw new Error("Guarded browser page changed.");
+    };
+    const observer = input.observe && binding.loaderId ? await armHostedResponse(this.connection, input.observe, {
+      sessionId: binding.page.cdpSessionId, frameId: binding.frameId, loaderId: binding.loaderId, contextId: binding.contextId,
+      pageId: binding.page.pageId, documentUrl: input.plan.url, attemptId: input.attemptId, packetSha256: input.packetSha256,
+    }, input.expiresAt, checkDocument) : undefined;
+    try {
+      const dispatched = await evaluate(`(() => {
+        const bound = globalThis.ponderosaHostedSubmit;
+        delete globalThis.ponderosaHostedSubmit;
+        if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify() ||
+            bound.attachment.files?.length !== 1 || bound.attachment.files[0] !== bound.verifiedFile ||
+            Date.now() >= ${input.expiresAt}) return false;
+        bound.button.scrollIntoView({ block: "center", inline: "nearest" });
+        const rect = bound.button.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        if (!bound.button.contains(hit)) return false;
+        const clickAt = performance.timeOrigin + performance.now();
+        bound.button.click();
+        return ${observer ? "clickAt" : "true"};
+      })()`);
+      check?.();
+      if (dispatched === true) return { status: "dispatched" };
+      if (typeof dispatched !== "number" || !Number.isFinite(dispatched)) return { status: "blocked" };
+      const observation = await observer?.finish(dispatched);
+      return { status: "dispatched", ...(observation ? { observation } : {}) };
+    } finally { observer?.close(); }
   }
 
   private guardedTarget(target: GuardedFixtureTarget): boolean {

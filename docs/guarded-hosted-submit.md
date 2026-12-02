@@ -58,3 +58,23 @@ The authenticated callback accepts `{"kind":"capabilities"}` and returns `{"asse
 - **Autocomplete and custom selects.** The widget selector is unique within the container. Both the text/search input with `role=combobox` and the separate commitment marker must be unique inside that widget. At submit the input must have `aria-expanded="false"` and the exact approved display value. `hidden-value` checks the value of a native hidden input. `chip` requires a visible marker outside the listbox with an exact `data-value`. `option` requires the sole `aria-selected="true"` option in the widget's listbox referenced by the input's `aria-controls`. The option identity comes from its `data-value` or, if absent or empty, its `id`. Job Radar must establish that the chosen marker tracks a committed selection for the specific widget. A highlighted suggestion and matching typed text alone are insufficient.
 - **Binding.** Resolved group, input, option and marker nodes must exist at bind. Use stable selectors that can resolve before selection when possible, and keep the exact same document and Run grant throughout preparation. When the site creates its marker only upon commitment, bind after approved preparation and verify that the marker persists. A replacement, relabeling, unexpected choice inventory, or changed state holds dispatch. If the widget does not expose a stable marker, keep that picker pending until its behavior is verified.
 - **Outcomes.** Approval, artifact hashing, native checks, and the one-shot click still use the existing callback. An uncertain result spends the attempt. Reconcile it without replay. Job Radar owns employer confirmation and Tracker recording. Qualify the exact employer widget's marker before enabling automated dispatch.
+
+## Read-only response observation
+
+The existing authenticated capabilities request also advertises `"observation":"hosted-response-v1"`. On `kind: "submit"` only, the trusted caller may add an `observe` object separate from the `plan`. This leaves the existing packet digest and durable click record format intact.
+
+```json
+{
+  "url": "https://employer.example/api/application",
+  "method": "POST",
+  "requestEquals": {"operationName": "SubmitApplication"},
+  "requestPaths": ["operationName", "variables.postingId"],
+  "responsePaths": ["data.result.kind"],
+  "responsePresencePaths": ["data.messages", "data.messages.candidate", "errors"]
+}
+```
+
+- Use one exact same-origin HTTPS URL and one method. Each path list and the exact scalar request filters support up to 16 entries. Dot paths use letters, numbers, underscores, dollar signs or hyphens in each segment. Value paths may return strings up to 1 KiB, finite numbers, booleans or null. Missing values are omitted from the nested maps. A requested value that resolves to a container invalidates the observation. Presence paths return a flat map with `missing`, `null` or `present`.
+- A single complete matching exchange can add `observation` to the `dispatched` result. Its fields are `attemptId`, `packetSha256`, `pageId`, `documentUrl`, `requestId`, `url`, `status` (HTTP), `receivedAt` (UTC timestamp), `request`, `response` and `responsePresence`. The Engine returns it only to the authenticated caller and writes the same durable click record as before.
+- The browser reads from the existing CDP session. It checks the original top-level frame and loader, exact method and URL, request filters, and live authority. It only considers requests initiated after the click began. The observation takes up to 12 seconds within the approval deadline. JSON request and response bodies are capped at 64 KiB. Navigation, ambiguous matches, unavailable data and timeout leave `observation` absent. The operation never repeats the click.
+- Job Radar owns interpretation. It should verify the observation belongs to the exact approved posting and attempt, then evaluate its employer-specific success and blocking rules. Hold for reconciliation if the observation is missing or inconclusive. Record to Tracker only after affirmative acceptance.
