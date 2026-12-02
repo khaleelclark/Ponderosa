@@ -1,3 +1,4 @@
+import { FIXTURE_ARTIFACT_LIMIT, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingArtifact, BrowserOperatorObservationContext, BrowserOperatorRecordingState, BrowserRecordingDestination} from "@ponderosa/core";
 import type {LogEvent} from "@ponderosa/agents";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
@@ -184,6 +185,7 @@ type BrowserAuditEvent = Extract<AgentEvent, {
 }> | Extract<LogEvent, {type: "generated_artifact"}>;
 
 interface ManagedSession {
+  guardedFixtureBinding?: { id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined };
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
   cleanupSource?: RetainedBrowserScope;
   observedTermination?: boolean;
@@ -1625,6 +1627,67 @@ export class BrowserSessionManager {
       this.lifecycle(session, "link_opened_in_new_tab");
       return publicDto(session);
     });
+  }
+
+  async bindGuardedFixture(
+    scope: BrowserScope,
+    authority: { sessionId: string; controlEpoch: number },
+    target: GuardedFixtureTarget,
+  ): Promise<GuardedFixtureBinding | undefined> {
+    const session = this.ready(scope);
+    if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
+        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return undefined;
+    return this.pageAction(scope, session, "agent", authority.controlEpoch,
+      async driver => driver.bindGuardedFixture?.(target), binding => {
+        session.guardedFixtureBinding = binding && {
+          id: binding.id, controlEpoch: authority.controlEpoch, lifecycleEpoch: session.lifecycleEpoch, actorRunId: scope.actorRunId,
+        };
+        return binding;
+      });
+  }
+
+  async submitGuardedFixture(
+    scope: BrowserScope,
+    authority: { sessionId: string; controlEpoch: number },
+    input: Omit<GuardedFixtureDispatch, "artifact"> & { artifactId: string; artifactSha256: string },
+    consume: () => boolean,
+  ): Promise<GuardedFixtureResult> {
+    let consumed = false;
+    try {
+      const session = this.ready(scope);
+      if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
+          session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return { status: "blocked" };
+      return await this.pageAction(scope, session, "agent", authority.controlEpoch, async driver => {
+        const binding = session.guardedFixtureBinding;
+        if (!driver.submitGuardedFixture || !this.resolveUploadArtifact || binding?.id !== input.binding.id ||
+            binding.controlEpoch !== authority.controlEpoch || binding.lifecycleEpoch !== session.lifecycleEpoch ||
+            binding.actorRunId !== scope.actorRunId) return { status: "blocked" };
+        const { artifactId, artifactSha256, ...dispatch } = input;
+        const resolved = await this.resolveUploadArtifact(scope, "agent", artifactId);
+        if (!resolved) return { status: "blocked" };
+        try {
+          if (resolved.artifact.sha256 !== artifactSha256 || !resolved.artifact.size || resolved.artifact.size > FIXTURE_ARTIFACT_LIMIT) {
+            return { status: "blocked" };
+          }
+          const body = await resolved.content.readRange(FIXTURE_ARTIFACT_LIMIT + 1);
+          validateUploadArtifact(resolved.artifact, body);
+          const prepared = { ...dispatch, artifact: { sha256: artifactSha256, base64: body.toString("base64") } };
+          const check = () => {
+            this.assertLifecycle(scope, session, driver, binding.lifecycleEpoch);
+            this.assertControl(session, "agent", authority.controlEpoch);
+          };
+          check();
+          if (!consume()) return { status: "uncertain" };
+          consumed = true;
+          session.guardedFixtureBinding = undefined;
+          return await driver.submitGuardedFixture(prepared, check);
+        } finally {
+          await resolved.content.close();
+        }
+      });
+    } catch {
+      return { status: consumed ? "uncertain" : "blocked" };
+    }
   }
 
   async inspect(scope: BrowserScope, selector?: string): Promise<string> {

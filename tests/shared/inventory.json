@@ -2,6 +2,22 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/guarded-fixture.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, delegated cgroup, hosted Chrome and disposable loopback state",
+      "origin": "Guarded form identity, durable attempt and sanitized evidence"
+    },
+    {
+      "path": "tests/context-recovery/settings-transition-scheduler.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; controlled state and providers",
+      "origin": "Settings transition scheduler reservations and exact activation lookups"
+    },
+    {
       "path": "tests/branches/deployment-effects.test.mjs",
       "feature": "branches",
       "lane": "web",

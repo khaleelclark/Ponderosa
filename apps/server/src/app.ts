@@ -1,3 +1,4 @@
+import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
 import {createActiveAccessRevocation} from './active-access-revocation.js';
 import {sealProviderNeverStarted} from '@ponderosa/agents';
 import {ProviderStartAuthority} from './provider-start-authority.js';
@@ -818,6 +819,14 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       if(id&&conversationId&&body?.v3SchedulerRunId&&Number.isSafeInteger(body.v3FencingToken)&&coordinationV3.ownsRun(body.v3SchedulerRunId,body.v3FencingToken!,coordinationV3WorkerId)&&store.sqlite.prepare('SELECT 1 FROM scheduler_runs WHERE id=? AND agent_id=?').get(body.v3SchedulerRunId,id))return {conversationId,agentId:id,runId:body.v3SchedulerRunId,fencingToken:body.v3FencingToken!};
     }
     return undefined;
+  });
+  registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, (agentId, runId, conversationId) => {
+    const run = activeRuns.get(agentId);
+    if (!run || run.runId !== runId || run.conversationId !== conversationId || !ownsActiveRun(agentId, run)) return undefined;
+    const owner = chatBrowserOwnerId(conversationId);
+    const grant = projectBrowserGrants.get(owner);
+    if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
+    return projectBrowserScope(owner, grant);
   });
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
