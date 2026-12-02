@@ -10,7 +10,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const load = (source, file) => import(pathToFileURL(path.join(path.resolve(source), 'server', file)));
 
 export async function verifyJobRadarBridge(source, {
-  root, request, projectId, actor, postingUrl, value, artifactId, artifactSha256, actions, setDrop, restartEngine, native, openPosting,
+  root, request, projectId, actor, postingUrl, value, artifactId, artifactSha256, actions, setDrop, restartEngine, native, openPosting, rawPostCount,
 }) {
   const [{openDomain}, {nativeApplication}, {privateHttp}, {createTrustedTrackerSync}] = await Promise.all(
     ['domain.mjs', 'native-application.mjs', 'http.mjs', 'tracker-sync.mjs'].map(file => load(source, file)),
@@ -146,6 +146,7 @@ export async function verifyJobRadarBridge(source, {
       assert.equal(sha(Buffer.from(actions.at(-1).artifact.base64, 'base64')), artifactSha256);
       assert.equal(actions.at(-1).attemptId, issued.attemptId);
       assert.equal(domain.getJob(id).status, lost ? 'uncertain' : 'submitted');
+      const postsAfterDispatch = rawPostCount();
       if (lost) {
         assert.equal(domain.getJob(id).receipt, undefined);
         await restartEngine();
@@ -164,6 +165,7 @@ export async function verifyJobRadarBridge(source, {
         assert.equal(calls.length, 3);
       }
       assert.equal(actions.length, count + 1);
+      assert.equal(rawPostCount(), postsAfterDispatch);
     } finally {
       domain?.close();
       await new Promise(resolve => server.close(resolve));

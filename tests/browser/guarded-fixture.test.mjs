@@ -40,6 +40,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   const token = randomBytes(32).toString('base64url');
   const artifactId = randomUUID();
   const actions = [];
+  let rawPosts = 0;
 
   let lastMultipart;
   let denied = 0;
@@ -52,6 +53,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   let cancelOnRead = false;
   let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles;
   const server = createServer(async (req, res) => {
+    if (req.method === 'POST') rawPosts++;
     const posting = /^\/postings\/([ab])(?:\/submit)?$/u.exec(req.url)?.[1];
     if (!posting) { if (req.method !== "GET") actions.push({ unauthorizedDestination: true }); res.writeHead(404).end(); return; }
     if (req.method === 'POST') {
@@ -180,9 +182,10 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
     const revision = 1;
     const attemptFields = overrides.fields ?? fields;
     const artifactHash = overrides.artifactSha256 ?? artifactSha256;
+    const transport = overrides.transport ?? (native ? 'native' : 'host');
     const canonical = { attemptId, projectId: scope.projectId, agentId, runId, conversationId, sessionId: session.id, controlEpoch,
       bindingId: binding.id, pageId: binding.pageId, postingId: 'a', postingUrl, destination: postingUrl + '/submit',
-      ...(native ? { transport: 'native' } : {}), revision, fields: attemptFields, artifactId, artifactSha256: artifactHash };
+      ...(transport === 'native' ? { transport } : {}), revision, fields: attemptFields, artifactId, artifactSha256: artifactHash };
     return { kind: 'submit', binding, attemptId, fields: attemptFields, artifactId, artifactSha256: artifactHash, revision,
       packetSha256: sha(JSON.stringify(canonical)) };
   };
@@ -233,6 +236,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
   controlEpoch = (await manager.setControl(scope, 'agent', held.controlEpoch)).controlEpoch;
   assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  assert.equal(rawPosts, 0);
   assert.equal(actions.length, 0);
 
   binding = await bind();
@@ -241,6 +245,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   const observed = results.filter(result => result.status === 'observed');
   assert.equal(observed.length, 1);
   assert.equal(results.filter(result => result.status === 'uncertain').length, 1);
+  assert.equal(rawPosts, 1);
   assert.equal(actions.length, 1);
   assert.deepEqual(actions[0].fields, fields);
   assert.equal(sha(Buffer.from(actions[0].artifact.base64, 'base64')), artifactSha256);
@@ -259,8 +264,10 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
     assert.equal(repeated.headers.get('x-ponderosa-fixture-receipt'), observed[0].fixtureReceiptId);
     await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
   }
+  assert.equal(rawPosts, native ? 2 : 1);
   const changed = packet(await bind(), { attemptId: approved.attemptId });
   assert.deepEqual(await request(changed), { status: 'blocked' });
+  assert.equal(rawPosts, native ? 2 : 1);
   assert.equal(actions.length, 1);
   redirect = true;
   assert.deepEqual(await request(packet(await bind())), { status: 'uncertain' });
@@ -270,7 +277,13 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   if (native) await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
   drop = true;
   const lost = packet(await bind());
+  const beforeLost = rawPosts;
   assert.deepEqual(await request(lost), { status: 'uncertain' });
+  const lostPosts = rawPosts - beforeLost;
+  if (native) assert.ok(lostPosts >= 1);
+  else assert.equal(lostPosts, 1);
+  t.diagnostic(`Dropped response: ${lostPosts} raw POST(s), one committed application`);
+  const afterLost = rawPosts;
   assert.equal(actions.length, 3);
   assert.equal(await readFile(path.join(dataDir, 'guarded-browser-attempts', lost.attemptId), 'utf8'), lost.packetSha256);
   await app.close();
@@ -278,6 +291,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   await startApp();
   assert.deepEqual(await request(lost), { status: 'uncertain' });
   assert.equal(actions.length, 3);
+  assert.equal(rawPosts, afterLost);
   if (process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE) {
     const {verifyJobRadarBridge} = await import('./job-radar-bridge-fixture.mjs');
     await verifyJobRadarBridge(process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE, {
@@ -285,6 +299,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
       actor: {agentId, runId, conversationId, sessionId: session.id, controlEpoch},
       postingUrl, value, artifactId, artifactSha256, actions,
       native, openPosting: () => manager.navigate(scope, postingUrl, 'agent', controlEpoch),
+      rawPostCount: () => rawPosts,
       setDrop: enabled => { drop = enabled; },
       restartEngine: async () => {
         await app.close();
@@ -299,6 +314,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
     t.diagnostic('Job Radar bridge verified: accepted 1, uncertain 1, Tracker writes 1, replay transmissions 0');
   }
   const finalActionCount = process.env.PONDEROSA_TEST_JOB_RADAR_SOURCE ? 5 : 3;
+  const finalRawPostCount = rawPosts;
   assert.equal(actions.length, finalActionCount);
   await app.close(); app = undefined;
   store.close(); store = undefined;
@@ -308,31 +324,47 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   const backup = path.join(root, 'cold-backup'), restored = path.join(root, 'restored');
   createOfflineDataDirectoryBackup(dataDir, backup, { externalProjects: 'exclude' });
   restoreOfflineDataDirectoryBackup(backup, restored);
+  const oppositeTransport = native ? 'host' : 'native';
+  const oppositePacket = packet(lost.binding, { attemptId: lost.attemptId, transport: oppositeTransport });
+  const freshOppositePacket = packet(lost.binding, { transport: oppositeTransport });
+  assert.notEqual(oppositePacket.packetSha256, lost.packetSha256);
   const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
     import Fastify from ${JSON.stringify(new URL('../../apps/server/node_modules/fastify/fastify.js', import.meta.url).href)};
     import { registerGuardedFixtureRoute } from ${JSON.stringify(new URL('../../apps/server/dist/guarded-browser-fixture.js', import.meta.url).href)};
     const [root, serializedScope, serializedRequests] = process.argv.slice(1);
     const app = Fastify({ logger: false });
-    let dispatchReached = false;
-    registerGuardedFixtureRoute(app, root, { submitGuardedFixture: () => { dispatchReached = true; } }, () => JSON.parse(serializedScope));
+    const dispatchAttempts = [];
+    registerGuardedFixtureRoute(app, root, { submitGuardedFixture: (_scope, _owner, packet) => {
+      dispatchAttempts.push(packet.attemptId);
+      return { status: 'blocked' };
+    } }, () => JSON.parse(serializedScope));
     const origin = await app.listen({ port: 0, host: '127.0.0.1' });
     try {
       const responses = [];
-      for (const body of JSON.parse(serializedRequests)) {
+      for (const { packet: body, transport } of JSON.parse(serializedRequests)) {
+        if (transport === 'native') process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT = 'native';
+        else delete process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT;
         const response = await fetch(origin + '/internal/guarded-browser-fixture', {
           method: 'POST', headers: { authorization: 'Bearer ' + process.env.FIXTURE_TEST_TOKEN, 'content-type': 'application/json' },
           body: JSON.stringify(body),
         });
         responses.push(await response.json());
       }
-      console.log(JSON.stringify({ responses, dispatchReached }));
+      console.log(JSON.stringify({ responses, dispatchAttempts }));
     } finally { await app.close(); }
-  `, restored, JSON.stringify(scope), JSON.stringify([lost, changed].map(packet => ({
+  `, restored, JSON.stringify(scope), JSON.stringify([
+    { packet: lost, transport: native ? 'native' : 'host' },
+    { packet: changed, transport: native ? 'native' : 'host' },
+    { packet: oppositePacket, transport: oppositeTransport },
+    { packet: freshOppositePacket, transport: oppositeTransport },
+  ].map(({ packet, transport }) => ({ transport, packet: {
     agentId, runId, conversationId, sessionId: session.id, controlEpoch, postingId: 'a', ...packet,
-  })))], { timeout: 10000, env: { ...process.env, FIXTURE_TEST_TOKEN: token } });
+  } })))], { timeout: 10000, env: { ...process.env, FIXTURE_TEST_TOKEN: token } });
   assert.deepEqual(JSON.parse(stdout), {
-    responses: [{ status: 'uncertain' }, { status: 'blocked' }], dispatchReached: false,
+    responses: [{ status: 'uncertain' }, { status: 'blocked' }, { status: 'blocked' }, { status: 'blocked' }],
+    dispatchAttempts: [freshOppositePacket.attemptId],
   });
+  assert.equal(rawPosts, finalRawPostCount);
   assert.equal(actions.length, finalActionCount);
   assert.equal(denied, 0);
   assert.deepEqual(JSON.parse(await readFile(path.join(restored, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
