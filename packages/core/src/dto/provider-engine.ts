@@ -277,6 +277,15 @@ export interface ResourceAdmissionDto {
   observedAt?: string;
   source?: "linux_host" | "linux_host_and_cgroup";
   availableBytes?: number;
+  headroom?: {
+    limit: "host_available" | "memory.high" | "memory.max";
+    cgroup?: string;
+    rawBytes: number;
+    cacheCreditBytes: number;
+    effectiveBytes: number;
+    localLimitEvents?: boolean;
+  };
+  holdSignal?: NonNullable<ResourceAdmissionDto["headroom"]>["limit"] | "memory_pressure" | "disk_pressure" | "recovering";
   reserveBytes?: number;
   startupBytes?: number;
   memoryFullPercent?: number;

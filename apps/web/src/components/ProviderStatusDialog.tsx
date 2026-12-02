@@ -50,6 +50,12 @@ export function ProviderStatusDetails({
             {engine.authObservedAt ? <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>Sign-in observed: {engine.authObservedAt}{engine.authSource ? ` · ${engine.authSource}` : ""}{engine.authReason ? ` · ${engine.authReason}` : ""}</Typography> : null}
             {engine.resourceAdmission ? <Box component="details" sx={{ mt: 1 }}>
               <Box component="summary" sx={{ cursor: "pointer" }}>{engine.resourceAdmission.reason === "disk_pressure_advisory" ? "High disk activity" : engine.resourceAdmission.state === "held" ? "Waiting for host resources" : engine.resourceAdmission.state === "disabled" ? "Host-resource protection disabled" : engine.resourceAdmission.protected ? "Host-resource protection active" : "Host-resource protection unavailable"}</Box>
+              {engine.resourceAdmission.headroom && <Typography variant="caption" component="div">
+                {engine.resourceAdmission.holdSignal ? `Hold: ${engine.resourceAdmission.holdSignal.replaceAll("_", " ")}. ` : ""}
+                Limit: {engine.resourceAdmission.headroom.limit}. {Math.floor(engine.resourceAdmission.headroom.rawBytes / 1024 ** 2)} MiB raw,
+                {" "}{Math.floor(engine.resourceAdmission.headroom.cacheCreditBytes / 1024 ** 2)} MiB cache credit,
+                {" "}{Math.floor(engine.resourceAdmission.headroom.effectiveBytes / 1024 ** 2)} MiB effective.
+              </Typography>}
               <Typography variant="caption">Accepted work stays queued; existing Runs are not cancelled. {engine.resourceAdmission.observedAt ? `Observed ${engine.resourceAdmission.observedAt}. ` : ""}{engine.resourceAdmission.availableBytes !== undefined ? `${Math.floor(engine.resourceAdmission.availableBytes / 1024 / 1024)} MiB available; ${Math.floor(engine.resourceAdmission.reserveBytes! / 1024 / 1024)} MiB reserved. ` : ""}{engine.resourceAdmission.reason}</Typography>
             </Box> : null}
             <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>Provider/host default: {engine.models.find((model) => model.id === engine.defaultModel)?.label ?? engine.defaultModel ?? "provider default"}{engine.defaultEffort ? ` · ${engine.defaultEffort} effort` : ""}</Typography>
