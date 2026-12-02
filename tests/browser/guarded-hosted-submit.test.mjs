@@ -11,7 +11,7 @@ import { AgentStore } from '../../packages/agents/dist/index.js';
 import { fixture, until } from '../shared/fixture.mjs';
 import { inertCodex } from '../shared/inert-codex.mjs';
 
-test('ordinary hosted JavaScript form verifies approval, document, fields and attachment before one durable click', {
+for (const custom of [false, true]) test(`ordinary hosted form verifies ${custom ? 'custom choices and committed autocomplete' : 'native fields'} before one durable click`, {
   skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_BROWSER_CGROUP !== '1',
   timeout: 65_000,
 }, async () => {
@@ -24,7 +24,44 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
   const artifactSha256 = sha(artifactBytes);
   const value = 'synthetic answer';
   let posts = 0, uploads = 0, accepted = false;
+  let fixtureState = '', fixtureStateApplied = '', droppedAck;
+  const customControls = `
+    <div id="choice" role="group" aria-label="Eligibility">
+      <button type="button" id="yes" aria-pressed="false">Yes</button>
+      <button type="button" id="no" aria-pressed="false">No</button>
+    </div>
+    <input type="checkbox" id="backing" hidden>
+    <div id="radios" role="radiogroup">
+      <span id="first" role="radio" aria-checked="false">First</span>
+      <span id="second" role="radio" aria-checked="true">Second</span>
+    </div>
+    <div id="picker">
+      <input id="location" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="locations" value="Example City" required>
+      <div id="locations" role="listbox" hidden>
+        <span id="expected" role="option" aria-selected="false">Example City</span>
+        <span id="other" role="option" aria-selected="false">Another City</span>
+      </div>
+    </div>
+    <div id="country-picker">
+      <input role="combobox" aria-expanded="false" value="Example Country">
+      <input id="country-key" type="hidden" name="country" value="country-1">
+    </div>
+    <div id="region-picker">
+      <input role="combobox" aria-expanded="false" value="Example Region">
+      <span class="chip" data-value="region-1">Example Region</span>
+    </div>`;
   const receiver = createServer(async (req, res) => {
+    if (req.url === '/drop-ack' && req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      droppedAck = await callback(JSON.parse(Buffer.concat(chunks).toString()));
+      return res.destroy();
+    }
+    if (req.url === '/state') return res.end(fixtureState);
+    if (req.url?.startsWith('/applied/')) {
+      fixtureStateApplied = req.url.slice('/applied/'.length);
+      return res.end();
+    }
     if (req.method === 'POST') {
       if (req.url === '/upload') uploads++;
       else posts++;
@@ -36,6 +73,7 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
       }
       if (req.url !== '/send' || Buffer.concat(chunks).toString() !== JSON.stringify({
         answer: value, option: 'onsite', artifact: 'synthetic-file-reference',
+        ...(custom ? { eligibility: 'false/true', location: 'expected', preference: 'second' } : {}),
       })) return res.writeHead(400).end();
       accepted = true;
       return res.writeHead(201).end('Synthetic application accepted');
@@ -43,7 +81,48 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
     if (req.url === '/form.js') return res.writeHead(200, { 'content-type': 'text/javascript' }).end(`
       const section = document.getElementById('form');
       const file = section.querySelector('input[type=file]');
-      const button = section.querySelector('button');
+      const button = section.querySelector('#send');
+      ${custom ? `
+        const byId = id => document.getElementById(id);
+        const apply = state => {
+          const yes = byId('yes'), no = byId('no'), location = byId('location');
+          yes.setAttribute('aria-pressed', String(['yes','both'].includes(state)));
+          no.setAttribute('aria-pressed', String(!['blank','yes'].includes(state)));
+          byId('backing').checked = state === 'yes' || state === 'both';
+          location.setAttribute('aria-expanded', String(state === 'highlight'));
+          location.toggleAttribute('aria-activedescendant', state === 'highlight');
+          if (state === 'highlight') location.setAttribute('aria-activedescendant', 'expected');
+          byId('locations').hidden = state !== 'highlight';
+          byId('expected').setAttribute('aria-selected', String(!['typed','highlight','wrong'].includes(state)));
+          byId('other').setAttribute('aria-selected', String(state === 'wrong'));
+          byId('first').setAttribute('aria-checked', String(state === 'radio'));
+          byId('second').setAttribute('aria-checked', String(state !== 'radio'));
+          byId('country-key').value = state === 'wrong-hidden' ? 'country-2' : 'country-1';
+          byId('region-picker').querySelector('.chip').hidden = state === 'hidden-chip';
+          if (state === 'replace') no.replaceWith(no.cloneNode(true));
+          if (state === 'relabel') no.textContent = 'Never';
+          if (state === 'extra') {
+            const extra = yes.cloneNode(true);
+            extra.id = 'extra';
+            byId('choice').append(extra);
+          }
+          if (state.startsWith('ready-') || state === 'restore') {
+            no.textContent = 'No';
+            byId('extra')?.remove();
+          }
+        };
+        let applied;
+        async function readState() {
+          const state = await fetch('/state', {cache:'no-store'}).then(r => r.text());
+          if (state && state !== applied) {
+            apply(state);
+            applied = state;
+            await fetch('/applied/' + state);
+          }
+          setTimeout(readState, 50);
+        }
+        readState();
+      ` : ''}
       file.addEventListener('change', async () => {
         if (!file.files.length) return;
         const result = await fetch('/upload', {method:'POST', body:file.files[0]});
@@ -56,6 +135,11 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
           answer: document.getElementById('answer').value,
           option: section.querySelector('input[type=radio]:checked').value,
           artifact:section.dataset.fileRef,
+          ${custom ? `
+          eligibility: ['yes','no'].map(id => byId(id).getAttribute('aria-pressed')).join('/'),
+          location: section.querySelector('[role=option][aria-selected=true]').id,
+          preference: section.querySelector('[role=radio][aria-checked=true]').id,
+          ` : ''}
         })});
         if (result.status === 201) document.getElementById('result').textContent = await result.text();
       });
@@ -67,7 +151,8 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
       <label>On-site <input type="radio" name="location" value="onsite" checked></label>
       <label>Remote <input type="radio" name="location" value="remote"></label>
       <label>Résumé <input type="file" id="resume"></label>
-      <span id="ready"></span><button>Submit application</button></div><p id="result"></p>`);
+      ${custom ? customControls : ''}
+      <span id="ready"></span><button id="send">Submit application</button></div><p id="result"></p>`);
   });
   receiver.listen(0, '127.0.0.1');
   await once(receiver, 'listening');
@@ -152,13 +237,28 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
     const scope = { agentId: agent.id, runId: run.id, conversationId: chat.id, sessionId: opened.id, controlEpoch: grant.controlEpoch };
     stage = 'read-only bind and approval denial';
     const plan = {
-      url: postingUrl, container: '#form', submit: 'button', ready: '[data-ready=true] #ready',
+      url: postingUrl, container: '#form', submit: '#send', ready: '[data-ready=true] #ready',
       fields: [
         { selector: '#answer', value },
         { selector: '[value=onsite]', value: 'onsite', checked: true },
         { selector: '[value=remote]', value: 'remote', checked: false },
+        ...(custom ? [{ selector: '#backing', value: 'on', checked: false }] : []),
       ],
       artifact: { selector: '#resume', id: item.id, sha256: artifactSha256 },
+      ...(custom ? { assertions: [
+        { kind: 'choice', group: '#choice', state: 'pressed', options: [
+          { selector: '#yes', selected: false }, { selector: '#no', selected: true },
+        ] },
+        { kind: 'choice', group: '#radios', state: 'radio', options: [
+          { selector: '#first', selected: false }, { selector: '#second', selected: true },
+        ] },
+        { kind: 'autocomplete', widget: '#picker', input: '#location', value: 'Example City',
+          commitment: { kind: 'option', selector: '#expected', value: 'expected' } },
+        { kind: 'autocomplete', widget: '#country-picker', input: '[role=combobox]', value: 'Example Country',
+          commitment: { kind: 'hidden-value', selector: '#country-key', value: 'country-1' } },
+        { kind: 'autocomplete', widget: '#region-picker', input: '[role=combobox]', value: 'Example Region',
+          commitment: { kind: 'chip', selector: '.chip', value: 'region-1' } },
+      ] } : {}),
     };
     const bind = async plan => pass(await callback({ kind: 'bind', ...scope, plan }));
     const submit = (binding, plan, extra = {}) => ({
@@ -179,12 +279,42 @@ test('ordinary hosted JavaScript form verifies approval, document, fields and at
     assert.equal(posts, 0);
     assert.equal(accepted, false);
 
+    if (custom) {
+      stage = 'custom assertions and stale controls refused';
+      assert.deepEqual(pass(await callback({ kind: 'capabilities' })), { assertions: 'hosted-submit-controls-v1' });
+      const setState = async state => {
+        fixtureState = state;
+        await until(() => fixtureStateApplied === state, `browser applied ${state}`);
+      };
+      const invalidChoice = { ...plan.assertions[0], options: plan.assertions[0].options.map(option => ({
+        ...option, selected: true,
+      })) };
+      for (const invalid of [invalidChoice, { kind: 'unknown' }]) {
+        const badPlan = { ...plan, assertions: [invalid] };
+        assert.equal((await callback({ kind: 'bind', ...scope, plan: badPlan })).body.status, 'blocked');
+      }
+      for (const state of ['blank', 'yes', 'both', 'typed', 'highlight', 'wrong', 'wrong-hidden', 'hidden-chip', 'radio', 'replace', 'relabel', 'extra']) {
+        await setState('ready-' + state);
+        const bound = await bind(plan);
+        await setState(state);
+        assert.equal((await callback(submit(bound, plan))).body.status, 'uncertain', state);
+        assert.equal(posts, 0, state);
+      }
+      // Restore the test markup via the fixture so the positive attempt can bind cleanly.
+      await setState('restore');
+    }
     stage = 'single click and durable dispatch observation';
     const input = submit(await bind(plan), plan);
-    const parallel = await Promise.all([callback(input), callback(input)]);
-    const outcome = parallel.find(result => result.body.status === 'dispatched')?.body;
-    assert.equal(parallel.filter(result => result.body.status === 'uncertain').length, 1);
-    assert.ok(outcome, JSON.stringify(parallel));
+    let outcome;
+    if (custom) {
+      await assert.rejects(fetch(origin + '/drop-ack', { method: 'PUT', body: JSON.stringify(input) }), TypeError);
+      outcome = droppedAck?.body;
+    } else {
+      const parallel = await Promise.all([callback(input), callback(input)]);
+      outcome = parallel.find(result => result.body.status === 'dispatched')?.body;
+      assert.equal(parallel.filter(result => result.body.status === 'uncertain').length, 1);
+    }
+    assert.equal(outcome?.status, 'dispatched');
     await until(() => accepted, 'controlled receiver accepted the click');
     const claim = path.join(dataDir, 'guarded-browser-attempts', input.attemptId);
     assert.equal(await readFile(claim, 'utf8'), outcome.packetSha256);
