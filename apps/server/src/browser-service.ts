@@ -10,8 +10,8 @@ import type { BrowserDriver, BrowserDriverFactory, BrowserDriverLaunchOptions, B
 import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 
-const methods = new Set(["bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation"]);
-const automationMethods = new Set(["bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const methods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation"]);
+const automationMethods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
 const OWNER_PROTOCOL = 2;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
@@ -278,8 +278,9 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
               if (navigation) entry.navigatingDriver = driver;
               let value: unknown;
               try {
-                const controlRevision = body.method === "submitGuardedFixture" ? driver.controlRevision?.() : undefined;
-                const args = body.method === "submitGuardedFixture" ? [body.args[0], () => {
+                const guarded = body.method === "submitGuardedFixture" || body.method === "submitGuardedHosted";
+                const controlRevision = guarded ? driver.controlRevision?.() : undefined;
+                const args = guarded ? [body.args[0], () => {
                   const submission = body.args[0];
                   if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
                       !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
@@ -427,6 +428,10 @@ export class BrowserServiceClient {
       return result.value?.bytes ? Buffer.from(result.value.bytes, "base64") : result.value;
     };
     const own = {
+      submitGuardedHosted: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedHosted"]>>[0], check?: () => void) => {
+        check?.();
+        return call("submitGuardedHosted", [input]);
+      },
       submitGuardedFixture: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedFixture"]>>[0], check?: () => void) => {
         check?.();
         return call("submitGuardedFixture", [input]);
