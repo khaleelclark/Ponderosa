@@ -10,8 +10,8 @@ import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
-const methods = new Set(["consoleQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation"]);
-const automationMethods = new Set(["consoleQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const methods = new Set(["bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation"]);
+const automationMethods = new Set(["bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
 const OWNER_PROTOCOL = 3;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
@@ -318,7 +318,14 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
               if (navigation) entry.navigatingDriver = driver;
               let value: unknown;
               try {
-                value = await method.apply(driver, body.args);
+                const controlRevision = body.method === "submitGuardedFixture" ? driver.controlRevision?.() : undefined;
+                const args = body.method === "submitGuardedFixture" ? [body.args[0], () => {
+                  if (lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
+                      browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                      driver.controlRevision?.() !== controlRevision ||
+                      (driver.manualState && driver.manualState() !== "automation")) throw new Error("Stale guarded browser action discarded.");
+                }] : body.args;
+                value = await method.apply(driver, args);
               } finally {
                 if (navigation && entry.navigatingDriver === driver) entry.navigatingDriver = undefined;
               }
@@ -467,6 +474,10 @@ export class BrowserServiceClient {
       return result.value?.bytes ? Buffer.from(result.value.bytes, "base64") : result.value;
     };
     const own = {
+      submitGuardedFixture: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedFixture"]>>[0], check?: () => void) => {
+        check?.();
+        return call("submitGuardedFixture", [input]);
+      },
       recordingDiscard: async () => { await ownedRpc({operation: "discard_recording", id}); },
       setOwner: async (destination: BrowserOwner) => {
         await ownedRpc({ operation: "promote_owner", id, destination });

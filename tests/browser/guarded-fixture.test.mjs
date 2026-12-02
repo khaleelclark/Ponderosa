@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import Fastify from '../../apps/server/node_modules/fastify/fastify.js';
+import { AgentStore } from '../../packages/agents/dist/index.js';
+import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
+import { BrowserProfileAuthority } from '../../apps/server/dist/browser-profile-authority.js';
+import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
+import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
+import { registerGuardedFixtureRoute } from '../../apps/server/dist/guarded-browser-fixture.js';
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+test('guarded fixture uses the hosted broker, rejects stale guards, and consumes before dispatch', {
+  skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_BROWSER_CGROUP !== '1',
+  timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guarded-fixture-'));
+  const socket = path.join(root, 'broker.sock');
+  const dataDir = path.join(root, "data");
+  const value = `synthetic-${randomUUID()}`;
+  const bytes = Buffer.from(`synthetic artifact ${randomUUID()}`);
+  const artifactSha256 = sha(bytes);
+  const fields = { answer: value };
+  const agentId = randomUUID(), runId = randomUUID(), conversationId = randomUUID();
+  const owner = { version: 1, kind: 'chat', conversationId };
+  const scope = { projectId: randomUUID(), agentId: `chat-browser:v1:${conversationId}`, runId: `chat:v1:${conversationId}`,
+    owner, conversationId, actorAgentId: agentId, actorRunId: runId };
+  const token = randomBytes(32).toString('base64url');
+  const artifactId = randomUUID();
+  const actions = [];
+  let cancelOnRead = false;
+  let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles;
+  const server = createServer(async (req, res) => {
+    const posting = /^\/postings\/([ab])(?:\/submit)?$/u.exec(req.url)?.[1];
+    if (!posting) { if (req.method !== "GET") actions.push({ unauthorizedDestination: true }); res.writeHead(404).end(); return; }
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      const receipt = randomUUID();
+      actions.push({ ...body, receipt });
+      if (drop) { res.destroy(); return; }
+      res.writeHead(201, {
+        'x-ponderosa-fixture-observation': 'application-created-v1',
+        'x-ponderosa-fixture-posting': posting,
+        'x-ponderosa-fixture-attempt': body.attemptId,
+        'x-ponderosa-fixture-packet': body.packetSha256,
+        'x-ponderosa-fixture-receipt': receipt,
+      }).end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' }).end(
+      `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? '/unexpected' : `/postings/${posting}/submit`}">
+        <input name="answer" value="${value}"></form>
+        <button id="replace" onclick="document.forms[0].replaceWith(document.forms[0].cloneNode(true))">Replace form</button>
+        <button id="retarget" onclick="document.forms[0].action='/unexpected'">Change destination</button>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const oldOrigin = process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
+  const oldContainment = process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
+  process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = '1';
+  const oldHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = origin;
+  process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = sha(token);
+  t.after(async () => {
+    try {
+      await app?.close();
+      store?.close();
+      await manager?.closeAll('fixture_done');
+      await broker?.close();
+      profiles?.close();
+    } finally {
+      if (oldContainment === undefined) delete process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
+      else process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = oldContainment;
+      if (oldOrigin === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
+      else process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = oldOrigin;
+      if (oldHash === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+      else process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = oldHash;
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  new AgentStore(dataDir).close();
+  profiles = new BrowserProfileAuthority(dataDir);
+  broker = await startBrowserService(socket, dataDir, chromeBrowserDriverFactory(dataDir, undefined, true));
+  const client = new BrowserServiceClient(socket);
+  await client.claim();
+  const factory = (id, _console, spawned, events, launch) => client.driver(id, events, launch, false, spawned);
+  manager = new BrowserSessionManager(dataDir, factory, () => {}, async (_scope, actor, requested) => {
+    if (actor !== 'agent' || requested !== artifactId) return undefined;
+    return {
+      artifact: { name: 'synthetic.txt', sha256: artifactSha256, size: bytes.length, mediaType: 'text/plain' },
+      content: { readRange: async () => {
+      if (cancelOnRead) admit = false;
+      return alteredBytes ? Buffer.from('different artifact') : bytes;
+    }, close: async () => {} },
+    };
+  }, profiles, () => admit, true);
+  const startApp = async () => {
+    store = new AgentStore(dataDir);
+    app = Fastify({ logger: false });
+    registerGuardedFixtureRoute(app, dataDir, manager, (actor, run, chat) =>
+      admit && actor === agentId && run === runId && chat === conversationId ? scope : undefined);
+    await app.listen({ port: 0, host: '127.0.0.1' });
+  };
+  await startApp();
+  const postingUrl = `${origin}/postings/a`;
+  const session = await manager.open(scope, postingUrl);
+  let controlEpoch = session.controlEpoch;
+  const request = async (body, authorization = `Bearer ${token}`) => {
+    const response = await fetch(`http://127.0.0.1:${app.server.address().port}/internal/guarded-browser-fixture`, {
+      method: 'POST', headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId, runId, conversationId, sessionId: session.id, controlEpoch, postingId: 'a', ...body }),
+    });
+    return response.json();
+  };
+  const bind = () => request({ kind: 'bind' });
+  const packet = (binding, overrides = {}) => {
+    const attemptId = overrides.attemptId ?? randomUUID();
+    const revision = 1;
+    const attemptFields = overrides.fields ?? fields;
+    const artifactHash = overrides.artifactSha256 ?? artifactSha256;
+    const canonical = { attemptId, projectId: scope.projectId, agentId, runId, conversationId, sessionId: session.id, controlEpoch,
+      bindingId: binding.id, pageId: binding.pageId, postingId: 'a', postingUrl, destination: postingUrl + '/submit',
+      revision, fields: attemptFields, artifactId, artifactSha256: artifactHash };
+    return { kind: 'submit', binding, attemptId, fields: attemptFields, artifactId, artifactSha256: artifactHash, revision,
+      packetSha256: sha(JSON.stringify(canonical)) };
+  };
+  assert.deepEqual(await request({ kind: 'bind' }, ''), { status: 'blocked' });
+  assert.deepEqual(await request({ kind: 'bind', conversationId: randomUUID() }), { status: 'blocked' });
+  assert.deepEqual(await request({ kind: 'bind', sessionId: randomUUID() }), { status: 'blocked' });
+  assert.deepEqual(await request({ kind: 'bind', postingId: 'b' }), { status: 'blocked' });
+
+  let binding = await bind();
+  assert.match(binding.id, /^[a-f0-9-]{36}$/u);
+  assert.deepEqual(await request({ ...packet(binding), packetSha256: '0'.repeat(64) }), { status: 'blocked' });
+  cancelOnRead = true;
+  const canceled = packet(binding);
+  assert.deepEqual(await request(canceled), { status: 'blocked' });
+  admit = true;
+  cancelOnRead = false;
+  await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', canceled.attemptId)), { code: 'ENOENT' });
+  alteredBytes = true;
+  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  alteredBytes = false;
+  assert.deepEqual(await request(packet(binding, { artifactSha256: '0'.repeat(64) })), { status: 'blocked' });
+  assert.deepEqual(await request(packet(binding, { fields: { answer: 'unapproved fixture value' } })), { status: 'blocked' });
+
+  binding = await bind();
+  await manager.act(scope, { action: 'click', selector: '#replace' });
+  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+
+  for (const nextUrl of [postingUrl, `${origin}/postings/b`]) {
+    binding = await bind();
+    await manager.navigate(scope, nextUrl, 'agent', controlEpoch);
+    assert.ok(['blocked', 'uncertain'].includes((await request(packet(binding))).status));
+    await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
+  }
+  binding = await bind();
+  await manager.act(scope, { action: 'click', selector: '#retarget' });
+  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  wrongDestination = true;
+  await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
+  assert.deepEqual(await bind(), { status: 'blocked' });
+  wrongDestination = false;
+  await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
+  binding = await bind();
+  const held = await manager.setControl(scope, 'operator', controlEpoch);
+  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  controlEpoch = (await manager.setControl(scope, 'agent', held.controlEpoch)).controlEpoch;
+  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  assert.equal(actions.length, 0);
+
+  binding = await bind();
+  const approved = packet(binding);
+  const results = await Promise.all([request(approved), request(approved)]);
+  const observed = results.filter(result => result.status === 'observed');
+  assert.equal(observed.length, 1);
+  assert.equal(results.filter(result => result.status === 'uncertain').length, 1);
+  assert.equal(actions.length, 1);
+  assert.deepEqual(actions[0].fields, fields);
+  assert.equal(sha(Buffer.from(actions[0].artifact.base64, 'base64')), artifactSha256);
+  assert.equal(observed[0].fixtureReceiptId, actions[0].receipt);
+  assert.equal(observed[0].attemptId, approved.attemptId);
+  assert.equal(observed[0].packetSha256, approved.packetSha256);
+  assert.notEqual(observed[0].evidenceId, observed[0].fixtureReceiptId);
+  assert.equal(JSON.stringify(observed).includes(value), false);
+  assert.equal(JSON.stringify(observed).includes(bytes.toString('base64')), false);
+
+  drop = true;
+  const lost = packet(await bind());
+  assert.deepEqual(await request(lost), { status: 'uncertain' });
+  assert.equal(actions.length, 2);
+  assert.equal(await readFile(path.join(dataDir, 'guarded-browser-attempts', lost.attemptId), 'utf8'), lost.packetSha256);
+  await app.close();
+  store.close();
+  await startApp();
+  assert.deepEqual(await request(lost), { status: 'uncertain' });
+  assert.equal(actions.length, 2);
+});
