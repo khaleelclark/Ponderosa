@@ -66,8 +66,20 @@ for(const mode of ['async','sync','exit'])test(`in-flight Chat creation holds an
  assert.equal(imports,0);assert.equal(f.branches.resourceOperation(f.resource.step_execution_id,'chat').state,'completed');
  assert.equal(f.branches.execution(f.pe.id).checkpointInvocation.state,'interrupted');
  assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM coordination_requests').get().n,0);
- await r.tick(true);assert.equal(imports,0);f.approve();await r.tick(true);assert.equal(imports,0);
- f.branches.advance();await r.tick(true);if(mode==='sync')assert.equal(imports,0,'fresh sync invocation coverage still required');
+ await r.tick(true);assert.equal(imports,0);
+ let parentValidations=0;
+ const currentSavedMatches=f.branches.unitSaver.currentSavedMatches.bind(f.branches.unitSaver);
+ f.branches.unitSaver.currentSavedMatches=(id,...args)=>{
+  if(id===f.pe.id)parentValidations++;
+  return currentSavedMatches(id,...args);
+ };
+ for(let poll=0;poll<3;poll++)f.branches.advance();
+ assert.equal(parentValidations,0,'An open gate needs no checkpoint reconstruction on a scheduler poll');
+ f.approve();await r.tick(true);assert.equal(imports,0);
+ parentValidations=0;
+ f.branches.advance();
+ assert.ok(parentValidations>0,'A newly eligible saved invocation requires checkpoint validation');
+ await r.tick(true);if(mode==='sync')assert.equal(imports,0,'fresh sync invocation coverage still required');
  if(imports)assert.notEqual(f.branches.execution(f.pe.id).checkpointInvocation.id,closing.id);
  for(let n=0;n<30&&!imports;n++){await f.step();await r.tick(true);}
  assert.equal(imports,1);assert.notEqual(f.branches.execution(f.pe.id).checkpointInvocation.id,closing.id);
