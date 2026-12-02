@@ -87,7 +87,7 @@ export function registerGuardedFixtureRoute(
     try { writeFileSync(fd, packetSha256); fsyncSync(fd); }
     finally { closeSync(fd); }
     syncDirectory(attempts);
-    syncDirectory(dataDir);
+    syncDirectory(`${dataDir}/.`);
     return true;
   };
   app.post<{ Body: unknown }>("/internal/guarded-browser-fixture", {
