@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "@ponderosa/native-host/fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync, writeJsonAtomic } from "@ponderosa/native-host/fs";
 import path from "node:path";
 import type { BrowserScope, BrowserSessionManager } from "./browser-session-manager.js";
 
@@ -114,7 +114,7 @@ export function registerGuardedFixtureRoute(
       const fields = body.fields;
       if (!binding || typeof binding.id !== "string" || !uuid.test(binding.id) ||
           typeof binding.pageId !== "string" || !uuid.test(binding.pageId) ||
-          typeof body.attemptId !== "string" || !uuid.test(body.attemptId) ||
+          typeof body.attemptId !== "string" || !hex.test(body.attemptId) ||
           !Number.isSafeInteger(body.revision) || Number(body.revision) < 1 ||
           typeof body.artifactId !== "string" || !id.test(body.artifactId) || typeof body.artifactSha256 !== "string" || !hex.test(body.artifactSha256) ||
           typeof body.packetSha256 !== "string" || !hex.test(body.packetSha256) || !fields || typeof fields !== "object" || Array.isArray(fields)) {
@@ -142,6 +142,10 @@ export function registerGuardedFixtureRoute(
         packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
       }, () => { claimedHere = consume(attemptId, packetSha256); return claimedHere; });
       if (result.status === "blocked" && !claimedHere && spent(attemptId) === packetSha256) return { status: "uncertain" };
+      if (result.status === "observed") {
+        try { writeJsonAtomic(path.join(attempts, `${attemptId}.observed.json`), result); }
+        catch { return { status: "uncertain" }; }
+      }
       return result;
     } catch {
       return reply.code(409).send({ status: "blocked" });

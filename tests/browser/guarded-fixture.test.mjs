@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -7,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import Fastify from '../../apps/server/node_modules/fastify/fastify.js';
+import { createOfflineDataDirectoryBackup, restoreOfflineDataDirectoryBackup } from '../../packages/agents/dist/data-directory-backup.js';
 import { AgentStore } from '../../packages/agents/dist/index.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
 import { BrowserProfileAuthority } from '../../apps/server/dist/browser-profile-authority.js';
@@ -34,6 +37,13 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   const token = randomBytes(32).toString('base64url');
   const artifactId = randomUUID();
   const actions = [];
+  let denied = 0;
+  const sink = createServer((_req, res) => { denied++; res.writeHead(204).end(); });
+  sink.listen(0, '127.0.0.1');
+  await once(sink, 'listening');
+  t.after(() => new Promise(resolve => sink.close(resolve)));
+  const sinkUrl = `http://127.0.0.1:${sink.address().port}/deny`;
+  let redirect = false;
   let cancelOnRead = false;
   let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles;
   const server = createServer(async (req, res) => {
@@ -45,6 +55,7 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
       const body = JSON.parse(Buffer.concat(chunks));
       const receipt = randomUUID();
       actions.push({ ...body, receipt });
+      if (redirect) { res.writeHead(307, { location: sinkUrl }).end(); return; }
       if (drop) { res.destroy(); return; }
       res.writeHead(201, {
         'x-ponderosa-fixture-observation': 'application-created-v1',
@@ -56,10 +67,10 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html' }).end(
-      `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? '/unexpected' : `/postings/${posting}/submit`}">
+      `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : `/postings/${posting}/submit`}">
         <input name="answer" value="${value}"></form>
         <button id="replace" onclick="document.forms[0].replaceWith(document.forms[0].cloneNode(true))">Replace form</button>
-        <button id="retarget" onclick="document.forms[0].action='/unexpected'">Change destination</button>`);
+        <button id="retarget" onclick="document.forms[0].action='${sinkUrl}'">Change destination</button>`);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -105,10 +116,10 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
     }, close: async () => {} },
     };
   }, profiles, () => admit, true);
-  const startApp = async () => {
-    store = new AgentStore(dataDir);
+  const startApp = async (rootDir = dataDir) => {
+    store = new AgentStore(rootDir);
     app = Fastify({ logger: false });
-    registerGuardedFixtureRoute(app, dataDir, manager, (actor, run, chat) =>
+    registerGuardedFixtureRoute(app, rootDir, manager, (actor, run, chat) =>
       admit && actor === agentId && run === runId && chat === conversationId ? scope : undefined);
     await app.listen({ port: 0, host: '127.0.0.1' });
   };
@@ -125,7 +136,7 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   };
   const bind = () => request({ kind: 'bind' });
   const packet = (binding, overrides = {}) => {
-    const attemptId = overrides.attemptId ?? randomUUID();
+    const attemptId = overrides.attemptId ?? sha(randomUUID());
     const revision = 1;
     const attemptFields = overrides.fields ?? fields;
     const artifactHash = overrides.artifactSha256 ?? artifactSha256;
@@ -196,14 +207,59 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   assert.equal(JSON.stringify(observed).includes(value), false);
   assert.equal(JSON.stringify(observed).includes(bytes.toString('base64')), false);
 
+  assert.deepEqual(JSON.parse(await readFile(path.join(dataDir, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
+  const changed = packet(await bind(), { attemptId: approved.attemptId });
+  assert.deepEqual(await request(changed), { status: 'blocked' });
+  assert.equal(actions.length, 1);
+  redirect = true;
+  assert.deepEqual(await request(packet(await bind())), { status: 'uncertain' });
+  redirect = false;
+  assert.equal(actions.length, 2);
+  assert.equal(denied, 0);
   drop = true;
   const lost = packet(await bind());
   assert.deepEqual(await request(lost), { status: 'uncertain' });
-  assert.equal(actions.length, 2);
+  assert.equal(actions.length, 3);
   assert.equal(await readFile(path.join(dataDir, 'guarded-browser-attempts', lost.attemptId), 'utf8'), lost.packetSha256);
   await app.close();
   store.close();
   await startApp();
   assert.deepEqual(await request(lost), { status: 'uncertain' });
-  assert.equal(actions.length, 2);
+  assert.equal(actions.length, 3);
+  await app.close(); app = undefined;
+  store.close(); store = undefined;
+  await manager.closeAll('fixture_backup'); manager = undefined;
+  await broker.close(); broker = undefined;
+  profiles.close(); profiles = undefined;
+  const backup = path.join(root, 'cold-backup'), restored = path.join(root, 'restored');
+  createOfflineDataDirectoryBackup(dataDir, backup, { externalProjects: 'exclude' });
+  restoreOfflineDataDirectoryBackup(backup, restored);
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import Fastify from ${JSON.stringify(new URL('../../apps/server/node_modules/fastify/fastify.js', import.meta.url).href)};
+    import { registerGuardedFixtureRoute } from ${JSON.stringify(new URL('../../apps/server/dist/guarded-browser-fixture.js', import.meta.url).href)};
+    const [root, serializedScope, serializedRequests] = process.argv.slice(1);
+    const app = Fastify({ logger: false });
+    let dispatchReached = false;
+    registerGuardedFixtureRoute(app, root, { submitGuardedFixture: () => { dispatchReached = true; } }, () => JSON.parse(serializedScope));
+    const origin = await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const responses = [];
+      for (const body of JSON.parse(serializedRequests)) {
+        const response = await fetch(origin + '/internal/guarded-browser-fixture', {
+          method: 'POST', headers: { authorization: 'Bearer ' + process.env.FIXTURE_TEST_TOKEN, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        responses.push(await response.json());
+      }
+      console.log(JSON.stringify({ responses, dispatchReached }));
+    } finally { await app.close(); }
+  `, restored, JSON.stringify(scope), JSON.stringify([lost, changed].map(packet => ({
+    agentId, runId, conversationId, sessionId: session.id, controlEpoch, postingId: 'a', ...packet,
+  })))], { timeout: 10000, env: { ...process.env, FIXTURE_TEST_TOKEN: token } });
+  assert.deepEqual(JSON.parse(stdout), {
+    responses: [{ status: 'uncertain' }, { status: 'blocked' }], dispatchReached: false,
+  });
+  assert.equal(actions.length, 3);
+  assert.equal(denied, 0);
+  assert.deepEqual(JSON.parse(await readFile(path.join(restored, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
 });
