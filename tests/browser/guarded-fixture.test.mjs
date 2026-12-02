@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -17,9 +18,11 @@ import { BrowserSessionManager } from '../../apps/server/dist/browser-session-ma
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { registerGuardedFixtureRoute } from '../../apps/server/dist/guarded-browser-fixture.js';
 
+import { nativeFixturePolicy, submitNativeGuardedFixture } from "../../apps/server/dist/native-guarded-fixture.js";
+
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
-test('guarded fixture uses the hosted broker, rejects stale guards, and consumes before dispatch', {
+for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : 'host'} fixture fails closed and consumes before dispatch`, {
   skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_BROWSER_CGROUP !== '1',
   timeout: 90_000,
 }, async t => {
@@ -37,6 +40,8 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   const token = randomBytes(32).toString('base64url');
   const artifactId = randomUUID();
   const actions = [];
+
+  let lastMultipart;
   let denied = 0;
   const sink = createServer((_req, res) => { denied++; res.writeHead(204).end(); });
   sink.listen(0, '127.0.0.1');
@@ -52,9 +57,32 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
     if (req.method === 'POST') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks));
-      const receipt = randomUUID();
-      actions.push({ ...body, receipt });
+      const raw = Buffer.concat(chunks);
+      let body;
+      if (native) {
+        const type = req.headers['content-type'];
+        const form = await new Response(raw, { headers: { 'content-type': type } }).formData();
+        const uploaded = Buffer.from(await form.get('artifact').arrayBuffer());
+        body = { attemptId: form.get('attemptId'), packetSha256: form.get('packetSha256'), postingId: form.get('postingId'),
+          fields: { answer: form.get('answer') }, artifact: { base64: uploaded.toString('base64') } };
+        if (body.fields.answer !== value || sha(uploaded) !== artifactSha256 || body.postingId !== posting ||
+            !/^[a-f0-9]{64}$/u.test(body.attemptId) || !/^[a-f0-9]{64}$/u.test(body.packetSha256)) {
+          res.writeHead(400).end(); return;
+        }
+        lastMultipart = { raw, type };
+      } else body = JSON.parse(raw);
+      if (!/^[a-f0-9]{64}$/u.test(body.attemptId) || !/^[a-f0-9]{64}$/u.test(body.packetSha256)) {
+        res.writeHead(400).end(); return;
+      }
+      const application = path.join(root, `application-${body.attemptId}.json`);
+      if (!existsSync(application)) {
+        const record = { ...body, receipt: randomUUID() };
+        writeFileSync(application, JSON.stringify(record), { flag: 'wx', flush: true, mode: 0o600 });
+        actions.push(record);
+      }
+      const recorded = JSON.parse(readFileSync(application, 'utf8'));
+      if (recorded.packetSha256 !== body.packetSha256) { res.writeHead(409).end(); return; }
+      const receipt = recorded.receipt;
       if (redirect) { res.writeHead(307, { location: sinkUrl }).end(); return; }
       if (drop) { res.destroy(); return; }
       res.writeHead(201, {
@@ -66,8 +94,12 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
       }).end();
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html' }).end(
-      `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : `/postings/${posting}/submit`}">
+    const destination = `${origin}/postings/${posting}/submit`;
+    res.writeHead(200, { 'content-type': 'text/html' }).end(native
+      ? `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="${nativeFixturePolicy(destination)}"></head>
+        <form enctype="multipart/form-data" method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
+        <input name="answer"><input name="artifact" type="file"><button type="submit">Send</button></form>`
+      : `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
         <input name="answer" value="${value}"></form>
         <button id="replace" onclick="document.forms[0].replaceWith(document.forms[0].cloneNode(true))">Replace form</button>
         <button id="retarget" onclick="document.forms[0].action='${sinkUrl}'">Change destination</button>`);
@@ -75,6 +107,9 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const oldTransport = process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT;
+  if (native) process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT = "native";
+  else delete process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT;
   const oldOrigin = process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
   const oldContainment = process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
   process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = '1';
@@ -91,6 +126,8 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
     } finally {
       if (oldContainment === undefined) delete process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
       else process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = oldContainment;
+      if (oldTransport === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT;
+      else process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT = oldTransport;
       if (oldOrigin === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
       else process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = oldOrigin;
       if (oldHash === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
@@ -142,7 +179,7 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
     const artifactHash = overrides.artifactSha256 ?? artifactSha256;
     const canonical = { attemptId, projectId: scope.projectId, agentId, runId, conversationId, sessionId: session.id, controlEpoch,
       bindingId: binding.id, pageId: binding.pageId, postingId: 'a', postingUrl, destination: postingUrl + '/submit',
-      revision, fields: attemptFields, artifactId, artifactSha256: artifactHash };
+      ...(native ? { transport: 'native' } : {}), revision, fields: attemptFields, artifactId, artifactSha256: artifactHash };
     return { kind: 'submit', binding, attemptId, fields: attemptFields, artifactId, artifactSha256: artifactHash, revision,
       packetSha256: sha(JSON.stringify(canonical)) };
   };
@@ -164,11 +201,13 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
   alteredBytes = false;
   assert.deepEqual(await request(packet(binding, { artifactSha256: '0'.repeat(64) })), { status: 'blocked' });
-  assert.deepEqual(await request(packet(binding, { fields: { answer: 'unapproved fixture value' } })), { status: 'blocked' });
+  assert.deepEqual(await request(packet(binding, { fields: native ? { wrongName: value } : { answer: 'unapproved fixture value' } })), { status: 'blocked' });
 
-  binding = await bind();
-  await manager.act(scope, { action: 'click', selector: '#replace' });
-  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  if (!native) {
+    binding = await bind();
+    await manager.act(scope, { action: 'click', selector: '#replace' });
+    assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  }
 
   for (const nextUrl of [postingUrl, `${origin}/postings/b`]) {
     binding = await bind();
@@ -176,9 +215,11 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
     assert.ok(['blocked', 'uncertain'].includes((await request(packet(binding))).status));
     await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
   }
-  binding = await bind();
-  await manager.act(scope, { action: 'click', selector: '#retarget' });
-  assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  if (!native) {
+    binding = await bind();
+    await manager.act(scope, { action: 'click', selector: '#retarget' });
+    assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+  }
   wrongDestination = true;
   await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
   assert.deepEqual(await bind(), { status: 'blocked' });
@@ -208,6 +249,13 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   assert.equal(JSON.stringify(observed).includes(bytes.toString('base64')), false);
 
   assert.deepEqual(JSON.parse(await readFile(path.join(dataDir, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
+  if (native) {
+    const repeated = await fetch(postingUrl + '/submit', {
+      method: 'POST', headers: { 'content-type': lastMultipart.type }, body: lastMultipart.raw,
+    });
+    assert.equal(repeated.headers.get('x-ponderosa-fixture-receipt'), observed[0].fixtureReceiptId);
+    await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
+  }
   const changed = packet(await bind(), { attemptId: approved.attemptId });
   assert.deepEqual(await request(changed), { status: 'blocked' });
   assert.equal(actions.length, 1);
@@ -216,6 +264,7 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   redirect = false;
   assert.equal(actions.length, 2);
   assert.equal(denied, 0);
+  if (native) await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
   drop = true;
   const lost = packet(await bind());
   assert.deepEqual(await request(lost), { status: 'uncertain' });
@@ -262,4 +311,36 @@ test('guarded fixture uses the hosted broker, rejects stale guards, and consumes
   assert.equal(actions.length, 3);
   assert.equal(denied, 0);
   assert.deepEqual(JSON.parse(await readFile(path.join(restored, 'guarded-browser-attempts', approved.attemptId + '.observed.json'), 'utf8')), observed[0]);
+});
+
+test('native fixture interception denies transmission during fill and attachment', async () => {
+  const bytes = Buffer.from('inert test artifact');
+  const destination = 'http://127.0.0.1:9900/postings/fixture/submit';
+  for (const operation of ['Input.insertText', 'DOM.setFileInputFiles']) {
+    const calls = [];
+    let listener;
+    const connection = {
+      onEvent(callback) { listener = callback; return () => {}; },
+      async send(method, params) {
+        calls.push([method, params]);
+        if (method === operation) listener({
+          method: 'Fetch.requestPaused', sessionId: 'fixture-session',
+          params: { requestId: 'paused', frameId: 'fixture-frame', resourceType: 'Document',
+            request: { url: destination, method: 'POST' } },
+        });
+        if (method === 'Runtime.evaluate') return { result: { objectId: 'inert-control', value: true } };
+        if (method === 'Target.getTargets') return { targetInfos: [] };
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { url: 'about:blank' } } };
+        return {};
+      },
+    };
+    const result = await submitNativeGuardedFixture(connection, 'fixture-session', 'fixture-frame', 1, {
+      transport: 'native', binding: { id: randomUUID(), pageId: randomUUID() }, postingId: 'fixture',
+      postingUrl: destination.replace('/submit', ''), destination, attemptId: sha('attempt'), packetSha256: sha('packet'),
+      fields: { answer: 'inert value' }, artifact: { sha256: sha(bytes), base64: bytes.toString('base64') },
+    }, () => {});
+    assert.deepEqual(result, { status: 'blocked' });
+    assert.ok(calls.some(([method, params]) => method === 'Fetch.failRequest' && params.requestId === 'paused'));
+    assert.ok(!calls.some(([method]) => method === 'Fetch.continueRequest'));
+  }
 });

@@ -1,3 +1,4 @@
+import { readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
 import { createServer, request as httpRequest } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -320,7 +321,11 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
               try {
                 const controlRevision = body.method === "submitGuardedFixture" ? driver.controlRevision?.() : undefined;
                 const args = body.method === "submitGuardedFixture" ? [body.args[0], () => {
-                  if (lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
+                  const submission = body.args[0];
+                  if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
+                      !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
+                      readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256 ||
+                      lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
                       browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
                       driver.controlRevision?.() !== controlRevision ||
                       (driver.manualState && driver.manualState() !== "automation")) throw new Error("Stale guarded browser action discarded.");

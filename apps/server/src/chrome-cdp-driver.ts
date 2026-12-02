@@ -1,3 +1,4 @@
+import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
 import { guardedFixtureOrigin, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingData} from "@ponderosa/core";
@@ -420,7 +421,7 @@ interface BrowserPreviewStream {
 }
 
 export class ChromeCdpDriver implements BrowserDriver {
-  private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; target: GuardedFixtureTarget };
+  private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
   private readonly observations = new BrowserObservationBuffer();
   private recordingTimer?: NodeJS.Timeout;
   private readonly previewStreams = new Map<string, BrowserPreviewStream>();
@@ -1183,6 +1184,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   private guardedTarget(target: GuardedFixtureTarget): boolean {
     const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
     return Boolean(origin && /^[a-zA-Z0-9_-]{1,120}$/u.test(target.postingId) &&
+      (target.transport === "native") === (process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native") &&
       target.postingUrl === `${origin}/postings/${target.postingId}` && target.destination === `${target.postingUrl}/submit`);
   }
 
@@ -1207,13 +1209,20 @@ export class ChromeCdpDriver implements BrowserDriver {
         if (location.href !== target.postingUrl || window.frames.length || !form ||
             form.dataset.ponderosaFixture !== target.postingId || form.method !== "post" ||
             form.action !== target.destination || form.target) return false;
-        globalThis.ponderosaFixtureBinding = { id: ${JSON.stringify(id)}, form };
+        if (target.transport === "native" && (
+          form.enctype !== "multipart/form-data" || document.querySelector("script,iframe,frame,object,embed") ||
+          document.head.firstElementChild?.getAttribute("http-equiv") !== "Content-Security-Policy" ||
+          document.head.firstElementChild?.getAttribute("content") !== ${JSON.stringify(nativeFixturePolicy(target.destination))}
+        )) return false;
+        const buttons = form.querySelectorAll('button[type="submit"]');
+        if (target.transport === "native" && buttons.length !== 1) return false;
+        globalThis.ponderosaFixtureBinding = { id: ${JSON.stringify(id)}, form, button: buttons[0], controls: [...form.elements].filter(element => element.name) };
         return true;
       })()`,
       returnByValue: true,
     }, page.cdpSessionId) as { result?: { value?: boolean } };
     if (result.result?.value !== true || this.currentPage() !== page) return undefined;
-    this.fixtureBinding = { id, page, contextId, target };
+    this.fixtureBinding = { id, page, contextId, frameId: frameTree.frame.id, target };
     return { id, pageId: page.pageId };
   }
 
@@ -1224,6 +1233,12 @@ export class ChromeCdpDriver implements BrowserDriver {
     if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
         binding.page !== this.currentPage() || binding.target.postingUrl !== input.postingUrl) return { status: "blocked" };
     this.fixtureBinding = undefined;
+    const verify = () => {
+      check?.();
+      if (this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
+    };
+    if (input.transport === "native") return submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+      binding.frameId, binding.contextId, input, verify);
     check?.();
     const expected = {
       bindingId: input.binding.id, postingUrl: input.postingUrl, postingId: input.postingId, destination: input.destination, fields: input.fields,
