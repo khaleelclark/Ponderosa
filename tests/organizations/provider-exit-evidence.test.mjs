@@ -98,7 +98,7 @@ test('scope removal races require one fresh, authoritative observation', {skip:p
  const {join}=await import('node:path');
  const fs=(await import('node:fs/promises')).default;
  const {syncBuiltinESMExports}=await import('node:module');
- const {observeSystemdScope}=await import('../../packages/engines/dist/systemd-scope.js');
+ const {inspectScope}=await import('../../packages/engines/dist/systemd-scope-worker.js');
  const directory=mkdtempSync(join(tmpdir(),'ponderosa-scope-observation-'));
  const previousPath=process.env.PATH;
  process.env.PATH=directory+':'+previousPath;
@@ -136,7 +136,7 @@ test('scope removal races require one fresh, authoritative observation', {skip:p
    };
    syncBuiltinESMExports();
    try {
-     const result=observeSystemdScope({unit,authorityId});
+     const result=inspectScope({unit,authorityId});
      if(expected instanceof RegExp)await assert.rejects(result,expected);
      else assert.equal(await result,expected);
      assert.equal(readFileSync(lookupCount,'utf8').trim().split('\n').length,code==='EACCES'?1:2);
@@ -187,7 +187,7 @@ test('inconclusive unit lookups share the single recovery attempt and require af
  const {join}=await import('node:path');
  const fs=(await import('node:fs/promises')).default;
  const {syncBuiltinESMExports}=await import('node:module');
- const {observeSystemdScope}=await import('../../packages/engines/dist/systemd-scope.js');
+ const {inspectScope}=await import('../../packages/engines/dist/systemd-scope-worker.js');
  const directory=mkdtempSync(join(tmpdir(),'ponderosa-scope-lookup-'));
  const previousPath=process.env.PATH;
  const warn=console.warn;
@@ -236,7 +236,7 @@ exec /bin/sh "${directory}/attempt$attempt"
   fs.readFile=async (path,...args)=>String(path).endsWith('/'+unit+'/cgroup.events')
    ? 'populated 1\n' : originalRead(path,...args);
   syncBuiltinESMExports();
-  const result=observeSystemdScope({unit,authorityId});
+  const result=inspectScope({unit,authorityId});
   if(expected instanceof RegExp)await assert.rejects(result,expected);
   else assert.equal(await result,expected);
   assert.equal(readFileSync(count,'utf8').trim().split('\n').length,attempts);
@@ -262,8 +262,86 @@ exec /bin/sh "${directory}/attempt$attempt"
    throw Object.assign(Error('fixture removed cgroup'),{code:'ENOENT'});
   };
   syncBuiltinESMExports();
-  await assert.rejects(observeSystemdScope({unit,authorityId}),/inconclusive.*ENOENT|ENOENT.*inconclusive/);
+  await assert.rejects(inspectScope({unit,authorityId}),/inconclusive.*ENOENT|ENOENT.*inconclusive/);
   assert.equal(evidence[0].lookups.length,2);
   assert.equal(readFileSync(count,'utf8'),'lookup\nlookup\n');
  }
+});
+
+test('a scope worker checks exit during a main-thread stall and rejects ambiguous or stale proof', {skip:process.platform!=='linux',timeout:10000}, async t=>{
+ const {spawn}=await import('node:child_process');
+ const {once}=await import('node:events');
+ const {randomUUID}=await import('node:crypto');
+ const {existsSync,mkdtempSync,rmSync,writeFileSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {processBirthMarker}=await import('../../packages/engines/dist/process-termination.js');
+ const {db,authority}=fixture(t);
+ const directory=mkdtempSync(join(tmpdir(),'ponderosa-scope-worker-'));
+ const previousPath=process.env.PATH;
+ const warn=console.warn;
+ const evidence=[];
+ const errors=[];
+ const blocker=new Int32Array(new SharedArrayBuffer(4));
+ const first=join(directory,'first');
+ const release=join(directory,'release');
+ const next=join(directory,'second');
+ const marked=join(directory,'second-finished');
+ const unit='ponderosa-agent-'+randomUUID()+'.scope';
+ const authorityId=randomUUID();
+ const purpose='codex authentication diagnostic';
+ const scope=JSON.stringify({unit,authorityId});
+ process.env.PATH=directory+':'+previousPath;
+ console.warn=line=>evidence.push(JSON.parse(line));
+ t.after(()=>{
+   process.env.PATH=previousPath;
+   console.warn=warn;
+   rmSync(directory,{recursive:true,force:true});
+ });
+ writeFileSync(join(directory,'systemctl'),`#!/bin/sh
+if [ -e "${first}" ]; then
+  /bin/cat "${next}"
+  touch "${marked}"
+else
+  touch "${first}"
+  for i in $(seq 1 40); do
+    [ ! -e "${release}" ] || break
+    sleep 0.01
+  done
+  printf 'LoadState=not-found\\nActiveState=inactive\\n'
+fi
+`,{mode:0o700});
+ const child=spawn(process.execPath,['-e',''],{detached:true,stdio:'ignore'});
+ const birth=processBirthMarker(child.pid);
+ assert.match(birth,/^linux:/);
+ await once(child,'exit');
+ const absent='LoadState=not-found\nActiveState=inactive\nSubState=dead\nControlGroup=\n';
+ for(const [id,response,rebind,retired] of [
+   ['resolved',absent,false,1],
+   ['ambiguous','LoadState=loaded\nActiveState=inactive\nControlGroup=\n',false,0],
+   ['stale',absent,true,0],
+ ]){
+   for(const file of [first,release,marked])rmSync(file,{force:true});
+   writeFileSync(next,response);
+   db.prepare('INSERT INTO provider_process_authority (id,worker_id,purpose,pid,pgid,birth_marker,scope_json,created_at) VALUES (?,?,?,?,?,?,?,?)')
+     .run(id,'worker',purpose,child.pid,child.pid,birth,scope,new Date().toISOString());
+   const pending=authority.recheckDiagnostic(purpose,error=>errors.push(error));
+   await Promise.resolve();
+   const startupDeadline=performance.now()+1500;
+   while(!existsSync(first)&&performance.now()<startupDeadline)Atomics.wait(blocker,0,0,2);
+   assert.ok(existsSync(first),'worker entered the first lookup before the stall');
+   writeFileSync(release,'');
+   Atomics.wait(blocker,0,0,650);
+   assert.ok(existsSync(marked),'worker finished the second command while the main thread was blocked');
+   if(rebind)db.prepare('UPDATE provider_process_authority SET project_id=? WHERE id=?').run('different-owner',id);
+   assert.equal(await pending,retired);
+   assert.equal(authority.count({purpose}),1-retired);
+   const status=evidence.at(-1);
+   assert.deepEqual(status.lookups.map(lookup=>lookup.attempt),[1,2]);
+   assert.ok(status.lookups[1].elapsedMs<500);
+   assert.equal(status.confirmed,id!=='ambiguous');
+   db.prepare('DELETE FROM provider_process_authority WHERE id=?').run(id);
+ }
+ assert.equal(errors.length,1);
+ assert.match(errors[0].message,/inconclusive/);
 });

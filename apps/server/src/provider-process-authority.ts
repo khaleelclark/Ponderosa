@@ -121,8 +121,12 @@ export class ProviderProcessAuthority {
       try {
         if (!await observeRetainedDiagnosticExit(this.identity(row))) continue;
         // Registration can rebind an existing row while observation is pending.
-        if (!this.sqlite.prepare("SELECT 1 FROM provider_process_authority WHERE id=? AND purpose=? AND scope_json IS ?")
-          .get(row.id, purpose, row.scope_json)) continue;
+        if (!this.sqlite.prepare(`
+          SELECT 1 FROM provider_process_authority
+          WHERE id=? AND worker_id=? AND purpose=? AND pid=? AND pgid=? AND birth_marker=?
+            AND scope_json IS ? AND project_id IS ? AND agent_id IS ? AND run_id IS ?
+        `).get(row.id, row.worker_id, purpose, row.pid, row.pgid, row.birth_marker,
+          row.scope_json, row.project_id, row.agent_id, row.run_id)) continue;
         retired += this.observeExit(row.id, "os-not-alive",
           row.worker_id !== this.workerId || archiveProviderEvidence(purpose, row.agent_id, row.run_id));
       } catch (error) { onError(error); }

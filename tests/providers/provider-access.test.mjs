@@ -1231,7 +1231,8 @@ test('Pine systemd fixture observes quick sign-in and tears down a timed-out des
  timeout:20000,skip:process.platform!=='linux'||process.env.PONDEROSA_TEST_SYSTEMD!=='1',
 },async t=>{
  const {codexAuthStatus}=await import('../../packages/engines/dist/auth.js');
- const {observeRetainedDiagnosticExit}=await import('../../packages/engines/dist/process-termination.js');
+ const {observeRetainedDiagnosticExit,runtimeProcessHandle}=await import('../../packages/engines/dist/process-termination.js');
+ const {spawnContainedCli}=await import('../../packages/engines/dist/contained-spawn.js');
  const root=await mkdtemp(path.join(tmpdir(),'ponderosa-sign-in-scope-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const bin=path.join(root,'fake-codex');
@@ -1244,6 +1245,21 @@ test('Pine systemd fixture observes quick sign-in and tears down a timed-out des
  assert.equal(signedIn.diagnosticFailure,undefined);
  assert.ok(handle.processIdentity.scope,'Test requires real systemd containment');
  assert.equal(await observeRetainedDiagnosticExit(handle.processIdentity),true);
+
+ const {child:launcher}=spawnContainedCli({
+   bin: process.execPath,
+   args: ['-e', 'require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{}, 30000)"], {detached:true,stdio:"ignore"}).unref()'],
+   cwd: root, env, stdin: 'ignore',
+ });
+ const retained=runtimeProcessHandle(launcher,{label:'disposable descendant',termGraceMs:100});
+ assert.ok(retained.processIdentity?.scope);
+ try {
+   const [code]=await once(launcher,'exit');
+   assert.equal(code,0);
+   assert.equal(await observeRetainedDiagnosticExit(retained.processIdentity),false,
+     'The worker must detect the remaining setsid descendant after launcher and process group exit');
+ } finally { await retained.close(); }
+ assert.equal(await observeRetainedDiagnosticExit(retained.processIdentity),true);
 
  const marker=path.join(root,'descendant');
  await writeFile(bin,'#!'+process.execPath+'\n'+
