@@ -170,6 +170,8 @@ export function registerGuardedHostedSubmit(
         conversationId: body.conversationId, ...owner, binding: { id: binding.id, pageId: binding.pageId },
         attemptId, approvalSha256, expiresAt, plan };
       const packetSha256 = digest(packet);
+      // The bounded browser operation can outlast the default HTTP idle timeout.
+      request.raw.setTimeout(30_000);
       const result = await manager.submitGuardedHosted(scope, owner, { ...packet, packetSha256, observe }, () => {
         if (!resolveScope(packet.agentId, packet.runId, packet.conversationId)) return false;
         claimStarted = true;

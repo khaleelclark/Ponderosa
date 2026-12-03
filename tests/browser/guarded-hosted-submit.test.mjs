@@ -82,6 +82,10 @@ exec /usr/bin/google-chrome --ignore-certificate-errors-spki-list=${pin} "$@"
       posts++;
       if (clickMode === 'dropped') { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{'); return res.destroy(); }
       if (clickMode === 'timeout') return;
+      if (clickMode === 'delayed') {
+        await new Promise(resolve => setTimeout(resolve, 10_500));
+        return send('Accepted');
+      }
       if (clickMode === 'oversized') return send('Oversized', 'x'.repeat(70_000));
       return send(clickMode === 'blocked' ? 'Blocked' : 'Accepted');
     }
@@ -369,11 +373,14 @@ exec /usr/bin/google-chrome --ignore-certificate-errors-spki-list=${pin} "$@"
         assert.equal(bad.code, 400);
       }
       assert.equal(clicks, 0);
-      for (const [index, outcome] of ['ok', 'blocked', 'duplicate', 'dropped', 'oversized', 'unmatched', 'timeout', 'ack-lost', 'navigate'].entries()) {
+      for (const [index, outcome] of ['delayed', 'blocked', 'duplicate', 'dropped', 'oversized', 'unmatched', 'timeout', 'ack-lost', 'navigate'].entries()) {
         clickMode = outcome;
-        const input = submit(await bind(plan), plan, { observe: policy, expiresAt: Date.now() + 1800 });
+        const input = submit(await bind(plan), plan, { observe: policy, expiresAt: Date.now() + (outcome === 'delayed' ? 30_000 : 1800) });
         const controller = new AbortController();
+        const started = performance.now();
         const pending = callback(input, controller.signal);
+        // The socket can close while the fixture is still checking the click.
+        void pending.catch(() => {});
         const claim = path.join(dataDir, 'guarded-browser-attempts', input.attemptId + '.observed.json');
         await until(() => clicks === index + 1, 'one queued synthetic click');
         releaseEarlier?.();
@@ -391,12 +398,18 @@ exec /usr/bin/google-chrome --ignore-certificate-errors-spki-list=${pin} "$@"
           continue;
         }
         const { body } = await pending;
+        if (outcome === 'delayed') {
+          const elapsed = performance.now() - started;
+          assert.ok(elapsed > 10_000 && elapsed < 30_000, elapsed);
+          assert.equal(posts, 1);
+          console.log('Delayed guarded callback completed in %d ms', Math.round(elapsed));
+        }
         assert.equal(body.status, 'dispatched', outcome);
         const { observation, ...dispatch } = body;
         const persisted = await readFile(claim, 'utf8');
         assert.deepEqual(JSON.parse(persisted), dispatch);
         assert.ok(!JSON.stringify(body).includes(sentinel));
-        if (outcome === 'ok' || outcome === 'blocked') {
+        if (outcome === 'delayed' || outcome === 'blocked') {
           assert.ok(observation, outcome);
           assert.equal(observation.attemptId, input.attemptId);
           assert.equal(observation.packetSha256, body.packetSha256);
@@ -406,10 +419,10 @@ exec /usr/bin/google-chrome --ignore-certificate-errors-spki-list=${pin} "$@"
           assert.equal(observation.status, 200);
           assert.ok(observation.requestId && Number.isFinite(Date.parse(observation.receivedAt)));
           assert.deepEqual(observation.request, { operationName: 'SubmitSynthetic', variables: { id: 'synthetic-posting' } });
-          assert.deepEqual(observation.response, { data: { outcome: { kind: outcome === 'ok' ? 'Accepted' : 'Blocked', nullable: null } } });
+          assert.deepEqual(observation.response, { data: { outcome: { kind: outcome === 'delayed' ? 'Accepted' : 'Blocked', nullable: null } } });
           assert.deepEqual(observation.responsePresence, {
-            'data.messages': outcome === 'ok' ? 'null' : 'present',
-            'data.messages.candidate': outcome === 'ok' ? 'missing' : 'present', errors: 'missing',
+            'data.messages': outcome === 'delayed' ? 'null' : 'present',
+            'data.messages.candidate': outcome === 'delayed' ? 'missing' : 'present', errors: 'missing',
           });
         } else assert.equal(observation, undefined, outcome);
         assert.equal((await callback(input)).body.status, 'uncertain');
