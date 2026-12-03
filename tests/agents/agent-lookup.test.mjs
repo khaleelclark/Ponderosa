@@ -341,8 +341,25 @@ test('settings transition preserves pending work and isolates replacement confir
     assert.equal(confirmed.state,'continuation_ready');
     assert.equal(prepare().continuationActivationId,confirmed.continuationActivationId,'Reconciliation is idempotent');
     const confirmation = JSON.parse(db.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(confirmed.continuationActivationId).payload_json);
-    assert.deepEqual(confirmation.settingsTransition,{...expired,targetRestrictionsHash:sha(restored)});
+    assert.deepEqual(confirmation.settingsTransition,{...expired,targetRestrictionsHash:sha(restored),restoredDecisionGrant:true});
     assert.deepEqual(confirmation.sourceActivationIds,[]);
+    const refused = randomUUID();
+    db.prepare(`INSERT INTO scheduler_runs(id,project_id,agent_id,status,fencing_token,prompt_injection_state,
+      created_at,updated_at,terminal_at,scope_key) VALUES(?,?,?,'failed',2,'not_injected',?,?,?,?)`)
+      .run(refused,agent.projectId,agent.id,now,now,now,scope);
+    db.prepare('INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)')
+      .run(refused,confirmed.continuationActivationId,now);
+    db.prepare("UPDATE agent_activations SET state='failed' WHERE id=?").run(confirmed.continuationActivationId);
+    db.prepare("UPDATE context_rollovers SET state='failed',terminal_at=? WHERE id=?").run(now,first.rollover.id);
+    db.exec('SAVEPOINT may_have_submitted');
+    try {
+      db.prepare("UPDATE scheduler_runs SET prompt_injection_state='injecting' WHERE id=?").run(refused);
+      assert.equal(prepare().state,'failed','Ambiguous provider submission is never retried');
+    } finally { db.exec('ROLLBACK TO may_have_submitted; RELEASE may_have_submitted'); }
+    const recovered = prepare();
+    assert.equal(recovered.state,'continuation_ready','Only the unsubmitted confirmation can be retried');
+    assert.notEqual(recovered.continuationActivationId,confirmed.continuationActivationId);
+    assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(confirmed.continuationActivationId).state,'failed');
     assert.equal(db.prepare('SELECT blocking_decision_id FROM required_reply_obligations WHERE run_id=?').get(run).blocking_decision_id,decision);
     assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(pending).state,'pending');
     assert.deepEqual(JSON.parse(db.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(handoff.id).payload_json).settingsTransition,expired);

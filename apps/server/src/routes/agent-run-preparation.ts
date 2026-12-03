@@ -409,7 +409,7 @@ export async function prepareAgentRun(
     (item.payload as {rolloverId?:unknown}).rolloverId === preflightActiveRollover?.id &&
     Boolean((item.payload as {settingsTransition?:unknown}).settingsTransition));
   type SettingsTransitionMarker = {activationId:string;sourceRunId:string;sourceFence:number;oldSessionId:string;oldContractHash:string;engineId:string;
-    reason?:string;targetSystemPromptHash?:string;targetRestrictionsHash?:string;targetModel:string;targetEffort?:string;targetSpeed?:string;authorizationSignatureHash?:string;authorizationOriginRunId?:string};
+    reason?:string;targetSystemPromptHash?:string;targetRestrictionsHash?:string;restoredDecisionGrant?:true;targetModel:string;targetEffort?:string;targetSpeed?:string;authorizationSignatureHash?:string;authorizationOriginRunId?:string};
   let settingsTransition:SettingsTransitionMarker|undefined = transitionActivation?.payload && typeof transitionActivation.payload === 'object'
     ? (transitionActivation.payload as {settingsTransition:SettingsTransitionMarker}).settingsTransition : undefined;
   const preflightAttachedActivationIds = v3SchedulerRunId
@@ -840,6 +840,14 @@ export async function prepareAgentRun(
        (v3SchedulerRunId && coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)!==schedulerRunScopeKey))
       throw new Error('Settings or access changed before the saved provider session could continue. The original context remains retained.');
   };
+  if (settingsTransition?.restoredDecisionGrant && opts.localMemory && memory && settingsTransition.authorizationOriginRunId) {
+    const marker = settingsTransition, origin = marker.authorizationOriginRunId!;
+    // The old witness also includes unrelated capability-policy revisions.
+    // Reissue it only for proven unused memory under the exact restored policy.
+    const exposure = await memory.retainedMemoryExposureStatus(agent.id,agent.conversationId,marker.oldSessionId,origin,marker.sourceRunId);
+    const witness = exposure === "valid" && memory.transitionAuthorization(agent.id,agent.conversationId,marker.oldSessionId,origin,marker.sourceRunId);
+    if (witness && !witness.attempted) settingsTransition = { ...marker, authorizationSignatureHash: witness.signature };
+  }
   const assertSettingsTransitionPolicy = providerSwitch ? () => {
     assertRetainedContextPolicy();
     const rollover=coordinationV3.activeContextRollover(agent.id);
