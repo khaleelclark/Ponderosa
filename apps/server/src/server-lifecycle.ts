@@ -756,6 +756,14 @@ export function registerServerLifecycle(
         app.log.warn({ err: error, rolloverId: pending.id }, "Guarded canonical refresh retirement remains held after restart");
       }
     }
+    const failedDecisionConfirmations = store.sqlite.prepare(`SELECT r.id FROM context_rollovers r
+      JOIN agent_activations a ON a.id=r.continuation_activation_id
+      WHERE r.state='failed' AND r.replacement_run_id IS NULL
+        AND json_type(a.payload_json,'$.settingsTransition.targetRestrictionsHash')='text'`).all() as Array<{ id: string }>;
+    for (const candidate of failedDecisionConfirmations) {
+      try { coordinationV3.prepareContextRolloverContinuation({ id: candidate.id }); }
+      catch { /* Preserve any confirmation that cannot be re-admitted exactly. */ }
+    }
     for (const initial of coordinationV3.activeContextRollovers()) {
       try {
         let rollover = initial;
