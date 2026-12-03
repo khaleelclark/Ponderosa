@@ -409,7 +409,7 @@ export async function prepareAgentRun(
     (item.payload as {rolloverId?:unknown}).rolloverId === preflightActiveRollover?.id &&
     Boolean((item.payload as {settingsTransition?:unknown}).settingsTransition));
   type SettingsTransitionMarker = {activationId:string;sourceRunId:string;sourceFence:number;oldSessionId:string;oldContractHash:string;engineId:string;
-    reason?:string;targetSystemPromptHash?:string;targetRestrictionsHash?:string;targetModel:string;targetEffort?:string;targetSpeed?:string;authorizationSignatureHash?:string;authorizationOriginRunId?:string};
+    reason?:string;targetSystemPromptHash?:string;targetRestrictionsHash?:string;restoredDecisionGrant?:true;targetModel:string;targetEffort?:string;targetSpeed?:string;authorizationSignatureHash?:string;authorizationOriginRunId?:string};
   let settingsTransition:SettingsTransitionMarker|undefined = transitionActivation?.payload && typeof transitionActivation.payload === 'object'
     ? (transitionActivation.payload as {settingsTransition:SettingsTransitionMarker}).settingsTransition : undefined;
   const preflightAttachedActivationIds = v3SchedulerRunId
@@ -603,9 +603,10 @@ export async function prepareAgentRun(
   const controller = new AbortController();
   let managedTransitionReplacementSession:string|undefined;
   if(manifestActivationIds.length===1 && !settingsTransition){
-    const completed=store.sqlite.prepare(`SELECT handoff.payload_json,rollover.replacement_session_id
+    const completed=store.sqlite.prepare(`SELECT COALESCE(verified.payload_json,handoff.payload_json) payload_json,rollover.replacement_session_id
       FROM context_rollovers rollover JOIN agent_activations handoff ON handoff.kind='context_rollover_handoff'
         AND json_extract(handoff.payload_json,'$.rolloverId')=rollover.id
+      LEFT JOIN agent_activations verified ON verified.id=rollover.continuation_activation_id AND verified.kind='context_rollover_continuation'
       WHERE rollover.agent_id=? AND rollover.project_id=? AND rollover.state='completed'
         AND rollover.completion_reason='replacement_verified' AND rollover.replacement_session_id=?
         AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')=?
@@ -839,6 +840,14 @@ export async function prepareAgentRun(
        (v3SchedulerRunId && coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)!==schedulerRunScopeKey))
       throw new Error('Settings or access changed before the saved provider session could continue. The original context remains retained.');
   };
+  if (settingsTransition?.restoredDecisionGrant && opts.localMemory && memory && settingsTransition.authorizationOriginRunId) {
+    const marker = settingsTransition, origin = marker.authorizationOriginRunId!;
+    // The old witness also includes unrelated capability-policy revisions.
+    // Reissue it only for proven unused memory under the exact restored policy.
+    const exposure = await memory.retainedMemoryExposureStatus(agent.id,agent.conversationId,marker.oldSessionId,origin,marker.sourceRunId);
+    const witness = exposure === "valid" && memory.transitionAuthorization(agent.id,agent.conversationId,marker.oldSessionId,origin,marker.sourceRunId);
+    if (witness && !witness.attempted) settingsTransition = { ...marker, authorizationSignatureHash: witness.signature };
+  }
   const assertSettingsTransitionPolicy = providerSwitch ? () => {
     assertRetainedContextPolicy();
     const rollover=coordinationV3.activeContextRollover(agent.id);

@@ -459,9 +459,10 @@ export async function requestSettingsTransition(input: {
     return hold('Memory read access was removed since this older session began. Its earlier memory exposure is unavailable; the original work remains queued for context review.');
    // A verified replacement still belongs to this exact queued task. A
    // capability change after the handoff cannot silently adopt its summary.
-   const completedTransition=store.sqlite.prepare(`SELECT h.payload_json FROM context_rollovers r
+   const completedTransition=store.sqlite.prepare(`SELECT COALESCE(verified.payload_json,h.payload_json) payload_json FROM context_rollovers r
     JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
     JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
+    LEFT JOIN agent_activations verified ON verified.id=r.continuation_activation_id AND verified.kind='context_rollover_continuation'
     WHERE r.agent_id=? AND r.project_id=? AND r.state='completed' AND r.completion_reason='replacement_verified'
      AND r.replacement_run_id=? AND r.replacement_session_id=? AND json_extract(h.payload_json,'$.settingsTransition.activationId')=?
     ORDER BY r.updated_at DESC LIMIT 1`).get(agent.id,pending.projectId,boundary.executionId,accepted.sessionId,pending.id) as {payload_json:string}|undefined;
