@@ -344,9 +344,9 @@ test('settings transition preserves pending work and isolates replacement confir
     assert.deepEqual(confirmation.settingsTransition,{...expired,targetRestrictionsHash:sha(restored),restoredDecisionGrant:true});
     assert.deepEqual(confirmation.sourceActivationIds,[]);
     const refused = randomUUID();
-    db.prepare(`INSERT INTO scheduler_runs(id,project_id,agent_id,status,fencing_token,prompt_injection_state,
-      created_at,updated_at,terminal_at,scope_key) VALUES(?,?,?,'failed',2,'not_injected',?,?,?,?)`)
-      .run(refused,agent.projectId,agent.id,now,now,now,scope);
+    db.prepare(`INSERT INTO scheduler_runs(id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,prompt_injection_state,
+      heartbeat_at,created_at,updated_at,terminal_at,scope_key) VALUES(?,?,?,'failed','fixture',?,2,'not_injected',?,?,?,?,?)`)
+      .run(refused,agent.projectId,agent.id,now,now,now,now,now,scope);
     db.prepare('INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)')
       .run(refused,confirmed.continuationActivationId,now);
     db.prepare("UPDATE agent_activations SET state='failed' WHERE id=?").run(confirmed.continuationActivationId);

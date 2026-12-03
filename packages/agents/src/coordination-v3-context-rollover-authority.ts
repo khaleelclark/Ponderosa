@@ -1230,7 +1230,7 @@ export class CoordinationV3ContextRolloverAuthority {
       this.sqlite.prepare(`
         UPDATE context_rollovers SET state = 'continuation_ready', continuation_activation_id = ?,
           continuation_ready_at = COALESCE(continuation_ready_at, ?), updated_at = ?,
-          last_error = NULL, terminal_at = NULL, failure_signal = NULL, failure_provenance = NULL
+          last_error = NULL, terminal_at = NULL, failure_signal = NULL, failure_provenance = 'internal'
         WHERE id = ? AND state IN ('session_retiring','failed')
       `).run(activationId, now, now, input.id);
       return this.get(input.id)!;
