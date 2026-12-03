@@ -8,6 +8,7 @@ import {
   TERMINAL_REQUEST_STATES,
   type CoordinationReplyAuthority,
   type CoordinationRequestState,
+  type RuntimeCapabilityRestrictions,
 } from "@ponderosa/core";
 import type Database from "better-sqlite3";
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@ponderosa/core/seed-history";
@@ -1071,6 +1072,29 @@ export class CoordinationV3ContextRolloverAuthority {
     return this.activeForAgent(agentId);
   }
 
+  /** A temporary grant may end while its exact Decision answer is queued.
+   * The historic handoff remains immutable. Confirm under the restored old policy. */
+  private settingsForDecisionConfirmation(r: ContextRolloverV3, transition: SettingsTransition): SettingsTransition {
+    if (transition.reason !== "settings" || !transition.targetRestrictionsHash ||
+        transition.model !== transition.targetModel || transition.effort !== transition.targetEffort ||
+        (transition.speed ?? "standard") !== (transition.targetSpeed ?? "standard")) return transition;
+    const current = runtimeRestrictions(new CapabilityPolicyStore(this.sqlite).resolveForAgent(r.agentId), transition.engineId);
+    const hash = createHash("sha256").update(JSON.stringify(current)).digest("hex");
+    if (hash === transition.targetRestrictionsHash) return transition;
+    const packet = this.sqlite.prepare(`SELECT p.system_prompt_hash, json_extract(p.source_manifest_json,
+        '$.normalRuntimeContract.capabilityRestrictions') restrictions
+      FROM provider_inputs p JOIN scheduler_runs source ON source.id=p.scheduler_run_id
+      WHERE p.execution_id=? AND p.agent_id=? AND p.project_id=? AND source.provider_session_id=?
+        AND source.fencing_token=? AND json_extract(p.source_manifest_json, '$.schemaVersion')=3
+        AND json_extract(p.source_manifest_json, '$.normalRuntimeContract.contractHash')=?
+        AND json_extract(p.source_manifest_json, '$.normalRuntimeContract.engineId')=?`)
+      .get(r.sourceRunId,r.agentId,r.projectId,r.oldProviderSessionId,transition.sourceFence,
+        transition.oldContractHash,transition.engineId) as { system_prompt_hash: string; restrictions: string | null } | undefined;
+    const prior = packet?.restrictions && JSON.parse(packet.restrictions) as RuntimeCapabilityRestrictions;
+    return prior && packet?.system_prompt_hash === transition.targetSystemPromptHash && stableJson(prior) === stableJson(current)
+      ? { ...transition, targetRestrictionsHash: hash } : transition;
+  }
+
   prepareContinuation(input: { id: string; now?: string }): ContextRolloverV3 {
     const now = input.now ?? new Date().toISOString();
     return this.sqlite.transaction(() => {
@@ -1079,8 +1103,19 @@ export class CoordinationV3ContextRolloverAuthority {
       if (current.state === "completed" || current.state === "continuation_ready") return current;
       if (current.state !== "session_retiring") throw new Error("context rollover session is not retiring");
       if (hasUnresolvedHumanSteering(this.sqlite, current.sourceRunId)) return current;
-      const transition=this.settingsTransition(input.id);
-      if (transition && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) return current;
+      let transition = this.settingsTransition(input.id);
+      if (transition) {
+        if (this.hasOwnedDelegation(current)) return current;
+        if (this.hasOutstandingDecisionWait(current)) {
+          const activationId = transition.activationId;
+          if (!this.settingsTransitionUnsubmittedActivation({ ...current, activationId }) ||
+              !this.hasOutstandingDecisionWait(current, activationId) ||
+              this.hasOutstandingDecisionWait(current, activationId, true)) return current;
+          // Confirmation carries no task sources. The exact answer stays
+          // queued until the fresh provider session has been verified.
+          transition = this.settingsForDecisionConfirmation(current, transition);
+        }
+      }
       if (!transition && current.triggerKind === "automatic" && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) {
         const wake = pendingTaskWakeIds(this.sqlite, { projectId: current.projectId, agentId: current.agentId,
           scopeKey: current.scopeKey, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
@@ -1218,7 +1253,7 @@ export class CoordinationV3ContextRolloverAuthority {
   /** A satisfied initial receipt is not task completion while its exact
    * Decision remains outstanding. Only the latest live scoped owner counts;
    * an answer wake must name that blocker in both provenance and payload. */
-  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string): boolean {
+  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string, other = false): boolean {
     if (this.inheritedTaskIsTerminal(r)) return false;
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM required_reply_obligations origin
       JOIN scheduler_runs source_run ON source_run.id = origin.run_id AND source_run.status <> 'cancelled'
@@ -1235,11 +1270,11 @@ export class CoordinationV3ContextRolloverAuthority {
         AND latest.blocking_decision_id IS NOT NULL
         AND (latest.state IN ('pending','recovery_pending','retried') OR (latest.delivery_phase = 'initial' AND latest.state = 'satisfied'))
         AND json_extract(latest.reply_authority_json, '$.intent') IN ('broadcast','direct_to_user')
-        AND (? IS NULL OR EXISTS (SELECT 1 FROM agent_activations wake
+        AND (? IS NULL OR ? = EXISTS (SELECT 1 FROM agent_activations wake
           JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
           WHERE wake.id = ? AND wake.agent_id = latest.agent_id AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
             AND provenance.source_id = latest.blocking_decision_id AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id)) LIMIT 1`)
-      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, activationId ?? null));
+      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, other ? 0 : 1, activationId ?? null));
   }
 
   private hasOwnedDelegation(r: ContextRolloverV3, outstanding = false): boolean {
