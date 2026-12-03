@@ -603,9 +603,10 @@ export async function prepareAgentRun(
   const controller = new AbortController();
   let managedTransitionReplacementSession:string|undefined;
   if(manifestActivationIds.length===1 && !settingsTransition){
-    const completed=store.sqlite.prepare(`SELECT handoff.payload_json,rollover.replacement_session_id
+    const completed=store.sqlite.prepare(`SELECT COALESCE(verified.payload_json,handoff.payload_json) payload_json,rollover.replacement_session_id
       FROM context_rollovers rollover JOIN agent_activations handoff ON handoff.kind='context_rollover_handoff'
         AND json_extract(handoff.payload_json,'$.rolloverId')=rollover.id
+      LEFT JOIN agent_activations verified ON verified.id=rollover.continuation_activation_id AND verified.kind='context_rollover_continuation'
       WHERE rollover.agent_id=? AND rollover.project_id=? AND rollover.state='completed'
         AND rollover.completion_reason='replacement_verified' AND rollover.replacement_session_id=?
         AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')=?
