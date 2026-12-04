@@ -6,7 +6,8 @@ import path from "node:path";
 
 const name = "org.ponderosa.local_browser";
 const resources = path.dirname(process.argv[1]);
-const root = path.join(homedir(), "Library/Application Support/Ponderosa Local Browser");
+const development = existsSync(path.join(resources, "development"));
+const root = path.join(homedir(), "Library/Application Support", development ? "Ponderosa Local Browser Development" : "Ponderosa Local Browser");
 const profile = path.join(root, "Chrome");
 const launchFile = path.join(root, "chrome-process.json");
 const pendingFile = path.join(root, "pending.json");
@@ -155,7 +156,7 @@ if (command?.startsWith("chrome-extension://")) {
 } else {
   configure();
   if (command === "setup") {
-    await openChrome(`https://chromewebstore.google.com/detail/${extensionId}`, false);
+    await openChrome(development ? "chrome://extensions/" : `https://chromewebstore.google.com/detail/${extensionId}`, false);
   } else if (command === "launch") {
     await launch(argument);
   } else if (command === "public-key") {
