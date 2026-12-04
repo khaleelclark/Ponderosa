@@ -15,7 +15,11 @@ const ownerFile = path.join(root, "chat-owner.json");
 const keyFile = path.join(root, "signing-key.pem");
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const extensionId = readFileSync(path.join(resources, "extension-id"), "utf8").trim();
-const engineOrigin = readFileSync(path.join(resources, "engine-origin"), "utf8").trim();
+const bundledOrigin = readFileSync(path.join(resources, "engine-origin"), "utf8").trim();
+const originFile = path.join(root, "engine-origin");
+const engineOrigin = development && bundledOrigin === "https://preview.invalid"
+  ? (existsSync(originFile) ? readFileSync(originFile, "utf8").trim() : "")
+  : bundledOrigin;
 const extension = `chrome-extension://${extensionId}/`;
 const manifest = path.join(profile, "NativeMessagingHosts", name + ".json");
 
@@ -153,7 +157,16 @@ if (command?.startsWith("chrome-extension://")) {
   const header = Buffer.alloc(4);
   header.writeUInt32LE(body.length);
   process.stdout.write(Buffer.concat([header, body]));
+} else if (command === "engine-origin") {
+  console.log(engineOrigin);
+} else if (command === "enroll-origin") {
+  if (!development || engineOrigin || !argument?.startsWith("https://") || new URL(argument).origin !== argument) {
+    throw new Error("Enter the exact HTTPS origin of your Ponderosa test Engine.");
+  }
+  privateDirectory(root);
+  writeFileSync(originFile, argument + "\n", { flag: "wx", mode: 0o600 });
 } else {
+  if (!engineOrigin) throw new Error("Open Ponderosa Local Browser.app to set up its test Engine address.");
   configure();
   if (command === "setup") {
     await openChrome(development ? "chrome://extensions/" : `https://chromewebstore.google.com/detail/${extensionId}`, false);
