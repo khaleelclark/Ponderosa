@@ -1,5 +1,6 @@
-interface ChromeTab { id?: number; windowId?: number; url?: string; title?: string; active?: boolean }
+interface ChromeTab { id?: number; windowId?: number; url?: string; title?: string; active?: boolean; incognito?: boolean }
 declare const chrome: {
+  extension: { inIncognitoContext: boolean };
   debugger: {
     attach(target: { tabId: number }, version: string): Promise<void>;
     detach(target: { tabId: number }): Promise<void>;
@@ -20,6 +21,7 @@ declare const chrome: {
   storage: { session: { get(key: string): Promise<Record<string, unknown>>; set(value: Record<string, unknown>): Promise<void>; remove(key: string): Promise<void> } };
   permissions: { request(value: { origins: string[] }): Promise<boolean> };
   runtime: {
+    sendNativeMessage(host: string, value: unknown): Promise<unknown>;
     sendMessage(value: unknown): Promise<unknown>;
     onMessage: { addListener(callback: (message: Record<string, unknown>, sender: { id?: string; url?: string; tab?: ChromeTab }, respond: (response: unknown) => void) => boolean): void };
     id: string;

@@ -15,5 +15,6 @@ export interface LocalBrowserConnectionDto {
   connected: boolean;
   claimed: boolean;
   paused: boolean;
+  launchId?: string;
 }
-export interface LocalBrowserPairingDto { code: string; expiresAt: string }
+export interface LocalBrowserPairingDto { code: string; expiresAt: string; launchUrl?: string; launchId?: string }

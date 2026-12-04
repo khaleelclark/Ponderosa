@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LocalBrowserHub } from '../../apps/server/dist/local-browser-hub.js';
 
-// Exercise retained host transport, not the currently disabled new-pairing HTTP route.
+// Exercise the existing host transport independently of launch admission.
 test('checks 96, 99: retained local transport rejects reused grants, wrong tokens and other Chat ownership', async () => {
   const hub = new LocalBrowserHub(), code = hub.pairing('chat-a').code;
   const grant = hub.claim(code, { url: 'https://fixture.invalid', title: 'Owned synthetic window' });
@@ -33,6 +33,25 @@ test('checks 99, 102: local pause rejects an interrupted command and resume cann
   assert.equal(disconnect.action, 'disconnect'); hub.result(id, token, disconnect.id, null, false); await closing;
 });
 
+test('a severed poll releases its slot and cannot receive or replay a command', async () => {
+  const hub = new LocalBrowserHub();
+  const { connection, token } = hub.claim(hub.pairing('chat').code, { url: 'https://fixture.invalid', title: 'Fixture' });
+  const driver = await hub.factory('chat', connection.id)('session', () => {}, () => {});
+  const abort = new AbortController();
+  const lostPoll = hub.poll(connection.id, token, abort.signal);
+  abort.abort();
+  const closing = driver.close();
+  assert.equal(await lostPoll, null);
+  const command = await hub.poll(connection.id, token);
+  assert.equal(command.action, 'disconnect');
+  const laterAbort = new AbortController();
+  const laterPoll = hub.poll(connection.id, token, laterAbort.signal);
+  laterAbort.abort();
+  assert.equal(await laterPoll, null);
+  hub.detached(connection.id, token);
+  await closing;
+});
+
 // Execute the real extension worker/popup with controlled Chrome await points;
 // no browser profile, pairing grant or provider account is used by these races.
 const { readFileSync } = await import('node:fs');
@@ -53,14 +72,14 @@ function extension(relative, mocks = {}, globals = {}, footer = '') {
 const policy = extension('policy').exports;
 function workerFixture() {
   const listeners = {}, calls = [], tab = { id: 1, windowId: 2, url: 'https://fixture.invalid/', active: true };
-  let gate, time = 1000, detachFails = false, blockedHeldResponse = false;
+  let gate, time = 1000, detachFails = false, blockedHeldResponse = false, originalTabClosed = false;
   const event = name => ({ addListener(fn) { listeners[name] = fn; } });
   const wait = async name => { if (gate?.name === name) { const held = gate; gate = undefined; held.enter(); await held.promise; return true; } };
   const chrome = { runtime: { id: 'owned', onMessage: event('message') },
     storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
     action: { setBadgeText: async () => {} }, windows: { onRemoved: event('windowRemoved') },
-    tabs: { query: async () => { await wait('query'); return [tab, { ...tab, id: 2, active: false }]; },
-      get: async id => { await wait('get'); return { ...tab, id }; },
+    tabs: { query: async () => { await wait('query'); return [...(originalTabClosed ? [] : [tab]), { ...tab, id: 2, active: originalTabClosed }]; },
+      get: async id => { await wait('get'); if (originalTabClosed && id === tab.id) throw new Error('Original tab closed'); return { ...tab, id }; },
       create: async () => { calls.push(['create']); return { ...tab, id: 3 }; },
       update: async id => { calls.push(['activate', id]); return { ...tab, id }; },
       remove: async id => { calls.push(['remove', id]); },
@@ -76,6 +95,7 @@ function workerFixture() {
   context.probe.setConnection(connection);
   return { ...context.probe, connection, calls, listeners,
     hold(name) { let enter, release; const entered = new Promise(r => enter = r), promise = new Promise(r => release = r); gate = { name, enter, promise }; return { entered, release }; },
+    closeOriginalTab() { originalTabClosed = true; },
     expire() { time = 3000; }, blockHeldResponse() { blockedHeldResponse = true; }, failDetach(value) { detachFails = value; },
     command(action, args = {}) { return { id: 'owned-command', action, args, connectionEpoch: connection.epoch, expiresAt: time + 1000 }; } };
 }
@@ -92,6 +112,23 @@ for (const [action, hold] of [['navigate', 'get'], ['newPage', 'query'], ['activ
     await f.stop();
   });
 }
+test('local resume refuses to give control to another tab when the original closed', async () => {
+  const f = workerFixture(); await f.initialized;
+  await f.pause(f.connection);
+  f.closeOriginalTab();
+  await assert.rejects(f.resume(f.connection), /Original tab closed/);
+  assert.equal(f.connection.tabId, 1);
+  assert.equal(f.connection.paused, true);
+});
+
+test('an action cannot move to another tab when the selected tab disappeared', async () => {
+  const f = workerFixture(); await f.initialized;
+  f.closeOriginalTab();
+  await assert.rejects(f.execute(f.connection, f.command('navigate', { url: 'https://fixture.invalid/new' })), /selected application tab is unavailable/);
+  assert.equal(f.connection.tabId, 1);
+  assert.ok(!f.calls.some(([method]) => method === 'Page.navigate'));
+});
+
 test('F08: a replaced connection and an expired command cannot mutate a tab', async () => {
   for (const reason of ['replacement', 'expiry']) {
     const f = workerFixture(); await f.initialized; const gate = f.hold('get');
@@ -172,3 +209,112 @@ for (const transition of ['pause', 'stop']) for (const failure of [false, true])
     assert.deepEqual([...f.connection.attached], []);
   });
 }
+
+test('new local pairing requires a verified single-use launch for the configured origin and Chat', async () => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { fixture } = await import('../shared/fixture.mjs');
+  const origin = 'https://ponderosa.example';
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const env = {
+    PONDEROSA_LOCAL_BROWSER_ORIGIN: origin,
+    PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY: publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'),
+  };
+  const before = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]));
+  let configured;
+  try {
+    Object.assign(process.env, env);
+    configured = await fixture();
+  } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+
+  const { api, ok } = configured;
+  try {
+    const chat = await configured.createChat('Verified local Chrome fixture');
+    const otherChat = await configured.createChat('Unpaired Chat fixture');
+    const browser = named => `/api/projects/chat-browser:v1:${named.id}`;
+    const pairing = named => browser(named) + '/local-browser';
+    assert.deepEqual(ok(await api('GET', pairing(chat) + '/pair')), { enabled: true });
+    const newCode = async () => ok(await api('POST', pairing(chat) + '/pair')).code;
+    const claim = payload => api('POST', '/api/local-browser/claim', payload);
+    const proof = (code, target = origin) => sign(null,
+      Buffer.from(JSON.stringify(['ponderosa-local-browser-v1', target, code])), privateKey).toString('base64url');
+    const code = await newCode();
+    const payload = { code, protocolVersion: 5, paused: true, url: 'about:blank', title: 'Fixture' };
+    assert.equal((await claim(payload)).status, 403);
+    assert.equal((await claim({ ...payload, protocolVersion: 4 })).status, 409);
+    assert.equal((await claim({ ...payload, proof: proof(code, 'https://other.example') })).status, 403);
+    const signed = { ...payload, proof: proof(code) };
+    const grant = ok(await claim(signed));
+    assert.equal(ok(await api('GET', pairing(chat)))[0].id, grant.connection.id);
+    assert.deepEqual(ok(await api('GET', pairing(otherChat))), []);
+    const connect = named => api('POST', pairing(named) + '/' + grant.connection.id + '/connect');
+    assert.equal((await connect(otherChat)).status, 409);
+    ok(await connect(chat));
+    const browserRoute = browser(chat) + '/browser';
+    const session = ok(await api('GET', browserRoute));
+    assert.equal(session.location, 'local');
+    assert.equal(session.localPaused, true);
+    const transport = '/api/local-browser/connections/' + grant.connection.id;
+    const auth = { authorization: 'Bearer ' + grant.token };
+    const closing = api('DELETE', browserRoute);
+    assert.equal(ok(await api('POST', transport + '/poll', undefined, auth)).action, 'disconnect');
+    ok(await api('POST', transport + '/detached', undefined, auth));
+    assert.equal(ok(await closing).status, 'closed');
+    assert.equal((await claim(signed)).status, 401);
+    const stale = await newCode();
+    ok(await api('DELETE', '/api/conversations/' + chat.id, { expectedAgentIds: [] }));
+    assert.equal((await claim({ ...payload, code: stale, proof: proof(stale) })).status, 401);
+  } finally {
+    await configured.dispose();
+  }
+});
+
+test('managed desktop tickets bind the signed helper proof and attachment to the exact Chat', async () => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { fixture } = await import('../shared/fixture.mjs');
+  const origin = 'https://ponderosa.example';
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const env = {
+    PONDEROSA_LOCAL_BROWSER_MACOS: '1',
+    PONDEROSA_LOCAL_BROWSER_ORIGIN: origin,
+    PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY: publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'),
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]));
+  let f;
+  try {
+    Object.assign(process.env, env);
+    f = await fixture();
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+  try {
+    const a = await f.createChat('Desktop pairing'), b = await f.createChat('Other Chat');
+    const route = chat => `/api/projects/chat-browser:v1:${chat.id}/local-browser`;
+    assert.deepEqual(f.ok(await f.api('GET', route(a) + '/pair')), { enabled: true, desktop: 'macos' });
+    const pairing = f.ok(await f.api('POST', route(a) + '/pair'));
+    const link = new URL(pairing.launchUrl);
+    const chat = link.searchParams.get('chat');
+    assert.equal(link.protocol, 'ponderosa-local:');
+    assert.equal(link.searchParams.get('origin'), origin);
+    assert.equal(link.searchParams.get('code'), pairing.code);
+    const other = new URL(f.ok(await f.api('POST', route(b) + '/pair')).launchUrl).searchParams.get('chat');
+    const proof = owner => sign(null, Buffer.from(JSON.stringify(['ponderosa-local-browser-desktop-v1', origin, owner, pairing.code])), privateKey).toString('base64url');
+    const claim = (desktopChat, signed) => f.api('POST','/api/local-browser/claim', {
+      code: pairing.code, proof: signed, desktopChat, protocolVersion: 5, paused: true, url: 'about:blank', title: 'Private desktop',
+    }, { origin: 'chrome-extension://' + 'a'.repeat(32) });
+    assert.equal((await claim(other, proof(other))).status, 403);
+    assert.equal((await claim(chat, proof(other))).status, 403);
+    const grant = f.ok(await claim(chat, proof(chat)));
+    const [connection] = f.ok(await f.api('GET', route(a)));
+    assert.equal(connection.id, grant.connection.id);
+    assert.equal(connection.launchId, pairing.launchId);
+    assert.deepEqual(f.ok(await f.api('GET', route(b))), []);
+    assert.equal((await claim(chat, proof(chat))).status, 401);
+  } finally { await f.dispose(); }
+});

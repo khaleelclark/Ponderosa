@@ -1,0 +1,45 @@
+name: Local browser macOS preview
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/local-browser-macos.yml
+      - apps/browser-extension/macos-host.mjs
+      - packaging/native-build/local-browser.applescript
+      - packaging/package-local-browser-macos.mjs
+  workflow_dispatch:
+    inputs:
+      chrome_extension_id:
+        description: Private Chrome Web Store item ID
+        required: true
+        type: string
+      engine_origin:
+        description: Exact HTTPS origin for this preview
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      PONDEROSA_CHROME_WEB_STORE_EXTENSION_ID: ${{ inputs.chrome_extension_id || vars.PONDEROSA_CHROME_WEB_STORE_EXTENSION_ID || 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }}
+      PONDEROSA_LOCAL_BROWSER_ORIGIN: ${{ inputs.engine_origin || vars.PONDEROSA_LOCAL_BROWSER_ORIGIN || 'https://preview.invalid' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.16.0
+      - run: node packaging/prepare-node-runtime.mjs
+      - run: node packaging/package-local-browser-macos.mjs
+      - if: env.PONDEROSA_LOCAL_BROWSER_ORIGIN != 'https://preview.invalid' && env.PONDEROSA_CHROME_WEB_STORE_EXTENSION_ID != 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: local-browser-macos-arm64-preview
+          path: dist/installers/Ponderosa-Local-Browser-macOS-arm64.dmg
+          if-no-files-found: error

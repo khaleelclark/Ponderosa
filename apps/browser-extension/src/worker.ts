@@ -3,9 +3,11 @@ import { upload, clearUploads } from "./uploads.js";
 import type { LocalBrowserCommand as Command } from "@ponderosa/core";
 type Connection = { server: string; token: string; id: string; tabId: number; windowId: number; attached: number[]; paused: boolean; epoch: number; revoked?: boolean };
 type Access = { readonly epoch: number; readonly deadline?: number; tabId: number };
+const connectionKey = chrome.extension?.inIncognitoContext ? "privateConnection" : "connection";
 let connection: Connection | undefined;
 let stopping: Promise<void> | undefined;
 let connecting = false;
+let reconnecting = false;
 const attaching = new Map<number, Promise<void>>();
 const detaching = new Map<number, Promise<void>>();
 let pausing: Promise<void> | undefined;
@@ -21,7 +23,7 @@ async function pause(current: Connection): Promise<void> {
     for (const tabId of [...current.attached]) await detach(current, tabId);
     if (connection !== current || current.revoked) return;
     await api(current, `connections/${current.id}/state`, { paused: true, epoch: current.epoch });
-    await chrome.storage.session.set({ connection: current });
+    await chrome.storage.session.set({ [connectionKey]: current });
     await chrome.action.setBadgeText({ text: "II" });
   })();
   try { await pausing; } catch (error) { revoke(current); throw error; } finally { pausing = undefined; }
@@ -34,25 +36,29 @@ async function resume(current: Connection): Promise<void> {
   current.paused = false;
   const access: Access = { epoch: current.epoch, tabId: current.tabId };
   try {
-    await pages(current, access);
-    access.tabId = current.tabId;
+    // Keep the original tab across the private interval, even if another tab is active.
     await guard(current, access);
     check(current, access);
     await api(current, `connections/${current.id}/state`, { paused: false, epoch: current.epoch });
     check(current, access);
-    await chrome.storage.session.set({ connection: current });
+    await chrome.storage.session.set({ [connectionKey]: current });
     check(current, access);
     await chrome.action.setBadgeText({ text: "ON" });
     check(current, access);
   } catch (error) { await pause(current); throw error; }
 }
+class TemporaryConnectionError extends Error {}
 const api = async (current: Connection, path: string, body: unknown = {}) => {
   const response = await fetch(`${current.server}/api/local-browser/${path}`, {
     method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
     body: JSON.stringify(body), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(14_000),
-  });
+  }).catch(() => { throw new TemporaryConnectionError(); });
+  if ([502, 503, 504].includes(response.status)) throw new TemporaryConnectionError();
   if (!response.ok) throw new Error("Ponderosa connection was lost. Reconnect the window to continue.");
-  return response.json() as Promise<unknown>;
+  return response.json().catch((error: unknown) => {
+    if (error instanceof SyntaxError) throw error;
+    throw new TemporaryConnectionError();
+  }) as Promise<unknown>;
 };
 function stop(): Promise<void> {
   if (stopping) return stopping;
@@ -71,7 +77,7 @@ function stop(): Promise<void> {
       await api(current, `connections/${current.id}/detached`).catch(() => {});
     }
     connection = undefined;
-    await chrome.storage.session.remove("connection");
+    await chrome.storage.session.remove(connectionKey);
     await chrome.action.setBadgeText({ text: "" });
   } finally { stopping = undefined; } })();
   return stopping;
@@ -116,7 +122,7 @@ const cdp = async (current: Connection, access: Access, method: string, params?:
     attaching.set(tabId, pending);
     try { await pending; } finally { attaching.delete(tabId); }
     check(current, access);
-    await chrome.storage.session.set({ connection: current });
+    await chrome.storage.session.set({ [connectionKey]: current });
     await scopedTab(current, tabId, access);
   }
   check(current, access);
@@ -129,11 +135,16 @@ async function pages(current: Connection, access: Access): Promise<unknown> {
   const candidates = await chrome.tabs.query({ windowId: current.windowId });
   check(current, access);
   const tabs = candidates.filter(tab => {
-    if (!tab.url || tab.url.startsWith("chrome:") || tab.url.startsWith("edge:")) return false;
-    return allowed(tab.url);
+    if (!tab.url) return false;
+    try { return allowed(tab.url); }
+    catch { return false; }
   });
   if (!tabs.length || tabs.length > 50) throw new Error("Connect a window with 1–50 application tabs.");
-  if (!tabs.some(tab => tab.id === current.tabId)) current.tabId = tabs.find(tab => tab.active)?.id ?? tabs[0]!.id!;
+  if (!tabs.some(tab => tab.id === current.tabId)) {
+    const selected = candidates.find(tab => tab.id === current.tabId);
+    if (selected?.url) allowed(selected.url);
+    throw new Error("The selected application tab is unavailable.");
+  }
   return { activePageId: String(current.tabId), pages: tabs.map(tab => ({ pageId: String(tab.id), url: tab.url, title: tab.title ?? "Untitled", active: tab.id === current.tabId, isNew: false, closable: tabs.length > 1 })) };
 }
 
@@ -239,6 +250,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     check(current, access);
     if (tab.id === undefined) throw new Error("Tab could not be created");
     current.tabId = tab.id;
+    if (chrome.extension?.inIncognitoContext) await chrome.storage.session.set({ desktopTab: tab.id });
     return pages(current, access);
   }
   if (command.action === "activatePage" || command.action === "closePage") {
@@ -249,14 +261,17 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     if (command.action === "activatePage") {
       await chrome.tabs.update(tabId, { active: true }); check(current, access); current.tabId = tabId;
     } else {
-      const state = await pages(current, access) as { pages: unknown[] };
+      const state = await pages(current, access) as { pages: { pageId: string }[] };
       check(current, access);
       if (state.pages.length <= 1) throw new Error("Keep at least one connected tab open");
       if (current.attached.includes(tabId)) await detach(current, tabId);
       await scopedTab(current, tabId, access);
       check(current, access);
       await chrome.tabs.remove(tabId);
+      check(current, access);
+      if (current.tabId === tabId) current.tabId = Number(state.pages.find(tab => Number(tab.pageId) !== tabId)!.pageId);
     }
+    if (chrome.extension?.inIncognitoContext) await chrome.storage.session.set({ desktopTab: current.tabId });
     return pages(current, access);
   }
   if (args.pageId !== undefined) {
@@ -337,10 +352,27 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
   throw new Error("Unsupported command");
 }
 async function loop(current: Connection): Promise<void> {
+  let pollFailures = 0;
   try {
     while (connection === current && !current.revoked) {
-      const command = await api(current, `connections/${current.id}/poll`) as Command | null;
+      let command: Command | null;
+      try {
+        command = await api(current, `connections/${current.id}/poll`) as Command | null;
+      } catch (error) {
+        // The hub delivers each command at most once. A failed result or
+        // unknown action outcome still disconnects without replay.
+        if (!(error instanceof TemporaryConnectionError) || ++pollFailures > 2) throw error;
+        reconnecting = true;
+        await chrome.action.setBadgeText({ text: "…" });
+        await new Promise(resolve => setTimeout(resolve, pollFailures * 1_000));
+        continue;
+      }
       if (connection !== current || current.revoked) break;
+      if (reconnecting) {
+        reconnecting = false;
+        await chrome.action.setBadgeText({ text: current.paused ? "II" : "ON" });
+      }
+      pollFailures = 0;
       if (!command) continue;
       if (command.action === "disconnect") { await stop(); break; }
       if (current.paused || command.connectionEpoch !== current.epoch) continue;
@@ -365,23 +397,27 @@ async function loop(current: Connection): Promise<void> {
       if (failed) { await stop(); break; }
     }
   } catch { if (connection === current) await stop(); }
+  finally { if (!connection || connection === current) reconnecting = false; }
 }
-async function connect(server: string, code: string): Promise<void> {
+type DesktopAdmission = { origin: string; code: string; proof: string; chat: string; error?: string };
+async function connect(server: string, code: string, selectedTab?: ChromeTab, desktop?: DesktopAdmission): Promise<void> {
   if (connection || stopping) throw new Error("Disconnect the existing window first.");
   const origin = serverOrigin(server);
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = selectedTab ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab?.id === undefined || tab.windowId === undefined) throw new Error("Open the window you want to connect.");
   let paused = false;
   try { allowed(tab.url ?? ""); } catch { paused = true; }
   const probe: Connection = { server: origin, token: "", id: "", tabId: tab.id, windowId: tab.windowId, attached: [], paused, epoch: 0 };
   let current: Connection | undefined;
   try {
-    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, protocolVersion: 4, paused, url: paused ? "about:blank" : tab.url, title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
+    const admission = desktop ?? await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { origin, code }) as { proof?: string; error?: string };
+    if (!admission.proof) throw new Error(admission.error ?? "Launch Chrome with the Ponderosa local browser launcher.");
+    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission.proof, ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, paused, url: paused ? "about:blank" : tab.url, title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");
     const paired = await response.json() as { token: string; connection: { id: string } };
     current = { ...probe, token: paired.token, id: paired.connection.id };
     connection = current;
-    await chrome.storage.session.set({ connection: current });
+    await chrome.storage.session.set({ [connectionKey]: current, ...(desktop ? { desktopTab: tab.id } : {}) });
     await chrome.action.setBadgeBackgroundColor({ color: "#477a5b" });
     await chrome.action.setBadgeText({ text: paused ? "II" : "ON" });
     void loop(current).catch(() => revoke(current));
@@ -391,10 +427,34 @@ async function connect(server: string, code: string): Promise<void> {
   }
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.tab || !sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/popup.html`)) return false;
+  if (sender.id !== chrome.runtime.id) return false;
+  const desktopTab = sender.url === `chrome-extension://${chrome.runtime.id}/pair.html` && sender.tab?.incognito &&
+    chrome.extension.inIncognitoContext ? sender.tab : undefined;
+  const popup = !sender.tab && sender.url === `chrome-extension://${chrome.runtime.id}/popup.html`;
+  if (!desktopTab && !popup) return false;
   void (async () => {
     try {
       await initialized;
+      if (desktopTab) {
+        if (message.action === "desktop-status") {
+          respond(await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { action: "describe" }));
+          return;
+        }
+        if (message.action !== "desktop-connect" || desktopTab.windowId === undefined) throw new Error("Invalid desktop pairing action.");
+        if (connecting || connection || stopping) throw new Error("The previous connection is still closing. Try again shortly.");
+        connecting = true;
+        try {
+          const admission = await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { action: "claim", id: message.id }) as DesktopAdmission & { error?: string };
+          if (admission.error || !admission.proof) throw new Error(admission.error ?? "The helper did not approve pairing.");
+          const previous = (await chrome.storage.session.get("desktopTab")).desktopTab;
+          const retained = typeof previous === "number" ? await chrome.tabs.get(previous).catch(() => undefined) : undefined;
+          const tab = retained?.incognito ? retained : await chrome.tabs.create({ windowId: desktopTab.windowId, url: "about:blank", active: true });
+          if (!tab.incognito) throw new Error("The local browser is outside the private session.");
+          await connect(admission.origin, admission.code, tab, admission);
+          respond({ connected: true });
+        } finally { connecting = false; }
+        return;
+      }
       if (message.action === "connect") {
         if (connecting) throw new Error("A connection is already being established.");
         connecting = true;
@@ -406,7 +466,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (resuming) await resuming;
         else { resuming = resume(connection); try { await resuming; } finally { resuming = undefined; } }
       }
-      respond({ connected: Boolean(connection), paused: connection?.paused, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? `window ${connection.windowId}` : undefined });
+      respond({ connected: Boolean(connection), paused: connection?.paused, reconnecting, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? `window ${connection.windowId}` : undefined });
     } catch (error) { respond({ error: error instanceof Error ? error.message : "Connection failed" }); }
   })();
   return true;
@@ -434,6 +494,6 @@ chrome.debugger.onDetach.addListener(target => {
   });
 });
 // Never silently restore authority after a worker/browser restart.
-const initialized = chrome.storage.session.get("connection").then(async stored => {
-  if (stored.connection) { connection = stored.connection as Connection; connection.attached ??= [connection.tabId]; await stop(); }
+const initialized = chrome.storage.session.get(connectionKey).then(async stored => {
+  if (stored[connectionKey]) { connection = stored[connectionKey] as Connection; connection.attached ??= [connection.tabId]; await stop(); }
 });

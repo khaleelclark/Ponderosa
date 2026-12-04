@@ -10,19 +10,29 @@ type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: st
 
 /** Ephemeral capabilities deliberately die on restart; no browser credentials are stored. */
 export class LocalBrowserHub {
-  private readonly codes = new Map<string, { projectId: string; expires: number }>();
+  private readonly codes = new Map<string, { projectId: string; expires: number; launchId?: string }>();
   private readonly connections = new Map<string, Connection>();
-  pairing(projectId: string): LocalBrowserPairingDto {
+  pairing(projectId: string, desktopOrigin?: string): LocalBrowserPairingDto {
     for (const [key, value] of this.connections) if (!value.dto.connected && !value.dto.claimed) this.connections.delete(key);
     for (const [key, value] of this.codes) if (value.expires < Date.now() || value.projectId === projectId) this.codes.delete(key);
     if (this.codes.size >= 32) throw new BrowserSessionError("Too many pending browser pairings.", 429);
     const code = randomBytes(24).toString("base64url"), expires = Date.now() + 5 * 60_000;
-    this.codes.set(hash(code), { projectId, expires });
-    return { code, expiresAt: new Date(expires).toISOString() };
+    const expiresAt = new Date(expires).toISOString();
+    if (!desktopOrigin) {
+      this.codes.set(hash(code), { projectId, expires });
+      return { code, expiresAt };
+    }
+    const launchId = randomUUID();
+    const query = new URLSearchParams({ origin: desktopOrigin, chat: projectId, code, expiresAt });
+    this.codes.set(hash(code), { projectId, expires, launchId });
+    return { code, expiresAt, launchId, launchUrl: `ponderosa-local://pair?${query}` };
   }
-  claim(code: string, info: { url: string; title: string; paused?: boolean }): { token: string; connection: LocalBrowserConnectionDto } {
+  claim(code: string, info: { url: string; title: string; paused?: boolean }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string): { token: string; connection: LocalBrowserConnectionDto } {
     const key = hash(code), pairing = this.codes.get(key);
-    if (!pairing || pairing.expires < Date.now()) throw new BrowserSessionError("Pairing code is invalid or expired.", 401);
+    if (!pairing || pairing.expires < Date.now() || !projectAvailable(pairing.projectId)) throw new BrowserSessionError("Pairing code is invalid or expired.", 401);
+    if (pairing.launchId ? desktopChat !== pairing.projectId : desktopChat !== undefined) {
+      throw new BrowserSessionError("Pairing could not verify the requested Chat.", 403);
+    }
     let url: URL;
     try { url = new URL(info.url); } catch { throw new BrowserSessionError("Invalid tab URL."); }
     if ((url.protocol !== "https:" && info.url !== "about:blank") || url.username || url.password) throw new BrowserSessionError("Connect an HTTPS application window.");
@@ -30,7 +40,7 @@ export class LocalBrowserHub {
     this.codes.delete(key);
     const token = randomBytes(32).toString("base64url"), id = randomUUID();
     const safe = redactPageInfo(info);
-    const dto = { id, projectId: pairing.projectId, url: safe.url, title: safe.title, connected: true, claimed: false, paused: info.paused === true };
+    const dto = { id, projectId: pairing.projectId, url: safe.url, title: safe.title, connected: true, claimed: false, paused: info.paused === true, ...(pairing.launchId ? { launchId: pairing.launchId } : {}) };
     this.connections.set(id, { dto, epoch: 0, tokenHash: hash(token), viewport: { width: 1280, height: 720 } });
     return { token, connection: { ...dto } };
   }
@@ -42,18 +52,27 @@ export class LocalBrowserHub {
     if (!connection || connection.tokenHash !== hash(token)) throw new BrowserSessionError("Local browser authorization expired. Pair again.", 401);
     return connection;
   }
-  async poll(id: string, token: string): Promise<LocalBrowserCommand | null> {
+  async poll(id: string, token: string, signal?: AbortSignal): Promise<LocalBrowserCommand | null> {
     const connection = this.authorized(id, token);
     if (!connection.dto.connected) throw new BrowserSessionError("Local browser disconnected.", 410);
+    if (signal?.aborted) return null;
     if (connection.wake) throw new BrowserSessionError("A poll is already active.", 409);
     if (!connection.pending || connection.pending.delivered) {
       await new Promise<void>(resolve => {
-        const timer = setTimeout(() => { connection.wake = undefined; resolve(); }, 10_000);
-        connection.wake = () => { clearTimeout(timer); connection.wake = undefined; resolve(); };
+        const wake = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", wake);
+          connection.wake = undefined;
+          resolve();
+        };
+        // Complete before the Engine's default connection idle timeout.
+        const timer = setTimeout(wake, 8_000);
+        connection.wake = wake;
+        signal?.addEventListener("abort", wake, { once: true });
       });
     }
     const pending = connection.pending;
-    if (!pending || pending.delivered) return null;
+    if (signal?.aborted || !pending || pending.delivered) return null;
     pending.delivered = true;
     return pending.command;
   }
@@ -71,7 +90,7 @@ export class LocalBrowserHub {
     if (pending) { clearTimeout(pending.timer); connection.pending = undefined; pending.command.action === "disconnect" ? pending.resolve(null) : pending.reject(new BrowserSessionError("The local browser was disconnected.", 409)); }
     connection.wake?.();
   }
-  state(id: string, token: string, paused: boolean, epoch: number): void {
+  state(id: string, token: string, paused: boolean, epoch: number): string {
     const connection = this.authorized(id, token);
     if (!connection.dto.connected || !Number.isSafeInteger(epoch) || epoch <= connection.epoch) throw new BrowserSessionError("Stale browser state rejected.", 409);
     if (connection.pending?.command.action === "disconnect") throw new BrowserSessionError("Browser is disconnecting.", 409);
@@ -83,6 +102,7 @@ export class LocalBrowserHub {
       pending.reject(new BrowserSessionError("Local browser paused for manual control. Resume in the extension; this action will not be replayed.", 409));
     }
     connection.wake?.();
+    return connection.dto.projectId;
   }
   private call(connection: Connection, action: LocalBrowserAction, args: Record<string, unknown> = {}): Promise<unknown> {
     if (connection.dto.paused && action !== "disconnect") return Promise.reject(new BrowserSessionError("Local browser paused for manual control. Resume in the extension.", 409));

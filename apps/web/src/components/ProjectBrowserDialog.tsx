@@ -64,6 +64,11 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
   const [addressError, setAddressError] = useState<string>();
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [fastPreview, setFastPreview] = useState(true);
+  const localPairing = useQuery({
+    queryKey: ["local-browser-pairing", chatOwnerId],
+    queryFn: () => api.getLocalBrowserPairing(chatOwnerId!),
+    enabled: Boolean(open && !agent && chatOwnerId && view === "chat"),
+  });
   const [localSetup, setLocalSetup] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const connectionAttempts = useRef(new Set<string>());
@@ -162,6 +167,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
       <Menu anchorEl={menu} open={Boolean(menu)} onClose={() => setMenu(null)}>
         {session?.manualControl ? <MenuItem disabled={manualControl.isPending || (!manual && !operator)} onClick={() => { setMenu(null); manualControl.mutate("pause"); }}>Browser Controls & Sign-In</MenuItem> : null}
         <MenuItem disabled>{session?.profileMode === "trusted" ? "Sign-Ins Remembered" : "Temporary Browsing"}</MenuItem>
+        {!agent && view === "chat" && localPairing.data?.enabled ? <MenuItem onClick={() => { setMenu(null); setLocalSetup(true); }}>{localPairing.data.desktop ? session?.location === "local" ? "Reconnect Local Browser" : "Open Locally" : "Pair Isolated Local Chrome"}</MenuItem> : null}
         <MenuItem onClick={() => { setMenu(null); setHelpOpen(true); }}>Browser Help</MenuItem>
         {session?.status === "ready" && session.location !== "local" ? <MenuItem onClick={() => { setFastPreview(current => !current); setMenu(null); }}>{fastPreview ? "Use Compatibility Preview" : "Use Faster Preview"}</MenuItem> : null}
         {session?.status === "ready" && operator ? <MenuItem onClick={() => { setMenu(null); browser.control.mutate({ owner: "operator" }); }}>Use Myself</MenuItem> : null}
@@ -182,7 +188,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
         {(agents.data ?? []).map(candidate => <MenuItem key={candidate.id} disabled={view === "saved" && savedAccess.data?.agentIds.includes(candidate.id)} onClick={() => { setAgentMenu(null); handoff.mutate(candidate.id); }}>{view === "saved" ? savedAccess.data?.agentIds.includes(candidate.id) ? `${candidate.title} · Already Allowed` : `Allow ${candidate.title} Until Revoked` : candidate.title}</MenuItem>)}
         {!agents.data?.length ? <MenuItem disabled>No Agents In This Chat</MenuItem> : null}
       </Menu>
-      {localSetup && projectId ? <LocalBrowserSetup projectId={chatOwnerId!} session={session} onClose={() => setLocalSetup(false)} onConnected={() => { setLocalSetup(false); void browser.query.refetch(); }} /> : null}
+      {localSetup && projectId ? <LocalBrowserSetup projectId={chatOwnerId!} desktop={localPairing.data?.desktop} session={session} onClose={() => setLocalSetup(false)} onConnected={() => { setLocalSetup(false); void browser.query.refetch(); }} /> : null}
       {!failed && manualControl.error ? <Alert severity="error" action={nativeDisplay || session?.privateSignIn
         ? <Button onClick={() => { manualControl.reset(); void browser.query.refetch(); }}>Refresh State</Button>
         : <Button onClick={() => manualControl.mutate("resume")}>Retry Connection</Button>} onClose={() => manualControl.reset()}>{manualControl.error.message}</Alert> : null}
