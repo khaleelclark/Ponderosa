@@ -827,7 +827,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     }
   }
 
-  static async attachOwned(child: ChildProcess, display: HostedDisplay, connection: BrowserProtocolConnection, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], onPageEvent: Parameters<BrowserDriverFactory>[3], authority: object): Promise<ChromeCdpDriver> {
+  static async attachOwned(child: ChildProcess, display: HostedDisplay, connection: BrowserProtocolConnection, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], onPageEvent: Parameters<BrowserDriverFactory>[3], authority: object, returnTargetId?: string): Promise<ChromeCdpDriver> {
     const capabilities = browserRuntimeCapabilities();
     const targets = await connection.send("Target.getTargets");
     const pages = Array.isArray(targets.targetInfos) ? targets.targetInfos.filter(value => value && typeof value === "object" && (value as Record<string, unknown>).type === "page") : [];
@@ -835,8 +835,13 @@ export class ChromeCdpDriver implements BrowserDriver {
     // upgraded, decline attachment rather than pruning a manual browser.
     if (pages.length > (capabilities.multiPage ? MAX_BROWSER_TABS : 1)) throw new Error("Too many tabs for agent control (30 maximum). Your browser remains open in manual mode.");
     const driver = new ChromeCdpDriver(child, display, connection, profileDir, true, onConsole, onPageEvent, capabilities.multiPage, capabilities.fileUpload, authority, runtimeProcessIdentity(child));
-    await driver.initialize(true);
-    return driver;
+    try {
+      await driver.initialize(true, returnTargetId);
+      return driver;
+    } catch (error) {
+      driver.detachMechanics();
+      throw error;
+    }
   }
 
   detachMechanics(): void {
@@ -849,7 +854,11 @@ export class ChromeCdpDriver implements BrowserDriver {
     this.playwright?.close();
   }
 
-  private async initialize(usePlaywright: boolean): Promise<void> {
+  activeTargetId(): string | undefined {
+    return this.pagesById.get(this.activePageId)?.targetId;
+  }
+
+  private async initialize(usePlaywright: boolean, returnTargetId?: string): Promise<void> {
       const driver = this, connection = this.connection;
       connection.onEvent((message) => {
         if (!driver.acceptPreviewFrame(message)) driver.enqueueEvent(message);
@@ -870,13 +879,24 @@ export class ChromeCdpDriver implements BrowserDriver {
       // page is registered before its CDP domains are ready, so wait for the
       // shared lifecycle queue before exposing the session as usable.
       await driver.eventQueue;
-      if (!driver.pagesById.size) {
+      if (!driver.pagesById.size && !returnTargetId) {
         const created = await connection.send("Target.createTarget", initialBrowserTargetRequest());
         const targetId = String(created.targetId ?? "");
         if (!targetId) throw new Error("browser did not create a page target");
         await driver.attachTarget({ targetId, type: "page", url: "about:blank", title: "" });
       }
       await driver.eventQueue;
+      if (returnTargetId) {
+        const pageId = driver.pageIdByTarget.get(returnTargetId);
+        const page = pageId && driver.pagesById.get(pageId);
+        if (!page || !page.initialized) throw new Error("The original browser tab is no longer available. The browser remains in manual mode.");
+        await connection.send("Page.bringToFront", {}, page.cdpSessionId);
+        await driver.eventQueue;
+        if (driver.pagesById.get(page.pageId) !== page) throw new Error("The original browser tab is no longer available. The browser remains in manual mode.");
+        driver.activePageId = page.pageId;
+        page.lastActivatedAt = Date.now();
+        page.isNew = false;
+      }
       if (!driver.activePageId) driver.activateFallback();
       driver.emitPageEvent("page_activate", driver.activePageId, undefined, false, "initial");
       if (usePlaywright) driver.playwright = await connectPlaywrightMechanics(connection);
