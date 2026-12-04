@@ -1142,6 +1142,7 @@ export class BrowserSessionManager {
       return publicDto(session);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "";
+      if (detail.includes("The original browser tab is no longer available")) throw new BrowserSessionError(detail, 409, "chrome_return_tab_missing");
       if (detail.includes("Enable remote debugging")) throw new BrowserSessionError(detail, 409, "chrome_connection_setup_required");
       if (detail.includes("timed out")) throw new BrowserSessionError(detail, 504, "chrome_connection_timeout");
       if (detail.includes("declined")) throw new BrowserSessionError(detail, 409, "chrome_connection_declined");

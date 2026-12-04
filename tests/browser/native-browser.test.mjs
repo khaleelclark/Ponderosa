@@ -51,6 +51,14 @@ test('checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload 
     await driver.recordingDiscard();
     assert.match(await driver.inspect('#result'), /Harmless typed value/);
     if (process.platform === 'linux') {
+      const original = (await driver.pages()).activePageId;
+      const multiPage = process.env.PONDEROSA_BROWSER_MULTI_PAGE === '1' || process.env.NODE_ENV === 'development';
+      const alternate = new URL('/alternate', url).href;
+      if (multiPage) {
+        await driver.newPage();
+        await driver.navigate(alternate);
+        await driver.activatePage(original);
+      }
       const processBefore = { ...driver.processIdentity };
       assert.ok(processBefore.pid, 'Native pause has no observed browser process identity');
       await driver.pauseAutomation(); assert.equal(driver.manualState(), 'manual');
@@ -58,6 +66,19 @@ test('checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload 
       await driver.resumeAutomation(); assert.equal(driver.manualState(), 'automation');
       assert.deepEqual(driver.processIdentity, processBefore, 'Resume replaced the browser process');
       assert.match(await driver.inspect('#message'), /Harmless typed value/, 'Resume lost the existing page state');
+      if (multiPage) {
+        const resumed = await driver.pages();
+        assert.equal(resumed.pages.length, 2);
+        const other = resumed.pages.find(page => page.url === alternate);
+        assert.ok(other && !other.active);
+        await driver.activatePage(other.pageId);
+        await driver.fill('#message', 'Alternate tab state');
+        await driver.pauseAutomation();
+        await driver.resumeAutomation();
+        const returned = await driver.pages();
+        assert.equal(returned.pages.find(page => page.active)?.url, alternate);
+        assert.match(await driver.inspect('#message'), /Alternate tab state/);
+      }
     } else t.diagnostic(`${process.platform} uses actual isolated headless Chrome; native manual desktop control is Linux-only. Native UI/manual control remains unqualified.`);
     assert.equal(driver.isAlive(), true);
     await driver.fill('#message', 'Resumed value'); await driver.click('#apply');
