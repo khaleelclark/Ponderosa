@@ -469,7 +469,7 @@ export class BrowserSessionManager {
     session.localRevision = revision;
     const manualControl = session.driver?.manualState?.();
     session.dto = { ...session.dto, localPaused: session.driver?.paused?.(), manualControl,
-      controlOwner: manualControl && manualControl !== "automation" ? "operator" : session.dto.controlOwner,
+      controlOwner: (manualControl && manualControl !== "automation") || (changed && session.dto.location === "local") ? "operator" : session.dto.controlOwner,
       controlEpoch: session.dto.controlEpoch + (changed ? 1 : 0) };
     if (changed) {
       session.nextRun = undefined;

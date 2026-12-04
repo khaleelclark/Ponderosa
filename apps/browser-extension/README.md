@@ -1,28 +1,46 @@
-# Ponderosa Local Browser — experimental window connection (0.4.1)
+# Ponderosa Local Browser (0.6.0)
 
-Connect one explicitly chosen Chrome/Edge desktop window to a Ponderosa Chat.
-Existing and subsequently added HTTPS application tabs in that window are included.
-Use a dedicated window containing only the work you want Ponderosa to access.
-Other windows are outside the grant. This is an unpacked extension, not a store release.
+Pair a window in an isolated desktop Linux Chrome profile to one Ponderosa Chat.
+The launcher uses a fresh user-data directory for each session. Its native
+messaging helper verifies the Chrome process and that directory before approving
+a pairing. The existing extension carries browser commands over HTTPS.
 
-## Install and connect
+## macOS Store preview
 
-1. Keep the extracted extension folder somewhere permanent. Open
-   `chrome://extensions` or `edge://extensions`, enable Developer mode, then
-   **Load unpacked** and select the folder containing `manifest.json`.
-   For an upgrade, disconnect the old extension and replace it with this version.
-   Chrome may ask you to approve the added tabs permission.
-2. In Ponderosa's Browser choose **… → Connect local browser** and create a code.
-   The private code expires after five minutes; a connected window has no fixed
-   five-minute lifetime.
-3. Open a dedicated normal browser window. Connect before or after signing in,
-   even on a sign-in/new-tab page. Leave unrelated personal tabs in another window.
-4. From that window, open the extension. Enter the Ponderosa
-   HTTPS origin and pairing code, confirm the window-wide grant, and choose
-   **Connect this window**. Approve server-hostname access if requested.
-5. Back in Ponderosa select the connected window. Use the normal tab strip to
-   view, switch, create, and close tabs. Give a running Agent control using the
-   existing Browser options when ready.
+The Apple Silicon installer uses the same extension with a private Chrome Web
+Store listing. See [macOS preview qualification](../../docs/local-browser-macos-preview.md)
+for packaging and physical-device checks.
+
+## Linux prototype setup
+
+1. Build with `pnpm --filter @ponderosa/browser-extension build` and keep the
+   `dist` directory at a permanent path. Use current stable Google Chrome.
+2. Find the extension ID shown when that directory is loaded unpacked in a
+   temporary Chrome profile. Run `node dist/local-browser-host.mjs setup <extension-id>`
+   from the browser-extension package. This prepares the helper for launched profiles and creates
+   the desktop signing key. The helper uses the local Node executable on PATH.
+3. Set `PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY` on the Engine to the output of
+   `node dist/local-browser-host.mjs public-key`. Set
+   `PONDEROSA_LOCAL_BROWSER_ORIGIN` to the exact public HTTPS origin. The private
+   key remains on the desktop. With both settings unset, new pairing is disabled.
+
+## Pair a Chat
+
+1. Run `node dist/local-browser-host.mjs launch` in your desktop session, then load
+   the extension from the same unpacked directory in that Chrome profile.
+2. In Ponderosa, open the Chat's Browser menu and choose **Pair Isolated Local
+   Chrome** to create a five-minute code.
+3. Open the extension in the isolated window. Enter the server origin and code,
+   approve the window grant, then select **Connect this window**. On the Chat
+   side, select the connected window and then use the existing Agent grant.
+4. To verify or sign in, choose **Pause for manual control** in the extension.
+   Complete the interaction directly on the site, then choose **Resume browser
+   access** and grant Agent control in the Chat when appropriate.
+
+One launch supports one pairing. If the claim or transport fails, start a fresh
+isolated Chrome. Closing Chrome ends the pairing and removes that local profile.
+The helper trusts the local OS account and does not attest a remote device or
+read site credentials. Keep its signing key private.
 
 ## Boundaries
 
@@ -56,12 +74,5 @@ Other windows are outside the grant. This is an unpacked extension, not a store 
   authentication restrictions. Manual Chrome/Edge consent and real sign-in testing
   remain user qualification.
 
-Build: `pnpm --filter @ponderosa/browser-extension build`. Load `dist`, not `src`.
-Maintained transport checks are in `tests/browser/local-browser-transport.test.mjs`,
-registered in the server lane of the root runner `tests/shared/run-tests.mjs`.
-This package has no `test:built` script, and the former
-`test/extension-load.check.mjs` is not retained. The controlled transport checks do
-not load an installed MV3 extension or qualify sign-in, current local-window
-pairing availability, or native-browser parity. New local-window pairing remains
-deferred for this release; the retained experimental instructions above do not
-make it a current setup path.
+The maintained checks are in `tests/browser/local-browser-transport.test.mjs`.
+Production site acceptance and guarded final submission are separate from pairing.

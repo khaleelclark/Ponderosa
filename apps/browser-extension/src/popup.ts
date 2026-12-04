@@ -5,13 +5,14 @@ const disconnect = document.querySelector<HTMLButtonElement>("#disconnect")!;
 const pause = document.querySelector<HTMLButtonElement>("#pause")!;
 const resume = document.querySelector<HTMLButtonElement>("#resume")!;
 async function refresh() {
-  const result = await chrome.runtime.sendMessage({ action: "status" }) as { connected?: boolean; paused?: boolean; revoked?: boolean; site?: string; error?: string };
-  status.textContent = result.error ?? (result.connected ? result.paused ? `Paused · paired with ${result.site}` : `Connected to ${result.site}` : "Not connected");
+  const result = await chrome.runtime.sendMessage({ action: "status" }) as { connected?: boolean; paused?: boolean; reconnecting?: boolean; revoked?: boolean; site?: string; error?: string };
+  status.textContent = result.error ?? (result.reconnecting ? "Reconnecting to Ponderosa…" : result.connected ? result.paused ? `Paused · paired with ${result.site}` : `Connected to ${result.site}` : "Not connected");
   connect.disabled = Boolean(result.connected);
   disconnect.hidden = !result.connected;
   disconnect.textContent = result.revoked ? "Retry disconnect" : "Disconnect";
   pause.hidden = !result.connected || Boolean(result.paused) || Boolean(result.revoked);
-  resume.hidden = !result.connected || !result.paused || Boolean(result.revoked);
+  if (result.reconnecting) setTimeout(() => void refresh().catch(() => {}), 1_000);
+  resume.hidden = !result.connected || !result.paused || Boolean(result.revoked) || Boolean(result.reconnecting);
 }
 connect.addEventListener("click", async () => {
   try {
