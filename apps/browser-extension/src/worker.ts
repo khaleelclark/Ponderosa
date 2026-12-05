@@ -238,19 +238,28 @@ function pageOperation(action: string, args: Record<string, unknown>, origin?: s
     scrollBy(Number(args.deltaX), Number(args.deltaY));
     return null;
   }
-  if (origin && (action === "fill" || action === "type" || action === "click")) {
+  if (origin && (action === "fill" || action === "type" || action === "click" || action === "submissionClick")) {
     const nodes = action === "type" ? [document.activeElement] : selector ? document.querySelectorAll(selector) : [];
     const element = nodes[0];
     if (nodes.length !== 1 || !(element instanceof HTMLElement) || !element.getClientRects().length ||
         element.matches(":disabled,[readonly]") || element.closest("[inert]")) return { unavailable: true };
-    if (action === "click") {
-      if (!(element instanceof HTMLInputElement) || !["checkbox", "radio"].includes(element.type)) return { unavailable: true };
-      // A scripted click is only used for ordinary native choice controls.
+    if (action === "click" || action === "submissionClick") {
+      const choice = element instanceof HTMLInputElement && ["checkbox", "radio"].includes(element.type);
+      const submit = element instanceof HTMLButtonElement ||
+        (element instanceof HTMLInputElement && ["submit", "button", "image"].includes(element.type));
+      if ((action === "click" ? !choice : !submit) || element.closest("[aria-disabled=true]")) return { unavailable: true };
+      if (action === "submissionClick" && (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) &&
+          ["submit", "image"].includes(element.type) && element.form) {
+        const destination = element.hasAttribute("formaction") ? element.formAction : element.form.action;
+        const target = element.getAttribute("formtarget") ?? element.form.target;
+        if (URL.parse(destination)?.origin !== origin || (target && target.toLowerCase() !== "_self")) return { unavailable: true };
+      }
       element.scrollIntoView({ block: "center", inline: "nearest" });
       const bounds = element.getBoundingClientRect();
       const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
       if (hit !== element) return { unavailable: true };
       element.click();
+      if (action === "submissionClick") return true;
     } else {
       const text = String(args.text);
       const kind = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement :
@@ -272,12 +281,17 @@ function pageOperation(action: string, args: Record<string, unknown>, origin?: s
     }
     return null;
   }
-  if (action === "point" || action === "focus" || action === "activePoint") {
+  if (action === "point" || action === "submissionPoint" || action === "focus" || action === "activePoint") {
+    if (action === "submissionPoint" && (!selector || document.querySelectorAll(selector).length !== 1)) return null;
     const element = action === "activePoint" ? document.activeElement : selector ? document.querySelector(selector) : undefined;
     if (!(element instanceof HTMLElement)) throw new Error("Element not found");
     if (action !== "activePoint") element.scrollIntoView({ block: "center", inline: "center" });
     const rect = element.getBoundingClientRect();
     if (!rect.width || !rect.height) throw new Error("Element not visible");
+    if (action === "submissionPoint") {
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      if (!hit || !element.contains(hit) || element.closest(":disabled,[inert],[aria-disabled=true]")) return null;
+    }
     if (action === "focus") {
       if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element.isContentEditable) || (element instanceof HTMLInputElement && ["file", "hidden", "password"].includes(element.type))) throw new Error("Field is not editable");
       element.focus();
@@ -362,6 +376,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
   // Each command owns its original authority; Resume cannot refresh it.
   const access: Access = { epoch: command.connectionEpoch, deadline: command.expiresAt, tabId: current.tabId };
   const args = command.args;
+  if (command.action === "submissionClick" && typeof args.pageId !== "string") throw new Error("Submission requires the selected application tab.");
   await pages(current, access);
   check(current, access);
   access.tabId = current.tabId;
@@ -417,7 +432,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
         : chrome.tabs.reload(access.tabId));
       return null;
     }
-    if (["fill", "type", "click", "scroll"].includes(command.action)) {
+    if (["fill", "type", "click", "submissionClick", "scroll"].includes(command.action)) {
       if ((command.action === "fill" || command.action === "type") && (typeof args.text !== "string" || args.text.length > 32_000)) throw new PageModeLimited("Invalid text.");
       if (command.action === "scroll" && ![args.deltaX, args.deltaY].every(value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 4000)) throw new PageModeLimited("Invalid scroll.");
       return pageEvaluate(current, access, command.action, args);
@@ -456,14 +471,17 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
         (current.tabOrigin && URL.parse(args.url)?.origin !== current.tabOrigin)) throw new Error("Only approved application pages can be opened.");
     await cdp(current, access, "Page.navigate", { url: args.url }); return null;
   }
-  if (command.action === "click" || command.action === "pointer") {
-    const point = command.action === "click" ? await evaluate(current, access, "point", args) as { x: number; y: number } : { x: Number(args.x), y: Number(args.y) };
-    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) throw new Error("Invalid click");
+  if (command.action === "click" || command.action === "submissionClick" || command.action === "pointer") {
+    const submitting = command.action === "submissionClick";
+    const point = command.action === "pointer" ? { x: Number(args.x), y: Number(args.y) }
+      : await evaluate(current, access, submitting ? "submissionPoint" : "point", args) as { x: number; y: number } | null;
+    if (!point && submitting) throw new BrowserReinspectionRequired("The submission control changed or is covered.");
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) throw new Error("Invalid click");
     await guard(current, access);
     await showAgentCursor(current, access, point.x, point.y);
     await cdp(current, access, "Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
     await cdp(current, access, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
-    return null;
+    return submitting ? true : null;
   }
   if (command.action === "type" || command.action === "fill") {
     if (typeof args.text !== "string" || args.text.length > 32_000) throw new Error("Text exceeds the local input limit");
@@ -570,7 +588,7 @@ async function connect(server: string, code: string, selectedTab?: ChromeTab, de
   try {
     const admission = offer ? undefined : desktop ?? await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { origin, code }) as { proof?: string; error?: string };
     if (!offer && !admission?.proof) throw new Error(admission?.error ?? "Launch Chrome with the Ponderosa local browser launcher.");
-    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, submissionClick: true, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error("Pairing failed. Open Locally again.");
     const paired = await response.json() as { token: string; connection: { id: string } };
     if (!/^[A-Za-z0-9_-]{43}$/.test(paired.token ?? "") || !/^[a-f0-9-]{36}$/i.test(paired.connection?.id ?? "")) {

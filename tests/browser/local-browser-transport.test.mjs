@@ -441,3 +441,92 @@ test('Branches can consent to one expected tab without a desktop device key', as
     assert.equal((await f.api('POST','/api/local-browser/claim', claim, { origin })).status, 401);
   } finally { await f.dispose(); }
 });
+
+test('local submission consumes the attempt before transport and keeps click evidence separate from inspection', { timeout: 30000 }, async () => {
+  const { fixture } = await import('../shared/fixture.mjs');
+  const { AgentStore } = await import('../../packages/agents/dist/index.js');
+  const { randomUUID } = await import('node:crypto');
+  const origin = 'https://ponderosa.example';
+  const key = 'PONDEROSA_LOCAL_BROWSER_SINGLE_TAB', originKey = 'PONDEROSA_LOCAL_BROWSER_ORIGIN';
+  const previous = [process.env[key], process.env[originKey]];
+  let f, store;
+  try {
+    process.env[key] = '1';
+    process.env[originKey] = origin;
+    f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
+  } finally {
+    for (const [i, name] of [key, originKey].entries()) {
+      if (previous[i] === undefined) delete process.env[name]; else process.env[name] = previous[i];
+    }
+  }
+  let client;
+  try {
+    const chat = await f.createChat('Local submission fixture');
+    const agent = await f.createIdleAgent(chat, 'Application fixture agent');
+    const root = `/api/projects/chat-browser:v1:${chat.id}`;
+    const url = 'https://fixture.invalid/application';
+    const offer = f.ok(await f.api('POST', root + '/local-browser/pair', { tabUrl: url }));
+    const headers = { origin: 'chrome-extension://' + 'a'.repeat(32) };
+    const grant = f.ok(await f.api('POST', '/api/local-browser/claim', {
+      protocolVersion: 5, paused: false, singleTab: true, submissionClick: true, url, title: 'Fixture', code: offer.code,
+    }, headers));
+    headers['x-ponderosa-local-browser-token'] = grant.token;
+    const path = '/api/local-browser/connections/' + grant.connection.id;
+    const pageId = '5';
+    let acknowledged = true, dispatched = 0, pageUrl = url;
+    const actions = attemptId => store.readEvents(agent.id).map(row => row.event)
+      .filter(event => event.type === 'browser_action' && event.attemptId === attemptId);
+    const first = randomUUID(), second = randomUUID();
+    client = (async () => {
+      for (;;) {
+        const poll = await f.api('POST', path + '/poll', {}, headers);
+        if (poll.status === 401) break;
+        const command = f.ok(poll);
+        if (!command) continue;
+        let value;
+        if (command.action === 'pages') value = { activePageId: pageId, pages: [{ pageId, url: pageUrl, title: 'Fixture' }] };
+        else if (command.action === 'info') value = { url: pageUrl, title: 'Fixture', width: 1280, height: 720 };
+        else if (command.action === 'inspect') value = 'Synthetic confirmation';
+        else {
+          assert.equal(command.action, 'submissionClick');
+          assert.deepEqual(command.args, { selector: '#submit', pageId });
+          assert.deepEqual(actions(acknowledged ? first : second).map(e => e.action), ['submission_dispatch']);
+          dispatched++;
+          value = acknowledged;
+          pageUrl = 'https://fixture.invalid/confirmation';
+        }
+        f.ok(await f.api('POST', path + '/result', { id: command.id, value, failed: false }, headers));
+      }
+    })();
+    // Failures in the client are asserted at cleanup without an unhandled rejection.
+    void client.catch(() => {});
+    f.ok(await f.api('POST', root + '/local-browser/' + grant.connection.id + '/connect', {}));
+    const session = f.ok(await f.api('GET', root + '/browser'));
+    assert.equal(session.capabilities.submissionClick, true);
+    const provider = await f.hold(agent.id);
+    const controlled = f.ok(await f.api('PUT', root + '/browser/control', {
+      owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch,
+    }));
+    const click = (attempt_id, page_id = pageId) => f.tool(provider, 'ponderosa_browser_act', {
+      action: 'click', selector: '#submit', page_id, consequence: 'submission', attempt_id,
+    });
+    assert.equal((await click(first, '6')).status, 409);
+    assert.equal(actions(first).length, 0);
+    f.ok(await click(first));
+    assert.deepEqual(actions(first).map(e => [e.action, e.sessionId, e.executionId, e.pageId]), [
+      ['submission_dispatch', session.id, controlled.controllerRunId, pageId],
+      ['click', session.id, controlled.controllerRunId, pageId],
+    ]);
+    assert.match(JSON.stringify(f.ok(await f.tool(provider, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
+    assert.equal((await click(first)).status, 409);
+    acknowledged = false;
+    assert.equal((await click(second)).status, 409);
+    assert.deepEqual(actions(second).map(e => e.action), ['submission_dispatch']);
+    assert.equal((await click(second)).status, 409);
+    assert.equal(dispatched, 2);
+    f.ok(await f.api('POST', path + '/detached', {}, headers));
+  } finally {
+    await f.dispose();
+    await client;
+  }
+});

@@ -9,7 +9,7 @@ const connectionIdleMs = 60_000;
 const commandLifetimeMs = 15_000;
 
 type Pending = { command: LocalBrowserCommand; delivered: boolean; resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
-type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; authenticated?: boolean; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean };
+type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; authenticated?: boolean; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean; submissionClick?: boolean };
 
 /** Ephemeral capabilities deliberately die on restart; no browser credentials are stored. */
 export class LocalBrowserHub {
@@ -30,7 +30,7 @@ export class LocalBrowserHub {
     const query = new URLSearchParams({ origin: desktopOrigin!, chat: projectId, code, expiresAt });
     return { code, expiresAt, launchId, launchUrl: `ponderosa-local://pair?${query}` };
   }
-  claim(code: string, info: { url: string; title: string; paused?: boolean }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string, singleTab = false): { token: string; connection: LocalBrowserConnectionDto } {
+  claim(code: string, info: { url: string; title: string; paused?: boolean }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string, singleTab = false, submissionClick = false): { token: string; connection: LocalBrowserConnectionDto } {
     const key = hash(code), pairing = this.codes.get(key);
     if (!pairing || pairing.expires < Date.now() || !projectAvailable(pairing.projectId)) throw new BrowserSessionError("Pairing code is invalid or expired.", 401);
     if (singleTab !== Boolean(pairing.tabUrl) || (pairing.tabUrl ? info.url !== pairing.tabUrl || desktopChat !== undefined :
@@ -46,7 +46,7 @@ export class LocalBrowserHub {
     const token = randomBytes(32).toString("base64url"), id = randomUUID();
     const safe = redactPageInfo(info);
     const dto = { id, projectId: pairing.projectId, url: safe.url, title: safe.title, connected: true, claimed: false, paused: info.paused === true, ...(pairing.launchId ? { launchId: pairing.launchId } : {}) };
-    this.connections.set(id, { dto, epoch: 0, tokenHash: hash(token), lastPollAt: Date.now(), deliveredUntil: 0, tabOnly: singleTab, viewport: { width: 1280, height: 720 } });
+    this.connections.set(id, { dto, epoch: 0, tokenHash: hash(token), lastPollAt: Date.now(), deliveredUntil: 0, tabOnly: singleTab, submissionClick, viewport: { width: 1280, height: 720 } });
     return { token, connection: { ...dto } };
   }
   list(projectId: string): LocalBrowserConnectionDto[] {
@@ -114,7 +114,7 @@ export class LocalBrowserHub {
       pending.reject(new BrowserSessionError("This action is unavailable with local page controls. Continue with supported preparation or use the tab manually.", 409));
       return;
     }
-    if (failed && reinspect && connection.tabOnly && ["inspect", "click", "fill", "key", "type"].includes(pending.command.action)) {
+    if (failed && reinspect && connection.tabOnly && ["inspect", "click", "submissionClick", "fill", "key", "type"].includes(pending.command.action)) {
       pending.reject(new BrowserSessionError("The page or control changed. Inspect the approved tab again.", 409));
       return;
     }
@@ -224,6 +224,14 @@ export class LocalBrowserHub {
           if (typeof value !== "string" || value.length > 32_000) throw new BrowserSessionError("Invalid local browser observation.");
           return value;
         },
+        ...(connection.submissionClick ? { submissionClick: async (selector: string, pageId: string) => {
+          if (pageId !== activePageId) throw new BrowserSessionError("Inspect the active application tab before submitting.", 409);
+          const before = await info(pageId);
+          const receipt = await this.call(connection, "submissionClick", { selector, pageId });
+          if (receipt !== true) throw new BrowserSessionError("Local browser did not acknowledge the click. Inspect the result without clicking again.", 409);
+          // Confirmation observation is independent of the click receipt. The click may navigate.
+          return before;
+        } } : {}),
         click: selector => action("click", { selector }), fill: (selector, text) => action("fill", { selector, text }),
         key: key => action("key", { key }), pointer: (x, y) => action("pointer", { x, y }),
         type: text => action("type", { text }), scroll: (deltaX, deltaY) => action("scroll", { deltaX, deltaY }),

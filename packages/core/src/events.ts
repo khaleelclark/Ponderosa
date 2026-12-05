@@ -31,7 +31,7 @@ export type BrowserSessionStatus = "opening" | "ready" | "closed" | "failed";
 export type BrowserActionKind =
   | "navigate" | "click" | "type" | "key" | "scroll" | "inspect" | "control"
   | "page_open" | "page_activate" | "page_close" | "page_limit"
-  | "upload" | "upload_cancel";
+  | "upload" | "upload_cancel" | "submission_dispatch";
 export type ProviderErrorCode =
   | "client_upgrade_required"
   | "invalid_request"
@@ -143,6 +143,8 @@ export type AgentEvent =
       consequence?: "submission" | "purchase" | "message" | "account_change" | "other";
       /** Caller-generated retry identity; repeated attempts stay distinguishable. */
       attemptId?: string;
+      /** Local submission tab, bound to the session above. */
+      pageId?: string;
     }
   | {
       type: "browser_console";

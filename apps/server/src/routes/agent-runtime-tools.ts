@@ -903,6 +903,9 @@ export function registerAgentRuntimeToolRoutes(
         }
         case "act": {
           const session = await sessionManager.act(scope, request.body);
+          if (session.location === "local" && request.body.consequence === "submission") {
+            return { session, note: "Click acknowledged. Inspect the resulting page separately. Do not repeat the click." };
+          }
           return { session, snapshot: await sessionManager.inspect(scope) };
         }
         case "console":

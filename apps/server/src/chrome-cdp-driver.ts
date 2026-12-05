@@ -166,6 +166,7 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   navigate(url: string): Promise<BrowserPageInfo>;
   inspect(selector?: string): Promise<string>;
   click(selector: string): Promise<BrowserPageInfo>;
+  submissionClick?(selector: string, pageId: string): Promise<BrowserPageInfo>;
   fill(selector: string, text: string): Promise<BrowserPageInfo>;
   key(key: string): Promise<BrowserPageInfo>;
   pointer(x: number, y: number): Promise<BrowserPageInfo>;

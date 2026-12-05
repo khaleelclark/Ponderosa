@@ -192,13 +192,15 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
         size: artifact.size, sha256: artifact.sha256, visibility: "project", pinned: false});
     },
   };
+  const reservingSubmissions = new Set<string>();
   const projectBrowserSessions = new BrowserSessionManager(
     dataDir,
     sharedFactory,
     (scope, event) => {
+      const localSubmission = event.type === "browser_action" && event.consequence === "submission" && event.pageId !== undefined;
       const grant = scope.owner ? projectBrowserGrants.get(browserOwnerId(scope.owner)) : undefined;
       if (!grant || scope.actorAgentId !== grant.agentId || scope.actorRunId !== grant.runId) {
-        if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (localSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
@@ -206,10 +208,33 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       const run = activeRuns.get(grant.agentId);
       if (!run || run.runId !== grant.runId || store.getAgent(grant.agentId)?.conversationId !== run.conversationId ||
           (scope.owner?.kind === "chat" && run.conversationId !== scope.owner.conversationId)) {
-        if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (localSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
+      }
+      if (localSubmission) {
+        const persist = async () => {
+          const stored = await persistRuntimeEvent(grant.agentId, run, { ...event, executionId: grant.runId });
+          if (!stored) throw new BrowserSessionError("Submission lost its Run authority. Inspect the result without clicking again.", 409);
+        };
+        if (event.action !== "submission_dispatch") return persist();
+        const key = JSON.stringify([run.conversationId, event.attemptId]);
+        if (reservingSubmissions.has(key)) throw new BrowserSessionError("Submission attempt is already being dispatched.", 409, "submission_attempt_consumed");
+        reservingSubmissions.add(key);
+        return (async () => {
+          try {
+            const agents = store.listAgents(scope.projectId).filter(agent => agent.conversationId === run.conversationId);
+            if (agents.some(agent => store.readEvents(agent.id).some(({ event: prior }) =>
+              prior.type === "browser_action" && prior.consequence === "submission" &&
+              (prior.action === "submission_dispatch" || prior.action === "click") && prior.attemptId === event.attemptId))) {
+              throw new BrowserSessionError("Submission attempt was already used. Inspect the result without clicking again.", 409, "submission_attempt_consumed");
+            }
+            await persist();
+          } finally {
+            reservingSubmissions.delete(key);
+          }
+        })();
       }
       if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
         return persistRuntimeEvent(

@@ -854,6 +854,8 @@ export interface BrowserCapabilitiesDto {
   retainedAcrossAppRestart?: boolean;
   /** Responsive native window display, independent of the agent connection. */
   nativeDisplay?: boolean;
+  /** The connected local extension acknowledges a single submission click. */
+  submissionClick?: boolean;
 }
 
 export type BrowserProfileMode = "disposable" | "trusted";

@@ -71,7 +71,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(scope.agentId, connectionId));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
     const body = request.body;
     if (body?.protocolVersion !== 5 || typeof body.paused !== "boolean") throw new BrowserSessionError("Use the isolated-profile Ponderosa browser extension.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
@@ -80,7 +80,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
         throw new BrowserSessionError("Single-tab pairing must be approved in the extension.", 403);
       }
       const issued = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused },
-        projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId), undefined, true);
+        projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId), undefined, true, body.submissionClick === true);
       return { token: issued.token, connection: { id: issued.connection.id } };
     }
     const desktopChat = body.desktopChat;
@@ -96,7 +96,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     }
     const issued = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused },
       projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId),
-      typeof desktopChat === "string" ? desktopChat : undefined);
+      typeof desktopChat === "string" ? desktopChat : undefined, false, body.submissionClick === true);
     // The extension uses the opaque grant. The Chat-owned connection list serves metadata.
     return { token: issued.token, connection: { id: issued.connection.id } };
   }));

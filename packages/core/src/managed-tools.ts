@@ -461,7 +461,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_act",
-    description: "Act on an inspected selector (including frames), key, pointer coordinate or scroll. Coordinates require current inspected page_id; omitted scroll axis is zero. Inspect after switching tabs. Fails while the operator controls input. Fill verifies the immediate value, not later site validation; fill text is excluded from activity summaries. Before an action that may submit, purchase, send or change an account, declare consequence and stable attempt_id so retries are distinguishable in the audit.",
+    description: "Act on an inspected selector (including frames), key, pointer coordinate or scroll. Coordinates require current inspected page_id; omitted scroll axis is zero. Inspect after switching tabs. Fails while the operator controls input. Fill verifies the immediate value, not later site validation; fill text is excluded from activity summaries. Before an action that may submit, purchase, send or change an account, declare consequence and stable attempt_id for attribution in the audit. For local submission use one click with the inspected page_id and selector. Inspect the result separately. Never repeat a potentially dispatched submission.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["action"],
       properties: {

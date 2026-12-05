@@ -914,6 +914,7 @@ export class BrowserSessionManager {
         }
         session.driver = createdDriver;
         session.dto.capabilities = { ...session.dto.capabilities, retainedAcrossAppRestart: Boolean(createdDriver.suspend), nativeDisplay: Boolean(createdDriver.resizeDesktop) };
+        if (createdDriver.submissionClick) session.dto.capabilities.submissionClick = true;
         if (url && !nativeManual) await createdDriver.navigate(validateBrowserUrl(url));
         if (this.sessions.get(scope.agentId) !== session || session.driver !== createdDriver || session.dto.status !== "opening") {
           throw new BrowserSessionError("browser session closed while it was opening", 409);
@@ -1825,10 +1826,33 @@ export class BrowserSessionManager {
     if ((input.consequence !== undefined && !consequence) || (input.attempt_id !== undefined && !attemptId) || Boolean(consequence) !== Boolean(attemptId)) {
       throw new BrowserSessionError("consequential browser actions require both a valid consequence and attempt_id");
     }
+    const localSubmission = session.dto.location === "local" && consequence === "submission";
+    const pageId = session.dto.activePageId;
+    if (localSubmission && (action !== "click" || !pageId || input.page_id !== pageId || !session.driver.submissionClick)) {
+      throw new BrowserSessionError("Local submission requires a selector click on the inspected tab and an updated extension.", 409);
+    }
     let work: (driver: BrowserDriver) => Promise<BrowserPageInfo>;
     let summary: string;
     if (action === "click" && typeof input.selector === "string" && input.selector.length > 0 && input.selector.length <= MAX_SELECTOR_TEXT) {
-      work = (driver) => driver.click(input.selector as string);
+      const selector = input.selector;
+      work = localSubmission ? async driver => {
+        const { lifecycleEpoch, dto: { controlEpoch } } = session;
+        const revision = driver.controlRevision?.();
+        if ((await driver.pages()).activePageId !== pageId) throw new BrowserSessionError("Inspect the active application tab before submitting.", 409);
+        await this.emit(scope, {
+          type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
+          actor: "agent", action: "submission_dispatch", summary: `reserved click on ${selector}`,
+          url: session.dto.url, consequence: "submission", attemptId, pageId,
+        });
+        this.syncLocalState(session);
+        this.assertLifecycle(scope, session, driver, lifecycleEpoch);
+        this.assertControl(session, "agent", controlEpoch);
+        if (driver.controlRevision?.() !== revision) throw new BrowserSessionError("Local browser control changed. Inspect the result without clicking again.", 409);
+        try { return await driver.submissionClick!(selector, pageId!); }
+        catch {
+          throw new BrowserSessionError("Local submission click was not acknowledged. Inspect the result without clicking again.", 409, "submission_outcome_unknown");
+        }
+      } : driver => driver.click(selector);
       summary = `clicked ${input.selector}`;
     } else if (action === "fill" && typeof input.selector === "string" && input.selector.length > 0 && input.selector.length <= MAX_SELECTOR_TEXT && typeof input.text === "string") {
       work = (driver) => driver.fill(input.selector as string, input.text as string);
@@ -1874,14 +1898,16 @@ export class BrowserSessionManager {
         throw new BrowserSessionError(`browser ${String(action)} selector ${JSON.stringify(selector)} ${detail}`, status, error.reason);
       }
     };
-    return this.pageAction(scope, session, "agent", undefined, contextualWork, (info) => {
+    return this.pageAction(scope, session, "agent", undefined, contextualWork, async (info) => {
       session.agentActivity = session.driver?.activity?.();
       this.updateInfo(session, info);
-      this.emit(scope, {
+      const audit = this.emit(scope, {
         type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
         actor: "agent", action: action === "fill" ? "type" : action === "pointer" ? "click" : action, summary, url: session.dto.url,
         ...(consequence ? { consequence, attemptId } : {}),
+        ...(localSubmission ? { pageId } : {}),
       });
+      if (localSubmission) await audit;
       return publicDto(session);
     });
   }

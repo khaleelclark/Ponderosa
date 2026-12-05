@@ -58,9 +58,13 @@ globalThis.fixtureResume = () => resume(connection);
   const overlay = new URL(workers.get("Overlay fixture").url()).hostname;
   await browser.route("https://**/*", async route => {
     const url = new URL(route.request().url());
+    if (url.pathname === "/confirmation") {
+      await route.fulfill({ contentType: "text/html", body: "<title>Confirmation</title><p>Application fixture confirmation</p>" });
+      return;
+    }
     const frame = url.pathname.startsWith("/blocked") ? `<iframe src="chrome-extension://${overlay}/frame.html"></iframe>` : "";
     await route.fulfill({ contentType: "text/html", body: `<title>Application fixture</title>${frame}
-      <form onsubmit="document.body.dataset.submitted='yes';return false">
+      <form onsubmit="sessionStorage.setItem('clicks', Number(sessionStorage.getItem('clicks') || 0) + 1);location.href='/confirmation';return false">
       <input id="draft"><select id="options"><option value="1">One</option><option value="2">Two</option></select>
       <input type="checkbox" id="agree"><input type="file" accept="application/pdf" id="resume"><button id="submit">Submit</button></form>` });
   });
@@ -91,7 +95,7 @@ globalThis.fixtureResume = () => resume(connection);
   assert.equal(await approved.locator("#agree").isChecked(), true);
   await assert.rejects(action("click", { selector: "#submit" }), /Use the local tab/);
   await assert.rejects(action("key", { key: "Enter" }), /requires debugger/);
-  assert.equal(await approved.locator("body").getAttribute("data-submitted"), null);
+  assert.equal(await approved.evaluate(() => sessionStorage.getItem("clicks")), null);
   const pdf = Buffer.from("%PDF-1.4\n% synthetic fixture\n%%EOF");
   const upload = { uploadId: "one", name: "resume.pdf", type: "application/pdf", size: pdf.length, base64: pdf.toString("base64"), selector: "#resume" };
   const receipt = await action("upload", upload);
@@ -111,7 +115,24 @@ globalThis.fixtureResume = () => resume(connection);
   await action("fill", { selector: "#draft", text: "new document" });
   assert.equal(await approved.locator("#draft").inputValue(), "new document");
   assert.equal(await unrelated.locator("#draft").inputValue(), "");
-  console.log("Page controls passed with the debugger blocked: existing draft, ordinary form input, PDF digest, pause and resume, cleanup, navigation and tab isolation.");
+  await assert.rejects(action("submissionClick", { selector: "#submit", pageId: String(unrelatedId) }), /Only the approved/);
+  await assert.rejects(action("submissionClick", { selector: "#draft", pageId: String(tab.id) }), /Use the local tab/);
+  for (const path of ["/blocked-next", "/clean"]) {
+    if (path === "/clean") {
+      await sw.evaluate(() => globalThis.fixturePause());
+      await approved.goto(origin + path);
+      assert.equal(await sw.evaluate(({ id, windowId, origin }) => globalThis.fixtureConnect(id, windowId, origin), { ...tab, origin }), false);
+    }
+    await action("upload", { ...upload, uploadId: path === "/clean" ? "two" : "three" });
+    const bytes = await approved.locator("#resume").evaluate(async input => Array.from(new Uint8Array(await input.files[0].arrayBuffer())));
+    assert.deepEqual(Buffer.from(bytes), pdf);
+    assert.equal(await action("submissionClick", { selector: "#submit", pageId: String(tab.id) }), true);
+    await approved.waitForURL(origin + "/confirmation");
+    assert.match(await action("inspect"), /Application fixture confirmation/);
+    assert.equal(await approved.evaluate(() => Number(sessionStorage.getItem("clicks"))), path === "/clean" ? 2 : 1);
+  }
+  assert.equal(await unrelated.evaluate(() => sessionStorage.getItem("clicks")), null);
+  console.log("Page controls passed with the debugger blocked: existing draft, ordinary form input, PDF digest, pause and resume, cleanup, navigation, tab isolation, and single-click confirmation in both modes.");
 } finally {
   await browser?.close();
   await rm(root, { recursive: true, force: true });
