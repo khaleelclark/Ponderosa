@@ -421,7 +421,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_inspect",
-    description: "Inspect the owned browser's current URL, title, and a bounded semantic snapshot of visible controls and text. Optionally request one additional region by a stable selector when the visible snapshot is insufficient.",
+    description: "Inspect the owned browser's current URL, title, and a bounded semantic snapshot of visible controls and text. Optionally request one additional region by a stable selector when the visible snapshot is insufficient. For an ordinary preparation failure, inspect again and use current controls. Prefer the original tab, then select an admitted tab or reopen the authorized destination if needed. Recheck the page before reconstructing missing, unsubmitted fields from the authorized draft. If the grant is gone, request reconnection. Pause for site restrictions or operator control, and reconcile any uncertain irreversible action before another attempt.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: { selector: { type: "string", minLength: 1, maxLength: 500 } },
