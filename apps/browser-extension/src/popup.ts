@@ -5,8 +5,8 @@ const disconnect = document.querySelector<HTMLButtonElement>("#disconnect")!;
 const pause = document.querySelector<HTMLButtonElement>("#pause")!;
 const resume = document.querySelector<HTMLButtonElement>("#resume")!;
 async function refresh() {
-  const result = await chrome.runtime.sendMessage({ action: "status" }) as { connected?: boolean; paused?: boolean; reconnecting?: boolean; revoked?: boolean; site?: string; error?: string };
-  status.textContent = result.error ?? (result.reconnecting ? "Reconnecting to Ponderosa…" : result.connected ? result.paused ? `Paused · paired with ${result.site}` : `Connected to ${result.site}` : "Not connected");
+  const result = await chrome.runtime.sendMessage({ action: "status" }) as { connected?: boolean; paused?: boolean; pageMode?: boolean; reconnecting?: boolean; revoked?: boolean; site?: string; error?: string };
+  status.textContent = result.error ?? (result.reconnecting ? "Reconnecting to Ponderosa…" : result.connected ? result.paused ? `Paused · paired with ${result.site}` : `Connected to ${result.site}${result.pageMode ? " · Page controls" : ""}` : "Not connected");
   connect.disabled = Boolean(result.connected);
   disconnect.hidden = !result.connected;
   disconnect.textContent = result.revoked ? "Retry disconnect" : "Disconnect";

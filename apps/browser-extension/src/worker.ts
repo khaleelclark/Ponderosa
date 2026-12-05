@@ -1,8 +1,8 @@
 import { applicationUrl, serverOrigin, AuthenticationRequired } from "./policy.js";
-import { upload, clearUploads } from "./uploads.js";
+import { upload, clearUploads, managedUpload, attachManagedFile } from "./uploads.js";
 import type { LocalBrowserCommand as Command } from "@ponderosa/core";
 type Connection = { server: string; token: string; id: string; tabId: number; windowId: number; attached: number[]; paused: boolean; epoch: number; revoked?: boolean; tabOrigin?: string };
-type Access = { readonly epoch: number; readonly deadline?: number; tabId: number };
+type Access = { readonly epoch: number; readonly deadline?: number; tabId: number; documentId?: string };
 const connectionKey = chrome.extension?.inIncognitoContext ? "privateConnection" : "connection";
 let connection: Connection | undefined;
 let stopping: Promise<void> | undefined;
@@ -16,13 +16,15 @@ const attaching = new Map<number, Promise<void>>();
 const detaching = new Map<number, Promise<void>>();
 let pausing: Promise<void> | undefined;
 let resuming: Promise<void> | undefined;
+const pageMode = new WeakSet<Connection>();
+const pageActions = new Set<Promise<unknown>>();
 async function pause(current: Connection): Promise<void> {
   if (connection !== current || current.revoked) return;
   if (pausing) return pausing;
   current.paused = true;
   current.epoch++;
   pausing = (async () => {
-    await Promise.allSettled(attaching.values());
+    await Promise.allSettled([...attaching.values(), ...pageActions]);
     await clearAgentCursors(current);
     for (const tabId of [...current.attached]) await detach(current, tabId);
     if (connection !== current || current.revoked) return;
@@ -53,6 +55,8 @@ async function resume(current: Connection): Promise<void> {
 }
 class TemporaryConnectionError extends Error {}
 class BrowserReinspectionRequired extends Error {}
+class DebuggerUnavailable extends Error {}
+class PageModeLimited extends Error {}
 const api = async (current: Connection, path: string, body: unknown = {}) => {
   const response = await fetch(`${current.server}/api/local-browser/${path}`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-Ponderosa-Local-Browser-Token": current.token },
@@ -72,7 +76,7 @@ function stop(): Promise<void> {
   current.revoked = true;
   stopping = (async () => { try {
     if (current) {
-      await Promise.allSettled(attaching.values());
+      await Promise.allSettled([...attaching.values(), ...pageActions]);
       await clearAgentCursors(current);
       const failures: unknown[] = [];
       for (const tabId of [...current.attached]) {
@@ -136,7 +140,13 @@ const cdp = async (current: Connection, access: Access, method: string, params?:
   await scopedTab(current, tabId, access);
   if (!current.attached.includes(tabId)) {
     check(current, access);
-    const pending = chrome.debugger.attach({ tabId }, "1.3").then(() => { current.attached.push(tabId); });
+    const pending = chrome.debugger.attach({ tabId }, "1.3").then(() => { current.attached.push(tabId); }, error => {
+      if (current.tabOrigin && error instanceof Error &&
+          /Cannot access a chrome-extension:\/\/ URL of different extension|Another debugger is already attached/i.test(error.message)) {
+        throw new DebuggerUnavailable(error.message);
+      }
+      throw error;
+    });
     attaching.set(tabId, pending);
     try { await pending; } finally { attaching.delete(tabId); }
     check(current, access);
@@ -169,7 +179,10 @@ async function pages(current: Connection, access: Access): Promise<unknown> {
 }
 
 /** This fixed function, not code supplied by Ponderosa, is evaluated in the tab. */
-function pageOperation(action: string, args: Record<string, unknown>): unknown {
+function pageOperation(action: string, args: Record<string, unknown>, origin?: string, deadline?: number): unknown {
+  if (origin && (location.origin !== origin || (deadline !== undefined && Date.now() >= deadline))) return { blocked: true };
+  if (origin && [...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"],iframe[src*="/recaptcha/"][src*="/bframe"],iframe[src*="hcaptcha.com"][src*="frame=challenge"]')]
+    .some(frame => frame.getClientRects().length && getComputedStyle(frame).visibility === "visible")) return { blocked: true };
   if (action === "clearAgentCursor") {
     document.querySelectorAll("[data-ponderosa-agent-cursor]").forEach(element => element.remove());
     return true;
@@ -208,7 +221,10 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
     markers.forEach(marker => marker.style.display = "none");
     try {
       const root = selector ? document.querySelector(selector) : document.body;
-      if (!root) throw new Error("Element not found");
+      if (!root) {
+        if (origin) return { unavailable: true };
+        throw new Error("Element not found");
+      }
       const controls = [...root.querySelectorAll("input,textarea,select,button,a[href]")].slice(0, 60).map(element => {
         const input = element as HTMLInputElement;
         const label = element.getAttribute("aria-label") ?? element.getAttribute("placeholder") ?? element.textContent ?? "";
@@ -217,6 +233,44 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
       });
       return JSON.stringify({ url: location.origin + location.pathname, title: document.title, viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY }, text: (root instanceof HTMLElement ? root.innerText : root.textContent ?? "").slice(0, 10_000), controls }).slice(0, 30_000);
     } finally { markers.forEach(marker => marker.style.removeProperty("display")); }
+  }
+  if (origin && action === "scroll") {
+    scrollBy(Number(args.deltaX), Number(args.deltaY));
+    return null;
+  }
+  if (origin && (action === "fill" || action === "type" || action === "click")) {
+    const nodes = action === "type" ? [document.activeElement] : selector ? document.querySelectorAll(selector) : [];
+    const element = nodes[0];
+    if (nodes.length !== 1 || !(element instanceof HTMLElement) || !element.getClientRects().length ||
+        element.matches(":disabled,[readonly]") || element.closest("[inert]")) return { unavailable: true };
+    if (action === "click") {
+      if (!(element instanceof HTMLInputElement) || !["checkbox", "radio"].includes(element.type)) return { unavailable: true };
+      // A scripted click is only used for ordinary native choice controls.
+      element.scrollIntoView({ block: "center", inline: "nearest" });
+      const bounds = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      if (hit !== element) return { unavailable: true };
+      element.click();
+    } else {
+      const text = String(args.text);
+      const kind = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement :
+        element instanceof HTMLSelectElement && !element.multiple && action === "fill" ? HTMLSelectElement :
+        element instanceof HTMLInputElement && ["text", "search", "email", "tel", "url", "number", "date"].includes(element.type) ? HTMLInputElement : undefined;
+      if (!kind || (element instanceof HTMLSelectElement && ![...element.options].some(option => option.value === text && !option.matches(":disabled")))) return { unavailable: true };
+      let value = text;
+      if (action === "type" && (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+        if (element.selectionStart === null || element.selectionEnd === null) return { unavailable: true };
+        value = element.value.slice(0, element.selectionStart) + text + element.value.slice(element.selectionEnd);
+        const caret = element.selectionStart + text.length;
+        Object.getOwnPropertyDescriptor(kind.prototype, "value")!.set!.call(element, value);
+        element.setSelectionRange(caret, caret);
+      } else {
+        Object.getOwnPropertyDescriptor(kind.prototype, "value")!.set!.call(element, value);
+      }
+      element.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return null;
   }
   if (action === "point" || action === "focus" || action === "activePoint") {
     const element = action === "activePoint" ? document.activeElement : selector ? document.querySelector(selector) : undefined;
@@ -234,6 +288,35 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
   }
   throw new Error("Unsupported page operation");
 }
+async function trackPageAction<T>(promise: Promise<T>): Promise<T> {
+  pageActions.add(promise);
+  try { return await promise; } finally { pageActions.delete(promise); }
+}
+async function runInPage<T extends unknown[], R>(current: Connection, access: Access, func: (...args: T) => R, args: T) {
+  await scopedTab(current, access.tabId, access);
+  check(current, access);
+  const target = access.documentId ? { tabId: access.tabId, documentIds: [access.documentId] }
+    : { tabId: access.tabId, frameIds: [0] };
+  const [frame] = await trackPageAction(chrome.scripting.executeScript({ target, world: "ISOLATED", func, args }))
+    .catch(error => {
+      if (target.documentIds && error instanceof Error && /No document|No frame/i.test(error.message)) {
+        throw new PageModeLimited("The document changed. Inspect the approved tab again.");
+      }
+      throw error;
+    });
+  check(current, access);
+  if (!frame?.documentId || frame.result === undefined) throw new BrowserReinspectionRequired("The page changed.");
+  access.documentId = frame.documentId;
+  return frame.result;
+}
+async function pageEvaluate(current: Connection, access: Access, action: string, args: Record<string, unknown> = {}) {
+  const result = await runInPage(current, access, pageOperation, [action, args, current.tabOrigin!, access.deadline ?? Number.MAX_SAFE_INTEGER]);
+  if (result && typeof result === "object") {
+    if ("blocked" in result && result.blocked === true) throw new AuthenticationRequired("Finish sign-in or verification in the application tab.");
+    if ("unavailable" in result) throw new PageModeLimited("Use the local tab for that control.");
+  }
+  return result;
+}
 async function evaluate(current: Connection, access: Access, action: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const value = await cdp(current, access, "Runtime.evaluate", { expression: `(${pageOperation.toString()})(${JSON.stringify(action)},${JSON.stringify(args)})`, returnByValue: true });
   if (value.exceptionDetails) {
@@ -249,8 +332,21 @@ async function evaluate(current: Connection, access: Access, action: string, arg
 async function guard(current: Connection, access: Access): Promise<void> {
   if (connection !== current || current.revoked) throw new Error("Disconnected");
   await scopedTab(current, access.tabId, access);
-  const result = await evaluate(current, access, "guard") as { blocked?: boolean } | undefined;
-  if (!result || result.blocked) throw new AuthenticationRequired("Sign-in requires manual control. Browser access is paused.");
+  let result: unknown;
+  if (!pageMode.has(current)) {
+    try { result = await evaluate(current, access, "guard"); }
+    catch (error) { if (!(error instanceof DebuggerUnavailable)) throw error; pageMode.add(current); }
+  }
+  if (pageMode.has(current)) {
+    try { result = await pageEvaluate(current, access, "guard"); }
+    catch (error) {
+      if (error instanceof Error && /Cannot access contents|Missing host permission|permission to access/i.test(error.message)) {
+        throw new AuthenticationRequired("Open the Ponderosa toolbar popup on the approved application tab and resume there.");
+      }
+      throw error;
+    }
+  }
+  if (!result) throw new AuthenticationRequired("Sign-in requires manual control. Browser access is paused.");
 }
 async function showAgentCursor(current: Connection, access: Access, x: number, y: number): Promise<void> {
   // A cosmetic marker must not turn a valid Agent action into a failed tool.
@@ -307,6 +403,37 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     access.tabId = tabId;
   }
   await guard(current, access);
+  if (pageMode.has(current)) {
+    const origin = current.tabOrigin!;
+    if (["info", "inspect"].includes(command.action)) return pageEvaluate(current, access, command.action, args);
+    if (command.action === "navigate" || (command.action === "key" && args.key === "BrowserRefresh")) {
+      if (command.action === "navigate" && (typeof args.url !== "string" || URL.parse(args.url)?.origin !== origin || !allowed(args.url))) {
+        throw new PageModeLimited("Only approved application pages can be opened.");
+      }
+      await scopedTab(current, access.tabId, access);
+      check(current, access);
+      await trackPageAction<unknown>(command.action === "navigate"
+        ? chrome.tabs.update(access.tabId, { url: args.url as string })
+        : chrome.tabs.reload(access.tabId));
+      return null;
+    }
+    if (["fill", "type", "click", "scroll"].includes(command.action)) {
+      if ((command.action === "fill" || command.action === "type") && (typeof args.text !== "string" || args.text.length > 32_000)) throw new PageModeLimited("Invalid text.");
+      if (command.action === "scroll" && ![args.deltaX, args.deltaY].every(value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 4000)) throw new PageModeLimited("Invalid scroll.");
+      return pageEvaluate(current, access, command.action, args);
+    }
+    if (command.action === "upload" || command.action === "clearUploads") {
+      const input = command.action === "upload" ? managedUpload(args) : null;
+      const result = await runInPage(current, access, attachManagedFile, [
+        input?.selector ?? null, input?.name ?? "", input?.type ?? "", input?.size ?? 0, input?.base64 ?? "",
+        { origin, deadline: access.deadline!, uploadId: input?.uploadId ?? String(args.uploadId ?? ""), clear: !input },
+      ]);
+      if (result && "blocked" in result) throw new AuthenticationRequired("Finish sign-in or verification in the application tab.");
+      if (result && "unavailable" in result) throw new PageModeLimited("Choose one standard file input or attach the file manually.");
+      return input ? { ...(await pageEvaluate(current, access, "info") as object), pageId: String(access.tabId), input: result } : null;
+    }
+    throw new PageModeLimited("This action requires debugger access. Use the local tab for this step.");
+  }
   if (command.action === "upload") {
     const pageId = String(access.tabId);
     const input = await upload((method, params) => cdp(current, access, method, params), pageId, args);
@@ -413,7 +540,11 @@ async function loop(current: Connection): Promise<void> {
       }
       catch (error) {
         if (error instanceof AuthenticationRequired || current.paused) { if (!current.paused) await pause(current); }
-        else { failed = true; reinspect = error instanceof BrowserReinspectionRequired; }
+        else {
+          failed = true;
+          reinspect = error instanceof BrowserReinspectionRequired || error instanceof PageModeLimited;
+          if (error instanceof PageModeLimited) value = { pageModeLimited: true };
+        }
       }
       finally { clearTimeout(expiry); }
       if (connection !== current || current.revoked) break;
@@ -559,7 +690,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (resuming) await resuming;
         else { resuming = resume(connection); try { await resuming; } finally { resuming = undefined; } }
       }
-      respond({ connected: Boolean(connection), paused: connection?.paused, reconnecting, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? connection.tabOrigin ? new URL(connection.tabOrigin).hostname : `window ${connection.windowId}` : undefined });
+      respond({ connected: Boolean(connection), paused: connection?.paused, pageMode: Boolean(connection && pageMode.has(connection)), reconnecting, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? connection.tabOrigin ? new URL(connection.tabOrigin).hostname : `window ${connection.windowId}` : undefined });
     } catch (error) { respond({ error: error instanceof Error ? error.message : "Connection failed" }); }
   })();
   return true;

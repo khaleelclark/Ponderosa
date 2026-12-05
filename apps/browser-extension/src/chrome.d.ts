@@ -7,11 +7,18 @@ declare const chrome: {
     sendCommand(target: { tabId: number }, method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
     onDetach: { addListener(callback: (target: { tabId?: number }) => void): void };
   };
+  scripting: {
+    executeScript<T extends unknown[], R>(injection: {
+      target: { tabId: number; frameIds: number[] } | { tabId: number; documentIds: string[] };
+      func: (...args: T) => R; args: T; world: "ISOLATED";
+    }): Promise<{ documentId: string; result?: R }[]>;
+  };
   tabs: {
+    reload(id: number): Promise<void>;
     get(id: number): Promise<ChromeTab>;
     query(query: { active?: boolean; currentWindow?: boolean; windowId?: number }): Promise<ChromeTab[]>;
     create(options: { windowId: number; url: string; active: boolean }): Promise<ChromeTab>;
-    update(id: number, options: { active: boolean; url?: string }): Promise<ChromeTab>;
+    update(id: number, options: { active?: boolean; url?: string }): Promise<ChromeTab>;
     remove(id: number): Promise<void>;
     onDetached: { addListener(callback: (id: number, info: { oldWindowId: number }) => void): void };
     onUpdated: { addListener(callback: (id: number, changes: { url?: string }) => void): void };

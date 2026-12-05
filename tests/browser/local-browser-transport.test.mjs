@@ -182,6 +182,16 @@ test('a known stale control keeps single-tab preparation connected', async () =>
   assert.notEqual(fresh.id, command.id);
   hub.result(connection.id, token, fresh.id, 'changed form', false);
   assert.equal(await next, 'changed form');
+  const pointer = driver.pointer(10, 10);
+  const unsupported = assert.rejects(pointer, /unavailable with local page controls/);
+  const unavailable = await hub.poll(connection.id, token);
+  assert.equal(unavailable.action, 'pointer');
+  hub.result(connection.id, token, unavailable.id, { pageModeLimited: true }, true, true);
+  await unsupported;
+  const continued = driver.inspect();
+  const accepted = await hub.poll(connection.id, token);
+  hub.result(connection.id, token, accepted.id, 'still connected', false);
+  assert.equal(await continued, 'still connected');
 });
 
 test('local resume refuses to give control to another tab when the original closed', async () => {

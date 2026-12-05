@@ -109,6 +109,11 @@ export class LocalBrowserHub {
     if (!pending || pending.command.id !== commandId || !pending.delivered) throw new BrowserSessionError("Stale browser result rejected.", 409);
     clearTimeout(pending.timer); connection.pending = undefined;
     connection.deliveredUntil = 0;
+    if (failed && reinspect && connection.tabOnly && value && typeof value === "object" &&
+        "pageModeLimited" in value && value.pageModeLimited === true) {
+      pending.reject(new BrowserSessionError("This action is unavailable with local page controls. Continue with supported preparation or use the tab manually.", 409));
+      return;
+    }
     if (failed && reinspect && connection.tabOnly && ["inspect", "click", "fill", "key", "type"].includes(pending.command.action)) {
       pending.reject(new BrowserSessionError("The page or control changed. Inspect the approved tab again.", 409));
       return;
