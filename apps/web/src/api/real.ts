@@ -1334,6 +1334,9 @@ export const realApi = {
     const base = agentId && runId ? browserPath(projectId, agentId, runId) : `/api/projects/${encodeURIComponent(projectId)}/browser`;
     return requestJson(`${base}/pages`, { method: "POST", body: JSON.stringify({ expectedControlEpoch }) });
   },
+  getLocalBrowserPairing(projectId: string): Promise<{ enabled: boolean; desktop?: "macos" }> {
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`);
+  },
   pairLocalBrowser(projectId: string): Promise<LocalBrowserPairingDto> {
     return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST" });
   },

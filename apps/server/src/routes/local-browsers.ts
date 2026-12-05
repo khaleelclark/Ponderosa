@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { LocalBrowserHub } from "../local-browser-hub.js";
 import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "../browser-session-manager.js";
@@ -10,8 +11,17 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
   projectBrowserScope(projectId: string): BrowserScope;
   projectExists(projectId: string): boolean;
   projectDeletionInProgress(projectId: string): boolean;
+  deleteProjectBrowserGrant(projectId: string): void;
 }): void {
   const hub = context.localBrowserHub ?? new LocalBrowserHub();
+  const origin = process.env.PONDEROSA_LOCAL_BROWSER_ORIGIN;
+  const desktop = process.env.PONDEROSA_LOCAL_BROWSER_MACOS === "1";
+  const encodedKey = process.env.PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY;
+  if (Boolean(encodedKey) !== Boolean(origin)) throw new Error("Configure both local browser pairing settings, or leave both unset.");
+  const key = encodedKey && origin ? createPublicKey({ key: Buffer.from(encodedKey, "base64url"), format: "der", type: "spki" }) : undefined;
+  if (key && (key.asymmetricKeyType !== "ed25519" || !origin?.startsWith("https://") || new URL(origin).origin !== origin)) {
+    throw new Error("Local browser pairing requires an Ed25519 public key and an exact HTTPS origin.");
+  }
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.url.includes("/local-browser")) reply.header("Cache-Control", "private, no-store");
     return payload;
@@ -24,36 +34,62 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     try { return await work(); }
     catch (error) { if (error instanceof BrowserSessionError) return reply.code(error.statusCode).send({ error: error.message }); throw error; }
   };
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
+    check(request.params.projectId);
+    return { enabled: Boolean(key && context.projectBrowserScope(request.params.projectId).owner?.kind === "chat"), ...(desktop ? { desktop: "macos" } : {}) };
+  }));
   app.post<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
     check(request.params.projectId);
-    // Window pairing cannot attest cookie/profile isolation. Keep exact old
-    // transport/cleanup capabilities, but do not issue a new cross-Chat path.
+    const scope = key ? context.projectBrowserScope(request.params.projectId) : undefined;
+    if (scope?.owner?.kind === "chat") return hub.pairing(scope.agentId, desktop ? origin : undefined);
     return reply.code(409).send({ code: "browser_profile_isolation_required", error: "Local window pairing cannot verify a separate sign-in profile for this Chat. Use its hosted browser, or the explicitly shared saved browser." });
   }));
   app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser", (request, reply) => safe(reply, () => {
-    check(request.params.projectId); return hub.list(request.params.projectId);
+    check(request.params.projectId); return hub.list(context.projectBrowserScope(request.params.projectId).agentId);
   }));
-  app.post<{ Params: { projectId: string; id: string } }>("/api/projects/:projectId/local-browser/:id/connect", (request, reply) => safe(reply, async () => {
-    const { projectId, id } = request.params;
+  app.post<{ Params: { projectId: string; connectionId: string } }>("/api/projects/:projectId/local-browser/:connectionId/connect", (request, reply) => safe(reply, async () => {
+    const { projectId, connectionId } = request.params;
     check(projectId);
     const scope = context.projectBrowserScope(projectId);
     const existing = context.projectBrowserSessions.get(scope.agentId);
     if (existing && existing.status !== "closed" && existing.status !== "failed") throw new BrowserSessionError("End the current browser session before switching to the connected tab.", 409);
-    await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(projectId, id));
+    await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(scope.agentId, connectionId));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
     const body = request.body;
-    if (body?.protocolVersion !== 4 || typeof body.paused !== "boolean") throw new BrowserSessionError("Update the Ponderosa extension to version 0.4.0 for managed file uploads.", 409);
+    if (body?.protocolVersion !== 5 || typeof body.paused !== "boolean") throw new BrowserSessionError("Use the isolated-profile Ponderosa browser extension.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
-    return hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused });
+    const desktopChat = body.desktopChat;
+    if (desktop !== (typeof desktopChat === "string") || (typeof desktopChat === "string" && desktopChat.length > 160)) {
+      throw new BrowserSessionError("Pairing requires the configured desktop helper.", 403);
+    }
+    const proofPacket = desktop
+      ? ["ponderosa-local-browser-desktop-v1", origin, desktopChat, body.code]
+      : ["ponderosa-local-browser-v1", origin, body.code];
+    if (!key || !/^[A-Za-z0-9_-]{32}$/.test(body.code) || typeof body.proof !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(body.proof) ||
+        !verify(null, Buffer.from(JSON.stringify(proofPacket)), key, Buffer.from(body.proof, "base64url"))) {
+      throw new BrowserSessionError("Could not verify an isolated Chrome launch.", 403);
+    }
+    const issued = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused },
+      projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId),
+      typeof desktopChat === "string" ? desktopChat : undefined);
+    // The extension uses the opaque grant. The Chat-owned connection list serves metadata.
+    return { token: issued.token, connection: { id: issued.connection.id } };
   }));
   app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
     if (typeof request.body?.paused !== "boolean" || typeof request.body.epoch !== "number") throw new BrowserSessionError("Invalid browser state.");
-    hub.state(request.params.id, token(request.headers.authorization), request.body.paused, request.body.epoch);
+    const owner = hub.state(request.params.id, token(request.headers.authorization), request.body.paused, request.body.epoch);
+    context.deleteProjectBrowserGrant(owner);
     return { ok: true };
   }));
-  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, () => hub.poll(request.params.id, token(request.headers.authorization))));
+  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, async () => {
+    const abort = new AbortController();
+    const closed = () => abort.abort();
+    reply.raw.once("close", closed);
+    try { return await hub.poll(request.params.id, token(request.headers.authorization), abort.signal); }
+    finally { reply.raw.removeListener("close", closed); }
+  }));
   app.post<{ Params: { id: string }; Body: { id?: unknown; value?: unknown; failed?: unknown } }>("/api/local-browser/connections/:id/result", { bodyLimit: 24 * 1024 * 1024 }, (request, reply) => safe(reply, () => {
     if (typeof request.body?.id !== "string" || typeof request.body.failed !== "boolean") throw new BrowserSessionError("Invalid browser result.");
     hub.result(request.params.id, token(request.headers.authorization), request.body.id, request.body.value, request.body.failed);
