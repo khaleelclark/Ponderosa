@@ -4,11 +4,11 @@ const status = document.querySelector<HTMLElement>("#connection-status")!;
 const approve = document.querySelector<HTMLButtonElement>("#approve-connection")!;
 
 async function setup(): Promise<void> {
-  if (!chrome.extension.inIncognitoContext) throw new Error("Open this Chat from Ponderosa in its private Chrome window.");
-  const result = await chrome.runtime.sendMessage({ action: "desktop-status" }) as { origin?: string; id?: string; error?: string };
-  if (!result.origin || !result.id) throw new Error(result.error ?? "Open Locally again from the Chat.");
+  const isolated = chrome.extension.inIncognitoContext;
+  const result = await chrome.runtime.sendMessage({ action: isolated ? "desktop-status" : "tab-status" }) as { origin?: string; id?: string; url?: string; error?: string };
+  if (!result.origin || (isolated ? !result.id : !result.url)) throw new Error(result.error ?? "Open Locally again from the Chat.");
   const origin = serverOrigin(result.origin);
-  status.textContent = `Connect to ${origin}`;
+  status.textContent = isolated ? `Connect to ${origin}` : `Share only this tab with Ponderosa for ${new URL(result.url!).hostname}. Resume access in the extension after the page opens.`;
   approve.disabled = false;
   approve.addEventListener("click", async () => {
     approve.disabled = true;
@@ -16,7 +16,7 @@ async function setup(): Promise<void> {
       if (!await chrome.permissions.request({ origins: [`https://${new URL(origin).hostname}/*`] })) {
         throw new Error("Permission to connect to Ponderosa was declined.");
       }
-      const paired = await chrome.runtime.sendMessage({ action: "desktop-connect", id: result.id }) as { connected?: boolean; error?: string };
+      const paired = await chrome.runtime.sendMessage({ action: isolated ? "desktop-connect" : "tab-connect", id: result.id }) as { connected?: boolean; error?: string };
       if (!paired.connected) throw new Error(paired.error ?? "The helper could not connect.");
       status.textContent = "Connected. Return to Ponderosa to grant Agent access.";
     } catch (error) {

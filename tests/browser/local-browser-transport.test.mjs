@@ -29,8 +29,8 @@ test('checks 99, 102: local pause rejects an interrupted command and resume cann
   const info = await hub.poll(id, token); assert.equal(info.action, 'info');
   hub.result(id, token, info.id, { url: 'https://fixture.invalid/second', title: 'Second', width: 1280, height: 720 }, false);
   await next;
-  const closing = driver.close(), disconnect = await hub.poll(id, token);
-  assert.equal(disconnect.action, 'disconnect'); hub.result(id, token, disconnect.id, null, false); await closing;
+  await driver.close();
+  await assert.rejects(hub.poll(id, token), error => error.statusCode === 401);
 });
 
 test('a severed poll releases its slot and cannot receive or replay a command', async () => {
@@ -40,16 +40,46 @@ test('a severed poll releases its slot and cannot receive or replay a command', 
   const abort = new AbortController();
   const lostPoll = hub.poll(connection.id, token, abort.signal);
   abort.abort();
-  const closing = driver.close();
+  await driver.close();
   assert.equal(await lostPoll, null);
-  const command = await hub.poll(connection.id, token);
-  assert.equal(command.action, 'disconnect');
-  const laterAbort = new AbortController();
-  const laterPoll = hub.poll(connection.id, token, laterAbort.signal);
-  laterAbort.abort();
-  assert.equal(await laterPoll, null);
-  hub.detached(connection.id, token);
+  await assert.rejects(hub.poll(connection.id, token), error => error.statusCode === 401);
+});
+
+test('retirement revokes a delivered command immediately and waits only for its original deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const hub = new LocalBrowserHub();
+  const url = 'https://fixture.invalid';
+  const { connection: { id }, token } = hub.claim(hub.pairing('chat').code, { url, title: 'Fixture' });
+  const active = hub.claim(hub.pairing('other').code, { url, title: 'Unrelated' });
+  const driver = await hub.factory('chat', id)('session', () => {}, () => {});
+  const commandResult = assert.rejects(driver.navigate(url), /may have taken effect/);
+  const command = await hub.poll(id, token);
+  let closed = false;
+  const closing = driver.close().then(() => { closed = true; });
+  await commandResult;
+  await assert.rejects(hub.poll(id, token), error => error.statusCode === 401);
+  assert.throws(() => hub.result(id, token, command.id, {}, false), error => error.statusCode === 401);
+  assert.equal(hub.list('other')[0].id, active.connection.id);
+  t.mock.timers.tick(command.expiresAt - Date.now() - 1);
+  await Promise.resolve();
+  assert.equal(closed, false);
+  t.mock.timers.tick(1);
   await closing;
+});
+
+test('abandoned unclaimed tokens expire without affecting a live poll', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const hub = new LocalBrowserHub();
+  const page = { url: 'https://fixture.invalid', title: 'Fixture', paused: true };
+  const stale = hub.claim(hub.pairing('stale').code, page);
+  const live = hub.claim(hub.pairing('live').code, page);
+  t.mock.timers.tick(59_000);
+  const polling = hub.poll(live.connection.id, live.token);
+  t.mock.timers.tick(8_000);
+  assert.equal(await polling, null);
+  assert.deepEqual(hub.list('stale'), []);
+  await assert.rejects(hub.poll(stale.connection.id, stale.token), error => error.statusCode === 401);
+  assert.equal(hub.list('live')[0].id, live.connection.id);
 });
 
 // Execute the real extension worker/popup with controlled Chrome await points;
@@ -112,6 +142,44 @@ for (const [action, hold] of [['navigate', 'get'], ['newPage', 'query'], ['activ
     await f.stop();
   });
 }
+test('a shared tab ignores other tabs and permits same-site preparation after navigation', async () => {
+  const f = workerFixture(); await f.initialized;
+  f.connection.tabOrigin = 'https://fixture.invalid';
+  const pages = await f.execute(f.connection, f.command('pages'));
+  assert.deepEqual(Array.from(pages.pages, page => page.pageId), ['1']);
+  await assert.rejects(f.execute(f.connection, f.command('inspect', { pageId: '2' })), /Only the approved/);
+  await assert.rejects(f.execute(f.connection, f.command('newPage')), /Only the approved/);
+  await assert.rejects(f.execute(f.connection, f.command('navigate', { url: 'https://different.invalid/' })), /Only approved/);
+  assert.ok(f.calls.every(([method, tab]) => method === "Runtime.evaluate" && tab === 1));
+  await f.execute(f.connection, f.command('navigate', { url: 'https://fixture.invalid/next' }));
+  assert.ok(f.calls.some(([method, tab]) => method === 'Page.navigate' && tab === 1));
+  assert.equal(f.connection.epoch, 1);
+  f.listeners.updated(2, { url: 'https://unrelated.invalid' });
+  assert.equal(f.connection.paused, false);
+  f.listeners.updated(1, { url: 'https://unrelated.invalid' });
+  assert.equal(f.connection.paused, true);
+});
+
+test('a known stale control keeps single-tab preparation connected', async () => {
+  const hub = new LocalBrowserHub();
+  const url = 'https://fixture.invalid/apply';
+  const ticket = hub.pairing('chat', undefined, url);
+  assert.throws(() => hub.claim(ticket.code, { url, title: 'Wrong mode' }), error => error.statusCode === 403);
+  assert.throws(() => hub.claim(ticket.code, { url: 'https://other.invalid/', title: 'Wrong origin' }, undefined, undefined, true), error => error.statusCode === 403);
+  const { connection, token } = hub.claim(ticket.code, { url, title: 'Fixture' }, undefined, undefined, true);
+  const driver = await hub.factory('chat', connection.id)('session', () => {}, () => {});
+  const requested = driver.inspect();
+  const failure = assert.rejects(requested, /Inspect the approved tab/);
+  const command = await hub.poll(connection.id, token);
+  hub.result(connection.id, token, command.id, null, true, true);
+  await failure;
+  const next = driver.inspect();
+  const fresh = await hub.poll(connection.id, token);
+  assert.notEqual(fresh.id, command.id);
+  hub.result(connection.id, token, fresh.id, 'changed form', false);
+  assert.equal(await next, 'changed form');
+});
+
 test('local resume refuses to give control to another tab when the original closed', async () => {
   const f = workerFixture(); await f.initialized;
   await f.pause(f.connection);
@@ -260,10 +328,8 @@ test('new local pairing requires a verified single-use launch for the configured
     assert.equal(session.localPaused, true);
     const transport = '/api/local-browser/connections/' + grant.connection.id;
     const auth = { authorization: 'Bearer ' + grant.token };
-    const closing = api('DELETE', browserRoute);
-    assert.equal(ok(await api('POST', transport + '/poll', undefined, auth)).action, 'disconnect');
-    ok(await api('POST', transport + '/detached', undefined, auth));
-    assert.equal(ok(await closing).status, 'closed');
+    assert.equal(ok(await api('DELETE', browserRoute)).status, 'closed');
+    assert.equal((await api('POST', transport + '/poll', undefined, auth)).status, 401);
     assert.equal((await claim(signed)).status, 401);
     const stale = await newCode();
     ok(await api('DELETE', '/api/conversations/' + chat.id, { expectedAgentIds: [] }));
@@ -314,7 +380,50 @@ test('managed desktop tickets bind the signed helper proof and attachment to the
     const [connection] = f.ok(await f.api('GET', route(a)));
     assert.equal(connection.id, grant.connection.id);
     assert.equal(connection.launchId, pairing.launchId);
+    assert.deepEqual(grant.connection, { id: connection.id });
+    const transportHeaders = { origin: 'chrome-extension://' + 'a'.repeat(32),
+      'x-ponderosa-local-browser-token': grant.token };
+    assert.equal((await f.api('POST', `/api/local-browser/connections/${connection.id}/state`,
+      { paused: false, epoch: 1 }, transportHeaders)).status, 200);
+    assert.equal((await f.api('POST', `/api/local-browser/connections/${connection.id}/state`,
+      { paused: true, epoch: 2 }, { ...transportHeaders, 'x-ponderosa-local-browser-token': 'wrong' })).status, 401);
     assert.deepEqual(f.ok(await f.api('GET', route(b))), []);
     assert.equal((await claim(chat, proof(chat))).status, 401);
+  } finally { await f.dispose(); }
+});
+
+test('Branches can consent to one expected tab without a desktop device key', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { fixture } = await import('../shared/fixture.mjs');
+  const names = ['PONDEROSA_LOCAL_BROWSER_ORIGIN', 'PONDEROSA_LOCAL_BROWSER_SINGLE_TAB', 'PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY'];
+  const previous = new Map(names.map(key => [key, process.env[key]]));
+  let f;
+  try {
+    process.env.PONDEROSA_LOCAL_BROWSER_ORIGIN = 'https://ponderosa.example';
+    process.env.PONDEROSA_LOCAL_BROWSER_SINGLE_TAB = '1';
+    delete process.env.PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY;
+    f = await fixture();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+  try {
+    const branch = f.ok(await f.api('POST', '/api/branches', { name: 'Single tab', idempotencyKey: randomUUID() }));
+    const chat = f.ok(await f.api('POST', `/api/branches/${branch.id}/chats`,
+      { label: 'Synthetic application', defaultEngine: 'codex' }, { 'idempotency-key': randomUUID() }));
+    const route = `/api/branches/engine/projects/chat-browser:v1:${chat.id}/local-browser`;
+    assert.deepEqual(f.ok(await f.api('GET', route + '/pair')), { enabled: true, singleTab: true });
+    const url = 'https://employer.example/jobs/test';
+    const offer = f.ok(await f.api('POST', route + '/pair', { tabUrl: url }));
+    const claim = { protocolVersion: 5, paused: true, singleTab: true, url, title: 'Application', code: offer.code };
+    const origin = 'chrome-extension://' + 'a'.repeat(32);
+    assert.equal((await f.api('POST','/api/local-browser/claim', { ...claim, url: 'https://elsewhere.example/' }, { origin })).status, 403);
+    const grant = f.ok(await f.api('POST','/api/local-browser/claim', claim, { origin }));
+    assert.match(grant.connection.id, /^[a-f0-9-]{36}$/);
+    assert.ok(grant.token);
+    assert.equal((await f.api('POST', `/api/local-browser/connections/${grant.connection.id}/state`,
+      { paused: false, epoch: 1 }, { origin, 'x-ponderosa-local-browser-token': grant.token })).status, 200);
+    assert.equal((await f.api('POST','/api/local-browser/claim', claim, { origin })).status, 401);
   } finally { await f.dispose(); }
 });

@@ -1,12 +1,16 @@
 import { applicationUrl, serverOrigin, AuthenticationRequired } from "./policy.js";
 import { upload, clearUploads } from "./uploads.js";
 import type { LocalBrowserCommand as Command } from "@ponderosa/core";
-type Connection = { server: string; token: string; id: string; tabId: number; windowId: number; attached: number[]; paused: boolean; epoch: number; revoked?: boolean };
+type Connection = { server: string; token: string; id: string; tabId: number; windowId: number; attached: number[]; paused: boolean; epoch: number; revoked?: boolean; tabOrigin?: string };
 type Access = { readonly epoch: number; readonly deadline?: number; tabId: number };
 const connectionKey = chrome.extension?.inIncognitoContext ? "privateConnection" : "connection";
 let connection: Connection | undefined;
 let stopping: Promise<void> | undefined;
 let connecting = false;
+type TabOffer = { origin: string; code: string; url: string; expires: number };
+const tabOffers = new Map<number, TabOffer>();
+const radarOrigin = "https://pine.tail8187ff.ts.net:56443";
+const pineOrigin = "https://pine.tail8187ff.ts.net:10443";
 let reconnecting = false;
 const attaching = new Map<number, Promise<void>>();
 const detaching = new Map<number, Promise<void>>();
@@ -48,9 +52,10 @@ async function resume(current: Connection): Promise<void> {
   } catch (error) { await pause(current); throw error; }
 }
 class TemporaryConnectionError extends Error {}
+class BrowserReinspectionRequired extends Error {}
 const api = async (current: Connection, path: string, body: unknown = {}) => {
   const response = await fetch(`${current.server}/api/local-browser/${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
+    method: "POST", headers: { "Content-Type": "application/json", "X-Ponderosa-Local-Browser-Token": current.token },
     body: JSON.stringify(body), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(14_000),
   }).catch(() => { throw new TemporaryConnectionError(); });
   if ([502, 503, 504].includes(response.status)) throw new TemporaryConnectionError();
@@ -108,8 +113,12 @@ async function detach(current: Connection, tabId: number): Promise<void> {
 }
 async function scopedTab(current: Connection, tabId: number, access: Access): Promise<ChromeTab> {
   check(current, access);
+  if (current.tabOrigin && tabId !== current.tabId) throw new Error("Only the approved application tab is shared.");
   const tab = await chrome.tabs.get(tabId);
   check(current, access);
+  if (current.tabOrigin && (tab.incognito || URL.parse(tab.url ?? "")?.origin !== current.tabOrigin)) {
+    throw new AuthenticationRequired("The tab left the approved application. Return before resuming.");
+  }
   if (tab.windowId !== current.windowId || !tab.url || !allowed(tab.url)) throw new Error("Tab is outside the connected window or requires manual sign-in.");
   return tab;
 }
@@ -132,7 +141,9 @@ const cdp = async (current: Connection, access: Access, method: string, params?:
 };
 async function pages(current: Connection, access: Access): Promise<unknown> {
   check(current, access);
-  const candidates = await chrome.tabs.query({ windowId: current.windowId });
+  const candidates = current.tabOrigin
+    ? [await scopedTab(current, current.tabId, access)]
+    : await chrome.tabs.query({ windowId: current.windowId });
   check(current, access);
   const tabs = candidates.filter(tab => {
     if (!tab.url) return false;
@@ -216,7 +227,12 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
 }
 async function evaluate(current: Connection, access: Access, action: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const value = await cdp(current, access, "Runtime.evaluate", { expression: `(${pageOperation.toString()})(${JSON.stringify(action)},${JSON.stringify(args)})`, returnByValue: true });
-  if (value.exceptionDetails) throw new Error("Page operation failed");
+  if (value.exceptionDetails) {
+    if (current.tabOrigin && ["inspect", "point", "focus", "activePoint"].includes(action)) {
+      throw new BrowserReinspectionRequired("The page or control changed.");
+    }
+    throw new Error("Page operation failed");
+  }
   const result = (value.result as { value?: unknown } | undefined)?.value;
   if (result && typeof result === "object" && "blocked" in result && result.blocked === true) throw new AuthenticationRequired("Authentication requires manual control.");
   return result;
@@ -245,6 +261,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
   check(current, access);
   access.tabId = current.tabId;
   if (command.action === "pages") return pages(current, access);
+  if (current.tabOrigin && (command.action === "newPage" || command.action === "closePage")) throw new Error("Only the approved application tab is shared.");
   if (command.action === "newPage") {
     const tab = await chrome.tabs.create({ windowId: current.windowId, url: "about:blank", active: true });
     check(current, access);
@@ -299,7 +316,8 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     return result.data;
   }
   if (command.action === "navigate") {
-    if (typeof args.url !== "string" || !allowed(args.url)) throw new Error("Only application pages can be opened.");
+    if (typeof args.url !== "string" || !allowed(args.url) ||
+        (current.tabOrigin && URL.parse(args.url)?.origin !== current.tabOrigin)) throw new Error("Only approved application pages can be opened.");
     await cdp(current, access, "Page.navigate", { url: args.url }); return null;
   }
   if (command.action === "click" || command.action === "pointer") {
@@ -342,7 +360,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
       const history = await cdp(current, access, "Page.getNavigationHistory") as { currentIndex: number; entries: { id: number; url: string }[] };
       const entry = history.entries[history.currentIndex + (key === "BrowserBack" ? -1 : 1)];
       if (!entry) return null;
-      if (!allowed(entry.url)) throw new Error("Return to that site manually.");
+      if (!allowed(entry.url) || (current.tabOrigin && URL.parse(entry.url)?.origin !== current.tabOrigin)) throw new Error("Return to that site manually.");
       await cdp(current, access, "Page.navigateToHistoryEntry", { entryId: entry.id }); return null;
     }
     if (!(key in keys)) throw new Error("Use the local browser for this keyboard shortcut");
@@ -377,7 +395,7 @@ async function loop(current: Connection): Promise<void> {
       if (command.action === "disconnect") { await stop(); break; }
       if (current.paused || command.connectionEpoch !== current.epoch) continue;
       const epoch = current.epoch;
-      let value: unknown, failed = false;
+      let value: unknown, failed = false, reinspect = false;
       let expiry: ReturnType<typeof setTimeout> | undefined;
       try {
         if (!Number.isFinite(command.expiresAt) || command.expiresAt <= Date.now()) throw new Error("Command expired");
@@ -386,35 +404,38 @@ async function loop(current: Connection): Promise<void> {
       }
       catch (error) {
         if (error instanceof AuthenticationRequired || current.paused) { if (!current.paused) await pause(current); }
-        else failed = true;
+        else { failed = true; reinspect = error instanceof BrowserReinspectionRequired; }
       }
       finally { clearTimeout(expiry); }
       if (connection !== current || current.revoked) break;
       if (current.paused || current.epoch !== epoch) continue;
-      try { await api(current, `connections/${current.id}/result`, { id: command.id, value, failed }); }
+      try { await api(current, `connections/${current.id}/result`, { id: command.id, value, failed, ...(reinspect ? { reinspect: true } : {}) }); }
       catch (error) { if (current.paused || current.epoch !== epoch) continue; throw error; }
       // Fail closed: no uncertain action is repeated or silently resumed.
-      if (failed) { await stop(); break; }
+      if (failed && !reinspect) { await stop(); break; }
     }
   } catch { if (connection === current) await stop(); }
   finally { if (!connection || connection === current) reconnecting = false; }
 }
 type DesktopAdmission = { origin: string; code: string; proof: string; chat: string; error?: string };
-async function connect(server: string, code: string, selectedTab?: ChromeTab, desktop?: DesktopAdmission): Promise<void> {
+async function connect(server: string, code: string, selectedTab?: ChromeTab, desktop?: DesktopAdmission, offer?: TabOffer): Promise<void> {
   if (connection || stopping) throw new Error("Disconnect the existing window first.");
   const origin = serverOrigin(server);
   const tab = selectedTab ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab?.id === undefined || tab.windowId === undefined) throw new Error("Open the window you want to connect.");
   let paused = false;
   try { allowed(tab.url ?? ""); } catch { paused = true; }
-  const probe: Connection = { server: origin, token: "", id: "", tabId: tab.id, windowId: tab.windowId, attached: [], paused, epoch: 0 };
+  const probe: Connection = { server: origin, token: "", id: "", tabId: tab.id, windowId: tab.windowId, attached: [], paused, epoch: 0, ...(offer ? { tabOrigin: new URL(offer.url).origin } : {}) };
   let current: Connection | undefined;
   try {
-    const admission = desktop ?? await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { origin, code }) as { proof?: string; error?: string };
-    if (!admission.proof) throw new Error(admission.error ?? "Launch Chrome with the Ponderosa local browser launcher.");
-    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission.proof, ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, paused, url: paused ? "about:blank" : tab.url, title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");
+    const admission = offer ? undefined : desktop ?? await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { origin, code }) as { proof?: string; error?: string };
+    if (!offer && !admission?.proof) throw new Error(admission?.error ?? "Launch Chrome with the Ponderosa local browser launcher.");
+    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw new Error("Pairing failed. Open Locally again.");
     const paired = await response.json() as { token: string; connection: { id: string } };
+    if (typeof paired.token !== "string" || typeof paired.connection?.id !== "string") {
+      throw new Error("Ponderosa returned an incomplete connection grant.");
+    }
     current = { ...probe, token: paired.token, id: paired.connection.id };
     connection = current;
     await chrome.storage.session.set({ [connectionKey]: current, ...(desktop ? { desktopTab: tab.id } : {}) });
@@ -426,15 +447,55 @@ async function connect(server: string, code: string, selectedTab?: ChromeTab, de
     throw error;
   }
 }
+chrome.runtime.onMessageExternal?.addListener((message, sender, respond) => {
+  if (URL.parse(sender.url ?? "")?.origin !== radarOrigin || message.action !== "offer-tab" ||
+      sender.tab?.incognito || sender.tab?.windowId === undefined) return false;
+  const url = typeof message.url === "string" ? URL.parse(message.url) : null;
+  const expires = typeof message.expiresAt === "string" ? Date.parse(message.expiresAt) : NaN;
+  if (message.origin !== pineOrigin || !url || url.protocol !== "https:" || url.username || url.password || url.hash ||
+      typeof message.code !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(message.code) ||
+      !(expires > Date.now() && expires < Date.now() + 310_000)) return false;
+  const offer = { origin: pineOrigin, code: message.code, url: url.href, expires };
+  void initialized.then(async () => {
+    for (const [id, pending] of tabOffers) if (pending.expires <= Date.now()) tabOffers.delete(id);
+    if (connection || connecting || stopping || tabOffers.size) throw new Error("Finish the previous connection before opening another application.");
+    connecting = true;
+    try {
+      const tab = await chrome.tabs.create({ windowId: sender.tab!.windowId!, url: "about:blank", active: true });
+      if (tab.id === undefined || tab.incognito) throw new Error("Open Job Radar in your regular Chrome window.");
+      tabOffers.set(tab.id, offer);
+      try { await chrome.tabs.update(tab.id, { active: true, url: `chrome-extension://${chrome.runtime.id}/pair.html` }); }
+      catch (error) { tabOffers.delete(tab.id); throw error; }
+      respond({ opened: true });
+    } finally { connecting = false; }
+  }).catch(error => respond({ error: String(error.message ?? error) }));
+  return true;
+});
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return false;
   const desktopTab = sender.url === `chrome-extension://${chrome.runtime.id}/pair.html` && sender.tab?.incognito &&
     chrome.extension.inIncognitoContext ? sender.tab : undefined;
   const popup = !sender.tab && sender.url === `chrome-extension://${chrome.runtime.id}/popup.html`;
-  if (!desktopTab && !popup) return false;
+  const approvalTab = !chrome.extension?.inIncognitoContext && sender.url === `chrome-extension://${chrome.runtime.id}/pair.html` ? sender.tab?.id : undefined;
+  if (approvalTab === undefined && !desktopTab && !popup) return false;
   void (async () => {
     try {
       await initialized;
+      if (approvalTab !== undefined) {
+        const offer = tabOffers.get(approvalTab);
+        if (!offer || offer.expires <= Date.now()) throw new Error("Connection expired. Open Locally again.");
+        if (message.action === "tab-status") { respond({ origin: offer.origin, url: offer.url }); return; }
+        if (message.action !== "tab-connect" || connecting || connection || stopping) throw new Error("Another connection is active.");
+        connecting = true;
+        try {
+          tabOffers.delete(approvalTab);
+          const tab = await chrome.tabs.update(approvalTab, { url: offer.url, active: true });
+          // Start paused while the approved employer document loads.
+          await connect(offer.origin, offer.code, { ...tab, url: "chrome://newtab/" }, undefined, offer);
+          respond({ connected: true });
+        } finally { connecting = false; }
+        return;
+      }
       if (desktopTab) {
         if (message.action === "desktop-status") {
           respond(await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { action: "describe" }));
@@ -466,14 +527,18 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (resuming) await resuming;
         else { resuming = resume(connection); try { await resuming; } finally { resuming = undefined; } }
       }
-      respond({ connected: Boolean(connection), paused: connection?.paused, reconnecting, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? `window ${connection.windowId}` : undefined });
+      respond({ connected: Boolean(connection), paused: connection?.paused, reconnecting, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? connection.tabOrigin ? new URL(connection.tabOrigin).hostname : `window ${connection.windowId}` : undefined });
     } catch (error) { respond({ error: error instanceof Error ? error.message : "Connection failed" }); }
   })();
   return true;
 });
 chrome.tabs.onUpdated.addListener((id, changes) => {
   const current = connection;
-  if (!current || !changes.url) return;
+  if (!current || !changes.url || (current.tabOrigin && id !== current.tabId)) return;
+  if (current.tabOrigin && URL.parse(changes.url)?.origin !== current.tabOrigin) {
+    void pause(current).catch(() => {});
+    return;
+  }
   void chrome.tabs.get(id).then(tab => {
     if (connection !== current || tab.windowId !== current.windowId) return;
     if (/^(chrome|edge):/.test(changes.url!)) {
@@ -483,7 +548,12 @@ chrome.tabs.onUpdated.addListener((id, changes) => {
     try { allowed(changes.url!); } catch (error) { if (error instanceof AuthenticationRequired) void pause(current).catch(() => {}); }
   }).catch(() => {});
 });
-chrome.tabs.onRemoved.addListener(id => { if (connection) connection.attached = connection.attached.filter(tabId => tabId !== id); });
+chrome.tabs.onRemoved.addListener(id => {
+  tabOffers.delete(id);
+  if (!connection) return;
+  connection.attached = connection.attached.filter(tabId => tabId !== id);
+  if (connection.tabOrigin && connection.tabId === id) revoke(connection);
+});
 chrome.tabs.onDetached.addListener((id, info) => { const current = connection; if (current && info.oldWindowId === current.windowId && current.attached.includes(id)) void detach(current, id).catch(() => revoke(current)); });
 chrome.windows.onRemoved.addListener(id => { if (id === connection?.windowId) revoke(); });
 chrome.debugger.onDetach.addListener(target => {

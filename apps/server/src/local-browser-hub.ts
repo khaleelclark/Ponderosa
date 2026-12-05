@@ -5,58 +5,82 @@ import { BrowserDriverActionError, type BrowserUploadResult, type BrowserDriver,
 import { BrowserSessionError, redactPageInfo } from "./browser-security.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const connectionIdleMs = 60_000;
+const commandLifetimeMs = 15_000;
+
 type Pending = { command: LocalBrowserCommand; delivered: boolean; resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
-type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number } };
+type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean };
 
 /** Ephemeral capabilities deliberately die on restart; no browser credentials are stored. */
 export class LocalBrowserHub {
-  private readonly codes = new Map<string, { projectId: string; expires: number; launchId?: string }>();
+  private readonly codes = new Map<string, { projectId: string; expires: number; launchId?: string; tabUrl?: string }>();
   private readonly connections = new Map<string, Connection>();
-  pairing(projectId: string, desktopOrigin?: string): LocalBrowserPairingDto {
-    for (const [key, value] of this.connections) if (!value.dto.connected && !value.dto.claimed) this.connections.delete(key);
+  pairing(projectId: string, desktopOrigin?: string, tabUrl?: string): LocalBrowserPairingDto {
     for (const [key, value] of this.codes) if (value.expires < Date.now() || value.projectId === projectId) this.codes.delete(key);
     if (this.codes.size >= 32) throw new BrowserSessionError("Too many pending browser pairings.", 429);
     const code = randomBytes(24).toString("base64url"), expires = Date.now() + 5 * 60_000;
     const expiresAt = new Date(expires).toISOString();
-    if (!desktopOrigin) {
+    if (!desktopOrigin && !tabUrl) {
       this.codes.set(hash(code), { projectId, expires });
       return { code, expiresAt };
     }
     const launchId = randomUUID();
-    const query = new URLSearchParams({ origin: desktopOrigin, chat: projectId, code, expiresAt });
-    this.codes.set(hash(code), { projectId, expires, launchId });
+    this.codes.set(hash(code), { projectId, expires, launchId, tabUrl });
+    if (tabUrl) return { code, expiresAt, launchId };
+    const query = new URLSearchParams({ origin: desktopOrigin!, chat: projectId, code, expiresAt });
     return { code, expiresAt, launchId, launchUrl: `ponderosa-local://pair?${query}` };
   }
-  claim(code: string, info: { url: string; title: string; paused?: boolean }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string): { token: string; connection: LocalBrowserConnectionDto } {
+  claim(code: string, info: { url: string; title: string; paused?: boolean }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string, singleTab = false): { token: string; connection: LocalBrowserConnectionDto } {
     const key = hash(code), pairing = this.codes.get(key);
     if (!pairing || pairing.expires < Date.now() || !projectAvailable(pairing.projectId)) throw new BrowserSessionError("Pairing code is invalid or expired.", 401);
-    if (pairing.launchId ? desktopChat !== pairing.projectId : desktopChat !== undefined) {
+    if (singleTab !== Boolean(pairing.tabUrl) || (pairing.tabUrl ? info.url !== pairing.tabUrl || desktopChat !== undefined :
+        pairing.launchId ? desktopChat !== pairing.projectId : desktopChat !== undefined)) {
       throw new BrowserSessionError("Pairing could not verify the requested Chat.", 403);
     }
     let url: URL;
     try { url = new URL(info.url); } catch { throw new BrowserSessionError("Invalid tab URL."); }
     if ((url.protocol !== "https:" && info.url !== "about:blank") || url.username || url.password) throw new BrowserSessionError("Connect an HTTPS application window.");
+    this.expireIdleConnections();
     if (this.connections.size >= 32) throw new BrowserSessionError("Disconnect an existing local browser first.", 429);
     this.codes.delete(key);
     const token = randomBytes(32).toString("base64url"), id = randomUUID();
     const safe = redactPageInfo(info);
     const dto = { id, projectId: pairing.projectId, url: safe.url, title: safe.title, connected: true, claimed: false, paused: info.paused === true, ...(pairing.launchId ? { launchId: pairing.launchId } : {}) };
-    this.connections.set(id, { dto, epoch: 0, tokenHash: hash(token), viewport: { width: 1280, height: 720 } });
+    this.connections.set(id, { dto, epoch: 0, tokenHash: hash(token), lastPollAt: Date.now(), deliveredUntil: 0, tabOnly: singleTab, viewport: { width: 1280, height: 720 } });
     return { token, connection: { ...dto } };
   }
   list(projectId: string): LocalBrowserConnectionDto[] {
+    this.expireIdleConnections();
     return [...this.connections.values()].filter(c => c.dto.projectId === projectId).map(c => ({ ...c.dto }));
+  }
+  private retire(connection: Connection): void {
+    connection.dto.connected = false;
+    this.connections.delete(connection.dto.id);
+    const pending = connection.pending;
+    if (pending) {
+      clearTimeout(pending.timer);
+      connection.pending = undefined;
+      pending.reject(new BrowserSessionError("The local browser was disconnected. An action already sent may have taken effect.", 409));
+    }
+    connection.wake?.();
+  }
+  private alive(connection: Connection): boolean {
+    if (connection.dto.connected && Date.now() - connection.lastPollAt >= connectionIdleMs) this.retire(connection);
+    return connection.dto.connected;
+  }
+  private expireIdleConnections(): void {
+    for (const connection of this.connections.values()) this.alive(connection);
   }
   private authorized(id: string, token: string): Connection {
     const connection = this.connections.get(id);
-    if (!connection || connection.tokenHash !== hash(token)) throw new BrowserSessionError("Local browser authorization expired. Pair again.", 401);
+    if (!connection || connection.tokenHash !== hash(token) || !this.alive(connection)) throw new BrowserSessionError("Local browser authorization expired. Pair again.", 401);
     return connection;
   }
   async poll(id: string, token: string, signal?: AbortSignal): Promise<LocalBrowserCommand | null> {
     const connection = this.authorized(id, token);
-    if (!connection.dto.connected) throw new BrowserSessionError("Local browser disconnected.", 410);
     if (signal?.aborted) return null;
     if (connection.wake) throw new BrowserSessionError("A poll is already active.", 409);
+    connection.lastPollAt = Date.now();
     if (!connection.pending || connection.pending.delivered) {
       await new Promise<void>(resolve => {
         const wake = () => {
@@ -71,29 +95,35 @@ export class LocalBrowserHub {
         signal?.addEventListener("abort", wake, { once: true });
       });
     }
+    if (signal?.aborted) return null;
+    if (!connection.dto.connected) throw new BrowserSessionError("Local browser authorization expired. Pair again.", 401);
     const pending = connection.pending;
-    if (signal?.aborted || !pending || pending.delivered) return null;
+    if (!pending || pending.delivered || pending.command.expiresAt <= Date.now()) return null;
     pending.delivered = true;
+    connection.deliveredUntil = pending.command.expiresAt;
     return pending.command;
   }
-  result(id: string, token: string, commandId: string, value: unknown, failed: boolean): void {
+  result(id: string, token: string, commandId: string, value: unknown, failed: boolean, reinspect = false): void {
     const connection = this.authorized(id, token), pending = connection.pending;
     if (!pending || pending.command.id !== commandId || !pending.delivered) throw new BrowserSessionError("Stale browser result rejected.", 409);
     clearTimeout(pending.timer); connection.pending = undefined;
+    connection.deliveredUntil = 0;
+    if (failed && reinspect && connection.tabOnly && ["inspect", "click", "fill", "key", "type"].includes(pending.command.action)) {
+      pending.reject(new BrowserSessionError("The page or control changed. Inspect the approved tab again.", 409));
+      return;
+    }
     if (failed) { connection.uncertain = true; pending.reject(new BrowserSessionError("The connected tab could not perform that action. Check it locally before retrying.", 409)); }
     else pending.resolve(value);
   }
   detached(id: string, token: string): void {
     const connection = this.authorized(id, token);
-    connection.dto.connected = false;
-    const pending = connection.pending;
-    if (pending) { clearTimeout(pending.timer); connection.pending = undefined; pending.command.action === "disconnect" ? pending.resolve(null) : pending.reject(new BrowserSessionError("The local browser was disconnected.", 409)); }
-    connection.wake?.();
+    // The extension sends this only after fencing commands and detaching.
+    connection.deliveredUntil = 0;
+    this.retire(connection);
   }
   state(id: string, token: string, paused: boolean, epoch: number): string {
     const connection = this.authorized(id, token);
-    if (!connection.dto.connected || !Number.isSafeInteger(epoch) || epoch <= connection.epoch) throw new BrowserSessionError("Stale browser state rejected.", 409);
-    if (connection.pending?.command.action === "disconnect") throw new BrowserSessionError("Browser is disconnecting.", 409);
+    if (!Number.isSafeInteger(epoch) || epoch <= connection.epoch) throw new BrowserSessionError("Stale browser state rejected.", 409);
     connection.epoch = epoch;
     connection.dto.paused = paused;
     const pending = connection.pending;
@@ -105,22 +135,22 @@ export class LocalBrowserHub {
     return connection.dto.projectId;
   }
   private call(connection: Connection, action: LocalBrowserAction, args: Record<string, unknown> = {}): Promise<unknown> {
-    if (connection.dto.paused && action !== "disconnect") return Promise.reject(new BrowserSessionError("Local browser paused for manual control. Resume in the extension.", 409));
-    if (!connection.dto.connected || connection.pending || (connection.uncertain && action !== "disconnect")) return Promise.reject(new BrowserSessionError("Local browser unavailable or busy. Disconnect and pair again.", 409));
+    if (connection.dto.paused) return Promise.reject(new BrowserSessionError("Local browser paused for manual control. Resume in the extension.", 409));
+    if (!this.alive(connection) || connection.pending || connection.uncertain) return Promise.reject(new BrowserSessionError("Local browser unavailable or busy. Disconnect and pair again.", 409));
     return new Promise((resolve, reject) => {
-      const command = { id: randomUUID(), action, args, expiresAt: Date.now() + 15_000, connectionEpoch: connection.epoch };
+      const command = { id: randomUUID(), action, args, expiresAt: Date.now() + commandLifetimeMs, connectionEpoch: connection.epoch };
       const timer = setTimeout(() => {
         if (connection.pending?.command.id === command.id) connection.pending = undefined;
         connection.uncertain = true;
         reject(new BrowserSessionError("Local browser did not confirm the action. It has not been retried.", 504));
-      }, 15_000);
+      }, commandLifetimeMs);
       connection.pending = { command, delivered: false, resolve, reject, timer };
       connection.wake?.();
     });
   }
   factory(projectId: string, id: string): BrowserDriverFactory {
     const connection = this.connections.get(id);
-    if (!connection || connection.dto.projectId !== projectId || !connection.dto.connected || connection.dto.claimed) throw new BrowserSessionError("Connected tab is not available for this Chat.", 409);
+    if (!connection || connection.dto.projectId !== projectId || !this.alive(connection) || connection.dto.claimed) throw new BrowserSessionError("Connected tab is not available for this Chat.", 409);
     connection.dto.claimed = true;
     return async (_sessionId, _console, publish) => {
       const viewports = new Map<string, { width: number; height: number }>();
@@ -151,8 +181,14 @@ export class LocalBrowserHub {
       const driver: BrowserDriver = {
         paused: () => connection.dto.paused,
         controlRevision: () => connection.epoch,
-        isAlive: () => connection.dto.connected,
-        close: async () => { if (connection.dto.connected) await this.call(connection, "disconnect"); connection.dto.connected = false; this.connections.delete(id); },
+        isAlive: () => this.alive(connection),
+        close: async () => {
+          this.retire(connection);
+          // Commands already delivered carry a client-enforced deadline. No
+          // further command or acknowledgment can use the revoked token.
+          const remaining = Math.min(commandLifetimeMs, connection.deliveredUntil - Date.now());
+          if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining));
+        },
         pageInfo: info,
         pages: () => pages(), newPage: () => pages("newPage"),
         activatePage: pageId => pages("activatePage", pageId), closePage: pageId => pages("closePage", pageId),

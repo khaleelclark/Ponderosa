@@ -11,7 +11,7 @@ declare const chrome: {
     get(id: number): Promise<ChromeTab>;
     query(query: { active?: boolean; currentWindow?: boolean; windowId?: number }): Promise<ChromeTab[]>;
     create(options: { windowId: number; url: string; active: boolean }): Promise<ChromeTab>;
-    update(id: number, options: { active: boolean }): Promise<ChromeTab>;
+    update(id: number, options: { active: boolean; url?: string }): Promise<ChromeTab>;
     remove(id: number): Promise<void>;
     onDetached: { addListener(callback: (id: number, info: { oldWindowId: number }) => void): void };
     onUpdated: { addListener(callback: (id: number, changes: { url?: string }) => void): void };
@@ -24,6 +24,7 @@ declare const chrome: {
     sendNativeMessage(host: string, value: unknown): Promise<unknown>;
     sendMessage(value: unknown): Promise<unknown>;
     onMessage: { addListener(callback: (message: Record<string, unknown>, sender: { id?: string; url?: string; tab?: ChromeTab }, respond: (response: unknown) => void) => boolean): void };
+    onMessageExternal: { addListener(callback: (message: Record<string, unknown>, sender: { url?: string; tab?: ChromeTab }, respond: (response: unknown) => void) => boolean): void };
     id: string;
   };
   action: { setBadgeText(value: { text: string }): Promise<void>; setBadgeBackgroundColor(value: { color: string }): Promise<void> };
