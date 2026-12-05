@@ -167,6 +167,10 @@ test('a known stale control keeps single-tab preparation connected', async () =>
   assert.throws(() => hub.claim(ticket.code, { url, title: 'Wrong mode' }), error => error.statusCode === 403);
   assert.throws(() => hub.claim(ticket.code, { url: 'https://other.invalid/', title: 'Wrong origin' }, undefined, undefined, true), error => error.statusCode === 403);
   const { connection, token } = hub.claim(ticket.code, { url, title: 'Fixture' }, undefined, undefined, true);
+  assert.deepEqual(hub.list('chat'), []);
+  assert.throws(() => hub.factory('chat', connection.id), error => error.statusCode === 409);
+  hub.state(connection.id, token, false, 1);
+  assert.equal(hub.list('chat')[0].id, connection.id);
   const driver = await hub.factory('chat', connection.id)('session', () => {}, () => {});
   const requested = driver.inspect();
   const failure = assert.rejects(requested, /Inspect the approved tab/);

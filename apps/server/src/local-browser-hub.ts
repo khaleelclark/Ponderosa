@@ -9,7 +9,7 @@ const connectionIdleMs = 60_000;
 const commandLifetimeMs = 15_000;
 
 type Pending = { command: LocalBrowserCommand; delivered: boolean; resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
-type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean };
+type Connection = { dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; authenticated?: boolean; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean };
 
 /** Ephemeral capabilities deliberately die on restart; no browser credentials are stored. */
 export class LocalBrowserHub {
@@ -51,7 +51,7 @@ export class LocalBrowserHub {
   }
   list(projectId: string): LocalBrowserConnectionDto[] {
     this.expireIdleConnections();
-    return [...this.connections.values()].filter(c => c.dto.projectId === projectId).map(c => ({ ...c.dto }));
+    return [...this.connections.values()].filter(c => c.dto.projectId === projectId && (!c.tabOnly || c.authenticated)).map(c => ({ ...c.dto }));
   }
   private retire(connection: Connection): void {
     connection.dto.connected = false;
@@ -81,6 +81,7 @@ export class LocalBrowserHub {
     if (signal?.aborted) return null;
     if (connection.wake) throw new BrowserSessionError("A poll is already active.", 409);
     connection.lastPollAt = Date.now();
+    connection.authenticated = true;
     if (!connection.pending || connection.pending.delivered) {
       await new Promise<void>(resolve => {
         const wake = () => {
@@ -124,6 +125,7 @@ export class LocalBrowserHub {
   state(id: string, token: string, paused: boolean, epoch: number): string {
     const connection = this.authorized(id, token);
     if (!Number.isSafeInteger(epoch) || epoch <= connection.epoch) throw new BrowserSessionError("Stale browser state rejected.", 409);
+    connection.authenticated = true;
     connection.epoch = epoch;
     connection.dto.paused = paused;
     const pending = connection.pending;
@@ -150,7 +152,7 @@ export class LocalBrowserHub {
   }
   factory(projectId: string, id: string): BrowserDriverFactory {
     const connection = this.connections.get(id);
-    if (!connection || connection.dto.projectId !== projectId || !this.alive(connection) || connection.dto.claimed) throw new BrowserSessionError("Connected tab is not available for this Chat.", 409);
+    if (!connection || connection.dto.projectId !== projectId || !this.alive(connection) || connection.dto.claimed || (connection.tabOnly && !connection.authenticated)) throw new BrowserSessionError("Connected tab is not available for this Chat.", 409);
     connection.dto.claimed = true;
     return async (_sessionId, _console, publish) => {
       const viewports = new Map<string, { width: number; height: number }>();

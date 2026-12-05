@@ -725,14 +725,16 @@ export async function prepareAgentRun(
       throw new Error("The previous provider process has not exited. The instruction remains saved.");
     // Keep the accepted snapshot until the provider acknowledges this exact input.
     if (providerSwitch.resumesNative) {
-      const origin = store.providerSessionOriginRunId(agent.id,providerSwitch.providerSessionId);
-      if (!origin || memory?.legacyPossibleGlobalRevocation(agent.id,agent.conversationId,origin))
-        throw contextRecoveryRequired("Earlier memory access could not be verified for native continuation.");
-      if (!nativeAdapter || requestContextRollover || providerSwitch.providerSessionId !== resumeSessionState?.sessionId ||
-          (resumeSessionState?.toolContractHash !== effectiveRuntimeSessionContractHash && !canRetainRuntimeSettings()))
-        throw contextRecoveryRequired("The interrupted provider session does not match the current settings or scope. Review its retained context before continuing.");
-      retainedVerifiedContext = true;
-    } else resumeSessionState=undefined;
+      if (providerSwitch.providerSessionId !== resumeSessionState?.sessionId)
+        throw new PromptContractAdmissionChanged("The interrupted provider generation changed. The instruction remains saved.");
+      const origin = store.providerSessionOriginRunId(agent.id, providerSwitch.providerSessionId);
+      retainedVerifiedContext = Boolean(nativeAdapter && origin && !requestContextRollover &&
+        !memory?.legacyPossibleGlobalRevocation(agent.id, agent.conversationId, origin) &&
+        (resumeSessionState.toolContractHash === effectiveRuntimeSessionContractHash || canRetainRuntimeSettings()));
+    }
+    // Reconstruct from current-authority canonical history when an opaque
+    // session cannot be reused. The old generation and its outcome stay in history.
+    if (!retainedVerifiedContext) resumeSessionState = undefined;
     scheduledSessionRollovers.delete(agent.id);
     organizationEnvelopeStates.delete(agent.id);
   } else if (eligibleContinuationHandoff) {
@@ -1314,7 +1316,7 @@ export async function prepareAgentRun(
   const validLiveUsage = observedUsage?.providerSessionGeneration === resumeSessionId ? observedUsage : undefined;
   const acceptedUsage = resumeSessionId ? store.acceptedProviderSessionContextUsage(agent.id) : undefined;
   const retainedEstimate = resumeSessionId && !acceptedUsage ? store.acceptedProviderSessionInputEstimate(agent.id) : undefined;
-  const unmeasuredNativeResume = Boolean(nativePause || providerSwitch?.resumesNative);
+  const unmeasuredNativeResume = Boolean(nativePause || providerSwitch && retainedVerifiedContext);
   if (resumeSessionId && !acceptedUsage && !retainedEstimate && !unmeasuredNativeResume) {
     throw contextRecoveryRequired("Retained provider context cannot be safely measured. Native work or uncertain input requires explicit context recovery before another turn.");
   }

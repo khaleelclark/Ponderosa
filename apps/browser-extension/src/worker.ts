@@ -96,6 +96,15 @@ function check(current: Connection, access: Access): void {
   if (connection !== current || current.revoked || current.epoch !== access.epoch || (access.deadline !== undefined && Date.now() >= access.deadline)) throw new Error("Connection or command expired");
 }
 const allowed = (url: string) => url === "about:blank" || Boolean(applicationUrl(url));
+function matchesApplication(offer: TabOffer, tab: ChromeTab): boolean {
+  if (tab.incognito || tab.id === undefined || !tab.url) return false;
+  const actual = URL.parse(tab.url);
+  const requested = new URL(offer.url);
+  const path = requested.pathname.replace(/\/$/, "");
+  return Boolean(actual && !actual.username && !actual.password && actual.origin === requested.origin &&
+    (actual.pathname === path || actual.pathname.startsWith(path + "/")) &&
+    [...requested.searchParams].every(([key, value]) => actual.searchParams.getAll(key).includes(value)));
+}
 async function detach(current: Connection, tabId: number): Promise<void> {
   const pending = detaching.get(tabId);
   if (pending) return pending;
@@ -423,7 +432,7 @@ async function connect(server: string, code: string, selectedTab?: ChromeTab, de
   const origin = serverOrigin(server);
   const tab = selectedTab ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab?.id === undefined || tab.windowId === undefined) throw new Error("Open the window you want to connect.");
-  let paused = false;
+  let paused = Boolean(offer);
   try { allowed(tab.url ?? ""); } catch { paused = true; }
   const probe: Connection = { server: origin, token: "", id: "", tabId: tab.id, windowId: tab.windowId, attached: [], paused, epoch: 0, ...(offer ? { tabOrigin: new URL(offer.url).origin } : {}) };
   let current: Connection | undefined;
@@ -433,11 +442,15 @@ async function connect(server: string, code: string, selectedTab?: ChromeTab, de
     const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error("Pairing failed. Open Locally again.");
     const paired = await response.json() as { token: string; connection: { id: string } };
-    if (typeof paired.token !== "string" || typeof paired.connection?.id !== "string") {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(paired.token ?? "") || !/^[a-f0-9-]{36}$/i.test(paired.connection?.id ?? "")) {
       throw new Error("Ponderosa returned an incomplete connection grant.");
     }
     current = { ...probe, token: paired.token, id: paired.connection.id };
     connection = current;
+    // Confirm the actual credential before navigating the approval tab or
+    // making the offer visible to Job Radar as a usable connection.
+    current.epoch = 1;
+    await api(current, `connections/${current.id}/state`, { paused, epoch: current.epoch });
     await chrome.storage.session.set({ [connectionKey]: current, ...(desktop ? { desktopTab: tab.id } : {}) });
     await chrome.action.setBadgeBackgroundColor({ color: "#477a5b" });
     await chrome.action.setBadgeText({ text: paused ? "II" : "ON" });
@@ -484,14 +497,33 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (approvalTab !== undefined) {
         const offer = tabOffers.get(approvalTab);
         if (!offer || offer.expires <= Date.now()) throw new Error("Connection expired. Open Locally again.");
-        if (message.action === "tab-status") { respond({ origin: offer.origin, url: offer.url }); return; }
+        if (message.action === "tab-status") {
+          const tabs = (await chrome.tabs.query({ windowId: sender.tab!.windowId }))
+            .filter(tab => matchesApplication(offer, tab))
+            .map(tab => ({ id: tab.id, title: tab.title || "Application tab" }));
+          respond({ origin: offer.origin, url: offer.url, tabs });
+          return;
+        }
         if (message.action !== "tab-connect" || connecting || connection || stopping) throw new Error("Another connection is active.");
         connecting = true;
         try {
+          const existingTab = message.tabId === undefined ? undefined : await chrome.tabs.get(Number(message.tabId));
+          if (existingTab && (existingTab.windowId !== sender.tab!.windowId || !matchesApplication(offer, existingTab)))
+            throw new Error("That tab no longer matches the requested application.");
+          const tab = existingTab ?? sender.tab!;
+          await connect(offer.origin, offer.code, tab, undefined, offer);
           tabOffers.delete(approvalTab);
-          const tab = await chrome.tabs.update(approvalTab, { url: offer.url, active: true });
-          // Start paused while the approved employer document loads.
-          await connect(offer.origin, offer.code, { ...tab, url: "chrome://newtab/" }, undefined, offer);
+          try {
+            if (existingTab) {
+              await chrome.tabs.update(existingTab.id!, { active: true });
+              await chrome.tabs.remove(approvalTab);
+            } else {
+              await chrome.tabs.update(approvalTab, { url: offer.url, active: true });
+            }
+          } catch (error) {
+            await stop();
+            throw error;
+          }
           respond({ connected: true });
         } finally { connecting = false; }
         return;

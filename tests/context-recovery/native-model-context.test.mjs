@@ -657,8 +657,8 @@ for(const [label,restriction] of [['workflow-only','workflow.scripts'],['other-p
 });
 
 
-for (const interruption of ['pause','stop','restart','peer request']) {
- test(`Codex retains the native thread after ${interruption}`,{timeout:30000},async t=>{
+for (const interruption of ['pause','stop','restart','peer request','changed access']) {
+ test(interruption==='changed access' ? 'Codex reconstructs authorized context after changed access' : `Codex retains the native thread after ${interruption}`,{timeout:30000},async t=>{
   let store,native;
   await withFixture(t,async f=>{
    const chat=await f.createChat('Interrupted native generation');
@@ -674,7 +674,7 @@ for (const interruption of ['pause','stop','restart','peer request']) {
    const active=await until(()=>store.sqlite.prepare(`SELECT r.id FROM scheduler_runs r
       JOIN scheduler_prompt_injections i ON i.run_id=r.id WHERE r.agent_id=? AND r.status='running'
       AND i.kind='turn' AND i.state='acknowledged'`).get(agent.id),'acknowledged interrupted input');
-   if(interruption==='restart') {
+   if(interruption==='restart'||interruption==='changed access') {
     await f.reopen();
     await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND status='outcome_unknown'").get(active.id),'restart fences prior Run');
    } else {
@@ -683,6 +683,9 @@ for (const interruption of ['pause','stop','restart','peer request']) {
     await until(()=>store.sqlite.prepare("SELECT 1 FROM provider_operation_outbox WHERE run_id=? AND operation='interrupt' AND state='completed'").get(active.id),'exact cleanup');
     if(interruption==='pause') f.ok(await f.api('POST',`/api/agents/${agent.id}/resume`,{pauseId:result.pauseId,idempotencyKey:randomUUID()}));
    }
+   if(interruption==='changed access') new CapabilityPolicyStore(store.sqlite).put({
+    scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserRead],
+   });
    if(interruption==='peer request'){
     const peer=await f.createIdleAgent(chat,'Peer');
     new CoordinationV3Store(store.sqlite).coordinate({projectId:chat.projectId,conversationId:chat.id,
@@ -690,10 +693,19 @@ for (const interruption of ['pause','stop','restart','peer request']) {
      requests:[{recipientAgentId:agent.id,lifetime:{kind:'indefinite'},payload:{text:'Independent objective after interruption.'}}]});
    }else if(interruption!=='pause') await f.send(agent.id,'Independent objective after interruption.');
    const next=await until(async()=>(await turns())[2],'native continuation',10000);
-   assert.equal(next.params.threadId,accepted.sessionId);
+   if (interruption==='changed access') {
+    assert.notEqual(next.params.threadId,accepted.sessionId);
+    assert.match(JSON.stringify(next), /First objective complete/);
+    assert.equal(store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(active.id).status,'outcome_unknown');
+   } else assert.equal(next.params.threadId,accepted.sessionId);
    assert.match(JSON.stringify(next),interruption==='pause'?/human resumed/:/Independent objective after interruption/);
-   assert.doesNotMatch(JSON.stringify(next),/Interrupted task with an unverified effect/);
-   assert.equal((await native.requests()).filter(x=>x.method==='thread/start').length,1);
+   if (interruption==='changed access') {
+    const prompt=next.params.input[0].text;
+    const current=prompt.slice(prompt.indexOf('Current request:'));
+    assert.match(current,/Do not resume, repeat or claim completion/);
+    assert.doesNotMatch(current,/Interrupted task with an unverified effect/);
+   } else assert.doesNotMatch(JSON.stringify(next),/Interrupted task with an unverified effect/);
+   assert.equal((await native.requests()).filter(x=>x.method==='thread/start').length,interruption==='changed access'?2:1);
    assert.equal((await native.requests()).filter(x=>x.method==='thread/compact/start').length,0);
    if(interruption==='peer request')await native.sendTool('ponderosa_update_request',{text:'Synthetic continuation complete.'});
    else await native.sendTool('ponderosa_message',{text:'Synthetic continuation complete.'});
