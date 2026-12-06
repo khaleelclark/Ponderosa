@@ -1,3 +1,4 @@
+import {BrowserNetworkBuffer, noNetworkEvidence, type BrowserNetworkQuery, type BrowserNetworkResult} from "@ponderosa/core";
 import { armHostedResponse } from "./guarded-hosted-response.js";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
@@ -141,6 +142,8 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
   bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
   submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
+  networkQuery?(query: BrowserNetworkQuery): Promise<BrowserNetworkResult>;
+  stopNetworkObservation?(): Promise<void>;
   consoleQuery?(query: BrowserConsoleQuery): Promise<BrowserConsoleResult>;
   recordingStart?(pageId: string): Promise<BrowserRecordingStatus>;
   recordingStop?(id: string): Promise<BrowserRecordingData>;
@@ -428,6 +431,10 @@ interface BrowserPreviewStream {
 export class ChromeCdpDriver implements BrowserDriver {
   private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
+  private networkObservation?: {
+    pageId: string; sessionId: string; buffer: BrowserNetworkBuffer;
+    unsubscribe: () => void; timer: ReturnType<typeof setTimeout>; listening: boolean;
+  };
   private readonly observations = new BrowserObservationBuffer();
   private recordingTimer?: NodeJS.Timeout;
   private readonly previewStreams = new Map<string, BrowserPreviewStream>();
@@ -519,6 +526,60 @@ export class ChromeCdpDriver implements BrowserDriver {
       throw error;
     }
   }
+  async networkQuery(query: BrowserNetworkQuery): Promise<BrowserNetworkResult> {
+    const page = this.currentPage();
+    if (page.pageId !== query.pageId) return noNetworkEvidence("interrupted");
+    if (query.cursor) {
+      const current = this.networkObservation;
+      return current?.pageId === page.pageId ? current.buffer.read(query.cursor, query.limit) : noNetworkEvidence("cursor_lost");
+    }
+    await this.stopNetworkObservation();
+    const tree = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {frameTree?: {frame?: {id: string; url: string}}};
+    const frame = tree.frameTree?.frame, origin = frame && URL.parse(frame.url)?.origin;
+    if (!frame || !origin || origin === "null") return noNetworkEvidence("unsupported");
+    const buffer = new BrowserNetworkBuffer("cdp");
+    const sessionId = page.cdpSessionId;
+    const unsubscribe = this.connection.onEvent(event => {
+      if (event.sessionId !== sessionId) return;
+      const params = event.params;
+      if (event.method === "Page.frameNavigated") {
+        const target = params?.frame as {id?: string; url?: string}|undefined;
+        if (target?.id === frame.id && URL.parse(target.url ?? "")?.origin !== origin) {
+          buffer.interrupt();
+          void this.finishNetworkObservation().catch(() => {});
+        }
+      }
+      if (event.method) buffer.cdp(event.method, params, frame.id, origin);
+    });
+    const timer = setTimeout(() => void this.finishNetworkObservation().catch(() => {}), buffer.endsAt - Date.now());
+    timer.unref();
+    this.networkObservation = {pageId:page.pageId, sessionId, buffer, unsubscribe, timer, listening:true};
+    try { await this.connection.send("Network.enable", {maxPostDataSize:0}, sessionId); }
+    catch { await this.stopNetworkObservation(); return noNetworkEvidence("interrupted"); }
+    return buffer.read(undefined, query.limit);
+  }
+
+  private async finishNetworkObservation(): Promise<void> {
+    const current = this.networkObservation;
+    if (!current?.listening) return;
+    current.listening = false;
+    clearTimeout(current.timer);
+    current.unsubscribe();
+    await this.connection.send("Network.disable", {}, current.sessionId).catch(() => {});
+    if (this.networkObservation === current) {
+      current.timer = setTimeout(() => {
+        if (this.networkObservation === current) this.networkObservation = undefined;
+      }, Math.max(0, current.buffer.endsAt + 30_000 - Date.now()));
+      current.timer.unref();
+    }
+  }
+
+  async stopNetworkObservation(): Promise<void> {
+    await this.finishNetworkObservation();
+    if (this.networkObservation) clearTimeout(this.networkObservation.timer);
+    this.networkObservation = undefined;
+  }
+
   async consoleQuery(query: BrowserConsoleQuery): Promise<BrowserConsoleResult> { return this.observations.query(query); }
 
   async recordingStart(pageId: string): Promise<BrowserRecordingStatus> {
@@ -865,6 +926,7 @@ export class ChromeCdpDriver implements BrowserDriver {
 
   detachMechanics(): void {
     if (this.recordingTimer) clearTimeout(this.recordingTimer);
+    void this.stopNetworkObservation();
     this.observations.discard();
     this.closing = true;
     this.lifecycleGeneration++;
@@ -1124,6 +1186,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   private removePage(pageId: string, reason: string): void {
+    if (this.networkObservation?.pageId === pageId) void this.stopNetworkObservation();
     if (this.observations.active(pageId)) this.observations.finish("page_closed");
     const page = this.pagesById.get(pageId);
     if (!page) return;
@@ -1396,6 +1459,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       check?.();
       if (binding.page !== this.currentPage()) throw new Error("Guarded browser page changed.");
     };
+    if (input.observe && this.networkObservation?.listening) {
+      this.networkObservation.buffer.interrupt();
+      await this.finishNetworkObservation();
+    }
     const observer = input.observe && binding.loaderId ? await armHostedResponse(this.connection, input.observe, {
       sessionId: binding.page.cdpSessionId, frameId: binding.frameId, loaderId: binding.loaderId, contextId: binding.contextId,
       pageId: binding.page.pageId, documentUrl: input.plan.url, attemptId: input.attemptId, packetSha256: input.packetSha256,
@@ -1557,6 +1624,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.eventQueue;
     const page = this.pagesById.get(pageId);
     if (!page || !page.initialized) throw new BrowserDriverActionError("page_not_found");
+    if (this.networkObservation && this.networkObservation.pageId !== pageId) await this.stopNetworkObservation();
     this.activePageId = pageId; page.lastActivatedAt = Date.now(); page.isNew = false;
     this.clearPendingChooser("page_switched");
     this.emitPageEvent("page_activate", pageId, page.openerPageId, false, "explicit");
@@ -2275,6 +2343,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   async close(): Promise<void> {
+    await this.stopNetworkObservation();
     await this.recordingDiscard();
     this.closing = true; this.lifecycleGeneration += 1; this.clearPendingChooser("session_closed");
     await Promise.all([...this.previewStreams.keys()].map(pageId => this.stopPreview(pageId)));

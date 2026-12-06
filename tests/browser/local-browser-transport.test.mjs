@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as networkObservation from '../../packages/core/dist/browser-network.js';
 import { LocalBrowserHub } from '../../apps/server/dist/local-browser-hub.js';
 
 // Exercise the existing host transport independently of launch admission.
@@ -114,10 +115,10 @@ function workerFixture() {
       update: async id => { calls.push(['activate', id]); return { ...tab, id }; },
       remove: async id => { calls.push(['remove', id]); },
       onUpdated: event('updated'), onRemoved: event('removed'), onDetached: event('detached') },
-    debugger: { onDetach: event('debuggerDetach'), attach: async () => { await wait('attach'); },
+    debugger: { onEvent: event('debuggerEvent'), onDetach: event('debuggerDetach'), attach: async () => { await wait('attach'); },
       detach: async () => { await wait('detach'); listeners.debuggerDetach({ tabId: 2 }); if (detachFails) throw new Error('Owned detach failure'); },
       sendCommand: async (target, method, params) => { calls.push([method, target.tabId, params?.url]); const held = await wait('cdp'); return { result: { value: { blocked: Boolean(held && blockedHeldResponse) } } }; } } };
-  const context = extension('worker', { './policy.js': policy, './uploads.js': { upload() { throw Error('Unexpected upload'); }, clearUploads() {} } },
+  const context = extension('worker', { '@ponderosa/core/browser-network': networkObservation, './policy.js': policy, './uploads.js': { upload() { throw Error('Unexpected upload'); }, clearUploads() {} } },
     { chrome, Date: { now: () => time }, fetch: async () => ({ ok: true, json: async () => ({}) }) },
     'globalThis.probe={setConnection:c=>connection=c,execute,pause,resume,stop,initialized};');
   const connection = { server: 'https://fixture.invalid', token: 'owned-fake-token', id: 'owned', tabId: 1, windowId: 2,
@@ -529,4 +530,94 @@ test('local submission consumes the attempt before transport and keeps click evi
     await f.dispose();
     await client;
   }
+});
+
+test('a timed out local network read does not fence ordinary browser preparation', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'], now:1000});
+  const url='https://fixture.invalid';
+  const hub=new LocalBrowserHub(), grant=hub.claim(hub.pairing('chat').code,{url,title:'Fixture'},undefined,undefined,false,false,true);
+  const {id}=grant.connection, {token}=grant;
+  const driver=await hub.factory('chat',id)('session',()=>{},()=>{});
+  const observation=driver.networkQuery({pageId:'1'});
+  const command=await hub.poll(id,token);
+  assert.equal(command.action,'network');
+  t.mock.timers.tick(15000);
+  assert.equal((await observation).coverage,'unavailable');
+  hub.result(id,token,command.id,{},false);
+  const inspected=driver.inspect();
+  const next=await hub.poll(id,token);
+  assert.equal(next.action,'inspect');
+  hub.result(id,token,next.id,'fixture snapshot',false);
+  assert.equal(await inspected,'fixture snapshot');
+  await driver.close();
+});
+
+const {BrowserNetworkBuffer, readLocalNetworkResult}=networkObservation;
+const networkOrigin='https://fixture.invalid';
+const send=(buffer, event, data)=>buffer.cdp('Network.'+event,data,'main',networkOrigin);
+const request=(id, overrides={})=>({
+  requestId:id, frameId:'main', type:'Fetch', documentURL:networkOrigin+'/form',
+  request:{url:networkOrigin+'/sensitive-path?token=private',method:'POST',headers:{Authorization:'private'},postData:'private'},
+  ...overrides,
+});
+
+test('HTTP lifecycle is incremental, scoped and contains only projected metadata', t=>{
+  t.mock.timers.enable({apis:['Date'],now:100_000});
+  const buffer=new BrowserNetworkBuffer('cdp');
+  const initial=buffer.read();
+  assert.equal(initial.coverage,'lifecycle');
+  assert.deepEqual(initial.entries,[]);
+  send(buffer,'requestWillBeSent',request('other-frame',{frameId:'embedded'}));
+  send(buffer,'requestWillBeSent',request('other-origin',{request:{url:'https://other.invalid/private',method:'POST'}}));
+  send(buffer,'requestWillBeSent',request('observed'));
+  const first=buffer.read(initial.cursor,1);
+  assert.deepEqual(first.entries.map(e=>[e.phase,e.method]),[['started','POST']]);
+  t.mock.timers.tick(178_000);
+  send(buffer,'responseReceived',{requestId:'observed',response:{status:202,headers:{cookie:'private'}}});
+  send(buffer,'loadingFinished',{requestId:'observed',encodedDataLength:123});
+  const second=buffer.read(first.cursor,1);
+  assert.equal(second.more,true);
+  assert.equal(second.entries[0].status,202);
+  const third=buffer.read(second.cursor);
+  assert.deepEqual(third.entries.map(e=>e.phase),['finished']);
+  assert.doesNotMatch(JSON.stringify([first,second,third]),/private|sensitive-path|fixture.invalid|observed/);
+  assert.equal(new BrowserNetworkBuffer('cdp').read(first.cursor).state,'cursor_lost');
+  t.mock.timers.tick(35_000);
+  assert.equal(buffer.read(third.cursor).state,'expired');
+  assert.deepEqual(buffer.read(initial.cursor).entries.length,3);
+  t.mock.timers.tick(31_000);
+  assert.equal(buffer.read(third.cursor).coverage,'unavailable');
+});
+
+test('Page Controls timing is partial and the local boundary strips unrecognized fields',()=>{
+  const buffer=new BrowserNetworkBuffer('resource_timing');
+  const start=buffer.read();
+  buffer.timing(Date.now(),422);
+  const page=buffer.read(start.cursor);
+  assert.equal(page.coverage,'partial');
+  assert.deepEqual(page.entries.map(x=>[x.phase,x.method,x.status]),[['resource_timing',undefined,422]]);
+  const transmitted=readLocalNetworkResult({...page, secret:'private', entries:page.entries.map(e=>({...e,url:'private'}))});
+  assert.deepEqual(transmitted,page);
+  buffer.interrupt();
+  assert.equal(buffer.read(page.cursor).state,'interrupted');
+});
+
+test('bounded history reports lost entries and captures redirects and failures',()=>{
+  const buffer=new BrowserNetworkBuffer('cdp');
+  const cursor=buffer.read().cursor;
+  send(buffer,'requestWillBeSent',request('redirect'));
+  send(buffer,'requestWillBeSent',request('redirect',{
+    request:{url:'https://other.invalid/private',method:'POST'},redirectResponse:{status:303},
+  }));
+  send(buffer,'responseReceived',{requestId:'redirect',response:{status:200}});
+  assert.deepEqual(buffer.read(cursor).entries.map(x=>x.phase),['started','redirected']);
+  for(let i=0;i<400;i++){
+    send(buffer,'requestWillBeSent',request(String(i)));
+    send(buffer,'loadingFailed',{requestId:String(i),errorText:'private'});
+  }
+  const result=buffer.read(cursor);
+  assert.equal(result.truncated,true);
+  assert.equal(result.more,true);
+  assert.equal(result.entries[0].phase,'started');
+  assert.equal(result.entries[1].phase,'failed');
 });

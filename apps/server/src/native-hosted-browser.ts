@@ -162,6 +162,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
       },
       pages: async () => { if (state === "automation" && driver) pages = await driver.pages(); return pages; },
       recordingDiscard: async () => { await driver?.recordingDiscard(); },
+      stopNetworkObservation: async () => { await driver?.stopNetworkObservation(); },
       cancelPendingFileChooser: async reason => { if (driver) await driver.cancelPendingFileChooser(reason); },
       viewport: pageId => driver?.viewport(pageId) ?? { width: 1280, height: 720 },
     };

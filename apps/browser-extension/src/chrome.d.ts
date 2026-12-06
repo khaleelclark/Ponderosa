@@ -5,6 +5,7 @@ declare const chrome: {
     attach(target: { tabId: number }, version: string): Promise<void>;
     detach(target: { tabId: number }): Promise<void>;
     sendCommand(target: { tabId: number }, method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    onEvent: { addListener(callback: (target: {tabId?: number}, method: string, params?: Record<string, unknown>) => void): void };
     onDetach: { addListener(callback: (target: { tabId?: number }) => void): void };
   };
   scripting: {

@@ -1,3 +1,4 @@
+import {networkCursorPattern, noNetworkEvidence, type BrowserNetworkResult} from "@ponderosa/core";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { FIXTURE_ARTIFACT_LIMIT, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingArtifact, BrowserOperatorObservationContext, BrowserOperatorRecordingState, BrowserRecordingDestination} from "@ponderosa/core";
@@ -186,6 +187,7 @@ type BrowserAuditEvent = Extract<AgentEvent, {
 }> | Extract<LogEvent, {type: "generated_artifact"}>;
 
 interface ManagedSession {
+  networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
   guardedFixtureBinding?: { id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined };
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
@@ -1192,6 +1194,7 @@ export class BrowserSessionManager {
         throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
       }
       if (session.dto.controlOwner !== owner) {
+        await this.stopNetworkObservation(session);
         await session.driver!.recordingDiscard?.();
         session.recording = undefined;
         session.agentActivity = undefined;
@@ -1238,6 +1241,7 @@ export class BrowserSessionManager {
     }
     if (!session.controlRevocationPending) return publicDto(session);
     try {
+      await this.stopNetworkObservation(session);
       await session.driver.recordingDiscard?.();
       if (session.driver.pauseAutomation && session.driver.manualState?.() !== "manual") {
         await session.driver.pauseAutomation();
@@ -2122,6 +2126,36 @@ export class BrowserSessionManager {
     }, value => value, false);
   }
 
+  private async stopNetworkObservation(session: ManagedSession): Promise<void> {
+    if (!session.networkGrant) return;
+    await session.driver?.stopNetworkObservation?.().catch(() => {});
+    session.networkGrant = undefined;
+  }
+
+  async networkQuery(scope: BrowserScope, pageId: unknown, cursor: unknown, limit: unknown): Promise<BrowserNetworkResult> {
+    if (typeof pageId !== "string" || !pageId || pageId.length > 200 ||
+        cursor !== undefined && (typeof cursor !== "string" || !networkCursorPattern.test(cursor)) ||
+        limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100)) {
+      throw new BrowserSessionError("Invalid network observation query.", 400);
+    }
+    const runId = scope.actorRunId ?? scope.runId;
+    if (!runId) return noNetworkEvidence("unsupported");
+    const session = this.ready(scope);
+    const epoch = session.dto.controlEpoch;
+    return this.pageAction(scope, session, "agent", epoch, async driver => {
+      if (pageId !== session.dto.activePageId) return noNetworkEvidence("interrupted");
+      if (!driver.networkQuery) return noNetworkEvidence("unsupported");
+      const grant = session.networkGrant;
+      if (cursor && (!grant || grant.runId !== runId || grant.epoch !== epoch || grant.pageId !== pageId)) {
+        return noNetworkEvidence("cursor_lost");
+      }
+      // A grant records collection ownership even when the transport fails after arming.
+      if (!cursor) session.networkGrant = {pageId, runId, epoch};
+      try { return await driver.networkQuery({pageId, cursor, limit}); }
+      catch { return noNetworkEvidence("unsupported"); }
+    }, result => result, false);
+  }
+
   async consoleQuery(scope: BrowserScope, query: BrowserConsoleQuery = {}, owner: BrowserControlOwner = "agent", expectedControlEpoch?: number): Promise<BrowserConsoleResult> {
     const session = this.ready(scope);
     return this.pageAction(scope, session, owner, expectedControlEpoch, async driver => {
@@ -2316,6 +2350,7 @@ export class BrowserSessionManager {
           session.dto = { ...session.dto, controlOwner: "operator", controlEpoch: session.dto.controlEpoch + 1, nextRunAgentId: undefined };
           await session.queue.catch(() => undefined);
           if (reason === "deployment_drain") {
+            await this.stopNetworkObservation(session);
             await driver.cancelPendingFileChooser("deployment_drain");
             await session.queue.catch(() => undefined);
             this.lifecycle(session, "prepared_for_application_restart");

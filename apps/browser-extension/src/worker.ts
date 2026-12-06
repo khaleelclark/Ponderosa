@@ -1,3 +1,4 @@
+import { BrowserNetworkBuffer, noNetworkEvidence } from "@ponderosa/core/browser-network";
 import { applicationUrl, serverOrigin, AuthenticationRequired } from "./policy.js";
 import { upload, clearUploads, managedUpload, attachManagedFile } from "./uploads.js";
 import type { LocalBrowserCommand as Command } from "@ponderosa/core";
@@ -18,11 +19,87 @@ let pausing: Promise<void> | undefined;
 let resuming: Promise<void> | undefined;
 const pageMode = new WeakSet<Connection>();
 const pageActions = new Set<Promise<unknown>>();
+let network: {
+  owner: Connection; tabId: number; epoch: number; origin: string; frameId?: string;
+  documentId?: string; buffer: BrowserNetworkBuffer; seen: Set<string>; timer: ReturnType<typeof setTimeout>;
+} | undefined;
+async function stopNetwork(preserve = false) {
+  const capture = network;
+  if (!capture) return;
+  if (!preserve) network = undefined;
+  clearTimeout(capture.timer);
+  if (preserve) capture.timer = setTimeout(() => {
+    if (network === capture) network = undefined;
+  }, Math.max(0, capture.buffer.endsAt + 30_000 - Date.now()));
+  if (capture.frameId) {
+    capture.frameId = undefined;
+    await chrome.debugger.sendCommand({tabId:capture.tabId}, "Network.disable").catch(() => {});
+  }
+}
+function networkTiming(origin: string, since: number) {
+  if (location.origin !== origin) return [];
+  return (performance.getEntriesByType("resource") as PerformanceResourceTiming[])
+    .filter(entry => ["fetch", "xmlhttprequest"].includes(entry.initiatorType) &&
+      performance.timeOrigin + entry.startTime >= since && URL.parse(entry.name)?.origin === origin)
+    .slice(-250)
+    .map(entry => ({at: Math.round(performance.timeOrigin + entry.responseEnd), start: entry.startTime, status: entry.responseStatus}));
+}
+async function networkQuery(current: Connection, access: Access, args: Record<string, unknown>) {
+  const limit = typeof args.limit === "number" ? args.limit : undefined;
+  const cursor = typeof args.cursor === "string" ? args.cursor : undefined;
+  if (!cursor) {
+    await stopNetwork();
+    const tab = await scopedTab(current, access.tabId, access);
+    const origin = applicationUrl(tab.url!).origin;
+    const source = pageMode.has(current) ? "resource_timing" : "cdp";
+    const buffer = new BrowserNetworkBuffer(source);
+    const timer = setTimeout(() => void stopNetwork(true), buffer.endsAt - Date.now());
+    const capture: NonNullable<typeof network> = {owner:current, tabId:access.tabId, epoch:access.epoch, origin, buffer, seen:new Set(), timer};
+    network = capture;
+    try {
+      if (source === "cdp") {
+        const tree = await cdp(current, access, "Page.getFrameTree") as {frameTree?: {frame?: {id: string; url: string}}};
+        const frame = tree.frameTree?.frame;
+        if (!frame || URL.parse(frame.url)?.origin !== origin) throw new Error("Page changed");
+        capture.frameId = frame.id;
+        await cdp(current, access, "Network.enable", {maxPostDataSize:0});
+      } else {
+        await runInPage(current, access, networkTiming, [origin, buffer.startedAt]);
+        capture.documentId = access.documentId;
+      }
+    } catch (error) {
+      await stopNetwork();
+      if (error instanceof AuthenticationRequired) throw error;
+      return noNetworkEvidence("interrupted");
+    }
+    return network === capture ? buffer.read(undefined, limit) : noNetworkEvidence("interrupted");
+  }
+  const capture = network;
+  if (!capture || capture.owner !== current || capture.tabId !== access.tabId || capture.epoch !== access.epoch ||
+      !cursor.startsWith(capture.buffer.id + ":")) return noNetworkEvidence("cursor_lost");
+  if (capture.buffer.source === "resource_timing" && capture.buffer.active) {
+    access.documentId = capture.documentId;
+    try {
+      for (const entry of await runInPage(current, access, networkTiming, [capture.origin, capture.buffer.startedAt])) {
+        const key = entry.start + ":" + entry.at;
+        if (capture.seen.has(key)) continue;
+        capture.seen.add(key);
+        capture.buffer.timing(entry.at, entry.status);
+      }
+    } catch (error) {
+      if (error instanceof AuthenticationRequired) throw error;
+      capture.buffer.interrupt();
+    }
+  }
+  return capture.buffer.read(cursor, limit);
+}
+
 async function pause(current: Connection): Promise<void> {
   if (connection !== current || current.revoked) return;
   if (pausing) return pausing;
   current.paused = true;
   current.epoch++;
+  void stopNetwork();
   pausing = (async () => {
     await Promise.allSettled([...attaching.values(), ...pageActions]);
     await clearAgentCursors(current);
@@ -74,6 +151,7 @@ function stop(): Promise<void> {
   const current = connection;
   if (!current) return Promise.resolve();
   current.revoked = true;
+  void stopNetwork();
   stopping = (async () => { try {
     if (current) {
       await Promise.allSettled([...attaching.values(), ...pageActions]);
@@ -376,6 +454,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
   // Each command owns its original authority; Resume cannot refresh it.
   const access: Access = { epoch: command.connectionEpoch, deadline: command.expiresAt, tabId: current.tabId };
   const args = command.args;
+  if (command.action === "network" && args.stop === true) { await stopNetwork(); return true; }
   if (command.action === "submissionClick" && typeof args.pageId !== "string") throw new Error("Submission requires the selected application tab.");
   await pages(current, access);
   check(current, access);
@@ -396,6 +475,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     await scopedTab(current, tabId, access);
     check(current, access);
     if (command.action === "activatePage") {
+      if (network && network.tabId !== tabId) await stopNetwork();
       await chrome.tabs.update(tabId, { active: true }); check(current, access); current.tabId = tabId;
     } else {
       const state = await pages(current, access) as { pages: { pageId: string }[] };
@@ -418,6 +498,7 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     access.tabId = tabId;
   }
   await guard(current, access);
+  if (command.action === "network") return networkQuery(current, access, args);
   if (pageMode.has(current)) {
     const origin = current.tabOrigin!;
     if (["info", "inspect"].includes(command.action)) return pageEvaluate(current, access, command.action, args);
@@ -553,11 +634,12 @@ async function loop(current: Connection): Promise<void> {
       let expiry: ReturnType<typeof setTimeout> | undefined;
       try {
         if (!Number.isFinite(command.expiresAt) || command.expiresAt <= Date.now()) throw new Error("Command expired");
-        expiry = setTimeout(() => { if (!current.paused && current.epoch === epoch) revoke(current); }, Math.min(15_000, command.expiresAt - Date.now()));
+        if (command.action !== "network") expiry = setTimeout(() => { if (!current.paused && current.epoch === epoch) revoke(current); }, Math.min(15_000, command.expiresAt - Date.now()));
         value = await execute(current, command);
       }
       catch (error) {
         if (error instanceof AuthenticationRequired || current.paused) { if (!current.paused) await pause(current); }
+        else if (command.action === "network") value = noNetworkEvidence("interrupted");
         else {
           failed = true;
           reinspect = error instanceof BrowserReinspectionRequired || error instanceof PageModeLimited;
@@ -588,7 +670,7 @@ async function connect(server: string, code: string, selectedTab?: ChromeTab, de
   try {
     const admission = offer ? undefined : desktop ?? await chrome.runtime.sendNativeMessage("org.ponderosa.local_browser", { origin, code }) as { proof?: string; error?: string };
     if (!offer && !admission?.proof) throw new Error(admission?.error ?? "Launch Chrome with the Ponderosa local browser launcher.");
-    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, submissionClick: true, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, proof: admission?.proof, ...(offer ? { singleTab: true } : {}), ...(desktop ? { desktopChat: desktop.chat } : {}), protocolVersion: 5, submissionClick: true, networkObservation: true, paused, url: offer?.url ?? (paused ? "about:blank" : tab.url), title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error("Pairing failed. Open Locally again.");
     const paired = await response.json() as { token: string; connection: { id: string } };
     if (!/^[A-Za-z0-9_-]{43}$/.test(paired.token ?? "") || !/^[a-f0-9-]{36}$/i.test(paired.connection?.id ?? "")) {
@@ -716,6 +798,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 chrome.tabs.onUpdated.addListener((id, changes) => {
   const current = connection;
   if (!current || !changes.url || (current.tabOrigin && id !== current.tabId)) return;
+  if (network?.tabId === id && URL.parse(changes.url)?.origin !== network.origin) {
+    network.buffer.interrupt();
+    void stopNetwork(true);
+  }
   if (current.tabOrigin && URL.parse(changes.url)?.origin !== current.tabOrigin) {
     void pause(current).catch(() => {});
     return;
@@ -732,12 +818,23 @@ chrome.tabs.onUpdated.addListener((id, changes) => {
 chrome.tabs.onRemoved.addListener(id => {
   tabOffers.delete(id);
   if (!connection) return;
+  if (network?.tabId === id) void stopNetwork();
   connection.attached = connection.attached.filter(tabId => tabId !== id);
   if (connection.tabOrigin && connection.tabId === id) revoke(connection);
 });
 chrome.tabs.onDetached.addListener((id, info) => { const current = connection; if (current && info.oldWindowId === current.windowId && current.attached.includes(id)) void detach(current, id).catch(() => revoke(current)); });
 chrome.windows.onRemoved.addListener(id => { if (id === connection?.windowId) revoke(); });
+chrome.debugger.onEvent.addListener((target, method, params) => {
+  const capture = network, current = connection;
+  if (!capture?.frameId || !current || current !== capture.owner || current.paused || current.revoked ||
+      current.epoch !== capture.epoch || current.tabId !== capture.tabId || target.tabId !== capture.tabId) return;
+  capture.buffer.cdp(method, params, capture.frameId, capture.origin);
+});
 chrome.debugger.onDetach.addListener(target => {
+  if (network && target.tabId === network.tabId) {
+    network.buffer.interrupt();
+    network.frameId = undefined;
+  }
   const current = connection, tabId = target.tabId;
   if (!current || tabId === undefined || !current.attached.includes(tabId) || detaching.has(tabId)) return;
   void chrome.tabs.get(tabId).then(() => { if (connection === current && current.attached.includes(tabId)) revoke(); }).catch(() => {

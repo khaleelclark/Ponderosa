@@ -487,6 +487,15 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
     }}}},
   },
   {
+    name: "ponderosa_browser_network",
+    description: "Observe bounded HTTP metadata for an inspected page under current Agent control. Call before the action with page_id, then read incrementally with the returned cursor. Report coverage gaps. HTTP evidence alone cannot prove a business outcome or authorize a retry.",
+    inputSchema: {type:"object", additionalProperties:false, required:["page_id"], properties:{
+      page_id:{type:"string",minLength:1,maxLength:200},
+      cursor:{type:"string",minLength:1,maxLength:60},
+      limit:{type:"integer",minimum:1,maximum:100},
+    }},
+  },
+  {
     name: "ponderosa_browser_recording_start",
     description: "Explicitly record an inspected owned page using CDP JPEG frames. Stops collecting after 60 seconds, 120 frames or 8 MiB encoded frames. No audio. Call recording_stop to publish the JSON frame recording. Visible page pixels may contain sensitive user data.",
     inputSchema: {type: "object", additionalProperties: false, required: ["page_id"], properties: {page_id: {type: "string", minLength: 1, maxLength: 200}}},
