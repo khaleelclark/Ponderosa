@@ -762,3 +762,70 @@ test('workflow-only Codex refresh admits the existing request in a fresh session
   assert.equal((await turns()).length,2);
  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
+
+test('incompatible native refresh recovers saved messages without carrying forward employer work', {timeout:45000}, async t=>{
+ let store,native;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Submission reconciliation'),agent=await f.createIdleAgent(chat,'Worker');
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  await f.send(agent.id,'Original employer action.');
+  const original=await until(async()=>(await turns())[0],'original task');
+  await native.sendTool('ponderosa_message',{text:'The result of the original action is uncertain.'});
+  await f.settled(agent.id);
+  const source=store.providerCommandContextBoundary(agent.id);
+  const originalRun=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId);
+  f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'Reconcile uncertain results using current permissions.'}));
+  new CapabilityPolicyStore(store.sqlite).put({
+   scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserInteract],
+  });
+
+  // Save both messages with their existing reservation holds before the scheduler runs.
+  const peek=CoordinationV3Store.prototype.peekNextRunnable;
+  CoordinationV3Store.prototype.peekNextRunnable=()=>undefined;
+  const saved=[];
+  let rollover,ambiguous;
+  try {
+   rollover=f.ok(await f.api('POST',`/api/agents/${agent.id}/compact`,{}));
+   const authority=new CoordinationV3Store(store.sqlite);
+   for(const message of ['Try again.','What evidence is available?']){
+    await f.send(agent.id,message);
+    const row=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND json_extract(payload_json,'$.dispatch.text')=?").get(agent.id,message);
+    assert.ok(row);
+    assert.ok(authority.holdSettingsTransitionReservation({projectId:chat.projectId,agentId:agent.id,activationId:row.id,fingerprint:'a'.repeat(64)}));
+    saved.push({id:row.id,message});
+   }
+   await f.send(agent.id,'Already dispatched input.');
+   ambiguous=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND json_extract(payload_json,'$.dispatch.text')='Already dispatched input.'").get(agent.id).id;
+   store.sqlite.prepare("INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)")
+    .run(source.executionId,ambiguous,new Date().toISOString());
+   assert.ok(authority.holdUncertainSettingsTransitionReservation({
+    projectId:chat.projectId,agentId:agent.id,activationId:ambiguous,scopeKey:originalRun.scope_key,fingerprint:'a'.repeat(64),
+   }));
+  } finally { CoordinationV3Store.prototype.peekNextRunnable=peek; }
+  await f.reopen();
+  const failed=await until(()=>store.sqlite.prepare("SELECT last_error FROM context_rollovers WHERE id=? AND state='failed'").get(rollover.rolloverId),'native preflight failure');
+  assert.match(failed.last_error,/handoff contract is incompatible/);
+  const {runtimeCapabilityAllows}=await import('../../apps/server/dist/runtime-capability-policy.js');
+  for(const [index,item] of saved.entries()){
+   const next=await until(async()=>(await turns())[index+1],'saved reconciliation message');
+   assert.notEqual(next.params.threadId,original.params.threadId);
+   const prompt=next.params.input[0].text;
+   assert.match(prompt,/CONTEXT RECOVERY/);
+   assert.ok(prompt.includes(item.message));
+   assert.match(JSON.stringify(next),/result of the original action is uncertain/);
+   const attached=store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(item.id);
+   assert.equal(attached.length,1);
+   const capability={agentId:agent.id,runId:attached[0].run_id};
+   assert.ok(runtimeCapabilityAllows(store,capability,'ponderosa_browser_inspect'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_act'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_open'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_upload'));
+   await native.sendTool('ponderosa_message',{text:'The earlier outcome remains uncertain.'});
+   await until(()=>store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(item.id),'saved message answered');
+  }
+  assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId),originalRun);
+  assert.equal((await turns()).length,3,'no native handoff or earlier task was submitted again');
+  assert.equal(store.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(ambiguous).state,'pending');
+  assert.equal(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(ambiguous),undefined);
+ },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});

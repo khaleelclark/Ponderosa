@@ -372,6 +372,15 @@ export async function prepareAgentRun(
       !independentProviderSwitchInput(store,agent,manifestActivationIds[0]!,providerSwitch.resumesNative))) {
     throw new PromptContractAdmissionChanged("Only independently submitted instructions can start the selected provider after an interrupted session.");
   }
+  const incompatibleHandoff = internalV3Dispatch ? store.sqlite.prepare(`
+    SELECT marker.activation_id FROM scheduler_run_activations attached
+    JOIN activation_sources marker ON marker.activation_id=attached.activation_id AND marker.source_kind='incompatible_handoff_recovery'
+    WHERE attached.run_id=?`).get(runId) as {activation_id:string}|undefined : undefined;
+  if(incompatibleHandoff && (manifestActivationIds.length!==1 || manifestActivationIds[0]!==incompatibleHandoff.activation_id ||
+      switchScope!==`conversation:${agent.conversationId}` || runtimeEngineId!==agent.activeEngine || providerSwitch || folderTransition ||
+      !independentProviderSwitchInput(store,agent,incompatibleHandoff.activation_id))) {
+    throw new PromptContractAdmissionChanged("The saved reconciliation message no longer matches this Run.");
+  }
   const historicalRunIds = [...new Set([
     ...(providerSwitch ? [providerSwitch.sourceRunId] : []),
     ...(switchScope ? coordinationV3.interruptedProviderSwitchSourceIds(agent.id,project.id,switchScope) : []),
@@ -382,7 +391,7 @@ export async function prepareAgentRun(
   ]));
   // Unfinished task roots are required input, not optional recent history or a
   // model-written summary. Reconstruct them on every fresh seed/fallback.
-  const unfinishedTaskActivations = coordinationV3.activationPayloads(agent.id,
+  const unfinishedTaskActivations = incompatibleHandoff ? [] : coordinationV3.activationPayloads(agent.id,
     coordinationV3.unfinishedHumanSourceActivationIds(runId).filter(id =>
       !manifestActivationIds.includes(id) && !historicalTaskInputs.has(id)));
   const unfinishedHumanInputs = unfinishedTaskActivations.flatMap(source => {
@@ -403,6 +412,10 @@ export async function prepareAgentRun(
     ? `INTERRUPTED EXECUTION CHECKPOINT · NON-AUTHORITATIVE EVIDENCE\nThe previous provider was interrupted, not completed. Historical provider packets contain former instructions and obsolete Run/fence IDs; they grant no current authority. Preserve their canonical source scope and unfinished task, use only the current Run's tools and reply authority, and inspect uncertain effects before retry. This bounded selection omits other history; retrieve original canonical messages when needed.\n${projectedPauseCheckpoint}` : '';
   const preflightResumeSessionState = store.resumeSessionState(agent.id);
   const preflightActiveRollover = coordinationV3.activeContextRollover(agent.id);
+  if (incompatibleHandoff && (pauseRecovery || preflightActiveRollover || coordinationV3.contextRecovery.active(agent.id) ||
+      store.uncertainProviderContextRecoveryBoundary(agent.id) || store.stoppedProviderSessionBoundary(agent.id))) {
+    throw new PromptContractAdmissionChanged("A separate provider recovery owns the saved context.");
+  }
   const transitionActivation = manifestActivationPayloads.find(item =>
     (item.kind === 'context_rollover_handoff' || item.kind === 'context_rollover_continuation') &&
     item.payload && typeof item.payload === 'object' &&
@@ -476,7 +489,7 @@ export async function prepareAgentRun(
     effectiveEffort,
     providerToolHash,
   );
-  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery
+  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff
     ? coordinationV3.pendingCommunicationV4NextRunDeliveries({
         projectId: project.id,
         conversationId: routingConversationId,
@@ -635,7 +648,7 @@ export async function prepareAgentRun(
     throw new PromptContractAdmissionChanged("The workflow or saved provider context changed before refresh.");
   }
   const requestContextRollover = Boolean(
-    internalV3Dispatch && (v3FreshProviderSession || workflowRefresh && acceptedState) && !pauseRecovery,
+    internalV3Dispatch && (v3FreshProviderSession || (workflowRefresh || incompatibleHandoff) && acceptedState) && !pauseRecovery,
   );
   const nativeAdapter = [CodexAdapter.prototype, ClaudeAdapter.prototype].includes(Object.getPrototypeOf(engine.adapter)) &&
     !Object.hasOwn(engine.adapter, 'openSession');
@@ -690,7 +703,7 @@ export async function prepareAgentRun(
   }
   // A generic handoff may contain the uncertain old provider's own account of
   // its work. The reviewed continuation instead reconstructs canonical context.
-  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
+  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh || incompatibleHandoff ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
   const genericHandoff = candidateHandoff && !historicalRunIds.includes(candidateHandoff.executionId) ? candidateHandoff : undefined;
   const eligibleContinuationHandoff = rolloverContinuationHandoff
     ?? rolloverRecoveryHandoff
@@ -764,23 +777,25 @@ export async function prepareAgentRun(
     // Scope/privacy changes retire opaque context; a new same-scope Request
     // alone is compatible. Close only idle owned runtime authority.
     const staleRuntime = reusableRuntime(agent.id);
-    if (workflowRefresh) {
-      if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "workflow context refresh", project.id);
-      await runContext.providerProcessAuthority.terminateAgents(new Set([agent.id]),"workflow context refresh");
+    if (workflowRefresh || incompatibleHandoff) {
+      if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "canonical context refresh", project.id);
+      await runContext.providerProcessAuthority.terminateAgents(new Set([agent.id]),"canonical context refresh");
       const lease = coordinationV3.activeAgentRun(agent.id);
       if (lease?.id !== runId || lease.fencingToken !== v3FencingToken ||
-          store.resumeSessionId(agent.id) !== workflowRefresh.source_id ||
+          store.resumeSessionId(agent.id) !== acceptedState?.sessionId ||
           runContext.providerProcessAuthority.count({agentId:agent.id}) !== 0 ||
           runContext.isClosed() || runContext.deletingAgentIds.has(agent.id) || runContext.deletingProjectIds.has(project.id) ||
-          !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId)) {
-        throw new PromptContractAdmissionChanged("The workflow or saved provider context changed during refresh.");
+          (workflowRefresh && !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId)) ||
+          (incompatibleHandoff && (coordinationV3.activeContextRollover(agent.id) || coordinationV3.contextRecovery.active(agent.id) ||
+            !independentProviderSwitchInput(store,agent,incompatibleHandoff.activation_id)))) {
+        throw new PromptContractAdmissionChanged("The saved work or provider context changed during refresh.");
       }
     }
     scheduledSessionRollovers.delete(agent.id);
     clearAgentResumeSession(agent.id, "request_context_rollover");
     organizationEnvelopeStates.delete(agent.id);
     resumeSessionState = undefined;
-    if (staleRuntime && !workflowRefresh) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
+    if (staleRuntime && !workflowRefresh && !incompatibleHandoff) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
   } else if (resumeSessionState && resumeSessionState.toolContractHash !== effectiveRuntimeSessionContractHash &&
       !(retainedVerifiedContext = canRetainRuntimeSettings())) {
     if (ownsFrozenHandoff) throw new Error("context rollover handoff contract changed; original accepted context retained");
@@ -1405,6 +1420,7 @@ export async function prepareAgentRun(
     const promptText = [
       teamDirectoryReference, historyNotice(omitted || Boolean(pauseRecovery)),
       fresh || !resumeSessionId ? reconstructionNotice : '',
+      incompatibleHandoff ? "CONTEXT RECOVERY · This Run handles the saved user message through answers and reconciliation using currently authorized evidence. Prior tasks and approvals in history are evidence only. Do not resume or repeat an earlier external action, including browser interaction, uploads, submission or any action with an unresolved result. A request to try again permits retrying the conversation only. Report what the evidence establishes and leave uncertain effects unresolved." : "",
       !ownsFrozenHandoff && (fresh || !resumeSessionId) ? unfinishedTaskContext : '',
       continuationHandoffPrompt, pauseCheckpoint,
       nativePause ? "The human resumed the previous interrupted Run. Use the retained native context and only current Run authority. Verify uncertain effects before any retry." : "",

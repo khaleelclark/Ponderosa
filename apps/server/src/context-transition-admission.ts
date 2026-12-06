@@ -1,6 +1,6 @@
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
-import { CapabilityPolicyStore, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
+import { CapabilityPolicyStore, failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS, isGrantOnlyRestrictionsChange, filterRuntimeToolsForCapabilities, runtimeRestrictions, PONDEROSA_HISTORY_TOOL, type Adapter, type ModelOption, type AgentDto, type ProjectDto } from '@ponderosa/core';
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from '@ponderosa/core/seed-history';
 import { ClaudeAdapter, CodexAdapter } from '@ponderosa/engines';
@@ -175,8 +175,57 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
   if(old&&old.id!==notice.id)ctx.workspace.classifyNotificationAsInternal(old.id);
  }
 }
+// A contract refusal before provider input is evidence about the handoff only.
+// Past task outcomes remain untouched and cannot authorize a retry.
+function releaseIncompatibleHandoffs(store: AgentStore): void {
+ const db=store.sqlite;
+ db.transaction(()=>{
+  const held=db.prepare(`SELECT a.id,a.agent_id,r.id AS rollover_id
+   FROM context_rollovers r
+   JOIN agents owner ON owner.id=r.agent_id AND owner.project_id=r.project_id AND owner.deleted_at IS NULL
+     AND owner.active_session_id=r.old_provider_session_id
+   JOIN scheduler_runs original ON original.id=r.source_run_id AND original.agent_id=r.agent_id
+     AND original.project_id=r.project_id AND original.scope_key=r.scope_key
+     AND original.status='completed' AND original.prompt_injection_state='injected'
+     AND original.provider_session_id=owner.active_session_id
+   JOIN provider_inputs packet ON packet.execution_id=original.id AND packet.agent_id=original.agent_id AND packet.project_id=original.project_id
+   JOIN activation_sources link ON link.source_kind='context_rollover' AND link.source_id=r.id
+   JOIN agent_activations handoff ON handoff.id=link.activation_id AND handoff.kind='context_rollover_handoff'
+   JOIN agent_activations a ON a.agent_id=r.agent_id AND a.project_id=r.project_id AND a.scope_key=r.scope_key
+   WHERE r.scope_key='conversation:'||owner.conversation_id
+     AND r.provider_session_generation=owner.active_session_id
+     AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.contractHash')=owner.active_session_contract_hash
+     AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.engineId')=owner.active_engine
+     AND ${failedSettingsHandoffUnsubmittedSql('r')}
+     AND instr(r.last_error,'context rollover handoff contract is incompatible; original accepted context retained')>0
+     AND a.kind='human_message' AND a.prompt_class='human' AND ${transitionUnsubmittedActivationSql('a')}
+     AND NOT EXISTS(SELECT 1 FROM activation_sources guard WHERE guard.activation_id=a.id
+       AND guard.source_kind IN ('task_decision','reviewed_steering','context_rollover','context_rollover_recovery','branch_guidance',
+         'task_decision_repair_wait','task_reply_repair_wait','settings_transition_hold'))
+     AND NOT EXISTS(SELECT 1 FROM context_rollovers other WHERE other.agent_id=r.agent_id AND other.id<>r.id
+       AND other.state IN ('requested','handoff_committed','session_retiring','continuation_ready','outcome_unknown'))
+     AND NOT EXISTS(SELECT 1 FROM scheduler_runs running WHERE running.agent_id=r.agent_id AND running.status IN ('leased','running'))
+     AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=r.agent_id AND pause.state IN ('paused','resume_requested'))
+     AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=r.agent_id AND recovery.state='unsupported_fenced')
+   ORDER BY r.created_at DESC,r.id DESC`).all() as {id:string;agent_id:string;rollover_id:string}[];
+  for(const item of held){
+   const agent=store.getAgent(item.agent_id);
+   if(!agent || !independentProviderSwitchInput(store,agent,item.id))continue;
+   const marked=db.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+    SELECT ?,'incompatible_handoff_recovery',? WHERE NOT EXISTS(SELECT 1 FROM activation_sources
+      WHERE activation_id=? AND source_kind='incompatible_handoff_recovery')`).run(item.id,item.rollover_id,item.id);
+   if(!marked.changes)continue;
+   db.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+    VALUES(?,'settings_transition_release',?),(?,'settings_transition_retry_pending','preflight')`)
+    .run(item.id,item.rollover_id,item.id);
+   db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").run(item.id);
+  }
+ })();
+}
+
 /** Fingerprints release only an admission recheck, never a notification. */
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
+ releaseIncompatibleHandoffs(ctx.store);
  const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state FROM activation_sources held
   JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'`).all() as Array<{id:string;project_id:string;agent_id:string;state:string}>;
  for(const row of rows)try{
@@ -369,6 +418,8 @@ export async function requestSettingsTransition(input: {
       .run(pending.id,pending.id,providerSwitch.sourceRunId);
     return true;
    }
+   if(row&&agent&&nativeAdapter&&independentProviderSwitchInput(store,agent,pending.id)&&store.sqlite.prepare(
+    "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(pending.id))return true;
    if(agent&&row&&unsettledSettingsTransitionPredecessor(store.sqlite,pending.projectId,pending.agentId,row.scope_key,pending.id))
     return hold('An earlier session handoff still needs cleanup or review. Open the Agent to check Context recovery.');
    if(stopped&&row){
