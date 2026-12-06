@@ -107,7 +107,7 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
 export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
   project=agent&&store.getChatContext(agent.conversationId),memory=localMemoryFor(app),session=store.resumeSessionState(agentId);
- const row=store.sqlite.prepare('SELECT payload_json,state,scope_key FROM agent_activations WHERE id=? AND project_id=? AND agent_id=?').get(activationId,projectId,agentId) as {scope_key:string}|undefined;
+ const row=store.sqlite.prepare('SELECT payload_json,state,scope_key,kind FROM agent_activations WHERE id=? AND project_id=? AND agent_id=?').get(activationId,projectId,agentId) as {scope_key:string;kind:string}|undefined;
  let grant:unknown;try{grant=memory&&agent?memory.getGrant(agent.conversationId,chat?.branchId?'branches':'dev'):undefined;}catch{grant='unavailable';}
  let policies:unknown;try{const p=new CapabilityPolicyStore(store.sqlite),resolved=p.resolveForAgent(agentId);policies=resolved.layers.map(layer=>[layer.scopeKind,layer.scopeId,p.get(layer.scopeKind,layer.scopeId)??null]);}catch{policies='unavailable';}
  let contractEvidence:unknown;
@@ -117,7 +117,7 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  const currentTools=providerToolContractHash([...providerDynamicTools(Boolean(memory)),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt());
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const prefs=workspace.getPreferences();
- const fingerprint=['settings-transition.v3',currentTools,contractEvidence,row,session,
+ const fingerprint=[row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.title,agent.handle,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions],
@@ -261,6 +261,20 @@ export function hasKnownRetainedMemory(store:AgentStore,agentId:string,originId:
       JOIN memory_exposure_runs e ON e.run_id=older.id WHERE e.pending<>0 OR e.uncertain<>0 OR e.unverified<>0
      LIMIT 1`)
       .get(originId,sourceId,sessionId,agentId,agentId,agentId,agentId,agentId));
+}
+
+export function ownsPendingWorkflowRequest(store: AgentStore, activationId: string, conversationId: string): boolean {
+ return Boolean(store.sqlite.prepare(`SELECT 1 FROM agent_activations activation
+   JOIN activation_sources source ON source.activation_id=activation.id AND source.source_kind='request'
+   JOIN coordination_requests request ON request.id=source.source_id
+   JOIN branch_attempts attempt ON attempt.request_id=request.id
+   JOIN branch_step_executions step ON step.id=attempt.step_execution_id
+   JOIN branch_executions execution ON execution.id=step.execution_id
+   WHERE activation.id=? AND activation.kind='coordination_request' AND request.state='open'
+     AND request.recipient_agent_id=activation.agent_id AND request.project_id=activation.project_id
+     AND request.conversation_id=? AND attempt.state='waiting' AND attempt.cancel_requested=0
+     AND step.state='waiting' AND execution.state IN ('running','waiting') AND execution.cancel_requested=0`)
+  .get(activationId,conversationId));
 }
 
 /** Reserve a real old-session handoff before eligible pending work is leased.
@@ -495,7 +509,7 @@ export async function requestSettingsTransition(input: {
      JSON.stringify(prior.restrictedCapabilityIds)===JSON.stringify(restrictions.restrictedCapabilityIds)&&
      JSON.stringify(prior.restrictedConnectorNames)===JSON.stringify(restrictions.restrictedConnectorNames);
    if((!changed&&!promptChanged&&!toolsChanged&&!grantExpansion) || (changed&&!modelChanged&&sameNativePolicy)){
-    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending'").run(pending.id);
+    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_retry_pending','workflow_context_refresh')").run(pending.id);
     return true;
    }
    if(exposure==='unknown')
@@ -528,11 +542,22 @@ export async function requestSettingsTransition(input: {
    const acceptedTail=store.acceptedProviderSessionCommunicationEventIds(agent.id);if(!acceptedTail)return hold('The prior context boundary is unavailable. The original work remains queued; review the Agent’s context before retrying.');
    const measured=store.acceptedProviderSessionContextUsage(agent.id)?.usage;
    const pressure=evaluateContextRolloverPressure(measured?{usedTokens:measured.usedTokens,...(measured.windowTokens===undefined?{}:{windowTokens:measured.windowTokens})}:{usedTokens:0},preferences);
-   const frozen=store.bindContextRolloverBoundary({agentId:agent.id,currentConversationId:agent.conversationId,submittedCommunicationEventIds:acceptedTail,maxUtf8Bytes:Math.min(pressure.lowWaterMark,MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES)});
+   const freshWorkflow=acceptedTail.length===0 && ownsPendingWorkflowRequest(store,pending.id,agent.conversationId);
+   const frozen=freshWorkflow?undefined:store.bindContextRolloverBoundary({agentId:agent.id,currentConversationId:agent.conversationId,submittedCommunicationEventIds:acceptedTail,maxUtf8Bytes:Math.min(pressure.lowWaterMark,MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES)});
    const reserved=store.sqlite.transaction(()=>{
    const selected=coordinationV3.peekNextRunnable({excludedAgentIds});
    if(!selected||selected.activationId!==candidate.activationId||selected.agentId!==candidate.agentId||selected.scopeKey!==candidate.scopeKey||
       initialFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
+   if (!frozen) {
+    if (!ownsPendingWorkflowRequest(store,pending.id,agent.conversationId) ||
+        !coordinationV3.settingsTransitionUnsubmittedActivation({projectId:pending.projectId,agentId:agent.id,activationId:pending.id,scopeKey:row.scope_key})) return false;
+    // Keep the real workflow request as the sole input of the fresh Run.
+    store.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=? AND source_kind='workflow_context_refresh' AND source_id<>?`)
+      .run(pending.id,accepted.sessionId);
+    store.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+      VALUES(?,'settings_transition_retry_pending','preflight'),(?,'workflow_context_refresh',?)`).run(pending.id,pending.id,accepted.sessionId);
+    return true;
+   }
    coordinationV3.requestContextRollover({projectId:agent.projectId,agentId:agent.id,oldProviderSessionId:accepted.sessionId,providerSessionGeneration:accepted.sessionId,
     ...(measured?{detectedOccupancy:measured.usedTokens,...(measured.aggregateTokens===undefined?{}:{aggregateTokens:measured.aggregateTokens}),...(measured.windowTokens===undefined?{}:{contextWindow:measured.windowTokens})}:{}),
     threshold:pressure.threshold,lowWaterMark:pressure.lowWaterMark,sourceRunId:boundary.executionId,sourceActivationIds:coordinationV3.activationIdsAttachedToRun(boundary.executionId,agent.id),scopeKey:row.scope_key,conversationId:agent.conversationId,
