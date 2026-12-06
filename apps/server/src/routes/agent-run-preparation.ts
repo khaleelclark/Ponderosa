@@ -1,6 +1,6 @@
 import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
 import {prepareWorkingCopyTransition} from "../working-copy-context-transition.js";
-import { hasKnownRetainedMemory, independentProviderSwitchInput, interruptedProviderSwitch, settingsTransitionTarget } from "../context-transition-admission.js";
+import { hasKnownRetainedMemory, independentProviderSwitchInput, interruptedProviderSwitch, ownsPendingWorkflowRequest, settingsTransitionTarget } from "../context-transition-admission.js";
 import { activationInputAttachmentSource, currentArtifactInputFiles, runtimeInputAttachment, runtimeInputFilesContext } from "../runtime-input-files.js";
 import type { RuntimeAttachmentCopy } from "../runtime-attachments.js";
 import {canonicalDefaultReplyRoute} from "../required-reply-route.js";
@@ -625,10 +625,21 @@ export async function prepareAgentRun(
     throw new Error('The target instructions changed during context transition; the original work remains queued.');
   if(settingsTransition?.targetRestrictionsHash && createHash('sha256').update(JSON.stringify(targetCapabilityRestrictions)).digest('hex')!==settingsTransition.targetRestrictionsHash)
     throw new Error('Access changed during context transition; the original work remains queued.');
-  const requestContextRollover = Boolean(
-    internalV3Dispatch && v3FreshProviderSession && !pauseRecovery,
-  );
   const acceptedState = store.resumeSessionState(agent.id);
+  const workflowRefresh = internalV3Dispatch && store.sqlite.prepare(`
+    SELECT source.activation_id,source.source_id FROM scheduler_run_activations attached
+    JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='workflow_context_refresh'
+    WHERE attached.run_id=?`).get(runId) as {activation_id:string;source_id:string}|undefined;
+  if (workflowRefresh && acceptedState && (
+      acceptedState.sessionId !== workflowRefresh.source_id || pauseRecovery || preflightActiveRollover || providerSwitch ||
+      manifestActivationIds.length !== 1 || manifestActivationIds[0] !== workflowRefresh.activation_id ||
+      store.acceptedProviderSessionCommunicationEventIds(agent.id)?.length !== 0 ||
+      !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId))) {
+    throw new PromptContractAdmissionChanged("The workflow or saved provider context changed before refresh.");
+  }
+  const requestContextRollover = Boolean(
+    internalV3Dispatch && (v3FreshProviderSession || workflowRefresh && acceptedState) && !pauseRecovery,
+  );
   const nativeAdapter = [CodexAdapter.prototype, ClaudeAdapter.prototype].includes(Object.getPrototypeOf(engine.adapter)) &&
     !Object.hasOwn(engine.adapter, 'openSession');
   const pausedSession = pauseRecovery?.phase === 'source' && nativeAdapter && Boolean(
@@ -682,7 +693,7 @@ export async function prepareAgentRun(
   }
   // A generic handoff may contain the uncertain old provider's own account of
   // its work. The reviewed continuation instead reconstructs canonical context.
-  const candidateHandoff = reviewedSteeringRun || providerSwitch ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
+  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
   const genericHandoff = candidateHandoff && !historicalRunIds.includes(candidateHandoff.executionId) ? candidateHandoff : undefined;
   const eligibleContinuationHandoff = rolloverContinuationHandoff
     ?? rolloverRecoveryHandoff
@@ -754,11 +765,23 @@ export async function prepareAgentRun(
     // Scope/privacy changes retire opaque context; a new same-scope Request
     // alone is compatible. Close only idle owned runtime authority.
     const staleRuntime = reusableRuntime(agent.id);
+    if (workflowRefresh) {
+      if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "workflow context refresh", project.id);
+      await runContext.providerProcessAuthority.terminateAgents(new Set([agent.id]),"workflow context refresh");
+      const lease = coordinationV3.activeAgentRun(agent.id);
+      if (lease?.id !== runId || lease.fencingToken !== v3FencingToken ||
+          store.resumeSessionId(agent.id) !== workflowRefresh.source_id ||
+          runContext.providerProcessAuthority.count({agentId:agent.id}) !== 0 ||
+          runContext.isClosed() || runContext.deletingAgentIds.has(agent.id) || runContext.deletingProjectIds.has(project.id) ||
+          !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId)) {
+        throw new PromptContractAdmissionChanged("The workflow or saved provider context changed during refresh.");
+      }
+    }
     scheduledSessionRollovers.delete(agent.id);
     clearAgentResumeSession(agent.id, "request_context_rollover");
     organizationEnvelopeStates.delete(agent.id);
     resumeSessionState = undefined;
-    if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
+    if (staleRuntime && !workflowRefresh) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
   } else if (resumeSessionState && resumeSessionState.toolContractHash !== effectiveRuntimeSessionContractHash &&
       !(retainedVerifiedContext = canRetainRuntimeSettings())) {
     if (ownsFrozenHandoff) throw new Error("context rollover handoff contract changed; original accepted context retained");

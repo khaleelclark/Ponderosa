@@ -701,3 +701,52 @@ for (const interruption of ['pause','stop','restart','peer request']) {
   },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine: async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
  });
 }
+
+test('workflow-only Codex refresh admits the existing request in a fresh session', {timeout:30000}, async t=>{
+ let store,native;
+ await withFixture(t,async f=>{
+  const owner=f.ok(await f.api('POST','/api/branches',{name:'Profile workflow',idempotencyKey:randomUUID()}));
+  const chat=f.ok(await f.api('POST',`/api/branches/${owner.id}/chats`,{label:'Workflow-only context',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
+  const agent=f.ok(await f.api('POST',`/api/branches/engine/projects/${chat.projectId}/agents`,{
+   title:'Profile worker',engine:'codex',conversationId:chat.id,idempotencyKey:randomUUID(),
+  }));
+  const definition={
+   schema:'ponderosa.branch.v1',name:'Profile workflow',trigger:{kind:'manual'},entry:'qualify',controls:[],
+   steps:[{id:'qualify',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Apply the workflow qualification criteria.'}],
+   edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}},
+  };
+  const branch=f.ok(await f.api('POST','/api/branches/deploy',{
+   chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:randomUUID(),definition,bindings:{agents:{worker:agent.id},directories:{}},
+  }));
+  const start=input=>f.api('POST',`/api/branches/${branch.id}/executions`,{occurrenceKey:randomUUID(),input}).then(f.ok);
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  const settled=execution=>until(()=>store.sqlite.prepare("SELECT 1 FROM branch_executions WHERE id=? AND state='completed'").get(execution.id),'workflow completed');
+  const first=await start('Initial profile record');
+  const initial=await until(async()=>(await turns())[0],'first workflow task');
+  assert.match(JSON.stringify(initial),/Initial profile record/);
+  await native.sendTool('ponderosa_update_request',{text:'Initial profile verified'});
+  await settled(first);
+  await f.settled(agent.id,[],'/api/branches/engine');
+  assert.deepEqual(store.acceptedProviderSessionCommunicationEventIds(agent.id),[]);
+  const oldSession=store.resumeSessionId(agent.id);
+  f.ok(await f.api('PATCH',`/api/branches/engine/agents/${agent.id}`,{model:'fixture-next'}));
+  const second=await start('Current profile input from the workflow');
+  const task=await until(async()=>(await turns())[1],'current workflow task');
+  assert.notEqual(task.params.threadId,oldSession);
+  assert.equal(task.params.model,'fixture-next');
+  assert.match(JSON.stringify(task),/Current profile input from the workflow/);
+  assert.match(JSON.stringify(task),/Apply the workflow qualification criteria/);
+  assert.doesNotMatch(JSON.stringify(task),/Initial profile record|continuation handoff/i);
+  await native.sendTool('ponderosa_update_request',{text:'Current profile verified'});
+  await settled(second);
+  for(const {id} of [first,second]){
+   const result=store.sqlite.prepare(`SELECT attempt.request_id, attempt.state FROM branch_attempts attempt
+    JOIN branch_step_executions step ON step.id=attempt.step_execution_id WHERE step.execution_id=?`).all(id);
+   assert.equal(result.length,1);
+   assert.equal(result[0].state,'completed');
+  }
+  assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND provider_session_id=? AND status='completed'").get(agent.id,oldSession).n,1);
+  assert.equal(store.resumeSessionId(agent.id),task.params.threadId);
+  assert.equal((await turns()).length,2);
+ },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});
