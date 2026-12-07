@@ -36,9 +36,22 @@ test('provider-switch reconciliation preserves exact input eligibility and settl
  const key='settings-transition:cancelled',resolved=[];
  const notice={dedupeKey:key,status:'open',projectId:agent.projectId,agentId:agent.id,workContext:{activationIds:['cancelled']}};
  let fingerprints=0;
+ db.prepare(`INSERT INTO context_rollovers
+  (id,project_id,agent_id,state,old_provider_session_id,provider_session_generation,detected_occupancy,threshold,
+   low_water_mark,compaction_cutoff_ordinal,recent_tail_event_ids_json,recent_tail_hashes_json,
+   source_run_id,source_activation_ids_json,scope_key,last_error,created_at,updated_at,terminal_at)
+  VALUES('unrelated','project','agent','failed','old','old',0,1,0,0,'[]','[]','run','[]','conversation:other',
+    'context rollover handoff contract is incompatible; original accepted context retained',?,?,?)`).run(now,now,now);
+ const transaction=db.transaction;
+ let recoveryTransactions=0;
+ db.transaction=function(callback){
+  recoveryTransactions++;
+  return transaction.call(this,callback);
+ };
  reconcileSettingsTransitionReservations({app:{},store,coordinationV3:coordination,
   workspace:{getNotificationByDedupeKey:()=>notice,getPreferences:()=>{fingerprints++;return {};},forEachNotification:visit=>visit(notice)},
   resolveOperationalNotification:(...args)=>resolved.push(args)});
+ assert.equal(recoveryTransactions,0,'a failure in another scope cannot require the recovery proof transaction');
  assert.deepEqual(resolved,[[key,true]]);
  assert.equal(fingerprints,0);
  assert.ok(db.prepare(`SELECT 1 FROM activation_sources

@@ -774,6 +774,7 @@ test('incompatible native refresh recovers saved messages without carrying forwa
   await f.settled(agent.id);
   const source=store.providerCommandContextBoundary(agent.id);
   const originalRun=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId);
+  const delivered=store.sqlite.prepare('SELECT activation_id FROM scheduler_run_activations WHERE run_id=?').get(source.executionId).activation_id;
   f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'Reconcile uncertain results using current permissions.'}));
   new CapabilityPolicyStore(store.sqlite).put({
    scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserInteract],
@@ -811,7 +812,7 @@ test('incompatible native refresh recovers saved messages without carrying forwa
    assert.notEqual(next.params.threadId,original.params.threadId);
    const prompt=next.params.input[0].text;
    assert.match(prompt,/CONTEXT RECOVERY/);
-   assert.ok(prompt.includes(item.message));
+   assert.equal(prompt.split(item.message).length-1,1,'saved input appears exactly once in its provider turn');
    assert.match(JSON.stringify(next),/result of the original action is uncertain/);
    const attached=store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(item.id);
    assert.equal(attached.length,1);
@@ -825,7 +826,12 @@ test('incompatible native refresh recovers saved messages without carrying forwa
   }
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId),originalRun);
   assert.equal((await turns()).length,3,'no native handoff or earlier task was submitted again');
+  assert.equal(store.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(delivered).state,'consumed');
   assert.equal(store.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(ambiguous).state,'pending');
-  assert.equal(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(ambiguous),undefined);
+  assert.ok(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").get(ambiguous));
+  for(const id of [delivered,ambiguous]){
+   assert.deepEqual(store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id),[{run_id:originalRun.id}]);
+   assert.equal(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(id),undefined);
+  }
  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });

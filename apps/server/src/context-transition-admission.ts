@@ -175,10 +175,18 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
   if(old&&old.id!==notice.id)ctx.workspace.classifyNotificationAsInternal(old.id);
  }
 }
+const incompatibleHandoffReason='context rollover handoff contract is incompatible; original accepted context retained';
+
 // A contract refusal before provider input is evidence about the handoff only.
 // Past task outcomes remain untouched and cannot authorize a retry.
 function releaseIncompatibleHandoffs(store: AgentStore): void {
  const db=store.sqlite;
+ // Probe queued work first so idle checks never walk historical handoffs.
+ if(!db.prepare(`SELECT 1 FROM agent_activations a
+  WHERE a.state IN ('pending','retry_pending') AND a.kind='human_message' AND a.prompt_class='human'
+    AND EXISTS(SELECT 1 FROM context_rollovers r WHERE r.agent_id=a.agent_id AND r.state='failed'
+      AND r.project_id=a.project_id AND r.scope_key=a.scope_key AND instr(r.last_error,?)>0)
+  LIMIT 1`).get(incompatibleHandoffReason))return;
  db.transaction(()=>{
   const held=db.prepare(`SELECT a.id,a.agent_id,r.id AS rollover_id
    FROM context_rollovers r
@@ -197,7 +205,7 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
      AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.contractHash')=owner.active_session_contract_hash
      AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.engineId')=owner.active_engine
      AND ${failedSettingsHandoffUnsubmittedSql('r')}
-     AND instr(r.last_error,'context rollover handoff contract is incompatible; original accepted context retained')>0
+     AND instr(r.last_error,?)>0
      AND a.kind='human_message' AND a.prompt_class='human' AND ${transitionUnsubmittedActivationSql('a')}
      AND NOT EXISTS(SELECT 1 FROM activation_sources guard WHERE guard.activation_id=a.id
        AND guard.source_kind IN ('task_decision','reviewed_steering','context_rollover','context_rollover_recovery','branch_guidance',
@@ -207,7 +215,7 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
      AND NOT EXISTS(SELECT 1 FROM scheduler_runs running WHERE running.agent_id=r.agent_id AND running.status IN ('leased','running'))
      AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=r.agent_id AND pause.state IN ('paused','resume_requested'))
      AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=r.agent_id AND recovery.state='unsupported_fenced')
-   ORDER BY r.created_at DESC,r.id DESC`).all() as {id:string;agent_id:string;rollover_id:string}[];
+   ORDER BY r.created_at DESC,r.id DESC`).all(incompatibleHandoffReason) as {id:string;agent_id:string;rollover_id:string}[];
   for(const item of held){
    const agent=store.getAgent(item.agent_id);
    if(!agent || !independentProviderSwitchInput(store,agent,item.id))continue;
