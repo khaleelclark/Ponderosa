@@ -36,22 +36,36 @@ test('provider-switch reconciliation preserves exact input eligibility and settl
  const key='settings-transition:cancelled',resolved=[];
  const notice={dedupeKey:key,status:'open',projectId:agent.projectId,agentId:agent.id,workContext:{activationIds:['cancelled']}};
  let fingerprints=0;
- db.prepare(`INSERT INTO context_rollovers
+ db.prepare(`INSERT INTO agents
+  (id,project_id,conversation_id,title,handle,active_engine,active_session_id,created_at,updated_at,working_copy_json)
+  VALUES('agent','project','chat','Agent','agent','codex','current',?,?,'{}')`).run(now,now);
+ const insertRun=db.prepare(`INSERT INTO scheduler_runs
+  (id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,prompt_injection_state,provider_session_id,
+   heartbeat_at,created_at,updated_at,terminal_at,scope_key)
+  VALUES(?,'project','agent',?,'fixture',?,?,?,?,?,?,?,?,'conversation:chat')`);
+ insertRun.run('old-source','completed',now,1,'injected','old',now,now,now,now);
+ insertRun.run('current-source','failed',now,2,'not_injected','current',now,now,now,now);
+ const insertRollover=db.prepare(`INSERT INTO context_rollovers
   (id,project_id,agent_id,state,old_provider_session_id,provider_session_generation,detected_occupancy,threshold,
-   low_water_mark,compaction_cutoff_ordinal,recent_tail_event_ids_json,recent_tail_hashes_json,
-   source_run_id,source_activation_ids_json,scope_key,last_error,created_at,updated_at,terminal_at)
-  VALUES('unrelated','project','agent','failed','old','old',0,1,0,0,'[]','[]','run','[]','conversation:other',
-    'context rollover handoff contract is incompatible; original accepted context retained',?,?,?)`).run(now,now,now);
- const transaction=db.transaction;
- let recoveryTransactions=0;
- db.transaction=function(callback){
-  recoveryTransactions++;
-  return transaction.call(this,callback);
+   low_water_mark,compaction_cutoff_ordinal,compaction_cutoff_event_id,recent_tail_event_ids_json,recent_tail_hashes_json,
+   source_run_id,source_activation_ids_json,scope_key,last_error,created_at,updated_at,terminal_at,cycle_number)
+  VALUES(?,'project','agent',?,?,?,0,1,0,1,'cut','[]','[]',?,'[]',?,?,?,?,?,?)`);
+ const incompatible='context rollover handoff contract is incompatible; original accepted context retained';
+ insertRollover.run('stale-session','failed','old','old','old-source','conversation:chat',incompatible,now,now,now,1);
+ insertRollover.run('unsubmitted-source','failed','current','current','current-source','conversation:chat',incompatible,now,now,now,1);
+ insertRollover.run('unrelated','failed','current','current','current-source','conversation:other',incompatible,now,now,now,2);
+ insertRollover.run('competing','requested','current','current','current-source','conversation:chat',null,now,now,null,3);
+ db.pragma('query_only = ON');
+ const prepare=db.prepare;
+ let proofPreparations=0;
+ db.prepare=function(sql){
+  if(sql.startsWith('SELECT a.id,a.agent_id,r.id AS rollover_id'))proofPreparations++;
+  return prepare.call(this,sql);
  };
  reconcileSettingsTransitionReservations({app:{},store,coordinationV3:coordination,
   workspace:{getNotificationByDedupeKey:()=>notice,getPreferences:()=>{fingerprints++;return {};},forEachNotification:visit=>visit(notice)},
   resolveOperationalNotification:(...args)=>resolved.push(args)});
- assert.equal(recoveryTransactions,0,'a failure in another scope cannot require the recovery proof transaction');
+ assert.equal(proofPreparations,0,'stale sessions and failed unsubmitted sources skip the full recovery proof');
  assert.deepEqual(resolved,[[key,true]]);
  assert.equal(fingerprints,0);
  assert.ok(db.prepare(`SELECT 1 FROM activation_sources

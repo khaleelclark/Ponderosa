@@ -176,6 +176,15 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
  }
 }
 const incompatibleHandoffReason='context rollover handoff contract is incompatible; original accepted context retained';
+const incompatibleHandoffSourceJoins=`
+   JOIN agents owner ON owner.id=r.agent_id AND owner.project_id=r.project_id AND owner.deleted_at IS NULL
+     AND owner.active_session_id=r.old_provider_session_id
+     AND r.scope_key='conversation:'||owner.conversation_id
+     AND r.provider_session_generation=owner.active_session_id
+   JOIN scheduler_runs original ON original.id=r.source_run_id AND original.agent_id=r.agent_id
+     AND original.project_id=r.project_id AND original.scope_key=r.scope_key
+     AND original.status='completed' AND original.prompt_injection_state='injected'
+     AND original.provider_session_id=owner.active_session_id`;
 
 // A contract refusal before provider input is evidence about the handoff only.
 // Past task outcomes remain untouched and cannot authorize a retry.
@@ -184,25 +193,19 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
  // Probe queued work first so idle checks never walk historical handoffs.
  if(!db.prepare(`SELECT 1 FROM agent_activations a
   WHERE a.state IN ('pending','retry_pending') AND a.kind='human_message' AND a.prompt_class='human'
-    AND EXISTS(SELECT 1 FROM context_rollovers r WHERE r.agent_id=a.agent_id AND r.state='failed'
+    AND EXISTS(SELECT 1 FROM context_rollovers r ${incompatibleHandoffSourceJoins}
+      WHERE r.agent_id=a.agent_id AND r.state='failed'
       AND r.project_id=a.project_id AND r.scope_key=a.scope_key AND instr(r.last_error,?)>0)
   LIMIT 1`).get(incompatibleHandoffReason))return;
  db.transaction(()=>{
   const held=db.prepare(`SELECT a.id,a.agent_id,r.id AS rollover_id
    FROM context_rollovers r
-   JOIN agents owner ON owner.id=r.agent_id AND owner.project_id=r.project_id AND owner.deleted_at IS NULL
-     AND owner.active_session_id=r.old_provider_session_id
-   JOIN scheduler_runs original ON original.id=r.source_run_id AND original.agent_id=r.agent_id
-     AND original.project_id=r.project_id AND original.scope_key=r.scope_key
-     AND original.status='completed' AND original.prompt_injection_state='injected'
-     AND original.provider_session_id=owner.active_session_id
+   ${incompatibleHandoffSourceJoins}
    JOIN provider_inputs packet ON packet.execution_id=original.id AND packet.agent_id=original.agent_id AND packet.project_id=original.project_id
    JOIN activation_sources link ON link.source_kind='context_rollover' AND link.source_id=r.id
    JOIN agent_activations handoff ON handoff.id=link.activation_id AND handoff.kind='context_rollover_handoff'
    JOIN agent_activations a ON a.agent_id=r.agent_id AND a.project_id=r.project_id AND a.scope_key=r.scope_key
-   WHERE r.scope_key='conversation:'||owner.conversation_id
-     AND r.provider_session_generation=owner.active_session_id
-     AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.contractHash')=owner.active_session_contract_hash
+   WHERE json_extract(packet.source_manifest_json,'$.normalRuntimeContract.contractHash')=owner.active_session_contract_hash
      AND json_extract(packet.source_manifest_json,'$.normalRuntimeContract.engineId')=owner.active_engine
      AND ${failedSettingsHandoffUnsubmittedSql('r')}
      AND instr(r.last_error,?)>0
