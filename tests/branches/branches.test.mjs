@@ -63,6 +63,7 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  assert.doesNotMatch(plan,/TEMP B-TREE/);
  const audit=[];
  const append=event=>audit.push(event);
+ f.branches.advance();
  const readExecution=t.mock.method(f.branches,'readExecution');
  for(let tick=0;tick<6;tick++){
   f.branches.publishAudit(append);
