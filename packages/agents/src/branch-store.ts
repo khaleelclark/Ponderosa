@@ -81,6 +81,7 @@ export class BranchStore {
   private unit?: BranchUnitContext;
   private unitGeneration = 0;
   private readonly functionalCursors = new Map<string, {preferAttempt:boolean; path:number}>();
+  private readonly approvalParked = new Set<string>();
   private advanceCursor = 0;
   private capacityMemo?: {generation:number; branches:Map<string,string[]>};
   private advanceCeiling = 0;
@@ -140,7 +141,11 @@ export class BranchStore {
   private selectedWrite(executionId: string): void {
     if(!this.unit)return;
     // A descendant write changes the executable owner-tree cut in the same transaction.
-    for(const owner of this.ancestors(executionId)){this.ensureCheckpointInvocation(owner.id);this.unit.written.add(owner.id);}
+    for (const owner of this.ancestors(executionId)) {
+      this.approvalParked.delete(owner.id);
+      this.ensureCheckpointInvocation(owner.id);
+      this.unit.written.add(owner.id);
+    }
   }
   private ensureCheckpointInvocation(executionId:string):void {
     if(this.checkpointInvocationRow(executionId))return;
@@ -3033,12 +3038,42 @@ export class BranchStore {
     this.capacityMemo={generation:this.unitGeneration,branches:new Map()};
     try { this.advanceExecutions(now); } finally { this.capacityMemo=undefined; }
   }
+  private isApprovalParked(id: string): boolean {
+    // A gate resolution is a selected write. Other runnable or independently
+    // changing work must remain visible to the reducer.
+    return Boolean(this.row(`SELECT 1 FROM branch_executions e
+      WHERE e.id=? AND e.state='waiting' AND e.cancel_requested=0
+        AND EXISTS(SELECT 1 FROM branch_step_executions s JOIN branch_gates g ON g.step_execution_id=s.id
+          WHERE s.execution_id=e.id AND g.state='waiting')
+        AND NOT EXISTS(SELECT 1 FROM branch_paths p WHERE p.execution_id=e.id AND (
+          p.state IN ('active','canceling') OR p.state='waiting' AND NOT EXISTS(
+            SELECT 1 FROM branch_gates g WHERE g.step_execution_id=p.step_execution_id AND g.state='waiting')))
+        AND NOT EXISTS(SELECT 1 FROM branch_step_executions s JOIN branch_attempts a ON a.step_execution_id=s.id
+          WHERE s.execution_id=e.id AND a.state IN ('prepared','waiting') AND a.cancel_requested=0
+            AND NOT EXISTS(SELECT 1 FROM branch_gates g WHERE g.step_execution_id=s.id AND g.attempt_id=a.id AND g.state='waiting'))
+        AND NOT EXISTS(SELECT 1 FROM branch_map_invocations m WHERE m.execution_id=e.id AND m.state='open')
+        AND NOT EXISTS(SELECT 1 FROM branch_executions child WHERE child.parent_execution_id=e.id
+          AND child.state IN ('queued','running','waiting'))`, id));
+  }
+
   private advanceExecutions(now:string):void {
-    let batch = this.rows("SELECT rowid AS position, id FROM branch_executions WHERE state IN ('queued','running','waiting') AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 100", this.advanceCursor, this.advanceCeiling);
+    // A raw transaction can roll back changes after this call. Use only its
+    // current visible state, without consulting or populating the parked set.
+    const parked = JSON.stringify(this.sqlite.inTransaction ? [] : [...this.approvalParked]);
+    // Chat deletion can start outside a Branch unit, so always admit it for cancellation.
+    const select = `SELECT e.rowid AS position, e.id FROM branch_executions e
+      WHERE e.state IN ('queued','running','waiting') AND e.rowid > ? AND e.rowid <= ?
+        AND (e.state!='waiting' OR e.cancel_requested!=0 OR e.id NOT IN (SELECT value FROM json_each(?))
+          OR EXISTS(SELECT 1 FROM branches b WHERE b.id=e.branch_id AND b.chat_id!=''
+            AND NOT EXISTS(SELECT 1 FROM conversations c WHERE c.id=b.chat_id
+              AND NOT EXISTS(SELECT 1 FROM project_deletion_pending p WHERE p.project_id=c.project_id)
+              AND NOT EXISTS(SELECT 1 FROM conversation_deletion_receipts d WHERE d.conversation_id=c.id))))
+      ORDER BY e.rowid LIMIT 100`;
+    let batch = this.rows(select, this.advanceCursor, this.advanceCeiling, parked);
     if (!batch.length) {
       this.advanceCursor = 0;
       this.advanceCeiling = this.row("SELECT COALESCE(MAX(rowid), 0) AS last FROM branch_executions")!.last;
-      batch = this.rows("SELECT rowid AS position, id FROM branch_executions WHERE state IN ('queued','running','waiting') ORDER BY rowid LIMIT 100");
+      batch = this.rows(select, this.advanceCursor, this.advanceCeiling, parked);
     }
     for (const row of batch) {
       this.advanceCursor = row.position;
@@ -3191,7 +3226,13 @@ export class BranchStore {
           else if (this.drivePaths(execution.id, now)) cursor.preferAttempt = true;
           this.aggregate(execution.id, now);
         }).immediate();
-        if (generation === this.unitGeneration) break;
+        if (generation === this.unitGeneration) {
+          if (!this.sqlite.inTransaction && this.isApprovalParked(row.id)) {
+            this.approvalParked.add(row.id);
+            this.functionalCursors.delete(row.id);
+          }
+          break;
+        }
         // Ambient raw transactions cannot expose intermediate committed frontiers.
         if (this.sqlite.inTransaction) break;
       }
