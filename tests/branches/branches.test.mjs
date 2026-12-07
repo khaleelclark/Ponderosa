@@ -33,6 +33,55 @@ function complete(f,id,text='result') {
  const requestId=f.branches.detail(id).attempts[0].requestId;
  f.coordination.updateRequest({requestId,updateId:`done:${requestId}`,kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text}});
 }
+
+test('idle scheduler skips parked approvals and scans only unpublished checkpoint audit rows after upgrade', async t => {
+ const f=fixture(t), executions=[];
+ for(let index=0;index<45;index++){
+  const input=f.deployment;
+  const branch=f.branches.deploy({...input,idempotencyKey:`parked-${index}`, definition:{
+   ...input.definition,entry:'review',steps:[{id:'review',kind:'human_gate',prompt:'Approve?',editable:false}],edges:[],
+  }});
+  executions.push(f.branches.accept(branch.id,`review-${index}`,'prepared'));
+ }
+ for(let turn=0;turn<8;turn++){
+  f.branches.advance();
+  await f.branches.unitSaver.drain();
+ }
+ assert.equal(executions.filter(({id})=>f.branches.detail(id).gates[0]?.state==='waiting').length,45);
+ const db=f.store.sqlite;
+ db.exec("UPDATE branch_checkpoints SET audit_published=1");
+ db.prepare(`WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<15000)
+   INSERT INTO branch_checkpoints(execution_id,transition_key,kind,evidence_json,created_at,audit_published)
+   SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
+ db.exec("DROP INDEX branch_checkpoints_pending_audit; DELETE FROM _schema_version WHERE name='0052_pending_checkpoint_audit.sql'");
+ f.reopen();
+ const migrated=f.store.sqlite;
+ const plan=migrated.prepare(`EXPLAIN QUERY PLAN SELECT c.*,e.branch_id,b.chat_id FROM branch_checkpoints c
+   JOIN branch_executions e ON e.id=c.execution_id JOIN branches b ON b.id=e.branch_id
+   WHERE c.audit_published=0 ORDER BY c.id LIMIT 100`).all().map(row=>row.detail).join('\n');
+ assert.match(plan,/branch_checkpoints_pending_audit/);
+ assert.doesNotMatch(plan,/TEMP B-TREE/);
+ const audit=[];
+ const append=event=>audit.push(event);
+ const readExecution=t.mock.method(f.branches,'readExecution');
+ for(let tick=0;tick<6;tick++){
+  f.branches.publishAudit(append);
+  f.branches.advance();
+  f.branches.publishAudit(append);
+ }
+ assert.equal(readExecution.mock.callCount(),0,'idle ticks must not enter the reducer for parked workflows');
+ assert.deepEqual(audit,[]);
+ const pending=migrated.prepare('SELECT id FROM branch_checkpoints ORDER BY id DESC LIMIT 103').all().map(({id})=>id).reverse();
+ migrated.prepare('UPDATE branch_checkpoints SET audit_published=0 WHERE id>=?').run(pending[0]);
+ f.branches.publishAudit(append);
+ assert.deepEqual(audit.map(event=>event.checkpointId),pending.slice(0,100));
+ assert.equal(migrated.prepare('SELECT count(*) n FROM branch_checkpoints WHERE audit_published=0').get().n,3);
+ f.branches.publishAudit(append);
+ assert.deepEqual(audit.map(event=>event.checkpointId),pending);
+ assert.equal(migrated.prepare('SELECT count(*) n FROM branch_checkpoints WHERE audit_published=0').get().n,0);
+ f.reopen();
+ f.branches.publishAudit(()=>assert.fail('published checkpoint replayed after restart'));
+});
 test('duplicate intake pins accepted version and restart never creates another Request',t=>{
  const f=fixture(t), e=f.branches.accept(f.branch.id,'event','one');
  assert.equal(f.branches.accept(f.branch.id,'event','one').id,e.id);
