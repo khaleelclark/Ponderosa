@@ -1,3 +1,4 @@
+import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
@@ -180,6 +181,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
           ${installationFence}
@@ -287,6 +289,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
           AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')

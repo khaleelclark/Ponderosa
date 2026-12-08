@@ -1,3 +1,4 @@
+import { branchAdmissionHeld, branchAdmissionHoldBranchSql } from "./branch-admission-hold.js";
 import type {BranchUnitTransaction} from "./branch-unit-saver.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -94,6 +95,7 @@ export class BranchTriggerStore {
   listDueScheduleTriggers(now = new Date().toISOString(), limit = 100, after?: { nextFireAt: string; id: string }, intervalNow = now): TriggerDefinitionDto[] {
     const rows = this.sqlite.prepare(`SELECT t.id FROM trigger_definitions t JOIN branches b ON b.id=t.branch_id
       WHERE t.enabled=1 AND b.enabled=1 AND b.deleting=0 AND b.trigger_id=t.id
+        AND NOT (${branchAdmissionHoldBranchSql(this.sqlite, 'b.id')})
         AND t.source_kind='schedule' AND t.next_fire_at<=?
         AND (t.next_fire_at<=? OR json_extract(t.source_config_json,'$.scheduleKind')='interval')
         AND (? IS NULL OR t.next_fire_at>? OR (t.next_fire_at=? AND t.id>?))
@@ -169,6 +171,7 @@ export class BranchTriggerStore {
         if (existing.input_hash !== hash) throw new Error("Automation occurrence idempotency conflict");
         return {occurrenceId:existing.id,state:existing.state,replayed:true};
       }
+      if (branchAdmissionHeld(this.sqlite, definition.branch_id)) throw new Error("Branch admission is held by the host");
       const id = randomUUID(), snapshot = this.getTriggerDefinition(definition.id)!;
       this.sqlite.prepare(`INSERT INTO trigger_occurrences
         (id,trigger_id,occurrence_key,project_id,agent_id,scope_key,payload_json,provenance_json,trigger_snapshot_json,payload_media_type,input_hash,
@@ -257,7 +260,7 @@ export class BranchTriggerStore {
   /** Called only inside the scheduler's admission transaction after capacity is checked. */
   activateScheduledCheck(id:string,now:string):string|undefined {
     const row=this.sqlite.prepare("SELECT * FROM trigger_occurrences WHERE id=? AND state='pending' AND activation_id IS NULL").get(id) as Row|undefined;
-    if(!row)return;
+    if(!row||branchAdmissionHeld(this.sqlite, row.branch_id))return;
     const config=JSON.parse(row.activation_config_json);if(!config.schedule)return;
     const definition=this.row(row.trigger_id);
     if(!definition?.enabled||!this.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND enabled=1 AND deleting=0 AND trigger_id=?').get(row.branch_id,row.trigger_id))return;
