@@ -1,3 +1,4 @@
+import type { DecisionDto } from "@ponderosa/core";
 import {nextIntervalTime} from "@ponderosa/core";
 import {localMemoryFor} from '../local-memory.js';
 import {packageExportDownloads,workingFolderOmissions} from '../package-export-downloads.js';
@@ -26,7 +27,7 @@ import {parseTokenUsageRange} from '../token-usage.js';
 import {resolveBranchAttention} from '../branch-attention.js';
 import {workspaceNotificationPage} from './notifications.js';
 
-export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; notify(): void }): void {
+export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
   const { branches, store, sources, notify } = context;
   // These routes inherit the existing operator-only request hook. Agent capability
   // tokens cannot turn Branch read access into private historical Request access.
@@ -491,11 +492,17 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       branchNames:Object.fromEntries(names.map(row=>[row.id,row.name])),
     } satisfies BranchHomeDto;
   });
-  app.get<{Params:{id:string}}>('/api/branches/attention/:id', (request,reply)=>{
+  app.get<{Params:{id:string}}>('/api/branches/attention/:id', async (request,reply)=>{
     reply.header('cache-control','no-store');
     const notice=context.workspace.getNotification(request.params.id);
     if(!notice)return {state:'unavailable'} as const;
-    return resolveBranchAttention(context,notice);
+    const destination = resolveBranchAttention(context,notice);
+    if (destination.target?.kind === "chat" && destination.target.focusMessageId?.startsWith("decision:")) {
+      const decision = context.workspace.getDecision(destination.target.focusMessageId.slice(9));
+      if (decision) await context.refreshAppApproval?.(decision);
+      return resolveBranchAttention(context, context.workspace.getNotification(notice.id) ?? notice);
+    }
+    return destination;
   });
   app.get<{Querystring:{search?:string}}>('/api/branches/contexts',async request=>{
     const search=(request.query.search??'').trim().slice(0,200);

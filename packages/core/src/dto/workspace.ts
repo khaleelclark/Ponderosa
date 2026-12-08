@@ -649,6 +649,26 @@ export interface DecisionAnswerDto {
   optionId?: string;
   attachmentIds?: string[];
 }
+export interface AppApprovalRevision {
+  revision: number;
+  reviewHash: string;
+}
+
+interface AppApprovalReceipt {
+  id: string;
+  approvedAt: string;
+}
+
+export type AppApproval = { app: "Job Radar" } & (
+  { state: "unavailable" } |
+  (AppApprovalRevision & { optionId: string; artifacts: Array<{ name: string; sha256: string }> } & (
+    { state: "current" } |
+    { state: "superseded"; currentDecisionId?: string; receipt?: AppApprovalReceipt } |
+    { state: "resolved"; receipt: AppApprovalReceipt }
+  ))
+);
+export type AppApprovalSettlement = Extract<AppApproval, { state: "superseded" | "resolved" }>;
+
 export interface DecisionDto {
   id: string;
   projectId: string;
@@ -701,6 +721,7 @@ export interface DecisionDto {
     size: number;
     expiresAt: string;
   };
+  appApproval?: AppApproval;
   status: "pending" | "resolved" | "cancelled";
   response?: { answers?: DecisionAnswerDto[]; optionId?: string; text?: string; attachments?: AssetDto[]; skipped?: true; respondedAt: string };
   createdAt: string;
@@ -708,6 +729,8 @@ export interface DecisionDto {
 }
 
 export interface ResolveDecisionRequest {
+  /** Exact packet shown to the operator. The owning app commits conditionally. */
+  appRevision?: AppApprovalRevision;
   answers?: DecisionAnswerDto[];
   /** Explicit operator cancellation; never an answer or approval. */
   skip?: true;

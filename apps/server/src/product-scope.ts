@@ -1,3 +1,4 @@
+import {isAppApproval,unavailableAppApproval,visibleAppApproval} from "./app-approval.js";
 import {browserOwnerFromId} from "@ponderosa/core";
 import {browserRouteUsesOwnerHandle} from "./browser-owner-route.js";
 import type {
@@ -514,6 +515,14 @@ export function registerProductScope(app:FastifyInstance,store:AgentStore,worksp
         if(key==='lastConversationId'&&typeof v==='string'&&!belongs(v,'conversation',product))continue;
         const next=product==='branches'&&['url','previewUrl','downloadUrl','thumbnailUrl','contentUrl'].includes(key)&&typeof v==='string'&&v.startsWith('/api/')?'/api/branches/engine/'+v.slice(5):filter(v,key==='response'&&typeof object.id==='string'&&typeof object.mode==='string'?workspace.getDecision(object.id):answer);
         if(next!==undefined)result[key]=next;
+      }
+      if (product === "branches" && object.mode === "approval" && typeof object.id === "string") {
+        const decision = workspace.getDecision(object.id);
+        if (decision && decisionInProduct(store, decision, product)) {
+          const approval = (object.appApproval as DecisionDto["appApproval"]) ?? decision.appApproval;
+          if (approval) result.appApproval = visibleAppApproval(store, workspace, decision, approval);
+          else if (isAppApproval(store, decision)) result.appApproval = unavailableAppApproval;
+        }
       }
       return result;
     };

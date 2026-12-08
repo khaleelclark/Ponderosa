@@ -1,3 +1,4 @@
+import { isAppApproval } from "./app-approval.js";
 import {projectReplyToolEvent} from "@ponderosa/engines";
 import {creationMessageKeys} from "./creation-message-identity.js";
 import { decisionQuestionPayload } from "./decision-payload.js";
@@ -706,6 +707,7 @@ export function createServerReadModels(context: ReadModelContext) {
   }
 
   function ensureDecisionResponseActivation(decision: DecisionDto): string | undefined {
+    if (isAppApproval(store, decision) && decision.appApproval?.state !== "resolved") return undefined;
     if (!decision.response || (decision.status !== "resolved" &&
         !(decision.status === "cancelled" && decision.response.skipped))) return undefined;
     const project = store.getProject(decision.projectId);
