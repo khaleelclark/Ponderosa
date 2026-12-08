@@ -1,6 +1,7 @@
 import { registerChatArchiveRoutes } from "./chat-archives.js";
 import {activeAgentProductSql} from '@ponderosa/agents';
-import {requestProduct} from '../product-scope.js';
+import {decisionInProduct,requestProduct} from '../product-scope.js';
+import {appApprovalOwner,appApprovalOption,isAppApproval,isAppApprovalRevision,readAppApproval} from '../app-approval.js';
 import { decisionAnswersError, chatBrowserOwnerId } from "@ponderosa/core";
 import { createReadStream, promises as fs } from "@ponderosa/native-host/fs";
 import os from "node:os";
@@ -155,7 +156,7 @@ type ApplicationRoutesContext =
 export function registerApplicationRoutes(
   app: PonderosaServer,
   context: ApplicationRoutesContext,
-): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"]} {
+): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
   const {
     opts,
     store,
@@ -751,6 +752,17 @@ registerDraftRoutes(
   ownerId => reconcilingAssetAgentIds.has(ownerId),
 );
 
+const appApprovals = {
+  store, workspace, publishWorkspaceSince,
+  ownerDeleting: (decision: DecisionDto) => deletingProjectIds.has(decision.projectId) ||
+    deletingAgentIds.has(decision.agentId) ||
+    deletingConversationIds.has(decision.conversationId ?? store.getAgent(decision.agentId)?.conversationId ?? ""),
+  wake: (decision: DecisionDto) => {
+    ensureDecisionResponseActivation(decision);
+    publishMessageDeliveryChanged(decision.agentId);
+    notifyScheduler();
+  },
+};
 const notificationRoutesOptions = {
   workspace,
   store,
@@ -763,9 +775,12 @@ app.get<{ Querystring: { id?: string; projectId?: string; conversationId?: strin
   if (request.query.id) {
     const {id,projectId,conversationId,agentId}=request.query;
     const decision=workspace.getDecision(id);
-    if(!decision||projectId&&decision.projectId!==projectId||agentId&&decision.agentId!==agentId)return [];
+    if(!decision||!decisionInProduct(store,decision,requestProduct(request))||projectId&&decision.projectId!==projectId||agentId&&decision.agentId!==agentId)return [];
     const owner=decision.conversationId??(conversationId?store.getAgent(decision.agentId)?.conversationId:undefined);
-    return !conversationId||owner===conversationId?[decision]:[];
+    if (conversationId && owner !== conversationId) return [];
+    const result = await readAppApproval(appApprovals, decision);
+    reply.header("cache-control", "no-store");
+    return !status || result.status === status ? [result] : [];
   }
   return workspace.listDecisions({
     projectId: request.query.projectId,
@@ -786,6 +801,32 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
   const current = workspace.getDecision(request.params.id);
   if (!current) return reply.code(404).send({ error: "Decision not found" });
   const body = request.body;
+  if (isAppApproval(store, current)) {
+    if (!decisionInProduct(store, current, requestProduct(request))) return reply.code(404).send({ error: "Decision not found" });
+    if (!appApprovalOwner(store, current) || appApprovals.ownerDeleting(current)) {
+      return reply.code(409).send({ error: "The app approval owner is unavailable." });
+    }
+    const optionId = appApprovalOption(current);
+    if (current.appApproval?.state === "superseded" || current.status === "cancelled" ||
+        !optionId || !body || body.optionId !== optionId || Object.keys(body).length !== 2 ||
+        !isAppApprovalRevision(body.appRevision) ||
+        (current.appApproval?.state === "resolved" &&
+          (current.appApproval.revision !== body.appRevision.revision || current.appApproval.reviewHash !== body.appRevision.reviewHash))) {
+      return reply.code(409).send({ error: "Review the current Job Radar packet before approving." });
+    }
+    if (current.status === "resolved" && (current.response?.optionId !== optionId ||
+        current.appApproval?.state !== "resolved")) {
+      return reply.code(409).send({ error: "This Decision was closed without a verified app receipt." });
+    }
+    const saved = await readAppApproval(appApprovals, current, body.appRevision);
+    if (saved.appApproval?.state === "resolved" &&
+        saved.appApproval.revision === body.appRevision.revision &&
+        saved.appApproval.reviewHash === body.appRevision.reviewHash) return saved;
+    if (saved.appApproval?.state === "superseded" || saved.appApproval?.state === "current") {
+      return reply.code(409).send({ error: "This Job Radar approval changed. Review the current Decision." });
+    }
+    return reply.code(503).send({ error: "Job Radar could not verify the approval. Check the Decision for a receipt before trying again." });
+  }
   if (!body || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).some(key => !["skip", "text", "optionId", "content", "attachmentIds", "answers"].includes(key)) ||
       (body.text !== undefined && typeof body.text !== "string") ||
@@ -1198,5 +1239,5 @@ if (opts.webDist) {
     }
   });
 }
-  return {createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation};
+  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation};
 }

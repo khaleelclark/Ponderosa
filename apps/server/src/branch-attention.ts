@@ -78,7 +78,7 @@ export function resolveBranchAttention(stores: AttentionStores, notice: Workspac
     const chat = chatTarget(decision.conversationId ?? store.getAgent(decision.agentId)?.conversationId);
     if (!chat || chat.projectId !== decision.projectId) return missing;
     return {
-      state:decision.status === 'pending' ? 'open' : decision.status,
+      state:decision.appApproval?.state === 'superseded' ? 'superseded' : decision.status === 'pending' ? 'open' : decision.status,
       reason:reason ?? decision.question, ...(decision.response?.respondedAt ? {receiptAt:decision.response.respondedAt} : {}),
       target:{kind:'chat',...chat,focusMessageId:`decision:${decision.id}`},
     };

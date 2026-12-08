@@ -99,7 +99,7 @@ function ScopedDecisionPanel({ projectId, conversationId, agentId, active = true
   }}>
     {decisions === undefined && <WorkspaceQueryError read={workspaceRead(`questions:${conversationId}`, 'Questions', query)} />}
     <WorkspaceQueryError read={workspaceRead(`questions:${conversationId}:focused`, 'Selected question', focused, active&&Boolean(focusDecisionId))} />
-    {receipt&&<Box sx={{p:1.25,overflowWrap:'anywhere'}}>
+    {receipt?.appApproval ? <DecisionCard decision={receipt} inline /> : receipt&&<Box sx={{p:1.25,overflowWrap:'anywhere'}}>
       <Typography ref={receiptHeading} tabIndex={-1} variant="subtitle2">{receipt.status==='resolved'?'Decision recorded':'Decision cancelled'}</Typography>
       <Typography variant="body2">{receipt.question}</Typography>
       {receipt.response?.optionId&&<Typography variant="body2">{receipt.options.find(option=>option.id===receipt.response?.optionId)?.label??'Selection recorded'}</Typography>}

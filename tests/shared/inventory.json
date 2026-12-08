@@ -1233,6 +1233,14 @@
       "origin": "Current-master Branch integration: shared import validation and atomic lifecycle binding"
     },
     {
+      "path": "tests/branches/app-approval-revision.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces, IPv4 loopback; no provider account",
+      "origin": "Operator approval revision and calling-app receipt authority"
+    },
+    {
       "path": "tests/branches/home.test.mjs",
       "feature": "branches",
       "lane": "server",
