@@ -35,7 +35,7 @@ import type {BranchGlobalSettings} from './branches/BranchGlobalSettings';
 import {WorkspaceConnectionNotice} from './WorkspaceConnectionNotice';
 import {SidebarResourceRow} from './SidebarResourceRow';
 import {branchRoutePath,branchWorkspaceRoute,branchSettingsSection,type BranchRoute} from '../branchesRouting';
-import {BranchNavigation,useBranchDraftGuard,useBranchNavigationGuard,useBranchWorkflowLeaveGuard} from './branches/BranchNavigation';
+import {BranchNavigation,useBranchDraftGuard,useBranchNavigationGuard,useBranchWorkflowLeaveGuard,type BranchNavigate} from './branches/BranchNavigation';
 import {BranchAttentionReason,BranchNotifications,BranchNotificationsProvider,useBranchAttention} from './branches/BranchNotifications';
 import AccountTreeOutlinedIcon from '@mui/icons-material/AccountTreeOutlined';
 import FileUploadOutlinedIcon from '@mui/icons-material/FileUploadOutlined';
@@ -121,7 +121,7 @@ function RetainedBranchSettings(props:ComponentProps<typeof BranchSettings>):JSX
 /** Branches has its own workflow-centered authoring and operations shell. */
 type Appearance={colorMode:ColorMode;onToggleColorMode():void};
 export function BranchesView(props:Appearance):JSX.Element{return <BranchNavigation>{router=><BranchesWorkspace {...router} {...props}/>}</BranchNavigation>}
-function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOpen,colorMode,onToggleColorMode}:Appearance&{route:BranchRoute;leaveConfirmation:ReactNode;leaveConfirmationOpen:boolean;navigate(route:BranchRoute,replace?:boolean,onAccepted?:()=>void):boolean}):JSX.Element{
+function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOpen,colorMode,onToggleColorMode}:Appearance&{route:BranchRoute;leaveConfirmation:ReactNode;leaveConfirmationOpen:boolean;navigate:BranchNavigate}):JSX.Element{
  const guard=useBranchNavigationGuard(),notify=useMutationNotification();
  const tab=route.tab,executionId=route.executionId??'';
  useAppViewport();
@@ -519,7 +519,8 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
  useBranchDraftGuard('workflow-editor',advancedDirty);
  const historyExecution=executions.find(e=>e.id===executionId);
  useEffect(()=>{if(historyExecution&&detail.data?.execution.id===historyExecution.id&&detail.data.execution.revision<historyExecution.revision)void detailPages.refetch()},[historyExecution?.id,historyExecution?.revision,detail.data?.execution.revision]);
- const detailOwned=Boolean(detail.data&&detail.data.execution.id===executionId&&detail.data.execution.branchId===draft.branchId&&route.branchId===draft.branchId);
+ const deniedAttentionRun=route.attentionId&&detail.error instanceof ApiRequestError&&[401,403,404,410].includes(detail.error.status);
+ const detailOwned=Boolean(!deniedAttentionRun&&detail.data&&detail.data.execution.id===executionId&&detail.data.execution.branchId===draft.branchId&&route.branchId===draft.branchId);
  useEffect(()=>{
   if(detailOwned&&detail.data)rememberedRuns.current.set(detail.data.execution.branchId,detail.data.execution.id);
  },[detailOwned,detail.data]);
@@ -760,7 +761,7 @@ function BranchesWorkspace({route,navigate,leaveConfirmation,leaveConfirmationOp
        <Stack spacing={2}>
         <WorkspaceQueryError initial={!detailOwned} read={workspaceRead(`execution:${executionId}`,"Run",detail,detailOwned)}/>{!detail.error&&executionId&&!detailOwned?<Typography role="status">Loading this Run…</Typography>:null}
         {tab==='executions'&&detailOwned&&detail.data&&<>
-         <ExecutionPanel key={detail.data.execution.id} authorityFresh={detailFresh} attentionGate={attention.target?.kind==='run'&&attention.query.data?.state==='open'&&attention.target.gateId?{id:attention.target.gateId,revision:attention.target.gateRevision!}:undefined} onRerun={openRerun} rerunDisabled={runUnconfirmed||run.isPending} viewStates={executionViewStates.current} detail={detail.data} definition={pinned.data?.id===detail.data.execution.versionId&&pinned.data.branchId===detail.data.execution.branchId?pinned.data.definition:undefined} onBudgetSettings={branchId=>navigate({branchId:branchId??draft.branchId,tab:'settings',settingsSection:'execution-controls'})} runLinks={<>
+         <ExecutionPanel key={detail.data.execution.id} authorityFresh={detailFresh&&!attention.query.isError} attentionGate={attention.target?.kind==='run'&&attention.query.data?.state==='open'&&attention.target.gateId?{id:attention.target.gateId,revision:attention.target.gateRevision!}:undefined} onRerun={openRerun} rerunDisabled={runUnconfirmed||run.isPending} viewStates={executionViewStates.current} detail={detail.data} definition={pinned.data?.id===detail.data.execution.versionId&&pinned.data.branchId===detail.data.execution.branchId?pinned.data.definition:undefined} onBudgetSettings={branchId=>navigate({branchId:branchId??draft.branchId,tab:'settings',settingsSection:'execution-controls'})} runLinks={<>
           {executionChats.data?.length?<Button sx={{alignSelf:'start'}} onClick={()=>navigate({...route,tab:'chats',attentionId:undefined,chatId:undefined,workspace:undefined})}>Open {executionChats.data.length} Temporary {executionChats.data.length===1?'Chat':'Chats'}</Button>:null}
           {executionChats.error&&<WorkspaceQueryError read={workspaceRead(`execution:${executionId}`,"Temporary Chats",executionChats)}/>}
          </>} onMoreResults={detailPages.hasNextPage?()=>void detailPages.fetchNextPage():undefined} loadingMoreResults={detailPages.isFetchingNextPage} evidenceControls={<>

@@ -127,7 +127,9 @@ function notificationSummaryText(openActionCount: number, unacknowledgedActionCo
   return "You’re all caught up";
 }
 
-export function NotificationPanel({ open, projects, firstPage, firstPageRevision, getFirstPageRevision, loading = false, loadFailed = false, onRetry, onClose, onNavigate, onOpenSettings, onOpenNotification, productScoped=false, externalError, onRetryExternal, externalErrorAction, openingNotificationId, restoreNotificationId }: {
+export type NotificationReturnPosition = {id:string;filter:NotificationFilter;olderPageCount:number;top:number};
+
+export function NotificationPanel({ open, projects, firstPage, firstPageRevision, getFirstPageRevision, loading = false, loadFailed = false, onRetry, onClose, onNavigate, onOpenSettings, onOpenNotification, productScoped=false, externalError, onRetryExternal, externalErrorAction, openingNotificationId, returnPosition }: {
   open: boolean;
   projects: ProjectDto[];
   firstPage?: WorkspaceNotificationPageDto;
@@ -139,13 +141,13 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   onClose(): void;
   onNavigate(route: Route): void;
   onOpenSettings?(): void;
-  onOpenNotification?(notification:WorkspaceNotificationDto,work?:boolean):void | Promise<void>;
+  onOpenNotification?(notification:WorkspaceNotificationDto,work?:boolean,position?:NotificationReturnPosition):void | Promise<void>;
   productScoped?:boolean;
   externalError?:string;
   onRetryExternal?():void;
   externalErrorAction?: ReactNode;
   openingNotificationId?: string;
-  restoreNotificationId?: string;
+  returnPosition?: NotificationReturnPosition;
 }): JSX.Element {
   const theme = useTheme();
   const fullScreen = useMediaQuery(theme.breakpoints.down("sm"));
@@ -187,6 +189,10 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string>();
   const wasOpen = useRef(false);
+  const scrollContent = useRef<HTMLDivElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const restoredPosition = useRef<NotificationReturnPosition>();
+  const [entered,setEntered] = useState(false);
   const availableProjectIds = useMemo(
     () => new Set(projects.map(project => project.id)),
     [projects],
@@ -214,20 +220,25 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   );
   const historyOperationActive = Boolean(activeHistoryOperation.current);
   useEffect(() => {
-    if (open && !wasOpen.current && !restoreNotificationId) {
-      replaceOlderPages(() => []);
-      retainedPagesCanonical.current = true;
-      reconciledRevision.current = firstPageRevision;
-      pendingReads.current.clear();
-      setHistoryReconcileFailed(false);
-      setFilter(openActionCount ? "attention" : "updates");
+    if (open && !wasOpen.current) {
+      setError(undefined);
+      if (returnPosition) setFilter(returnPosition.filter);
+      else {
+        replaceOlderPages(() => []);
+        retainedPagesCanonical.current = true;
+        reconciledRevision.current = firstPageRevision;
+        pendingReads.current.clear();
+        setHistoryReconcileFailed(false);
+        setFilter(openActionCount ? "attention" : "updates");
+      }
     }
     if (!open) {
       setLoadingOlder(false);
       setReconcilingOlder(false);
+      restoredPosition.current=undefined;
     }
     wasOpen.current = open;
-  }, [firstPageRevision, openActionCount, open, replaceOlderPages, restoreNotificationId]);
+  }, [firstPageRevision, openActionCount, open, replaceOlderPages, returnPosition]);
 
   useEffect(() => {
     if (!open || !firstPage || reconciledRevision.current === firstPageRevision) return;
@@ -342,7 +353,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   // Chat in each affected Project just to label a notice.
   const groups = groupNotificationsByProject(visibleNotifications);
 
-  const loadOlder = async () => {
+  const loadOlder = useCallback(async () => {
     const currentPages = olderPagesRef.current;
     const currentNextCursor = currentPages.length > 0
       ? currentPages.at(-1)?.nextCursor
@@ -400,7 +411,27 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
         setLoadingOlder(false);
       }
     }
-  };
+  }, [firstPage?.nextCursor, getFirstPageRevision, replaceOlderPages]);
+
+  useEffect(() => {
+    if(!open||!returnPosition||filter!==returnPosition.filter||!firstPage||restoredPosition.current===returnPosition)return;
+    if(activeHistoryOperation.current||reconciledRevision.current!==firstPageRevision||getFirstPageRevision()!==firstPageRevision)return;
+    if(olderPages.length<returnPosition.olderPageCount&&nextCursor){
+      if(!error)void loadOlder();
+      return;
+    }
+    if(!entered)return;
+    const content=scrollContent.current;
+    if(!content)return;
+    const row=content.querySelector<HTMLElement>(`[data-notification-id="${CSS.escape(returnPosition.id)}"] [role="button"]`);
+    content.scrollTop=returnPosition.top;
+    (row??closeButton.current)?.focus({preventScroll:true});
+    restoredPosition.current=returnPosition;
+  }, [entered, error, filter, firstPage, firstPageRevision, getFirstPageRevision, loadOlder, nextCursor, olderPages.length, open, reconcilingOlder, returnPosition]);
+
+  const positionFor = (item:WorkspaceNotificationDto):NotificationReturnPosition => ({
+    id:item.id,filter,olderPageCount:olderPages.length,top:scrollContent.current?.scrollTop??0,
+  });
 
   const markRead = (item: WorkspaceNotificationDto) => {
     const readAt = new Date().toISOString();
@@ -455,7 +486,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   };
   const navigateToNotification = async (item: WorkspaceNotificationDto) => {
     if (!isOpenAttention(item) && !item.readAt) markRead(item);
-    if(onOpenNotification){await onOpenNotification(item);return;}
+    if(onOpenNotification){await onOpenNotification(item,undefined,positionFor(item));return;}
     if (item.action?.kind === "open_settings") {
       onClose();
       onOpenSettings?.();
@@ -489,12 +520,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       setClearing(false);
     }
   };
-  return <><Dialog TransitionProps={{onEntered:()=>{
-    if(!restoreNotificationId)return;
-    const row=document.querySelector<HTMLElement>(`[data-notification-id="${CSS.escape(restoreNotificationId)}"] [role="button"]`);
-    row?.scrollIntoView({block:"nearest"});
-    row?.focus({preventScroll:true});
-  }}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
+  return <><Dialog TransitionProps={{onEntered:()=>setEntered(true),onExit:()=>setEntered(false)}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
     <Box component="header" sx={{ px: { xs: 2, sm: 3 }, pt: "max(16px, env(safe-area-inset-top, 0px))", pb: 1, flexShrink: 0 }}>
       <Typography
         id="notifications-title"
@@ -508,14 +534,14 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
           <Typography variant="h6" component="span" aria-hidden="true">Notifications</Typography>
           <Typography variant="body2" color="text.secondary">{!firstPage ? loadFailed ? "Notifications unavailable" : "Loading notifications…" : notificationSummaryText(openActionCount, unacknowledgedActionCount, unreadUpdateCount)}</Typography>
         </Box>
-        <IconButton aria-label="Close Notifications" onClick={onClose}><CloseIcon /></IconButton>
+        <IconButton ref={closeButton} aria-label="Close Notifications" onClick={onClose}><CloseIcon /></IconButton>
       </Stack>
     </Box>
     <Tabs value={filter} onChange={(_event, value) => setFilter(value as NotificationFilter)} aria-label="Notification Filters" sx={{ px: { xs: 1, sm: 2 }, minHeight: 42 }}>
       <Tab value="attention" label={`Needs Action (${openActionCount})`} sx={{ minHeight: 42 }} />
       <Tab value="updates" label={`Updates (${unreadUpdateCount})`} sx={{ minHeight: 42 }} />
     </Tabs>
-    <DialogContent dividers sx={{ px: { xs: 1, sm: 2 }, py: 1.5, overflowX: "hidden", overscrollBehavior: "contain", minWidth: 0 }}>
+    <DialogContent ref={scrollContent} dividers sx={{ px: { xs: 1, sm: 2 }, py: 1.5, overflowX: "hidden", overscrollBehavior: "contain", minWidth: 0 }}>
       {error ? <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert> : null}
       {externalError&&<Alert severity="error" sx={{mb:1}} action={externalErrorAction??(onRetryExternal?<Button onClick={onRetryExternal}>Retry</Button>:undefined)}>{externalError}</Alert>}
       {loadFailed ? <Alert severity="warning" sx={{ mb: 1 }} action={onRetry ? <Button color="inherit" onClick={onRetry}>Retry</Button> : undefined}>{firstPage ? "Notifications could not refresh. Showing the last loaded notifications." : "Notifications could not be loaded. Try again."}</Alert> : !firstPage && loading ? <Typography role="status">Loading notifications…</Typography> : null}
@@ -552,7 +578,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                     {attention?.evidenceUnavailable ? <Typography variant="caption" color="text.secondary" sx={{ width: "100%" }}>No additional cause details were retained for this older notice.</Typography> : null}
                     {(item.projectId||onOpenNotification&&item.branchId) && (item.kind === "operational" || ["coordination", "decision"].includes(item.category ?? "")) ? <Button size="small" onClick={(event) => {
                       event.stopPropagation();
-                      if(onOpenNotification){void onOpenNotification(item,true);return;}
+                      if(onOpenNotification){void onOpenNotification(item,true,positionFor(item));return;}
                       const route = notificationWorkRoute(item, availableProjectIds);
                       if (route) {
                         onClose();

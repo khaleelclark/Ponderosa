@@ -4,13 +4,15 @@ import {useQuery,useQueryClient} from '@tanstack/react-query';
 import {createContext,useContext,useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import type {BranchAttentionDto,WorkspaceNotificationDto} from '@ponderosa/core';
 import {realApi,requestJson} from '../../api/real';
+import {ApiRequestError} from '../../api/types';
 import {isOpenAttention} from '../../attention';
 import {branchRoutePath,branchWorkspaceRoute,type BranchRoute} from '../../branchesRouting';
 import {useNotifications} from '../../hooks/queries';
 import {notificationNavigationRoute} from '../../notificationNavigation';
-import {NotificationPanel} from '../NotificationPanel';
+import {NotificationPanel,type NotificationReturnPosition} from '../NotificationPanel';
+import type {BranchNavigate} from './BranchNavigation';
 
-type Navigate = (route:BranchRoute,replace?:boolean,onAccepted?:()=>void)=>boolean;
+type AttentionReturn = {id:string;top?:number;inbox?:NotificationReturnPosition};
 const InboxContext = createContext<{
  openInbox():void;
  openNotification(item:WorkspaceNotificationDto,element:HTMLElement):void;
@@ -38,24 +40,24 @@ function unavailableMessage(result?:BranchAttentionDto):string {
 
 /** One inbox survives workspace changes so Back can restore its loaded page and row. */
 export function BranchNotificationsProvider({route,navigate,children,onDestination}:{
- route:BranchRoute;navigate:Navigate;children:ReactNode;onDestination():void;
+ route:BranchRoute;navigate:BranchNavigate;children:ReactNode;onDestination():void;
 }) {
- const [open,setOpen]=useState(false),[restoreId,setRestoreId]=useState<string>(),[pending,setPending]=useState<string>();
+ const [open,setOpen]=useState(false),[restoreInbox,setRestoreInbox]=useState<NotificationReturnPosition>(),[pending,setPending]=useState<string>();
  const [failure,setFailure]=useState<{message:string;retry?:()=>void;fallback?:BranchAttentionDto['fallback']}>();
  const query=useNotifications(),client=useQueryClient();
  const projects=useQuery({queryKey:['branch-global-projects'],queryFn:()=>realApi.listProjects(),enabled:open});
  const inFlight=useRef<string>();
- const paths=useRef<{index:number;id:string;inbox:boolean;top?:number}>();
  const identity=useRef(route);identity.current=route;
- const close=()=>{setOpen(false);setRestoreId(undefined);setFailure(undefined);inFlight.current=undefined;setPending(undefined)};
- const openInbox=()=>{setRestoreId(undefined);setFailure(undefined);setOpen(true)};
+ const close=()=>{setOpen(false);setRestoreInbox(undefined);setFailure(undefined);inFlight.current=undefined;setPending(undefined)};
+ const openInbox=()=>{setRestoreInbox(undefined);setFailure(undefined);setOpen(true)};
  useLayoutEffect(()=>{
-  const source=paths.current;
-  if(!source||source.index!==window.history.state?.branchesIndex){
-   if(restoreId)close();
+  const source:AttentionReturn|undefined=window.history.state?.branchAttentionReturn;
+  if(!source){
+   if(restoreInbox)close();
    return;
   }
-  if(source.inbox){setRestoreId(source.id);setOpen(true);return;}
+  if(source.inbox){setRestoreInbox(source.inbox);setOpen(true);return;}
+  if(restoreInbox)close();
   const restore=()=>{
     if(document.querySelector('[data-branch-home-scroll]')?.getAttribute('aria-busy')==='true')return false;
     const button=document.querySelector<HTMLElement>(`[data-home-attention="${CSS.escape(source.id)}"]`)
@@ -73,17 +75,18 @@ export function BranchNotificationsProvider({route,navigate,children,onDestinati
   return ()=>observer.disconnect();
  },[route]);
 
- const go=(next:BranchRoute,source?:NonNullable<typeof paths.current>)=>{
+ const go=(next:BranchRoute,source?:AttentionReturn)=>{
   navigate(next,false,()=>{
-   paths.current=source;
    close();
    onDestination();
+  },()=>{
+   if(source)window.history.replaceState({...window.history.state,branchAttentionReturn:source},'');
   });
  };
- const activate=async(item:WorkspaceNotificationDto,inbox:boolean,opener?:HTMLElement)=>{
+ const activate=async(item:WorkspaceNotificationDto,inbox?:NotificationReturnPosition,opener?:HTMLElement)=>{
   if(inFlight.current)return;
   const sourceRoute=identity.current;
-  const source={index:window.history.state?.branchesIndex,id:item.id,inbox,
+  const source={id:item.id,inbox,
     top:opener?.closest('[data-branch-home-scroll]')?.scrollTop};
   inFlight.current=item.id;
   setFailure(undefined);
@@ -120,13 +123,16 @@ export function BranchNotificationsProvider({route,navigate,children,onDestinati
  const retry=()=>void query.refetch();
  const failureAction=failure?.retry?<Button onClick={failure.retry}>Try again</Button>:failure?.fallback?<Button onClick={()=>go(attentionRoute(failure.fallback!))}>{failure.fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined;
  const unseen=(query.data?.unacknowledgedActionCount??0)+(query.data?.unreadUpdateCount??0);
- return <InboxContext.Provider value={{openInbox,openNotification:(item,element)=>void activate(item,false,element),unseen}}>
+ return <InboxContext.Provider value={{openInbox,openNotification:(item,element)=>void activate(item,undefined,element),unseen}}>
   {children}
   <NotificationPanel open={open} projects={projects.data??[]} firstPage={query.data} firstPageRevision={query.successfulFetchRevision}
     getFirstPageRevision={query.getSuccessfulFetchRevision} loading={query.isPending} loadFailed={query.isError} onRetry={retry}
-    onClose={()=>{if(restoreId)paths.current=undefined;close()}} onNavigate={()=>go({tab:'workflow'})} onOpenSettings={()=>go({tab:'workflow',global:'notifications'})}
-    onOpenNotification={item=>activate(item,true)} productScoped externalError={failure?.message}
-    externalErrorAction={failureAction} openingNotificationId={pending} restoreNotificationId={restoreId}/>
+    onClose={()=>{
+     if(restoreInbox){const state={...window.history.state};delete state.branchAttentionReturn;window.history.replaceState(state,'');}
+     close();
+    }} onNavigate={()=>go({tab:'workflow'})} onOpenSettings={()=>go({tab:'workflow',global:'notifications'})}
+    onOpenNotification={(item,_work,position)=>activate(item,position)} productScoped externalError={failure?.message}
+    externalErrorAction={failureAction} openingNotificationId={pending} returnPosition={restoreInbox}/>
  </InboxContext.Provider>;
 }
 
@@ -135,7 +141,7 @@ export function BranchNotifications({presentation='icon',label}:{presentation?:'
  return presentation==='icon'?<Tooltip title="Notifications"><IconButton aria-label={'Branches notifications'+(unseen?', '+unseen+' unread'+(unseen>99?' (99+ shown)':''):'')} onClick={openInbox}><Badge badgeContent={unseen||undefined} color="error" max={99}><NotificationsOutlinedIcon fontSize="small"/></Badge></IconButton></Tooltip>:<Button color="inherit" variant="text" onClick={openInbox}>{label??`Notifications (${unseen})`}</Button>;
 }
 
-export function useBranchAttention(route:BranchRoute,navigate:Navigate) {
+export function useBranchAttention(route:BranchRoute,navigate:BranchNavigate) {
  const id=route.global?undefined:route.attentionId;
  const query=useQuery({queryKey:['branch-attention',id],queryFn:({signal})=>readAttention(id!,signal),
   enabled:Boolean(id),retry:false,staleTime:5000,refetchInterval:id?5000:false});
@@ -147,10 +153,13 @@ export function useBranchAttention(route:BranchRoute,navigate:Navigate) {
   if(!id||query.isFetching||query.isError||!next||matches)return;
   navigate({...next,executionFilters:next.branchId===route.branchId?route.executionFilters:undefined},true);
  },[id,query.isFetching,query.isError,nextPath,matches,navigate,route.branchId,route.executionFilters]);
- return {query,matches,target:matches&&!query.isError?target:undefined};
+ const transientFailure=query.error instanceof TypeError || (query.error instanceof ApiRequestError&&
+   [429,500,502,503,504].includes(query.error.status));
+ const retainGate=transientFailure&&query.isRefetchError&&query.data?.state==='open'&&target?.kind==='run'&&target.gateId;
+ return {query,matches,target:matches&&(!query.isError||retainGate)?target:undefined};
 }
 
-export function BranchAttentionReason({attention,navigate}:{attention:ReturnType<typeof useBranchAttention>;navigate:Navigate}) {
+export function BranchAttentionReason({attention,navigate}:{attention:ReturnType<typeof useBranchAttention>;navigate:BranchNavigate}) {
  const {query,matches}=attention;
  const heading=useRef<HTMLHeadingElement>(null);
  const unavailable=!query.isPending&&!query.isError&&!query.data?.target;

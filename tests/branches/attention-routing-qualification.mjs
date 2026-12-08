@@ -119,7 +119,13 @@ try{
    const card=id=>page.locator(`[data-home-attention="${id}"]`);
    const inbox=page.getByRole('dialog',{name:'Notifications',exact:true});
    const row=id=>inbox.locator(`[data-notification-id="${id}"]`);
-   const home=async()=>{await page.goto(web.origin+'/branches',{waitUntil:'domcontentloaded'});await page.getByRole('heading',{name:'Needs Attention',exact:true}).waitFor()};
+   const home=async()=>{
+    await page.goto(web.origin+'/branches',{waitUntil:'domcontentloaded'});
+    const heading=page.getByRole('heading',{name:'Needs Attention',exact:true});
+    await heading.or(inbox).first().waitFor();
+    if(await inbox.isVisible())await open(inbox.getByRole('button',{name:'Close Notifications'}));
+    await heading.waitFor();
+   };
    const reason=page.getByRole('heading',{name:'Why you’re here',exact:true}).locator('..');
    const activity=id=>page.locator(`[id="agent-work-focus-activation:${id}"]`);
    const localPath=()=>new URL(page.url()).searchParams;
@@ -143,17 +149,22 @@ try{
     const article=card(item.id).locator('..').locator('..');
     if(item.id===delivery.id)await article.getByText('Operations review Agent · Operations review Chat',{exact:true}).waitFor();
     if(item.id===gateNotice.id)await article.getByText(/Review sample request/).waitFor();
+    await card(item.id).scrollIntoViewIfNeeded();
+    const homeScroll=page.locator('[data-branch-home-scroll]');
+    const homeTop=await homeScroll.evaluate(element=>element.scrollTop);
     if(!phone&&item.id===decisionNotice.id)await card(item.id).press('Enter');
     else await open(card(item.id));
     await check(item,destination);
+    await page.reload({waitUntil:'domcontentloaded'});
+    await check(item,destination);
     if(item.id===delivery.id){
+     if(phone)assert.ok(homeTop>0,'Home scroll position is exercised on phones');
      await page.goBack();
      await page.waitForFunction(id=>document.activeElement?.dataset.homeAttention===id,item.id);
+     assert.ok(Math.abs(await homeScroll.evaluate(element=>element.scrollTop)-homeTop)<=2,'Home scroll survives reload and Back');
      await page.goForward();
      await check(item,destination);
     }
-    await page.reload({waitUntil:'domcontentloaded'});
-    await check(item,destination);
 
     await home();
     if(item.id===context.id){
@@ -183,22 +194,13 @@ try{
     await open(inbox.getByRole('button',{name:'Try again'}));
     await check(delivery,activity(deliveryId));
     await home();
-    await open(card(missing.id));
+    await open(page.getByRole('button',{name:'View All',exact:true}));
+    await open(row(missing.id).locator('[role="button"]').first());
     await inbox.getByText(/record may have been removed/).waitFor();
     await row(missing.id).waitFor();
     await open(inbox.getByRole('button',{name:'Open Chat',exact:true}));
     await page.waitForURL(url=>url.searchParams.get('chat')===chat.id);
     assert.equal(localPath().get('attention'),null);
-
-    await home();
-    await open(page.getByRole('button',{name:'View All',exact:true}));
-    assert.equal(await row(older.id).count(),0);
-    await open(inbox.getByRole('button',{name:/^Load Older/}));
-    await open(row(older.id).getByRole('button',{name:'Open Activity',exact:true}));
-    await check(older,activity(olderId));
-    await page.goBack();
-    await row(older.id).waitFor();
-    await page.waitForFunction(id=>document.activeElement?.closest('[data-notification-id]')?.dataset.notificationId===id,older.id);
 
     // The canonical redirect must also retain focus for an already-bookmarked
     // workspace path without an attention query.
@@ -214,11 +216,31 @@ try{
     await page.getByText('Decision recorded',{exact:true}).waitFor();
     await page.getByText('Review window A',{exact:true}).waitFor();
    }
+   await home();
+   await open(page.getByRole('button',{name:'View All',exact:true}));
+   assert.equal(await row(older.id).count(),0);
+   await open(inbox.getByRole('button',{name:/^Load Older/}));
+   const olderActivity=row(older.id).getByRole('button',{name:'Open Activity',exact:true});
+   await olderActivity.scrollIntoViewIfNeeded();
+   const inboxScroll=inbox.locator('.MuiDialogContent-root');
+   const inboxTop=await inboxScroll.evaluate(element=>element.scrollTop);
+   assert.ok(inboxTop>0);
+   await open(olderActivity);
+   await check(older,activity(olderId));
+   await page.reload({waitUntil:'domcontentloaded'});
+   await check(older,activity(olderId));
+   await page.goBack();
+   await row(older.id).waitFor();
+   await page.waitForFunction(id=>document.activeElement?.closest('[data-notification-id]')?.dataset.notificationId===id,older.id);
+   assert.ok(Math.abs(await inboxScroll.evaluate(element=>element.scrollTop)-inboxTop)<=2,'Inbox scroll survives reload and Back');
+   await page.goForward();
+   await inbox.waitFor({state:'hidden'});
+   await check(older,activity(olderId));
    assert.deepEqual(writes,[]);
    console.log(`Attention Home and Notifications, exact follow-through, retries and history passed at ${viewport.width} × ${viewport.height}`);
   }finally{await session.close();}
  }
- await post('/api/branch-gates/'+gate.id+'/resolve',{commandKey:randomUUID(),expectedRevision:gate.revision,decision:'approve'});
+ await post('/api/branch-gates/'+gate.id+'/resolve',{commandKey:randomUUID(),expectedRevision:gate.revision,decision:'approve',choice:gate.choices[0]});
  await until(async()=> (await get(inboxApi)).openActionCount===before-1,'resolved gate removed from live actions');
  const receipt=await get(attentionApi(gateNotice.id));
  assert.equal(receipt.state,'resolved');
