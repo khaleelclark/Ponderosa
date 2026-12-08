@@ -1,3 +1,4 @@
+import { branchAdmissionHeld, branchAdmissionHoldsExecution } from "./branch-admission-hold.js";
 import {readBranchExpertCopy,reserveBranchExpertCopy,sealBranchExpertSnapshot,bindBranchExpertCopy,reserveBranchExpertChat,reserveBranchExpertImport,reviewBranchExpertAccess,reserveBranchExpertFinal,sealBranchExpertFinal,verifyBranchExpertFinal,renewBranchExpertSnapshot,renewBranchExpertFinal,resumeBranchExpertSnapshot,type BranchExpertCopyReceipt} from "./branch-expert-copy.js";
 import {fenceBranchFinalResourceExit,fenceBranchExpertCopyExit} from './branch-generation-exit-fence.js';
 import {fenceFinalResourceExit,captureFinalResourceExit,readFinalResourceExit,finalResourceIssuedCheckpointRequired} from './branch-final-resource-exit.js';
@@ -226,6 +227,7 @@ export class BranchStore {
     }catch{return false;}
   }
   private resumeCheckpointInvocation(executionId:string,interruptionId?:string):boolean {
+    if(branchAdmissionHoldsExecution(this.sqlite, executionId))return false;
     const invocation=this.checkpointInvocationRow(executionId);
     if(!invocation||invocation.interruptionId&&invocation.interruptionId!==interruptionId||!['interrupted','terminal'].includes(invocation.state)||invocation.durability!=='saved')return false;
     if(this.row("SELECT g.id FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id WHERE s.execution_id=? AND g.state='waiting'",executionId))return false;
@@ -371,7 +373,7 @@ export class BranchStore {
   }
   private functionalReady(executionId: string): boolean {
     return this.ancestors(executionId).every(owner => {
-      if(this.installationHeld(owner.branch_id))return false;
+      if(branchAdmissionHeld(this.sqlite, owner.branch_id)||this.installationHeld(owner.branch_id))return false;
       if(this.row("SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key='portable-runtime-data'",owner.id))return false;
       if(this.row("SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key LIKE 'resource-generation-exit:%' AND json_extract(result_json,'$.state') IN ('fencing','capturing') LIMIT 1",owner.id))return false;
       if(this.row(`SELECT 1 FROM coordination_destination_admissions admission WHERE admission.state!='admitted'
@@ -1797,6 +1799,7 @@ export class BranchStore {
       }
       const branch = this.getBranch(branchId);
       if (!branch) throw new Error("Branch not found");
+      if (branchAdmissionHeld(this.sqlite, branchId)) throw new Error("Branch admission is held by the host");
       if(!branch.enabled || this.row("SELECT deleting FROM branches WHERE id=?",branchId)?.deleting) throw new Error("Branch is disabled");
       if(!branch.versionId)throw new Error('Publish the Branch definition before running it');
       if(expectedVersionId!==undefined&&branch.versionId!==expectedVersionId)throw new Error('The published workflow version changed. Review the current version before starting a new run.');
@@ -1861,7 +1864,7 @@ export class BranchStore {
     const rows=this.rows(`SELECT r.rowid position,r.* FROM branch_resources r JOIN branch_executions e ON e.id=r.execution_id JOIN branches b ON b.id=e.branch_id
       WHERE r.state='reserved' AND e.cancel_requested=0 AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, new Date().toISOString(),this.provisionCursor);
     if(rows.length)this.provisionCursor=rows[0]!.position;
-    return rows.filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceRelease(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
+    return rows.filter(r=>!branchAdmissionHoldsExecution(this.sqlite, r.execution_id)).filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceRelease(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
       const execution = this.execution(r.execution_id)!;
       const bindings=this.bindings(execution),expert=readBranchExpertCopy(this.sqlite,execution.id,r.step_execution_id);
       if(expert)return {branchId:execution.branchId,executionId:execution.id,workingDirectory:'',defaultEngine:'',
@@ -3342,6 +3345,7 @@ export class BranchStore {
       this.scheduleCursor=observed.position;
       try{this.unitTransaction(()=>{
         const row=this.row("SELECT * FROM trigger_occurrences WHERE id=? AND state='pending'",observed.id);if(!row)return;
+        if(branchAdmissionHeld(this.sqlite, row.branch_id))return;
         const config=JSON.parse(row.activation_config_json);if(!config.schedule)return;
         const write=(error:string|null=null)=>{const value=stableJson(config);if(value!==row.activation_config_json||error!==(row.last_error??null))this.run('UPDATE trigger_occurrences SET activation_config_json=?,last_error=?,updated_at=? WHERE id=?',value,error,now,row.id)};
         if(row.activation_id){
@@ -4465,9 +4469,9 @@ export class BranchStore {
       const target=this.bindings(execution).branches?.[step.branchRef];
       const branch=target?this.row("SELECT * FROM branches WHERE id=? AND deleting=0",target):undefined;
       if(!branch){this.finish(attempt.id,{failed:true,output:'Called Branch is unavailable'},now);return;}
-      if(!branch.enabled){
+      if(!branch.enabled||branchAdmissionHeld(this.sqlite, branch.id)){
         this.run("UPDATE branch_paths SET state='waiting' WHERE id=?",attempt.path_id);
-        this.run("UPDATE branch_attempts SET error=? WHERE id=?",`Waiting because Branch ${branch.name} is disabled`,attempt.id);return;
+        this.run("UPDATE branch_attempts SET error=? WHERE id=?",branch.enabled ? `Waiting because Branch ${branch.name} admission is held by the host` : `Waiting because Branch ${branch.name} is disabled`,attempt.id);return;
       }
       const parent=this.row("SELECT * FROM branch_executions WHERE id=?",execution.id)!;
       if(parent.cancel_requested)return;

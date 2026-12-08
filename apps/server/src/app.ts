@@ -1,3 +1,4 @@
+import { configureBranchAdmissionHold } from "@ponderosa/agents";
 import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
 import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
 import {createActiveAccessRevocation} from './active-access-revocation.js';
@@ -146,6 +147,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     if (opts.launcherRecords) LauncherRecordAuthority.assertCurrent(opts.launcherRecords, admission);
     opts = { ...opts, reportedDataDir: opts.reportedDataDir ?? opts.dataDir, dataDir: admission.dataDir };
   } finally { admission.close(); }
+  configureBranchAdmissionHold(store.sqlite, process.env.PONDEROSA_BRANCH_ADMISSION_HOLD);
   cleanupAllRuntimeAttachments(opts.dataDir);
   const networkSecurity: import("@ponderosa/core").ReadinessDto["networkSecurity"] = {
     mode: "trusted_network", bindHost: opts.networkSecurity?.bindHost ?? "127.0.0.1",

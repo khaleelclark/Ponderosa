@@ -1,3 +1,4 @@
+import { branchAdmissionHoldActivationSql } from "@ponderosa/agents";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
@@ -193,6 +194,7 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
  // Probe queued work first so idle checks never walk historical handoffs.
  if(!db.prepare(`SELECT 1 FROM agent_activations a
   WHERE a.state IN ('pending','retry_pending') AND a.kind='human_message' AND a.prompt_class='human'
+    AND NOT ${branchAdmissionHoldActivationSql(db, 'a')}
     AND EXISTS(SELECT 1 FROM context_rollovers r ${incompatibleHandoffSourceJoins}
       WHERE r.agent_id=a.agent_id AND r.state='failed'
       AND r.project_id=a.project_id AND r.scope_key=a.scope_key AND instr(r.last_error,?)>0)
@@ -210,6 +212,7 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
      AND ${failedSettingsHandoffUnsubmittedSql('r')}
      AND instr(r.last_error,?)>0
      AND a.kind='human_message' AND a.prompt_class='human' AND ${transitionUnsubmittedActivationSql('a')}
+     AND NOT ${branchAdmissionHoldActivationSql(db, 'a')}
      AND NOT EXISTS(SELECT 1 FROM activation_sources guard WHERE guard.activation_id=a.id
        AND guard.source_kind IN ('task_decision','reviewed_steering','context_rollover','context_rollover_recovery','branch_guidance',
          'task_decision_repair_wait','task_reply_repair_wait','settings_transition_hold'))
@@ -238,7 +241,8 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
  releaseIncompatibleHandoffs(ctx.store);
  const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state FROM activation_sources held
-  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'`).all() as Array<{id:string;project_id:string;agent_id:string;state:string}>;
+  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'
+    AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}`).all() as Array<{id:string;project_id:string;agent_id:string;state:string}>;
  for(const row of rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);
   if(old&&old.status!=='resolved'&&!old.workContext?.activationIds)transitionNotice(ctx,row.project_id,row.agent_id,row.id,old.body);

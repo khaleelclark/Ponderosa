@@ -1,3 +1,4 @@
+import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
 import { assertCanonicalRefreshDispatch, canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
@@ -182,6 +183,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
           AND ${canonicalRefreshLeaseSql('a')}
@@ -309,6 +311,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
           AND ${canonicalRefreshLeaseSql('a')}
