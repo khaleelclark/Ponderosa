@@ -43,8 +43,6 @@ export interface BrowserDriverLaunchOptions {
   retainProfile?: boolean;
   /** Request a host display backed headed Chrome process. */
   hostedHeaded?: boolean;
-  /** Internal adapter selection; does not alter browser ownership. */
-  playwright?: boolean;
   nativeManual?: boolean;
   /** Attach the owned native Chrome immediately for the Ponderosa page view. */
   connectOnOpen?: boolean;
@@ -493,7 +491,6 @@ export class ChromeCdpDriver implements BrowserDriver {
   private async actionLocator(selector: string, check?: () => void) {
     check?.();
     const page = this.currentPage();
-    if (!this.playwright) throw new Error("Browser frame controls require Playwright.");
     const reference = /^frame:([a-f0-9-]{36}) >> ([\s\S]+)$/.exec(selector);
     if (!reference) {
       const selected = await this.playwright.page(page.targetId);
@@ -524,7 +521,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     catch { throw new BrowserDriverActionError("selector_not_interactable"); }
     check?.();
     const countMatches = async () => {
-      try { return await this.playwright!.run(() => locator.count(), 5_000); }
+      try { return await this.playwright.run(() => locator.count(), 5_000); }
       catch (error) {
         if (error instanceof PlaywrightMechanicsError && error.reason === "deadline") throw new BrowserDriverActionError("selector_count_timeout");
         // Pinned Playwright serializes selector-parser failures as plain Error.
@@ -554,8 +551,8 @@ export class ChromeCdpDriver implements BrowserDriver {
     const page = this.pagesById.get(pageId);
     if (!page?.initialized) throw new BrowserDriverActionError("page_not_found");
     await this.stopPreview(pageId);
-    if (this.playwright) await this.playwright.run(async check => {
-      const current = await this.playwright!.page(page.targetId); check();
+    await this.playwright.run(async check => {
+      const current = await this.playwright.page(page.targetId); check();
       await current.setViewportSize(size);
     }, 10_000);
     // The lifecycle observer also owns an emulation session. Keep both sessions
@@ -577,7 +574,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     if (!id) throw new Error("The new browser tab could not be opened.");
     return this.activatePage(id);
   }
-  private playwright?: Awaited<ReturnType<typeof connectPlaywrightMechanics>>;
+  private playwright!: Awaited<ReturnType<typeof connectPlaywrightMechanics>>;
   private readonly pagesById = new Map<string, ManagedBrowserPage>();
   private readonly pageIdByTarget = new Map<string, string>();
   private readonly pageIdBySession = new Map<string, string>();
@@ -686,7 +683,8 @@ export class ChromeCdpDriver implements BrowserDriver {
           ...(disableSandbox ? ["--no-sandbox"] : []),
           // Playwright's normal launch disables BFCache so history navigation
           // produces the lifecycle signals its navigation waits consume.
-          ...(launch.playwright ? ["--disable-back-forward-cache", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"] : []),
+          "--disable-back-forward-cache", "--disable-backgrounding-occluded-windows",
+          "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
           `--window-size=${VIEWPORT.width},${VIEWPORT.height}`, "--no-first-run",
           "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
           "--disable-dev-shm-usage", "--disable-features=Translate,OptimizationHints", "about:blank",
@@ -760,7 +758,7 @@ export class ChromeCdpDriver implements BrowserDriver {
         }
       });
       try {
-        await Promise.race([driver.initialize(launch.playwright === true), aborted]);
+        await Promise.race([driver.initialize(), aborted]);
       } finally {
         removeAbortListener?.();
       }
@@ -782,7 +780,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     // upgraded, decline attachment rather than pruning a manual browser.
     if (pages.length > (capabilities.multiPage ? MAX_BROWSER_TABS : 1)) throw new Error("Too many tabs for agent control (30 maximum). Your browser remains open in manual mode.");
     const driver = new ChromeCdpDriver(child, display, connection, profileDir, true, onConsole, onPageEvent, capabilities.multiPage, capabilities.fileUpload, authority, runtimeProcessIdentity(child));
-    await driver.initialize(true);
+    await driver.initialize();
     return driver;
   }
 
@@ -794,17 +792,12 @@ export class ChromeCdpDriver implements BrowserDriver {
     this.playwright?.close();
   }
 
-  private async initialize(usePlaywright: boolean): Promise<void> {
+  private async initialize(): Promise<void> {
       const driver = this, connection = this.connection;
       connection.onEvent((message) => {
         if (!driver.acceptPreviewFrame(message)) driver.enqueueEvent(message);
       });
       await connection.send("Target.setDiscoverTargets", { discover: true });
-      if (driver.multiPageEnabled && !usePlaywright) {
-        await connection.send("Target.setAutoAttach", {
-          autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
-        }).catch(() => undefined);
-      }
       const targets = await connection.send("Target.getTargets");
       const infos = Array.isArray(targets.targetInfos) ? targets.targetInfos : [];
       for (const value of infos) {
@@ -824,7 +817,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       await driver.eventQueue;
       if (!driver.activePageId) driver.activateFallback();
       driver.emitPageEvent("page_activate", driver.activePageId, undefined, false, "initial");
-      if (usePlaywright) driver.playwright = await connectPlaywrightMechanics(connection);
+      driver.playwright = await connectPlaywrightMechanics(connection);
   }
 
   private enqueueEvent(message: CdpReply): void {
@@ -1134,17 +1127,12 @@ export class ChromeCdpDriver implements BrowserDriver {
     const page = this.currentPage();
     await this.clearUploadedFiles(page.pageId);
     this.clearPendingChooser("navigation");
-    if (this.playwright) {
-      await (await this.playwright.page(page.targetId)).goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      return this.refreshPage(page);
-    }
-    await this.connection.send("Page.navigate", { url }, page.cdpSessionId);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await (await this.playwright.page(page.targetId)).goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
     return this.refreshPage(page);
   }
 
   async inspect(regionSelector?: string): Promise<string> {
-    return this.playwright ? this.playwright.run(check => this.inspectPage(regionSelector, check), 20_000) : this.inspectPage(regionSelector);
+    return this.playwright.run(check => this.inspectPage(regionSelector, check), 20_000);
   }
 
   private async inspectPage(regionSelector?: string, check?: () => void): Promise<string> {
@@ -1348,28 +1336,26 @@ export class ChromeCdpDriver implements BrowserDriver {
 
     const frameControls: Array<Record<string, unknown>> = [];
     const frames: Array<{ selector: string; url: string }> = [];
-    if (this.playwright) {
-      for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
-      const current = await this.playwright.page(page.targetId);
+    for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
+    const current = await this.playwright.page(page.targetId);
+    check?.();
+    // The top document is already represented by the CDP snapshot. Asking
+    // Playwright to enumerate it again can stall while a new popup settles.
+    for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
       check?.();
-      // The top document is already represented by the CDP snapshot. Asking
-      // Playwright to enumerate it again can stall while a new popup settles.
-      for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
-        check?.();
-        if (frameControls.length >= 80) break;
-        let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
-        if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
-        frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
-        const controls = await frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
-          index, tag: element.tagName.toLowerCase(), id: element.id,
-          name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
-          type: element.getAttribute('type') ?? '',
-        }))).catch(() => []);
-        check?.();
-        for (const control of controls.slice(0, 80 - frameControls.length)) {
-          const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
-          frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
-        }
+      if (frameControls.length >= 80) break;
+      let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
+      if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
+      frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
+      const controls = await frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
+        index, tag: element.tagName.toLowerCase(), id: element.id,
+        name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
+        type: element.getAttribute('type') ?? '',
+      }))).catch(() => []);
+      check?.();
+      for (const control of controls.slice(0, 80 - frameControls.length)) {
+        const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
+        frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
       }
     }
     check?.();
@@ -1403,23 +1389,6 @@ export class ChromeCdpDriver implements BrowserDriver {
     }, null, 2);
   }
 
-  private async selectorPoint(selector: string): Promise<{ x: number; y: number }> {
-    const result = await this.evaluate<{ status: "ok"; x: number; y: number } | { status: "invalid_selector" | "selector_not_found" | "selector_ambiguous" | "selector_not_interactable" }>(`(async () => {
-      let matches; try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return {status:'invalid_selector'}; }
-      if (!matches.length) return {status:'selector_not_found'};
-      if (matches.length > 1) return {status:'selector_ambiguous'};
-      const el = matches[0]; el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (!el.isConnected) return {status:'selector_not_found'};
-      const r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
-      const hit=document.elementFromPoint(x,y);
-      if (!r.width || !r.height || !hit || (hit!==el && !el.contains(hit))) return {status:'selector_not_interactable'};
-      return {status:'ok',x,y};
-    })()`);
-    if (result.status !== "ok") throw new BrowserDriverActionError(result.status);
-    return { x: result.x, y: result.y };
-  }
-
   private markInteraction(): void {
     const page = this.currentPage();
     this.recentInteraction = {
@@ -1429,104 +1398,80 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   async click(selector: string): Promise<BrowserPageInfo> {
-    if (!this.playwright) return this.clickPage(selector);
     try { return await this.playwright.run(check => this.clickPage(selector, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("click_unconfirmed"); }
   }
 
   private async clickPage(selector: string, check?: () => void): Promise<BrowserPageInfo> {
     check?.();
-    if (this.playwright) {
-      const page = this.currentPage();
-      const locator = await this.uniqueActionLocator(selector, check);
-      check?.();
-      try { await locator.scrollIntoViewIfNeeded({ timeout: 10_000 }); }
-      catch { throw new BrowserDriverActionError("selector_not_interactable"); }
-      check?.();
-      let bounds: Awaited<ReturnType<typeof locator.boundingBox>>;
-      try { bounds = await locator.boundingBox({ timeout: 5_000 }); }
-      catch { throw new BrowserDriverActionError("selector_not_interactable"); }
-      check?.();
-      this.markInteraction();
-      try { await locator.click({ timeout: 10_000 }); }
-      catch { throw new BrowserDriverActionError("click_unconfirmed"); }
-      check?.();
-      this.lastActivity = bounds ? { pageId: page.pageId, kind: "click", x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, at: Date.now() } : undefined;
-      return this.pageInfo(check);
-    }
-    const point = await this.selectorPoint(selector);
+    const page = this.currentPage();
+    const locator = await this.uniqueActionLocator(selector, check);
+    check?.();
+    try { await locator.scrollIntoViewIfNeeded({ timeout: 10_000 }); }
+    catch { throw new BrowserDriverActionError("selector_not_interactable"); }
+    check?.();
+    let bounds: Awaited<ReturnType<typeof locator.boundingBox>>;
+    try { bounds = await locator.boundingBox({ timeout: 5_000 }); }
+    catch { throw new BrowserDriverActionError("selector_not_interactable"); }
+    check?.();
     this.markInteraction();
-    await this.pointer(point.x, point.y, false);
-    return this.pageInfo();
+    try { await locator.click({ timeout: 10_000 }); }
+    catch { throw new BrowserDriverActionError("click_unconfirmed"); }
+    check?.();
+    this.lastActivity = bounds ? { pageId: page.pageId, kind: "click", x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, at: Date.now() } : undefined;
+    return this.pageInfo(check);
   }
 
   async fill(selector: string, text: string): Promise<BrowserPageInfo> {
-    if (!this.playwright) return this.fillPage(selector, text);
     try { return await this.playwright.run(check => this.fillPage(selector, text, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("fill_unconfirmed"); }
   }
 
   private async fillPage(selector: string, text: string, check?: () => void): Promise<BrowserPageInfo> {
     check?.();
-    if (this.playwright) {
-      try {
-        const page = this.currentPage();
-        const locator = await this.uniqueActionLocator(selector, check);
-        check?.();
-        try { await locator.fill(text, { timeout: 10_000 }); }
-        catch { throw new BrowserDriverActionError("fill_unconfirmed"); }
-        check?.();
-        // The lifecycle observer already owns this page's CDP session. For a
-        // main-document CSS selector, confirm the result through that session:
-        // Playwright can finish the input action on a newly opened popup while
-        // its locator remains tied to a transient frame and its subsequent
-        // read times out. This is observation only; never repeat an ambiguous
-        // mutation. Frame and shadow selectors retain the Playwright read.
-        const observed = selector.startsWith("frame:") ? null : await this.evaluateOn<{
-          retained: string; bounds: { x: number; y: number; width: number; height: number };
-        } | null>(page, `(() => {
-          let matches;
-          try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return null; }
-          if (matches.length !== 1 || !matches[0].isConnected) return null;
-          const element = matches[0];
-          const rect = element.getBoundingClientRect();
-          return {
-            retained: 'value' in element ? String(element.value) : element.textContent ?? '',
-            bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-          };
-        })()`, true, check).catch(() => null);
-        check?.();
-        const retained = observed?.retained ?? await locator.evaluate(
-          (element: { value?: unknown; textContent: string | null }) => "value" in element ? String(element.value) : element.textContent ?? "",
-          undefined,
-          { timeout: 5_000 },
-        );
-        check?.();
-        if (retained !== text) throw new Error("Field did not retain the supplied value.");
-        const bounds = observed?.bounds ?? await locator.boundingBox({ timeout: 5_000 }).catch(() => null);
-        check?.();
-        this.lastActivity = bounds ? { pageId: page.pageId, kind: "fill", ...bounds, at: Date.now() } : undefined;
-      } catch (error) {
-        if (error instanceof BrowserDriverActionError) throw error;
-        // Playwright call logs can contain the supplied value, including passwords.
-        throw new BrowserDriverActionError("fill_unconfirmed");
-      }
-      return this.pageInfo(check);
+    try {
+      const page = this.currentPage();
+      const locator = await this.uniqueActionLocator(selector, check);
+      check?.();
+      try { await locator.fill(text, { timeout: 10_000 }); }
+      catch { throw new BrowserDriverActionError("fill_unconfirmed"); }
+      check?.();
+      // The lifecycle observer already owns this page's CDP session. For a
+      // main-document CSS selector, confirm the result through that session:
+      // Playwright can finish the input action on a newly opened popup while
+      // its locator remains tied to a transient frame and its subsequent
+      // read times out. This is observation only; never repeat an ambiguous
+      // mutation. Frame and shadow selectors retain the Playwright read.
+      const observed = selector.startsWith("frame:") ? null : await this.evaluateOn<{
+        retained: string; bounds: { x: number; y: number; width: number; height: number };
+      } | null>(page, `(() => {
+        let matches;
+        try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return null; }
+        if (matches.length !== 1 || !matches[0].isConnected) return null;
+        const element = matches[0];
+        const rect = element.getBoundingClientRect();
+        return {
+          retained: 'value' in element ? String(element.value) : element.textContent ?? '',
+          bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        };
+      })()`, true, check).catch(() => null);
+      check?.();
+      const retained = observed?.retained ?? await locator.evaluate(
+        (element: { value?: unknown; textContent: string | null }) => "value" in element ? String(element.value) : element.textContent ?? "",
+        undefined,
+        { timeout: 5_000 },
+      );
+      check?.();
+      if (retained !== text) throw new Error("Field did not retain the supplied value.");
+      const bounds = observed?.bounds ?? await locator.boundingBox({ timeout: 5_000 }).catch(() => null);
+      check?.();
+      this.lastActivity = bounds ? { pageId: page.pageId, kind: "fill", ...bounds, at: Date.now() } : undefined;
+    } catch (error) {
+      if (error instanceof BrowserDriverActionError) throw error;
+      // Playwright call logs can contain the supplied value, including passwords.
+      throw new BrowserDriverActionError("fill_unconfirmed");
     }
-    const result = await this.evaluate<"ok" | "invalid_selector" | "selector_not_found" | "selector_not_editable">(`(() => {
-      let el; try { el=document.querySelector(${JSON.stringify(selector)}); } catch { return 'invalid_selector'; }
-      if (!el) return 'selector_not_found';
-      if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return 'selector_not_editable';
-      el.focus(); if ('value' in el) { el.value=''; el.dispatchEvent(new Event('input',{bubbles:true})); } else { el.textContent=''; }
-      return 'ok';
-    })()`);
-    if (result !== "ok") throw new BrowserDriverActionError(result);
-    const page = this.currentPage();
-    await this.connection.send("Input.insertText", { text }, page.cdpSessionId);
-    await this.evaluate("(() => { const el=document.activeElement; el?.dispatchEvent(new Event('input',{bubbles:true})); el?.dispatchEvent(new Event('change',{bubbles:true})); return true; })()");
-    const retained = await this.evaluate<string>(`(() => { const el=document.activeElement; return el && 'value' in el ? String(el.value) : el?.textContent ?? ''; })()`);
-    if (retained !== text) throw new Error("Browser field input could not be confirmed. Check the page before retrying.");
-    return this.pageInfo();
+    return this.pageInfo(check);
   }
 
   async key(key: string): Promise<BrowserPageInfo> {
@@ -1537,76 +1482,36 @@ export class ChromeCdpDriver implements BrowserDriver {
       const parts = key.split("+");
       key = parts.map((part, index) => index < parts.length - 1 && part === "Control" ? "Meta" : part).join("+");
     }
-    if (this.playwright) {
-      const current = await this.playwright.page(page.targetId);
-      if (key === "BrowserBack") await current.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (key === "BrowserForward") await current.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (key === "BrowserRefresh") await current.reload({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (Array.from(key).length === 1 && key.codePointAt(0)! > 127) await this.playwright.run(() => current.keyboard.insertText(key), 10_000);
-      else await this.playwright.run(() => current.keyboard.press(key), 10_000);
-      return this.pageInfo();
-    }
-    if (key === "BrowserBack" || key === "BrowserForward" || key === "BrowserRefresh") {
-      if (key === "BrowserRefresh") {
-        await this.connection.send("Page.reload", {}, page.cdpSessionId);
-      } else {
-        const history = await this.connection.send("Page.getNavigationHistory", {}, page.cdpSessionId);
-        const entries = history.entries as { id: number }[];
-        const index = Number(history.currentIndex) + (key === "BrowserBack" ? -1 : 1);
-        const entry = entries[index];
-        if (entry) await this.connection.send("Page.navigateToHistoryEntry", { entryId: entry.id }, page.cdpSessionId);
-      }
-      this.inspectionCache.delete(page.pageId);
-      return this.pageInfo();
-    }
-    let modifiers = 0;
-    while (/^(Control|Meta|Alt|Shift)\+/.test(key)) {
-      const prefix = key.slice(0, key.indexOf("+"));
-      modifiers |= { Control: 2, Meta: 4, Alt: 1, Shift: 8 }[prefix] ?? 0;
-      key = key.slice(key.indexOf("+") + 1);
-    }
-    const codes: Record<string, number> = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
-    const windowsVirtualKeyCode = codes[key] ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    const text = Array.from(key).length === 1 && !(modifiers & 7) ? key : undefined;
-    const params = { key, modifiers, windowsVirtualKeyCode };
-    const primary = process.platform === "darwin" ? 4 : 2;
-    const selectAll = (modifiers & primary) !== 0 && (modifiers & (1 | 8)) === 0 && key.toLowerCase() === "a";
-    await this.connection.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...params, ...(text ? { text } : {}), ...(selectAll ? { code: "KeyA", commands: ["selectAll"] } : {}) }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...params }, page.cdpSessionId);
+    const current = await this.playwright.page(page.targetId);
+    if (key === "BrowserBack") await current.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (key === "BrowserForward") await current.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (key === "BrowserRefresh") await current.reload({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (Array.from(key).length === 1 && key.codePointAt(0)! > 127) await this.playwright.run(() => current.keyboard.insertText(key), 10_000);
+    else await this.playwright.run(() => current.keyboard.press(key), 10_000);
     return this.pageInfo();
   }
 
-  async pointer(x: number, y: number, record = true): Promise<BrowserPageInfo> {
-    this.lastActivity = { pageId: this.activePageId, kind: "click", x, y, at: Date.now() };
-    if (record) this.markInteraction();
-    if (this.playwright) {
-      await this.playwright.run(async check => {
-        const current = await this.playwright!.page(this.currentPage().targetId); check();
-        await current.mouse.click(x, y);
-      }, 10_000);
-      return this.pageInfo();
-    }
+  async pointer(x: number, y: number): Promise<BrowserPageInfo> {
     const page = this.currentPage();
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, page.cdpSessionId);
+    this.lastActivity = { pageId: page.pageId, kind: "click", x, y, at: Date.now() };
+    this.markInteraction();
+    await this.playwright.run(async check => {
+      const current = await this.playwright.page(page.targetId); check();
+      await current.mouse.click(x, y);
+    }, 10_000);
     return this.pageInfo();
   }
 
   async type(text: string): Promise<BrowserPageInfo> {
     const page = this.currentPage();
-    if (this.playwright) {
-      try {
-        await this.playwright.run(async check => {
-          const current = await this.playwright!.page(page.targetId); check();
-          await current.keyboard.insertText(text);
-        }, 10_000);
-      } catch {
-        throw new Error("Browser text input could not be confirmed. Check the page before retrying.");
-      }
-      return this.pageInfo();
+    try {
+      await this.playwright.run(async check => {
+        const current = await this.playwright.page(page.targetId); check();
+        await current.keyboard.insertText(text);
+      }, 10_000);
+    } catch {
+      throw new Error("Browser text input could not be confirmed. Check the page before retrying.");
     }
-    await this.connection.send("Input.insertText", { text }, page.cdpSessionId);
     return this.pageInfo();
   }
 
@@ -1892,10 +1797,4 @@ export function chromeBrowserDriverFactory(dataDir: string, executable = findBro
     }
     return ChromeCdpDriver.create(executable, profileDir, onConsole, onSpawned, onPageEvent, launch);
   };
-}
-
-export function playwrightBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable()): BrowserDriverFactory {
-  const launchChrome = chromeBrowserDriverFactory(dataDir, executable);
-  return (sessionId, onConsole, onSpawned, onPageEvent, launch) =>
-    launchChrome(sessionId, onConsole, onSpawned, onPageEvent, { ...launch, playwright: true });
 }
