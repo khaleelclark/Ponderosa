@@ -4,10 +4,11 @@ import '../shared/web-typescript-loader.mjs';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
-const {BranchNotifications}=await import('../../apps/web/src/components/branches/BranchNotifications.tsx');
+const {BranchNotifications,BranchNotificationsProvider,useBranchNotifications}=await import('../../apps/web/src/components/branches/BranchNotifications.tsx');
 const {BranchHome}=await import('../../apps/web/src/components/branches/BranchHome.tsx');
 const {branchHomeItems,useBranchHome}=await import('../../apps/web/src/hooks/useBranchHome.ts');
 const {queryKeys}=await import('../../apps/web/src/queryKeys.ts');
+const provider=(children,navigate=()=>true)=>React.createElement(BranchNotificationsProvider,{route:{tab:'workflow'},navigate,onDestination(){}},children);
 const props={engines:[],enginesLoaded:true,onRetryEngines(){},onNavigate(){},onCreate(){},onExample(){},onImport(){},creating:false};
 const execution=(id,state='running')=>({id,branchId:'outside-sidebar',branchName:'Workflow outside the filtered sidebar',state,createdAt:'2026-10-23T12:00:00Z',updatedAt:'2026-10-23T12:00:00Z',operational:{state,label:state==='waiting_human'?'Waiting for approval':state[0].toUpperCase()+state.slice(1)}});
 const home=()=>({observedAt:'2026-10-23T12:00:00Z',workflowCount:150,activeExecutionCount:120,openActionCount:55,branchNames:{'outside-sidebar':'Workflow outside the filtered sidebar'},activeExecutions:{items:[execution('run-one'),execution('run-two','waiting_human')],nextCursor:'active-next'},recentOutcomes:{items:['completed','failed','canceled','skipped','merged'].map(state=>execution(state,state)),nextCursor:'outcome-next'},attention:{items:[{id:'approval',branchId:'outside-sidebar',kind:'decision',status:'open',severity:'attention',title:'Approve this step',body:'Approval is required',createdAt:'2026-10-23T12:00:00Z'}]}});
@@ -67,7 +68,9 @@ test('both Home sections share their initial request and Retry joins in-flight w
 
 test('provider attention uses the existing settings destination without trying to open its old Chat',t=>{
  const f=fixture();t.after(()=>f.client.clear());let actions;const routes=[];
- renderToStaticMarkup(React.createElement(QueryClientProvider,{client:f.client},React.createElement(BranchNotifications,{onNavigate:route=>routes.push(route),children:value=>{actions=value;return null}})));
+ function Probe(){actions=useBranchNotifications();return null}
+ renderToStaticMarkup(React.createElement(QueryClientProvider,{client:f.client},provider(React.createElement(Probe),route=>{routes.push(route);return true;})));
+ const priorWindow=globalThis.window;t.after(()=>{globalThis.window=priorWindow});globalThis.window={history:{state:{branchesIndex:0}}};
  actions.openNotification({id:'sign-in',kind:'operational',branchId:'b',projectId:'old-project',conversationId:'deleted-chat',action:{kind:'open_settings',targetId:'codex'}});
  assert.deepEqual(routes,[{tab:'workflow',global:'providers'}]);
 });
@@ -77,7 +80,7 @@ test('notification icon names zero, ordinary and capped unread badges without lo
  const client=new QueryClient({defaultOptions:{queries:{retry:false,staleTime:Infinity,gcTime:Infinity}}});t.after(()=>client.clear());
  for(const count of [0,7,100]){
   client.setQueryData(queryKeys.notifications.all,{items:[],unacknowledgedActionCount:count,unreadUpdateCount:0});
-  const html=renderToStaticMarkup(React.createElement(QueryClientProvider,{client},React.createElement(BranchNotifications,{onNavigate(){}})));
+  const html=renderToStaticMarkup(React.createElement(QueryClientProvider,{client},provider(React.createElement(BranchNotifications))));
   const badge=html.match(/<span[^>]*class="[^"]*MuiBadge-badge[^"]*"[^>]*>([^<]*)<\/span>/);
   assert.ok(badge,'Existing badge presentation is retained');assert.equal(badge[1],count>99?'99+':count?String(count):'');
   assert.ok(html.includes('aria-label="Branches notifications'+(count?', '+count+' unread'+(count>99?' (99+ shown)':''):'')+'"'));

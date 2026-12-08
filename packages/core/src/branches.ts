@@ -559,3 +559,19 @@ export interface BranchForeignContinuationReceipt {
  schema:'ponderosa.branch-foreign-continuation.v1';branchId:string;importedExecutionId:string;executionId:string;
  commandKey:string;inputSha256:string;review:BranchForeignContinuationReview;idMap:Record<string,string>;admission:unknown;treeOwners?:Record<string,{executionId:string;admission:unknown}>;createdAt:string;
 }
+
+type BranchAttentionChatTarget = {branchId:string;projectId:string;chatId:string;executionId?:string};
+export interface BranchAttentionDto {
+  state:'open'|'resolved'|'cancelled'|'superseded'|'unavailable';
+  reason?:string;
+  receiptAt?:string;
+  receiptResult?:string;
+  receiptSelection?:string;
+  stepName?:string;
+  fallback?: ({kind:'chat'} & BranchAttentionChatTarget) | {kind:'workflow';branchId:string};
+  target?:
+    | ({kind:'chat';focusMessageId?:string} & BranchAttentionChatTarget)
+    | ({kind:'work';agentId:string;focusId:string} & BranchAttentionChatTarget)
+    | {kind:'run';branchId:string;executionId:string;gateId?:string;gateRevision?:number;stepExecutionId?:string}
+    | {kind:'workflow';branchId:string};
+}

@@ -23,6 +23,7 @@ import {branchOperationalSummary, type ProviderIntakeStatus} from '../branch-ope
 import {activeChatProductSql,activeAgentProductSql} from '@ponderosa/agents';
 import {sqliteCollectionGeneration,StaleCollectionCursorError,sqliteCollectionPage,applyCollectionPageHeaders,sendCollectionPageError,type CollectionQuery} from '../collection-page.js';
 import {parseTokenUsageRange} from '../token-usage.js';
+import {resolveBranchAttention} from '../branch-attention.js';
 import {workspaceNotificationPage} from './notifications.js';
 
 export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; notify(): void }): void {
@@ -490,6 +491,12 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       branchNames:Object.fromEntries(names.map(row=>[row.id,row.name])),
     } satisfies BranchHomeDto;
   });
+  app.get<{Params:{id:string}}>('/api/branches/attention/:id', (request,reply)=>{
+    reply.header('cache-control','no-store');
+    const notice=context.workspace.getNotification(request.params.id);
+    if(!notice)return {state:'unavailable'} as const;
+    return resolveBranchAttention(context,notice);
+  });
   app.get<{Querystring:{search?:string}}>('/api/branches/contexts',async request=>{
     const search=(request.query.search??'').trim().slice(0,200);
     const rows=store.sqlite.prepare(`SELECT c.id FROM conversations c WHERE ${activeChatProductSql('c','branches')} AND c.branch_execution_id IS NULL AND (?='' OR instr(lower(c.title),lower(?))>0) ORDER BY c.updated_at DESC LIMIT 100`).all(search,search) as Array<{id:string}>;
@@ -829,8 +836,8 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
         Boolean(notice.workContext?.activationIds?.includes(activationId)),true)?.body
     ):reply.code(404).send({error:"Execution not found"});
   });
-  app.get<{Params:{id:string};Querystring:{cursor?:string}}>('/api/branch-executions/:id/actions',async(request,reply)=>{
-    try{const page=branches.currentActions(request.params.id,request.query.cursor,context.workspace);return page?previewBranchExecutionActions(page):reply.code(404).send({error:'Branch execution not found'});}
+  app.get<{Params:{id:string};Querystring:{cursor?:string;gate?:string}}>('/api/branch-executions/:id/actions',async(request,reply)=>{
+    try{const page=branches.currentActions(request.params.id,request.query.cursor,context.workspace,request.query.gate);return page?previewBranchExecutionActions(page):reply.code(404).send({error:'Branch execution not found'});}
     catch(error){const message=error instanceof Error?error.message:'Invalid execution actions cursor';return reply.code(message==='Execution actions changed; reload current actions'?409:400).send({error:message});}
   });
   app.get<{ Params: { id: string };Querystring:{cursor?:string} }>('/api/branch-executions/:id', async (request, reply) => {

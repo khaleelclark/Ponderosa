@@ -760,7 +760,13 @@ registerNotificationListRoute(app, notificationRoutesOptions);
 app.get<{ Querystring: { id?: string; projectId?: string; conversationId?: string; agentId?: string; status?: string } }>("/api/decisions", async (request, reply) => {
   const status = request.query.status;
   if (status && !["pending", "resolved", "cancelled"].includes(status)) return reply.code(400).send({ error: "invalid Decision status" });
-  if (request.query.id) { const decision = workspace.getDecision(request.query.id); return decision ? [decision] : []; }
+  if (request.query.id) {
+    const {id,projectId,conversationId,agentId}=request.query;
+    const decision=workspace.getDecision(id);
+    if(!decision||projectId&&decision.projectId!==projectId||agentId&&decision.agentId!==agentId)return [];
+    const owner=decision.conversationId??(conversationId?store.getAgent(decision.agentId)?.conversationId:undefined);
+    return !conversationId||owner===conversationId?[decision]:[];
+  }
   return workspace.listDecisions({
     projectId: request.query.projectId,
     conversationId: request.query.conversationId,

@@ -68,6 +68,11 @@ function PendingQuestion({ decision, active, focused, title, onRetentionChange }
 function ScopedDecisionPanel({ projectId, conversationId, agentId, active = true, decisions, focusDecisionId, agentTitle }: Props) {
   const query = useQuery({ queryKey: [...queryKeys.decisions.all, 'chat-panel', productApiPath('/api/decisions'), projectId, conversationId, agentId],
     queryFn: ({ signal }) => api.listDecisions({ projectId, conversationId, ...(agentId ? { agentId } : {}), status: 'pending' }, signal), enabled: active && decisions === undefined });
+  const focused = useQuery({
+    queryKey:[...queryKeys.decisions.all,'chat-panel-focus',productApiPath('/api/decisions'),projectId,conversationId,agentId,focusDecisionId],
+    queryFn:({signal})=>api.listDecisions({id:focusDecisionId,projectId,conversationId,agentId},signal),
+    enabled:active&&Boolean(focusDecisionId)&&decisions===undefined,
+  });
   // Retain only the existing mounted response owner while its approval/action
   // completion is pending or uncertain. Canonical Decision state stays in Query.
   const [retained, setRetained] = useState(new Map<string, DecisionPrompt>());
@@ -75,9 +80,17 @@ function ScopedDecisionPanel({ projectId, conversationId, agentId, active = true
     if (keep ? previous.get(decision.id) === decision : !previous.has(decision.id)) return previous;
     const next = new Map(previous); if (keep) next.set(decision.id, decision); else next.delete(decision.id); return next;
   }), []);
-  const pending = (decisions ?? query.data ?? []).filter(decision => decision.status === 'pending' && decision.projectId === projectId && (decision.conversationId === conversationId || (!decision.conversationId && agentId && decision.agentId === agentId)) && (!agentId || decision.agentId === agentId));
+  const belongs = (decision:DecisionDto) => decision.projectId === projectId && (decision.conversationId === conversationId || (!decision.conversationId && agentId && decision.agentId === agentId)) && (!agentId || decision.agentId === agentId);
+  // The exact read checks the owning Chat even for an Agent-scoped decision.
+  const exact = focused.data?.find(decision=>decision.id===focusDecisionId&&decision.projectId===projectId
+    &&(!decision.conversationId||decision.conversationId===conversationId)&&(!agentId||decision.agentId===agentId));
+  const pending = (decisions ?? query.data ?? []).filter(decision=>belongs(decision)&&decision.status==='pending'&&decision.id!==exact?.id);
+  if(exact?.status==='pending')pending.unshift(exact);
+  const receipt=exact&&exact.status!=='pending'?exact:undefined;
+  const receiptHeading=useRef<HTMLElement>(null);
+  useEffect(()=>{if(receipt&&active)receiptHeading.current?.focus({preventScroll:true});},[receipt?.id,active]);
   const questions = [...new Map<string, DecisionPrompt>([...retained, ...pending.map(decision => [decision.id, decision] as const)]).values()];
-  if (!questions.length && (decisions !== undefined || !query.isError)) return null;
+  if (!questions.length && !receipt && !focused.isError && (decisions !== undefined || !query.isError)) return null;
   return <Paper variant="outlined" role="region" aria-label="Chat Questions" hidden={!active} sx={{
     ...composerTraySx,
     display: active ? "block" : "none",
@@ -85,6 +98,13 @@ function ScopedDecisionPanel({ projectId, conversationId, agentId, active = true
     overflowY: "auto", overflowX: "hidden", overscrollBehavior: "contain",
   }}>
     {decisions === undefined && <WorkspaceQueryError read={workspaceRead(`questions:${conversationId}`, 'Questions', query)} />}
+    <WorkspaceQueryError read={workspaceRead(`questions:${conversationId}:focused`, 'Selected question', focused, active&&Boolean(focusDecisionId))} />
+    {receipt&&<Box sx={{p:1.25,overflowWrap:'anywhere'}}>
+      <Typography ref={receiptHeading} tabIndex={-1} variant="subtitle2">{receipt.status==='resolved'?'Decision recorded':'Decision cancelled'}</Typography>
+      <Typography variant="body2">{receipt.question}</Typography>
+      {receipt.response?.optionId&&<Typography variant="body2">{receipt.options.find(option=>option.id===receipt.response?.optionId)?.label??'Selection recorded'}</Typography>}
+      {receipt.response?.text&&<Typography variant="body2" sx={{whiteSpace:'pre-wrap'}}>{receipt.response.text}</Typography>}
+    </Box>}
     {questions.map(decision => <PendingQuestion key={decision.id} decision={decision} active={active} focused={focusDecisionId === decision.id}
       title={agentTitle?.(decision.agentId ?? '') ?? 'Agent'} onRetentionChange={retain} />)}
   </Paper>;

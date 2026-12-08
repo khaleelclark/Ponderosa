@@ -507,6 +507,9 @@ export interface WorkspaceNotificationDto {
   id: string;
   branchId?:string;
   branchExecutionId?:string;
+  /** Pinned workflow step name projected for Branches attention cards. */
+  stepName?:string;
+  workflowName?:string;
   /** Authored source for notification policy, independent of navigation target. */
   sourceAgentId?: string;
   projectId?: string;

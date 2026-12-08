@@ -24,12 +24,13 @@ import {
 import type { ProjectDto, WorkspaceNotificationDto, WorkspaceNotificationPageDto } from "@ponderosa/core";
 import { queryKeys } from "../queryKeys";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import type { Route } from "../routing";
 import { notificationNavigationRoute, revealNotificationDecision } from "../notificationNavigation";
 import {
   attentionPresentation,
+  branchAttentionPresentation,
   isOpenAttention,
   isUnreadNotificationUpdate,
   notificationsForAvailableProjects,
@@ -126,7 +127,7 @@ function notificationSummaryText(openActionCount: number, unacknowledgedActionCo
   return "You’re all caught up";
 }
 
-export function NotificationPanel({ open, projects, firstPage, firstPageRevision, getFirstPageRevision, loading = false, loadFailed = false, onRetry, onClose, onNavigate, onOpenSettings, onOpenNotification, productScoped=false, externalError, onRetryExternal }: {
+export function NotificationPanel({ open, projects, firstPage, firstPageRevision, getFirstPageRevision, loading = false, loadFailed = false, onRetry, onClose, onNavigate, onOpenSettings, onOpenNotification, productScoped=false, externalError, onRetryExternal, externalErrorAction, openingNotificationId, restoreNotificationId }: {
   open: boolean;
   projects: ProjectDto[];
   firstPage?: WorkspaceNotificationPageDto;
@@ -142,6 +143,9 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   productScoped?:boolean;
   externalError?:string;
   onRetryExternal?():void;
+  externalErrorAction?: ReactNode;
+  openingNotificationId?: string;
+  restoreNotificationId?: string;
 }): JSX.Element {
   const theme = useTheme();
   const fullScreen = useMediaQuery(theme.breakpoints.down("sm"));
@@ -210,7 +214,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   );
   const historyOperationActive = Boolean(activeHistoryOperation.current);
   useEffect(() => {
-    if (open && !wasOpen.current) {
+    if (open && !wasOpen.current && !restoreNotificationId) {
       replaceOlderPages(() => []);
       retainedPagesCanonical.current = true;
       reconciledRevision.current = firstPageRevision;
@@ -223,7 +227,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       setReconcilingOlder(false);
     }
     wasOpen.current = open;
-  }, [firstPageRevision, openActionCount, open, replaceOlderPages]);
+  }, [firstPageRevision, openActionCount, open, replaceOlderPages, restoreNotificationId]);
 
   useEffect(() => {
     if (!open || !firstPage || reconciledRevision.current === firstPageRevision) return;
@@ -451,12 +455,12 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   };
   const navigateToNotification = async (item: WorkspaceNotificationDto) => {
     if (!isOpenAttention(item) && !item.readAt) markRead(item);
+    if(onOpenNotification){await onOpenNotification(item);return;}
     if (item.action?.kind === "open_settings") {
       onClose();
       onOpenSettings?.();
       return;
     }
-    if(onOpenNotification){onClose();await onOpenNotification(item);revealNotificationDecision(item);return;}
     const destination = notificationNavigationRoute(item, availableProjectIds);
     if (!destination) return;
     onClose();
@@ -485,7 +489,12 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       setClearing(false);
     }
   };
-  return <><Dialog open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
+  return <><Dialog TransitionProps={{onEntered:()=>{
+    if(!restoreNotificationId)return;
+    const row=document.querySelector<HTMLElement>(`[data-notification-id="${CSS.escape(restoreNotificationId)}"] [role="button"]`);
+    row?.scrollIntoView({block:"nearest"});
+    row?.focus({preventScroll:true});
+  }}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
     <Box component="header" sx={{ px: { xs: 2, sm: 3 }, pt: "max(16px, env(safe-area-inset-top, 0px))", pb: 1, flexShrink: 0 }}>
       <Typography
         id="notifications-title"
@@ -508,9 +517,10 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
     </Tabs>
     <DialogContent dividers sx={{ px: { xs: 1, sm: 2 }, py: 1.5, overflowX: "hidden", overscrollBehavior: "contain", minWidth: 0 }}>
       {error ? <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert> : null}
-      {externalError&&<Alert severity="error" sx={{mb:1}} action={onRetryExternal?<Button onClick={onRetryExternal}>Retry</Button>:undefined}>{externalError}</Alert>}
+      {externalError&&<Alert severity="error" sx={{mb:1}} action={externalErrorAction??(onRetryExternal?<Button onClick={onRetryExternal}>Retry</Button>:undefined)}>{externalError}</Alert>}
       {loadFailed ? <Alert severity="warning" sx={{ mb: 1 }} action={onRetry ? <Button color="inherit" onClick={onRetry}>Retry</Button> : undefined}>{firstPage ? "Notifications could not refresh. Showing the last loaded notifications." : "Notifications could not be loaded. Try again."}</Alert> : !firstPage && loading ? <Typography role="status">Loading notifications…</Typography> : null}
       <Stack spacing={1}>
+        {openingNotificationId&&<Typography role="status">Locating the selected item…</Typography>}
         {groups.map((group) => {
           const project = projects.find((candidate) => candidate.id === group.projectId);
           return <Box key={group.key} sx={{ borderBottom: 1, borderColor: "divider", overflow: "hidden" }}>
@@ -526,22 +536,23 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
             <List dense disablePadding aria-label={`Notifications For ${project?.label ?? "Ponderosa"}`}>
               {group.items.map((item) => {
                 const attention = isOpenAttention(item) ? attentionPresentation(item) : undefined;
+                const branchCard = productScoped && attention ? branchAttentionPresentation(item) : undefined;
                 return <ListItem key={item.id} disablePadding sx={{ "& > [data-notification-id]": { flex: 1, minWidth: 0 } }}>
                 <Box data-notification-id={item.id}>
-                <ListItemButton selected={filter === "updates" ? !item.readAt : !item.acknowledgedAt} onClick={() => navigateToNotification(item)} alignItems="flex-start" sx={{ gap: 1, mx: .75, my: .5, py: 1.5, borderRadius: "10px" }}>
+                <ListItemButton selected={filter === "updates" ? !item.readAt : !item.acknowledgedAt} onClick={() => navigateToNotification(item)} aria-busy={openingNotificationId===item.id||undefined} alignItems="flex-start" sx={{ gap: 1, mx: .75, my: .5, py: 1.5, borderRadius: "10px" }}>
                   <Box aria-hidden sx={{ width: 8, height: 8, mt: .75, borderRadius: "50%", bgcolor: filter === "updates" ? "primary.main" : item.acknowledgedAt ? "action.disabled" : item.severity === "urgent" ? "error.main" : "warning.main", flex: "0 0 auto" }} />
                   <ListItemText
                     sx={{ minWidth: 0, overflowWrap: "anywhere" }}
-                    primary={<Stack direction="row" spacing={1} sx={{ minWidth: 0, alignItems: "center" }}><Typography variant="body2" fontWeight={(filter === "attention" ? item.acknowledgedAt : item.readAt) ? 500 : 650} noWrap sx={{ minWidth: 0, flex: 1 }}>{attention?.title ?? item.title}</Typography>{filter === "attention" && !item.acknowledgedAt ? <Chip size="small" color="primary" label="New" /> : item.severity && item.severity !== "info" ? <Chip size="small" color={item.severity === "urgent" ? "error" : "warning"} label={item.severity === "urgent" ? "Urgent" : "Issue"} /> : null}<Typography variant="caption" color="text.secondary" sx={{ flex: "0 0 auto" }}>{notificationTime(attention?.occurredAt ?? item.createdAt)}</Typography></Stack>}
-                    secondary={<Stack spacing={0.5}>{!attention && item.conversationTitle ? <Typography variant="caption" color="text.secondary">Chat: {item.conversationTitle}</Typography> : null}{(attention?.task ?? item.contextPreview) ? <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>“{attention?.task ?? item.contextPreview}”</Typography> : null}{item.category === "communication" && item.communicationEventId ? <Typography variant="caption" color="text.secondary">Message reference: {item.communicationEventId.slice(-8)}</Typography> : null}<Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{attention?.explanation ?? item.body}</Typography>{item.kind === "decision" && item.decision && (item.status ?? "open") === "open"
+                    primary={<Stack direction="row" spacing={1} sx={{ minWidth: 0, alignItems: "center" }}><Typography variant="body2" fontWeight={(filter === "attention" ? item.acknowledgedAt : item.readAt) ? 500 : 650} noWrap sx={{ minWidth: 0, flex: 1 }}>{branchCard?.title ?? attention?.title ?? item.title}</Typography>{filter === "attention" && !item.acknowledgedAt ? <Chip size="small" color="primary" label="New" /> : item.severity && item.severity !== "info" ? <Chip size="small" color={item.severity === "urgent" ? "error" : "warning"} label={item.severity === "urgent" ? "Urgent" : "Issue"} /> : null}<Typography variant="caption" color="text.secondary" sx={{ flex: "0 0 auto" }}>{notificationTime(attention?.occurredAt ?? item.createdAt)}</Typography></Stack>}
+                    secondary={<Stack spacing={0.5}>{branchCard?.scope&&<Typography variant="body2" fontWeight={600}>{branchCard.scope}</Typography>}{!attention && item.conversationTitle ? <Typography variant="caption" color="text.secondary">Chat: {item.conversationTitle}</Typography> : null}{(attention?.task ?? item.contextPreview) ? <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>“{attention?.task ?? item.contextPreview}”</Typography> : null}{item.category === "communication" && item.communicationEventId ? <Typography variant="caption" color="text.secondary">Message reference: {item.communicationEventId.slice(-8)}</Typography> : null}<Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{branchCard?.summary ?? attention?.explanation ?? item.body}</Typography>{!branchCard && item.kind === "decision" && item.decision && (item.status ?? "open") === "open"
                       ? <Button size="small" onClick={event => { event.stopPropagation(); navigateToNotification(item); }}>Answer Question</Button>
                       : item.status && item.status !== "open" ? <Typography variant="caption" color="text.secondary">{item.status}</Typography> : null}
                     <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: .5 }}>
-                    {attention ? <Typography variant="caption" color="text.secondary" sx={{ width: "100%" }}>{attention.scopes.join(" · ")} · {attention.reference}</Typography> : null}
+                    {branchCard ? <Box component="details" sx={{width:'100%'}} onClick={event=>event.stopPropagation()}><Typography component="summary" variant="caption">Details</Typography><Typography variant="caption">{branchCard.reference} · Notice {item.id}</Typography></Box> : attention ? <Typography variant="caption" color="text.secondary" sx={{ width: "100%" }}>{attention.scopes.join(" · ")} · {attention.reference}</Typography> : null}
                     {attention?.evidenceUnavailable ? <Typography variant="caption" color="text.secondary" sx={{ width: "100%" }}>No additional cause details were retained for this older notice.</Typography> : null}
                     {(item.projectId||onOpenNotification&&item.branchId) && (item.kind === "operational" || ["coordination", "decision"].includes(item.category ?? "")) ? <Button size="small" onClick={(event) => {
                       event.stopPropagation();
-                      if(onOpenNotification){onClose();onOpenNotification(item,true);return;}
+                      if(onOpenNotification){void onOpenNotification(item,true);return;}
                       const route = notificationWorkRoute(item, availableProjectIds);
                       if (route) {
                         onClose();
