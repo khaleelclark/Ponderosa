@@ -3,17 +3,16 @@ import {workspaceRead} from "../../workspaceAvailability";
 import AccountTreeOutlinedIcon from '@mui/icons-material/AccountTreeOutlined';
 import AddIcon from '@mui/icons-material/Add';
 import FileUploadOutlinedIcon from '@mui/icons-material/FileUploadOutlined';
-import WarningAmberOutlinedIcon from '@mui/icons-material/WarningAmberOutlined';
 import {Alert, Box, Button, Paper, Stack, Typography} from '@mui/material';
 import type {EngineDto} from '@ponderosa/core';
 import {useRef} from 'react';
-import {attentionPresentation, isOpenAttention} from '../../attention';
+import {branchAttentionPresentation, isOpenAttention} from '../../attention';
 import type {BranchRoute} from '../../branchesRouting';
 import {engineAvailabilityPresentation} from '../../conversationEngine';
 import {branchHomeItems, useBranchHome} from '../../hooks/useBranchHome';
 import {HomeFirstItem, HomeItemCard, HomeLayout, HomeSection, HomeSummaryCard, homeItemsGridSx, homeSummaryGridSx} from '../HomeView.parts';
 import {branchOperationalStatusKinds} from './executionPresentation';
-import {BranchNotifications} from './BranchNotifications';
+import {useBranchNotifications} from './BranchNotifications';
 
 
 export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, onCreate, onExample, onImport, creating}: {
@@ -21,6 +20,7 @@ export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, on
  onNavigate(route:BranchRoute):void; onCreate(opener:HTMLButtonElement):void; onExample():void; onImport():void; creating:boolean;
 }):JSX.Element {
  const {data, active, outcomes}=useBranchHome();
+ const {openInbox,openNotification}=useBranchNotifications();
  const working=useRef<HTMLDivElement>(null);
  const provider=engineAvailabilityPresentation(engines);
  const initialError=!data&&(active.isError||outcomes.isError);
@@ -45,7 +45,7 @@ export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, on
   </Stack>;
  };
  const newWorkflow=<Button variant="contained" startIcon={<AddIcon/>} disabled={creating} onClick={event=>onCreate(event.currentTarget)} sx={{alignSelf:'flex-start',minHeight:44}}>New Workflow</Button>;
- return <BranchNotifications onNavigate={onNavigate}>{({openInbox,openNotification})=><HomeLayout fill title="Workflows" context="Across your workflows" loading={loading} status={loading?'Loading Home summary':initialError?'Home summary unavailable':partialError?'Home summary could not be fully loaded':refreshError?'Home refresh failed. Last loaded results are still available.':'Home summary loaded'}>
+ return <HomeLayout fill scrollMarker title="Workflows" context="Across your workflows" loading={loading} status={loading?'Loading Home summary':initialError?'Home summary unavailable':partialError?'Home summary could not be fully loaded':refreshError?'Home refresh failed. Last loaded results are still available.':'Home summary loaded'}>
    {Boolean(data?.workflowCount)&&newWorkflow}
    <Box sx={homeSummaryGridSx}>
     <HomeSummaryCard label="Active Executions" value={data?.activeExecutionCount??(initialError?'Unavailable':'Loading')} onClick={()=>{working.current?.scrollIntoView({block:'start'});working.current?.focus({preventScroll:true})}}/>
@@ -59,10 +59,26 @@ export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, on
     <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" justifyContent="center"><Button variant="contained" disabled={creating} onClick={onExample}>Try an example</Button>{newWorkflow}<Button startIcon={<FileUploadOutlinedIcon/>} onClick={onImport}>Import Workflow</Button></Stack>
    </HomeFirstItem>:null}
    <HomeSection title="Needs Attention" description="Decisions and blockers that still need you." action={data?.openActionCount?<Button onClick={openInbox}>View All</Button>:undefined}>
-    {data?.attention.items.length?<Box sx={homeItemsGridSx}>{data.attention.items.filter(isOpenAttention).map(item=>{const presentation=attentionPresentation(item);return <HomeItemCard key={item.id} icon={<WarningAmberOutlinedIcon color="warning"/>} title={item.branchId?data.branchNames[item.branchId]??'Workflow Unavailable':'Workflow Attention'} detail={presentation.summary} status="needs_attention" statusLabel={item.severity==='urgent'?'Urgent':'Review'} statusBelow multilineDetail onClick={()=>openNotification(item)}/>})}</Box>
+    <Box data-branch-attention-heading tabIndex={-1} aria-label="Needs Attention"/>
+    {data?.attention.items.length?<Box sx={homeItemsGridSx}>{data.attention.items.filter(isOpenAttention).map(item=>{
+     const card=branchAttentionPresentation(item,item.branchId?data.branchNames[item.branchId]:undefined);
+     return <Paper key={item.id} component="article" variant="outlined" sx={{p:1.5,minWidth:0,overflowWrap:'anywhere'}}>
+      <Stack spacing={.5}>
+       <Typography component="h3" variant="subtitle2">{card.title}</Typography>
+       <Typography variant="body2" fontWeight={650}>{card.scope}</Typography>
+       <Typography variant="body2" color="text.secondary">{card.summary}</Typography>
+       <Typography variant="caption" color="text.secondary">{new Date(item.createdAt).toLocaleString()}{item.contextPreview?` · ${item.contextPreview}`:item.branchExecutionId?` · Run ${item.branchExecutionId.slice(-8)}`:''}</Typography>
+       <Button data-home-attention={item.id} size="small" sx={{alignSelf:'start'}}
+        onClick={event=>openNotification(item,event.currentTarget)}>{card.action}</Button>
+       <Box component="details"><Typography component="summary" variant="caption" sx={{cursor:'pointer'}}>Details</Typography>
+        <Typography variant="caption">{card.reference} · Notice {item.id}</Typography>
+       </Box>
+      </Stack>
+     </Paper>;
+    })}</Box>
      :initialError?<Typography color="text.secondary">Notifications are unavailable.</Typography>:!data?<Typography color="text.secondary">Loading notifications…</Typography>:<Paper variant="outlined" sx={{p:2}}><Typography color="text.secondary">{data?.openActionCount?'Open Notifications to review the remaining attention items.':'Nothing currently needs your attention.'}</Typography></Paper>}
    </HomeSection>
    <Box ref={working} tabIndex={-1} sx={{outline:'none'}}><HomeSection title="Working Now" description="Queued, running, and waiting executions across workflows.">{executionSection('activeExecutions')}</HomeSection></Box>
    <HomeSection title="Recent Outcomes" description="Recently finished workflow executions.">{executionSection('recentOutcomes')}</HomeSection>
-  </HomeLayout>}</BranchNotifications>;
+  </HomeLayout>;
 }

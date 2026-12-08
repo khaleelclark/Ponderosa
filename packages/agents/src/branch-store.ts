@@ -2760,7 +2760,7 @@ export class BranchStore {
       ...(r.response_json?{resolution:JSON.parse(r.response_json)}:{}),editable:step?.kind==='human_gate'?step.editable:false};
   }
   /** Current decisions cannot disappear behind newer resolved audit rows. */
-  currentActions(id:string,cursor?:string,workspace?:Pick<WorkspaceStore,'decisionsForRuns'|'getDecision'>):BranchExecutionActionsDto|undefined {
+  currentActions(id:string,cursor?:string,workspace?:Pick<WorkspaceStore,'decisionsForRuns'|'getDecision'>,focusGateId?:string):BranchExecutionActionsDto|undefined {
     const execution=this.execution(id);if(!execution)return undefined;
     const decisions=new Map<string,import('@ponderosa/core').DecisionDto>();
     if(workspace){
@@ -2827,6 +2827,8 @@ export class BranchStore {
       JOIN scheduler_prompt_injections injection,json_each(injection.activation_ids_json) member
         ON member.value=source.activation_id AND injection.state='outcome_unknown'
       WHERE step.execution_id=?`,id)!;
+    if(focusGateId!==undefined&&(typeof focusGateId!=='string'||!focusGateId||focusGateId.length>200))throw new Error('Invalid gate focus');
+    if(focusGateId)decisionGeneration.update(focusGateId);
     const generation=`${scheduleChanges.count}:${scheduleChanges.latest}:${guidanceChanges.count}:${guidanceChanges.latest}:${checkpoint}:${changes.attempts}:${changes.fences}:${changes.requests}:${changes.versions}:${decisionGeneration.digest('hex')}`;
     let after:{rank:number;position:number}|undefined;
     if(cursor){
@@ -2834,7 +2836,7 @@ export class BranchStore {
       let parsed:Record<string,unknown>;
       try{parsed=JSON.parse(Buffer.from(cursor,'base64url').toString())}catch{throw new Error('Invalid execution actions cursor')}
       if(!parsed||parsed.executionId!==id||!Number.isSafeInteger(parsed.revision)||typeof parsed.generation!=='string'||parsed.generation.length>256||!Number.isSafeInteger(parsed.rank)||
-        ![0,1,2,3,4].includes(parsed.rank as number)||!Number.isSafeInteger(parsed.position)||(parsed.position as number)<1)throw new Error('Invalid execution actions cursor');
+        ![-1,0,1,2,3,4].includes(parsed.rank as number)||!Number.isSafeInteger(parsed.position)||(parsed.position as number)<1)throw new Error('Invalid execution actions cursor');
       if(parsed.revision!==execution.revision||parsed.generation!==generation)throw new Error('Execution actions changed; reload current actions');
       after={rank:parsed.rank as number,position:parsed.position as number};
     }
@@ -2844,7 +2846,7 @@ export class BranchStore {
       UNION ALL
       SELECT 1 rank,CAST(key AS INTEGER)+1 position,'decision' kind,value id,NULL step_id FROM json_each(?)
       UNION ALL
-      SELECT 2 rank,g.rowid position,'gate' kind,g.id,s.id step_id
+      SELECT CASE WHEN g.id=? THEN -1 ELSE 2 END rank,g.rowid position,'gate' kind,g.id,s.id step_id
         FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id
         WHERE s.execution_id=? AND g.state='waiting'
       UNION ALL
@@ -2862,7 +2864,7 @@ export class BranchStore {
           AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=s.id AND newer.number>a.number)
           AND NOT EXISTS(SELECT 1 FROM branch_gates g WHERE g.step_execution_id=s.id AND g.state='waiting')
       ) WHERE ? IS NULL OR rank>? OR rank=? AND position>? ORDER BY rank,position LIMIT 101`,
-      id,JSON.stringify(pending.map(decision=>decision.id)),id,id,after?.rank??null,after?.rank??null,after?.rank??null,after?.position??null);
+      id,JSON.stringify(pending.map(decision=>decision.id)),focusGateId??null,id,id,after?.rank??null,after?.rank??null,after?.rank??null,after?.position??null);
     const definition=this.definition(execution),page=rows.slice(0,100);
     const items:BranchExecutionActionsDto['items']=page.map(row=>{
       if(row.kind==='decision')return {kind:'decision',decision:decisions.get(row.id)!};

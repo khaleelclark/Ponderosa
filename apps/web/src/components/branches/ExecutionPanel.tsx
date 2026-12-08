@@ -44,7 +44,7 @@ function Gate({gate,label,visit,onChanged,disabled=false,refreshing=false}:{gate
  const longProposal=proposed.length>320||proposed.split('\n',7).length>6;
  const approveLabel=resolve.isPending?'Saving Decision…':approval?text!==gate.proposal?'Approve Edited Text':'Approve':'Retry Step';
  const editLabel=editing?'Done editing':'Edit result';
- return <Paper component="section" aria-labelledby={choiceLabel+'-step'} variant="outlined" sx={{p:{xs:1.25,sm:2},borderColor:'warning.main',minWidth:0}}>
+ return <Paper component="section" id={`branch-gate-${gate.id}`} tabIndex={-1} aria-labelledby={choiceLabel+'-step'} variant="outlined" sx={{p:{xs:1.25,sm:2},borderColor:'warning.main',minWidth:0}}>
   <Stack spacing={1}>
    {choices.length>1&&<Typography variant="caption" sx={{display:{xs:'block',sm:'none'}}}>Review prompt · {choices.length} choices</Typography>}
    <Stack spacing={1} role="region" aria-label={choices.length?'Review prompt and choices':'Review prompt'} tabIndex={0}
@@ -135,7 +135,7 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true}:{detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate}:{detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
@@ -231,9 +231,10 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    void client.invalidateQueries({queryKey:['branch-execution-output',execution.id],exact:true});
  },[client,execution.id,execution.revision,readFullOutput,fullOutput.data?.requestedRevision]);
  const fullInput=useQuery({queryKey:['branch-execution-input',execution.id],queryFn:()=>requestJson<{input:string}>(`/api/branch-executions/${execution.id}/input`),enabled:Boolean(detail.executionInputTruncated&&(technicalOpen&&showFullInput||onRerun&&execution.state==='canceled'))});
- const actionsKey=['branch-execution-actions',execution.id];
+ const actionsKey=['branch-execution-actions',execution.id,...(attentionGate?[attentionGate.id]:[])];
  const actions=useInfiniteQuery({queryKey:actionsKey,initialPageParam:undefined as string|undefined,queryFn:async({pageParam})=>{
-  const page=await requestJson<BranchExecutionActionsDto>('/api/branch-executions/'+execution.id+'/actions'+(pageParam?'?cursor='+encodeURIComponent(pageParam):''));
+  const query=[pageParam&&'cursor='+encodeURIComponent(pageParam),attentionGate&&'gate='+encodeURIComponent(attentionGate.id)].filter(Boolean).join('&');
+  const page=await requestJson<BranchExecutionActionsDto>('/api/branch-executions/'+execution.id+'/actions'+(query?'?'+query:''));
   if(!page||page.executionId!==execution.id||!Number.isSafeInteger(page.revision)||page.revision<0||typeof page.generation!=='string'||!page.generation||!Array.isArray(page.items))throw new Error('This run changed or returned invalid actions. Refresh its details to load current decisions and failures.');
   // Reject malformed action items before treating revision drift as synchronization.
   currentExecutionActions({id:execution.id,revision:page.revision},[page]);
@@ -249,6 +250,19 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const actionsCurrent=!execution.runtimeData&&!execution.stopping&&authorityFresh&&Boolean(currentActions)&&!actions.error;
  const resolvedGateIds=new Set(authorityFresh?detail.gates.filter(gate=>gate.state==='resolved').map(gate=>gate.id):[]);
  const waitingGates=actionItems?.filter(item=>item.kind==='gate').filter(item=>!resolvedGateIds.has(item.gate.id))??[];
+ const focusedGate=waitingGates.find(({gate})=>gate.id===attentionGate?.id&&gate.revision===attentionGate.revision);
+ const focusedGateKey=focusedGate&&`${focusedGate.gate.id}:${focusedGate.gate.revision}`;
+ useEffect(()=>{
+  if(!focusedGateKey||!attentionGate)return;
+  setSummaryStepId('');
+  setGateSearch('');
+  const frame=requestAnimationFrame(()=>{
+   const section=document.getElementById(`branch-gate-${attentionGate.id}`);
+   section?.scrollIntoView({block:'nearest'});
+   section?.focus({preventScroll:true});
+  });
+  return ()=>cancelAnimationFrame(frame);
+ },[focusedGateKey,attentionGate?.id]);
  const approvalSteps=new Set(waitingGates.map(({step})=>step.id));
  const approvalHeadline=ongoing&&!execution.stopping&&waitingGates.length>0&&
   (op?.state==='waiting_human'?op.counts.waitingHuman<=waitingGates.length:!op&&execution.state==='waiting'&&Boolean(detail.waits?.length)&&detail.waits!.every(wait=>wait.kind==='approval'&&wait.stepExecutionId&&approvalSteps.has(wait.stepExecutionId)));

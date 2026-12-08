@@ -105,3 +105,23 @@ export function notificationsForAvailableProjects(
     !item.projectId || projectIds.has(item.projectId)
   );
 }
+
+
+export function branchAttentionPresentation(item: WorkspaceNotificationDto, workflowName?:string) {
+  const presentation = attentionPresentation(item);
+  const delivery = item.category === 'communication' && item.workContext?.kind === 'activation';
+  const context = item.category === 'coordination' && item.workContext?.kind === 'activation';
+  const gate = item.category === 'decision' && Boolean(item.branchExecutionId);
+  return {
+    title: delivery ? 'Review message delivery'
+      : context ? 'Review Agent context'
+      : gate ? (item.title.endsWith('needs a recovery decision') ? 'Review failed step' : 'Review workflow approval')
+      : item.kind === 'decision' ? 'Answer Agent question' : presentation.title,
+    action: delivery ? 'Open delivery review' : context ? 'Open context review'
+      : gate ? 'Open run and step' : item.kind === 'decision' ? 'Open decision' : 'Open activity',
+    scope: [item.agentTitle, item.conversationTitle].filter(Boolean).join(' · ')
+      || [item.workflowName ?? workflowName, item.stepName].filter(Boolean).join(' · ') || presentation.compactScope,
+    summary: presentation.explanation.match(/^.*?[.!?](?=\s|$)/u)?.[0] ?? presentation.explanation,
+    reference: item.branchExecutionId ? `Run ${item.branchExecutionId}` : presentation.reference,
+  };
+}
