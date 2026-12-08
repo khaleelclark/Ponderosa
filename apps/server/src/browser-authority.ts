@@ -7,7 +7,7 @@ import {
   type BrowserScope,
   type BrowserOperatorRecordingAuthority,
 } from "./browser-session-manager.js";
-import { playwrightBrowserDriverFactory, type BrowserDriverFactory } from "./chrome-cdp-driver.js";
+import { chromeBrowserDriverFactory, type BrowserDriverFactory } from "./chrome-cdp-driver.js";
 import type { ActiveRun } from "./app-contracts.js";
 import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import { BrowserProfileAuthority } from "./browser-profile-authority.js";
@@ -65,7 +65,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   finally { admission.close(); }
 
   const browserFactory = durableBrowserDriverFactory(
-    driverFactory ?? playwrightBrowserDriverFactory(dataDir),
+    driverFactory ?? chromeBrowserDriverFactory(dataDir),
     (handle, sessionId) => providerProcessAuthority.register(handle, {
       purpose: `browser session ${sessionId}`,
     }),
