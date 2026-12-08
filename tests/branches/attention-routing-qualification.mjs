@@ -45,7 +45,7 @@ try{
  const olderId=activation('Older delivery',true);
  const older=operational('communication',olderId,'The older delivery still needs a review.');
  for(let i=0;i<205;i++)activation('Newer retained activation '+i);
- for(let i=0;i<100;i++)workspace.createNotification({
+ for(let i=0;i<192;i++)workspace.createNotification({
   branchId:workflow.id,kind:'operational',severity:'attention',title:'Retained review '+i,body:'Waiting for the operator.',
  });
  const missing=operational('communication',randomUUID(),'Removed record still needs review.');
@@ -90,7 +90,16 @@ try{
  const inboxPage=await get(inboxApi);
  assert.equal(inboxPage.items.find(item=>item.id===second.id)?.projectId,chat.projectId,'Current Project keeps the stale notice in the authorized inbox page');
  const before=inboxPage.openActionCount;
- assert.equal(before,107);
+ assert.equal(before,199);
+ const secondPage=await get(inboxApi+'?cursor='+encodeURIComponent(inboxPage.nextCursor));
+ const fresh=[
+  ...Array.from({length:2},(_,i)=>({...inboxPage.items.find(item=>item.title.startsWith('Retained review')),
+   id:randomUUID(),title:'New unrelated notice '+i,createdAt:new Date().toISOString()})),
+  ...inboxPage.items,...secondPage.items,
+ ];
+ assert.ok(secondPage.items.some(item=>item.id===older.id),'The target starts on page two');
+ assert.ok(fresh.slice(200).some(item=>item.id===older.id),'Two newer alerts move the target to page three');
+ const cursorFor=item=>Buffer.from(JSON.stringify({createdAt:item.createdAt,id:item.id,product:'branches'})).toString('base64url');
  web=await serveFixture(f);
  browser=await chromium.launch({executablePath:process.env.CHROME_BIN??'/usr/bin/google-chrome',args:['--no-sandbox']});
  const viewports=[{width:1440,height:900},{width:390,height:844},{width:320,height:640}];
@@ -108,10 +117,26 @@ try{
     const path=new URL(request.url()).pathname;
     if(request.method()==='POST'&&!['/notifications/active','/notifications/projection','/workspace/recent-resources/use'].some(suffix=>path.endsWith(suffix)))writes.push(path);
    });
-   let fail;
+   let fail,shifted=false,failSpill=false;
+   const shiftedCursors=[];
    await page.route('**/*',route=>{
     const url=new URL(route.request().url());
     if(url.origin!==web.origin)return route.abort();
+    if(shifted&&url.pathname===inboxApi){
+     const cursor=url.searchParams.get('cursor');
+     const offset=cursor?fresh.findIndex(item=>cursorFor(item)===cursor)+1:0;
+     if(cursor){
+      assert.ok(offset>0,'Restore used a cursor from the current inbox');
+      shiftedCursors.push(cursor);
+     }
+     if(offset===200&&failSpill){
+      failSpill=false;
+      return route.fulfill({status:503,json:{error:'Controlled spill read failure'}});
+     }
+     const items=fresh.slice(offset,offset+100);
+     return route.fulfill({json:{...inboxPage,items,openActionCount:before+2,
+      nextCursor:offset+100<fresh.length?cursorFor(items.at(-1)):undefined}});
+    }
     if(fail===url.pathname){fail=undefined;return route.fulfill({status:503,body:'Temporary fixture error'});}
     return route.continue();
    });
@@ -216,26 +241,51 @@ try{
     await page.getByText('Decision recorded',{exact:true}).waitFor();
     await page.getByText('Review window A',{exact:true}).waitFor();
    }
-   await home();
-   await open(page.getByRole('button',{name:'View All',exact:true}));
-   assert.equal(await row(older.id).count(),0);
-   await open(inbox.getByRole('button',{name:/^Load Older/}));
-   const olderActivity=row(older.id).getByRole('button',{name:'Open Activity',exact:true});
-   await olderActivity.scrollIntoViewIfNeeded();
-   const inboxScroll=inbox.locator('.MuiDialogContent-root');
-   const inboxTop=await inboxScroll.evaluate(element=>element.scrollTop);
-   assert.ok(inboxTop>0);
-   await open(olderActivity);
-   await check(older,activity(olderId));
-   await page.reload({waitUntil:'domcontentloaded'});
-   await check(older,activity(olderId));
-   await page.goBack();
-   await row(older.id).waitFor();
-   await page.waitForFunction(id=>document.activeElement?.closest('[data-notification-id]')?.dataset.notificationId===id,older.id);
-   assert.ok(Math.abs(await inboxScroll.evaluate(element=>element.scrollTop)-inboxTop)<=2,'Inbox scroll survives reload and Back');
-   await page.goForward();
-   await inbox.waitFor({state:'hidden'});
-   await check(older,activity(olderId));
+   for(const scenario of phone?['stable','shifted']:['stable','shifted','spill error']){
+    shifted=false;
+    shiftedCursors.length=0;
+    await home();
+    await open(page.getByRole('button',{name:'View All',exact:true}));
+    assert.equal(await row(older.id).count(),0);
+    await open(inbox.getByRole('button',{name:/^Load Older/}));
+    const olderActivity=row(older.id).getByRole('button',{name:'Open Activity',exact:true});
+    await olderActivity.scrollIntoViewIfNeeded();
+    const inboxScroll=inbox.locator('.MuiDialogContent-root');
+    const inboxTop=await inboxScroll.evaluate(element=>element.scrollTop);
+    assert.ok(inboxTop>0);
+    await open(olderActivity);
+    await check(older,activity(olderId));
+    shifted=scenario!=='stable';
+    failSpill=scenario==='spill error';
+    await page.reload({waitUntil:'domcontentloaded'});
+    await check(older,activity(olderId));
+    await page.goBack();
+    if(scenario==='spill error'){
+     await inbox.getByRole('alert').getByText('Controlled spill read failure',{exact:true}).waitFor();
+     await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Close Notifications');
+     assert.equal(await row(older.id).count(),0);
+     assert.equal(shiftedCursors.length,2,'The failed spill is not retried automatically');
+     await open(inbox.getByRole('button',{name:/^Load Older/}));
+     await row(older.id).waitFor();
+     assert.equal(shiftedCursors[2],shiftedCursors[1],'Manual loading can recover the failed page');
+    }else{
+     await row(older.id).waitFor();
+     await page.waitForFunction(id=>document.activeElement?.closest('[data-notification-id]')?.dataset.notificationId===id,older.id);
+     if(scenario==='stable'){
+      assert.ok(Math.abs(await inboxScroll.evaluate(element=>element.scrollTop)-inboxTop)<=2,'Inbox scroll survives reload and Back');
+     }else{
+      assert.deepEqual(shiftedCursors,[cursorFor(fresh[99]),cursorFor(fresh[199])],'Restore loads each needed older page once');
+      assert.ok(await row(older.id).evaluate(element=>{
+       const row=element.getBoundingClientRect(),viewport=element.closest('.MuiDialogContent-root').getBoundingClientRect();
+       return row.bottom>viewport.top&&row.top<viewport.bottom;
+      }),'The shifted row is in view after focus');
+     }
+    }
+    await page.goForward();
+    await inbox.waitFor({state:'hidden'});
+    await check(older,activity(olderId));
+    console.log(`Inbox return · ${viewport.width} · ${scenario}`);
+   }
    assert.deepEqual(writes,[]);
    console.log(`Attention Home and Notifications, exact follow-through, retries and history passed at ${viewport.width} × ${viewport.height}`);
   }finally{await session.close();}

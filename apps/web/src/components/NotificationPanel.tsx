@@ -414,20 +414,27 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
   }, [firstPage?.nextCursor, getFirstPageRevision, replaceOlderPages]);
 
   useEffect(() => {
-    if(!open||!returnPosition||filter!==returnPosition.filter||!firstPage||restoredPosition.current===returnPosition)return;
-    if(activeHistoryOperation.current||reconciledRevision.current!==firstPageRevision||getFirstPageRevision()!==firstPageRevision)return;
-    if(olderPages.length<returnPosition.olderPageCount&&nextCursor){
-      if(!error)void loadOlder();
-      return;
-    }
-    if(!entered)return;
+    if(!open||!returnPosition||filter!==returnPosition.filter||restoredPosition.current===returnPosition)return;
+    const readFailed=Boolean(error||loadFailed||historyReconcileFailed);
+    if(activeHistoryOperation.current||(!readFailed&&(!firstPage||reconciledRevision.current!==firstPageRevision||getFirstPageRevision()!==firstPageRevision)))return;
     const content=scrollContent.current;
     if(!content)return;
     const row=content.querySelector<HTMLElement>(`[data-notification-id="${CSS.escape(returnPosition.id)}"] [role="button"]`);
-    content.scrollTop=returnPosition.top;
+    const savedDepth=returnPosition.olderPageCount;
+    // ponytail: Search one page past the saved depth for a shifted row. Load Older covers longer shifts.
+    if(!readFailed&&nextCursor&&(olderPages.length<savedDepth||(!row&&olderPages.length===savedDepth))){
+      void loadOlder();
+      return;
+    }
+    if(!entered)return;
+    content.scrollTop=readFailed&&!row?0:returnPosition.top;
     (row??closeButton.current)?.focus({preventScroll:true});
+    if(row){
+      const bounds=row.getBoundingClientRect(),viewport=content.getBoundingClientRect();
+      if(bounds.bottom<=viewport.top||bounds.top>=viewport.bottom)row.scrollIntoView({block:"nearest"});
+    }
     restoredPosition.current=returnPosition;
-  }, [entered, error, filter, firstPage, firstPageRevision, getFirstPageRevision, loadOlder, nextCursor, olderPages.length, open, reconcilingOlder, returnPosition]);
+  }, [entered, error, filter, firstPage, firstPageRevision, getFirstPageRevision, historyReconcileFailed, loadFailed, loadOlder, nextCursor, olderPages.length, open, reconcilingOlder, returnPosition]);
 
   const positionFor = (item:WorkspaceNotificationDto):NotificationReturnPosition => ({
     id:item.id,filter,olderPageCount:olderPages.length,top:scrollContent.current?.scrollTop??0,
