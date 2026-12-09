@@ -7,7 +7,8 @@ import {realApi,requestJson} from '../../api/real';
 import {ApiRequestError} from '../../api/types';
 import {isOpenAttention} from '../../attention';
 import {branchAttentionRoute,branchRoutePath,branchWorkspaceRoute,type BranchRoute} from '../../branchesRouting';
-import {useNotifications} from '../../hooks/queries';
+import {useBranchChatOwner,useNotifications,useRoutedAgent} from '../../hooks/queries';
+import {resourceUnavailable} from '../../workspaceAvailability';
 import {notificationNavigationRoute} from '../../notificationNavigation';
 import {NotificationPanel,type NotificationReturnPosition} from '../NotificationPanel';
 import type {BranchNavigate} from './BranchNavigation';
@@ -24,8 +25,8 @@ const readAttention = (id:string,signal?:AbortSignal) => requestJson<BranchAtten
  `/api/branches/attention/${encodeURIComponent(id)}`,{signal,cache:'no-store'},
 );
 
-function unavailableMessage(result?:BranchAttentionDto):string {
- return result?.state==='unavailable'
+function unavailableMessage(unavailable=false):string {
+ return unavailable
   ? 'This item is no longer available. Its record may have been removed or access may have changed.'
   : 'This item could not be loaded. Try again.';
 }
@@ -101,7 +102,7 @@ export function BranchNotificationsProvider({route,navigate,children,onDestinati
     go(branchAttentionRoute(result.target,item.id),source);
    }
    else {
-    setFailure({message:unavailableMessage(result),fallback:result.fallback});
+    setFailure({message:unavailableMessage(result.state==='unavailable'),fallback:result.fallback});
     setOpen(true);
    }
   }catch{
@@ -148,25 +149,48 @@ export function useBranchAttention(route:BranchRoute,navigate:BranchNavigate) {
  const transientFailure=query.error instanceof TypeError || (query.error instanceof ApiRequestError&&
    [429,500,502,503,504].includes(query.error.status));
  const retainGate=transientFailure&&query.isRefetchError&&query.data?.state==='open'&&target?.kind==='run'&&target.gateId;
- return {query,matches,target:matches&&(!query.isError||retainGate)?target:undefined};
+ // The resolver identifies the record. Current owner reads authorize displaying its evidence.
+ const activeTarget=matches&&(!query.isError||retainGate)?target:undefined;
+ const chatTarget=activeTarget?.kind==='chat'||activeTarget?.kind==='work'?activeTarget:undefined;
+ const workTarget=chatTarget?.kind==='work'?chatTarget:undefined;
+ const owner=useBranchChatOwner(chatTarget?.chatId);
+ const agent=useRoutedAgent(workTarget?.agentId,true);
+ const chat=owner.data;
+ const exactAgent=agent.data?.agent;
+ const chatMatches=chat?.id===chatTarget?.chatId&&chat?.projectId===chatTarget?.projectId&&
+  chat?.branchId===chatTarget?.branchId&&chat?.executionId===chatTarget?.executionId;
+ const agentMatches=!workTarget||exactAgent?.id===workTarget.agentId&&exactAgent.projectId===workTarget.projectId&&
+  exactAgent.conversationId===workTarget.chatId;
+ const missing=Boolean(chatTarget&&(
+  resourceUnavailable(owner.error)||owner.isSuccess&&!chatMatches||
+  workTarget&&(resourceUnavailable(agent.error)||agent.isSuccess&&!agentMatches)
+ ));
+ const ownerError=chatTarget&&(owner.error||(workTarget&&agent.error));
+ const locating=Boolean(chatTarget&&(owner.isPending||workTarget&&agent.isPending));
+ const retryOwner=ownerError&&!missing?()=>{
+  if(owner.isError)void owner.refetch();
+  if(workTarget&&agent.isError)void agent.refetch();
+ }:undefined;
+ return {query,matches,missing,locating,retryOwner,target:missing||ownerError||locating?undefined:activeTarget};
 }
 
 export function BranchAttentionReason({attention,navigate}:{attention:ReturnType<typeof useBranchAttention>;navigate:BranchNavigate}) {
- const {query,matches}=attention;
+ const {query,matches,missing,locating,retryOwner}=attention;
  const heading=useRef<HTMLHeadingElement>(null);
- const unavailable=!query.isPending&&!query.isError&&!query.data?.target;
+ const unavailable=missing||resourceUnavailable(query.error)||(!query.isPending&&!query.isError&&!query.data?.target);
+ const retry=!unavailable&&(query.isError?()=>void query.refetch():retryOwner);
  useEffect(()=>{
-  if((query.isError||unavailable)&&document.activeElement===document.body)heading.current?.focus({preventScroll:true});
- },[query.isError,unavailable]);
- if(query.isPending||(!query.isError&&!unavailable&&!matches))return <Typography role="status" sx={{px:2,py:1}}>Locating the selected item…</Typography>;
+  if((retry||unavailable)&&document.activeElement===document.body)heading.current?.focus({preventScroll:true});
+ },[Boolean(retry),unavailable]);
+ if(query.isPending||(!retry&&!unavailable&&(locating||!matches)))return <Typography role="status" sx={{px:2,py:1}}>Locating the selected item…</Typography>;
  const state=query.data?.state;
  const label=state==='resolved'?'Resolved':state==='cancelled'?'Cancelled':state==='superseded'?'Superseded':undefined;
- const fallback=query.data?.fallback;
- return <Alert severity={query.isError||unavailable?'warning':'info'} sx={{mx:1,my:.5,flexShrink:0,maxHeight:'25dvh',overflowY:'auto'}}
-  action={query.isError?<Button onClick={()=>void query.refetch()}>Try again</Button>:unavailable&&fallback?<Button onClick={()=>navigate(branchAttentionRoute(fallback))}>{fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined}>
+ const fallback=!query.isError&&!query.data?.target?query.data?.fallback:undefined;
+ return <Alert severity={retry||unavailable?'warning':'info'} sx={{mx:1,my:.5,flexShrink:0,maxHeight:'25dvh',overflowY:'auto'}}
+  action={retry?<Button onClick={retry}>Try again</Button>:unavailable&&fallback?<Button onClick={()=>navigate(branchAttentionRoute(fallback))}>{fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined}>
   <Stack spacing={.25} sx={{overflowWrap:'anywhere'}}>
    <Typography ref={heading} tabIndex={-1} component="h2" variant="subtitle2">Why you’re here</Typography>
-   {query.isError||unavailable?<Typography variant="body2">{unavailableMessage(unavailable?query.data:undefined)}</Typography>:<>
+   {retry||unavailable?<Typography variant="body2">{unavailableMessage(unavailable)}</Typography>:<>
     {label&&<Typography variant="body2" fontWeight={650}>{[query.data?.stepName,query.data?.receiptResult??label].filter(Boolean).join(' · ')}{query.data?.receiptAt?` · ${new Date(query.data.receiptAt).toLocaleString()}`:''}</Typography>}
     {query.data?.receiptSelection&&<Typography variant="body2" sx={{whiteSpace:'pre-wrap'}}>{query.data.receiptSelection}</Typography>}
     <Typography variant="body2" sx={{whiteSpace:'pre-wrap'}}>{query.data?.reason??'This notice links to the selected record.'}</Typography>

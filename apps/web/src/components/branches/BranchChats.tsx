@@ -9,7 +9,7 @@ import {ChatCreationRecovery} from "../ChatCreationRecovery";
 import {readCreationAttempts, sameCreationOwner, isOrdinaryPendingChatAttempt} from "../chatCreationAttempts";
 import {PrimaryHeaderActionsScope} from '../PrimaryHeaderActions';
 import {BranchNotifications} from "./BranchNotifications";
-import {useWorkspacePreferences,useWorkspacePreferencesWriter,useNotificationProjection} from '../../hooks/queries';
+import {useWorkspacePreferences,useWorkspacePreferencesWriter,useNotificationProjection,useRoutedAgent,useBranchChatOwner} from '../../hooks/queries';
 import {createClientId} from '../../clientId';
 import type {BranchRoute} from '../../branchesRouting';
 import {useBranchDraftGuard,useBranchNavigationGuard} from './BranchNavigation';
@@ -18,7 +18,7 @@ import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {useQuery,useQueryClient,useInfiniteQuery} from '@tanstack/react-query';
 import {Alert,Box,Button,Dialog,DialogContent,DialogTitle,Autocomplete,CircularProgress,Paper,type PaperProps,Stack,TextField,Typography,useMediaQuery} from '@mui/material';
 import type {BranchContextDto,EngineDto} from '@ponderosa/core';
-import {realApi,requestJson,requestCollectionPage} from '../../api/real';
+import {realApi,requestCollectionPage} from '../../api/real';
 import type {ProjectRoute} from '../../routeRegistry';
 import type {Route} from '../../routing';
 import {ProjectShell} from '../ProjectShell';
@@ -40,10 +40,12 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const searchText=search.trim();
  useEffect(()=>{setPicker(false);setSearch('')},[branchId,executionId]);
  const route=branchRoute.workspace;
+ const linkedOwner=diagnostic||Boolean(branchRoute.attentionId);
  const routeAgentId=route&&'agentId'in route?route.agentId:undefined;
- const routedAgent=useQuery({queryKey:['branch-routed-agent-owner',routeAgentId],queryFn:()=>realApi.getAgent(routeAgentId!,1),enabled:Boolean(routeAgentId),retry:false});
+ const routedAgent=useRoutedAgent(routeAgentId);
+ const exactAgent=!routedAgent.isError&&routedAgent.data?.agent.id===routeAgentId?routedAgent.data?.agent:undefined;
  const originatingChatId=route?.kind==='agent'&&route.chatReturn?.conversationId===branchRoute.chatId?branchRoute.chatId:undefined;
- const chatId=diagnostic?branchRoute.chatId??'':(route&&'conversationId'in route?route.conversationId:undefined)??originatingChatId??(routeAgentId?routedAgent.data?.agent.conversationId:branchRoute.chatId)??'';
+ const chatId=linkedOwner?branchRoute.chatId??'':(route&&'conversationId'in route?route.conversationId:undefined)??originatingChatId??(routeAgentId?exactAgent?.conversationId:branchRoute.chatId)??'';
  const setRoute=(workspace:ProjectRoute|undefined,replace=false)=>onNavigate({...branchRoute,attentionId:undefined,workspace},replace);
  const setChatId=(chatId:string)=>onNavigate({...branchRoute,creationKey:undefined,attentionId:undefined,chatId:chatId||undefined,workspace:undefined});
  const openChat=(id:string,projectId:string,replace=false)=>onNavigate({...branchRoute,creationKey:undefined,attentionId:undefined,chatId:id,workspace:{kind:'conversation',projectId,conversationId:id}},replace);
@@ -58,19 +60,19 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const chatUnread=(id:string)=>Boolean(unread.data?.conversations[id]?.totalCount||unread.data?.conversations[id]?.quietUnreadCount);
  const titleCounts=new Map<string,number>();for(const c of choiceRows)titleCounts.set(c.title,(titleCounts.get(c.title)??0)+1);
  const [browserRequest,setBrowserRequest]=useState<ProjectBrowserRequest>(),browserRequestSequence=useRef(0);
- const owner=useQuery({queryKey:['branch-chat-owner',chatId],queryFn:()=>requestJson<BranchContextDto>(`/api/branches/contexts/${chatId}`),enabled:Boolean(chatId),retry:false,refetchInterval:5000});
+ const owner=useBranchChatOwner(chatId||undefined);
  const listedChat=chats.data?.find(c=>c.id===chatId);
- const ownerMatches=!(owner.error instanceof ApiRequestError&&[404,410].includes(owner.error.status))&&owner.data?.branchId===branchId&&(owner.data.executionId??undefined)===(executionId??undefined);
- const diagnosticOwnerMatches=ownerMatches&&owner.data?.projectId===route?.projectId&&
-  (!routeAgentId||!routedAgent.isError&&routedAgent.data?.agent.conversationId===chatId);
- const chat=diagnostic?(diagnosticOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
+ const ownerMatches=!(owner.error instanceof ApiRequestError&&[404,410].includes(owner.error.status))&&owner.data?.id===chatId&&owner.data.branchId===branchId&&(owner.data.executionId??undefined)===(executionId??undefined);
+ const linkedOwnerMatches=!owner.isError&&ownerMatches&&owner.data?.projectId===route?.projectId&&
+  (!routeAgentId||exactAgent?.conversationId===chatId&&exactAgent.projectId===route?.projectId);
+ const chat=linkedOwner?(linkedOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
  const project=useQuery({queryKey:['project',chat?.projectId],queryFn:()=>realApi.getProject(chat!.projectId),enabled:Boolean(chat)});
  const preferences=useWorkspacePreferences(),preferenceWriter=useWorkspacePreferencesWriter();
  useEffect(()=>{if(!branchRoute.creationKey&&!routeAgentId&&!chatId&&chats.data?.length===1){const c=chats.data[0]!;openChat(c.id,c.projectId,true)}},[chatId,chats.data,branchRoute.creationKey,routeAgentId]);
- useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!diagnostic&&!branchRoute.creationKey&&chatId&&context?.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
+ useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!linkedOwner&&!owner.isError&&!branchRoute.creationKey&&chatId&&context?.id===chatId&&context.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
   ? {...route,projectId:context.projectId,...('conversationId' in route?{conversationId:context.id}:{})}
-  :route?.projectId===context.projectId?route:{kind:'conversation',projectId:context.projectId,conversationId:context.id}},true)},[branchId,chatId,executionId,owner.data,branchRoute.chatId,branchRoute.creationKey,route,diagnostic]);
- const missingRead=routeAgentId&&!routedAgent.data?workspaceRead(`agent:${routeAgentId}`,"Agent",routedAgent,false):chatId&&!chat?workspaceRead(`chat:${chatId}`,"Chat",owner,false):chat&&!project.data?workspaceRead(`project:${chat.projectId}`,"Project",project,false):chat&&!preferences.data?workspaceRead("workspace","Preferences",preferences,false):undefined;
+  :route?.projectId===context.projectId?route:{kind:'conversation',projectId:context.projectId,conversationId:context.id}},true)},[branchId,chatId,executionId,owner.data,branchRoute.chatId,branchRoute.creationKey,route,linkedOwner,owner.isError]);
+ const missingRead=routeAgentId&&!exactAgent?workspaceRead(`agent:${routeAgentId}`,"Agent",routedAgent,false):chatId&&!chat?workspaceRead(`chat:${chatId}`,"Chat",owner,false):chat&&!project.data?workspaceRead(`project:${chat.projectId}`,"Project",project,false):chat&&!preferences.data?workspaceRead("workspace","Preferences",preferences,false):undefined;
  const creationOwner={product:'branches' as const,branchId};
  const creationAttempts=readCreationAttempts();
  const pendingAttempt=creationAttempts.find(item=>isOrdinaryPendingChatAttempt(item,creationOwner));

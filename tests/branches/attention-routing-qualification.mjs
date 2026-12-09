@@ -22,6 +22,9 @@ try{
  const agent=await post(`/api/branches/engine/projects/${chat.projectId}/agents`,{
   title:'Operations review Agent',conversationId:chat.id,engine:'codex',idempotencyKey:randomUUID(),
  });
+ const unrelatedAgent=await post(`/api/branches/engine/projects/${chat.projectId}/agents`,{
+  title:'Unrelated Agent',conversationId:chat.id,engine:'codex',idempotencyKey:randomUUID(),
+ });
  // Seed retired and older evidence offline. No provider runs are needed to
  // exercise these read and navigation paths.
  await f.shutdownProduct();
@@ -115,13 +118,41 @@ try{
    const writes=[];
    page.on('request',request=>{
     const path=new URL(request.url()).pathname;
-    if(request.method()==='POST'&&!['/notifications/active','/notifications/projection','/workspace/recent-resources/use'].some(suffix=>path.endsWith(suffix)))writes.push(path);
+    if(!['GET','HEAD','OPTIONS'].includes(request.method())&&!['/notifications/active','/notifications/projection','/workspace/recent-resources/use'].some(suffix=>path.endsWith(suffix)))writes.push(path);
    });
-   let fail,shifted=false,failSpill=false;
+   let fail,shifted=false,failSpill=false,roster='healthy',destinationFailure;
+   let rosterReads=0,agentReads=0;
+   const agentPath=`/api/branches/engine/agents/${agent.id}`;
+   const rosterPath=`/api/branches/engine/projects/${chat.projectId}/agents`;
+   const ownerPath=`/api/branches/contexts/${chat.id}`;
    const shiftedCursors=[];
-   await page.route('**/*',route=>{
+   page.on('response',response=>{
+    const pathname=new URL(response.url()).pathname;
+    if(pathname===agentPath)console.log(`Exact Agent GET · ${response.status()} · ${roster}`);
+   });
+   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.origin!==web.origin)return route.abort();
+    if(url.pathname===rosterPath){
+     rosterReads++;
+     if(roster!=='healthy')return route.fulfill({json:roster==='empty'?[]:[unrelatedAgent]});
+    }
+    if(url.pathname===agentPath){
+     agentReads++;
+     if(destinationFailure==='retry')return route.fulfill({status:503,json:{error:'Controlled Agent read failure'}});
+     if(destinationFailure==='missing')return route.fulfill({status:404,json:{error:'Agent removed'}});
+     if(destinationFailure==='revoked')return route.fulfill({status:403,json:{error:'Agent access revoked'}});
+     if(['agent','project','chat'].includes(destinationFailure)){
+      const response=await route.fetch();
+      const detail=await response.json();
+      const field={agent:'id',project:'projectId',chat:'conversationId'}[destinationFailure];
+      return route.fulfill({response,json:{...detail,agent:{...detail.agent,[field]:'foreign-fixture-owner'}}});
+     }
+    }
+    if(url.pathname===ownerPath&&destinationFailure==='execution'){
+     const response=await route.fetch();
+     return route.fulfill({response,json:{...await response.json(),executionId:'other-execution'}});
+    }
     if(shifted&&url.pathname===inboxApi){
      const cursor=url.searchParams.get('cursor');
      const offset=cursor?fresh.findIndex(item=>cursorFor(item)===cursor)+1:0;
@@ -151,17 +182,79 @@ try{
     if(await inbox.isVisible())await open(inbox.getByRole('button',{name:'Close Notifications'}));
     await heading.waitFor();
    };
-   const reason=page.getByRole('heading',{name:'Why you’re here',exact:true}).locator('..');
+   const reason=page.getByRole('alert').filter({has:page.getByRole('heading',{name:'Why you’re here',exact:true})});
    const activity=id=>page.locator(`[id="agent-work-focus-activation:${id}"]`);
    const localPath=()=>new URL(page.url()).searchParams;
    async function check(item,locator){
     await locator.waitFor();
+    const focusId=await locator.getAttribute('id');
+    if(focusId?.startsWith('agent-work-focus-'))await page.waitForFunction(id=>document.activeElement?.id===id,focusId);
     assert.equal(localPath().get('attention'),item.id);
     assert.equal(localPath().get('branch'),item.id===gateNotice.id?gateBranch.id:other.id);
     if(item.body)await reason.getByText(item.body,{exact:true}).waitFor();
     assert.equal(await page.getByText('This resource is unavailable in this Project.',{exact:true}).count(),0);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
    }
+   // A fresh document per case prevents one roster projection from masking another.
+   async function openDelivery(surface){
+    await home();
+    if(surface==='home')await open(card(delivery.id));
+    else{
+     await open(page.getByRole('button',{name:'View All',exact:true}));
+     await open(row(delivery.id).getByRole('button',{name:'Open Activity',exact:true}));
+    }
+   }
+   const deliveryFocus=activity(deliveryId);
+   const unavailable=page.getByText(/This item is no longer available/);
+   async function checkHidden(){
+    assert.equal(await deliveryFocus.count(),0);
+    assert.equal(await reason.getByText(delivery.body,{exact:true}).count(),0);
+    assert.equal(await reason.getByRole('button',{name:/^Open (Chat|Workflow)$/}).count(),0);
+   }
+   for(const projection of ['healthy','empty','omits target']){
+    roster=projection;
+    for(const surface of ['home','notifications']){
+     const beforeRoster=rosterReads,beforeAgent=agentReads;
+     await openDelivery(surface);
+     try{await check(delivery,deliveryFocus);}
+     catch(error){throw Error(`Exact delivery failed · ${viewport.width} · ${projection} · ${surface}: ${await page.getByRole('alert').allTextContents()}`,{cause:error});}
+     await page.reload({waitUntil:'domcontentloaded'});
+     await check(delivery,deliveryFocus);
+     assert.ok(rosterReads>beforeRoster&&agentReads>beforeAgent);
+     await page.goBack();
+     const selector=surface==='home'?'[data-home-attention]':'[data-notification-id]';
+     await page.waitForFunction(({selector,id})=>document.activeElement?.closest(selector)?.getAttribute(selector.slice(1,-1))===id,{selector,id:delivery.id});
+     console.log(`Exact delivery and Back · ${viewport.width} · ${projection} · ${surface}`);
+    }
+   }
+   destinationFailure='retry';
+   await openDelivery('home');
+   const retryAgent=reason.getByRole('button',{name:'Try again',exact:true});
+   await retryAgent.waitFor();
+   await checkHidden();
+   const retryUrl=page.url();
+   destinationFailure=undefined;
+   await open(retryAgent);
+   await check(delivery,deliveryFocus);
+   assert.equal(page.url(),retryUrl);
+   destinationFailure='revoked';
+   await unavailable.waitFor();
+   await checkHidden();
+   for(const failure of ['missing','agent','project','chat','execution']){
+    destinationFailure=failure;
+    await openDelivery('notifications');
+    await unavailable.waitFor();
+    await checkHidden();
+   }
+   destinationFailure=undefined;
+   const direct=new URLSearchParams({branch:other.id,tab:'chats',chat:chat.id,
+    workspace:`/projects/${chat.projectId}/agents/${agent.id}?view=technical&focus=${encodeURIComponent('activation:'+deliveryId)}`});
+   await page.goto(web.origin+'/branches?'+direct);
+   await deliveryFocus.waitFor();
+   assert.equal(await reason.count(),0);
+   console.log(`Agent read retry, access loss, owner mismatch, and direct link · ${viewport.width}`);
+   roster='healthy';
+
    const items=[
     [decisionNotice,page.locator(`[id="decision:${decision.id}"]`)],
     [delivery,activity(deliveryId)],
@@ -297,7 +390,30 @@ try{
  assert.equal(receipt.receiptResult,'Approved');
  assert.equal(receipt.target.stepExecutionId,gate.stepExecutionId);
 
- assert.equal(activeStore.sqlite.prepare('UPDATE conversations SET branch_id=NULL WHERE id=?').run(chat.id).changes,1);
+ assert.equal(activeStore.sqlite.prepare('UPDATE conversations SET branch_id=?,branch_execution_id=? WHERE id=?')
+  .run(gateBranch.id,execution.id,chat.id).changes,1);
+ assert.equal((await get(attentionApi(delivery.id))).target.executionId,execution.id);
+ for(const viewport of selectedViewports){
+  const session=await browser.newContext({viewport,hasTouch:viewport.width<400,serviceWorkers:'block'});
+  try{
+   const page=await session.newPage(),mutations=[];
+   await page.route('**/*',route=>{
+    const request=route.request(),url=new URL(request.url());
+    if(url.origin!==web.origin)return route.abort();
+    if(!['GET','HEAD','OPTIONS'].includes(request.method())&&
+      !['/notifications/active','/notifications/projection','/workspace/recent-resources/use'].some(suffix=>url.pathname.endsWith(suffix)))mutations.push(url.pathname);
+    if(url.pathname===`/api/branches/engine/projects/${chat.projectId}/agents`)return route.fulfill({json:[]});
+    return route.continue();
+   });
+   await page.goto(web.origin+'/branches?'+new URLSearchParams({attention:delivery.id}));
+   await page.locator(`[id="agent-work-focus-activation:${deliveryId}"]`).waitFor();
+   assert.equal(new URL(page.url()).searchParams.get('execution'),execution.id);
+   await page.getByText('Read-only Agent history',{exact:true}).waitFor();
+   assert.deepEqual(mutations,[]);
+   console.log(`Exact execution-owned Agent history stays read-only · ${viewport.width}`);
+  }finally{await session.close();}
+ }
+ assert.equal(activeStore.sqlite.prepare('UPDATE conversations SET branch_id=NULL,branch_execution_id=NULL WHERE id=?').run(chat.id).changes,1);
  const unavailable=await get(attentionApi(delivery.id));
  assert.equal(unavailable.state,'unavailable');
  assert.equal(unavailable.reason,undefined);

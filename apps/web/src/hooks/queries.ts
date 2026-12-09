@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { ChatFolderDto, WorkspaceNotificationProjectionDto } from "@ponderosa/core";
+import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto } from "@ponderosa/core";
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
+import { requestJson } from "../api/real";
 import { AGENT_DETAIL_PAGE_SIZE } from "../agentHistoryPagination";
 import { queryKeys } from "../queryKeys";
 import { WorkspacePreferencesWriter } from "../workspacePreferencesWriter";
@@ -243,6 +244,27 @@ export function useAgent(
     queryKey: queryKeys.agents.detail(agentId, limit),
     queryFn: () => api.getAgent(agentId ?? "", limit),
     enabled: Boolean(agentId),
+  });
+}
+
+/** Bounded, exact reads used to authorize a route independently of navigation lists. */
+export function useRoutedAgent(agentId: string | undefined, checkAccess = false) {
+  return useQuery({
+    queryKey: queryKeys.agents.detail(agentId, 1),
+    queryFn: () => api.getAgent(agentId!, 1),
+    enabled: Boolean(agentId),
+    retry: false,
+    refetchInterval: checkAccess ? 5000 : false,
+  });
+}
+
+export function useBranchChatOwner(chatId: string | undefined) {
+  return useQuery({
+    queryKey: ['branch-chat-owner', chatId],
+    queryFn: ({ signal }) => requestJson<BranchContextDto>(`/api/branches/contexts/${encodeURIComponent(chatId!)}`, { signal }),
+    enabled: Boolean(chatId),
+    retry: false,
+    refetchInterval: 5000,
   });
 }
 

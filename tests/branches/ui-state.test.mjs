@@ -726,7 +726,7 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
   '../WorkspaceReadOnlyContext':await import('../../apps/web/src/components/WorkspaceReadOnlyContext.tsx'),
   '../ProjectBrowserContext':await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),
   '../PrimaryHeaderActions':await import('../../apps/web/src/components/PrimaryHeaderActions.tsx'),'../ProjectShell':{ProjectShell:'ProjectShell'},
-  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
+  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
   '../chatCreationAttempts':{readCreationAttempts:()=>[],sameCreationOwner:()=>false},'../../clientId':{createClientId:()=> 'intent'},'../../collections':await import('../../apps/web/src/collections.ts'),
   '../../api/types':{ApiRequestError},'../../api/real':{requestCollectionPage:path=>requests.push(path)},'../../workspaceRecency':{markWorkspaceResourceUsed:async()=>{}}
  };
