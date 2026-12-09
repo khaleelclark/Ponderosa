@@ -12,8 +12,8 @@ export function WorkflowInspectorPage({title,status,onBack,headerAction,backLabe
  },[]);
  return <Stack ref={page} onKeyDown={event=>{if(event.key==='Escape'&&!pending&&!event.defaultPrevented&&page.current?.contains(event.target as Node)){event.stopPropagation();onBack()}}} sx={{height:'100%',minHeight:0,minWidth:0}} aria-busy={pending||undefined}>
   <Stack direction="row" alignItems="center" gap={1} sx={{px:2,py:1,borderBottom:1,borderColor:'divider'}}>
-   <Tooltip describeChild title={backLabel} placement="bottom-end"
-    slotProps={{popper:{modifiers:[{name:'preventOverflow',options:{padding:8}}]}}}>
+   <Tooltip describeChild title={backLabel} placement="left"
+    slotProps={{popper:{popperOptions:{strategy:'fixed'},modifiers:[{name:'preventOverflow',options:{padding:8}}]}}}>
     <Box component="span" sx={{display:'inline-flex',flexShrink:0}}>
      <IconButton ref={back} data-inspector-back aria-label={backLabel} color="inherit" disabled={pending} onClick={onBack} sx={{width:44,height:44}}><ArrowBackIcon/></IconButton>
     </Box>
