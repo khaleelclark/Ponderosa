@@ -11,6 +11,7 @@ export interface BranchRoute {
   tab: BranchTab;
   executionId?: string;
   stepExecutionId?: string;
+  fromRadarResearch?: boolean;
   chatId?: string;
   creationKey?: string;
   attentionId?: string;
@@ -40,12 +41,14 @@ export function parseBranchRoute(search: string): BranchRoute {
   const nested = query.get('workspace');
   const location = nested?.startsWith('/projects/') ? new URL(nested, 'http://ponderosa.invalid') : undefined;
   const workspace: Route | undefined = location ? parseRoute(location.pathname, location.search) : undefined;
+  const selectedTab=tab === 'parameters' ? 'settings' : branchTabs.includes(tab as BranchTab) ? tab as BranchTab : executionId ? 'executions' : 'workflow';
   return {
-    tab: tab === 'parameters' ? 'settings' : branchTabs.includes(tab as BranchTab) ? tab as BranchTab : executionId ? 'executions' : 'workflow',
+    tab:selectedTab,
     ...(tab === 'parameters' ? {settingsSection:'variables' as const} : tab === 'settings' && ['variables','execution-controls'].includes(query.get('section') ?? '') ? {settingsSection:query.get('section') as NonNullable<BranchRoute['settingsSection']>} : {}),
     ...(query.get('branch') ? { branchId: query.get('branch')! } : {}),
     ...(executionId ? { executionId } : {}),
     ...(executionId && query.get('step') ? { stepExecutionId: query.get('step')! } : {}),
+    ...(selectedTab==='executions' && executionId && query.get('step') && query.get('source')==='job-radar-research' ? { fromRadarResearch:true } : {}),
     ...(query.get('attention') ? { attentionId: query.get('attention')! } : {}),
     ...(query.get('createChat') ? { creationKey: query.get('createChat')! } : {}),
     ...(query.get('chat') ? { chatId: query.get('chat')! } : {}),
@@ -62,6 +65,7 @@ export function branchRoutePath(route: BranchRoute): string {
   if (route.tab !== 'workflow' || route.executionId) query.set('tab', route.tab);
   if (route.executionId) query.set('execution', route.executionId);
   if (route.executionId && route.stepExecutionId) query.set('step', route.stepExecutionId);
+  if (route.tab==='executions' && route.executionId && route.stepExecutionId && route.fromRadarResearch) query.set('source','job-radar-research');
   if (route.attentionId) query.set('attention', route.attentionId);
   if (route.creationKey) query.set('createChat', route.creationKey);
   if (route.chatId) query.set('chat', route.chatId);

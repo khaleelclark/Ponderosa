@@ -88,6 +88,10 @@ test('a copied Branches link retains the exact workflow visit across reload',()=
  const path=branchRoutePath(route);
  assert.deepEqual(parseBranchRoute(new URL(path,'https://example.test').search),route);
  assert.equal(parseBranchRoute('?branch=b&step=visit-two').stepExecutionId,undefined);
+ const tagged=branchRoutePath({...route,fromRadarResearch:true});
+ assert.equal(parseBranchRoute(new URL(tagged,'https://example.test').search).fromRadarResearch,true);
+ assert.equal(parseBranchRoute('?execution=e&step=visit-two&source=https://untrusted.test').fromRadarResearch,undefined);
+ assert.equal(parseBranchRoute('?execution=e&source=job-radar-research').fromRadarResearch,undefined);
 });
 
 test('a Radar link keeps only its opaque reference across copy and reload',()=>{

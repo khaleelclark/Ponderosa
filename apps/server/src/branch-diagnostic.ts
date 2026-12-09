@@ -2,16 +2,15 @@ import type { AgentStore, CoordinationV3Store } from '@ponderosa/agents';
 import type { BranchDiagnosticDto } from '@ponderosa/core';
 import { branchAttentionChat } from './branch-attention.js';
 import { activeChatResourceOwner } from './branch-resource-owner.js';
-import { jobRadarService, readJobRadarResponse } from './job-radar-service.js';
+import { jobRadarOperatorOrigin, jobRadarService, readJobRadarResponse } from './job-radar-service.js';
 
 const unavailable = {state:'unavailable'} as const;
 const isId = (id: unknown): id is string => typeof id === 'string' && /^[\w.:-]{1,255}$/.test(id);
 
 function radarReturnUrl(jobId: string, returnPath: unknown) {
   const defaultPath = '/#inbox/' + encodeURIComponent(jobId);
-  const origin = URL.parse(process.env.PONDEROSA_JOB_RADAR_OPERATOR_ORIGIN ?? '');
-  if (!origin || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash ||
-      (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1','[::1]'].includes(origin.hostname)))) return;
+  const origin = jobRadarOperatorOrigin();
+  if (!origin) return;
   const paths = ['inbox','backlog','locations','submitted','trash'].map(page => '/#' + page + '/' + encodeURIComponent(jobId));
   return new URL(typeof returnPath === 'string' && paths.includes(returnPath) ? returnPath : defaultPath,origin).href;
 }

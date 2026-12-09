@@ -193,6 +193,7 @@ export interface BranchExecutionDetailDto {
   nextCursor?: string;
 }
 export interface BranchStepEvidenceDto {
+  radarResearchReturnUrl?: string;
   stepExecutionId: string;
   step: Pick<BranchStepExecutionDto, 'id' | 'executionId' | 'stepId' | 'pathId' | 'invocation' | 'state'>;
   input: string;

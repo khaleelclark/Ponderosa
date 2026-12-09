@@ -135,7 +135,7 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,executedVersion}:{executedVersion?:BranchVersionDto;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
  const historicalVersion=executedVersion?.id===execution.versionId&&executedVersion.branchId===execution.branchId
   ? executedVersion : undefined;
@@ -215,7 +215,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const bundle=useQuery({queryKey:['branch-result-bundle',bundleMatch?.[1],bundleMatch?.[2]],queryFn:()=>requestJson<{content:string;contentHash:string}>(`/api/branch-executions/${bundleMatch![1]}/result-bundles/${bundleMatch![2]}`),enabled:Boolean(bundleMatch)});
  const listedStep=detail.steps.find(step=>step.id===summaryStepId)??(inspectedStep?.id===summaryStepId?inspectedStep:undefined);
  const linkedStepOpen=Boolean(linkedStepId&&summaryStepId===linkedStepId);
- const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId),enabled:Boolean(listedStep)||linkedStepOpen});
+ const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId,linkedStepOpen&&fromRadarResearch),enabled:Boolean(listedStep)||linkedStepOpen});
  const exactEvidence=stepEvidence.isError?undefined:stepEvidence.data;
  const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>
   ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error)))?.trim().split('\n',1)[0]?.slice(0,280):undefined;
@@ -630,6 +630,8 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      : 'details unavailable'}</Typography>
     {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
     <Typography variant="body2">Review this visit’s evidence before deciding how to continue the workflow.</Typography>
+    {exactEvidence?.radarResearchReturnUrl&&<Button component="a" href={exactEvidence.radarResearchReturnUrl}
+     referrerPolicy="no-referrer" size="small" sx={{alignSelf:'start'}}>Back to Job Radar</Button>}
     {execution.versionId&&<Box component="details">
      <Typography component="summary" variant="body2">Technical Details</Typography>
      <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
@@ -664,10 +666,10 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  </Box>;
 }
 
-function stepEvidenceQuery(execution:BranchExecutionDto,id:string){
+function stepEvidenceQuery(execution:BranchExecutionDto,id:string,fromRadarResearch=false){
  return {
-  queryKey:['branch-step-evidence',execution.id,id,execution.revision],
-  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${encodeURIComponent(id)}/evidence`),
+  queryKey:['branch-step-evidence',execution.id,id,execution.revision,fromRadarResearch],
+  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${encodeURIComponent(id)}/evidence${fromRadarResearch?'?source=job-radar-research':''}`),
  };
 }
 
