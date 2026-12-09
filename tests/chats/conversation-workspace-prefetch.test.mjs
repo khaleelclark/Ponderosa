@@ -115,6 +115,8 @@ test('ProjectShell uses exact Agent ownership even when the navigation roster om
  const agent={id:route.agentId,projectId:route.projectId,conversationId:'archived-chat'};
  const f=fixture();try{
   f.client.setQueryData(queryKeys.conversations.project(route.projectId),[]);
+  f.client.setQueryData(rosterKey,[agent]);
+  assert(contains(shell(f,route),'LinearProgress'),'A roster entry alone does not authorize the pending Agent route');
   f.client.setQueryData(detailKey,{agent});
   for(const roster of [[],[{...agent,id:'agent-b'}],[agent]]){
    f.client.setQueryData(rosterKey,roster);
@@ -256,7 +258,9 @@ test('Root data warm excludes malformed and non-Core-Chat routes without global 
 test('actual Agent lazy route keeps its Agent key, loader and exact focus props across focus-only updates',()=>{
  const f=fixture();try{
   f.client.setQueryData(queryKeys.conversations.project('project-a'),[{id:'chat-a'}]);
-  f.client.setQueryData(queryKeys.agents.project('project-a'),[{id:'agent-a',projectId:'project-a',conversationId:'chat-a'}]);
+  const agent={id:'agent-a',projectId:'project-a',conversationId:'chat-a'};
+  f.client.setQueryData(queryKeys.agents.project('project-a'),[agent]);
+  f.client.setQueryData(queryKeys.agents.detail(agent.id,1),{agent});
   const a={kind:'agent',projectId:'project-a',agentId:'agent-a',focusTelemetry:{stream:'activity',id:'agent-a:activity:1'}};
   const first=[...nodes(shell(f,a))].find(node=>node.type==='RecoverableLazyRoute');assert(first);
   const b={...a,focusTelemetry:{stream:'activity',id:'agent-a:activity:2'},technicalFocusId:'exact-run'};
@@ -274,7 +278,9 @@ test('actual Agent lazy route keeps its Agent key, loader and exact focus props 
 test('actual optional project views preserve family and keyed scope replacement identity',()=>{
  const f=fixture();try{
   f.client.setQueryData(queryKeys.conversations.project('project-a'),[{id:'chat-a',projectId:'project-a'},{id:'chat-b',projectId:'project-a'}]);
-  f.client.setQueryData(queryKeys.agents.project('project-a'),[{id:'agent-a',projectId:'project-a',conversationId:'chat-a'},{id:'agent-b',projectId:'project-a',conversationId:'chat-b'}]);
+  const agent={id:'agent-a',projectId:'project-a',conversationId:'chat-a'};
+  f.client.setQueryData(queryKeys.agents.project('project-a'),[agent,{id:'agent-b',projectId:'project-a',conversationId:'chat-b'}]);
+  f.client.setQueryData(queryKeys.agents.detail(agent.id,1),{agent});
   const view=route=>{const node=[...nodes(shell(f,route))].find(node=>node.type==='RecoverableLazyRoute');assert(node,'The admitted actual route must expose its recoverable view');return node;};
   const fileA=view({kind:'workspaceFile',projectId:'project-a',conversationId:'chat-a',path:'first.md'});
   const fileB=view({kind:'workspaceFile',projectId:'project-a',conversationId:'chat-a',path:'second.md'});
