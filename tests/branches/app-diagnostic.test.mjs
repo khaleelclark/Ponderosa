@@ -83,6 +83,11 @@ test('Job Radar diagnostic locates only current authorized exact evidence and ne
    assert.equal(delivery.target.focusId,'activation:'+deliveryId);
    assert.equal(delivery.returnUrl,radar+'/#inbox/job-one');
 
+   observation={...observation,runId:randomUUID()};
+   assert.deepEqual(await read(path),delivery,'A missing Run cannot hide a separately verified delivery');
+   observation={...observation,deliveryId:foreign.recipients[0].deliveryId};
+   await assertUnavailable();
+
    observation={...diagnostic,messageId:receipt.messageId};
    assert.equal((await read(path)).target.focusMessageId,receipt.messageId);
 

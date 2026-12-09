@@ -65,7 +65,10 @@ export async function resolveBranchDiagnostic(
       target:{kind:'work',...chat,agentId,focusId:item.id},
     };
   };
-  if (isId(runId)) return work('run',runId);
+  if (isId(runId)) {
+    const run = work('run',runId);
+    if (run.state === 'available' || !(isId(deliveryId) && isId(messageId))) return run;
+  }
 
   if (isId(requestId)) {
     const request = coordination.getRequest(requestId);
