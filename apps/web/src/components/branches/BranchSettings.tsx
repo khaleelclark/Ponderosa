@@ -30,11 +30,16 @@ export function useBranchAvailability(branchId?:string) {
 
 export function BranchAvailability({branch,mutation,disabled,onDisable}:{branch:BranchDto;mutation:ReturnType<typeof useBranchAvailability>;disabled:boolean;onDisable():void}):JSX.Element {
  const enabled=branch.enabled!==false;
+ const schedule=branch.triggerKind==='schedule'
+  ? branch.triggerEnabled===false?'Schedule paused'
+   : !enabled?'Schedule off'
+   : branch.triggerEnabled?'Scheduled':'Schedule status unavailable'
+  : undefined;
  const pending=mutation.isPending&&mutation.variables?.id===branch.id;
  const error=mutation.variables?.id===branch.id?mutation.error:undefined;
  return <Stack sx={{alignSelf:'start',minWidth:0}}>
   <FormControlLabel sx={{m:0,gap:.5,minHeight:32,'& .MuiFormControlLabel-label':{fontSize:12}}}
-   label={enabled?'Enabled':'Disabled'}
+   label={[enabled?'Enabled':'Disabled',schedule].filter(Boolean).join(' · ')}
    control={<Switch size="small" checked={enabled} disabled={pending||disabled} inputProps={{role:'switch','aria-label':'Workflow availability','aria-describedby':!enabled||pending||error?'branch-availability-feedback':undefined}}
     onChange={(_,next)=>{if(next)mutation.mutate({id:branch.id,enabled:true});else onDisable()}}/>}/>
   {(pending||error||!enabled)&&<Typography id="branch-availability-feedback" role={error?'alert':'status'} variant="caption" color={error?'error.main':'text.secondary'} sx={{overflowWrap:'anywhere'}}>

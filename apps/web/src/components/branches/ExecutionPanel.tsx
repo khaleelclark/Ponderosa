@@ -12,7 +12,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import {notificationPreviewText} from '@ponderosa/core';
 import {copyText} from '../../clipboard';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
-import type {BranchDefinition,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
+import type {BranchDefinition,BranchVersionDto,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
 type ReviewIntervention=Omit<BranchIntervention,'action'>&{action:BranchIntervention['action']|'resolve_guidance';injectionId?:string};
 import {requestJson} from '../../api/real';
 import {productApiPath} from '../../api/productScope';
@@ -44,7 +44,7 @@ function Gate({gate,label,visit,onChanged,disabled=false,refreshing=false}:{gate
  const longProposal=proposed.length>320||proposed.split('\n',7).length>6;
  const approveLabel=resolve.isPending?'Saving Decision…':approval?text!==gate.proposal?'Approve Edited Text':'Approve':'Retry Step';
  const editLabel=editing?'Done editing':'Edit result';
- return <Paper component="section" aria-labelledby={choiceLabel+'-step'} variant="outlined" sx={{p:{xs:1.25,sm:2},borderColor:'warning.main',minWidth:0}}>
+ return <Paper component="section" id={`branch-gate-${gate.id}`} tabIndex={-1} aria-labelledby={choiceLabel+'-step'} variant="outlined" sx={{p:{xs:1.25,sm:2},borderColor:'warning.main',minWidth:0}}>
   <Stack spacing={1}>
    {choices.length>1&&<Typography variant="caption" sx={{display:{xs:'block',sm:'none'}}}>Review prompt · {choices.length} choices</Typography>}
    <Stack spacing={1} role="region" aria-label={choices.length?'Review prompt and choices':'Review prompt'} tabIndex={0}
@@ -135,8 +135,16 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true}:{detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion,executedVersionPending=false}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;executedVersionPending?:boolean;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
+ const historicalVersion=executedVersion&&executedVersion.id===execution.versionId&&executedVersion.branchId===execution.branchId
+  ? executedVersion : undefined;
+ const [definitionOpen,setDefinitionOpen]=useState(false);
+ const definitionTitle=useId();
+ const definitionControl=historicalVersion
+  ? <Button size="small" sx={{alignSelf:'start'}} onClick={()=>setDefinitionOpen(true)}>View executed definition</Button>
+  : <Typography variant="body2" color="text.secondary" role="status">{execution.versionId&&executedVersionPending
+   ? 'Loading executed definition…' : 'Executed definition unavailable'}</Typography>;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
  const [retainedDecisionForms,setRetainedDecisionForms]=useState(()=>new Map<string,DecisionPrompt>());
@@ -151,7 +159,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const [selected,setSelected]=useState(savedView?.selected??firstFailed?.stepId??'');
  const [actionsAnchor,setActionsAnchor]=useState<HTMLElement|null>(null);
  const [showFullInput,setShowFullInput]=useState(false);
- const [summaryStepId,setSummaryStepId]=useState(savedView?.summaryStepId??'');
+ const [summaryStepId,setSummaryStepId]=useState(linkedStepId??savedView?.summaryStepId??'');
  const panel=useRef<HTMLDivElement>(null),tray=useRef<HTMLElement>(null);
  const stepOpener=useRef<HTMLElement>(),stepScroll=useRef<{element:HTMLElement;top:number}>();
  const [stepDestination,setStepDestination]=useState<string>();
@@ -211,8 +219,15 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    void client.invalidateQueries({queryKey:['branch-execution-operations',execution.id],exact:true});
  },[client,ongoing,execution.id,execution.revision,operations.data?.revision]);
  const bundle=useQuery({queryKey:['branch-result-bundle',bundleMatch?.[1],bundleMatch?.[2]],queryFn:()=>requestJson<{content:string;contentHash:string}>(`/api/branch-executions/${bundleMatch![1]}/result-bundles/${bundleMatch![2]}`),enabled:Boolean(bundleMatch)});
- const summaryStep=detail.steps.find(step=>step.id===summaryStepId)??(inspectedStep?.id===summaryStepId?inspectedStep:undefined);
- const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId),enabled:Boolean(summaryStep)});
+ const listedStep=detail.steps.find(step=>step.id===summaryStepId)??(inspectedStep?.id===summaryStepId?inspectedStep:undefined);
+ const linkedStepOpen=Boolean(linkedStepId&&summaryStepId===linkedStepId);
+ const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId,linkedStepOpen&&fromRadarResearch),enabled:Boolean(listedStep)||linkedStepOpen});
+ const exactEvidence=stepEvidence.isError?undefined:stepEvidence.data;
+ const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>
+  ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error)))?.trim().split('\n',1)[0]?.slice(0,280):undefined;
+ const summaryStep=linkedStepOpen
+  ? exactEvidence&&{...exactEvidence.step,input:exactEvidence.input,result:exactEvidence.result}
+  : listedStep;
  const itemEvidence=useQuery({queryKey:['branch-map-item-evidence',execution.id,itemEvidenceId],queryFn:()=>requestJson<BranchMapItemDto>(`/api/branch-executions/${execution.id}/map-items/${encodeURIComponent(itemEvidenceId)}/evidence`),enabled:Boolean(itemEvidenceId)});
  const searchTooLong=itemSearch.trim().length>100;
  const searchedItems=useInfiniteQuery({queryKey:['branch-map-item-search',execution.id,itemSearch.trim()],initialPageParam:0,queryFn:({pageParam})=>requestJson<{items:BranchMapItemDto[];more:boolean}>(`/api/branch-executions/${execution.id}/map-items/search?q=${encodeURIComponent(itemSearch.trim())}&offset=${pageParam}`),getNextPageParam:(last,pages)=>last.more?pages.length*100:undefined,enabled:technicalOpen&&itemSearch.trim().length>0&&!searchTooLong});
@@ -231,9 +246,10 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    void client.invalidateQueries({queryKey:['branch-execution-output',execution.id],exact:true});
  },[client,execution.id,execution.revision,readFullOutput,fullOutput.data?.requestedRevision]);
  const fullInput=useQuery({queryKey:['branch-execution-input',execution.id],queryFn:()=>requestJson<{input:string}>(`/api/branch-executions/${execution.id}/input`),enabled:Boolean(detail.executionInputTruncated&&(technicalOpen&&showFullInput||onRerun&&execution.state==='canceled'))});
- const actionsKey=['branch-execution-actions',execution.id];
+ const actionsKey=['branch-execution-actions',execution.id,...(attentionGate?[attentionGate.id]:[])];
  const actions=useInfiniteQuery({queryKey:actionsKey,initialPageParam:undefined as string|undefined,queryFn:async({pageParam})=>{
-  const page=await requestJson<BranchExecutionActionsDto>('/api/branch-executions/'+execution.id+'/actions'+(pageParam?'?cursor='+encodeURIComponent(pageParam):''));
+  const query=[pageParam&&'cursor='+encodeURIComponent(pageParam),attentionGate&&'gate='+encodeURIComponent(attentionGate.id)].filter(Boolean).join('&');
+  const page=await requestJson<BranchExecutionActionsDto>('/api/branch-executions/'+execution.id+'/actions'+(query?'?'+query:''));
   if(!page||page.executionId!==execution.id||!Number.isSafeInteger(page.revision)||page.revision<0||typeof page.generation!=='string'||!page.generation||!Array.isArray(page.items))throw new Error('This run changed or returned invalid actions. Refresh its details to load current decisions and failures.');
   // Reject malformed action items before treating revision drift as synchronization.
   currentExecutionActions({id:execution.id,revision:page.revision},[page]);
@@ -249,6 +265,19 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const actionsCurrent=!execution.runtimeData&&!execution.stopping&&authorityFresh&&Boolean(currentActions)&&!actions.error;
  const resolvedGateIds=new Set(authorityFresh?detail.gates.filter(gate=>gate.state==='resolved').map(gate=>gate.id):[]);
  const waitingGates=actionItems?.filter(item=>item.kind==='gate').filter(item=>!resolvedGateIds.has(item.gate.id))??[];
+ const focusedGate=waitingGates.find(({gate})=>gate.id===attentionGate?.id&&gate.revision===attentionGate.revision);
+ const focusedGateKey=focusedGate&&`${focusedGate.gate.id}:${focusedGate.gate.revision}`;
+ useEffect(()=>{
+  if(!focusedGateKey||!attentionGate)return;
+  setSummaryStepId('');
+  setGateSearch('');
+  const frame=requestAnimationFrame(()=>{
+   const section=document.getElementById(`branch-gate-${attentionGate.id}`);
+   section?.scrollIntoView({block:'nearest'});
+   section?.focus({preventScroll:true});
+  });
+  return ()=>cancelAnimationFrame(frame);
+ },[focusedGateKey,attentionGate?.id]);
  const approvalSteps=new Set(waitingGates.map(({step})=>step.id));
  const approvalHeadline=ongoing&&!execution.stopping&&waitingGates.length>0&&
   (op?.state==='waiting_human'?op.counts.waitingHuman<=waitingGates.length:!op&&execution.state==='waiting'&&Boolean(detail.waits?.length)&&detail.waits!.every(wait=>wait.kind==='approval'&&wait.stepExecutionId&&approvalSteps.has(wait.stepExecutionId)));
@@ -395,6 +424,19 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  }).filter(Boolean);
  return <Box ref={panel} sx={{display:'grid',minWidth:0,gap:2,gridTemplateColumns:'minmax(0,1fr)',
    ...(summaryStep?{[sideBySide]:{gridTemplateColumns:'minmax(0,1fr) minmax(16rem,44%)'}}:{})}}>
+ {definitionOpen&&historicalVersion&&<Dialog open fullWidth maxWidth="md" onClose={()=>setDefinitionOpen(false)} aria-labelledby={definitionTitle}>
+  <DialogTitle id={definitionTitle}>Executed definition</DialogTitle>
+  <DialogContent dividers>
+   <Typography variant="body2" color="text.secondary" sx={{mb:1}}>{historicalVersion.definition.name} · Published {new Date(historicalVersion.createdAt).toLocaleString()} · Read-only</Typography>
+   <EvidenceText text={JSON.stringify(historicalVersion.definition,null,2)}/>
+   <Box component="details" sx={{mt:1,overflowWrap:'anywhere'}}>
+    <Typography component="summary">Technical Details</Typography>
+    <Typography variant="body2">Workflow version ID {historicalVersion.id}</Typography>
+    {execution.bindingRevisionId&&<Typography variant="body2">Binding revision {execution.bindingRevisionId}</Typography>}
+   </Box>
+  </DialogContent>
+  <DialogActions><Button onClick={()=>setDefinitionOpen(false)}>Close</Button></DialogActions>
+ </Dialog>}
  <Stack spacing={2} sx={{minWidth:0,...(summaryStep?{display:'none',[sideBySide]:{display:'flex'}}:{})}}>
   {execution.runtimeData&&<BranchRuntimeOwnerReadback key={`${execution.id}:${execution.runtimeData.manifestSha256}`} planId={execution.runtimeData.planId} branchId={execution.branchId} executionId={execution.id} sourceExecutionId={execution.runtimeData.sourceExecutionId} manifestSha256={execution.runtimeData.manifestSha256}/>}
   {(waitingGates.length>1||Boolean(gateSearch))&&<TextField size="small" label="Find Waiting Decision" value={gateSearch} onChange={event=>setGateSearch(event.target.value)} sx={{maxWidth:340}}/>}
@@ -417,6 +459,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     {execution.state==='canceled'&&onRerun&&!execution.runtimeData&&<Button size="small" disabled={rerunDisabled||!authorityFresh||Boolean(detail.executionInputTruncated&&!fullInput.data)}
      onClick={()=>onRerun(execution,fullInput.data?.input??execution.input)}>Run again with edited input</Button>}
    </Stack>
+   {!linkedStepOpen&&definitionControl}
    {recordedApproval?.resolution&&<Typography variant="body2">
     {recordedApprovalStep&&`${visitLabel(recordedApprovalStep)} · `}{recordedApproval.resolution.decision==='reject'?'Rejected':recordedApproval.resolution.choice?`Approved · ${recordedApproval.resolution.choice}`:'Approved'}
    </Typography>}
@@ -531,6 +574,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      <Button color="inherit" variant="text" size="small" href={`/api/branch-executions/${execution.id}/full-detail`} target="_blank" rel="noopener noreferrer">Open Full Evidence (JSON)</Button>
      <Button color="inherit" variant="text" size="small" aria-expanded={recoveryOpen} onClick={()=>setRecoveryOpen(value=>!value)}>Recovery options</Button>
     </Stack>
+    {execution.bindingRevisionId&&<Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Binding revision {execution.bindingRevisionId}</Typography>}
     {recoveryOpen&&<Stack direction="row" gap={1} flexWrap="wrap">
      <BranchHistoryReview branchId={execution.branchId} executionId={execution.id} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>
      <BranchGroupReview detail={detail} definition={definition} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>
@@ -590,11 +634,35 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    {intervention.action!=='skip'&&<TextField disabled={interventionLocked} label="Reason For This Decision" multiline minRows={2} value={reason} onChange={e=>{if(interventionLocked)return;setReason(e.target.value);setCommandKey(createClientId())}}/>}
   </Stack></ConfirmDialog>}
  </Stack>
+ {linkedStepOpen&&!summaryStep&&<Box sx={{p:1.5}} aria-live="polite">
+  {stepEvidence.isPending?<Typography role="status">Loading the linked step…</Typography>
+   :stepEvidence.error instanceof ApiRequestError&&[401,403,404,410].includes(stepEvidence.error.status)
+    ?<Alert severity="warning">This step is unavailable. It may have been removed or access may have changed.</Alert>
+    :<Alert severity="warning" action={<Button onClick={()=>void stepEvidence.refetch()}>Try again</Button>}>The linked step could not be loaded.</Alert>}
+ </Box>}
  {summaryStep&&<Paper component="aside" ref={tray} data-branch-step-tray id="branch-summary-step" tabIndex={-1} aria-label="Step details" variant="outlined"
   sx={{p:1.5,minWidth:0,alignSelf:'start',gridRow:1,[sideBySide]:{gridColumn:2,position:'sticky',top:0,maxHeight:'75dvh',overflowY:'auto',overscrollBehavior:'contain'}}}>
   <Stack spacing={1.5}>
+   {linkedStepOpen&&<Stack spacing={.5} sx={{overflowWrap:'anywhere'}}>
+    <Typography component="h2" variant="subtitle2">Why you’re here</Typography>
+    <Typography variant="body2" fontWeight={650}>{definition?.name??'Workflow'} · {visitLabel(summaryStep)}</Typography>
+    <Typography variant="body2">Executed workflow version {historicalVersion
+     ? new Date(historicalVersion.createdAt).toLocaleString()
+     : 'details unavailable'}</Typography>
+    {definitionControl}
+    {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
+    <Typography variant="body2">Review this visit’s evidence before deciding how to continue the workflow.</Typography>
+    {exactEvidence?.radarResearchReturnUrl&&<Button component="a" href={exactEvidence.radarResearchReturnUrl}
+     referrerPolicy="no-referrer" size="small" sx={{alignSelf:'start'}}>Back to Job Radar</Button>}
+    {execution.versionId&&<Box component="details">
+     <Typography component="summary" variant="body2">Technical Details</Typography>
+     <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
+     <Typography variant="body2">Run ID {execution.id}</Typography>
+     <Typography variant="body2">Step visit ID {summaryStep.id}</Typography>
+    </Box>}
+   </Stack>}
    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere'}}>{visitLabel(summaryStep)}</Typography>
+    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere',minWidth:0}}>{visitLabel(summaryStep)}</Typography>
     <Button color="inherit" variant="text" size="small" startIcon={<ArrowBackIcon sx={{[sideBySide]:{display:'none'}}}/>} onClick={()=>setSummaryStepId('')}>
      <Box component="span" sx={{[sideBySide]:{display:'none'}}}>Back to Steps</Box>
      <Box component="span" sx={{display:'none',[sideBySide]:{display:'inline'}}}>Close</Box>
@@ -609,7 +677,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     <Typography fontWeight={600}>{gate.resolution?.decision==='reject'?'Rejected':gate.resolution?.decision==='retry'?'Retry Approved':gate.resolution?.choice?`Selected: ${gate.resolution.choice}`:'Approved'}</Typography>
     <Typography variant="body2">{gate.prompt}</Typography>
    </Box>)}
-   {selectedResource&&<Box>
+   {selectedResource&&!exactEvidence?.retiredResource&&<Box>
     <Typography variant="body2">{selectedResource.agentIds.length} temporary Agents · {selectedResource.state}</Typography>
     {selectedResource.error
      ? <Alert severity="warning">{selectedResource.error}<Button size="small" onClick={()=>{setStepDestination(`branch-resource-${selectedResource.stepExecutionId}`);setSummaryStepId('')}}>Go to resource review</Button></Alert>
@@ -620,10 +688,10 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  </Box>;
 }
 
-function stepEvidenceQuery(execution:BranchExecutionDto,id:string){
+function stepEvidenceQuery(execution:BranchExecutionDto,id:string,fromRadarResearch=false){
  return {
-  queryKey:['branch-step-evidence',execution.id,id,execution.revision],
-  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${id}/evidence`),
+  queryKey:['branch-step-evidence',execution.id,id,execution.revision,fromRadarResearch],
+  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${encodeURIComponent(id)}/evidence${fromRadarResearch?'?source=job-radar-research':''}`),
  };
 }
 

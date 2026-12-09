@@ -1,3 +1,4 @@
+import { branchAdmissionHoldsRun } from "@ponderosa/agents";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
 import { acceptedGoalResumeCommand } from "../native-goal-command-availability.js";
 import {localMemoryFor} from "../local-memory.js";
@@ -1143,10 +1144,12 @@ export function registerAgentMessageRunRoute(
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
         return reply.code(409).send({ error: "Server is shutting down; work remains queued", queued: true });
       }
-      if (resourceHeld || !runContext.providerEnabled(runtimeEngineId)) {
+      const branchHeld = branchAdmissionHoldsRun(store.sqlite, runId);
+      if (branchHeld || resourceHeld || !runContext.providerEnabled(runtimeEngineId)) {
         coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
         publishCoordinationV3Changed(agent.id);
+        if (branchHeld) return reply.code(409).send({ error: "Branch admission is held by the host", queued: true });
         if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true });
         const error = new ProviderDisabledError(runtimeEngineId);
         return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true });

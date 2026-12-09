@@ -1,3 +1,4 @@
+import { branchAdmissionHeld } from "@ponderosa/agents";
 import path from "node:path";
 import {nextIntervalTime} from "@ponderosa/core";
 import {realpathSync,statSync} from "node:fs";
@@ -244,6 +245,7 @@ export class BranchTriggerSourceService {
   }
 
   private destinationAvailable(trigger: TriggerDefinitionDto): boolean {
+    if (branchAdmissionHeld(this.options.store.sqlite, trigger.branchId)) return false;
     return Boolean(this.options.store.sqlite.prepare("SELECT 1 FROM branches WHERE id=? AND trigger_id=? AND enabled=1 AND deleting=0").get(trigger.branchId,trigger.id));
   }
   private sourceRevision(trigger:TriggerDefinitionDto):string {

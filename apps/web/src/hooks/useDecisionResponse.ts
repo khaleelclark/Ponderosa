@@ -26,7 +26,12 @@ export function useDecisionResponse(onSuccess?: () => void) {
   return useMutation({
     retry: false,
     onMutate:({decision})=>({key:JSON.stringify([productApiPath("/api/decisions"),decision.projectId,decision.agentId,decision.conversationId,decision.id]),incident:createClientId("decision-feedback-")}),
-    onError:(error,_variables,feedback)=>{if(feedback)notify({...feedback,severity:"error",message:"Decision Response Needs Review",description:"Your response is retained. Review the original Decision before retrying.",details:error instanceof Error?error.message:String(error)});},
+    onError:(error,{decision},feedback)=>{
+      if (decision.appApproval) void Promise.allSettled(DECISION_REFRESH_KEYS.map(queryKey => queryClient.invalidateQueries({queryKey})));
+      if (feedback) notify({...feedback,severity:"error",message:"Decision Response Needs Review",
+        description:decision.appApproval ? "Check Job Radar for the current approval or receipt." : "Your response is retained. Review the original Decision before retrying.",
+        details:error instanceof Error?error.message:String(error)});
+    },
     mutationFn: async ({ decision, response }: {
       decision: DecisionPrompt;
       response: ResolveDecisionRequest;
@@ -38,6 +43,7 @@ export function useDecisionResponse(onSuccess?: () => void) {
         if (saved?.id !== decision.id || saved.status === "pending") throw new Error("Decision save returned no confirmed outcome.");
         return saved;
       } catch (error) {
+        if (decision.appApproval) throw error;
         const approval = decision.mode === "approval" || decision.approvalScope || decision.runtimeAction;
         if (error instanceof ApiRequestError && (approval || (error.status < 500 && error.status !== 409))) throw error;
         const uncertain = "Connection lost. Saving could not be confirmed. Your response is kept; try again.";

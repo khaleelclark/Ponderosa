@@ -8,6 +8,7 @@ import type {
   ConversationMutationDto,
   PortableChatTitleChangeDto,
   PutConversationDraftRequest,
+  AppApprovalSettlement,
   DecisionDto,
   ConversationDraftConflictDto,
   ConversationDraftConflictListDto,
@@ -2123,13 +2124,13 @@ export class WorkspaceStore {
     return id ? this.decisions.get(id) : undefined;
   }
 
-  createDecision(input: Omit<DecisionDto, "id" | "status" | "createdAt" | "updatedAt"> & { idempotencyKey: string }): DecisionDto {
+  createDecision(input: Omit<DecisionDto, "id" | "status" | "createdAt" | "updatedAt" | "appApproval"> & { idempotencyKey: string }): DecisionDto {
     const key = `${input.agentId}\u0000${input.idempotencyKey}`;
     const existingId = this.decisionIdempotency.get(key);
     if (existingId) {
       const existing = this.decisions.get(existingId)!;
       const { id: _id, status: _status, createdAt: _createdAt, updatedAt: _updatedAt,
-        response: _response, ...authored } = existing;
+        response: _response, appApproval: _appApproval, ...authored } = existing;
       const { idempotencyKey: _key, ...requested } = input;
       if (stableJson(authored) !== stableJson(requested)) {
         throw new Error("Decision idempotency key was reused with different input");
@@ -2261,6 +2262,28 @@ export class WorkspaceStore {
       if (stableJson([...ids].sort()) !== stableJson((response.attachments ?? []).map(file => file.id).sort()) || response.optionId !== undefined || response.text !== undefined || response.skipped !== undefined) throw new Error("Question answers must reference exactly their canonical response files");
     }
     const next: DecisionDto = { ...current, status: "resolved", response, updatedAt: response.respondedAt };
+    const key = [...this.decisionIdempotency.entries()].find(([, decisionId]) => decisionId === id)?.[0] ?? `decision:${id}`;
+    this.append(
+      { type: "notification_changed", decisionId: id, projectId: current.projectId, action: "resolved", conversationId: current.conversationId },
+      { kind: "decision", decision: next, idempotencyKey: key },
+    );
+    return next;
+  }
+
+  reconcileAppApproval(id: string, appApproval: AppApprovalSettlement, at: string): DecisionDto | undefined {
+    const current = this.decisions.get(id);
+    if (!current || current.appApproval?.state === "superseded" ||
+        (current.appApproval?.state === "resolved" && appApproval.state === "resolved")) return current;
+    if (appApproval.state === "resolved" && current.status !== "pending" &&
+        (current.status !== "resolved" || current.response?.optionId !== appApproval.optionId)) return current;
+    const next: DecisionDto = {
+      ...current,
+      appApproval,
+      ...(current.status !== "pending" ? {} : appApproval.state === "superseded"
+        ? { status: "cancelled" as const }
+        : { status: "resolved" as const, response: { optionId: appApproval.optionId, respondedAt: appApproval.receipt.approvedAt } }),
+      updatedAt: at,
+    };
     const key = [...this.decisionIdempotency.entries()].find(([, decisionId]) => decisionId === id)?.[0] ?? `decision:${id}`;
     this.append(
       { type: "notification_changed", decisionId: id, projectId: current.projectId, action: "resolved", conversationId: current.conversationId },

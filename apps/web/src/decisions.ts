@@ -4,7 +4,7 @@ import type { DecisionDto, ResolveDecisionRequest, WorkspaceNotificationDto } fr
 export type DecisionPrompt = Pick<
   DecisionDto,
   "id" | "mode" | "options" | "allowOther" | "status" | "runtimeAction"
-> & Partial<Pick<DecisionDto, "projectId" | "conversationId" | "agentId" | "approvalScope" | "questions">> & {
+> & Partial<Pick<DecisionDto, "projectId" | "conversationId" | "agentId" | "approvalScope" | "questions" | "appApproval">> & {
   questionCount?: number;
   question?: string;
   context?: string;

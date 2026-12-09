@@ -89,6 +89,8 @@ const schemaExtensions = [
   "0049_new_chat_global_memory_default.sql",
   "0050_coordination_retry_and_deadlines.sql",
   "0051_chat_archives.sql",
+  "0052_pending_checkpoint_audit.sql",
+  "0053_branch_checkpoint_capture_time.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

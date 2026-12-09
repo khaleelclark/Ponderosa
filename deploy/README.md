@@ -111,6 +111,23 @@ curl -sS -X POST -H "Authorization: Bearer $PONDEROSA_TOKEN" \
 
 Do not leave a healthy old daemon in the drained state after an aborted deploy.
 
+### Resume with one Branch held
+
+After a global drain, set `PONDEROSA_BRANCH_ADMISSION_HOLD` to the exact Branch UUID
+in the application's effective environment and restart the application drained.
+An unknown ID refuses startup. The setting follows canonical Chat and workflow
+ownership, including new Chats in that Branch. Fresh Run leases, steering,
+workflow effects and trigger admission stay held for that Branch after the normal
+deployment resume. Existing decisions, queued inputs and browser custody are
+retained. Operator-owned browser controls and external application or writer
+holds keep their own authority.
+
+Keep the setting in the service environment across restarts. To release the
+Branch, drain again, remove the setting, restart drained and explicitly resume.
+Keep the browser broker and state root in place for an application-only restart.
+A binary rollback to a release without this setting requires keeping global
+leasing drained until an equivalent hold is in place.
+
 ## Recover from a native crash or state-admission refusal
 
 An explicit state-admission refusal exits with status 78. The checked-in daemon units do

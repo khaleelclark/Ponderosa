@@ -1,3 +1,4 @@
+import { configureBranchAdmissionHold } from "@ponderosa/agents";
 import {createActiveAccessRevocation} from './active-access-revocation.js';
 import {sealProviderNeverStarted} from '@ponderosa/agents';
 import {ProviderStartAuthority} from './provider-start-authority.js';
@@ -144,6 +145,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     if (opts.launcherRecords) LauncherRecordAuthority.assertCurrent(opts.launcherRecords, admission);
     opts = { ...opts, reportedDataDir: opts.reportedDataDir ?? opts.dataDir, dataDir: admission.dataDir };
   } finally { admission.close(); }
+  configureBranchAdmissionHold(store.sqlite, process.env.PONDEROSA_BRANCH_ADMISSION_HOLD);
   cleanupAllRuntimeAttachments(opts.dataDir);
   const networkSecurity: import("@ponderosa/core").ReadinessDto["networkSecurity"] = {
     mode: "trusted_network", bindHost: opts.networkSecurity?.bindHost ?? "127.0.0.1",
@@ -1585,7 +1587,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
   registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id)});
-  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,
+  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
     providerStatus:async id=>{const registration=engines.get(id);return registration?{...await runtimeStatus(id,registration),enabled:providerEnabled(id)}:{authentication:'error',intakeReady:false,availabilityDetail:'Provider is not configured'};},
 notify:()=>coordinationV3Scheduler.notify(),

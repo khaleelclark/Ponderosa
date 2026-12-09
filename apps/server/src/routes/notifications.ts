@@ -1,5 +1,5 @@
 import {
-  notificationInProduct,notificationProductPredicate,
+  activeChatResourceOwner,notificationInProduct,notificationProductPredicate,
   requestProduct,
 } from "../product-scope.js";
 import type { AgentStore, ProductScope, WorkspaceStore } from "@ponderosa/agents";
@@ -8,6 +8,7 @@ import type {
   WorkspaceNotificationPageDto,
   WorkspaceNotificationProjectionRequestDto,
 } from "@ponderosa/core";
+import {branchAttentionRun} from '../branch-attention.js';
 import type { FastifyInstance } from "fastify";
 
 export interface NotificationRoutesOptions {
@@ -50,8 +51,7 @@ export function workspaceNotificationPage(
 ): ReturnType<WorkspaceStore["listNotificationPage"]> {
   const page = options.workspace.listNotificationPage({...input,include:notificationProductPredicate(options.store,product)});
   const agentTitles = options.store.getAgentTitleProjection(page.items.flatMap(item=>item.agentId?[item.agentId]:[]));
-  const projectLabels = new Map([...new Set(page.items.flatMap(item=>item.projectId?[item.projectId]:[]))]
-    .map(id=>[id,options.store.getProject(id)?.label]));
+  const projectLabels = new Map<string,string|undefined>();
   const chats = new Map([...new Set(page.items.flatMap(item=>item.conversationId?[item.conversationId]:[]))]
     .map(id=>[id,options.store.getConversation(id)]));
   const items = page.items.map(notification=>{
@@ -60,10 +60,17 @@ export function workspaceNotificationPage(
       ?chatIds.map(id=>options.store.sqlite.prepare('SELECT branch_id FROM conversations WHERE id=?').get(id) as {branch_id:string|null}|undefined):[];
     const branchId=owners.length&&owners.every(owner=>owner?.branch_id&&owner.branch_id===owners[0]?.branch_id)?owners[0]!.branch_id:undefined;
     const agentTitle=notification.agentId?agentTitles.get(notification.agentId):undefined;
-    const projectLabel=notification.projectId?projectLabels.get(notification.projectId):undefined;
     const chat=notification.conversationId?chats.get(notification.conversationId):undefined;
-    const conversationTitle=chat?.projectId===notification.projectId?chat?.title:undefined;
-    return {...notification,...(branchId?{branchId}:{}),...(agentTitle?{agentTitle}:{}),...(projectLabel?{projectLabel}:{}),...(conversationTitle?{conversationTitle}:{})};
+    const currentProject=product==='branches'
+      ? chat?.projectId ?? (notification.agentId?activeChatResourceOwner(options.store,'agent',notification.agentId)?.projectId:undefined)
+      : undefined;
+    const projectId=currentProject??notification.projectId;
+    if(projectId&&!projectLabels.has(projectId))projectLabels.set(projectId,options.store.getProject(projectId)?.label);
+    const projectLabel=projectId?projectLabels.get(projectId):undefined;
+    const conversationTitle=product==='branches'||chat?.projectId===notification.projectId?chat?.title:undefined;
+    const run=product==='branches'&&notification.branchExecutionId ? branchAttentionRun(options.store,notification) : undefined;
+    const workflowName=run?.workflowName;
+    return {...notification,...(currentProject?{projectId:currentProject}:{}),...(run?.stepName?{stepName:run.stepName}:{}),...(workflowName?{workflowName}:{}),...(branchId?{branchId}:{}),...(agentTitle?{agentTitle}:{}),...(projectLabel?{projectLabel}:{}),...(conversationTitle?{conversationTitle}:{})};
   });
   return {...page,items};
 }

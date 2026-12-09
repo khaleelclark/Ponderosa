@@ -193,11 +193,21 @@ export interface BranchExecutionDetailDto {
   nextCursor?: string;
 }
 export interface BranchStepEvidenceDto {
+  radarResearchReturnUrl?: string;
   stepExecutionId: string;
+  step: Pick<BranchStepExecutionDto, 'id' | 'executionId' | 'stepId' | 'pathId' | 'invocation' | 'state'>;
   input: string;
   result?: BranchResult;
   attempts: BranchAttemptDto[];
   sealedResult?: BranchSealedResultDto;
+  reconciliation?: {
+    lastConfirmed?: { action:string; at:string };
+    request?: { id:string; state?:string };
+    notificationId?:string;
+    childExecutionId?:string;
+    precedingResult?: { stepExecutionId:string; stepLabel:string; sealedAt:string };
+  };
+  retiredResource?: { templateRef:string; agentIds:string[]; retiredAt?:string };
 }
 /** Focused current decisions and failed/uncertain attempts, independent of audit-history pages. */
 export type BranchExecutionActionDto =
@@ -385,6 +395,10 @@ export interface BranchInitialCheckpointDto {
 export interface BranchHistoricalCheckpointDto {
   id:number; executionId:string; branchId:string; contentHash:string; restoreSupported:boolean;
   eligibility:'script_control_frontier'|'unsupported_dependency';
+  capturedAt?:string;
+  lastActivityAt?:string;
+  contents:{stepVisits:number; savedResults:number; requests:number; resources:number; gates:number};
+  recoveryLimit?:'retired_generation'|'uncertain_outcome'|'agent_requests'|'managed_resources'|'human_gates'|'unsupported_frontier';
 }
 
 /** Operator-only historical evidence; never a runnable provider checkpoint. */
@@ -559,3 +573,34 @@ export interface BranchForeignContinuationReceipt {
  schema:'ponderosa.branch-foreign-continuation.v1';branchId:string;importedExecutionId:string;executionId:string;
  commandKey:string;inputSha256:string;review:BranchForeignContinuationReview;idMap:Record<string,string>;admission:unknown;treeOwners?:Record<string,{executionId:string;admission:unknown}>;createdAt:string;
 }
+
+type BranchAttentionChatTarget = {branchId:string;projectId:string;chatId:string;executionId?:string};
+export interface BranchAttentionDto {
+  state:'open'|'resolved'|'cancelled'|'superseded'|'unavailable';
+  reason?:string;
+  receiptAt?:string;
+  receiptResult?:string;
+  receiptSelection?:string;
+  stepName?:string;
+  fallback?: ({kind:'chat'} & BranchAttentionChatTarget) | {kind:'workflow';branchId:string};
+  target?:
+    | ({kind:'chat';focusMessageId?:string} & BranchAttentionChatTarget)
+    | ({kind:'work';agentId:string;focusId:string} & BranchAttentionChatTarget)
+    | {kind:'run';branchId:string;executionId:string;gateId?:string;gateRevision?:number;stepExecutionId?:string}
+    | {kind:'workflow';branchId:string};
+}
+
+export type BranchDiagnosticDto = {
+  state: 'unavailable';
+} | {
+  state: 'available';
+  source: 'Job Radar';
+  agentName: string;
+  blocker: string;
+  packetRevision: number;
+  approvalRecorded: boolean;
+  submissionState: 'not_dispatched' | 'blocked' | 'uncertain';
+  returnUrl?: string;
+  target?: Extract<NonNullable<BranchAttentionDto['target']>, {kind:'work'|'chat'}>;
+  record?: {kind:'run'|'delivery'|'message'|'request';id:string};
+};

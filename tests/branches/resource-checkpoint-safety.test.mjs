@@ -193,6 +193,10 @@ test('independent unstarted resource cleanup runs while another import is awaiti
  const maintenance=r.tick(false);
  for(let n=0;n<30&&f.store.sqlite.prepare('SELECT state FROM branch_resources WHERE step_execution_id=?').get(resource.step_execution_id).state!=='retired';n++)await Promise.resolve();
  assert.equal(f.store.sqlite.prepare('SELECT state FROM branch_resources WHERE step_execution_id=?').get(resource.step_execution_id).state,'retired');
+ const retained=f.branches.stepEvidence(x.id,resource.step_execution_id).retiredResource;
+ assert.equal(retained.templateRef,resource.template_ref);
+ assert.ok(Number.isFinite(Date.parse(retained.retiredAt)));
+ assert.equal(f.branches.stepEvidence(f.pe.id,resource.step_execution_id),undefined,'The retired receipt remains scoped to its owning run');
  assert.equal(f.store.getConversation(chat.id),undefined);assert.equal(f.branches.resourceOperation(f.resource.step_execution_id,'import').state,'running');
  release.resolve();await Promise.all([pending,maintenance]);
 });

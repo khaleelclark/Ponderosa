@@ -1,3 +1,4 @@
+import { branchAdmissionHoldActivationSql } from "@ponderosa/agents";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
@@ -176,7 +177,8 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
 /** Fingerprints release only an admission recheck, never a notification. */
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
  const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM activation_sources held
-  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'`).all() as Array<{id:string;project_id:string;agent_id:string}>;
+  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'
+    AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}`).all() as Array<{id:string;project_id:string;agent_id:string}>;
  for(const row of rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);
   if(old&&old.status!=='resolved'&&!old.workContext?.activationIds)transitionNotice(ctx,row.project_id,row.agent_id,row.id,old.body);

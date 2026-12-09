@@ -1,3 +1,4 @@
+import { branchAdmissionHoldsAgent } from "@ponderosa/agents";
 import { localMemoryFor } from "../local-memory.js";
 import { hasKnownRetainedMemory } from "../context-transition-admission.js";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
@@ -190,6 +191,7 @@ export function registerProviderCommandRoutes(
   } });
 
 const assertRetainedCommand = (agentId: string, session?: RuntimeSession, expectedExecutionId?: string) => {
+  if (branchAdmissionHoldsAgent(store.sqlite, agentId)) throw new Error("Branch admission is held by the host");
   const agent = store.getAgent(agentId);
   const saved = store.resumeSessionState(agentId);
   const packet = store.acceptedProviderSessionInput(agentId);
@@ -232,6 +234,8 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
   support:engineId=>engines.get(engineId)?.adapter.contextRecoverySupport,
   blocker:(agentId,reconstruction)=>{
     const agent=store.getAgent(agentId),recovery=coordinationV3.contextRecovery.active(agentId)??reconstruction;
+    if (branchAdmissionHoldsAgent(store.sqlite, agentId, recovery?.scopeKey))
+      return {kind:"context_unavailable",message:"Branch admission is held by the host."};
     const predecessorId=recovery?.progress?.deliveryRetryActivationId
       ?recovery.progress.reconstructionPredecessorRolloverId:undefined;
     const reconstructionSource=predecessorId ? coordinationV3.contextRollover(predecessorId)?.sourceRunId:recovery?.sourceRunId;
@@ -254,7 +258,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
     : providerProcessAuthority.count({agentId})>0 ? "cleanup_pending" : "idle",
   settle:recovery=>store.sqlite.transaction(()=>{
     const agent=store.getAgent(recovery.agentId);
-    if(!agent || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(agent.projectId) ||
+    if(!agent || isClosed() || branchAdmissionHoldsAgent(store.sqlite, agent.id, recovery.scopeKey) || deletingAgentIds.has(agent.id) || deletingProjectIds.has(agent.projectId) ||
         activeAgentProviderCommands.has(agent.id) || activeRuns.has(agent.id) || coordinationV3.activeAgentRun(agent.id) ||
         activeContextRecoveries.has(agent.id) || providerProcessAuthority.count({agentId:agent.id})!==0 ||
         [...engineCapabilityDiscoveryAuthorities].some(authority=>authority.agentId===agent.id)) return false;
@@ -310,6 +314,8 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
     return true;
   },
   recover: async (recovery,policy) => {
+    if (branchAdmissionHoldsAgent(store.sqlite, recovery.agentId, recovery.scopeKey))
+      throw new ContextRecoveryConflictError("Branch admission is held by the host");
     const agent = store.getAgent(recovery.agentId);
     if (!agent) throw new Error("Recovery Agent no longer exists");
     const engine = engines.get(agent.activeEngine);
@@ -471,7 +477,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
       }
     }
   },
-  unavailable:(agentId,projectId)=>isClosed() || chatArchiveBlocksAgent(store.sqlite, agentId) || deletingAgentIds.has(agentId) || deletingProjectIds.has(projectId) ||
+  unavailable:(agentId,projectId)=>isClosed() || branchAdmissionHoldsAgent(store.sqlite, agentId) || chatArchiveBlocksAgent(store.sqlite, agentId) || deletingAgentIds.has(agentId) || deletingProjectIds.has(projectId) ||
     activeAgentProviderCommands.has(agentId) || activeRuns.has(agentId) || Boolean(coordinationV3.activeAgentRun(agentId)) ||
     [...engineCapabilityDiscoveryAuthorities].some(authority=>authority.agentId===agentId),
 };
@@ -928,6 +934,7 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
   async (request, reply) => {
     const agent = store.getAgent(request.params.id);
     if (!agent) return reply.code(404).send({ error: "agent not found" });
+    if (branchAdmissionHoldsAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Branch admission is held by the host" });
     if (chatArchiveBlocksAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Restore the Chat before using provider commands" });
     if(coordinationV3.contextRecovery.active(agent.id)) return reply.code(409).send({code:"context_recovery_held",error:"An explicit context recovery hold is active"});
     if(new NativeHistoryAuthority(store).held(agent.id))return reply.code(409).send({error:"Native history operation is prepared or uncertain"});
@@ -1263,6 +1270,7 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
 app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, reply) => {
   const agent = store.getAgent(request.params.id);
   if (!agent) return reply.code(404).send({ error: "agent not found" });
+  if (branchAdmissionHoldsAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Branch admission is held by the host" });
   if (chatArchiveBlocksAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Restore the Chat before using provider commands" });
   if(coordinationV3.contextRecovery.active(agent.id)) return reply.code(409).send({code:"context_recovery_held",error:"An explicit context recovery hold is active"});
   if(activeAgentProviderCommands.has(agent.id)) return reply.code(409).send({error:"An Agent provider command is already active"});

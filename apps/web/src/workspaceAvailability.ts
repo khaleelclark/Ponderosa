@@ -4,6 +4,9 @@ import {ApiRequestError,ApiTransportError} from './api/types';
 export function availabilityFailure(error: unknown): boolean {
   return error instanceof ApiTransportError || error instanceof ApiRequestError && error.status>=500&&error.status<=504;
 }
+export function resourceUnavailable(error: unknown): boolean {
+  return error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status);
+}
 export const errorDetail = (error: unknown): string => error instanceof Error ? error.message : String(error ?? '');
 /** Authored UI summary; exact diagnostic text remains available through errorDetail. */
 export function errorSummary(error:unknown, resource:string):string {

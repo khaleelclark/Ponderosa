@@ -33,13 +33,14 @@ export function useBranchDraftGuard(key: string, dirty: boolean): void {
   useLayoutEffect(() => { register(key, dirty); return () => register(key, false); }, [key, dirty, register]);
 }
 export const useBranchNavigationGuard = () => useContext(GuardContext);
+export type BranchNavigate = (route: BranchRoute, replace?: boolean, onAccepted?: () => void, beforeCommit?: () => void) => boolean;
 
 /** One guard for route changes, nested dialogs, browser history, and reload. */
 export function BranchNavigation({ children }: { children(router: {
   route: BranchRoute;
   leaveConfirmation: ReactNode;
   leaveConfirmationOpen: boolean;
-  navigate(route: BranchRoute, replace?: boolean, onAccepted?: () => void): boolean;
+  navigate: BranchNavigate;
 }): ReactNode }): JSX.Element {
   const [route, setRoute] = useState(() => parseBranchRoute(window.location.search));
   const historyIndex=useRef<number>(Number.isSafeInteger(window.history.state?.branchesIndex)?window.history.state.branchesIndex:0);
@@ -116,13 +117,13 @@ export function BranchNavigation({ children }: { children(router: {
     generation.current++;
     setRoute(next);
   }, []);
-  const navigate = useCallback((next: BranchRoute, replace = false, onAccepted?: () => void): boolean => {
+  const navigate = useCallback<BranchNavigate>((next, replace = false, onAccepted, beforeCommit) => {
     if (intent.current || restoringHistory.current || replayingHistory.current) return false;
     if (branchRoutePath(next) === branchRoutePath(current.current)) { onAccepted?.(); return true; }
     // Definition edits stay in BranchesWorkspace; editor-local fields survive
     // same-Branch tab and execution inspection while the editor stays mounted.
     const retained = retainedBranchDrafts(current.current, next);
-    return requestLeave(() => { commitRoute(next, replace); onAccepted?.(); }, retained, next);
+    return requestLeave(() => { beforeCommit?.(); commitRoute(next, replace); onAccepted?.(); }, retained, next);
   }, [requestLeave, commitRoute]);
   useEffect(()=>{
     if(new URLSearchParams(window.location.search).get('tab')==='parameters')window.history.replaceState(window.history.state,'',branchRoutePath(route)+window.location.hash);

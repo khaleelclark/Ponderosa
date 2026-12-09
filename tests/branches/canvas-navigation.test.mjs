@@ -97,8 +97,9 @@ test('Fit follows toolbar reflow but ends when the workspace or camera moves',as
  const run=await canvasOwner((node,ts,ast)=>ts.isArrowFunction(node)&&ts.isCallExpression(node.parent)&&node.parent.expression.getText(ast)==='useLayoutEffect'&&node.getText(ast).includes('applied.current='),scope);
  run();available.height=163;run();assert.deepEqual(fits,[{width:390,height:263},{width:390,height:163}]);assert.equal(views.at(-1).zoom,.163);
  fitPending.current={width:390,height:600,key:graph.key};scope.region.current.clientWidth=450;available.width=450;run();assert.equal(fitPending.current,false,'Workspace resizing ends Fit reflow and preserves its zoom');assert.equal(fits.length,2);
- const zoomBy=await canvasOwner((node,ts)=>ts.isArrowFunction(node)&&ts.isVariableDeclaration(node.parent)&&node.parent.name.getText()==='zoomBy',{flow:scope.flow,fitPending,available,setFree:view=>views.push(view)});
- zoomBy(1.2);assert.equal(fitPending.current,false);run();assert.equal(fits.length,2,'Manual zoom must end automatic Fit reflow');
+ let fitted=true;const persisted=[];
+ const zoomBy=await canvasOwner((node,ts)=>ts.isArrowFunction(node)&&ts.isVariableDeclaration(node.parent)&&node.parent.name.getText()==='zoomBy',{flow:scope.flow,fitPending,available,setFitted:value=>{fitted=value;},remember:value=>persisted.push(value.fitted),setFree:view=>views.push(view)});
+ zoomBy(1.2);assert.equal(fitPending.current,false);assert.equal(fitted,false);assert.deepEqual(persisted,[false]);run();assert.equal(fits.length,2,'Manual zoom must end automatic Fit reflow');
  const changeWorkflow=await canvasOwner((node,ts,ast)=>ts.isArrowFunction(node)&&ts.isCallExpression(node.parent)&&node.parent.expression.getText(ast)==='useLayoutEffect'&&node.parent.arguments[1]?.getText(ast)==='[branchId]',{fitPending});fitPending.current=true;changeWorkflow();assert.equal(fitPending.current,false,'Fit intent must not override a different workflow’s saved camera');
 });
 

@@ -249,3 +249,5 @@ export {portableBase64ByteLength,portableArtifactByteLength,decodePortableMetada
 export { safeWorkingCopyFailure, safeWorkingCopyFailureCode, safeStoredWorkingCopy, isFreshStoredWorkingCopyFailure, recordWorkingCopyGitFailure, recordWorkingCopySharedFolderFailure, carryWorkingCopyGitFailure, isStoredWorkingCopyGitFailure } from "./working-copy-failure.js";
 
 export { chatArchiveBlocksAgent, chatArchiveBlocksChat, chatArchiveActivationSql } from "./chat-archive.js";
+
+export { configureBranchAdmissionHold, branchAdmissionHeld, branchAdmissionHoldsAgent, branchAdmissionHoldActivationSql, branchAdmissionHoldsRun } from "./branch-admission-hold.js";
