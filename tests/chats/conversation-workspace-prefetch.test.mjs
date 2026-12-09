@@ -44,7 +44,7 @@ function shell(f,route){
   '@mui/material/styles':{useTheme:()=>({breakpoints:{down:()=>''}})},
   '@mui/material/utils':{useEventCallback:fn=>fn},
   '@tanstack/react-query':{useQueryClient:()=>f.client,useQuery:()=>({data:[]})},
-  '../hooks/queries':{useConversations:id=>result(queryKeys.conversations.project(id)),useAgents:id=>result(queryKeys.agents.project(id)),useAgentHealth:()=>({data:{agents:[]}}),useAgent:()=>({}),useConversation:id=>id?result(queryKeys.conversations.detail(id,100)):{}},
+  '../hooks/queries':{useConversations:id=>result(queryKeys.conversations.project(id)),useAgents:id=>result(queryKeys.agents.project(id)),useAgentHealth:()=>({data:{agents:[]}}),useAgent:()=>({}),useRoutedAgent:id=>result(queryKeys.agents.detail(id,1)),useConversation:id=>id?result(queryKeys.conversations.detail(id,100)):{}},
   '../hooks/useEngineModelCatalogs':{useEngineModelCatalogs:()=>({catalogs:[]})},
   '../api/types':module(source('api/types.ts')),
   '../agents':{mergeAgentStatuses:()=>new Map()},
@@ -108,6 +108,30 @@ test('actual ProjectShell admits archived Chats only within their owning Project
    if(kind==='foreign'||kind==='deleted'||kind==='archived-foreign')assert.match(text(tree),/unavailable in this Project/);
   }finally{f.close();}
  }
+});
+test('ProjectShell uses exact Agent ownership even when the navigation roster omits it',async()=>{
+ const route={kind:'agent',projectId:'project-a',agentId:'agent-a',view:'technical',technicalFocusId:'activation:exact'};
+ const rosterKey=queryKeys.agents.project(route.projectId),detailKey=queryKeys.agents.detail(route.agentId,1);
+ const agent={id:route.agentId,projectId:route.projectId,conversationId:'archived-chat'};
+ const f=fixture();try{
+  f.client.setQueryData(queryKeys.conversations.project(route.projectId),[]);
+  f.client.setQueryData(detailKey,{agent});
+  for(const roster of [[],[{...agent,id:'agent-b'}],[agent]]){
+   f.client.setQueryData(rosterKey,roster);
+   const view=[...nodes(shell(f,route))].find(node=>node.type==='RecoverableLazyRoute');
+   assert.equal(view?.props.componentProps.technicalFocusId,route.technicalFocusId);
+  }
+  for(const wrong of [{...agent,id:'agent-b'},{...agent,projectId:'project-b'}]){
+   f.client.setQueryData(detailKey,{agent:wrong});
+   assert.match(text(shell(f,route)),/unavailable in this Project/);
+  }
+  f.client.setQueryData(detailKey,{agent});
+  await assert.rejects(f.client.fetchQuery({queryKey:detailKey,queryFn:()=>{throw Error('Transient exact read failure');},staleTime:0}));
+  const failed=shell(f,route);
+  assert.equal(failed.props.read.resource,'Agent');
+  assert.equal(failed.props.read.hasData,false);
+  assert.equal(contains(failed,'RecoverableLazyRoute'),false);
+ }finally{f.close();}
 });
 test('a failed warm refresh preserves verified membership data and its existing visible refresh warning',async()=>{
  const f=fixture();try{

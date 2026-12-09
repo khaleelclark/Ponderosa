@@ -17,7 +17,7 @@ import { useCallback, useMemo, useRef, type ReactNode } from "react";
 import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { mergeAgentStatuses } from "../agents";
-import { useAgent, useAgentHealth, useConversation, useConversations, useAgents } from "../hooks/queries";
+import { useAgent, useAgentHealth, useConversation, useConversations, useAgents, useRoutedAgent } from "../hooks/queries";
 import { queryKeys } from "../queryKeys";
 import { retainedDataFailure } from "../retainedData";
 import { workspaceFileReturnFallback } from "../workspaceFileReturn";
@@ -31,7 +31,7 @@ import { useProjectBrowser, type ProjectBrowserRequest } from "./ProjectBrowserC
 import { WorkspaceErrorBoundary } from "./WorkspaceErrorBoundary";
 import { useReportWorkspaceRead } from "./WorkspaceRefreshContext";
 import {WorkspaceQueryError,WorkspaceQueryErrors} from "./WorkspaceQueryError";
-import {workspaceRead} from "../workspaceAvailability";
+import { resourceUnavailable, workspaceRead } from "../workspaceAvailability";
 
 const loadAgentDetail = () => import("./AgentDetail").then(module => ({ default: module.AgentDetail }));
 
@@ -88,7 +88,11 @@ export function ProjectShell({
 
   const conversationsQuery = useConversations(projectId);
   const agentsQuery = useAgents(projectId);
-  const routeResources = nestedProjectRouteResources(route);
+  const { agentId: routeAgentId, conversationId: routeConversationId } = nestedProjectRouteResources(route);
+  const routedAgentQuery = useRoutedAgent(routeAgentId);
+  const exactAgent = routedAgentQuery.data?.agent;
+  const routedAgent = !routedAgentQuery.isError && exactAgent && exactAgent.id === routeAgentId && exactAgent.projectId === projectId &&
+    (!routeConversationId || exactAgent.conversationId === routeConversationId) ? exactAgent : undefined;
   const healthQuery = useAgentHealth(projectId);
   const conversations = conversationsQuery.data ?? [];
   const agents = agentsQuery.data ?? [];
@@ -98,9 +102,6 @@ export function ProjectShell({
     () => enginesWithModelCatalog(engines, modelCatalogQuery.catalogs),
     [engines, modelCatalogQuery.catalogs],
   );
-  const routedAgent = route.kind === "agent"
-    ? agents.find((agent) => agent.id === route.agentId)
-    : undefined;
   const routedAgentHasLiveSession = route.kind === "agent" && Boolean(
     projectedHealth.find((agent) => agent.agentId === route.agentId)
       ?.providerSessionLive,
@@ -131,7 +132,7 @@ export function ProjectShell({
   // that Agent only while the route is open instead of hydrating every roster
   // member's full history from the Project shell.
   const reviewAgentQuery = useAgent(
-    route.kind === "review" && agents.some(agent => agent.id === route.agentId)
+    route.kind === "review" && routedAgent
       ? route.agentId
       : undefined,
   );
@@ -207,8 +208,6 @@ export function ProjectShell({
     agentsQuery.data !== undefined,
     agentsQuery.isError,
   );
-  const routeAgentId = routeResources.agentId;
-  const routeConversationId = routeResources.conversationId;
   const chatOutsideList = Boolean(routeConversationId && conversationsQuery.isSuccess &&
     !conversations.some(conversation => conversation.id === routeConversationId));
   // Active lists omit archives. Resolve direct Chat links with the same bounded
@@ -218,13 +217,12 @@ export function ProjectShell({
   const canOpenArchivedChat = archivedChat?.projectId === projectId &&
     archivedChat.id === routeConversationId && Boolean(archivedChat.archivedAt);
   const routeResourceLoading =
-    (Boolean(routeAgentId) && agentsQuery.isLoading) ||
+    (Boolean(routeAgentId) && routedAgentQuery.isPending) ||
     (Boolean(routeConversationId) && conversationsQuery.isLoading) || archivedChatQuery.isLoading;
   const routeResourceError =
-    (Boolean(routeAgentId) && agentsFailure === "initial") ||
-    (Boolean(routeConversationId) && conversationsFailure === "initial");
+    Boolean(routeConversationId) && conversationsFailure === "initial";
   const routeResourceUnavailable =
-    (Boolean(routeAgentId) && agentsQuery.isSuccess && !agents.some(agent => agent.id === routeAgentId)) ||
+    (Boolean(routeAgentId) && (resourceUnavailable(routedAgentQuery.error) || routedAgentQuery.isSuccess && !routedAgent)) ||
     (chatOutsideList && !canOpenArchivedChat);
 
   useReportWorkspaceRead(workspaceRead(`project:${project.id}`,"Chats",conversationsQuery));
@@ -232,8 +230,11 @@ export function ProjectShell({
 
 
   if (routeResourceLoading) return <LinearProgress aria-label="Loading Requested Resource" />;
+  if (routeAgentId && routedAgentQuery.isError && !resourceUnavailable(routedAgentQuery.error)) {
+    return <WorkspaceQueryError initial read={workspaceRead(`agent:${routeAgentId}`, "Agent", routedAgentQuery, false)} />;
+  }
   if (routeResourceError) {
-    return <WorkspaceQueryError initial read={workspaceRead(`project:${project.id}`,routeAgentId?"Agents":"Chats",routeAgentId?agentsQuery:conversationsQuery)}/>;
+    return <WorkspaceQueryError initial read={workspaceRead(`project:${project.id}`, "Chats", conversationsQuery)} />;
   }
   if (archivedChatQuery.isError && !archivedChat &&
     !(archivedChatQuery.error instanceof ApiRequestError && archivedChatQuery.error.status === 404)) {
@@ -243,7 +244,7 @@ export function ProjectShell({
     return <Box sx={{ p: 2 }}><Alert severity="warning" action={<Button onClick={() => navigate({ kind: "home" })}>Go Home</Button>}>This resource is unavailable in this Project.</Alert></Box>;
   }
 
-  if (conversationsFailure === "initial" || agentsFailure === "initial") {
+  if (!routeAgentId && (conversationsFailure === "initial" || agentsFailure === "initial")) {
     return <WorkspaceQueryError initial read={workspaceRead(`project:${project.id}`,conversationsQuery.error?"Chats":"Agents",conversationsQuery.error?conversationsQuery:agentsQuery)}/>;
   }
 

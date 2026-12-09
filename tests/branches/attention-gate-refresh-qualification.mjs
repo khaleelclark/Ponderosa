@@ -58,7 +58,8 @@ try{
    assert.equal(await proposal.inputValue(),draft);
    assert.ok(await approve.isEnabled());
    failure=403;
-   await retry.waitFor();
+   await page.getByText(/This item is no longer available/).waitFor();
+   assert.equal(await retry.count(),0);
    await review.waitFor({state:'detached'});
    assert.equal(await page.getByText(draft,{exact:true}).count(),0);
    assert.equal(await page.getByText('Original fixture proposal',{exact:true}).count(),0);
