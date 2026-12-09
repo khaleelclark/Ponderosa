@@ -218,7 +218,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId),enabled:Boolean(listedStep)||linkedStepOpen});
  const exactEvidence=stepEvidence.isError?undefined:stepEvidence.data;
  const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>
-  ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error))):undefined;
+  ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error)))?.trim().split('\n',1)[0]?.slice(0,280):undefined;
  const summaryStep=linkedStepOpen
   ? exactEvidence&&{...exactEvidence.step,input:exactEvidence.input,result:exactEvidence.result}
   : listedStep;
