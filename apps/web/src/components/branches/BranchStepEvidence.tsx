@@ -54,7 +54,33 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
  const terminalId=evidence.sealedResult?.terminalAttemptId??attempts.at(-1)?.id;
  const terminal=attempts.find(attempt=>attempt.id===terminalId);
  const separateOutput=output&&output!==terminal?.result?.output;
- return <Stack spacing={1.5} sx={{minWidth:0}}>
+ const {reconciliation,retiredResource}=evidence;
+ return <Stack spacing={1.5} sx={{minWidth:0,overflowWrap:'anywhere'}}>
+  {reconciliation&&<Alert severity="warning">
+   <Typography fontWeight={650}>Outcome still needs verification</Typography>
+   <Typography variant="body2">{reconciliation.lastConfirmed
+    ? `Last confirmed action · ${reconciliation.lastConfirmed.action} · ${new Date(reconciliation.lastConfirmed.at).toLocaleString()}`
+    : 'Last confirmed action unavailable'}</Typography>
+   {reconciliation.precedingResult?<Box>
+    <Typography variant="body2">The saved result from {reconciliation.precedingResult.stepLabel} matches this visit’s input. Saved {new Date(reconciliation.precedingResult.sealedAt).toLocaleString()}. Review the result before retrying.</Typography>
+    <Button size="small" href={branchRoutePath({tab:'executions',executionId:evidence.step.executionId,stepExecutionId:reconciliation.precedingResult.stepExecutionId})}>Open preceding saved result</Button>
+   </Box>:<Typography variant="body2">External record unavailable in saved evidence. Verify the original destination before retrying.</Typography>}
+   {reconciliation.childExecutionId&&<Button size="small" href={branchRoutePath({tab:'executions',executionId:reconciliation.childExecutionId})}>Open recorded child Run</Button>}
+   {(reconciliation.request||reconciliation.notificationId)&&<Box component="details">
+    <Typography component="summary" variant="body2">Recorded references</Typography>
+    {reconciliation.request&&<Typography variant="body2">Agent Request {reconciliation.request.id} · {reconciliation.request.state?.replaceAll('_',' ')??'unavailable'}</Typography>}
+    {reconciliation.notificationId&&<Typography variant="body2">Notification receipt {reconciliation.notificationId}</Typography>}
+   </Box>}
+  </Alert>}
+  {retiredResource&&<Box component="section" aria-label="Retired Agent record">
+   <Typography fontWeight={650}>Temporary Agents retired</Typography>
+   <Typography variant="body2">{retiredResource.agentIds.length} saved Agent records{retiredResource.retiredAt?` · Retired ${new Date(retiredResource.retiredAt).toLocaleString()}`:''}</Typography>
+   <Box component="details">
+    <Typography component="summary" variant="body2">Saved resource details</Typography>
+    <Typography variant="body2">Template {retiredResource.templateRef}</Typography>
+    {retiredResource.agentIds.map(id=><Typography key={id} variant="body2">Agent {id} · Retired</Typography>)}
+   </Box>
+  </Box>}
   {evidence.input&&<EvidenceDisclosure label="Step Input" text={evidence.input}/>}
   {output&&hasReadableResult&&<EvidenceDisclosure label="Raw Step Output" text={output}/>}
   {separateOutput&&!hasReadableResult&&<Box><Typography fontWeight={600}>Step Output</Typography><EvidenceText text={output}/></Box>}

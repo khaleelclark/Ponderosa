@@ -116,7 +116,7 @@ export function sealGenerationExitCapture(db:Database.Database,executionId:strin
  const current=envelope(db,journal,journal.envelope.providerExitEvidence.revision);
  if(payloadHash(current)!==journal.envelopeSha256)throw Error('Generation frontier/host/exit/effects changed before seal');
  const snapshot={schema:'branch-unit-selected.v2',captureKind:'retired_resource_generation',restore_supported:false,priorGeneration:{...journal.envelope,source:journal.source,receipt,envelopeSha256:journal.envelopeSha256}},contentHash=payloadHash(snapshot);
- const saved=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(executionId,stableJson(snapshot),contentHash);
+ const saved=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash,captured_at) VALUES(?,?,?,?)').run(executionId,stableJson(snapshot),contentHash,new Date().toISOString());
  const value={...journal,state:'sealed',receipt,checkpointId:Number(saved.lastInsertRowid),checkpointHash:contentHash};
  db.prepare('UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?').run(stableJson(value),executionId,generationExitKey(stepId,generation));
 }

@@ -33,6 +33,54 @@ function complete(f,id,text='result') {
  const requestId=f.branches.detail(id).attempts[0].requestId;
  f.coordination.updateRequest({requestId,updateId:`done:${requestId}`,kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text}});
 }
+
+test('checkpoint audit scans only unpublished rows after upgrading through 0052 and 0053', async t => {
+ const f=fixture(t), executions=[];
+ for(let index=0;index<45;index++){
+  const input=f.deployment;
+  const branch=f.branches.deploy({...input,idempotencyKey:`parked-${index}`, definition:{
+   ...input.definition,entry:'review',steps:[{id:'review',kind:'human_gate',prompt:'Approve?',editable:false}],edges:[],
+  }});
+  executions.push(f.branches.accept(branch.id,`review-${index}`,'prepared'));
+ }
+ for(let turn=0;turn<8;turn++){
+  f.branches.advance();
+  await f.branches.unitSaver.drain();
+ }
+ assert.equal(executions.filter(({id})=>f.branches.detail(id).gates[0]?.state==='waiting').length,45);
+ const db=f.store.sqlite;
+ db.exec("UPDATE branch_checkpoints SET audit_published=1");
+ db.prepare(`WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<15000)
+   INSERT INTO branch_checkpoints(execution_id,transition_key,kind,evidence_json,created_at,audit_published)
+   SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
+ db.exec(`ALTER TABLE branch_unit_snapshots DROP COLUMN captured_at;
+  DROP INDEX branch_checkpoints_pending_audit;
+  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql')`);
+ f.reopen();
+ const migrated=f.store.sqlite;
+ assert.deepEqual(migrated.prepare("SELECT name FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql') ORDER BY name").all().map(row=>row.name),
+  ['0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql']);
+ assert.ok(migrated.prepare("PRAGMA table_info('branch_unit_snapshots')").all().some(column=>column.name==='captured_at'));
+ const plan=migrated.prepare(`EXPLAIN QUERY PLAN SELECT c.*,e.branch_id,b.chat_id FROM branch_checkpoints c
+   JOIN branch_executions e ON e.id=c.execution_id JOIN branches b ON b.id=e.branch_id
+   WHERE c.audit_published=0 ORDER BY c.id LIMIT 100`).all().map(row=>row.detail).join('\n');
+ assert.match(plan,/branch_checkpoints_pending_audit/);
+ assert.doesNotMatch(plan,/TEMP B-TREE/);
+ const audit=[];
+ const append=event=>audit.push(event);
+ f.branches.publishAudit(append);
+ assert.deepEqual(audit,[]);
+ const pending=migrated.prepare('SELECT id FROM branch_checkpoints ORDER BY id DESC LIMIT 103').all().map(({id})=>id).reverse();
+ migrated.prepare('UPDATE branch_checkpoints SET audit_published=0 WHERE id>=?').run(pending[0]);
+ f.branches.publishAudit(append);
+ assert.deepEqual(audit.map(event=>event.checkpointId),pending.slice(0,100));
+ assert.equal(migrated.prepare('SELECT count(*) n FROM branch_checkpoints WHERE audit_published=0').get().n,3);
+ f.branches.publishAudit(append);
+ assert.deepEqual(audit.map(event=>event.checkpointId),pending);
+ assert.equal(migrated.prepare('SELECT count(*) n FROM branch_checkpoints WHERE audit_published=0').get().n,0);
+ f.reopen();
+ f.branches.publishAudit(()=>assert.fail('published checkpoint replayed after restart'));
+});
 test('duplicate intake pins accepted version and restart never creates another Request',t=>{
  const f=fixture(t), e=f.branches.accept(f.branch.id,'event','one');
  assert.equal(f.branches.accept(f.branch.id,'event','one').id,e.id);
@@ -123,6 +171,29 @@ test('unknown provider result waits instead of duplicating the obligation',t=>{
  f.coordination.updateRequest({requestId,updateId:'unknown',kind:'outcome_unknown',actor:{kind:'supervisor'}});
  f.branches.advance();assert.equal(f.branches.execution(e.id).state,'waiting');
  f.reopen();f.branches.advance();assert.equal(f.branches.detail(e.id).attempts.length,1);
+});
+test('reconciliation links only the preceding sealed input from the same Run',async t=>{
+ const f=fixture(t),definition={...f.deployment.definition,entry:'script',edges:[{id:'receipt',from:'script',to:'agent',on:'success'}]};
+ const branch=f.branches.deploy({...f.deployment,definition,idempotencyKey:'recovery-evidence'});
+ const run=f.branches.accept(branch.id,'exact','original input');
+ await f.branches.unitSaver.drain();
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const lease=f.branches.claimScript('fixture');assert.ok(lease);
+ await f.branches.unitSaver.drain();
+ f.branches.settleScript(lease,{failed:false,output:'Saved fixture receipt REF-5901'});
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const detail=f.branches.detail(run.id),source=detail.steps.find(step=>step.stepId==='script'),target=detail.steps.find(step=>step.stepId==='agent');
+ const request=detail.attempts.find(attempt=>attempt.stepExecutionId===target.id).requestId;
+ f.coordination.updateRequest({requestId:request,updateId:'unknown-with-source',kind:'outcome_unknown',actor:{kind:'supervisor'}});
+ const evidence=f.branches.stepEvidence(run.id,target.id);
+ assert.equal(evidence.reconciliation.request.state,'outcome_unknown');
+ assert.equal(evidence.reconciliation.precedingResult.stepExecutionId,source.id);
+ assert.equal(f.branches.stepEvidence(run.id,source.id).sealedResult.result.output,'Saved fixture receipt REF-5901');
+ const unrelated=f.branches.accept(branch.id,'unrelated','different input');
+ assert.equal(f.branches.stepEvidence(unrelated.id,target.id),undefined);
+ f.store.sqlite.prepare('UPDATE branch_step_executions SET input_text=? WHERE id=?').run('unrelated contents',target.id);
+ assert.equal(f.branches.stepEvidence(run.id,target.id).reconciliation.precedingResult,undefined);
+ await f.branches.unitSaver.drain();
 });
 test('cancellation fences stale script completion; submitted script recovery never retries effects',t=>{
  const f=fixture(t),e=f.branches.accept(f.branch.id,'event','payload');f.branches.advance();complete(f,e.id);f.branches.advance();

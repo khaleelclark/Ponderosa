@@ -135,10 +135,16 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion,executedVersionPending=false}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;executedVersionPending?:boolean;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
- const historicalVersion=executedVersion?.id===execution.versionId&&executedVersion.branchId===execution.branchId
+ const historicalVersion=executedVersion&&executedVersion.id===execution.versionId&&executedVersion.branchId===execution.branchId
   ? executedVersion : undefined;
+ const [definitionOpen,setDefinitionOpen]=useState(false);
+ const definitionTitle=useId();
+ const definitionControl=historicalVersion
+  ? <Button size="small" sx={{alignSelf:'start'}} onClick={()=>setDefinitionOpen(true)}>View executed definition</Button>
+  : <Typography variant="body2" color="text.secondary" role="status">{execution.versionId&&executedVersionPending
+   ? 'Loading executed definition…' : 'Executed definition unavailable'}</Typography>;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
  const [retainedDecisionForms,setRetainedDecisionForms]=useState(()=>new Map<string,DecisionPrompt>());
@@ -418,6 +424,19 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  }).filter(Boolean);
  return <Box ref={panel} sx={{display:'grid',minWidth:0,gap:2,gridTemplateColumns:'minmax(0,1fr)',
    ...(summaryStep?{[sideBySide]:{gridTemplateColumns:'minmax(0,1fr) minmax(16rem,44%)'}}:{})}}>
+ {definitionOpen&&historicalVersion&&<Dialog open fullWidth maxWidth="md" onClose={()=>setDefinitionOpen(false)} aria-labelledby={definitionTitle}>
+  <DialogTitle id={definitionTitle}>Executed definition</DialogTitle>
+  <DialogContent dividers>
+   <Typography variant="body2" color="text.secondary" sx={{mb:1}}>{historicalVersion.definition.name} · Published {new Date(historicalVersion.createdAt).toLocaleString()} · Read-only</Typography>
+   <EvidenceText text={JSON.stringify(historicalVersion.definition,null,2)}/>
+   <Box component="details" sx={{mt:1,overflowWrap:'anywhere'}}>
+    <Typography component="summary">Technical Details</Typography>
+    <Typography variant="body2">Workflow version ID {historicalVersion.id}</Typography>
+    {execution.bindingRevisionId&&<Typography variant="body2">Binding revision {execution.bindingRevisionId}</Typography>}
+   </Box>
+  </DialogContent>
+  <DialogActions><Button onClick={()=>setDefinitionOpen(false)}>Close</Button></DialogActions>
+ </Dialog>}
  <Stack spacing={2} sx={{minWidth:0,...(summaryStep?{display:'none',[sideBySide]:{display:'flex'}}:{})}}>
   {execution.runtimeData&&<BranchRuntimeOwnerReadback key={`${execution.id}:${execution.runtimeData.manifestSha256}`} planId={execution.runtimeData.planId} branchId={execution.branchId} executionId={execution.id} sourceExecutionId={execution.runtimeData.sourceExecutionId} manifestSha256={execution.runtimeData.manifestSha256}/>}
   {(waitingGates.length>1||Boolean(gateSearch))&&<TextField size="small" label="Find Waiting Decision" value={gateSearch} onChange={event=>setGateSearch(event.target.value)} sx={{maxWidth:340}}/>}
@@ -440,6 +459,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     {execution.state==='canceled'&&onRerun&&!execution.runtimeData&&<Button size="small" disabled={rerunDisabled||!authorityFresh||Boolean(detail.executionInputTruncated&&!fullInput.data)}
      onClick={()=>onRerun(execution,fullInput.data?.input??execution.input)}>Run again with edited input</Button>}
    </Stack>
+   {!linkedStepOpen&&definitionControl}
    {recordedApproval?.resolution&&<Typography variant="body2">
     {recordedApprovalStep&&`${visitLabel(recordedApprovalStep)} · `}{recordedApproval.resolution.decision==='reject'?'Rejected':recordedApproval.resolution.choice?`Approved · ${recordedApproval.resolution.choice}`:'Approved'}
    </Typography>}
@@ -554,6 +574,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
      <Button color="inherit" variant="text" size="small" href={`/api/branch-executions/${execution.id}/full-detail`} target="_blank" rel="noopener noreferrer">Open Full Evidence (JSON)</Button>
      <Button color="inherit" variant="text" size="small" aria-expanded={recoveryOpen} onClick={()=>setRecoveryOpen(value=>!value)}>Recovery options</Button>
     </Stack>
+    {execution.bindingRevisionId&&<Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Binding revision {execution.bindingRevisionId}</Typography>}
     {recoveryOpen&&<Stack direction="row" gap={1} flexWrap="wrap">
      <BranchHistoryReview branchId={execution.branchId} executionId={execution.id} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>
      <BranchGroupReview detail={detail} definition={definition} enabled={authorityFresh&&!execution.runtimeData} onChanged={refresh}/>
@@ -628,6 +649,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     <Typography variant="body2">Executed workflow version {historicalVersion
      ? new Date(historicalVersion.createdAt).toLocaleString()
      : 'details unavailable'}</Typography>
+    {definitionControl}
     {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
     <Typography variant="body2">Review this visit’s evidence before deciding how to continue the workflow.</Typography>
     {exactEvidence?.radarResearchReturnUrl&&<Button component="a" href={exactEvidence.radarResearchReturnUrl}
@@ -655,7 +677,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     <Typography fontWeight={600}>{gate.resolution?.decision==='reject'?'Rejected':gate.resolution?.decision==='retry'?'Retry Approved':gate.resolution?.choice?`Selected: ${gate.resolution.choice}`:'Approved'}</Typography>
     <Typography variant="body2">{gate.prompt}</Typography>
    </Box>)}
-   {selectedResource&&<Box>
+   {selectedResource&&!exactEvidence?.retiredResource&&<Box>
     <Typography variant="body2">{selectedResource.agentIds.length} temporary Agents · {selectedResource.state}</Typography>
     {selectedResource.error
      ? <Alert severity="warning">{selectedResource.error}<Button size="small" onClick={()=>{setStepDestination(`branch-resource-${selectedResource.stepExecutionId}`);setSummaryStepId('')}}>Go to resource review</Button></Alert>

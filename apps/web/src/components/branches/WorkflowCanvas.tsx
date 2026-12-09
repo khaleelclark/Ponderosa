@@ -20,13 +20,13 @@ import {layoutWorkflowCanvas,workflowCanvasKey,roundedWorkflowPath,type CanvasLa
 import {frameWorkflowCanvas,resizeWorkflowViewport,workflowTranslateExtent,clampWorkflowViewport} from './canvas-navigation';
 import {guidedInsertionRestriction,type GuidedInsertionTarget} from './guided-operations';
 
-export type CanvasViewState={viewport?:Viewport;available?:{width:number;height:number};selected?:string;view?:'canvas'|'outline';outlineScroll?:number};
+export type CanvasViewState={viewport?:Viewport;available?:{width:number;height:number};selected?:string;fitted?:boolean;view?:'canvas'|'outline';outlineScroll?:number};
 export type CanvasNavigation={zoomBy(factor:number):void;fit():void};
 export type CanvasPhase='loading'|'arranging'|'ready'|'failed';
 export type WorkflowUndoRedo={canUndo:boolean;canRedo:boolean;onUndo():void;onRedo():void};
 type CanvasNode=Node<{layout:CanvasLayoutNode;node?:WorkflowNode;issue:boolean;entry:boolean}>;
 type CanvasEdge=Edge<{layout:CanvasLayoutEdge;issue:boolean}>;
-type Actions={definition:BranchDefinition;stepMenuId?:string;onStepMenu(id:string,anchor:HTMLElement):void;selected?:string;selectedEdge?:string;insert(target:GuidedInsertionTarget,anchor:HTMLElement,returnTo?:HTMLElement):void;measure(kind:'nodes'|'labels',id:string,width:number,height:number):void};
+type Actions={definition:BranchDefinition;stepMenuId?:string;onStepMenu(id:string,anchor:HTMLElement):void;selected?:string;selectedEdge?:string;fitted:boolean;selectEdge(id:string):void;insert(target:GuidedInsertionTarget,anchor:HTMLElement,returnTo?:HTMLElement):void;measure(kind:'nodes'|'labels',id:string,width:number,height:number):void};
 const CanvasActions=createContext<Actions>(null!);
 function useMeasured(kind:'nodes'|'labels',id:string){
  const ref=useRef<HTMLDivElement>(null),{measure}=useContext(CanvasActions);
@@ -49,13 +49,13 @@ const WorkflowCard=memo(function WorkflowCard({data,selected}:NodeProps<CanvasNo
 });
 function edgeTarget(edge:CanvasLayoutEdge):GuidedInsertionTarget{return edge.canonicalEdgeId?{kind:'edge',edgeId:edge.canonicalEdgeId}:{kind:'terminal',nodeId:edge.terminal!.from,on:edge.terminal!.on}}
 const WorkflowConnection=memo(function WorkflowConnection({id,data,selected,markerEnd}:EdgeProps<CanvasEdge>){
- const {definition,insert,selected:sourceSelection,selectedEdge}=useContext(CanvasActions),zoom=useStore(state=>state.transform[2]);
+ const {definition,insert,selected:sourceSelection,selectedEdge,fitted,selectEdge}=useContext(CanvasActions),zoom=useStore(state=>state.transform[2]);
  const edge=data!.layout,ref=useMeasured('labels',edge.id),target=edgeTarget(edge),restriction=guidedInsertionRestriction(definition,target);
  if(edge.unresolved)return null;
  const path=roundedWorkflowPath(edge.sections);
  return <><BaseEdge id={id} path={path} markerEnd={markerEnd} style={{stroke:data!.issue?'var(--canvas-error)':edge.on==='failure'&&!['condition','route'].includes(definition.controls.find(node=>node.id===edge.source)?.kind??'')?'var(--canvas-failure)':'var(--canvas-edge)',strokeWidth:selected?2.5:1.6}} interactionWidth={44/zoom}/>
-  <EdgeLabelRenderer><Box ref={ref} className="nodrag nopan" title={edge.label} sx={{position:'absolute',transform:`translate(${edge.labelBox.x}px,${edge.labelBox.y}px)`,width:'max-content',maxWidth:180,p:.5,boxSizing:'border-box',fontSize:12,lineHeight:'18px',overflowWrap:'anywhere',whiteSpace:'pre-wrap',bgcolor:'background.default',color:data!.issue?'error.main':'text.secondary',pointerEvents:'all'}}>{edge.label}{data!.issue?' · Check Connection':''}</Box></EdgeLabelRenderer>
-  {!restriction&&<EdgeToolbar edgeId={id} x={edge.insertion.x+edge.insertion.width/2} y={edge.insertion.y+edge.insertion.height/2} isVisible={zoom>=.8&&edge.insertionAvailable&&(edge.source===sourceSelection||Boolean(edge.terminal)||id===selectedEdge)}><Tooltip title={restriction??`Insert On ${edge.label}`}><span><IconButton data-workflow-insertion={JSON.stringify(target)} className="nodrag nopan" aria-label={`Insert Step On ${edge.label}`} onClick={event=>insert(target,event.currentTarget)} sx={{width:44,height:44,p:.5,borderRadius:'50%',bgcolor:'transparent','&:hover':{bgcolor:'transparent'},'& > svg':{boxSizing:'content-box',width:20,height:20,p:.75,bgcolor:'background.paper',border:'1px solid',borderColor:'divider',borderRadius:'50%'},'&:hover > svg':{bgcolor:'action.hover'}}}><AddIcon/></IconButton></span></Tooltip></EdgeToolbar>}
+  <EdgeLabelRenderer><Box ref={ref} className="nodrag nopan" title={edge.label} onClick={()=>selectEdge(id)} sx={{position:'absolute',transform:`translate(${edge.labelBox.x}px,${edge.labelBox.y}px)`,width:'max-content',maxWidth:180,p:.5,boxSizing:'border-box',fontSize:12,lineHeight:'18px',overflowWrap:'anywhere',whiteSpace:'pre-wrap',bgcolor:'background.default',color:data!.issue?'error.main':'text.secondary',pointerEvents:'all'}}>{edge.label}{data!.issue?' · Check Connection':''}</Box></EdgeLabelRenderer>
+  {!restriction&&<EdgeToolbar edgeId={id} x={edge.insertion.x+edge.insertion.width/2} y={edge.insertion.y+edge.insertion.height/2} isVisible={zoom>=.8&&edge.insertionAvailable&&(fitted?(selectedEdge?id===selectedEdge:edge.source===sourceSelection):(edge.source===sourceSelection||Boolean(edge.terminal)||id===selectedEdge))}><Tooltip title={restriction??`Insert On ${edge.label}`}><span><IconButton data-workflow-insertion={JSON.stringify(target)} className="nodrag nopan" aria-label={`Insert Step On ${edge.label}`} onClick={event=>insert(target,event.currentTarget)} sx={{width:44,height:44,p:.5,borderRadius:'50%',bgcolor:'transparent','&:hover':{bgcolor:'transparent'},'& > svg':{boxSizing:'content-box',width:20,height:20,p:.75,bgcolor:'background.paper',border:'1px solid',borderColor:'divider',borderRadius:'50%'},'&:hover > svg':{bgcolor:'action.hover'}}}><AddIcon/></IconButton></span></Tooltip></EdgeToolbar>}
  </>;
 });
 const nodeTypes={workflow:WorkflowCard,terminal:WorkflowCard},edgeTypes={guided:WorkflowConnection};
@@ -65,6 +65,8 @@ function GuidedCanvas({region,navigationRef,onPhase,startControl,entryButtonRef,
  const zoom=useStore(state=>state.transform[2]),theme=useTheme();
  const scroll=useRef<HTMLDivElement>(null),start=useRef<HTMLDivElement>(null);
  const [flow,setFlow]=useState<ReactFlowInstance<CanvasNode,CanvasEdge>>(),[measurements,setMeasurements]=useState<CanvasMeasurements>({}),[layout,setLayout]=useState<CanvasLayout>(),[error,setError]=useState(''),[retry,setRetry]=useState(0),[arranging,setArranging]=useState(false),[selectedEdge,setSelectedEdge]=useState<string>();
+ const [fitted,setFitted]=useState(()=>Boolean(canvasViews.get(branchId)?.fitted));
+ const [insertionNode,setInsertionNode]=useState<string>();
  const [available,setAvailable]=useState({width:600,height:500}),[startSize,setStartSize]=useState({width:320,height:44});
  // Any focus request issued before Canvas mounts came from another view.
  const lastFocusRequest=useRef(focusRequest),lastRevealRequest=useRef(0),latest=useRef({definition,bindings});latest.current={definition,bindings};
@@ -120,14 +122,15 @@ function GuidedCanvas({region,navigationRef,onPhase,startControl,entryButtonRef,
   return()=>cancelAnimationFrame(task);
  },[focusRequest,selected,selectedExists,active,layout,measuring,frame?.firstStep,definition.entry,entryButtonRef]);
  useLayoutEffect(()=>{if(!selectedExists||!active)lastRevealRequest.current=revealRequest;if(!active)lastFocusRequest.current=focusRequest},[selectedExists,revealRequest,focusRequest,active]);
- const fit=()=>{if(!flow||!frame||!layout)return;fitPending.current={width:region.current?.clientWidth??0,height:region.current?.clientHeight??0,key:layout.key};setFree(getViewportForBounds(frame.bounds,available.width,available.height,.1,1.2,.1))};
+ const fit=()=>{if(!flow||!frame||!layout)return;fitPending.current={width:region.current?.clientWidth??0,height:region.current?.clientHeight??0,key:layout.key};setFitted(true);setInsertionNode(selected);remember({fitted:true});setFree(getViewportForBounds(frame.bounds,available.width,available.height,.1,1.2,.1))};
  const nodes=useMemo<CanvasNode[]>(()=>layout?.nodes.map(node=>{const canonical=[...definition.steps,...definition.controls].find(item=>item.id===node.id);return {id:node.id,type:node.kind,position:{x:node.x,y:node.y},initialWidth:node.width,initialHeight:node.height,style:{width:node.width},data:{layout:node,node:canonical,issue:issues.some(issue=>issue.nodeId===node.id),entry:definition.entry===node.id},selected:selected===node.id,draggable:false,connectable:false,deletable:false,focusable:Boolean(canonical),ariaLabel:canonical?`Select ${nodeName(canonical)}${issues.some(issue=>issue.nodeId===node.id)?', Configuration Issue':''}`:'End This Path'}})??[],[layout,definition,selected,issues]);
  const edges=useMemo<CanvasEdge[]>(()=>layout?.edges.filter(edge=>!edge.unresolved).map(edge=>({id:edge.id,type:'guided',source:edge.source,target:edge.target,sourceHandle:edge.sourcePort,targetHandle:edge.targetPort,data:{layout:edge,issue:issues.some(issue=>issue.edgeId===edge.id)},selected:edge.id===selectedEdge,focusable:true,reconnectable:false,deletable:false,ariaLabel:`${edge.label} Connection`,markerEnd:{type:MarkerType.ArrowClosed,width:18,height:18,color:theme.palette.text.secondary}}))??[],[layout,issues,selectedEdge,theme.palette.text.secondary]);
  const chosenConnection=layout?.edges.find(edge=>edge.id===selectedEdge&&!edge.unresolved),fallbackConnections=layout?.edges.filter(edge=>!edge.unresolved&&!guidedInsertionRestriction(definition,edgeTarget(edge))&&(edge.source===selected||edge.id===chosenConnection?.id)&&(zoom<.8||!edge.insertionAvailable))??[];
  const entryFallback=Boolean(frame?.entry&&zoom<.8&&!guidedInsertionRestriction(definition,{kind:'entry'}));
- const actions=useMemo(()=>({definition,selected,selectedEdge,onStepMenu,stepMenuId,insert:onInsert,measure}),[definition,selected,selectedEdge,onStepMenu,stepMenuId,onInsert,measure]);
+ const insertionSelection=fitted?insertionNode:selected;
+ const actions=useMemo(()=>({definition,selected:insertionSelection,selectedEdge,fitted,selectEdge:setSelectedEdge,onStepMenu,stepMenuId,insert:onInsert,measure}),[definition,insertionSelection,selectedEdge,fitted,onStepMenu,stepMenuId,onInsert,measure]);
  const insertionButton=(edge:CanvasLayoutEdge)=><Button key={edge.id} data-workflow-insertion={JSON.stringify(edgeTarget(edge))} size="small" startIcon={<AddIcon/>} onClick={event=>onInsert(edgeTarget(edge),event.currentTarget)}>Insert On {edge.label}</Button>;
- const zoomBy=(factor:number)=>{if(!flow)return;fitPending.current=false;const view=flow.getViewport(),next=Math.max(.1,Math.min(2,view.zoom*factor)),ratio=next/view.zoom;setFree({x:available.width/2-(available.width/2-view.x)*ratio,y:available.height/2-(available.height/2-view.y)*ratio,zoom:next})};
+ const zoomBy=(factor:number)=>{if(!flow)return;fitPending.current=false;setFitted(false);remember({fitted:false});const view=flow.getViewport(),next=Math.max(.1,Math.min(2,view.zoom*factor)),ratio=next/view.zoom;setFree({x:available.width/2-(available.width/2-view.x)*ratio,y:available.height/2-(available.height/2-view.y)*ratio,zoom:next})};
 
  useImperativeHandle(navigationRef,()=>({zoomBy,fit}));
 
@@ -137,10 +140,14 @@ function GuidedCanvas({region,navigationRef,onPhase,startControl,entryButtonRef,
   <Box onFocusCapture={event=>{
    const target=event.target as Element;
    const edge=target.closest('.react-flow__edge')?.getAttribute('data-id');
-   if(edge)setSelectedEdge(edge);
+   if(edge&&target.matches(':focus-visible'))setSelectedEdge(edge);
    const node=target.closest<HTMLElement>('.react-flow__node');
    // Keep pointer-operated controls still from pointer down through click.
-   if(node?.dataset.id&&!restoringFocus.current&&(target===node||target.matches(':focus-visible')))reveal(node.dataset.id);
+   if(node?.dataset.id&&!restoringFocus.current&&(target===node||target.matches(':focus-visible'))){
+    if(target.matches(':focus-visible')){setInsertionNode(node.dataset.id);setSelectedEdge(undefined);}
+    if(!fitted)reveal(node.dataset.id);
+   }
+   if(start.current?.contains(target)&&target.matches(':focus-visible')){setInsertionNode(definition.entry);setSelectedEdge(undefined);}
   }} onKeyDown={event=>{
    const target=event.target as Element;
    if(target.closest('input,textarea,[contenteditable="true"],button:not(.react-flow__node)'))return;
@@ -151,7 +158,7 @@ function GuidedCanvas({region,navigationRef,onPhase,startControl,entryButtonRef,
     event.preventDefault();event.stopPropagation();onStepMenu(nodeId,node);return;
    }
    if(event.key==='Enter'||event.key===' '){
-    if(nodeId&&canonical){event.preventDefault();setSelectedEdge(undefined);onSelect(nodeId)}
+    if(nodeId&&canonical){event.preventDefault();setSelectedEdge(undefined);setInsertionNode(nodeId);onSelect(nodeId)}
     else if(edgeId){event.preventDefault();setSelectedEdge(edgeId)}
    }
    if((event.key==='Delete'||event.key==='Backspace')&&selected&&nodeId===selected&&!selectedEdge){event.preventDefault();onDelete(selected)}
@@ -164,9 +171,9 @@ function GuidedCanvas({region,navigationRef,onPhase,startControl,entryButtonRef,
    }}>{entryFallback&&<Button ref={entryButtonRef} data-workflow-insertion="entry" size="small" startIcon={<AddIcon/>} sx={{minHeight:44}} onClick={event=>onInsert({kind:'entry'},event.currentTarget)}>Insert Before The First Step</Button>}{fallbackConnections.map(edge=>insertionButton(edge))}</Box>}
    <Box ref={scroll} role="region" aria-label="Canvas Viewport" sx={{flex:1,minHeight:0,overflow:'hidden',overscrollBehavior:'contain'}}>
     <Box sx={{width:'100%',height:'100%'}}>
-    <CanvasActions.Provider value={actions}><ReactFlow<CanvasNode,CanvasEdge> nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onInit={setFlow} onNodeContextMenu={(event,node)=>{if(node.data.node&&event.currentTarget instanceof HTMLElement){event.preventDefault();event.stopPropagation();onStepMenu(node.id,event.currentTarget)}}} onNodeClick={(_event,node)=>{if(node.data.node){setSelectedEdge(undefined);onSelect(node.id)}}} onEdgeClick={(_event,edge)=>setSelectedEdge(edge.id)} onMoveEnd={(event,viewport)=>{if(event){fitPending.current=false;setFree(viewport)}}} nodesDraggable={false} nodesConnectable={false} edgesReconnectable={false} connectOnClick={false} deleteKeyCode={null} autoPanOnNodeFocus={false} autoPanOnSelection={false} panActivationKeyCode={null} zoomActivationKeyCode={['Control','Meta']} selectionKeyCode={null} panOnDrag panOnScroll preventScrolling zoomOnScroll={false} zoomOnPinch zoomOnDoubleClick={false} translateExtent={frame?workflowTranslateExtent(frame,available,zoom):undefined} minZoom={.1} maxZoom={2} nodeClickDistance={6} paneClickDistance={6} defaultViewport={canvasViews.get(branchId)?.viewport??{x:0,y:0,zoom:1}} colorMode={theme.palette.mode} proOptions={{hideAttribution:true}}>
+    <CanvasActions.Provider value={actions}><ReactFlow<CanvasNode,CanvasEdge> nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onInit={setFlow} onNodeContextMenu={(event,node)=>{if(node.data.node&&event.currentTarget instanceof HTMLElement){event.preventDefault();event.stopPropagation();onStepMenu(node.id,event.currentTarget)}}} onNodeClick={(_event,node)=>{if(node.data.node){setSelectedEdge(undefined);setInsertionNode(node.id);onSelect(node.id)}}} onEdgeClick={(_event,edge)=>setSelectedEdge(edge.id)} onPaneClick={()=>{if(fitted){setSelectedEdge(undefined);setInsertionNode(undefined)}}} onMoveEnd={(event,viewport)=>{if(event){fitPending.current=false;setFree(viewport)}}} nodesDraggable={false} nodesConnectable={false} edgesReconnectable={false} connectOnClick={false} deleteKeyCode={null} autoPanOnNodeFocus={false} autoPanOnSelection={false} panActivationKeyCode={null} zoomActivationKeyCode={['Control','Meta']} selectionKeyCode={null} panOnDrag panOnScroll preventScrolling zoomOnScroll={false} zoomOnPinch zoomOnDoubleClick={false} translateExtent={frame?workflowTranslateExtent(frame,available,zoom):undefined} minZoom={.1} maxZoom={2} nodeClickDistance={6} paneClickDistance={6} defaultViewport={canvasViews.get(branchId)?.viewport??{x:0,y:0,zoom:1}} colorMode={theme.palette.mode} proOptions={{hideAttribution:true}}>
      <Background gap={24} size={.5} color={theme.palette.divider}/>
-     {frame&&<ViewportPortal><Box ref={start} className="nodrag nopan" sx={{position:'absolute',left:frame.start.x,top:frame.start.y,width:frame.start.width,pointerEvents:'all','& > button':{width:'100%'}}}>{startControl}</Box><svg aria-hidden="true" style={{position:'absolute',left:frame.start.x+frame.start.width/2-8,top:frame.start.y+frame.start.height,width:16,height:64,overflow:'visible',pointerEvents:'none'}}><path d="M8 0 V56" fill="none" stroke={theme.palette.text.secondary} strokeWidth="1.6"/><path d="M3 55 L8 63 L13 55 Z" fill={theme.palette.text.secondary}/></svg>{frame.entry&&zoom>=.8&&!guidedInsertionRestriction(definition,{kind:'entry'})&&<Tooltip title="Insert Before The First Step"><IconButton ref={entryButtonRef} data-workflow-insertion="entry" className="nodrag nopan" aria-label="Insert Before The First Step" onClick={event=>onInsert({kind:'entry'},event.currentTarget)} sx={{position:'absolute',left:frame.start.x+frame.start.width/2-22/zoom,top:frame.start.y+frame.start.height+(64-44/zoom)/2,width:44/zoom,height:44/zoom,'& svg':{fontSize:24/zoom},bgcolor:'background.paper',border:'1px solid',borderColor:'divider',borderRadius:'50%',pointerEvents:'all'}}><AddIcon/></IconButton></Tooltip>}{frame.firstStep&&<Button ref={entryButtonRef} data-workflow-insertion="entry" variant="contained" startIcon={<AddIcon/>} sx={{position:'absolute',left:frame.firstStep.x,top:frame.firstStep.y,width:frame.firstStep.width,height:frame.firstStep.height,pointerEvents:'all'}} onClick={event=>onInsert({kind:'entry'},event.currentTarget)}>Add your first step</Button>}</ViewportPortal>}
+     {frame&&<ViewportPortal><Box ref={start} className="nodrag nopan" sx={{position:'absolute',left:frame.start.x,top:frame.start.y,width:frame.start.width,pointerEvents:'all','& > button':{width:'100%'}}}>{startControl}</Box><svg aria-hidden="true" style={{position:'absolute',left:frame.start.x+frame.start.width/2-8,top:frame.start.y+frame.start.height,width:16,height:64,overflow:'visible',pointerEvents:'none'}}><path d="M8 0 V56" fill="none" stroke={theme.palette.text.secondary} strokeWidth="1.6"/><path d="M3 55 L8 63 L13 55 Z" fill={theme.palette.text.secondary}/></svg>{frame.entry&&zoom>=.8&&(!fitted||!selectedEdge&&insertionNode===definition.entry)&&!guidedInsertionRestriction(definition,{kind:'entry'})&&<Tooltip title="Insert Before The First Step"><IconButton ref={entryButtonRef} data-workflow-insertion="entry" className="nodrag nopan" aria-label="Insert Before The First Step" onClick={event=>onInsert({kind:'entry'},event.currentTarget)} sx={{position:'absolute',left:frame.start.x+frame.start.width/2-22/zoom,top:frame.start.y+frame.start.height+(64-44/zoom)/2,width:44/zoom,height:44/zoom,'& svg':{fontSize:24/zoom},bgcolor:'background.paper',border:'1px solid',borderColor:'divider',borderRadius:'50%',pointerEvents:'all'}}><AddIcon/></IconButton></Tooltip>}{frame.firstStep&&<Button ref={entryButtonRef} data-workflow-insertion="entry" variant="contained" startIcon={<AddIcon/>} sx={{position:'absolute',left:frame.firstStep.x,top:frame.firstStep.y,width:frame.firstStep.width,height:frame.firstStep.height,pointerEvents:'all'}} onClick={event=>onInsert({kind:'entry'},event.currentTarget)}>Add your first step</Button>}</ViewportPortal>}
     </ReactFlow></CanvasActions.Provider>
     </Box>
    </Box>

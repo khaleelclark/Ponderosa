@@ -94,7 +94,7 @@ export function sealIssuedTreeMember(db:Database.Database,executionId:string,com
  v.receipts.push(receipt);
  if(v.receipts.length===2){
   const snapshot={...v.snapshot,issuedGroupCustody:v.sources.map((s:Row)=>v.receipts.find((r:Row)=>r.checkpointId===s.checkpointId))},bytes=stableJson(snapshot);
-  const cp=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(executionId,bytes,payloadHash(snapshot));
+  const cp=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash,captured_at) VALUES(?,?,?,?)').run(executionId,bytes,payloadHash(snapshot),new Date().toISOString());
   v.state='retained';v.checkpointId=Number(cp.lastInsertRowid);v.checkpointHash=payloadHash(snapshot);
  }
  db.prepare('UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?').run(stableJson(v),executionId,key(command));

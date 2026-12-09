@@ -64,7 +64,7 @@ function AppApprovalSummary({ approval }: { approval?: AppApproval }) {
       Approval is blocked until Job Radar verifies the current packet.
     </Typography> : <>
       <Typography variant="body2">
-        {approval.state === "superseded" ? "Superseded" : approval.state === "resolved" ? "Approval recorded" : "Current approval"} · Revision {approval.revision}
+        {approval.state === "superseded" ? "Superseded" : approval.state === "resolved" ? "Approval recorded" : "Current approval"} · Packet revision {approval.revision}
       </Typography>
       <Typography variant="body2">Artifacts · {approval.artifacts.map(artifact => artifact.name).join(", ")}</Typography>
       {approval.state !== "current" && approval.receipt &&

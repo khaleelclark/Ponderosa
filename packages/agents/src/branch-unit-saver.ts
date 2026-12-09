@@ -9,7 +9,7 @@ import {stableJson} from './coordination-v3-canonical-json.js';
 
 export type BranchUnitTransaction = <T>(operation:()=>T)=>{():T;deferred:()=>T;immediate:()=>T;exclusive:()=>T};
 export interface BranchUnitContext {written: Set<string>}
-type Candidate = {executionId:string; invocationId?:string; mode?:BranchCheckpointMode; closing?:boolean; content?:string; hash?:string; error?:unknown};
+type Candidate = {executionId:string; capturedAt?:string; invocationId?:string; mode?:BranchCheckpointMode; closing?:boolean; content?:string; hash?:string; error?:unknown};
 type Status = {state:'pending'|'coalesced'|'saved'|'failed'|'coverage_unknown'|'suppressed'; mode?:BranchCheckpointMode; invocationId?:string; requiredWatermark?:number; savedId?:number; contentHash?:string; error?:unknown};
 
 
@@ -33,6 +33,7 @@ export class BranchUnitSaver {
   }
   freeze(context:BranchUnitContext):Candidate[] {
     if(!this.sqlite.inTransaction)return this.sqlite.transaction(()=>this.freeze(context)).deferred();
+    const capturedAt=new Date().toISOString();
     return [...context.written].sort().map(executionId => {
       const row=this.sqlite.prepare('SELECT checkpoint_invocation_json FROM branch_executions WHERE id=?').get(executionId) as {checkpoint_invocation_json:string|null}|undefined;
       const invocation=row?.checkpoint_invocation_json?JSON.parse(row.checkpoint_invocation_json) as {id:string;mode:BranchCheckpointMode;state:string}:undefined;
@@ -44,7 +45,7 @@ export class BranchUnitSaver {
         const continuation=encodeScriptContinuation(this.sqlite,executionId,selected as Selected,hostDependencies)??encodeScriptTreeContinuation(this.sqlite,executionId,selected as Selected);
         const observation=continuation?undefined:encodeScriptTreeObservation(this.sqlite,executionId,selected as Selected);
         const content=stableJson({schema:'branch-unit-selected.v2',restore_supported:!!continuation,...metadata,selected,...(continuation||observation?{continuation:continuation??observation}:{}),...(hostDependencies?{hostDependencies}:{})});
-        return {executionId,...metadata,content,hash:createHash('sha256').update(content).digest('hex')};
+        return {executionId,...metadata,capturedAt,content,hash:createHash('sha256').update(content).digest('hex')};
       } catch(error) { return {executionId,...metadata,error}; }
     });
   }
@@ -76,7 +77,7 @@ export class BranchUnitSaver {
         const savedId=this.sqlite.transaction(()=>{
           const owner=this.sqlite.prepare('SELECT b.deleting FROM branch_executions e JOIN branches b ON b.id=e.branch_id WHERE e.id=?').get(id) as {deleting:number}|undefined;
           if(!owner||owner.deleting)return;
-          const result=this.sqlite.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(id,candidate.content!,candidate.hash!);
+          const result=this.sqlite.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash,captured_at) VALUES(?,?,?,?)').run(id,candidate.content!,candidate.hash!,candidate.capturedAt);
           const savedId=Number(result.lastInsertRowid);
           if(candidate.invocationId)this.sqlite.prepare("UPDATE branch_executions SET checkpoint_invocation_json=json_set(checkpoint_invocation_json,'$.saved_snapshot_id',?,'$.durability',?) WHERE id=? AND json_extract(checkpoint_invocation_json,'$.id')=?").run(savedId,candidate.closing?'saved':'pending',id,candidate.invocationId);
           return savedId;

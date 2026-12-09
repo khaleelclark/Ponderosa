@@ -200,6 +200,14 @@ export interface BranchStepEvidenceDto {
   result?: BranchResult;
   attempts: BranchAttemptDto[];
   sealedResult?: BranchSealedResultDto;
+  reconciliation?: {
+    lastConfirmed?: { action:string; at:string };
+    request?: { id:string; state?:string };
+    notificationId?:string;
+    childExecutionId?:string;
+    precedingResult?: { stepExecutionId:string; stepLabel:string; sealedAt:string };
+  };
+  retiredResource?: { templateRef:string; agentIds:string[]; retiredAt?:string };
 }
 /** Focused current decisions and failed/uncertain attempts, independent of audit-history pages. */
 export type BranchExecutionActionDto =
@@ -387,6 +395,10 @@ export interface BranchInitialCheckpointDto {
 export interface BranchHistoricalCheckpointDto {
   id:number; executionId:string; branchId:string; contentHash:string; restoreSupported:boolean;
   eligibility:'script_control_frontier'|'unsupported_dependency';
+  capturedAt?:string;
+  lastActivityAt?:string;
+  contents:{stepVisits:number; savedResults:number; requests:number; resources:number; gates:number};
+  recoveryLimit?:'retired_generation'|'uncertain_outcome'|'agent_requests'|'managed_resources'|'human_gates'|'unsupported_frontier';
 }
 
 /** Operator-only historical evidence; never a runnable provider checkpoint. */
