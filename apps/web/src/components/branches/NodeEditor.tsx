@@ -142,7 +142,7 @@ export function NodeEditor({definition,nodeId,onChange,onRemove,bindings,onBindi
   {node.kind==='route'&&<><Typography variant="body2">Unknown route names follow Otherwise and are recorded.</Typography>{definition.edges.filter(edge=>edge.from===node.id&&edge.on==='selected').map((edge,index,routes)=><Stack key={edge.id} gap={1}>
    <Stack direction="row" gap={1} alignItems="center">
     <TextField label="Route Name" size="small" fullWidth value={edge.choice??''} onChange={e=>onChange({...definition,edges:definition.edges.map(item=>item.id===edge.id?{...item,choice:e.target.value}:item)})}/>
-    <Button color="error" aria-label={`Remove route ${edge.choice||index+1}`} disabled={routes.length===1} onClick={()=>onChange({...definition,edges:definition.edges.filter(item=>item.id!==edge.id)})}>Remove</Button>
+    <Button color="error" sx={{flexShrink:0,whiteSpace:'nowrap'}} aria-label={`Remove route ${edge.choice||index+1}`} disabled={routes.length===1} onClick={()=>onChange({...definition,edges:definition.edges.filter(item=>item.id!==edge.id)})}>Remove</Button>
    </Stack>
    <TextField select label="Go To" size="small" value={edge.to}
     SelectProps={{renderValue:value=>{
