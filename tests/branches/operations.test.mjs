@@ -28,6 +28,18 @@ function fixture(t,width=1){
  return {root,store,coordination,branches,project,chat,agent,other,execution,pass(){passed=true},summary:provider=>branchOperationalSummary(store.sqlite,branches.execution(execution.id),provider??(async()=>healthy))};
 }
 
+test('exact workflow visit evidence requires the owning execution',t=>{
+ const f=fixture(t);
+ f.branches.advance();
+ const step=f.branches.detail(f.execution.id).steps[0];
+ const evidence=f.branches.stepEvidence(f.execution.id,step.id);
+ assert.deepEqual(evidence.step,{
+  id:step.id,executionId:f.execution.id,stepId:step.stepId,pathId:step.pathId,invocation:step.invocation,state:step.state,
+ });
+ assert.equal(f.branches.stepEvidence('unrelated-execution',step.id),undefined);
+ f.pass();
+});
+
 test('Branch status requires an exact unfenced live Run; a Request progress update or payload text alone cannot prove execution',async t=>{
  const f=fixture(t);f.branches.advance();const request=f.branches.detail(f.execution.id).attempts[0].requestId;
  f.coordination.updateRequest({requestId:request,updateId:'progress',kind:'progress',actor:{kind:'agent',id:f.agent.id},payload:{text:'Working'}});

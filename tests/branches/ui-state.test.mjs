@@ -83,6 +83,13 @@ test('Run History URLs restore an OR selection and selected run alongside legacy
  assert.equal(branchRoutePath({...route,executionFilters:[]}),'/branches?branch=b&tab=executions&execution=run');
 });
 
+test('a copied Branches link retains the exact workflow visit across reload',()=>{
+ const route={branchId:'b',tab:'executions',executionId:'e',stepExecutionId:'visit-two'};
+ const path=branchRoutePath(route);
+ assert.deepEqual(parseBranchRoute(new URL(path,'https://example.test').search),route);
+ assert.equal(parseBranchRoute('?branch=b&step=visit-two').stepExecutionId,undefined);
+});
+
 test('explicit Workflow navigation survives reload with a retained execution selection',()=>{
  const route={branchId:'b',tab:'workflow',executionId:'e'};
  const path=branchRoutePath(route);assert.ok(path.includes('tab=workflow'));

@@ -194,6 +194,7 @@ export interface BranchExecutionDetailDto {
 }
 export interface BranchStepEvidenceDto {
   stepExecutionId: string;
+  step: Pick<BranchStepExecutionDto, 'id' | 'executionId' | 'stepId' | 'pathId' | 'invocation' | 'state'>;
   input: string;
   result?: BranchResult;
   attempts: BranchAttemptDto[];

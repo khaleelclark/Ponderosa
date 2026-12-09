@@ -10,6 +10,7 @@ export interface BranchRoute {
   branchId?: string;
   tab: BranchTab;
   executionId?: string;
+  stepExecutionId?: string;
   chatId?: string;
   creationKey?: string;
   attentionId?: string;
@@ -41,6 +42,7 @@ export function parseBranchRoute(search: string): BranchRoute {
     ...(tab === 'parameters' ? {settingsSection:'variables' as const} : tab === 'settings' && ['variables','execution-controls'].includes(query.get('section') ?? '') ? {settingsSection:query.get('section') as NonNullable<BranchRoute['settingsSection']>} : {}),
     ...(query.get('branch') ? { branchId: query.get('branch')! } : {}),
     ...(executionId ? { executionId } : {}),
+    ...(executionId && query.get('step') ? { stepExecutionId: query.get('step')! } : {}),
     ...(query.get('attention') ? { attentionId: query.get('attention')! } : {}),
     ...(query.get('createChat') ? { creationKey: query.get('createChat')! } : {}),
     ...(query.get('chat') ? { chatId: query.get('chat')! } : {}),
@@ -55,6 +57,7 @@ export function branchRoutePath(route: BranchRoute): string {
   if (route.branchId) query.set('branch', route.branchId);
   if (route.tab !== 'workflow' || route.executionId) query.set('tab', route.tab);
   if (route.executionId) query.set('execution', route.executionId);
+  if (route.executionId && route.stepExecutionId) query.set('step', route.stepExecutionId);
   if (route.attentionId) query.set('attention', route.attentionId);
   if (route.creationKey) query.set('createChat', route.creationKey);
   if (route.chatId) query.set('chat', route.chatId);
