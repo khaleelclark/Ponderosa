@@ -217,7 +217,8 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const linkedStepOpen=Boolean(linkedStepId&&summaryStepId===linkedStepId);
  const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId),enabled:Boolean(listedStep)||linkedStepOpen});
  const exactEvidence=stepEvidence.isError?undefined:stepEvidence.data;
- const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>Boolean(attempt.error))):undefined;
+ const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>
+  ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error))):undefined;
  const summaryStep=linkedStepOpen
   ? exactEvidence&&{...exactEvidence.step,input:exactEvidence.input,result:exactEvidence.result}
   : listedStep;
@@ -621,26 +622,28 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  {summaryStep&&<Paper component="aside" ref={tray} data-branch-step-tray id="branch-summary-step" tabIndex={-1} aria-label="Step details" variant="outlined"
   sx={{p:1.5,minWidth:0,alignSelf:'start',gridRow:1,[sideBySide]:{gridColumn:2,position:'sticky',top:0,maxHeight:'75dvh',overflowY:'auto',overscrollBehavior:'contain'}}}>
   <Stack spacing={1.5}>
+   {linkedStepOpen&&<Stack spacing={.5} sx={{overflowWrap:'anywhere'}}>
+    <Typography component="h2" variant="subtitle2">Why you’re here</Typography>
+    <Typography variant="body2" fontWeight={650}>{definition?.name??'Workflow'} · {visitLabel(summaryStep)}</Typography>
+    <Typography variant="body2">Executed workflow version {historicalVersion
+     ? new Date(historicalVersion.createdAt).toLocaleString()
+     : 'details unavailable'}</Typography>
+    {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
+    <Typography variant="body2">Review this visit’s evidence before deciding how to continue the workflow.</Typography>
+    {execution.versionId&&<Box component="details">
+     <Typography component="summary" variant="body2">Technical Details</Typography>
+     <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
+     <Typography variant="body2">Run ID {execution.id}</Typography>
+     <Typography variant="body2">Step visit ID {summaryStep.id}</Typography>
+    </Box>}
+   </Stack>}
    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere'}}>{visitLabel(summaryStep)}</Typography>
+    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere',minWidth:0}}>{visitLabel(summaryStep)}</Typography>
     <Button color="inherit" variant="text" size="small" startIcon={<ArrowBackIcon sx={{[sideBySide]:{display:'none'}}}/>} onClick={()=>setSummaryStepId('')}>
      <Box component="span" sx={{[sideBySide]:{display:'none'}}}>Back to Steps</Box>
      <Box component="span" sx={{display:'none',[sideBySide]:{display:'inline'}}}>Close</Box>
     </Button>
    </Stack>
-   {linkedStepOpen&&<Box>
-    <Typography component="h2" variant="subtitle2">Why you’re here</Typography>
-    <Typography variant="body2">{definition?.name??'Workflow'} · {visitLabel(summaryStep)}</Typography>
-    <Typography variant="body2">Executed workflow version {historicalVersion
-     ? new Date(historicalVersion.createdAt).toLocaleString()
-     : 'details unavailable'}</Typography>
-    {execution.versionId&&<Box component="details" sx={{overflowWrap:'anywhere'}}>
-     <Typography component="summary" variant="body2">Technical Details</Typography>
-     <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
-    </Box>}
-    {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
-    <Typography variant="body2">Review the step evidence below.</Typography>
-   </Box>}
    <Box><SemanticStatus {...stepStatus(summaryStep)}/></Box>
    {trayResultTarget&&<Button size="small" sx={{alignSelf:'start'}} onClick={()=>openResult(trayResultTarget)}>{trayResultTarget===mainResultTarget?'Back to Results':'View result'}</Button>}
    {stepEvidence.isPending&&<Typography variant="body2" role="status">Loading step evidence…</Typography>}

@@ -25,6 +25,7 @@ import {activeChatProductSql,activeAgentProductSql} from '@ponderosa/agents';
 import {sqliteCollectionGeneration,StaleCollectionCursorError,sqliteCollectionPage,applyCollectionPageHeaders,sendCollectionPageError,type CollectionQuery} from '../collection-page.js';
 import {parseTokenUsageRange} from '../token-usage.js';
 import {resolveBranchAttention} from '../branch-attention.js';
+import {resolveBranchDiagnostic} from '../branch-diagnostic.js';
 import {workspaceNotificationPage} from './notifications.js';
 
 export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
@@ -491,6 +492,10 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       attention:{items:attention.items,nextCursor:encode('attention',attention.nextCursor?{at:attention.nextCursor.createdAt,id:attention.nextCursor.id}:undefined)},
       branchNames:Object.fromEntries(names.map(row=>[row.id,row.name])),
     } satisfies BranchHomeDto;
+  });
+  app.get<{Params:{id:string}}>('/api/branches/diagnostics/:id', (request,reply)=>{
+    reply.header('cache-control','private, no-store');
+    return resolveBranchDiagnostic(context,request.params.id);
   });
   app.get<{Params:{id:string}}>('/api/branches/attention/:id', async (request,reply)=>{
     reply.header('cache-control','no-store');

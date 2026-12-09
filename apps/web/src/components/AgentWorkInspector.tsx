@@ -26,6 +26,7 @@ import { isChatNearBottom, scrollChatToBottom, ScrollToLatestButton } from "./ch
 import { useMutationNotification } from "./MutationNotifications";
 import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 import { RequestLifecycleCard } from "./RequestLifecycleCard";
+import { useWorkspaceReadOnly } from "./WorkspaceReadOnlyContext";
 
 export interface AgentWorkFocus {
   id: string;
@@ -146,7 +147,7 @@ function CopyRecordId({ id }: { id: string }): JSX.Element {
   </Tooltip>;
 }
 
-function TechnicalRecord({ projectId, conversationId, item, elementId, focused = false }: { projectId: string; conversationId?: string; item: AgentWorkItemDto; elementId?: string; focused?: boolean }): JSX.Element {
+function TechnicalRecord({ projectId, conversationId, item, elementId, focused = false, compact = false }: { projectId: string; conversationId?: string; item: AgentWorkItemDto; elementId?: string; focused?: boolean; compact?: boolean }): JSX.Element {
   return <Box
     id={elementId}
     tabIndex={focused ? -1 : undefined}
@@ -161,12 +162,12 @@ function TechnicalRecord({ projectId, conversationId, item, elementId, focused =
     {item.providerRecovery ? <Typography variant="caption" color="warning.main" sx={{ display: "block", mt: 0.5 }}>
       Retry eligible · next retry {new Date(item.providerRecovery.nextRetryAt).toLocaleString()} · {item.providerRecovery.deliveryFailures} failed attempt{item.providerRecovery.deliveryFailures === 1 ? "" : "s"}
     </Typography> : null}
-    <Stack direction="row" spacing={0.5} sx={{ mt: 0.5, alignItems: "center", minWidth: 0 }}>
+    {!compact&&<Stack direction="row" spacing={0.5} sx={{ mt: 0.5, alignItems: "center", minWidth: 0 }}>
       <Typography variant="caption" color="text.secondary" sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
         {new Date(item.createdAt).toLocaleString()} · ID {item.recordId}
       </Typography>
       <CopyRecordId id={item.recordId} />
-    </Stack>
+    </Stack>}
     <AgentWorkTechnicalDetails projectId={projectId} conversationId={conversationId} item={item} />
   </Box>;
 }
@@ -188,6 +189,7 @@ export function AgentWorkInspector({
   onClose(): void;
   backLabel?: string;
 }): JSX.Element {
+  const compactFocus = useWorkspaceReadOnly() && Boolean(focus?.id);
   const query = useQuery({
     queryKey: queryKeys.agentWork.list(
       projectId,
@@ -263,6 +265,18 @@ export function AgentWorkInspector({
   const executionItems = orderedItems.filter((item) => item.kind === "run" || item.kind === "activation");
   const technicalKinds = ["request", "join", "activation", "run", "decision"] as const;
 
+  const focusRecord = focusedItem ? <Box component="section" aria-label="Selected record">
+    {!compactFocus&&<Typography variant="overline" color="text.secondary">Why You’re Here</Typography>}
+    <TechnicalRecord
+      projectId={projectId}
+      conversationId={conversationId}
+      item={focusedItem}
+      elementId={`agent-work-focus-${focusedItem.id}`}
+      focused
+      compact={compactFocus}
+    />
+  </Box> : focus?.id ? <Alert severity="warning">The focused technical record is not available in this bounded evidence window.</Alert> : null;
+
   return <Stack sx={{ position: "relative", height: "100%", minHeight: 0, minWidth: 0, overflow: "hidden" }}>
       <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: { xs: "wrap", sm: "nowrap" }, flexShrink: 0, px: 2, py: 1.5, borderBottom: 1, borderColor: "divider" }}>
         <Tooltip title={backLabel}><IconButton aria-label={backLabel} onClick={onClose}><ArrowBackIcon /></IconButton></Tooltip>
@@ -297,6 +311,8 @@ export function AgentWorkInspector({
           Showing recent diagnostic evidence. Older records remain preserved and are omitted from this view.
         </Alert> : null}
         {query.data ? <Stack spacing={1.5} sx={{ width: "100%", maxWidth: 1100, mx: "auto" }}>
+          {compactFocus&&focusRecord}
+
           <Alert severity={stateCounts.attention ? "warning" : stateCounts.active ? "info" : "success"} icon={false} sx={{ py: 0.75 }}>
             <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
               <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -317,16 +333,9 @@ export function AgentWorkInspector({
             </Stack>
           </Alert>
 
-          {focusedItem ? <Box component="section" aria-labelledby="focused-technical-record">
-            <Typography id="focused-technical-record" variant="overline" color="text.secondary">Why You’re Here</Typography>
-            <TechnicalRecord
-              projectId={projectId}
-              conversationId={conversationId}
-              item={focusedItem}
-              elementId={`agent-work-focus-${focusedItem.id}`}
-              focused
-            />
-          </Box> : focus?.id ? <Alert severity="warning">The focused technical record is not available in this bounded evidence window.</Alert> : null}
+
+
+          {!compactFocus&&focusRecord}
 
           {query.data.chatChanges ? <Box component="section" aria-labelledby="chat-changes">
             <Typography id="chat-changes" variant="overline" color="text.secondary">Chat Changes</Typography>

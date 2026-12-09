@@ -1232,7 +1232,7 @@ onClose: () => setAgentWorkOpen(false)}} />
       {conversation.archivePending ? <Alert severity="warning" sx={{ m: 1 }}
         action={<Button color="inherit" onClick={() => setArchiveOpen(true)}>Resume archive</Button>}>
         Archive interrupted. Work is held until cleanup finishes.
-      </Alert> : auditOnly?<Alert severity="info" sx={{m:1}}>{conversation.archivedAt ? "Archived Chat · read-only. Restore it from Manage Chats to send messages." : "Temporary workflow Chat · messages and results"}</Alert>:<ChatComposerDock
+      </Alert> : auditOnly?<Alert severity="info" sx={{m:1}}>{conversation.archivedAt ? "Archived Chat · read-only. Restore it from Manage Chats to send messages." : "Read-only Chat history"}</Alert>:<ChatComposerDock
         visible={!agentWorkOpen && activeView === "main"}
       >
         {activeView === "main" && queuedMessageNotice ? (

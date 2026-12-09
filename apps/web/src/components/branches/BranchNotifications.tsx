@@ -6,7 +6,7 @@ import type {BranchAttentionDto,WorkspaceNotificationDto} from '@ponderosa/core'
 import {realApi,requestJson} from '../../api/real';
 import {ApiRequestError} from '../../api/types';
 import {isOpenAttention} from '../../attention';
-import {branchRoutePath,branchWorkspaceRoute,type BranchRoute} from '../../branchesRouting';
+import {branchAttentionRoute,branchRoutePath,branchWorkspaceRoute,type BranchRoute} from '../../branchesRouting';
 import {useNotifications} from '../../hooks/queries';
 import {notificationNavigationRoute} from '../../notificationNavigation';
 import {NotificationPanel,type NotificationReturnPosition} from '../NotificationPanel';
@@ -19,14 +19,6 @@ const InboxContext = createContext<{
  unseen:number;
 }>({openInbox(){},openNotification(){},unseen:0});
 export const useBranchNotifications = () => useContext(InboxContext);
-
-function attentionRoute(target:NonNullable<BranchAttentionDto['target']>,attentionId?:string):BranchRoute {
- if(target.kind==='workflow')return {branchId:target.branchId,tab:'workflow',attentionId};
- if(target.kind==='run')return {branchId:target.branchId,tab:'executions',executionId:target.executionId,attentionId};
- return {...branchWorkspaceRoute({id:target.chatId,...target},
-   target.kind==='work'?{kind:'agent',projectId:target.projectId,agentId:target.agentId,view:'technical',technicalFocusId:target.focusId}
-    :{kind:'conversation',projectId:target.projectId,conversationId:target.chatId,focusMessageId:target.focusMessageId}),attentionId};
-}
 
 const readAttention = (id:string,signal?:AbortSignal) => requestJson<BranchAttentionDto>(
  `/api/branches/attention/${encodeURIComponent(id)}`,{signal,cache:'no-store'},
@@ -106,7 +98,7 @@ export function BranchNotificationsProvider({route,navigate,children,onDestinati
    if(sourceRoute!==identity.current||inFlight.current!==item.id)return;
    if(result.target){
     client.setQueryData(['branch-attention',item.id],result);
-    go(attentionRoute(result.target,item.id),source);
+    go(branchAttentionRoute(result.target,item.id),source);
    }
    else {
     setFailure({message:unavailableMessage(result),fallback:result.fallback});
@@ -121,7 +113,7 @@ export function BranchNotificationsProvider({route,navigate,children,onDestinati
   }
  };
  const retry=()=>void query.refetch();
- const failureAction=failure?.retry?<Button onClick={failure.retry}>Try again</Button>:failure?.fallback?<Button onClick={()=>go(attentionRoute(failure.fallback!))}>{failure.fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined;
+ const failureAction=failure?.retry?<Button onClick={failure.retry}>Try again</Button>:failure?.fallback?<Button onClick={()=>go(branchAttentionRoute(failure.fallback!))}>{failure.fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined;
  const unseen=(query.data?.unacknowledgedActionCount??0)+(query.data?.unreadUpdateCount??0);
  return <InboxContext.Provider value={{openInbox,openNotification:(item,element)=>void activate(item,undefined,element),unseen}}>
   {children}
@@ -146,7 +138,7 @@ export function useBranchAttention(route:BranchRoute,navigate:BranchNavigate) {
  const query=useQuery({queryKey:['branch-attention',id],queryFn:({signal})=>readAttention(id!,signal),
   enabled:Boolean(id),retry:false,staleTime:5000,refetchInterval:id?5000:false});
  const target=query.data?.target;
- const next=target&&attentionRoute(target,id);
+ const next=target&&branchAttentionRoute(target,id);
  const nextPath=next&&branchRoutePath(next);
  const matches=Boolean(nextPath&&branchRoutePath({...route,executionFilters:undefined})===nextPath);
  useEffect(()=>{
@@ -171,7 +163,7 @@ export function BranchAttentionReason({attention,navigate}:{attention:ReturnType
  const label=state==='resolved'?'Resolved':state==='cancelled'?'Cancelled':state==='superseded'?'Superseded':undefined;
  const fallback=query.data?.fallback;
  return <Alert severity={query.isError||unavailable?'warning':'info'} sx={{mx:1,my:.5,flexShrink:0,maxHeight:'25dvh',overflowY:'auto'}}
-  action={query.isError?<Button onClick={()=>void query.refetch()}>Try again</Button>:unavailable&&fallback?<Button onClick={()=>navigate(attentionRoute(fallback))}>{fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined}>
+  action={query.isError?<Button onClick={()=>void query.refetch()}>Try again</Button>:unavailable&&fallback?<Button onClick={()=>navigate(branchAttentionRoute(fallback))}>{fallback.kind==='chat'?'Open Chat':'Open Workflow'}</Button>:undefined}>
   <Stack spacing={.25} sx={{overflowWrap:'anywhere'}}>
    <Typography ref={heading} tabIndex={-1} component="h2" variant="subtitle2">Why you’re here</Typography>
    {query.isError||unavailable?<Typography variant="body2">{unavailableMessage(unavailable?query.data:undefined)}</Typography>:<>
