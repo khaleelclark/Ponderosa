@@ -176,6 +176,29 @@ test('unknown provider result waits instead of duplicating the obligation',t=>{
  f.branches.advance();assert.equal(f.branches.execution(e.id).state,'waiting');
  f.reopen();f.branches.advance();assert.equal(f.branches.detail(e.id).attempts.length,1);
 });
+test('reconciliation links only the preceding sealed input from the same Run',async t=>{
+ const f=fixture(t),definition={...f.deployment.definition,entry:'script',edges:[{id:'receipt',from:'script',to:'agent',on:'success'}]};
+ const branch=f.branches.deploy({...f.deployment,definition,idempotencyKey:'recovery-evidence'});
+ const run=f.branches.accept(branch.id,'exact','original input');
+ await f.branches.unitSaver.drain();
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const lease=f.branches.claimScript('fixture');assert.ok(lease);
+ await f.branches.unitSaver.drain();
+ f.branches.settleScript(lease,{failed:false,output:'Saved fixture receipt REF-5901'});
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const detail=f.branches.detail(run.id),source=detail.steps.find(step=>step.stepId==='script'),target=detail.steps.find(step=>step.stepId==='agent');
+ const request=detail.attempts.find(attempt=>attempt.stepExecutionId===target.id).requestId;
+ f.coordination.updateRequest({requestId:request,updateId:'unknown-with-source',kind:'outcome_unknown',actor:{kind:'supervisor'}});
+ const evidence=f.branches.stepEvidence(run.id,target.id);
+ assert.equal(evidence.reconciliation.request.state,'outcome_unknown');
+ assert.equal(evidence.reconciliation.precedingResult.stepExecutionId,source.id);
+ assert.equal(f.branches.stepEvidence(run.id,source.id).sealedResult.result.output,'Saved fixture receipt REF-5901');
+ const unrelated=f.branches.accept(branch.id,'unrelated','different input');
+ assert.equal(f.branches.stepEvidence(unrelated.id,target.id),undefined);
+ f.store.sqlite.prepare('UPDATE branch_step_executions SET input_text=? WHERE id=?').run('unrelated contents',target.id);
+ assert.equal(f.branches.stepEvidence(run.id,target.id).reconciliation.precedingResult,undefined);
+ await f.branches.unitSaver.drain();
+});
 test('cancellation fences stale script completion; submitted script recovery never retries effects',t=>{
  const f=fixture(t),e=f.branches.accept(f.branch.id,'event','payload');f.branches.advance();complete(f,e.id);f.branches.advance();
  const lease=f.branches.claimScript('old');

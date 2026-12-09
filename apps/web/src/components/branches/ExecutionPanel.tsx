@@ -137,7 +137,7 @@ export interface ExecutionPanelViewState {
 }
 export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion,executedVersionPending=false}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;executedVersionPending?:boolean;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
- const historicalVersion=executedVersion?.id===execution.versionId&&executedVersion.branchId===execution.branchId
+ const historicalVersion=executedVersion&&executedVersion.id===execution.versionId&&executedVersion.branchId===execution.branchId
   ? executedVersion : undefined;
  const [definitionOpen,setDefinitionOpen]=useState(false);
  const definitionTitle=useId();

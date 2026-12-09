@@ -61,7 +61,10 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
    <Typography variant="body2">{reconciliation.lastConfirmed
     ? `Last confirmed action · ${reconciliation.lastConfirmed.action} · ${new Date(reconciliation.lastConfirmed.at).toLocaleString()}`
     : 'Last confirmed action unavailable'}</Typography>
-   <Typography variant="body2">External record unavailable in saved evidence. Verify the original destination before retrying.</Typography>
+   {reconciliation.precedingResult?<Box>
+    <Typography variant="body2">The saved result from {reconciliation.precedingResult.stepLabel} matches this visit’s input. Saved {new Date(reconciliation.precedingResult.sealedAt).toLocaleString()}. Review the result before retrying.</Typography>
+    <Button size="small" href={branchRoutePath({tab:'executions',executionId:evidence.step.executionId,stepExecutionId:reconciliation.precedingResult.stepExecutionId})}>Open preceding saved result</Button>
+   </Box>:<Typography variant="body2">External record unavailable in saved evidence. Verify the original destination before retrying.</Typography>}
    {reconciliation.childExecutionId&&<Button size="small" href={branchRoutePath({tab:'executions',executionId:reconciliation.childExecutionId})}>Open recorded child Run</Button>}
    {(reconciliation.request||reconciliation.notificationId)&&<Box component="details">
     <Typography component="summary" variant="body2">Recorded references</Typography>

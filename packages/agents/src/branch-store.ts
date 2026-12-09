@@ -2931,13 +2931,13 @@ export class BranchStore {
     },
       ...(step.result_json?{result:JSON.parse(step.result_json)}:{}),
       attempts:history,
-      ...(uncertain?{reconciliation:this.stepReconciliation(executionId,uncertain)}:{}),
+      ...(uncertain?{reconciliation:this.stepReconciliation(executionId,step,definition,uncertain)}:{}),
       ...(resource?{retiredResource:{templateRef:resource.template_ref,retiredAt,agentIds:this.rows(
         'SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id',stepExecutionId).map(member=>member.agent_id)}}:{}),
       ...(sealed?{sealedResult:{id:sealed.id,executionId,pathId:sealed.path_id,stepExecutionId,
         terminalAttemptId:sealed.terminal_attempt_id,result:JSON.parse(sealed.result_json),contentHash:sealed.content_hash,createdAt:sealed.created_at}}:{})};
   }
-  private stepReconciliation(executionId:string,attempt:import('@ponderosa/core').BranchAttemptDto):NonNullable<import('@ponderosa/core').BranchStepEvidenceDto['reconciliation']> {
+  private stepReconciliation(executionId:string,step:Row,definition:BranchDefinition,attempt:import('@ponderosa/core').BranchAttemptDto):NonNullable<import('@ponderosa/core').BranchStepEvidenceDto['reconciliation']> {
     const actions:Record<string,string>={
       step_prepared:'Step prepared', request_bound:'Agent request recorded', user_communication_verified:'Agent communication verified',
       script_leased:'Script lease recorded', script_authorized:'Script launch authorized', script_process_exit:'Script process exit recorded', action_prepared:'Notification prepared',
@@ -2952,7 +2952,27 @@ export class BranchStore {
       `process-exit:${id}:${attempt.fence}`,`process-exit:${id}:${attempt.fence-1}`);
     const notificationId=this.row("SELECT notification_id FROM branch_actions WHERE attempt_id=? AND state='delivered'",id)?.notification_id;
     const request=attempt.requestId?{id:attempt.requestId,state:this.row('SELECT state FROM coordination_requests WHERE id=?',attempt.requestId)?.state}:undefined;
+    const previous=this.row(`SELECT r.*, s.step_id, (
+        a.state='completed'
+        AND json_extract(seal.evidence_json,'$.stepExecutionId')=s.id
+        AND json_extract(seal.evidence_json,'$.terminalAttemptId')=a.id
+        AND json_extract(seal.evidence_json,'$.contentHash')=r.content_hash
+      ) AS verified FROM branch_checkpoints prepared
+      JOIN branch_sealed_results r ON r.execution_id=prepared.execution_id AND r.path_id=?
+      JOIN branch_step_executions s ON s.id=r.step_execution_id AND s.execution_id=r.execution_id AND s.path_id=r.path_id
+      LEFT JOIN branch_attempts a ON a.id=r.terminal_attempt_id AND a.step_execution_id=s.id
+      JOIN branch_checkpoints seal ON seal.execution_id=r.execution_id AND seal.transition_key='sealed:'||r.id
+      WHERE prepared.execution_id=? AND prepared.transition_key=? AND prepared.kind='step_prepared'
+        AND seal.kind='result_sealed' AND seal.id<prepared.id AND s.id<>?
+      ORDER BY seal.id DESC LIMIT 1`,step.path_id,executionId,`prepared:${step.id}`,step.id);
+    const result=previous?.verified&&createHash('sha256').update(previous.result_json).digest('hex')===previous.content_hash
+      ? JSON.parse(previous.result_json) as BranchResult : undefined;
+    const precedingResult=result?.failed===false&&result.output&&result.output===step.input_text
+      ? {stepExecutionId:previous!.step_execution_id,
+         stepLabel:definition.steps.find(node=>node.id===previous!.step_id)?.label||previous!.step_id,sealedAt:previous!.created_at}
+      : undefined;
     return {
+      precedingResult,
       lastConfirmed:confirmed&&actions[confirmed.kind]?{action:actions[confirmed.kind]!,at:confirmed.created_at}:undefined,
       request,notificationId,childExecutionId:attempt.childExecutionId,
     };

@@ -205,6 +205,7 @@ export interface BranchStepEvidenceDto {
     request?: { id:string; state?:string };
     notificationId?:string;
     childExecutionId?:string;
+    precedingResult?: { stepExecutionId:string; stepLabel:string; sealedAt:string };
   };
   retiredResource?: { templateRef:string; agentIds:string[]; retiredAt?:string };
 }
