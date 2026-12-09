@@ -46,6 +46,9 @@ function fixture(t,mode='async',loop=false,secret=false,exitHistory=false,chainH
 for(const mode of ['async','sync'])test(`noninitial ${mode} capture -> later progress -> historical selection -> fresh continuation`,async t=>{
  const f=fixture(t,mode),cp=await f.prefix();assert.ok(cp);const prefix=JSON.parse(f.store.sqlite.prepare('SELECT snapshot_json FROM branch_unit_snapshots WHERE id=?').get(cp.id).snapshot_json);
  await f.finish();const before=f.store.sqlite.prepare('SELECT COUNT(*) n FROM branch_unit_snapshots WHERE execution_id=?').get(f.source.id).n;
+ assert.ok(Number.isFinite(Date.parse(cp.capturedAt)));
+ const newer=f.branches.historicalCheckpoints(f.branch.id,f.source.id).find(item=>item.contents.stepVisits>cp.contents.stepVisits);
+ assert.ok(newer&&newer.contents.savedResults>=cp.contents.savedResults,'Historical list describes each saved cut independently');
  const next=f.branches.rewindHistorical(f.branch.id,f.source.id,cp.id,cp.contentHash,'selected');
  assert.equal(next.state,'queued');assert.notEqual(next.id,f.source.id);
  const lineage=f.store.sqlite.prepare("SELECT * FROM branch_unit_snapshots WHERE execution_id=? AND json_extract(snapshot_json,'$.schema')='ponderosa.branch.rewind-lineage.v1'").get(next.id);assert.ok(lineage);

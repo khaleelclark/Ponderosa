@@ -8,6 +8,27 @@ import {createClientId} from '../../clientId';
 import {historyActionAvailable,historyReviewMatches} from './branchHistoryReview';
 import {ConfirmDialog} from '../ConfirmationDialogs';
 
+const recoveryLimits={
+ retired_generation:'Retired Agent generation · evidence only',
+ uncertain_outcome:'An unresolved attempt or Agent request requires reconciliation',
+ agent_requests:'Saved Agent requests require fresh review',
+ managed_resources:'Managed resources require their own recovery review',
+ human_gates:'Human decisions limit automatic restoration',
+ unsupported_frontier:'No supported restore frontier was verified',
+} satisfies Record<NonNullable<BranchHistoricalCheckpointDto['recoveryLimit']>,string>;
+
+function checkpointTime(checkpoint:BranchHistoricalCheckpointDto):string {
+ if(checkpoint.capturedAt)return 'Captured '+new Date(checkpoint.capturedAt).toLocaleString();
+ if(checkpoint.lastActivityAt)return 'Capture time unavailable · last recorded activity '+new Date(checkpoint.lastActivityAt).toLocaleString();
+ return 'Capture time unavailable';
+}
+
+function checkpointContents({contents}:BranchHistoricalCheckpointDto):string {
+ const counts=[[contents.stepVisits,'step visit'],[contents.savedResults,'saved result'],[contents.requests,'Agent request'],
+  [contents.resources,'managed resource'],[contents.gates,'review gate']] as const;
+ return counts.filter(([count],index)=>index<3||count>0).map(([count,label])=>`${count} ${label}${count===1?'':'s'}`).join(' · ');
+}
+
 type Action='adopt'|'restore'|'rewind';
 type Review={kind:'request';value:BranchHostRequestReviewDto}|{kind:'graph';value:BranchHostGraphReviewDto};
 type Submission={action:Action;body:BranchHostRequestAdoption|BranchHostGraphRestoreInput|BranchHistoricalRewindInput};
@@ -63,14 +84,25 @@ export function BranchHistoryReview({branchId,executionId,enabled,onChanged}:{br
     {checkpoints.error&&<Alert severity="error" action={<Button onClick={()=>void checkpoints.refetch()}>Reload</Button>}>{checkpoints.error.message}</Alert>}
     {checkpoints.data&&!checkpoints.data.pages.some(page=>page.length)&&!checkpoints.error&&<Typography color="text.secondary">No saved checkpoints are available for this run.</Typography>}
     {Boolean(checkpoints.data?.pages.some(page=>page.length))&&<>
-    <TextField select label="Saved Checkpoint" value={checkpoint?.id??''} disabled={locked||loadReview.isPending} onChange={event=>{reset();setCheckpoint(checkpoints.data?.pages.flat().find(item=>item.id===Number(event.target.value)));}}>
-     {checkpoints.data?.pages.flat().map(item=><MenuItem key={item.id} value={item.id}>{`Checkpoint ${item.id}`} · {item.eligibility.replaceAll('_',' ')}{item.restoreSupported?'':' · Limited Restore'}</MenuItem>)}
+    <TextField select label="Saved Checkpoint" value={checkpoint?.id??''}
+     SelectProps={{renderValue:()=>checkpoint?`Checkpoint ${checkpoint.id} · ${checkpointTime(checkpoint)}`:''}}
+     sx={{'& .MuiSelect-select':{whiteSpace:'normal',overflowWrap:'anywhere'}}} disabled={locked||loadReview.isPending} onChange={event=>{reset();setCheckpoint(checkpoints.data?.pages.flat().find(item=>item.id===Number(event.target.value)));}}>
+     {checkpoints.data?.pages.flat().map(item=><MenuItem key={item.id} value={item.id} sx={{whiteSpace:'normal',overflowWrap:'anywhere'}}>
+      <Stack sx={{minWidth:0}}>
+       <Typography variant="body2" fontWeight={600}>{checkpointTime(item)}</Typography>
+       <Typography variant="body2">Checkpoint {item.id} · {checkpointContents(item)}</Typography>
+       <Typography variant="caption" color="text.secondary">{item.restoreSupported?'Supported restore frontier':item.recoveryLimit?recoveryLimits[item.recoveryLimit]:'Restore unavailable'}</Typography>
+      </Stack>
+     </MenuItem>)}
     </TextField>
+    {checkpoint&&<Typography variant="body2" color="text.secondary">{checkpointContents(checkpoint)}</Typography>}
     {checkpoints.hasNextPage&&<Button disabled={checkpoints.isFetchingNextPage||locked} onClick={()=>void checkpoints.fetchNextPage()}>Older Checkpoints</Button>}
     <TextField select label="Action" value={action} disabled={locked||loadReview.isPending} onChange={event=>{reset();setAction(event.target.value as Action);}}>
      <MenuItem value="adopt">Start Reviewed Request</MenuItem><MenuItem value="restore" disabled={!historyActionAvailable('restore',checkpoint)}>Restore Request Graph</MenuItem><MenuItem value="rewind" disabled={!historyActionAvailable('rewind',checkpoint)}>Rewind Run With Request Graph</MenuItem>
     </TextField>
-    {checkpoint&&!checkpoint.restoreSupported&&<Alert severity="info">Checkpoint restore/rewind unavailable · individual Request review available</Alert>}
+    {checkpoint&&!checkpoint.restoreSupported&&<Alert severity="info">
+     {checkpoint.recoveryLimit?recoveryLimits[checkpoint.recoveryLimit]:'Restore unavailable'}. Individual Request review is available when the checkpoint contains the Request.
+    </Alert>}
     {action==='adopt'&&<TextField label="Source Request ID" value={requestId} disabled={locked||loadReview.isPending} onChange={event=>{reset();setRequestId(event.target.value);}}/>}
     <Button disabled={!enabled||!available||locked||loadReview.isPending||!checkpoint||action==='adopt'&&!requestId.trim()} onClick={()=>{clearReview();submit.reset();loadReview.mutate();}}>Review Current Scope</Button>
     </>}

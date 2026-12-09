@@ -73,7 +73,7 @@ export function sealIssuedResourceCapture(db:Database.Database,executionId:strin
  if(resourceCaptureFrontierHash(selected)!==journal.source.intent.frontierSha256||payloadHash(host)!==journal.source.intent.hostCutSha256)throw Error('Issued frontier changed during private-byte capture');
  if(!journal.snapshot.issuedContinuation||!host||stableJson(encodeIssuedResourceContinuation(db,executionId,selected,host,false,retry?.generationRetry))!==stableJson(journal.snapshot.issuedContinuation))throw Error('Issued executable continuation/audit changed during private-byte capture');
  const snapshot={...journal.snapshot,issuedResourceCustody:receipt},snapshotHash=payloadHash(snapshot);
- const result=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(executionId,stableJson(snapshot),snapshotHash);
+ const result=db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash,captured_at) VALUES(?,?,?,?)').run(executionId,stableJson(snapshot),snapshotHash,new Date().toISOString());
  db.prepare('UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?').run(stableJson({...journal,state:'retained',receipt,checkpointId:Number(result.lastInsertRowid),checkpointHash:snapshotHash}),executionId,key(commandKey));
 }
 

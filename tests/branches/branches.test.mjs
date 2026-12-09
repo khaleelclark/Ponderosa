@@ -53,7 +53,9 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  db.prepare(`WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<15000)
    INSERT INTO branch_checkpoints(execution_id,transition_key,kind,evidence_json,created_at,audit_published)
    SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
- db.exec("DROP INDEX branch_checkpoints_pending_audit; DELETE FROM _schema_version WHERE name='0052_pending_checkpoint_audit.sql'");
+ db.exec(`ALTER TABLE branch_unit_snapshots DROP COLUMN captured_at;
+  DROP INDEX branch_checkpoints_pending_audit;
+  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql')`);
  f.reopen();
  const migrated=f.store.sqlite;
  const plan=migrated.prepare(`EXPLAIN QUERY PLAN SELECT c.*,e.branch_id,b.chat_id FROM branch_checkpoints c
