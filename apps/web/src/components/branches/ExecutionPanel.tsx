@@ -12,7 +12,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import {notificationPreviewText} from '@ponderosa/core';
 import {copyText} from '../../clipboard';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
-import type {BranchDefinition,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
+import type {BranchDefinition,BranchVersionDto,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
 type ReviewIntervention=Omit<BranchIntervention,'action'>&{action:BranchIntervention['action']|'resolve_guidance';injectionId?:string};
 import {requestJson} from '../../api/real';
 import {productApiPath} from '../../api/productScope';
@@ -135,8 +135,10 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId}:{linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,executedVersion}:{executedVersion?:BranchVersionDto;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
+ const historicalVersion=executedVersion?.id===execution.versionId&&executedVersion.branchId===execution.branchId
+  ? executedVersion : undefined;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
  const [retainedDecisionForms,setRetainedDecisionForms]=useState(()=>new Map<string,DecisionPrompt>());
@@ -629,7 +631,13 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    {linkedStepOpen&&<Box>
     <Typography component="h2" variant="subtitle2">Why you’re here</Typography>
     <Typography variant="body2">{definition?.name??'Workflow'} · {visitLabel(summaryStep)}</Typography>
-    <Typography variant="body2">Run revision {execution.revision}</Typography>
+    <Typography variant="body2">Executed workflow version {historicalVersion
+     ? new Date(historicalVersion.createdAt).toLocaleString()
+     : 'details unavailable'}</Typography>
+    {execution.versionId&&<Box component="details" sx={{overflowWrap:'anywhere'}}>
+     <Typography component="summary" variant="body2">Technical Details</Typography>
+     <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
+    </Box>}
     {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
     <Typography variant="body2">Review the step evidence below.</Typography>
    </Box>}
