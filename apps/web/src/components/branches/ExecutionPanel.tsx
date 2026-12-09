@@ -12,7 +12,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import {notificationPreviewText} from '@ponderosa/core';
 import {copyText} from '../../clipboard';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
-import type {BranchDefinition,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
+import type {BranchDefinition,BranchVersionDto,BranchExecutionDetailDto,BranchExecutionDto,BranchGateDto,BranchGateResolution,BranchIntervention,BranchStepEvidenceDto,BranchMapItemDto,BranchOperationalSummaryDto,BranchExecutionActionsDto,BranchStepExecutionDto,BranchWaitDto} from '@ponderosa/core';
 type ReviewIntervention=Omit<BranchIntervention,'action'>&{action:BranchIntervention['action']|'resolve_guidance';injectionId?:string};
 import {requestJson} from '../../api/real';
 import {productApiPath} from '../../api/productScope';
@@ -135,8 +135,10 @@ export interface ExecutionPanelViewState {
  inspectedStep?:BranchStepExecutionDto;
  summaryStepId?:string;
 }
-export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate}:{detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
+export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,evidenceControls,runLinks,onRerun,rerunDisabled,onMoreResults,loadingMoreResults,authorityFresh=true,attentionGate,linkedStepId,fromRadarResearch=false,executedVersion}:{fromRadarResearch?:boolean;executedVersion?:BranchVersionDto;linkedStepId?:string;detail:BranchExecutionDetailDto;definition?:BranchDefinition;authorityFresh?:boolean;attentionGate?:{id:string;revision:number};viewStates:Map<string,ExecutionPanelViewState>;onBudgetSettings?(branchId?:string):void;evidenceControls?:ReactNode;runLinks?:ReactNode;onRerun?(execution:BranchExecutionDto,input:string):void;rerunDisabled?:boolean;onMoreResults?():void;loadingMoreResults?:boolean}):JSX.Element{
  const client=useQueryClient(),execution=detail.execution;
+ const historicalVersion=executedVersion?.id===execution.versionId&&executedVersion.branchId===execution.branchId
+  ? executedVersion : undefined;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
  const [retainedDecisionForms,setRetainedDecisionForms]=useState(()=>new Map<string,DecisionPrompt>());
@@ -151,7 +153,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const [selected,setSelected]=useState(savedView?.selected??firstFailed?.stepId??'');
  const [actionsAnchor,setActionsAnchor]=useState<HTMLElement|null>(null);
  const [showFullInput,setShowFullInput]=useState(false);
- const [summaryStepId,setSummaryStepId]=useState(savedView?.summaryStepId??'');
+ const [summaryStepId,setSummaryStepId]=useState(linkedStepId??savedView?.summaryStepId??'');
  const panel=useRef<HTMLDivElement>(null),tray=useRef<HTMLElement>(null);
  const stepOpener=useRef<HTMLElement>(),stepScroll=useRef<{element:HTMLElement;top:number}>();
  const [stepDestination,setStepDestination]=useState<string>();
@@ -211,8 +213,15 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    void client.invalidateQueries({queryKey:['branch-execution-operations',execution.id],exact:true});
  },[client,ongoing,execution.id,execution.revision,operations.data?.revision]);
  const bundle=useQuery({queryKey:['branch-result-bundle',bundleMatch?.[1],bundleMatch?.[2]],queryFn:()=>requestJson<{content:string;contentHash:string}>(`/api/branch-executions/${bundleMatch![1]}/result-bundles/${bundleMatch![2]}`),enabled:Boolean(bundleMatch)});
- const summaryStep=detail.steps.find(step=>step.id===summaryStepId)??(inspectedStep?.id===summaryStepId?inspectedStep:undefined);
- const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId),enabled:Boolean(summaryStep)});
+ const listedStep=detail.steps.find(step=>step.id===summaryStepId)??(inspectedStep?.id===summaryStepId?inspectedStep:undefined);
+ const linkedStepOpen=Boolean(linkedStepId&&summaryStepId===linkedStepId);
+ const stepEvidence=useQuery({...stepEvidenceQuery(execution,summaryStepId,linkedStepOpen&&fromRadarResearch),enabled:Boolean(listedStep)||linkedStepOpen});
+ const exactEvidence=stepEvidence.isError?undefined:stepEvidence.data;
+ const linkedStepReason=linkedStepOpen?attemptReason(exactEvidence?.attempts.findLast(attempt=>
+  ['failed','blocked','outcome_unknown'].includes(attempt.state)||Boolean(attempt.error)))?.trim().split('\n',1)[0]?.slice(0,280):undefined;
+ const summaryStep=linkedStepOpen
+  ? exactEvidence&&{...exactEvidence.step,input:exactEvidence.input,result:exactEvidence.result}
+  : listedStep;
  const itemEvidence=useQuery({queryKey:['branch-map-item-evidence',execution.id,itemEvidenceId],queryFn:()=>requestJson<BranchMapItemDto>(`/api/branch-executions/${execution.id}/map-items/${encodeURIComponent(itemEvidenceId)}/evidence`),enabled:Boolean(itemEvidenceId)});
  const searchTooLong=itemSearch.trim().length>100;
  const searchedItems=useInfiniteQuery({queryKey:['branch-map-item-search',execution.id,itemSearch.trim()],initialPageParam:0,queryFn:({pageParam})=>requestJson<{items:BranchMapItemDto[];more:boolean}>(`/api/branch-executions/${execution.id}/map-items/search?q=${encodeURIComponent(itemSearch.trim())}&offset=${pageParam}`),getNextPageParam:(last,pages)=>last.more?pages.length*100:undefined,enabled:technicalOpen&&itemSearch.trim().length>0&&!searchTooLong});
@@ -604,11 +613,34 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    {intervention.action!=='skip'&&<TextField disabled={interventionLocked} label="Reason For This Decision" multiline minRows={2} value={reason} onChange={e=>{if(interventionLocked)return;setReason(e.target.value);setCommandKey(createClientId())}}/>}
   </Stack></ConfirmDialog>}
  </Stack>
+ {linkedStepOpen&&!summaryStep&&<Box sx={{p:1.5}} aria-live="polite">
+  {stepEvidence.isPending?<Typography role="status">Loading the linked step…</Typography>
+   :stepEvidence.error instanceof ApiRequestError&&[401,403,404,410].includes(stepEvidence.error.status)
+    ?<Alert severity="warning">This step is unavailable. It may have been removed or access may have changed.</Alert>
+    :<Alert severity="warning" action={<Button onClick={()=>void stepEvidence.refetch()}>Try again</Button>}>The linked step could not be loaded.</Alert>}
+ </Box>}
  {summaryStep&&<Paper component="aside" ref={tray} data-branch-step-tray id="branch-summary-step" tabIndex={-1} aria-label="Step details" variant="outlined"
   sx={{p:1.5,minWidth:0,alignSelf:'start',gridRow:1,[sideBySide]:{gridColumn:2,position:'sticky',top:0,maxHeight:'75dvh',overflowY:'auto',overscrollBehavior:'contain'}}}>
   <Stack spacing={1.5}>
+   {linkedStepOpen&&<Stack spacing={.5} sx={{overflowWrap:'anywhere'}}>
+    <Typography component="h2" variant="subtitle2">Why you’re here</Typography>
+    <Typography variant="body2" fontWeight={650}>{definition?.name??'Workflow'} · {visitLabel(summaryStep)}</Typography>
+    <Typography variant="body2">Executed workflow version {historicalVersion
+     ? new Date(historicalVersion.createdAt).toLocaleString()
+     : 'details unavailable'}</Typography>
+    {linkedStepReason&&<Typography variant="body2">{linkedStepReason}</Typography>}
+    <Typography variant="body2">Review this visit’s evidence before deciding how to continue the workflow.</Typography>
+    {exactEvidence?.radarResearchReturnUrl&&<Button component="a" href={exactEvidence.radarResearchReturnUrl}
+     referrerPolicy="no-referrer" size="small" sx={{alignSelf:'start'}}>Back to Job Radar</Button>}
+    {execution.versionId&&<Box component="details">
+     <Typography component="summary" variant="body2">Technical Details</Typography>
+     <Typography variant="body2">Workflow version ID {execution.versionId}</Typography>
+     <Typography variant="body2">Run ID {execution.id}</Typography>
+     <Typography variant="body2">Step visit ID {summaryStep.id}</Typography>
+    </Box>}
+   </Stack>}
    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere'}}>{visitLabel(summaryStep)}</Typography>
+    <Typography variant="subtitle1" fontWeight={650} sx={{overflowWrap:'anywhere',minWidth:0}}>{visitLabel(summaryStep)}</Typography>
     <Button color="inherit" variant="text" size="small" startIcon={<ArrowBackIcon sx={{[sideBySide]:{display:'none'}}}/>} onClick={()=>setSummaryStepId('')}>
      <Box component="span" sx={{[sideBySide]:{display:'none'}}}>Back to Steps</Box>
      <Box component="span" sx={{display:'none',[sideBySide]:{display:'inline'}}}>Close</Box>
@@ -634,10 +666,10 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  </Box>;
 }
 
-function stepEvidenceQuery(execution:BranchExecutionDto,id:string){
+function stepEvidenceQuery(execution:BranchExecutionDto,id:string,fromRadarResearch=false){
  return {
-  queryKey:['branch-step-evidence',execution.id,id,execution.revision],
-  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${id}/evidence`),
+  queryKey:['branch-step-evidence',execution.id,id,execution.revision,fromRadarResearch],
+  queryFn:()=>requestJson<BranchStepEvidenceDto>(`/api/branch-executions/${execution.id}/steps/${encodeURIComponent(id)}/evidence${fromRadarResearch?'?source=job-radar-research':''}`),
  };
 }
 

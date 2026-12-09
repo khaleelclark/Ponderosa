@@ -46,17 +46,19 @@ export function branchAttentionRun(store:Pick<AgentStore,'sqlite'>, notice: Work
   };
 }
 
+export function branchAttentionChat(store: AgentStore, chatId: string | undefined) {
+  const chat = chatId && activeChatResourceOwner(store, 'chat', chatId);
+  return chat && chat.branchId && chatId && store.getChatContext(chatId) ? {
+    branchId:chat.branchId, projectId:chat.projectId, chatId,
+    ...(chat.executionId ? {executionId:chat.executionId} : {}),
+  } : undefined;
+}
+
 /** A notice is a locator. Canonical record ownership, not its saved route, grants the destination. */
 export function resolveBranchAttention(stores: AttentionStores, notice: WorkspaceNotificationDto): BranchAttentionDto {
   const {store, workspace, coordination} = stores;
   const unavailable: BranchAttentionDto = {state:'unavailable'};
-  const chatTarget = (chatId: string | undefined) => {
-    const chat = chatId && activeChatResourceOwner(store, 'chat', chatId);
-    return chat && chat.branchId && chatId && store.getChatContext(chatId) ? {
-      branchId:chat.branchId, projectId:chat.projectId, chatId,
-      ...(chat.executionId ? {executionId:chat.executionId} : {}),
-    } : undefined;
-  };
+  const chatTarget = (chatId: string | undefined) => branchAttentionChat(store,chatId);
   const allowedNotice = notificationInProduct(store, notice, 'branches');
   const notifiedAgentId=notice.agentId ?? (notice.action?.kind==='open_agent'?notice.action.targetId:undefined);
   const fallbackChat=chatTarget(notice.conversationId ?? (notice.action?.kind==='open_conversation'?notice.action.targetId:undefined))

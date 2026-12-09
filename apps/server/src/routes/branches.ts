@@ -25,6 +25,8 @@ import {activeChatProductSql,activeAgentProductSql} from '@ponderosa/agents';
 import {sqliteCollectionGeneration,StaleCollectionCursorError,sqliteCollectionPage,applyCollectionPageHeaders,sendCollectionPageError,type CollectionQuery} from '../collection-page.js';
 import {parseTokenUsageRange} from '../token-usage.js';
 import {resolveBranchAttention} from '../branch-attention.js';
+import {jobRadarOperatorOrigin} from '../job-radar-service.js';
+import {resolveBranchDiagnostic} from '../branch-diagnostic.js';
 import {workspaceNotificationPage} from './notifications.js';
 
 export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
@@ -492,6 +494,10 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       branchNames:Object.fromEntries(names.map(row=>[row.id,row.name])),
     } satisfies BranchHomeDto;
   });
+  app.get<{Params:{id:string}}>('/api/branches/diagnostics/:id', (request,reply)=>{
+    reply.header('cache-control','private, no-store');
+    return resolveBranchDiagnostic(context,request.params.id);
+  });
   app.get<{Params:{id:string}}>('/api/branches/attention/:id', async (request,reply)=>{
     reply.header('cache-control','no-store');
     const notice=context.workspace.getNotification(request.params.id);
@@ -851,8 +857,19 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     try{const result = branches.detail(request.params.id,request.query.cursor);
     return result ? previewBranchExecutionDetail(result) : reply.code(404).send({ error: 'Branch execution not found' });}catch(error){return reply.code(400).send({error:error instanceof Error?error.message:'Invalid history cursor'})}
   });
-  app.get<{ Params: { id: string; stepExecutionId: string } }>('/api/branch-executions/:id/steps/:stepExecutionId/evidence', async (request, reply) =>
-    branches.stepEvidence(request.params.id,request.params.stepExecutionId) ?? reply.code(404).send({error:'Step evidence not found in this execution'}));
+  app.get<{ Params: { id: string; stepExecutionId: string }; Querystring: { source?: string } }>('/api/branch-executions/:id/steps/:stepExecutionId/evidence', async (request, reply) => {
+    const {id,stepExecutionId}=request.params;
+    const evidence=branches.stepEvidence(id,stepExecutionId);
+    if(!evidence)return reply.code(404).send({error:'Step evidence not found in this execution'});
+    const origin=request.query.source==='job-radar-research'&&jobRadarOperatorOrigin();
+    if(origin&&store.sqlite.prepare(
+      'SELECT 1 FROM branch_executions e JOIN branches b ON b.id=e.branch_id AND b.deleting=0 WHERE e.id=?'
+    ).get(id)){
+      reply.header('cache-control','private, no-store');
+      return {...evidence,radarResearchReturnUrl:new URL('/#research',origin).href};
+    }
+    return evidence;
+  });
   app.get<{ Params: { id: string }; Querystring: { q?: string; offset?: string } }>('/api/branch-executions/:id/map-items/search', async (request, reply) => {
     try { const found=branches.searchMapItems(request.params.id,request.query.q??'',request.query.offset===undefined?0:Number(request.query.offset));return found?{...found,items:found.items.map(item=>({...item,input:Array.from(item.input).slice(0,128).join('')+(Array.from(item.input).length>128?'…':''),...(item.result?.output?{result:{...item.result,output:Array.from(item.result.output).slice(0,128).join('')+(Array.from(item.result.output).length>128?'…':'')}}:{})}))}:reply.code(404).send({error:'Execution not found'}); }
     catch(error){return reply.code(400).send({error:(error as Error).message})}

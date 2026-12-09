@@ -2897,7 +2897,9 @@ export class BranchStore {
     const attempts=this.rows('SELECT * FROM branch_attempts WHERE step_execution_id=? ORDER BY number',stepExecutionId);
     const sealed=this.row('SELECT * FROM branch_sealed_results WHERE step_execution_id=? AND execution_id=?',stepExecutionId,executionId);
     const execution=this.execution(executionId)!,definition=this.definition(execution);
-    return {stepExecutionId,input:step.input_text,
+    return {stepExecutionId,input:step.input_text,step:{
+      id:step.id,executionId:step.execution_id,stepId:step.step_id,pathId:step.path_id,invocation:step.invocation,state:step.state,
+    },
       ...(step.result_json?{result:JSON.parse(step.result_json)}:{}),
       attempts:attempts.map(attempt=>this.attemptDto(execution,definition,attempt)),
       ...(sealed?{sealedResult:{id:sealed.id,executionId,pathId:sealed.path_id,stepExecutionId,

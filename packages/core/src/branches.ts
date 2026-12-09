@@ -193,7 +193,9 @@ export interface BranchExecutionDetailDto {
   nextCursor?: string;
 }
 export interface BranchStepEvidenceDto {
+  radarResearchReturnUrl?: string;
   stepExecutionId: string;
+  step: Pick<BranchStepExecutionDto, 'id' | 'executionId' | 'stepId' | 'pathId' | 'invocation' | 'state'>;
   input: string;
   result?: BranchResult;
   attempts: BranchAttemptDto[];
@@ -575,3 +577,18 @@ export interface BranchAttentionDto {
     | {kind:'run';branchId:string;executionId:string;gateId?:string;gateRevision?:number;stepExecutionId?:string}
     | {kind:'workflow';branchId:string};
 }
+
+export type BranchDiagnosticDto = {
+  state: 'unavailable';
+} | {
+  state: 'available';
+  source: 'Job Radar';
+  agentName: string;
+  blocker: string;
+  packetRevision: number;
+  approvalRecorded: boolean;
+  submissionState: 'not_dispatched' | 'blocked' | 'uncertain';
+  returnUrl?: string;
+  target?: Extract<NonNullable<BranchAttentionDto['target']>, {kind:'work'|'chat'}>;
+  record?: {kind:'run'|'delivery'|'message'|'request';id:string};
+};

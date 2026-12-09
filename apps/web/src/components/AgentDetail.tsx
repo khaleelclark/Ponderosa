@@ -1050,7 +1050,7 @@ export function AgentDetail({
 
       {tab!=="chat"&&<ImportedCommunications key={detail.agent.id} agentId={detail.agent.id}/>}
 
-      {auditOnly?<Alert severity="info" sx={{m:1}}>Workflow Agent · control work from its execution view</Alert>:<AgentDetailComposer
+      {auditOnly?<Alert severity="info" sx={{m:1}}>Read-only Agent history</Alert>:<AgentDetailComposer
         visible={tab === "chat"}
         queuedMessageNotice={queuedMessageNotice}
         queuedRead={workspaceRead(`agent:${agentId}`,"Queued Messages",queuedMessagesQuery)}

@@ -22,3 +22,11 @@ For POST, validate the operator and exact artifact access using the existing nat
 | Unknown or unavailable | 404, 403 or 503 | No approval evidence |
 
 Use the existing durable approval ID and timestamp in the receipt. Ponderosa retains the verified settlement in its existing Decision journal, closes related open notices when it reconciles that Decision, and reuses the existing decision-response wake key for an approved receipt. A superseded record without a receipt produces no wake. The scoped Branch pin and the Job Radar owner endpoint are both needed for live acceptance. The repository fixture exercises the endpoint contract against a disposable SQLite owner and does not modify Job Radar.
+
+## Read-only links from Job Radar
+
+Set `PONDEROSA_JOB_RADAR_OPERATOR_ORIGIN` to the HTTPS origin where the operator opens Job Radar. Branches uses it to return to the existing application. Keep the private approval origin and token configured for the server-to-server lookup.
+
+Job Radar issues `/branches?diagnostic=<opaque attempt reference>` for a blocked submission with evidence. Branches resolves the reference over an authenticated GET to `/internal/branches/diagnostic?attemptId=…`. The private response binds the attempt, packet revision, blocker and saved Run or delivery to the exact Job Radar Branch, Project, Chat and Agent. If the saved Run no longer resolves, Branches can open the saved delivery after verifying it belongs to the same Chat and Agent. The reference becomes unavailable when Radar retires the attempt or when the Branches owner is no longer accessible. The operator URL carries only the reference.
+
+Job Radar Research links mark the exact workflow visit with `source=job-radar-research`. When Branches can read that visit, its return link uses the configured operator origin and the fixed `/#research` route.

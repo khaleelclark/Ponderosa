@@ -83,6 +83,23 @@ test('Run History URLs restore an OR selection and selected run alongside legacy
  assert.equal(branchRoutePath({...route,executionFilters:[]}),'/branches?branch=b&tab=executions&execution=run');
 });
 
+test('a copied Branches link retains the exact workflow visit across reload',()=>{
+ const route={branchId:'b',tab:'executions',executionId:'e',stepExecutionId:'visit-two'};
+ const path=branchRoutePath(route);
+ assert.deepEqual(parseBranchRoute(new URL(path,'https://example.test').search),route);
+ assert.equal(parseBranchRoute('?branch=b&step=visit-two').stepExecutionId,undefined);
+ const tagged=branchRoutePath({...route,fromRadarResearch:true});
+ assert.equal(parseBranchRoute(new URL(tagged,'https://example.test').search).fromRadarResearch,true);
+ assert.equal(parseBranchRoute('?execution=e&step=visit-two&source=https://untrusted.test').fromRadarResearch,undefined);
+ assert.equal(parseBranchRoute('?execution=e&source=job-radar-research').fromRadarResearch,undefined);
+});
+
+test('a Radar link keeps only its opaque reference across copy and reload',()=>{
+ const route=parseBranchRoute('?diagnostic=attempt%3Aidentity&branch=foreign&execution=unrelated&workspace=%2Fprojects%2Fforeign');
+ assert.deepEqual(route,{tab:'workflow',diagnosticId:'attempt:identity'});
+ assert.equal(branchRoutePath(route),'/branches?diagnostic=attempt%3Aidentity');
+});
+
 test('explicit Workflow navigation survives reload with a retained execution selection',()=>{
  const route={branchId:'b',tab:'workflow',executionId:'e'};
  const path=branchRoutePath(route);assert.ok(path.includes('tab=workflow'));
@@ -682,12 +699,12 @@ test('declined navigation retains a completed receipt and an actionable exact re
  try{const f=await creationActionFixture();f.scope.onCreated=()=>false;await f.scope.create();assert.equal(JSON.parse(storage.value)[0].chat.id,'created');assert.match(f.errors.at(-1),/Retry to open the same Chat/);}finally{globalThis.window=original;}
 });
 
-test('a stale Branch panel cannot start creation for a new selection or temporary inspection',async()=>{
+test('a stale Branch panel cannot start creation for a new selection or read-only inspection',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchChats.tsx',import.meta.url),'utf8');
  const allowed=source.split('\n').find(line=>line.trim().startsWith('const creationAllowed=')),start=source.split('\n').find(line=>line.trim().startsWith('const startChat='));assert.ok(allowed&&start);
- for(const standalone of [false,true])for(const route of [{branchId:'other',tab:'chats'},{branchId:'owner',tab:'workflow'},{branchId:'owner',tab:'chats',global:'providers'},{branchId:'owner',tab:'chats',executionId:'temporary'},{branchId:'owner',tab:'chats'}]){
-  const writes=[],scope={standalone,branchRoute:route,branchId:'owner',executionId:route.executionId,creationKey:undefined,pendingAttempt:undefined,starting:{current:false},createClientId:()=> 'intent',onNavigate:next=>{writes.push(next);return true}};
-  vm.runInNewContext(ts.transpileModule(allowed+'\n'+start.replace('const startChat=','globalThis.startChat='),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);scope.startChat();scope.startChat();assert.equal(writes.length,!standalone&&route.branchId==='owner'&&route.tab==='chats'&&!route.global&&!route.executionId?1:0);
+ for(const standalone of [false,true])for(const diagnostic of [false,true])for(const route of [{branchId:'other',tab:'chats'},{branchId:'owner',tab:'workflow'},{branchId:'owner',tab:'chats',global:'providers'},{branchId:'owner',tab:'chats',executionId:'temporary'},{branchId:'owner',tab:'chats'}]){
+  const writes=[],scope={standalone,diagnostic,branchRoute:route,branchId:'owner',executionId:route.executionId,creationKey:undefined,pendingAttempt:undefined,starting:{current:false},createClientId:()=> 'intent',onNavigate:next=>{writes.push(next);return true}};
+  vm.runInNewContext(ts.transpileModule(allowed+'\n'+start.replace('const startChat=','globalThis.startChat='),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);scope.startChat();scope.startChat();assert.equal(writes.length,!standalone&&!diagnostic&&route.branchId==='owner'&&route.tab==='chats'&&!route.global&&!route.executionId?1:0);
  }
 });
 
@@ -752,9 +769,9 @@ test('BR010 picker uses current owner/execution and keeps the chooser open when 
 
 test('BR010 records only accepted canonical Chat selections, never polling or failed/foreign/temporary routes',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchChats.tsx',import.meta.url),'utf8'),handler=source.split('\n').find(line=>line.trim().startsWith('const recordSelectedChatUse='));assert.ok(handler);
- const uses=[],refreshes=[],route={branchId:'owner',tab:'chats'},scope={branchId:'owner',chatId:'old-chat',executionId:undefined,ownerMatches:false,usedChat:{current:undefined},currentRoute:{current:route},client:{invalidateQueries:value=>refreshes.push(value)},markWorkspaceResourceUsed:async(_client,kind,id)=>uses.push({kind,id})};
+ const uses=[],refreshes=[],route={branchId:'owner',tab:'chats'},scope={branchId:'owner',chatId:'old-chat',executionId:undefined,diagnostic:false,ownerMatches:false,usedChat:{current:undefined},currentRoute:{current:route},client:{invalidateQueries:value=>refreshes.push(value)},markWorkspaceResourceUsed:async(_client,kind,id)=>uses.push({kind,id})};
  vm.runInNewContext(ts.transpileModule(handler.replace('const recordSelectedChatUse=','globalThis.record='),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);scope.record();assert.equal(uses.length,0);scope.ownerMatches=true;scope.record();scope.record();await Promise.resolve();assert.deepEqual(uses,[{kind:'conversation',id:'old-chat'}]);assert.equal(refreshes.length,1);
- for(const current of [{...route,branchId:'other'},{...route,tab:'workflow'},{...route,global:'providers'}]){scope.currentRoute.current=current;scope.record()}assert.equal(uses.length,1);scope.currentRoute.current=route;scope.executionId='temporary';scope.record();assert.equal(uses.length,1);scope.executionId=undefined;scope.chatId='other-chat';scope.record();assert.equal(uses.length,2);
+ for(const current of [{...route,branchId:'other'},{...route,tab:'workflow'},{...route,global:'providers'}]){scope.currentRoute.current=current;scope.record()}assert.equal(uses.length,1);scope.currentRoute.current=route;scope.executionId='temporary';scope.record();assert.equal(uses.length,1);scope.executionId=undefined;scope.chatId='other-chat';scope.diagnostic=true;scope.record();assert.equal(uses.length,1);scope.diagnostic=false;scope.record();assert.equal(uses.length,2);
 });
 
 async function br011OwnerFixture(){

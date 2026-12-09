@@ -1,6 +1,7 @@
 import type { AgentStore, WorkspaceStore } from "@ponderosa/agents";
 import type { AppApproval, AppApprovalRevision, DecisionDto } from "@ponderosa/core";
 import { activeChatResourceOwner } from "./branch-resource-owner.js";
+import { jobRadarService, readJobRadarResponse } from "./job-radar-service.js";
 
 export const unavailableAppApproval = { app: "Job Radar", state: "unavailable" } as const;
 
@@ -49,25 +50,11 @@ export function isAppApprovalRevision(value: unknown): value is AppApprovalRevis
   return typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 && hash(reviewHash);
 }
 
-function service() {
-  const origin = process.env.PONDEROSA_JOB_RADAR_APPROVAL_ORIGIN;
-  const token = process.env.PONDEROSA_JOB_RADAR_APPROVAL_TOKEN;
-  if (!origin || !token) return;
-  try {
-    const url = new URL(origin);
-    if (url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname) &&
-        url.port && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash) {
-      return { url: new URL("/internal/branches/approval", url), token };
-    }
-  } catch {
-    return;
-  }
-}
 
 type Owner = NonNullable<ReturnType<typeof appApprovalOwner>>;
 
 async function requestApproval(owner: Owner, optionId: string, expected?: AppApprovalRevision): Promise<AppApproval> {
-  const authority = service();
+  const authority = jobRadarService("/internal/branches/approval");
   if (!authority) return unavailableAppApproval;
   const { url, token } = authority;
   if (!expected) url.search = new URLSearchParams(owner).toString();
@@ -83,15 +70,7 @@ async function requestApproval(owner: Owner, optionId: string, expected?: AppApp
       await response.body?.cancel();
       return unavailableAppApproval;
     }
-    if (!response.body) return unavailableAppApproval;
-    let size = 0;
-    const chunks: Buffer[] = [];
-    for await (const chunk of response.body) {
-      size += chunk.byteLength;
-      if (size > 64 * 1024) return unavailableAppApproval;
-      chunks.push(Buffer.from(chunk));
-    }
-    const value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> | null;
+    const value = await readJobRadarResponse(response);
     if (!value || Object.entries(owner).some(([key, id]) => value[key] !== id)) return unavailableAppApproval;
     const revision = { revision: value.revision, reviewHash: value.reviewHash };
     if (!isAppApprovalRevision(revision) || !Array.isArray(value.artifacts) ||
