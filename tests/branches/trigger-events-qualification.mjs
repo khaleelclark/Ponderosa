@@ -101,16 +101,17 @@ try{
   await page.route('**/*',route=>new URL(route.request().url()).origin===web.origin?route.continue():route.abort());
   const activate=locator=>mobile?locator.tap():locator.click();
   const history=page.getByRole('region',{name:'Run History'}),selected=page.getByRole('region',{name:'Selected Run'});
-  const dialog=page.getByRole('dialog',{name:'Trigger Events'});
+  const dialog=page.getByRole('dialog',{name:'Trigger history'});
   const button=(where,name)=>where.getByRole('button',{name,exact:true});
   const show=async()=>{
    if(mobile&&await selected.isVisible())await activate(button(selected,'Back to Run History'));
-   await activate(button(history,'Trigger Events'));
+   await activate(button(history,'Run History actions'));
+   await activate(page.getByRole('menuitem',{name:'Trigger history',exact:true}));
    await dialog.getByText('See when a schedule was due, a webhook arrived, or a watched file changed, and what happened next.',{exact:true}).waitFor();
   };
   const open=async(branch,query='')=>{
    await page.goto(web.origin+'/branches?branch='+branch.id+'&tab=executions'+query);
-   await page.getByRole('button',{name:'Trigger Events',includeHidden:true,exact:true}).first().waitFor({state:'attached'});
+   await page.getByRole('button',{name:'Run History actions',includeHidden:true,exact:true}).first().waitFor({state:'attached'});
    await show();
   };
   const row=outcome=>dialog.getByRole('article').filter({has:page.getByLabel(outcome,{exact:true})});
@@ -146,7 +147,7 @@ try{
     await page.waitForFunction(mobile=>{
      const focus=document.activeElement;
      return mobile?focus?.getAttribute('aria-label')==='Selected Run':
-      focus?.tagName==='BUTTON'&&focus.textContent==='Trigger Events'&&focus.closest('[aria-label="Run History"]');
+      focus?.tagName==='BUTTON'&&focus.getAttribute('aria-label')==='Run History actions'&&focus.closest('[aria-label="Run History"]');
     },mobile,{timeout:2500});
     if(mobile){
      await page.keyboard.press('Tab');

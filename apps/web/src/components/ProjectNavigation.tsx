@@ -129,7 +129,7 @@ export function ProjectRail({
         sx={{
           gridRow: 2,
           display: "grid",
-          gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, .9fr) minmax(0, 1.1fr)",
+          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
           gap: 0.5,
           borderBottom: 1,
           borderColor: "divider",
@@ -137,7 +137,7 @@ export function ProjectRail({
           py: 0.375,
         }}
       >
-        <AssistantEntry selected={sections.active==="assistant"} href={route.kind==="assistant"?routeToPath(route):routeToPath({kind:"assistant",returnTo:assistantReturnPath(routeToPath(route))})} onOpen={onOpenAssistant}/>
+        <AssistantEntry wide selected={sections.active==="assistant"} href={route.kind==="assistant"?routeToPath(route):routeToPath({kind:"assistant",returnTo:assistantReturnPath(routeToPath(route))})} onOpen={onOpenAssistant}/>
         {PROJECT_MODES.map(mode => (
           <ButtonBase
             key={mode.id}
