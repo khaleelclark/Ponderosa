@@ -53,17 +53,20 @@ try{
    // Discard this intentionally dirty disposable form only; no provider work exists.
    page.once('dialog',dialog=>dialog.accept());
    await page.goto(product==='core'?setup.normalUrl:setup.url);
-   await page.getByRole('tab',{name:'Agents',exact:true}).click();await page.getByText(product==='core'?'Normal compatibility Agent':'Branch roster 001',{exact:true}).first().click();
+   const views=page.getByRole('button',{name:/^Chat Views:/});
+   if(await views.isVisible()){await views.click();await page.getByRole('menuitem',{name:'Agents',exact:true}).click();}
+   else await page.getByRole('tab',{name:'Agents',exact:true}).click();await page.getByText(product==='core'?'Normal compatibility Agent':'Branch roster 001',{exact:true}).first().click();
    const heading=page.getByRole('heading',{name:product==='core'?'Normal compatibility Agent':'Branch roster 001',exact:true});await heading.waitFor();
    const header=page.locator('[data-workspace-header]').filter({has:heading});
-   const expand=header.getByRole('button',{name:'Expand Workspace Header',exact:true});if(await expand.count())await expand.click();
-   const collapse=header.getByRole('button',{name:'Collapse Workspace Header',exact:true});await collapse.hover();
-   await page.getByRole('tooltip').filter({hasText:'Collapse Workspace Header'}).waitFor();
    const actions=header.getByRole('button',{name:'Agent Chat Actions',exact:true});
+   if (!mobile) {
+    await actions.hover();
+    await page.getByRole('tooltip').filter({hasText:'Agent Chat Actions'}).waitFor();
+   }
    assert.equal(await actions.evaluate(el=>{const b=el.getBoundingClientRect();return el.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));}),true,'Hover label must not intercept the Agent action');
-   await actions.click({timeout:1500});await page.getByRole('menu').waitFor();await page.keyboard.press('Escape');
-   await collapse.focus();await collapse.press('Enter');await expand.waitFor();assert.equal(await expand.evaluate(el=>el===document.activeElement),true);
-   await expand.press('Enter');await collapse.waitFor();assert.equal(await collapse.evaluate(el=>el===document.activeElement),true);row.checks.push('Plain header tooltip does not intercept adjacent action; keyboard collapse/expand preserves focus');
+   await actions.press('Enter');await page.getByRole('menu').waitFor();await page.keyboard.press('Escape');
+   assert.equal(await actions.evaluate(el=>el===document.activeElement),true);
+   row.checks.push('Header action remains clickable and restores keyboard focus after Escape');
    await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-header.png')});
    assert.deepEqual(row.errors,[]);assert.deepEqual(row.blocked,[]);row.status='pass';console.log('PASS '+product+' '+(mobile?'phone':'desktop')+': '+row.checks.length+' checks');
   }catch(error){row.status='failed';row.error=error.stack;await context.pages()[0]?.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-failure.png')}).catch(()=>{});throw error;}

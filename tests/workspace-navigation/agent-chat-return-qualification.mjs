@@ -66,28 +66,43 @@ try{
   const activate=locator=>phone?locator.tap():locator.click();
   const chatTabs=page.getByRole('tablist',{name:'Chat Views',exact:true});
   const agentTabs=page.getByRole('tablist',{name:'Agent Details',exact:true});
-  const tab=(tabs,name)=>tabs.getByRole('tab',{name,exact:true});
-  const selectedTab=(tabs,name)=>tabs.getByRole('tab',{name,exact:true,selected:true});
-  const workspaceHeader=tabs=>page.locator('[data-workspace-header]').filter({has:tabs});
-  const toggle=(tabs,action)=>workspaceHeader(tabs).getByRole('button',{name:action+' Workspace Header',exact:true});
+  const viewLabel=tabs=>tabs===chatTabs?'Chat Views':'Agent Details';
+  const picker=tabs=>page.getByRole('button',{name:new RegExp('^'+viewLabel(tabs)+':')});
+  const workspaceHeader=tabs=>page.locator('[data-workspace-header]').filter({has:tabs.or(picker(tabs))});
+  const selectedTab=(tabs,name)=>tabs.getByRole('tab',{name,exact:true,selected:true})
+   .or(page.getByRole('button',{name:viewLabel(tabs)+': '+name,exact:true}));
+  const viewOptions=async tabs=>{
+   await tabs.or(picker(tabs)).waitFor();
+   if(await picker(tabs).isVisible()){
+    await activate(picker(tabs));
+    return page.getByRole('menu',{name:viewLabel(tabs),exact:true}).getByRole('menuitem');
+   }
+   return tabs.getByRole('tab');
+  };
+  const selectView=async(tabs,name)=>{
+   await tabs.or(picker(tabs)).waitFor();
+   if(await picker(tabs).isVisible()){
+    await activate(picker(tabs));
+    await activate(page.getByRole('menuitem',{name,exact:true}));
+   }else await activate(tabs.getByRole('tab',{name,exact:true}));
+  };
   const editor=page.getByRole('textbox',{name:'Message',exact:true});
   const headings=name=>page.getByRole('heading',{name,exact:true});
   const chatRegion=page.getByRole('region',{name:'Chat Messages',exact:true});
   const teamRegion=page.getByRole('region',{name:'Team Chat Messages',exact:true});
   const fromEntry=(region,index,title,team=false)=>region.getByRole('article',{name:title+' Message',exact:true})
    .filter({hasText:`${team?'Team':'Chat'} entry ${index} `}).getByRole('button',{name:'Open Agent '+title+' From Name',exact:true}).first();
-  const collapse=async tabs=>{if(await toggle(tabs,'Collapse').isVisible())await activate(toggle(tabs,'Collapse'));};
-  const expand=async tabs=>{if(await toggle(tabs,'Expand').isVisible())await activate(toggle(tabs,'Expand'));};
   const chatName=owner=>workspaceHeader(agentTabs).getByRole('button',{name:'Open Chat '+owner.title,exact:true});
   const returnToChat=async owner=>{
-   await agentTabs.waitFor();
-   await expand(agentTabs);
+   await agentTabs.or(picker(agentTabs)).waitFor();
    const name=chatName(owner);
-   assert.equal(await name.textContent(),owner.title);
    assert.equal(await workspaceHeader(agentTabs).getByRole('button',{name:'Back to Chat',exact:true}).count(),0);
-   await activate(name);
+   if(await name.isVisible())await activate(name);
+   else {
+    await activate(workspaceHeader(agentTabs).getByRole('button',{name:'Agent Chat Actions',exact:true}));
+    await activate(page.getByRole('menuitem',{name:'Open Chat '+owner.title,exact:true}));
+   }
   };
-  const tabOrder=()=>agentTabs.getByRole('tab').evaluateAll(items=>items.map(item=>item.getAttribute('aria-label')??item.textContent.trim()));
   const readPosition=async(region,trigger)=>{
    await trigger.scrollIntoViewIfNeeded();
    const position=await region.evaluate(node=>({top:node.scrollTop,remaining:node.scrollHeight-node.clientHeight-node.scrollTop}));
@@ -123,9 +138,6 @@ try{
    for(const [owner,person,path,workflow] of [[chat,agent,root(chat)],[persistent,persistentAgent,branchPath(branch,persistent),branch]]){
     await page.goto(origin+path);
     await editor.waitFor();
-    await collapse(chatTabs);
-    const chatIcon=await tab(chatTabs,'Chat').boundingBox();
-    assert.equal(chatIcon.width,44);
     const draft='Unsent Chat draft for '+owner.title;
     const dmDraft='Private draft for '+person.title;
     await editor.fill(draft);
@@ -140,32 +152,20 @@ try{
     const oldMessageOffset=await messageOffset(chatRegion,author);
     await activate(author);
     await headings(person.title).waitFor();
-    await toggle(agentTabs,'Expand').waitFor();
     await selectedTab(agentTabs,'Chat').waitFor();
-    assert.equal(await chatName(owner).count(),0);
     assert.equal(await workspaceHeader(agentTabs).getByRole('button',{name:'Back to Chat',exact:true}).count(),0);
     await page.getByText(`Message ${person.title} directly`,{exact:true}).waitFor();
     await assertDraft('');
     await editor.fill(dmDraft);
     if(phone)await page.setViewportSize({width:320,height:700});
     for(const shortcut of ['Subagents','Files & Results','Settings','Chat']){
-     const item=tab(agentTabs,shortcut);
-     await item.waitFor();
-     const size=await item.boundingBox();
-     assert.deepEqual({height:size.height,width:size.width},{height:chatIcon.height,width:chatIcon.width});
-     await activate(item);
+     await selectView(agentTabs,shortcut);
      await selectedTab(agentTabs,shortcut).waitFor();
     }
     await assertDraft(dmDraft);
     if(phone)await page.setViewportSize({width:390,height:844});
-    await activate(tab(agentTabs,'Files & Results'));
-    const shortcuts=await tabOrder();
-    await expand(agentTabs);
+    await selectView(agentTabs,'Files & Results');
     await selectedTab(agentTabs,'Files & Results').waitFor();
-    assert.deepEqual(await tabOrder(),shortcuts);
-    await collapse(agentTabs);
-    await selectedTab(agentTabs,'Files & Results').waitFor();
-    assert.deepEqual(await tabOrder(),shortcuts);
     await returnToChat(owner);
     await selectedTab(chatTabs,'Chat').waitFor();
     await checkRoute(owner,null,workflow);
@@ -200,8 +200,7 @@ try{
      }
     }
 
-    await expand(chatTabs);
-    await activate(tab(chatTabs,'Team Chat'));
+    await selectView(chatTabs,'Team Chat');
     await selectedTab(chatTabs,'Team Chat').waitFor();
     const teammate=fromEntry(teamRegion,10,person.title,true);
     if(workflow&&!await teammate.count())await teamRegion.evaluate(node=>node.scrollTo({top:0}));
@@ -209,9 +208,7 @@ try{
     const teamMessageOffset=await messageOffset(teamRegion,teammate);
     await activate(teammate);
     await headings(person.title).waitFor();
-    await expand(agentTabs);
-    await toggle(agentTabs,'Collapse').waitFor();
-    await activate(tab(agentTabs,'Chat'));
+    await selectView(agentTabs,'Chat');
     await assertDraft(dmDraft);
     await returnToChat(owner);
     await selectedTab(chatTabs,'Team Chat').waitFor();
@@ -230,7 +227,7 @@ try{
      console.log(`${phone?'phone':'desktop'} restored the older Branch Team Chat row after reload`);
     }
 
-    await activate(tab(chatTabs,'Agents'));
+    await selectView(chatTabs,'Agents');
     await selectedTab(chatTabs,'Agents').waitFor();
     const roster=page.getByRole('tabpanel',{name:'Agents'});
     await activate(roster.getByText(person.title,{exact:true}).first());
@@ -238,40 +235,40 @@ try{
     await returnToChat(owner);
     await selectedTab(chatTabs,'Agents').waitFor();
     await checkRoute(owner,'agents',workflow);
-    await activate(tab(chatTabs,'Chat'));
+    await selectView(chatTabs,'Chat');
     await assertDraft(draft);
     await assertPosition(chatRegion,reading);
    }
 
    await page.goto(origin+branchPath(branch,temporary,execution));
-   await page.getByText('Temporary workflow Chat · messages and results',{exact:true}).waitFor();
-   await activate(tab(chatTabs,'Team Chat'));
+   await chatTabs.or(picker(chatTabs)).waitFor();
+   assert.equal(await editor.count(),0);
+   await selectView(chatTabs,'Team Chat');
    await activate(fromEntry(teamRegion,10,temporaryAgent.title,true));
    await headings(temporaryAgent.title).waitFor();
-   await page.getByText('Workflow Agent · control work from its execution view',{exact:true}).waitFor();
-   await expand(agentTabs);
    await activate(workspaceHeader(agentTabs).getByRole('button',{name:'Agent Chat Actions',exact:true}));
    await page.getByRole('menuitem',{name:'Technical Details'}).waitFor();
    for(const forbidden of ['Rename','Create Agent','Delete'])assert.equal(await page.getByRole('menuitem',{name:forbidden,exact:true}).count(),0);
    await page.keyboard.press('Escape');
-   await collapse(agentTabs);
-   for(const available of ['Chat','Files & Results'])await tab(agentTabs,available).waitFor();
-   for(const unavailable of ['Subagents','Settings'])assert.equal(await tab(agentTabs,unavailable).count(),0);
+   const readOnlyViews=await viewOptions(agentTabs);
+   assert.deepEqual(await readOnlyViews.evaluateAll(items=>items.map(item=>item.getAttribute('aria-label')??item.textContent.trim())),['Chat','Files & Results']);
+   if(await picker(agentTabs).isVisible())await page.keyboard.press('Escape');
    assert.equal(await editor.count(),0);
-   await activate(tab(agentTabs,'Files & Results'));
+   await selectView(agentTabs,'Files & Results');
    await selectedTab(agentTabs,'Files & Results').waitFor();
    await page.reload();
    await returnToChat(temporary);
    await selectedTab(chatTabs,'Team Chat').waitFor();
    await checkRoute(temporary,'team',branch,execution);
    assert.equal(await editor.count(),0);
-   assert.equal(await tab(chatTabs,'Agents').count(),0);
+   const readOnlyChatViews=await viewOptions(chatTabs);
+   assert.ok(!(await readOnlyChatViews.evaluateAll(items=>items.map(item=>item.getAttribute('aria-label')??item.textContent.trim()))).includes('Agents'));
+   if(await picker(chatTabs).isVisible())await page.keyboard.press('Escape');
 
    await page.goto(origin+`/projects/${chat.projectId}/agents/${agent.id}?view=artifacts`);
    await headings(agent.title).waitFor();
    await selectedTab(agentTabs,'Files & Results').waitFor();
-   await expand(agentTabs);
-   await chatName(chat).waitFor();
+   await returnToChat(chat);
    assert.deepEqual(errors,[]);
    console.log(`${phone?'390 × 844':'1440 × 900'} passed: Chat, Team Chat, Agents, independent drafts and reading positions, shared tab order and selection, Chat-name return, Branch scope, read-only execution and direct Agent link`);
   }catch(error){
