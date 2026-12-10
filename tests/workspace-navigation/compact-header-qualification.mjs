@@ -70,7 +70,10 @@ try {
           assert.ok(tabRect.y >= toggleRect.y + toggleRect.height - 1, 'Touch tabs occupy a second row');
           assert.ok(tabRect.width >= 44 && tabRect.height >= 44, 'Touch tabs retain 44px targets');
           assert.equal(await tab.getAttribute('aria-selected'), 'true');
-          await header.getByRole('button', { name: 'Open Workspace Navigation' }).waitFor();
+          const navigation = header.getByRole('button', { name: 'Open Workspace Navigation', exact: true });
+          await navigation.tap();
+          await page.getByRole('button', { name: 'Close Workspace Navigation', exact: true }).tap();
+          await navigation.waitFor();
         } else {
           assert.ok(Math.abs(tabRect.y - titleRect.y) < 26, 'Desktop tabs are beside the title');
           assert.ok((await header.boundingBox()).height <= 55, 'Expanded desktop header is one compact row');
