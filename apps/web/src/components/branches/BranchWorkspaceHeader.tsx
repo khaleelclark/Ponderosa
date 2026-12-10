@@ -29,7 +29,7 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
  const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',shortLabel:'Runs',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
  const tabs={idPrefix:'branch',value:tab,label:'Workflow Views',onChange:onTab,items:branchTabs.map(value=>({value,...tabItems[value]}))};
  const runAction=onRun&&<Button ref={runButton} variant={!onReview&&runLabel==='Run once'?'contained':'soft'} disabled={runPending||runDisabled} aria-describedby={runDisabled&&published?'branch-availability-feedback':undefined}
-  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5},'& .MuiButton-startIcon':{display:{xs:'none',sm:'inline-flex'}}}}>{runPending?'Submitting…':runLabel}</Button>;
+  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5},'@container (max-width: 58rem)':{'& .MuiButton-startIcon':{display:'none'}}}}>{runPending?'Submitting…':runLabel}</Button>;
  return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name}
   collapsedActions={<BranchHeaderActions onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}
     quickActions={[

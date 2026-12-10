@@ -564,6 +564,8 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  };
  useEffect(()=>{const keydown=(event:KeyboardEvent)=>{if(!isGlobalSearchShortcut(event))return;event.preventDefault();if(!leaveConfirmationOpen)openGlobalSearch()};window.addEventListener('keydown',keydown);return()=>window.removeEventListener('keydown',keydown)},[leaveConfirmationOpen]);
  const starWorkflow=(branch:BranchDto)=>preferenceWriter.current!.enqueue(toggleWorkspaceResourceStar(client.getQueryData(queryKeys.workspacePreferences.all)??preferences.data!,'branch',branch.id));
+ const home=!route.global&&!route.branchId&&!route.executionId&&!draft.branchId&&!loading&&!openingLink;
+ const [homeCreateVisible,setHomeCreateVisible]=useState(false);
  const workflowPanel=(drawer:boolean)=>preferences.data?<BranchFolders branches={branches.data??[]} preferences={preferences.data} filtering={Boolean(search.trim())}
     onRename={branch=>{if(drawer)closeMobileNavigation();requestRename(branch)}}
     onStar={starWorkflow} onViewRuns={branch=>{if(!branch.versionId)return;if(drawer)closeMobileNavigation();navigate({branchId:branch.id,tab:'executions'})}}
@@ -588,13 +590,12 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
       loadMoreLabel={branchPages.hasNextPage?'Load More Workflows':undefined}
       onLoadMore={branchPages.hasNextPage?()=>void branchPages.fetchNextPage():undefined}
       loadingMore={branchPages.isFetchingNextPage}
-      topContent={<Box sx={{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:.5,mb:1,'& .MuiButton-root':{minWidth:0,minHeight:44,px:.75,fontSize:12,color:'text.secondary'},'& .MuiButton-startIcon':{ml:0,mr:.5},'& .MuiButton-startIcon > *':{fontSize:18}}}>
-       <Button startIcon={<AddIcon/>} disabled={creating||loading||openingLink} onClick={event=>{requestNewWorkflow(drawer?(sharedNavigationButton.current??event.currentTarget):event.currentTarget);if(drawer)closeMobileNavigation()}}>{creating?'Creating Workflow…':'New Workflow'}</Button>
-       <Button color="inherit" startIcon={<FileUploadOutlinedIcon/>} onClick={()=>workflowImportInput.current?.click()}>Import Workflow</Button>
-      </Box>}
+      topContent={<Stack direction="row" useFlexGap flexWrap="wrap" sx={{gap:.5,mb:1,'& .MuiButton-root':{minWidth:0,minHeight:44,px:.75,fontSize:12,color:'text.secondary'},'& .MuiButton-startIcon':{ml:0,mr:.5},'& .MuiButton-startIcon > *':{fontSize:18}}}>
+       {(drawer||!home||!homeCreateVisible)&&<Button startIcon={<AddIcon/>} disabled={creating||loading||openingLink} onClick={event=>{requestNewWorkflow(drawer?(sharedNavigationButton.current??event.currentTarget):event.currentTarget);if(drawer)closeMobileNavigation()}}>{creating?'Creating Workflow…':'New Workflow'}</Button>}
+       <Button variant="text" color="inherit" startIcon={<FileUploadOutlinedIcon/>} onClick={()=>workflowImportInput.current?.click()}>Import Workflow</Button>
+      </Stack>}
       drawer={drawer}
     />}</BranchFolders>:<Typography role="status">{preferences.error?"Workflow preferences unavailable":"Loading workflows…"}</Typography>;
- const home=!route.global&&!route.branchId&&!route.executionId&&!draft.branchId&&!loading&&!openingLink;
  const editorAvailable=(!loading||publishingReadback)&&!openingLink&&!failedOpening&&Boolean(draft.branchId)&&!(deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===draft.branchId);
  const workflowFeedback=<>
     {creationFailure?.owner===route&&<Alert severity="error" action={<Button color="inherit" onClick={()=>void createBranch(creationFailure.kind,false,creationFailure.name)}>Retry creation</Button>}>
@@ -767,7 +768,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
      <Button color="inherit" onClick={()=>{if(importProblem.update){packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}else workflowImportInput.current?.click()}}>Choose another file</Button>
     </Alert>}
     {tab==='workflow'?<Box data-workflow-feedback sx={{maxHeight:'40%',flexShrink:0,overflowY:'auto','&:empty':{display:'none'},'& > * + *':{mt:1.5}}}>{workflowFeedback}</Box>:workflowFeedback}
-    {(route.attentionId&&!attention.target||diagnosticId&&!diagnostic.destination)?null:openingWorkspace?<Typography role="status">Opening workflow…</Typography>:failedOpening?<Typography role="status">Workflow unavailable · retry loading</Typography>:deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===draft.branchId&&!(tab==='executions'&&detailOwned)?<Typography role="status">The published workflow is waiting to be loaded.</Typography>:!draft.branchId?<BranchHome engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} enginesError={engines.error?.message} onRetryEngines={()=>void engines.refetch()} onNavigate={navigate} onCreate={requestNewWorkflow} onExample={()=>void createBranch('approval')} onImport={()=>workflowImportInput.current?.click()} creating={creating}/>:<>
+    {(route.attentionId&&!attention.target||diagnosticId&&!diagnostic.destination)?null:openingWorkspace?<Typography role="status">Opening workflow…</Typography>:failedOpening?<Typography role="status">Workflow unavailable · retry loading</Typography>:deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===draft.branchId&&!(tab==='executions'&&detailOwned)?<Typography role="status">The published workflow is waiting to be loaded.</Typography>:!draft.branchId?<BranchHome engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} enginesError={engines.error?.message} onRetryEngines={()=>void engines.refetch()} onNavigate={navigate} onCreate={requestNewWorkflow} onCreateVisibility={setHomeCreateVisible} onExample={()=>void createBranch('approval')} onImport={()=>workflowImportInput.current?.click()} creating={creating}/>:<>
      <Box role="tabpanel" id="branch-workflow-panel" aria-labelledby="branch-workflow-tab" hidden={tab!=='workflow'} sx={{display:tab==='workflow'?'flex':'none',flex:1,minHeight:0,minWidth:0}}><RetainedBranchWorkflow editing={dirty} saveControl={<Stack spacing={.5} sx={{alignItems:'flex-end',maxWidth:'min(340px, 100%)'}}>
       <Button variant="contained" disabled={saveDisabled} aria-busy={review.isPending||deploy.isPending||discard.isPending||undefined} onClick={reviewChanges}>Review changes</Button>
       {(reviewFailure||missingAgent||advancedDirty)&&<Typography role="alert" variant="caption" color="error.main" sx={{textAlign:'right'}}>{agentSetupPending?'Wait for Agent creation to finish.':reviewFailure??(missingAgent?'Assign an Agent to each Agent step before publishing.':'Apply JSON edits or correct the invalid fields before review.')}</Typography>}

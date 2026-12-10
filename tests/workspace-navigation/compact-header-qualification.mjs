@@ -20,7 +20,7 @@ try {
   web = await serveFixture(f);
   browser = await chromium.launch({ executablePath: process.env.CHROME_BIN ?? '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 
-  for (const [width, colorScheme, fontScale] of [[1440,'dark',1], [1280,'light',1], [430,'dark',1], [390,'dark',1], [320,'light',1.25]]) {
+  for (const [width, colorScheme, fontScale] of [[1440,'dark',1], [1280,'light',1], [1024,'dark',1], [430,'dark',1], [390,'dark',1], [320,'light',1.25]]) {
     const phone = width <= 430;
     const context = await browser.newContext({
       viewport: { width, height: 900 },
@@ -83,6 +83,23 @@ try {
         }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Document does not overflow horizontally');
         assert.ok(toggleRect.x + toggleRect.width <= width, 'Toggle remains inside viewport');
+        if (width === 1024 && screen.label === 'Workflow Views') {
+          const density = header.locator('[data-tab-density]');
+          const run = header.getByRole('button', { name: 'Run once', exact: true });
+          const title = header.getByRole('heading', { level: 1 });
+          await page.waitForFunction(() => document.querySelector('[data-tab-density]')?.dataset.tabDensity === 'short');
+          assert.equal((await tab.textContent()).trim(), 'Runs');
+          const handle = page.getByRole('separator', { name: 'Resize Sidebar' });
+          await handle.focus();
+          for (let step = 0; step < 11; step++) {
+            await handle.press('ArrowRight');
+            const titleBox = await title.boundingBox(), runBox = await run.boundingBox();
+            assert.ok(titleBox.width >= 32 && titleBox.x + titleBox.width <= runBox.x + 1);
+            assert.ok(runBox.x + runBox.width <= width + 1);
+          }
+          await page.waitForFunction(() => document.querySelector('[data-tab-density]')?.dataset.tabDensity === 'icon');
+          assert.equal(await density.getAttribute('data-tab-density'), 'icon');
+        }
         if (process.env.PONDEROSA_SCREENSHOTS) {
           await page.screenshot({ path: `${process.env.PONDEROSA_SCREENSHOTS}/${width}-${screen.label.replaceAll(' ', '-').toLowerCase()}.png` });
         }
