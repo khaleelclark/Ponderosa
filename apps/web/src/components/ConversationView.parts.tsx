@@ -323,9 +323,7 @@ function ConversationHeader({
   </Stack>;
   return (
     <TabbedWorkspaceFrame
-      collapsedIconTabs
       collapsedActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCollapsedMenu}/>}
-      compactMobile
       icon={<ChatBubbleOutlineIcon />}
       title={title}
       titleControl={titleControl}
@@ -361,11 +359,13 @@ function ConversationHeader({
           {
             value: "collaboration",
             label: "Team Chat",
+            shortLabel: "Team",
             icon: <GroupsOutlinedIcon fontSize="small" />,
           },
           {
             value: "files",
             label: "Files & Results",
+            shortLabel: "Files",
             icon: <Inventory2OutlinedIcon fontSize="small" />,
           },
           {

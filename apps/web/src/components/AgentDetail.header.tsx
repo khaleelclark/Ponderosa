@@ -38,13 +38,15 @@ import { SemanticStatus, semanticStatusColorToken } from "./SemanticStatus";
 export const AGENT_DETAIL_TABS: Array<{
   value: AgentTab;
   label: string;
+  shortLabel?: string;
   icon: JSX.Element;
 }> = [
   { value: "chat", label: "Chat", icon: <ChatBubbleOutlineIcon fontSize="small" /> },
-  { value: "subagents", label: "Subagents", icon: <AccountTreeOutlinedIcon fontSize="small" /> },
+  { value: "subagents", label: "Subagents", shortLabel: "Team", icon: <AccountTreeOutlinedIcon fontSize="small" /> },
   {
     value: "artifacts",
     label: "Files & Results",
+    shortLabel: "Files",
     icon: <Inventory2OutlinedIcon fontSize="small" />,
   },
   { value: "settings", label: "Settings", icon: <SettingsOutlinedIcon fontSize="small" /> },
@@ -213,9 +215,6 @@ export function AgentDetailHeader({
   </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
   return (
     <TabbedWorkspaceFrame
-      collapsedIconTabs
-      compactMobile
-      actionsInMobileTabs
       icon={<SmartToyOutlinedIcon />}
       title={agent.title}
       context={
