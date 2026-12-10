@@ -101,7 +101,7 @@ export function useQueuedConversationMessagesController(
     ...commandOptions,
     input: ({ deliveryId }: { deliveryId: string; targetAgentId: string }) => ({ command: "steer", deliveryId }),
     dispatch: ({ deliveryId, targetAgentId }, { idempotencyKey }) => api.steerQueuedAgentMessage(targetAgentId, deliveryId, { idempotencyKey }),
-    onSuccess: (response, message) => { if (response.steered) onSteered?.(message); },
+    onSuccess: (response, message) => { if (response.prioritized) onSteered?.(message); },
   });
 
   const recordDelivery = (

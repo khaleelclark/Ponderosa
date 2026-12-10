@@ -835,7 +835,7 @@ export function registerAgentMessageRunRoute(
             activation: {
               agentId: agent.id,
               kind: "human_message",
-              priority: 100,
+              priority: request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
             },

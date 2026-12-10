@@ -135,14 +135,14 @@ export function createOperationalNotifications(context: OperationalNotifications
       const conversationId=failure.scopeKey?.startsWith('conversation:')?failure.scopeKey.slice('conversation:'.length):undefined;
       const conversation=conversationId?store.getConversation(conversationId):undefined,agent=store.getAgent(failure.agentId);
       const communication=store.getCommunicationEvent(failure.projectId,failure.communicationEventId);
-      const excerpt=communication?.text.replace(/\s+/gu,' ').trim().slice(0,120);
       const outcomeUnknown=failure.state==='outcome_unknown',requiredReplyExhausted=failure.terminalOutcome==='retry_exhausted';
+      const excerpt=requiredReplyExhausted?undefined:communication?.text.replace(/\s+/gu,' ').trim().slice(0,120);
       const issue=failure.lastDeliveryError??(failure.terminalOutcome??failure.state).replaceAll('_',' ');
       createOperationalNotification({dedupeKey:existing?.dedupeKey??key,renewAfterRecovery:true,internal,category:'communication',severity:'urgent',
-        title:`${agent?.title??'Agent'}${conversation?.title?` · ${conversation.title}`:''} · ${requiredReplyExhausted?'Reply Needs Review':outcomeUnknown?'Message Result Needs Review':'Message Delivery Needs Help'}`,
+        title:`${agent?.title??'Agent'}${conversation?.title?` · ${conversation.title}`:''} · ${requiredReplyExhausted?'Reply needs review':outcomeUnknown?'Message Result Needs Review':'Message Delivery Needs Help'}`,
         body:maintenanceOwned?'The earlier result remains uncertain and retained. Session maintenance never repeats this work.'
           :internal?'Ponderosa is recovering this delivery. Earlier uncertain work remains retained.'
-          :requiredReplyExhausted?`Ponderosa did not publish the required Chat reply after ${failure.deliveryFailures} Agent ${failure.deliveryFailures===1?'attempt':'attempts'}. Review the Agent’s activity before retrying; earlier work may exist.`
+          :requiredReplyExhausted?'No reply was published.'
           :outcomeUnknown?'Ponderosa cannot confirm this message’s result. Review Context recovery and the Agent’s activity before retrying; earlier changes may exist.'
           :`Ponderosa could not deliver this message after ${failure.deliveryFailures} ${failure.deliveryFailures===1?'attempt':'attempts'}. ${issue}`,
         ...(excerpt?{contextPreview:excerpt}:{}),

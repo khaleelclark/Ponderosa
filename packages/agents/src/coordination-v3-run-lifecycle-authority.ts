@@ -398,7 +398,7 @@ export class CoordinationV3RunLifecycleAuthority {
       this.sqlite.prepare(`
         UPDATE agent_activations AS a SET available_at = ?, updated_at = ?
         WHERE a.id IN (SELECT activation_id FROM scheduler_run_activations WHERE run_id = ?)
-          AND a.state = 'retry_pending' AND a.kind = 'human_message' AND a.prompt_class = 'human'
+          AND a.state = 'retry_pending'
           AND a.dispatch_policy = 'steer_or_run' AND a.steering_wait_reason = 'provider_not_ready'
           AND a.available_at > ? AND ${transitionUnsubmittedActivationSql('a')}
       `).run(now, now, runId, now);

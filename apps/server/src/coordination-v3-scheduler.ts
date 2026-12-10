@@ -7,6 +7,7 @@ export interface CoordinationV3DispatchResult {
   /** Keep steer-or-run semantics instead of silently converting to Queue. */
   retrySteering?: boolean;
   activeTurnRefusedSteering?: boolean;
+  providerTurnEnded?: boolean;
   steeringWaitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   terminalOutcome?: Exclude<ActivationTerminalOutcome, "retry_exhausted">;
   outcomeUnknown?: boolean;
@@ -456,7 +457,8 @@ export class CoordinationV3Scheduler {
           injectionId: steering.injectionId,
           runId: steering.runId,
           fencingToken: steering.fencingToken,
-          retryDelayMs: result.retryable === false ? 30_000 : 500,
+          retryDelayMs: result.providerTurnEnded ? 0 : result.retryable === false ? 30_000 : 500,
+          providerTurnEnded: result.providerTurnEnded,
           preserveSteering: result.retrySteering === true,
           activeTurnRefusedSteering: result.activeTurnRefusedSteering,
           waitReason: result.steeringWaitReason,

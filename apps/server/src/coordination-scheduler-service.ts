@@ -525,13 +525,20 @@ return new CoordinationV3Scheduler(
           clientMessageId: lease.injectionId,
         });
         if (result.status !== "accepted") {
+          // A retained provider session can still remember the previous Run's
+          // completion while this Run is starting its own turn.
+          const providerTurnEnded = result.status === "turn_ended" && Boolean(store.sqlite.prepare(
+            "SELECT 1 FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state='acknowledged'",
+          ).get(lease.runId));
           return {
             accepted: false,
             retryable: true,
-            retrySteering: true,
+            retrySteering: !providerTurnEnded,
+            providerTurnEnded,
             activeTurnRefusedSteering: result.status === "not_steerable",
             error: result.status,
-            steeringWaitReason: result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
+            steeringWaitReason: providerTurnEnded ? undefined
+              : result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
           };
         }
         coordinationV3.acknowledgePromptInjection({

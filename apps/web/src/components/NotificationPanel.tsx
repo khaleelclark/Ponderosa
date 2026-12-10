@@ -21,7 +21,7 @@ import {
   useMediaQuery,
   useTheme,
 } from "@mui/material";
-import type { ProjectDto, WorkspaceNotificationDto, WorkspaceNotificationPageDto } from "@ponderosa/core";
+import type { MessageDeliveryReceiptDto, ProjectDto, WorkspaceNotificationDto, WorkspaceNotificationPageDto } from "@ponderosa/core";
 import { queryKeys } from "../queryKeys";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -36,6 +36,13 @@ import {
   notificationsForAvailableProjects,
 } from "../attention";
 import { notificationTechnicalFocusId } from "../technicalFocus";
+import { MessageDeliveryStatus } from "./MessageDeliveryStatus";
+import { useMessageDeliveryReceipts } from "./useMessageDeliveryReceipts";
+
+function isReplyReview(item: WorkspaceNotificationDto): boolean {
+  return item.category === "communication" && item.workContext?.kind === "activation" &&
+    item.workContext.state === "retry_exhausted";
+}
 
 interface NotificationGroup {
   key: string;
@@ -346,12 +353,18 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       }
     };
   }, [firstPage?.nextCursor, firstPageRevision, getFirstPageRevision, historyReconcileNonce, open, replaceOlderPages]);
-  const visibleNotifications = filterNotifications(notifications, filter).map(item => ({ ...item, body: markdownPreviewText(item.body), ...(item.contextPreview ? { contextPreview: markdownPreviewText(item.contextPreview) } : {}) }));
+  const visibleNotifications = useMemo(() => filterNotifications(notifications, filter).map(item => ({ ...item, body: markdownPreviewText(item.body), ...(item.contextPreview ? { contextPreview: markdownPreviewText(item.contextPreview) } : {}) })), [notifications, filter]);
   const totalForFilter = filter === "attention" ? openActionCount : unreadUpdateCount;
   const remainingForFilter = Math.max(0, totalForFilter - visibleNotifications.length);
   // Names are projected with the bounded notification page; do not collect every
   // Chat in each affected Project just to label a notice.
   const groups = groupNotificationsByProject(visibleNotifications);
+  const replyReviews = useMemo((): { id: string; conversationId?: string; communicationEventId?: string; deliveryReceipts?: MessageDeliveryReceiptDto[] }[] => visibleNotifications.filter(isReplyReview).map(item => ({
+    id: item.id,
+    conversationId: item.conversationId,
+    communicationEventId: item.communicationEventId,
+  })), [visibleNotifications]);
+  const replyReceipts = useMessageDeliveryReceipts(replyReviews, undefined, open);
 
   const loadOlder = useCallback(async () => {
     const currentPages = olderPagesRef.current;
@@ -568,7 +581,11 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
             </Stack>
             <List dense disablePadding aria-label={`Notifications For ${project?.label ?? "Ponderosa"}`}>
               {group.items.map((item) => {
-                const attention = isOpenAttention(item) ? attentionPresentation(item) : undefined;
+                const replyReview = isReplyReview(item);
+                const reviewReceipts = replyReview ? replyReceipts.find(row => row.id === item.id)?.deliveryReceipts?.filter(receipt =>
+                  receipt.state === "retry_exhausted" && receipt.activationId === item.workContext?.recordId &&
+                  receipt.targetAgentId === item.agentId) : undefined;
+                const attention = !replyReview && isOpenAttention(item) ? attentionPresentation(item) : undefined;
                 const branchCard = productScoped && attention ? branchAttentionPresentation(item) : undefined;
                 return <ListItem key={item.id} disablePadding sx={{ "& > [data-notification-id]": { flex: 1, minWidth: 0 } }}>
                 <Box data-notification-id={item.id}>
@@ -576,8 +593,8 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                   <Box aria-hidden sx={{ width: 8, height: 8, mt: .75, borderRadius: "50%", bgcolor: filter === "updates" ? "primary.main" : item.acknowledgedAt ? "action.disabled" : item.severity === "urgent" ? "error.main" : "warning.main", flex: "0 0 auto" }} />
                   <ListItemText
                     sx={{ minWidth: 0, overflowWrap: "anywhere" }}
-                    primary={<Stack direction="row" spacing={1} sx={{ minWidth: 0, alignItems: "center" }}><Typography variant="body2" fontWeight={(filter === "attention" ? item.acknowledgedAt : item.readAt) ? 500 : 650} noWrap sx={{ minWidth: 0, flex: 1 }}>{branchCard?.title ?? attention?.title ?? item.title}</Typography>{filter === "attention" && !item.acknowledgedAt ? <Chip size="small" color="primary" label="New" /> : item.severity && item.severity !== "info" ? <Chip size="small" color={item.severity === "urgent" ? "error" : "warning"} label={item.severity === "urgent" ? "Urgent" : "Issue"} /> : null}<Typography variant="caption" color="text.secondary" sx={{ flex: "0 0 auto" }}>{notificationTime(attention?.occurredAt ?? item.createdAt)}</Typography></Stack>}
-                    secondary={<Stack spacing={0.5}>{branchCard?.scope&&<Typography variant="body2" fontWeight={600}>{branchCard.scope}</Typography>}{!attention && item.conversationTitle ? <Typography variant="caption" color="text.secondary">Chat: {item.conversationTitle}</Typography> : null}{(attention?.task ?? item.contextPreview) ? <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>“{attention?.task ?? item.contextPreview}”</Typography> : null}{item.category === "communication" && item.communicationEventId ? <Typography variant="caption" color="text.secondary">Message reference: {item.communicationEventId.slice(-8)}</Typography> : null}<Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{branchCard?.summary ?? attention?.explanation ?? item.body}</Typography>{!branchCard && item.kind === "decision" && item.decision && (item.status ?? "open") === "open"
+                    primary={<Stack direction="row" spacing={1} sx={{ minWidth: 0, alignItems: "center" }}><Typography variant="body2" fontWeight={(filter === "attention" ? item.acknowledgedAt : item.readAt) ? 500 : 650} noWrap sx={{ minWidth: 0, flex: 1 }}>{replyReview ? "Reply needs review" : branchCard?.title ?? attention?.title ?? item.title}</Typography>{filter === "attention" && !item.acknowledgedAt ? <Chip size="small" color="primary" label="New" /> : item.severity && item.severity !== "info" ? <Chip size="small" color={item.severity === "urgent" ? "error" : "warning"} label={item.severity === "urgent" ? "Urgent" : "Issue"} /> : null}<Typography variant="caption" color="text.secondary" sx={{ flex: "0 0 auto" }}>{notificationTime(attention?.occurredAt ?? item.createdAt)}</Typography></Stack>}
+                    secondary={<Stack spacing={0.5}>{branchCard?.scope&&<Typography variant="body2" fontWeight={600}>{branchCard.scope}</Typography>}{replyReview && item.agentTitle ? <Typography variant="caption" color="text.secondary">{item.agentTitle}</Typography> : null}{!attention && item.conversationTitle ? <Typography variant="caption" color="text.secondary">Chat: {item.conversationTitle}</Typography> : null}{!replyReview && (attention?.task ?? item.contextPreview) ? <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>“{attention?.task ?? item.contextPreview}”</Typography> : null}{!replyReview && item.category === "communication" && item.communicationEventId ? <Typography variant="caption" color="text.secondary">Message reference: {item.communicationEventId.slice(-8)}</Typography> : null}<Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{replyReview ? "No reply was published." : branchCard?.summary ?? attention?.explanation ?? item.body}</Typography>{!branchCard && item.kind === "decision" && item.decision && (item.status ?? "open") === "open"
                       ? <Button size="small" onClick={event => { event.stopPropagation(); navigateToNotification(item); }}>Answer Question</Button>
                       : item.status && item.status !== "open" ? <Typography variant="caption" color="text.secondary">{item.status}</Typography> : null}
                     <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: .5 }}>
@@ -592,7 +609,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                         onNavigate(route);
                       }
                     }}>Open Activity</Button> : null}
-                    {item.decision?.status !== "pending" ? <Button size="small" color="inherit" sx={{ ml: "auto" }} onClick={(event) => {
+                    {!replyReview && item.decision?.status !== "pending" ? <Button size="small" color="inherit" sx={{ ml: "auto" }} onClick={(event) => {
                       event.stopPropagation();
                       void setStatus(item, "dismissed");
                     }}>Dismiss</Button> : null}
@@ -600,6 +617,10 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                     secondaryTypographyProps={{ component: "div" }}
                   />
                 </ListItemButton>
+                {reviewReceipts?.length ? <Box sx={{ px: 2, pb: 1 }}>
+                  <MessageDeliveryStatus actionsOnly projectId={item.projectId} receipts={reviewReceipts}
+                    recipientName={() => item.agentTitle ?? "Agent"} />
+                </Box> : null}
                 </Box>
               </ListItem>; })}
             </List>

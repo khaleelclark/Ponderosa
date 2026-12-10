@@ -158,6 +158,16 @@ for (const phase of ['mixed', 'preaccept', 'accepted', 'reversed']) for (const c
   assert.equal(root.terminal_outcome, 'retry_exhausted');
   const [receipt] = f.store().deliveryReceiptsForCommunication('project', 'communication');
   assert.equal(receipt.attemptCount, 6); assert.equal(receipt.state, 'retry_exhausted');
+  const cancel = { projectId: 'project', activationId: receipt.activationId, idempotencyKey: 'cancel-exhausted', now: time };
+  assert.equal(f.store().cancelTerminalMessageDelivery(cancel).cancelled, true);
+  f.restart();
+  assert.equal(f.store().cancelTerminalMessageDelivery(cancel).replayed, true);
+  const [cancelled] = f.store().deliveryReceiptsForCommunication('project', 'communication');
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(cancelled.replyRecoveryCancelled, true);
+  assert.equal(cancelled.runStopState, undefined);
+  assert.equal(cancelled.attemptCount, 6);
+  assert.equal(cancelled.canRetry, undefined);
 });
 
 for (const accepted of [false, true]) for (const category of ['authentication', 'invalid_request', 'context_length']) test(`permanent ${category}, accepted=${accepted}, holds work and permits one explicit retry`, t => {
