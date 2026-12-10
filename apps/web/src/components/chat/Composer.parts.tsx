@@ -4,12 +4,10 @@ import PauseCircleOutlineIcon from "@mui/icons-material/PauseCircleOutline";
 import PlayCircleOutlineIcon from "@mui/icons-material/PlayCircleOutline";
 import {CircularProgress,ListItemIcon,Menu,MenuItem} from "@mui/material";
 import ArrowUpwardIcon from "@mui/icons-material/ArrowUpward";
-import PersonAddAltOutlinedIcon from "@mui/icons-material/PersonAddAltOutlined";
 import ScheduleSendOutlinedIcon from "@mui/icons-material/ScheduleSendOutlined";
 import StopCircleIcon from "@mui/icons-material/StopCircle";
 import {
   Button,
-  Box,
   IconButton,
   Stack,
   Tooltip,
@@ -38,72 +36,6 @@ export function ComposerDestinationBar({
       {destinationError}
     </Typography>
   ) : null;
-}
-
-interface ComposerProjectDestinationActionProps {
-  disabled: boolean;
-  newAgentSelected: boolean;
-  toggleNewAgent(): void;
-  replyDestination?: string;
-}
-
-export function ComposerProjectDestinationAction({
-  disabled,
-  newAgentSelected,
-  toggleNewAgent,
-  replyDestination,
-}: ComposerProjectDestinationActionProps): JSX.Element {
-  if (replyDestination) {
-    return (
-      <Tooltip title="Switch To A New Agent">
-        <Button
-          disabled={disabled}
-          size="small"
-          variant="text"
-          color="inherit"
-          onClick={toggleNewAgent}
-          aria-label={`Reply To ${replyDestination}; switch to a new Agent`}
-          sx={{
-            minWidth: { xs: 58, md: 64 },
-            gap: { xs: 0.5, md: 0 },
-            whiteSpace: "nowrap",
-            minHeight: { xs: 44, sm: 34 },
-            "@media (pointer: coarse)": { minHeight: 44 },
-            "@media (max-width: 340px)": { minWidth: 44, px: 0, gap: 0 },
-          }}
-        >
-          <PersonAddAltOutlinedIcon sx={{ display: { xs: "block", md: "none" } }} />
-          <Box component="span" sx={{ display: { xs: "inline", md: "none" }, "@media (max-width: 340px)": { display: "none" } }}>New</Box>
-          <Box component="span" sx={{ display: { xs: "none", md: "inline" } }}>Reply To {replyDestination}</Box>
-        </Button>
-      </Tooltip>
-    );
-  }
-  return (
-    <Button
-      disabled={disabled}
-      size="small"
-      variant={newAgentSelected ? "contained" : "text"}
-      color={newAgentSelected ? "primary" : "inherit"}
-      startIcon={<PersonAddAltOutlinedIcon />}
-      aria-pressed={newAgentSelected}
-      aria-label="New Agent — Send This Message To Create One"
-      title="Send Your Message To Create A New Agent In This Chat"
-      onClick={toggleNewAgent}
-      sx={{
-        minWidth: { xs: 58, md: 64 },
-        px: { xs: 0.75, md: 1 },
-        "& .MuiButton-startIcon": { mr: { xs: 0.5, md: 1 }, ml: 0 },
-        whiteSpace: "nowrap",
-        minHeight: { xs: 44, sm: 34 },
-        "@media (pointer: coarse)": { minHeight: 44 },
-        "@media (max-width: 340px)": { minWidth: 44, px: 0, "& .MuiButton-startIcon": { mr: 0 } },
-      }}
-    >
-      <Box component="span" sx={{ display: { xs: "inline", md: "none" }, "@media (max-width: 340px)": { display: "none" } }}>New</Box>
-      <Box component="span" sx={{ display: { xs: "none", md: "inline" } }}>New Agent</Box>
-    </Button>
-  );
 }
 
 interface ComposerAttachmentListProps {

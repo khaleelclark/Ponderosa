@@ -384,7 +384,7 @@ export function TabbedWorkspaceFrame<T extends string>({
       </Box>
       <Box ref={row} sx={{
         display: "grid",
-        gridTemplateColumns: band ? "auto minmax(0, 1fr) auto" : "auto minmax(0, max-content) max-content minmax(max-content, 1fr)",
+        gridTemplateColumns: band ? "auto minmax(0, 1fr) auto" : "auto minmax(0, 1fr) max-content auto",
         gridTemplateAreas: band ? '"nav identity actions" "tabs tabs tabs"' : '"nav identity tabs actions"',
         alignItems: "center",
         columnGap: { xs: .25, md: .75 },
@@ -412,7 +412,7 @@ export function TabbedWorkspaceFrame<T extends string>({
         <Box data-tab-density={picker ? "picker" : density} sx={{
           gridArea: "tabs", minWidth: 0, justifySelf: band ? "stretch" : "start",
           ...(band ? {
-            display: "flex", alignItems: "center", justifyContent: "space-between", gap: .5,
+            display: "flex", alignItems: "center", justifyContent: mobile ? "space-between" : "flex-end", gap: .5,
             borderTop: "1px solid", borderColor: "divider", gridColumn: "1 / -1",
           } : {}),
         }}>

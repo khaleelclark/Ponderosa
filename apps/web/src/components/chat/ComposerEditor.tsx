@@ -177,6 +177,7 @@ export interface ComposerEditorHandle {
     trailingText?: string,
   ): void;
   insertText(text: string): void;
+  insertCapability(label: string, invocation: string, caret: number): void;
   removeMention(nodeKey: string): void;
   resetDocument(canonicalText: string): void;
   clear(): void;
@@ -339,6 +340,44 @@ class ComposerMentionNode extends DecoratorNode<ReactNode> {
         structural={this.__structural}
       />
     );
+  }
+}
+
+type SerializedCapabilityNode = Spread<{
+  type: "composer-capability";
+  label: string;
+  invocation: string;
+}, SerializedLexicalNode>;
+
+class ComposerCapabilityNode extends DecoratorNode<ReactNode> {
+  static override getType(): string { return "composer-capability"; }
+
+  static override clone(node: ComposerCapabilityNode): ComposerCapabilityNode {
+    return new ComposerCapabilityNode(node.__label, node.__invocation, node.__key);
+  }
+
+  static override importJSON(node: SerializedCapabilityNode): ComposerCapabilityNode {
+    return new ComposerCapabilityNode(node.label, node.invocation);
+  }
+
+  constructor(private readonly __label: string, private readonly __invocation: string, key?: NodeKey) {
+    super(key);
+  }
+
+  override exportJSON(): SerializedCapabilityNode {
+    return { ...super.exportJSON(), type: "composer-capability", version: 1, label: this.__label, invocation: this.__invocation };
+  }
+
+  override createDOM(): HTMLElement { return document.createElement("span"); }
+  override updateDOM(): false { return false; }
+  override isInline(): true { return true; }
+  override isIsolated(): true { return true; }
+  override isKeyboardSelectable(): true { return true; }
+  override getTextContent(): string { return this.__invocation; }
+
+  override decorate(): ReactNode {
+    return <ComposerMentionToken nodeKey={this.__key} handle={this.__label} title={this.__label}
+      kind="capability" valid structural={false}/>;
   }
 }
 
@@ -562,9 +601,10 @@ function ComposerMentionToken({
   handle: string;
   title: string;
   valid: boolean;
-  kind: "agent" | "special";
+  kind: "agent" | "special" | "capability";
   structural: boolean;
 }): JSX.Element {
+  const display = kind === "capability" ? handle : `#${handle}`;
   const [editor] = useLexicalComposerContext();
   const mutationLocked = useContext(ComposerMutationLockedContext);
   const removeStructuralDestination = useContext(
@@ -578,7 +618,7 @@ function ComposerMentionToken({
     }
     editor.update(() => {
       const node = $getNodeByKey(nodeKey);
-      if (!$isComposerMentionNode(node)) return;
+      if (!$isComposerMentionNode(node) && !(node instanceof ComposerCapabilityNode)) return;
       $removeComposerNodeAndRestoreSelection(node);
     });
     requestAnimationFrame(() => editor.focus());
@@ -587,11 +627,12 @@ function ComposerMentionToken({
   return (
     <Box
       component="span"
-      data-composer-mention="true"
+      data-composer-mention={kind !== "capability" || undefined}
+      data-composer-capability={kind === "capability" || undefined}
       data-node-key={nodeKey}
       contentEditable={false}
       role="group"
-      aria-label={kind === "special"
+      aria-label={kind === "capability" ? `Tool ${title}` : kind === "special"
         ? `${title} Tag`
         : valid
           ? `Agent Mention ${title}`
@@ -619,13 +660,13 @@ function ComposerMentionToken({
       }}
     >
       <Box component="span" sx={{ px: 0.5, overflow: "hidden", textOverflow: "ellipsis" }}>
-        #{handle}
+        {display}
       </Box>
       <Box
         component="button"
         type="button"
         disabled={mutationLocked}
-        aria-label={`Remove #${handle}`}
+        aria-label={`Remove ${display}`}
         onMouseDown={event => event.preventDefault()}
         onClick={event => {
           event.preventDefault();
@@ -977,7 +1018,7 @@ function EditorBridge({
       if ($isComposerMentionNode(child) && child.isStructural()) {
         structuralChip = child;
       } else if (
-        ($isComposerMentionNode(child) || $isComposerProjectFileNode(child)) &&
+        ($isComposerMentionNode(child) || $isComposerProjectFileNode(child) || child instanceof ComposerCapabilityNode) &&
         offset + length <= start && !canonical.slice(offset + length, start).trim()
       ) {
         precedingChip = { start: offset };
@@ -1034,8 +1075,7 @@ function EditorBridge({
     isComposing: () => editor.isComposing(),
     // Native input can be queued before the update-listener cache catches up.
     getCanonicalText: () => editor.read("pending", $canonicalText),
-    getSelectionOffsets: () =>
-      editor.getEditorState().read(() => $selectionOffsets()),
+    getSelectionOffsets: () => editor.read("pending", $selectionOffsets),
     setSelectionOffsets: (start, end) => {
       editor.update(() => $setSelectionOffsets(start, end));
     },
@@ -1066,6 +1106,20 @@ function EditorBridge({
           $createComposerProjectFileNode(descriptor),
           ...(trailingText ? [$createTextNode(trailingText)] : []),
         ]);
+      }, { discrete: true });
+      focusAfterUpdate();
+    },
+    insertCapability: (label, invocation, caret) => {
+      editor.update(() => {
+        const text = $canonicalText();
+        const offset = Math.min(caret, text.length);
+        // Keep the provider's invocation intact and separate it from neighboring words.
+        const prefix = offset > 0 && !/\s/u.test(text[offset - 1]!) && !/^\s/u.test(invocation) ? " " : "";
+        const suffix = offset < text.length && !/\s/u.test(text[offset]!) && !/\s$/u.test(invocation) ? " " : "";
+        $setSelectionOffsets(offset, offset);
+        const selection = $getSelection();
+        if (!$isRangeSelection(selection)) return;
+        selection.insertNodes([new ComposerCapabilityNode(label, prefix + invocation + suffix)]);
       }, { discrete: true });
       focusAfterUpdate();
     },
@@ -1466,7 +1520,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, {
   const initialStructuralDestinationRef = useRef(structuralDestination);
   const initialConfig = useRef({
     namespace: "PonderosaComposer",
-    nodes: [ComposerMentionNode, ComposerProjectFileNode],
+    nodes: [ComposerMentionNode, ComposerProjectFileNode, ComposerCapabilityNode],
     onError(error: Error) {
       throw error;
     },

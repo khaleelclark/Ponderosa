@@ -6,7 +6,7 @@ import ChatBubbleOutline from '@mui/icons-material/ChatBubbleOutline';
 import PlayCircleOutline from '@mui/icons-material/PlayCircleOutline';
 import PlayArrowOutlined from '@mui/icons-material/PlayArrowOutlined';
 import SettingsOutlined from '@mui/icons-material/SettingsOutlined';
-import {Box,Button,Stack,Tooltip,Typography} from '@mui/material';
+import {Box,Button,IconButton,Stack,Tooltip,Typography} from '@mui/material';
 import {branchTabs,type BranchTab} from '../../branchesRouting';
 import {TabbedWorkspaceFrame} from '../WorkspaceFrame';
 import {SemanticStatusCircle,semanticStatusColorToken} from '../SemanticStatus';
@@ -28,8 +28,18 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
  </Box></Tooltip>;
  const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',shortLabel:'Runs',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
  const tabs={idPrefix:'branch',value:tab,label:'Workflow Views',onChange:onTab,items:branchTabs.map(value=>({value,...tabItems[value]}))};
- const runAction=onRun&&<Button ref={runButton} variant={!onReview&&runLabel==='Run once'?'contained':'soft'} disabled={runPending||runDisabled} aria-describedby={runDisabled&&published?'branch-availability-feedback':undefined}
-  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5},'@container (max-width: 58rem)':{'& .MuiButton-startIcon':{display:'none'}}}}>{runPending?'Submitting…':runLabel}</Button>;
+ const runDescription=runDisabled&&published?'branch-availability-feedback':undefined;
+ const runAction=onRun&&(runLabel==='Run once'
+  ?<Tooltip title={runPending?'Submitting…':'Run once'}><span style={{display:'inline-flex'}}>
+   <IconButton ref={runButton} aria-label="Run once" aria-busy={runPending||undefined} aria-describedby={runDescription}
+    disabled={runPending||runDisabled} onClick={onRun} color="primary"
+    sx={{width:32,height:32,'@media (max-width: 899.95px), (pointer: coarse)':{width:44,height:44}}}>
+    <PlayArrowOutlined fontSize="small"/>
+   </IconButton>
+  </span></Tooltip>
+  :<Button ref={runButton} variant="soft" disabled={runPending||runDisabled} aria-describedby={runDescription}
+   onClick={onRun} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5}}}>{runPending?'Submitting…':runLabel}</Button>);
+
  return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name}
   collapsedActions={<BranchHeaderActions onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}
     quickActions={[

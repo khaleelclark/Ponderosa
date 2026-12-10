@@ -77,12 +77,22 @@ try {
         } else {
           assert.ok(Math.abs(tabRect.y - titleRect.y) < 26, 'Desktop tabs are beside the title');
           assert.ok((await header.boundingBox()).height <= 55, 'Expanded desktop header is one compact row');
+          const tabsRect = await tabList.boundingBox();
+          const actionsRect = await toggle(true).locator('..').boundingBox();
+          assert.ok(Math.abs(actionsRect.x - tabsRect.x - tabsRect.width)<16, 'Tabs sit directly before the trailing actions');
           await tab.focus();
           await page.keyboard.press('Enter');
           assert.equal(await tab.getAttribute('aria-selected'), 'true');
         }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Document does not overflow horizontally');
         assert.ok(toggleRect.x + toggleRect.width <= width, 'Toggle remains inside viewport');
+        if (screen.label === 'Workflow Views') {
+          const play = header.getByRole('button', { name: 'Run once', exact: true });
+          await play.locator('svg').waitFor();
+          const playBox = await play.boundingBox();
+          assert.equal(playBox.width,phone?44:32);
+          assert.equal(playBox.height,phone?44:32);
+        }
         if (width === 1024 && screen.label === 'Workflow Views') {
           const density = header.locator('[data-tab-density]');
           const run = header.getByRole('button', { name: 'Run once', exact: true });

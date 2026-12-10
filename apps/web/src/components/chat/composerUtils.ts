@@ -520,7 +520,7 @@ export function matchingComposerCapabilities(
   const normalized = query.trim().toLocaleLowerCase();
   if (!normalized) return [...capabilities];
   return capabilities.filter((capability) =>
-    [capabilityDisplayName(capability), capability.label, capability.kind, capability.description].some((value) =>
+    [capabilityDisplayName(capability), capability.label, capability.id, capability.kind, capability.description].some((value) =>
       value.toLocaleLowerCase().includes(normalized)
     )
   );

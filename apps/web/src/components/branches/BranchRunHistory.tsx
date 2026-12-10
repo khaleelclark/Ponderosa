@@ -3,7 +3,8 @@ import type {WorkspaceReadIssue} from "../../workspaceAvailability";
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import FilterListIcon from '@mui/icons-material/FilterList';
-import {Alert,Box,Button,Checkbox,Dialog,DialogActions,DialogContent,DialogTitle,FormControlLabel,FormGroup,List,ListItemButton,Skeleton,Stack,Typography} from '@mui/material';
+import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
+import {Alert,Box,Button,Checkbox,Dialog,DialogActions,DialogContent,DialogTitle,FormControlLabel,FormGroup,IconButton,List,ListItemButton,Menu,MenuItem,Skeleton,Stack,Tooltip,Typography} from '@mui/material';
 import {notificationPreviewText,type BranchExecutionDto,type BranchRunStatus} from '@ponderosa/core';
 import {SemanticStatus} from '../SemanticStatus';
 import {BRANCH_STATUS_FILTERS,branchExecutionStatus,branchExecutionStatusValue} from './branchRunStatus';
@@ -29,10 +30,13 @@ export function BranchRunHistory({runs,selectedId,selectedRun,filters=[],onFilte
  read?:WorkspaceReadIssue;
  runs:readonly BranchExecutionDto[];selectedId:string;selectedRun?:BranchExecutionDto;filters?:readonly BranchRunStatus[];rememberedId?:string;
  onFilter(value:BranchRunStatus[]):void;onSelect(id:string,replace?:boolean):boolean;loading:boolean;error?:Error|null;onRetry():void;active?:boolean;
- hasMore:boolean;loadingMore:boolean;onMore():void;triggerEvents(onViewRun:(id:string)=>boolean,onViewRunExited:()=>void):ReactNode;children:ReactNode;
+ hasMore:boolean;loadingMore:boolean;onMore():void;triggerEvents(open:boolean,onClose:()=>void,onViewRun:(id:string)=>boolean,onExited:(viewedRun:boolean)=>void):ReactNode;children:ReactNode;
 }):JSX.Element {
  const [draftFilters,setDraftFilters]=useState<BranchRunStatus[]>();
- useLayoutEffect(()=>{if(!active)setDraftFilters(undefined)},[active]);
+ const [historyMenu,setHistoryMenu]=useState<HTMLElement|null>(null);
+ const [triggerHistoryOpen,setTriggerHistoryOpen]=useState(false);
+ const historyActions=useRef<HTMLButtonElement>(null);
+ useLayoutEffect(()=>{if(!active){setDraftFilters(undefined);setHistoryMenu(null);setTriggerHistoryOpen(false)}},[active]);
  const filterKey=filters.join(',');
  const filterSummary=filters.length===0?'All runs':filters.length===1
   ?BRANCH_STATUS_FILTERS.find(item=>item.value===filters[0])?.label:`${filters.length} statuses`;
@@ -71,8 +75,10 @@ export function BranchRunHistory({runs,selectedId,selectedRun,filters=[],onFilte
  const outside=Boolean(retained&&filters.length&&!filters.includes(branchExecutionStatusValue(retained)));
  const hasDetails=Boolean(selectedId||runs.length||loading);
  const selectRun=(id:string)=>{if(!onSelect(id))return false;setShowHistory(false);return true};
- const focusViewedRun=()=>{
-  if(active&&showHistory===false&&!desktop)detailScroll.current?.focus({preventScroll:true});
+ const restoreTriggerHistoryFocus=(viewedRun:boolean)=>{
+  if(!active)return;
+  if(viewedRun&&!desktop)detailScroll.current?.focus({preventScroll:true});
+  else historyActions.current?.focus({preventScroll:true});
  };
  const renderRun=(run:BranchExecutionDto)=>{const preview=runPreview(run);return <ListItemButton key={run.id} ref={run.id===selectedId?chosenRow:undefined} selected={run.id===selectedId} aria-current={run.id===selectedId?'true':undefined} onClick={()=>selectRun(run.id)} sx={{alignItems:'flex-start',borderRadius:1,minHeight:48,py:0.75}}>
   <Stack spacing={0.25} sx={{minWidth:0,width:'100%'}}>
@@ -88,12 +94,22 @@ export function BranchRunHistory({runs,selectedId,selectedRun,filters=[],onFilte
   <Box ref={layout} data-run-history-layout sx={{height:'100%',minHeight:0,display:'grid',gridTemplateColumns:'minmax(0, 1fr)','--branch-runs-desktop':'0',[desktopLayout]:{gridTemplateColumns:hasDetails?'minmax(14rem, 17rem) minmax(0, 1fr)':'minmax(0, 1fr)','--branch-runs-desktop':'1'}}}>
    <Box ref={historyScroll} onScroll={event=>{scroll.current.history=event.currentTarget.scrollTop}} component="section" aria-label="Run History" sx={{display:showHistory?'flex':'none',flexDirection:'column',minWidth:0,minHeight:0,overflow:'auto',p:2,borderRight:1,borderColor:'divider',[desktopLayout]:{display:'flex'}}}>
     <Stack spacing={1.5}>
-     <Typography variant="h6">Run History</Typography>
+     <Stack direction="row" alignItems="center" justifyContent="space-between">
+      <Typography variant="h6">Run History</Typography>
+      <Tooltip title="Run History actions">
+       <IconButton ref={historyActions} aria-label="Run History actions" aria-haspopup="menu" aria-expanded={Boolean(historyMenu)}
+        onClick={event=>setHistoryMenu(event.currentTarget)} sx={{width:44,height:44}}><MoreHorizIcon/></IconButton>
+      </Tooltip>
+     </Stack>
+     <Menu anchorEl={historyMenu} open={Boolean(historyMenu)} onClose={()=>setHistoryMenu(null)}
+      slotProps={{list:{'aria-label':'Run History actions'}}}>
+      <MenuItem onClick={()=>{setHistoryMenu(null);setTriggerHistoryOpen(true)}}>Trigger history</MenuItem>
+     </Menu>
      <Button fullWidth variant="outlined" startIcon={<FilterListIcon/>} aria-haspopup="dialog"
       onClick={()=>setDraftFilters([...filters])} sx={{justifyContent:'flex-start',minHeight:44}}>
       Filter runs · {filterSummary}
      </Button>
-     <Box>{triggerEvents(selectRun,focusViewedRun)}</Box>
+     {triggerEvents(active&&triggerHistoryOpen,()=>setTriggerHistoryOpen(false),selectRun,restoreTriggerHistoryFocus)}
      {active&&<Dialog open={draftFilters!==undefined} onClose={()=>setDraftFilters(undefined)} fullWidth maxWidth="xs" aria-labelledby="branch-run-filters-title">
       <DialogTitle id="branch-run-filters-title">Filter runs</DialogTitle>
       <DialogContent dividers>

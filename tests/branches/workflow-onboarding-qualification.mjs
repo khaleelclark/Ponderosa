@@ -247,7 +247,7 @@ try{
    const manualPath=`/api/branches/${blankId}`;
    await click(publish);
    await inspector.waitFor({state:'hidden'});
-   await page.waitForFunction(()=>document.activeElement?.textContent==='Run once');
+   await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Run once');
    assert.equal(await button('Run once').isEnabled(),true);
    const firstVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.deepEqual(f.ok(await f.api('GET',manualPath+'/executions')),[]);

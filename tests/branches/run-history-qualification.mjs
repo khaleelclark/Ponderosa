@@ -80,8 +80,8 @@ try{
   await history.getByText('This run is outside your filters',{exact:true}).waitFor();
   assert.equal(await historyList.locator('[aria-current="true"]').count(),0);
   assert.equal(await history.getByRole('list',{name:'Selected history run'}).locator('[aria-current="true"]').count(),1);
-  const filterBox=await filterButton.boundingBox(),eventBox=await history.getByRole('button',{name:'Trigger Events'}).boundingBox();
-  assert.ok(filterBox&&eventBox&&filterBox.width>eventBox.width&&eventBox.y>=filterBox.y+filterBox.height);
+  const filterBox=await filterButton.boundingBox(),menuBox=await history.getByRole('button',{name:'Run History actions'}).boundingBox();
+  assert.ok(filterBox&&menuBox&&filterBox.width>menuBox.width&&menuBox.y<filterBox.y);
   await activate(filterButton);
   assert.equal(await filterDialog.getByRole('checkbox',{name:'Failed',exact:true}).isChecked(),true);
   await activate(filterDialog.getByText('Completed',{exact:true}));

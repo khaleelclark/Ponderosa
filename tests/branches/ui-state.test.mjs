@@ -1275,7 +1275,7 @@ test('Workflow header keeps exact labeled actions available in both header state
   name:'Workflow',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},
   onRun:run,onReview:review,
  }).props.children;
- assert.equal(frame.props.actionRow.props.children[0].props.onClick,run);
+ assert.equal(frame.props.actionRow.props.children[0].props.children.props.children.props.onClick,run);
  assert.equal(frame.props.actionRow.props.children[1].props.onClick,review);
  assert.deepEqual(frame.props.collapsedActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
   ['Run once',run],['Review and publish changes',review],
@@ -1729,11 +1729,11 @@ test('Branch tabs and execution-control deep links share canonical semantic orde
  assert.equal(parseBranchRoute('?branch=b&tab=workflow&section=execution-controls').settingsSection,undefined);
 });
 
-test('every Branch tab keeps a labeled Run once action with the overflow',()=>{
+test('every Branch tab keeps an accessible play action with the overflow',()=>{
  let opened=0;const props={name:'An unusually long workflow title',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},onRename(){},onRun(){opened++}};
- const action=extra=>BranchWorkspaceHeader({...props,...extra}).props.children.props.primaryActions.props.children[0];
+ const action=extra=>BranchWorkspaceHeader({...props,...extra}).props.children.props.primaryActions.props.children[0].props.children.props.children;
  for(const tab of ['workflow','executions','chats','settings']){
-  const run=action({tab});assert.equal(run.props.children,'Run once');assert.equal(run.props.sx.whiteSpace,'nowrap');run.props.onClick();
+  const run=action({tab});assert.equal(run.props['aria-label'],'Run once');assert.equal(run.props.sx.width,32);run.props.onClick();
  }
  assert.equal(opened,4);assert.equal(action({tab:'workflow',runPending:true}).props.disabled,true);
  assert.equal(action({tab:'executions',runDisabled:true}).props.disabled,true);

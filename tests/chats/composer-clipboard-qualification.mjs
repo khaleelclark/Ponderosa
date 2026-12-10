@@ -44,7 +44,9 @@ try {
       if (surface==='core-shared') {
         await page.getByRole('button',{name:'Add Attachment Or Capability'}).click();
         const chooser=page.waitForEvent('filechooser');
-        await page.getByRole('menu',{name:'Add Attachment Or Runtime Capability'}).getByRole('menuitem',{name:/^Files/}).click();
+        const attachments=page.getByRole('menu',{name:'Add Attachment Or Runtime Capability'});
+        await attachments.getByRole('menuitem',{name:'Files and folders',exact:true}).click();
+        await attachments.getByRole('menuitem',{name:'Choose files',exact:true}).click();
         await (await chooser).setFiles({name:'synthetic-note.txt',mimeType:'text/plain',buffer:Buffer.from('Synthetic attachment')});
         const remove=page.getByRole('button',{name:'Remove synthetic-note.txt'});await remove.waitFor();
         const bounds=await remove.evaluate(button=>{
