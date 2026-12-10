@@ -90,7 +90,6 @@ import {
 import {
   ComposerAttachmentList,
   ComposerDestinationBar,
-  ComposerProjectDestinationAction,
   ComposerSendActions,
 } from "./Composer.parts";
 import {
@@ -127,7 +126,8 @@ import {
   engineCommandDisabledReason,
   hydratedDraftContent,
   hydratedPastedTextContent,
-  insertComposerCapability,
+  composerCapabilityDisabledReason,
+  capabilityDisplayName,
   matchingComposerCapabilities,
   matchingEngineCommands,
   ownedDraftRevisionAfterObservation,
@@ -473,6 +473,7 @@ export function Composer({
   const capabilityListId = useId();
   const [capabilityMenuAnchor, setCapabilityMenuAnchor] =
     useState<HTMLElement | null>(null);
+  const capabilityCaret = useRef<number>();
   const [capabilityFilter, setCapabilityFilter] = useState("");
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const appliedInsertRequest = useRef<string>();
@@ -1161,33 +1162,6 @@ export function Composer({
       : destinationMode === "target-required" && unresolvedAmbiguousTarget
           ? `#${unresolvedAmbiguousTarget} matches more than one Agent. Use a message's # action to choose the exact Agent.`
           : undefined;
-  const toggleNewAgentDestination = () => {
-    if (draftMutationLockedRef.current) return;
-    const selectingNewAgent = !newAgentSelected;
-    update(current => {
-      if (!selectingNewAgent) {
-        const next = removeComposerDestinations(current, [NEW_AGENT_DESTINATION_HANDLE]);
-        return destinationMode === "project-chat" && defaultDestination
-          ? prependComposerDestination(next, defaultDestination.handle)
-          : next;
-      }
-      return prependComposerDestination(
-        removeComposerDestinations(current, [
-          NEW_AGENT_DESTINATION_HANDLE,
-          ...targetRequiredHandles,
-          ...authoredProjectDestinationHandles,
-          "broadcast",
-          "everyone",
-        ]),
-        NEW_AGENT_DESTINATION_HANDLE,
-      );
-    });
-    if (selectingNewAgent) requiredRecipient?.onClear();
-    setActiveDefaultDestination(
-      selectingNewAgent || destinationMode === "project-chat" ? undefined : defaultDestination,
-    );
-    requestAnimationFrame(() => inputRef.current?.focus());
-  };
   const clearActiveDefaultDestination = useCallback(() => {
     if (draftMutationLockedRef.current) return;
     setActiveDefaultDestination(undefined);
@@ -2277,14 +2251,11 @@ export function Composer({
 
   const applyCapability = (capability: EngineComposerCapability) => {
     if (draftMutationLockedRef.current) return;
-    const inserted = insertComposerCapability(text, caret, capability);
-    if (!inserted) return;
-    inputRef.current?.replaceCanonicalRange(0, text.length, inserted.text, {
-      caret: inserted.caret,
-    });
+    if (!capability.insertText || composerCapabilityDisabledReason(capability)) return;
+    inputRef.current?.insertCapability(capabilityDisplayName(capability), capability.insertText, capabilityCaret.current ?? caret);
+    capabilityCaret.current = undefined;
     setCapabilityMenuAnchor(null);
     setCapabilityFilter("");
-    setCaret(inserted.caret);
   };
 
   const visibleCapabilities = matchingComposerCapabilities(
@@ -3167,12 +3138,18 @@ export function Composer({
           visibleCapabilities={visibleCapabilities}
           onFiles={addFiles}
           onFolderFiles={files => { void importAttachments(files); }}
+          onRememberCaret={() => {
+            const editor = inputRef.current;
+            capabilityCaret.current = editor?.isFocused() ? editor.getSelectionOffsets().end : caret;
+          }}
           onOpen={anchor => {
+            capabilityCaret.current ??= caret;
             setCapabilityFilter("");
             setCapabilityMenuAnchor(anchor);
             void Promise.resolve(onCapabilitiesOpen?.()).catch(() => undefined);
           }}
           onClose={() => {
+            capabilityCaret.current = undefined;
             setCapabilityMenuAnchor(null);
             setCapabilityFilter("");
           }}
@@ -3859,18 +3836,6 @@ export function Composer({
           "& > *": { flexShrink: { xs: 0, md: undefined } },
         }}>
         {!assistantMessages && capabilityPicker}
-        {destinationMode === "project-chat" ? (
-          <ComposerProjectDestinationAction
-            disabled={draftMutationLocked}
-            newAgentSelected={newAgentSelected}
-            toggleNewAgent={toggleNewAgentDestination}
-            replyDestination={!newAgentSelected && defaultDestination && mentionedHandles.some(
-              handle => handle.toLocaleLowerCase() === defaultDestination.handle.toLocaleLowerCase(),
-            )
-              ? defaultDestination.binding?.currentTitle ?? defaultDestination.handle
-              : undefined}
-          />
-        ) : null}
         {leadingControls ? (
           <Box sx={{ minWidth: 0, maxWidth: "100%" }}>
             {leadingControls}

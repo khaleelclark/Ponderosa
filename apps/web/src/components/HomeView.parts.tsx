@@ -11,7 +11,7 @@ export function HomeSection({
   children,
 }: {
   title: string;
-  description: string;
+  description?: string;
   action?: JSX.Element;
   children: ReactNode;
 }): JSX.Element {
@@ -20,7 +20,7 @@ export function HomeSection({
       <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: { xs: 0.75, sm: 1.25 }, minWidth: 0 }}>
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography variant="h6" component="h2" fontWeight={800} noWrap>{title}</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ "@container (max-width: 680px)": { display: "none" } }}>{description}</Typography>
+          {description && <Typography variant="body2" color="text.secondary" sx={{ "@container (max-width: 680px)": { display: "none" } }}>{description}</Typography>}
         </Box>
         {action}
       </Stack>

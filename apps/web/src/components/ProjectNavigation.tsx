@@ -129,13 +129,12 @@ export function ProjectRail({
         sx={{
           gridRow: 2,
           display: "grid",
-          gridTemplateColumns: `repeat(${PROJECT_MODES.length}, minmax(0, 1fr))`,
+          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
           gap: 0.5,
           borderBottom: 1,
           borderColor: "divider",
           px: 1.25,
-          pt: 0.75,
-          pb: 0.75,
+          py: 0.375,
         }}
       >
         <AssistantEntry wide selected={sections.active==="assistant"} href={route.kind==="assistant"?routeToPath(route):routeToPath({kind:"assistant",returnTo:assistantReturnPath(routeToPath(route))})} onOpen={onOpenAssistant}/>
@@ -177,7 +176,7 @@ export function ProjectRail({
             }}
             sx={{
               minWidth: 0,
-              minHeight: drawer ? 44 : 40,
+              minHeight: drawer ? 44 : 36,
               gap: 0.5,
               px: 0.5,
               borderRadius: 2,

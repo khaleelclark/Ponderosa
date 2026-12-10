@@ -1,3 +1,4 @@
+import { ponderosaLayoutTokens as layout } from "../theme";
 import MenuIcon from "@mui/icons-material/Menu";
 import { IconButton, Tooltip } from "@mui/material";
 import { createContext, useContext, type ReactNode, type Ref } from "react";
@@ -37,8 +38,8 @@ export function MobileNavigationButton(): JSX.Element | null {
         onClick={event => navigation.onOpen(event.currentTarget)}
         sx={{
           display: { xs: "inline-flex", md: navigation.desktopVisible ? "inline-flex" : "none" },
-          width: 40,
-          height: 40,
+          width: { xs: layout.touchTarget, md: layout.iconControlSize },
+          height: { xs: layout.touchTarget, md: layout.iconControlSize },
           ml: -0.5,
           flex: "0 0 auto",
         }}

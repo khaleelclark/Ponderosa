@@ -1,3 +1,10 @@
+import AttachFileIcon from "@mui/icons-material/AttachFile";
+import PhotoOutlinedIcon from "@mui/icons-material/PhotoOutlined";
+import PhotoCameraOutlinedIcon from "@mui/icons-material/PhotoCameraOutlined";
+import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
+import AutoAwesomeOutlinedIcon from "@mui/icons-material/AutoAwesomeOutlined";
+import ExtensionOutlinedIcon from "@mui/icons-material/ExtensionOutlined";
+import AppsOutlinedIcon from "@mui/icons-material/AppsOutlined";
 import AddIcon from "@mui/icons-material/Add";
 import ArticleIcon from "@mui/icons-material/Article";
 import CloseIcon from "@mui/icons-material/Close";
@@ -7,9 +14,7 @@ import {
   Alert,
   Box,
   Button,
-  Chip,
   ClickAwayListener,
-  Divider,
   Dialog,
   DialogActions,
   DialogContent,
@@ -47,7 +52,6 @@ import {
   type ComposerMentionDescriptor,
 } from "./ComposerEditor";
 import {
-  COMPOSER_MAX_FILE_BYTES,
   COMPOSER_MAX_FILES,
   composerCapabilityDisabledReason,
   engineCommandDisabledReason,
@@ -320,6 +324,7 @@ export function ComposerCapabilityPicker({
   onFiles,
   onFolderFiles,
   onOpen,
+  onRememberCaret,
   onClose,
   onFilterChange,
   onApplyCapability,
@@ -340,12 +345,15 @@ export function ComposerCapabilityPicker({
   onFiles(files: File[]): void;
   onFolderFiles(files: File[]): void;
   onOpen(anchor: HTMLElement): void;
+  onRememberCaret(): void;
   onClose(): void;
   onFilterChange(value: string): void;
   onApplyCapability(capability: EngineComposerCapability): void;
 }): JSX.Element {
   const maximumFiles = assetLimits?.maxAssetsPerMessage ?? COMPOSER_MAX_FILES;
   const photoInput = useRef<HTMLInputElement>(null);
+  const cameraInput = useRef<HTMLInputElement>(null);
+  const resultList = useRef<HTMLUListElement>(null);
   const folderInput = useRef<HTMLInputElement | null>(null);
   const folderPickerSupported = "webkitdirectory" in HTMLInputElement.prototype;
   const capabilityGroups = [
@@ -355,8 +363,22 @@ export function ComposerCapabilityPicker({
     { label: "Unavailable Options", items: visibleCapabilities.filter(item => item.status !== "available") },
   ].filter(group => group.items.length > 0);
   const mobile = useMediaQuery(useTheme().breakpoints.down("md"));
-  const [browseCapabilities, setBrowseCapabilities] = useState(false);
-  const showCapabilities = !mobile || browseCapabilities;
+  const phone = useMediaQuery("(max-width: 899.95px) and (pointer: coarse)");
+  const canCapture = phone && "capture" in HTMLInputElement.prototype;
+  const [chooseFiles, setChooseFiles] = useState(false);
+  const attachmentReason = !attachmentsEnabled
+    ? attachmentsUnavailableReason ?? "Attachments are not supported in this chat."
+    : fileCount >= maximumFiles ? `Remove an attachment before adding another (up to ${maximumFiles}).` : undefined;
+  const query = filter.trim().toLocaleLowerCase();
+  const matches = (labels: string) => labels.toLocaleLowerCase().includes(query);
+  const attachmentRows = [
+    { label: "Files and folders", aliases: "files and folders documents zip upload", icon: <AttachFileIcon fontSize="small"/>, select: () => setChooseFiles(true) },
+    { label: "Photos", aliases: "photos images pictures", icon: <PhotoOutlinedIcon fontSize="small"/>, select: () => { onClose(); photoInput.current?.click(); } },
+    ...(canCapture ? [{ label: "Camera", aliases: "camera capture photo", icon: <PhotoCameraOutlinedIcon fontSize="small"/>, select: () => { onClose(); cameraInput.current?.click(); } }] : []),
+  ].filter(row => matches(row.aliases));
+  useEffect(() => {
+    if (resultList.current) resultList.current.scrollTop = 0;
+  }, [query, chooseFiles]);
   const [popper, setPopper] = useState<{ update(): Promise<unknown> } | null>(null);
   useEffect(() => {
     if (!mobile || !menuAnchor || !popper) return;
@@ -410,6 +432,11 @@ export function ComposerCapabilityPicker({
           event.target.value = "";
         }}
       />
+      {canCapture && <input ref={cameraInput} aria-label="Take Photo" hidden type="file" accept="image/*" capture="environment"
+        onChange={event => {
+          onFiles(Array.from(event.target.files ?? []));
+          event.target.value = "";
+        }}/>}
       <Tooltip title={mobile ? "" : "Add An Image, File, Skill, Plugin, Or Connector"}>
         <span>
           <IconButton
@@ -419,8 +446,10 @@ export function ComposerCapabilityPicker({
             aria-expanded={Boolean(menuAnchor)}
             aria-controls={menuAnchor ? listId : undefined}
             disabled={disabled}
+            onPointerDown={onRememberCaret}
+            onMouseDown={event => event.preventDefault()}
             onClick={event => {
-              setBrowseCapabilities(false);
+              setChooseFiles(false);
               onOpen(event.currentTarget);
             }}
           >
@@ -453,176 +482,73 @@ export function ComposerCapabilityPicker({
               }
             }}
           >
-            {showCapabilities && <Box sx={{ p: 1, borderBottom: 1, borderColor: "divider", flexShrink: 0 }}>
-              {mobile && <Button color="inherit" variant="text" size="small" onClick={() => { setBrowseCapabilities(false); onFilterChange(""); }}>← Back</Button>}
-              <TextField
-                autoFocus={!mobile}
-                fullWidth
-                size="small"
-                value={filter}
-                onChange={event => onFilterChange(event.target.value)}
-                placeholder={mobile ? "Search skills & connectors" : "Find a skill, plugin, or connector"}
-                inputProps={{ "aria-label": "Filter Runtime Capabilities" }}
-                sx={isIOSDevice() ? { "& input": { fontSize: "1rem" } } : undefined}
-              />
-            </Box>}
-            <MenuList
-              dense
-              id={listId}
-              aria-label="Add Attachment Or Runtime Capability"
-              sx={{
-                maxHeight: mobile ? 260 : "min(38vh, 300px)",
-                minHeight: 0,
-                overflowY: "auto",
-                overscrollBehavior: "contain",
-              }}
-            >
-              {(!mobile || !browseCapabilities) && <ListSubheader sx={{ lineHeight: "32px", bgcolor: "background.paper", fontWeight: 800 }}>Attachments</ListSubheader>}
-              {(!mobile || !browseCapabilities) && ["Photos", "Files", "Folder"].map(label => <MenuItem
-                key={label}
-                disabled={!attachmentsEnabled || fileCount >= maximumFiles || (label === "Folder" && !folderPickerSupported)}
-                onClick={() => {
+            <Box sx={{ p: 1, borderBottom: 1, borderColor: "divider", flexShrink: 0 }}>
+              {chooseFiles ? <Button color="inherit" onClick={() => setChooseFiles(false)}>Back to attachments and tools</Button>
+                : <TextField
+                  autoFocus={!mobile}
+                  fullWidth
+                  size="small"
+                  value={filter}
+                  onChange={event => onFilterChange(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key !== "ArrowDown") return;
+                    event.preventDefault();
+                    resultList.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus();
+                  }}
+                  placeholder="Search attachments and tools"
+                  inputProps={{ "aria-label": "Filter Runtime Capabilities" }}
+                  sx={isIOSDevice() ? { "& input": { fontSize: "1rem" } } : undefined}
+                />}
+            </Box>
+            <MenuList dense ref={resultList} id={listId} aria-label="Add Attachment Or Runtime Capability"
+              sx={{ minHeight: 0, overflowY: "auto", overscrollBehavior: "contain",
+                "& .MuiMenuItem-root": { minHeight: mobile ? 44 : 36, gap: 1, whiteSpace: "normal" } }}>
+              {chooseFiles ? <>
+                <MenuItem autoFocus onClick={() => { onClose(); fileInput.current?.click(); }}>
+                  <AttachFileIcon fontSize="small"/> Choose files
+                </MenuItem>
+                {folderPickerSupported ? <MenuItem onClick={() => { onClose(); folderInput.current?.click(); }}>
+                  <FolderOpenOutlinedIcon fontSize="small"/> Choose a folder
+                </MenuItem> : <ListSubheader sx={{lineHeight:1.5,py:1,whiteSpace:"normal"}}>
+                  Folder selection is unavailable in this browser. Attach a ZIP instead.
+                </ListSubheader>}
+                {folderPickerSupported && <ListSubheader sx={{lineHeight:1.5,py:1,whiteSpace:"normal"}}>{FOLDER_PICKER_NOTE}</ListSubheader>}
+              </> : <>
+                {attachmentRows.map(row => <MenuItem key={row.label} disabled={Boolean(attachmentReason)} onClick={row.select}>
+                  {row.icon}<Typography variant="body2">{row.label}</Typography>
+                </MenuItem>)}
+                {attachmentRows.length > 0 && attachmentReason && <ListSubheader sx={{lineHeight:1.5,py:1,whiteSpace:"normal"}}>{attachmentReason}</ListSubheader>}
+                {!query && menuActions?.map(action => <MenuItem key={action.id} disabled={action.disabled} onClick={() => {
                   onClose();
-                  (label === "Photos" ? photoInput : label === "Folder" ? folderInput : fileInput).current?.click();
-                }}
-                sx={{
-                  whiteSpace: "normal",
-                  alignItems: "flex-start",
-                  minHeight: 54,
-                }}
-              >
-                <Box>
-                  <Typography variant="body2">{label}</Typography>
-                  {(!mobile || label === "Folder" || !attachmentsEnabled || fileCount >= maximumFiles) && <Typography variant="caption" color="text.secondary">
-                    {!attachmentsEnabled
-                      ? (attachmentsUnavailableReason ??
-                        "Attachments are not supported in this chat.")
-                      : fileCount >= maximumFiles
-                        ? "Remove an attachment before adding another."
-                        : label === "Photos"
-                          ? `PNG, JPEG, WebP, HEIC, GIF, or AVIF · ${Math.floor((assetLimits?.maxFileBytes ?? COMPOSER_MAX_FILE_BYTES) / 1024 / 1024)} MiB each`
-                          : label === "Folder" ? folderPickerSupported ? `ZIP with paths · up to 2,048 entries. ${FOLDER_PICKER_NOTE}` : "Folder selection is unavailable in this browser. Attach a ZIP instead."
-                          : `Up to ${maximumFiles} files, including fonts, documents, code, media and archives · ${Math.floor((assetLimits?.maxFileBytes ?? COMPOSER_MAX_FILE_BYTES) / 1024 / 1024)} MiB each`}
-                  </Typography>}
-                </Box>
-              </MenuItem>)}
-              {!browseCapabilities && menuActions?.map(action => <MenuItem
-                key={action.id}
-                disabled={action.disabled}
-                onClick={() => {
-                  const trigger = menuAnchor;
-                  onClose();
-                  trigger?.focus({ preventScroll: true });
+                  menuAnchor?.focus({ preventScroll: true });
                   action.onSelect();
-                }}
-                sx={{ minHeight: mobile ? 48 : 46, gap: 1, whiteSpace: "normal" }}
-              >
-                {action.icon ? <Box aria-hidden sx={{ display: "flex", color: "text.secondary" }}>{action.icon}</Box> : null}
-                <Box sx={{ minWidth: 0 }}>
-                  <Typography variant="body2">{action.label}</Typography>
-                  {action.description ? <Typography variant="caption" color="text.secondary" sx={{ display: "block", overflowWrap: "anywhere" }}>
-                    {action.description}
-                  </Typography> : null}
-                </Box>
-              </MenuItem>)}
-              {mobile && !browseCapabilities && <MenuItem sx={{ minHeight: 48 }} onClick={() => setBrowseCapabilities(true)}>Skills &amp; Connectors</MenuItem>}
-              {!mobile && <Divider />}
-              {showCapabilities && ((capabilities ?? []).length === 0 ? (
-                <MenuItem disabled sx={{ whiteSpace: "normal" }}>
-                  <Typography variant="caption">
-                    No runtime skills, plugins, or connectors are currently
-                    available.
-                  </Typography>
-                </MenuItem>
-              ) : visibleCapabilities.length === 0 ? (
-                <MenuItem disabled>
-                  <Typography variant="caption">
-                    No capabilities match “{filter.trim()}”.
-                  </Typography>
-                </MenuItem>
-              ) : (
-                capabilityGroups.flatMap(group => [
-                  <ListSubheader key={`heading:${group.label}`} sx={{ lineHeight: "32px", bgcolor: "background.paper", fontWeight: 800 }}>{group.label}</ListSubheader>,
+                }}>
+                  {action.icon}<Box sx={{minWidth:0}}>
+                    <Typography variant="body2">{action.label}</Typography>
+                    {action.description && <Typography variant="caption" color="text.secondary">{action.description}</Typography>}
+                  </Box>
+                </MenuItem>)}
+                {capabilityGroups.flatMap(group => [
+                  <ListSubheader key={group.label} sx={{ lineHeight: "26px", bgcolor: "background.paper" }}>{group.label}</ListSubheader>,
                   ...group.items.map(capability => {
-                  const reason = composerCapabilityDisabledReason(capability);
-                  const automatic =
-                    capability.status === "available" && !capability.insertText;
-                  return (
-                    <MenuItem
-                      key={capability.id}
-                      disabled={Boolean(reason)}
-                      onClick={() => onApplyCapability(capability)}
-                      sx={{
-                        whiteSpace: "normal",
-                        alignItems: "flex-start",
-                        minHeight: mobile ? 48 : 58,
-                        py: 0.75,
-                        ...(automatic
-                          ? {
-                              "&.Mui-disabled": {
-                                opacity: 1,
-                                cursor: "default",
-                              },
-                            }
-                          : {}),
-                      }}
-                    >
-                      <Box sx={{ minWidth: 0, width: "100%" }}>
-                        <Stack
-                          direction="row"
-                          spacing={0.75}
-                          sx={{ alignItems: "center", minWidth: 0 }}
-                        >
-                          <Typography
-                            variant="body2"
-                            noWrap
-                            sx={{
-                              flex: 1,
-                              fontWeight: 650,
-                              color: automatic ? "text.primary" : undefined,
-                            }}
-                          >
-                            {capabilityDisplayName(capability)}
-                          </Typography>
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            color={automatic ? "success" : "default"}
-                            label={capability.kind}
-                          />
-                        </Stack>
-                        {!mobile && <Typography
-                          variant="caption"
-                          color="text.secondary"
-                          sx={{
-                            display: "-webkit-box",
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: "vertical",
-                            overflow: "hidden",
-                            overflowWrap: "anywhere",
-                            lineHeight: 1.35,
-                          }}
-                        >
-                          {capability.description}
-                        </Typography>}
-                        {reason ? (
-                          <Typography
-                            variant="caption"
-                            color={
-                              automatic ? "text.secondary" : "text.disabled"
-                            }
-                            noWrap
-                            sx={{ display: "block" }}
-                          >
-                            {reason}
-                          </Typography>
-                        ) : null}
+                    const reason = composerCapabilityDisabledReason(capability);
+                    const Icon = capability.kind === "skill" ? AutoAwesomeOutlinedIcon
+                      : capability.kind === "plugin" ? ExtensionOutlinedIcon : AppsOutlinedIcon;
+                    return <MenuItem key={capability.id} disabled={Boolean(reason)} onClick={() => onApplyCapability(capability)}
+                      sx={{ "&.Mui-disabled": {opacity: 1}, alignItems: "center" }}>
+                      <Icon fontSize="small" color="action"/>
+                      <Box sx={{minWidth:0}}>
+                        <Typography variant="body2" sx={{overflowWrap:"anywhere"}}>{capabilityDisplayName(capability)}</Typography>
+                        {(reason || capability.description) && <Typography variant="caption" color="text.secondary" sx={{
+                          display:"-webkit-box",WebkitLineClamp:reason?2:1,WebkitBoxOrient:"vertical",overflow:"hidden",overflowWrap:"anywhere",
+                        }}>{reason || capability.description}</Typography>}
                       </Box>
-                    </MenuItem>
-                  );
+                    </MenuItem>;
                   }),
-                ])
-              ))}
+                ])}
+                {visibleCapabilities.length === 0 && attachmentRows.length === 0 && <MenuItem disabled>No matches for “{filter.trim()}”.</MenuItem>}
+                {!query && !capabilities?.length && <MenuItem disabled>No runtime tools available.</MenuItem>}
+              </>}
             </MenuList>
           </Paper>
         </ClickAwayListener>

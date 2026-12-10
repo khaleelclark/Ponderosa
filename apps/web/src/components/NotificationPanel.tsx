@@ -527,28 +527,23 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       setClearing(false);
     }
   };
-  return <><Dialog TransitionProps={{onEntered:()=>setEntered(true),onExit:()=>setEntered(false)}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
+  const emptyInbox = Boolean(firstPage && !loading && !loadFailed && !error && !externalError &&
+    !openActionCount && !unreadUpdateCount && !visibleNotifications.length && !nextCursor);
+  return <><Dialog TransitionProps={{onEntered:()=>setEntered(true),onExit:()=>setEntered(false)}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth={emptyInbox ? "xs" : "sm"} aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
     <Box component="header" sx={{ px: { xs: 2, sm: 3 }, pt: "max(16px, env(safe-area-inset-top, 0px))", pb: 1, flexShrink: 0 }}>
-      <Typography
-        id="notifications-title"
-        component="h2"
-        sx={{ position: "absolute", width: "1px", height: "1px", p: 0, m: "-1px", overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap", border: 0 }}
-      >
-        Notifications
-      </Typography>
       <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
         <Box sx={{ minWidth: 0, flex: 1 }}>
-          <Typography variant="h6" component="span" aria-hidden="true">Notifications</Typography>
-          <Typography variant="body2" color="text.secondary">{!firstPage ? loadFailed ? "Notifications unavailable" : "Loading notifications…" : notificationSummaryText(openActionCount, unacknowledgedActionCount, unreadUpdateCount)}</Typography>
+          <Typography id="notifications-title" variant="h6" component="h2">Notifications</Typography>
+          {firstPage && !emptyInbox && <Typography variant="body2" color="text.secondary">{notificationSummaryText(openActionCount, unacknowledgedActionCount, unreadUpdateCount)}</Typography>}
         </Box>
         <IconButton ref={closeButton} aria-label="Close Notifications" onClick={onClose}><CloseIcon /></IconButton>
       </Stack>
     </Box>
-    <Tabs value={filter} onChange={(_event, value) => setFilter(value as NotificationFilter)} aria-label="Notification Filters" sx={{ px: { xs: 1, sm: 2 }, minHeight: 42 }}>
+    {!emptyInbox && <Tabs value={filter} onChange={(_event, value) => setFilter(value as NotificationFilter)} aria-label="Notification Filters" sx={{ px: { xs: 1, sm: 2 }, minHeight: 42 }}>
       <Tab value="attention" label={`Needs Action (${openActionCount})`} sx={{ minHeight: 42 }} />
       <Tab value="updates" label={`Updates (${unreadUpdateCount})`} sx={{ minHeight: 42 }} />
-    </Tabs>
-    <DialogContent ref={scrollContent} dividers sx={{ px: { xs: 1, sm: 2 }, py: 1.5, overflowX: "hidden", overscrollBehavior: "contain", minWidth: 0 }}>
+    </Tabs>}
+    <DialogContent ref={scrollContent} dividers={!emptyInbox} sx={{ px: { xs: 1, sm: 2 }, py: 1.5, overflowX: "hidden", overscrollBehavior: "contain", minWidth: 0 }}>
       {error ? <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert> : null}
       {externalError&&<Alert severity="error" sx={{mb:1}} action={externalErrorAction??(onRetryExternal?<Button onClick={onRetryExternal}>Retry</Button>:undefined)}>{externalError}</Alert>}
       {loadFailed ? <Alert severity="warning" sx={{ mb: 1 }} action={onRetry ? <Button color="inherit" onClick={onRetry}>Retry</Button> : undefined}>{firstPage ? "Notifications could not refresh. Showing the last loaded notifications." : "Notifications could not be loaded. Try again."}</Alert> : !firstPage && loading ? <Typography role="status">Loading notifications…</Typography> : null}
@@ -605,7 +600,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
             </List>
           </Box>;
         })}
-        {firstPage && !loadFailed && !loading && visibleNotifications.length === 0 && totalForFilter === 0 ? <Box sx={{ py: 3, textAlign: "center" }}><Typography fontWeight={650}>{filter === "attention" ? "Nothing Needs Attention" : "No Unread Updates"}</Typography><Typography variant="body2" color="text.secondary">{filter === "attention" ? "Questions remain until answered or skipped; other alerts can be dismissed." : "New Agent responses and broadcasts will appear here."}</Typography></Box> : null}
+        {firstPage && !loadFailed && !loading && visibleNotifications.length === 0 && totalForFilter === 0 ? <Typography color="text.secondary" sx={{ py: .5 }}>{emptyInbox || filter === "attention" ? "Nothing Needs Attention" : "No Unread Updates"}</Typography> : null}
         {reconcilingOlder ? <Typography variant="caption" color="text.secondary" role="status">
           Refreshing loaded notification history…
         </Typography> : null}
@@ -621,11 +616,11 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
         </Button> : null}
       </Stack>
     </DialogContent>
-    <DialogActions sx={{ px: { xs: 2, sm: 3 }, pt: 1, pb: "max(12px, env(safe-area-inset-bottom, 0px))", flexShrink: 0 }}>
+    {!emptyInbox && <DialogActions sx={{ px: { xs: 2, sm: 3 }, pt: 1, pb: "max(12px, env(safe-area-inset-bottom, 0px))", flexShrink: 0 }}>
       <Button disabled={clearing || totalForFilter === 0} onClick={() => void clearAll()}>
         {clearing ? "Clearing…" : filter === "attention" ? "Clear Alerts" : "Clear Updates"}
       </Button>
-    </DialogActions>
+    </DialogActions>}
   </Dialog>
   </>;
 }

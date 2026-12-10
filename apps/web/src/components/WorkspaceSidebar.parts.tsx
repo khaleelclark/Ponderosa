@@ -184,10 +184,10 @@ function SharedSidebarPanel({
           direction="row"
           sx={{
             alignItems: "baseline",
-            pl: 2.25,
-            pr: drawer ? 7 : 2.25,
-            pt: 2,
-            pb: 1.25,
+            pl: 1.5,
+            pr: 1.5,
+            pt: .75,
+            pb: .5,
           }}
         >
           <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -198,7 +198,7 @@ function SharedSidebarPanel({
           </Typography>}
         </Stack>
       )}
-      {hideSearch ? <Box /> : <Box sx={{ px: drawer ? 1.5 : 1.75, pb: drawer ? 0.75 : 1.5 }}>
+      {hideSearch ? <Box /> : <Box sx={{ px: 1.25, pb: .5 }}>
         <TextField
           fullWidth
           size="small"
