@@ -124,6 +124,19 @@ export interface TabbedWorkspaceFrameProps<T extends string> {
 type TabDensity = "full" | "short" | "icon";
 
 const touch = "@media (max-width: 899.95px), (pointer: coarse)";
+const tabIconSize = 20;
+const labeledTabSx = {
+  typography: "button",
+  px: .875,
+  gap: .5,
+  whiteSpace: "nowrap",
+  fontSize: ".8125rem",
+} as const;
+const shortTabSx = { px: .375, gap: .375 } as const;
+
+function workspaceTabLabel(item: WorkspaceTabItem<string>, density: TabDensity) {
+  return density === "short" ? item.shortLabel ?? item.label : item.label;
+}
 const headerControl = {
   width: layout.iconControlSize,
   height: layout.iconControlSize,
@@ -159,19 +172,19 @@ export function WorkspaceTabBar<T extends string>({ value, items, onChange, labe
         disabled={item.disabled}
         icon={item.icon}
         iconPosition="start"
-        label={density === "icon" ? undefined : density === "short" ? item.shortLabel ?? item.label : item.label}
+        label={density === "icon" ? undefined : workspaceTabLabel(item, density)}
         aria-label={item.label}
         aria-description={item.description}
         sx={{
           minHeight: layout.controlHeight,
           minWidth: layout.controlHeight,
           [touch]: { minHeight: layout.touchTarget, minWidth: layout.touchTarget },
-          px: density === "icon" ? 0 : .875,
+          ...labeledTabSx,
+          ...(density === "short" ? shortTabSx : density === "icon" ? { px: 0 } : {}),
           py: .25,
-          gap: .5,
-          whiteSpace: "nowrap",
-          fontSize: ".8125rem",
-          "& .MuiTab-icon": { m: 0 },
+          "& .MuiTab-icon": { m: 0, width: tabIconSize, height: tabIconSize,
+            "& > svg": { width: tabIconSize, height: tabIconSize },
+          },
         }}
       />)}
     </Tabs>
@@ -304,51 +317,72 @@ export function TabbedWorkspaceFrame<T extends string>({
   const { collapsed, toggleCollapsed } = useWorkspaceHeaderCollapse();
   const mobile = useMediaQuery("(max-width: 899.95px)");
   const touchTargets = useMediaQuery("(max-width: 899.95px), (pointer: coarse)");
-  const frame = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const identity = useRef<HTMLDivElement>(null);
   const trailing = useRef<HTMLDivElement>(null);
   const navigation = useRef<HTMLSpanElement>(null);
-  const [space, setSpace] = useState({ available: 0, em: 16 });
+  const fullTabs = useRef<HTMLDivElement>(null);
+  const shortTabs = useRef<HTMLDivElement>(null);
+  const [fit, setFit] = useState({ density: "icon" as TabDensity, icons: false });
+  const targetSize = touchTargets ? layout.touchTarget : layout.controlHeight;
+  const iconWidth = tabs.items.length * targetSize;
   useLayoutEffect(() => {
-    if (!frame.current || !trailing.current || !navigation.current) return;
-    const container = frame.current, controls = trailing.current, leading = navigation.current;
+    const container = row.current, titleBox = identity.current;
+    const controls = trailing.current, leading = navigation.current;
+    const full = fullTabs.current, short = shortTabs.current;
+    if (!container || !titleBox || !controls || !leading || !full || !short) return;
     const measure = () => {
-      const em = parseFloat(getComputedStyle(container).fontSize);
-      const available = Math.floor(container.clientWidth - controls.offsetWidth - leading.offsetWidth);
-      setSpace(previous => previous.available === available && previous.em === em ? previous : { available, em });
+      const style = getComputedStyle(container);
+      const em = parseFloat(style.fontSize);
+      const chrome = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 3 * parseFloat(style.columnGap);
+      const available = container.clientWidth - chrome - controls.getBoundingClientRect().width - leading.offsetWidth;
+      const heading = titleBox.querySelector("h1");
+      const titleWidth = (heading?.scrollWidth ?? titleBox.scrollWidth) + (mobile || collapsed ? 0 : 28);
+      const reserve = (minimum: number, maximum: number) => Math.min(maximum * em, Math.max(minimum * em, titleWidth));
+      // Budget against the same typography and padding the actual tabs use.
+      const density = mobile ? "icon"
+        : available >= full.getBoundingClientRect().width + reserve(6, 13) ? "full"
+        : available >= short.getBoundingClientRect().width + reserve(5, 7) ? "short"
+        : "icon";
+      const icons = available >= iconWidth + reserve(mobile ? 4 : 6, mobile ? 5 : 8);
+      setFit(previous => previous.density === density && previous.icons === icons ? previous : { density, icons });
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    [container, controls, leading].forEach(node => observer.observe(node));
+    [container, titleBox, controls, leading, full, short].forEach(node => observer.observe(node));
     return () => observer.disconnect();
-  }, []);
+  }, [collapsed, iconWidth, mobile]);
 
-  // Reserve room for a readable title before choosing a tab treatment.
-  const budget = space.available - (mobile ? 6 : 9) * space.em - 32;
-  const iconWidth = tabs.items.length * (touchTargets ? layout.touchTarget : layout.controlHeight);
-  const textWidth = (short: boolean) => tabs.items.reduce((total, item) => {
-    const label = short ? item.shortLabel ?? item.label : item.label;
-    return total + Math.max(touchTargets ? layout.touchTarget : layout.controlHeight,
-      41 + label.length * .48 * space.em);
-  }, 0);
-  const band = !collapsed && (mobile || budget < iconWidth);
-  const density: TabDensity = mobile ? "icon"
-    : budget >= textWidth(false) ? "full"
-    : budget >= textWidth(true) ? "short"
-    : "icon";
-  const picker = collapsed && budget < iconWidth;
+  const density = fit.density;
+  const band = !collapsed && (mobile || (density === "icon" && !fit.icons));
+  const picker = collapsed && density === "icon" && !fit.icons;
   const hasAlternateControls = collapsed && collapsedActions !== undefined;
   const toggleLabel = collapsed ? "Expand Workspace Header" : "Collapse Workspace Header";
 
   return (
-    <Box data-workspace-header ref={frame} sx={theme => ({
+    <Box data-workspace-header sx={theme => ({
       ...workspaceHeaderSurfaceSx(theme),
       minWidth: 0,
+      position: "relative",
+      containerType: "inline-size",
       borderBottom: 1,
       borderColor: "divider",
       fontSize: "1rem",
     })}>
-      <Box sx={{
+      <Box aria-hidden sx={{ position: "absolute", top: 0, left: 0, width: 0, height: 0, overflow: "hidden", visibility: "hidden" }}>
+        {(["full", "short"] as const).map(mode => <Box key={mode} ref={mode === "full" ? fullTabs : shortTabs}
+          sx={{ display: "flex", width: "max-content" }}>
+          {tabs.items.map(item => <Box key={item.value} sx={{
+            ...labeledTabSx, ...(mode === "short" ? shortTabSx : {}),
+            display: "flex", alignItems: "center", justifyContent: "center", minWidth: targetSize,
+          }}>
+            {item.icon && <Box sx={{ width: tabIconSize }} />}
+            {workspaceTabLabel(item, mode)}
+          </Box>)}
+        </Box>)}
+      </Box>
+      <Box ref={row} sx={{
         display: "grid",
         gridTemplateColumns: band ? "auto minmax(0, 1fr) auto" : "auto minmax(0, max-content) max-content minmax(max-content, 1fr)",
         gridTemplateAreas: band ? '"nav identity actions" "tabs tabs tabs"' : '"nav identity tabs actions"',
@@ -361,8 +395,13 @@ export function TabbedWorkspaceFrame<T extends string>({
         <Box ref={navigation} component="span" sx={{ gridArea: "nav", display: "flex" }}>
           <MobileNavigationButton />
         </Box>
-        <Box sx={{ gridArea: "identity", minWidth: 0, display: "flex", alignItems: "center", gap: .75 }}>
-          <Box sx={{ minWidth: 0 }}>
+        <Box ref={identity} sx={{ gridArea: "identity", minWidth: 0, display: "flex", alignItems: "center", gap: .75 }}>
+          <Box sx={{ minWidth: 0, ...(titleControl === undefined ? {
+            "@container (max-width: 52rem)": {
+              "& > .MuiStack-root > [aria-hidden='true']": { display: "none" },
+              "& > .MuiStack-root > h1": { ml: 0, fontSize: ".9375rem" },
+            },
+          } : {}) }}>
             {titleControl ?? (mobile || collapsed
               ? <Typography component="h1" variant="body2" fontWeight={750} noWrap title={title}>{title}</Typography>
               : <IconTitle icon={icon} title={title} component="h1" />)}

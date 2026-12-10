@@ -267,8 +267,14 @@ try{
     const article=card(item.id);
     if(item.id===delivery.id)await article.getByText('Operations review Agent · Operations review Chat',{exact:true}).waitFor();
     if(item.id===gateNotice.id)await article.getByText(/Review sample request/).waitFor();
-    await card(item.id).scrollIntoViewIfNeeded();
     const homeScroll=page.locator('[data-branch-home-scroll]');
+    const checkPhoneScroll=phone&&item.id===delivery.id;
+    if(checkPhoneScroll){
+     // Exercise a nonzero return position even when the compact Home fits on a taller phone.
+     await page.setViewportSize({width:viewport.width,height:400});
+     await homeScroll.evaluate(element=>element.scrollTop=80);
+    }
+    await card(item.id).scrollIntoViewIfNeeded();
     const homeTop=await homeScroll.evaluate(element=>element.scrollTop);
     if(!phone&&item.id===decisionNotice.id)await card(item.id).press('Enter');
     else await open(card(item.id));
@@ -282,6 +288,7 @@ try{
      assert.ok(Math.abs(await homeScroll.evaluate(element=>element.scrollTop)-homeTop)<=2,'Home scroll survives reload and Back');
      await page.goForward();
      await check(item,destination);
+     if(checkPhoneScroll)await page.setViewportSize(viewport);
     }
 
     await home();
