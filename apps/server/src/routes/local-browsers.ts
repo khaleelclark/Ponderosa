@@ -24,8 +24,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     try { return await work(); }
     catch (error) { if (error instanceof BrowserSessionError) return reply.code(error.statusCode).send({ error: error.message }); throw error; }
   };
-  app.post<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { projectId: string }; Body: { mode?: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
     check(request.params.projectId);
+    const scope = context.projectBrowserScope(request.params.projectId);
+    if (request.body?.mode === "chrome" && scope.owner?.kind === "chat") return hub.pairing(request.params.projectId, true);
     // Window pairing cannot attest cookie/profile isolation. Keep exact old
     // transport/cleanup capabilities, but do not issue a new cross-Chat path.
     return reply.code(409).send({ code: "browser_profile_isolation_required", error: "Local window pairing cannot verify a separate sign-in profile for this Chat. Use its hosted browser, or the explicitly shared saved browser." });
@@ -42,15 +44,17 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(projectId, id));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
     const body = request.body;
-    if (body?.protocolVersion !== 4 || typeof body.paused !== "boolean") throw new BrowserSessionError("Update the Ponderosa extension to version 0.4.0 for managed file uploads.", 409);
+    if ((body?.protocolVersion !== 4 && body?.protocolVersion !== 5) || typeof body.paused !== "boolean") throw new BrowserSessionError("Update the Ponderosa extension to version 0.4.0 for managed file uploads.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
-    return hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused });
+    if (body.protocolVersion === 5 && typeof body.instanceId !== "string") throw new BrowserSessionError("Chrome instance identity is required.");
+    return hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused,
+      ...(body.protocolVersion === 5 && { instanceId: body.instanceId as string }) });
   }));
-  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown; shareAllWindows?: boolean } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
     if (typeof request.body?.paused !== "boolean" || typeof request.body.epoch !== "number") throw new BrowserSessionError("Invalid browser state.");
-    hub.state(request.params.id, token(request.headers.authorization), request.body.paused, request.body.epoch);
+    hub.state(request.params.id, token(request.headers.authorization), request.body.paused, request.body.epoch, request.body.shareAllWindows);
     return { ok: true };
   }));
   app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, () => hub.poll(request.params.id, token(request.headers.authorization))));
@@ -59,7 +63,9 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     hub.result(request.params.id, token(request.headers.authorization), request.body.id, request.body.value, request.body.failed);
     return { ok: true };
   }));
-  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, () => {
-    hub.detached(request.params.id, token(request.headers.authorization)); return { ok: true };
+  app.post<{ Params: { id: string }; Body: { reason?: "offline" | "stopped" } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, () => {
+    const reason = request.body?.reason;
+    if (reason !== undefined && reason !== "offline" && reason !== "stopped") throw new BrowserSessionError("Invalid Chrome disconnect reason.");
+    hub.detached(request.params.id, token(request.headers.authorization), reason); return { ok: true };
   }));
 }

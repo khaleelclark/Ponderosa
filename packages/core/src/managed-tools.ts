@@ -405,10 +405,10 @@ export const PONDEROSA_MANAGE_TOOL: RuntimeDynamicToolSpec = {
 export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   {
     name: "ponderosa_browser_open",
-    description: "Open a temporary browser by default unless this Run has an operator-granted chat browser. Temporary local edits vanish at Run end/failure; for multi-Run editing ask for the persistent operator browser and save/publish before ending work. browser:saved selects the signed-in saved browser only with prior Agent authorization; it persists until revoked and is not replaced. Close the active temporary/chat browser before switching. Open saved without a URL, inspect tabs, then navigate/open a tab deliberately. Only http(s) URLs; returns a bounded semantic snapshot.",
+    description: "Open a temporary browser by default unless this Run has an operator-granted chat browser. Temporary local edits vanish at Run end/failure; for multi-Run editing ask for the persistent operator browser and save/publish before ending work. browser:saved selects the signed-in saved browser only with prior Agent authorization; it persists until revoked and is not replaced. Chrome requires an exact operator grant. Pine selects a previously authorized saved hosted browser. chrome_with_pine_fallback permits a handoff from explicitly offline Chrome to authorized Pine and requires inspection before further action. Close the active temporary/chat browser before switching. Open saved without a URL, inspect tabs, then navigate/open a tab deliberately. Only http(s) URLs; returns a bounded semantic snapshot.",
     inputSchema: {
       type: "object", additionalProperties: false,
-      properties: { url: { type: "string", minLength: 1, maxLength: 2048 }, browser: { type: "string", enum: ["temporary", "saved"] } },
+      properties: { url: { type: "string", minLength: 1, maxLength: 2048 }, browser: { type: "string", enum: ["temporary", "saved", "chrome", "pine", "chrome_with_pine_fallback"] } },
     },
   },
   {

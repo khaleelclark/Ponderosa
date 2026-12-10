@@ -1,39 +1,66 @@
 import { serverOrigin } from "./policy.js";
+
 const status = document.querySelector<HTMLElement>("#status")!;
-const connect = document.querySelector<HTMLButtonElement>("#connect")!;
-const disconnect = document.querySelector<HTMLButtonElement>("#disconnect")!;
+const instance = document.querySelector<HTMLElement>("#instance")!;
+const pair = document.querySelector<HTMLFormElement>("#pair")!;
+const controls = document.querySelector<HTMLElement>("#controls")!;
+const serverInput = document.querySelector<HTMLInputElement>("#server")!;
+const codeInput = document.querySelector<HTMLInputElement>("#code")!;
+const share = document.querySelector<HTMLInputElement>("#share")!;
 const pause = document.querySelector<HTMLButtonElement>("#pause")!;
 const resume = document.querySelector<HTMLButtonElement>("#resume")!;
-async function refresh() {
-  const result = await chrome.runtime.sendMessage({ action: "status" }) as { connected?: boolean; paused?: boolean; revoked?: boolean; site?: string; error?: string };
-  status.textContent = result.error ?? (result.connected ? result.paused ? `Paused · paired with ${result.site}` : `Connected to ${result.site}` : "Not connected");
-  connect.disabled = Boolean(result.connected);
-  disconnect.hidden = !result.connected;
-  disconnect.textContent = result.revoked ? "Retry disconnect" : "Disconnect";
-  pause.hidden = !result.connected || Boolean(result.paused) || Boolean(result.revoked);
-  resume.hidden = !result.connected || !result.paused || Boolean(result.revoked);
+const retryStop = document.querySelector<HTMLButtonElement>("#retry-stop")!;
+const forget = document.querySelector<HTMLButtonElement>("#forget")!;
+const connect = document.querySelector<HTMLButtonElement>("#connect")!;
+let busy = false;
+
+function render(result: { site?: string; sharing?: boolean; paused?: boolean; offline?: boolean; retryStop?: boolean; changing?: boolean; error?: string }) {
+  pair.hidden = Boolean(result.site);
+  controls.hidden = !result.site;
+  instance.textContent = result.site ?? "";
+  status.textContent = result.error ?? (result.changing ? "Waiting for Chrome to finish changing access…" : !result.site ? "Not paired" : result.offline ? "Offline · sharing off" :
+    result.sharing ? result.paused ? "Paused for manual control" : "Sharing all Chrome windows" : "Sharing off");
+  share.checked = Boolean(result.sharing);
+  share.disabled = Boolean(result.retryStop);
+  retryStop.hidden = !result.retryStop;
+  pause.hidden = !result.sharing || Boolean(result.paused);
+  resume.hidden = !result.sharing || !result.paused;
 }
-connect.addEventListener("click", async () => {
-  try {
-    const server = serverOrigin(document.querySelector<HTMLInputElement>("#server")!.value.trim());
-    const code = document.querySelector<HTMLInputElement>("#code")!.value.trim();
+
+async function send(message: Record<string, unknown>) {
+  render(await chrome.runtime.sendMessage(message) as Parameters<typeof render>[0]);
+}
+function report(error: unknown) {
+  status.textContent = error instanceof Error ? error.message : "Chrome Sharing could not connect.";
+}
+async function change(action: () => Promise<void>) {
+  if (busy) return;
+  busy = true;
+  for (const control of [connect, share, pause, resume, forget, retryStop]) control.disabled = true;
+  try { await action(); }
+  catch (error) { await send({ action: "status" }).catch(() => {}); report(error); }
+  finally {
+    busy = false;
+    for (const control of [connect, pause, resume, forget, retryStop]) control.disabled = false;
+    share.disabled = !retryStop.hidden;
+  }
+}
+pair.addEventListener("submit", event => {
+  event.preventDefault();
+  void change(async () => {
+    const server = serverOrigin(serverInput.value.trim());
+    const code = codeInput.value.trim();
     if (code.length !== 32) throw new Error("Paste the pairing code from Ponderosa.");
-    if (!document.querySelector<HTMLInputElement>("#consent")!.checked) throw new Error("Confirm access to this window first.");
-    if (!await chrome.permissions.request({ origins: [`https://${new URL(server).hostname}/*`] })) throw new Error("Permission to connect to Ponderosa was not granted.");
-    connect.disabled = true;
-    const result = await chrome.runtime.sendMessage({ action: "connect", server, code }) as { error?: string };
-    if (result.error) throw new Error(result.error);
-    document.querySelector<HTMLInputElement>("#code")!.value = "";
-    await refresh();
-  } catch (error) { status.textContent = error instanceof Error ? error.message : "Connection failed"; connect.disabled = false; }
+    if (!await chrome.permissions.request({ origins: [`https://${new URL(server).hostname}/*`] })) {
+      throw new Error("Permission to connect to Ponderosa was declined.");
+    }
+    await send({ action: "connect", server, code });
+    codeInput.value = "";
+  });
 });
-for (const [button, action] of [[pause, "pause"], [resume, "resume"], [disconnect, "disconnect"]] as const) button.addEventListener("click", async () => {
-  button.disabled = true;
-  try {
-    const result = await chrome.runtime.sendMessage({ action }) as { error?: string };
-    await refresh();
-    if (result.error) status.textContent = result.error;
-  } catch (error) { status.textContent = error instanceof Error ? error.message : "Connection failed"; }
-  finally { button.disabled = false; }
-});
-void refresh();
+share.addEventListener("change", () => void change(() => send({ action: "share", enabled: share.checked })));
+pause.addEventListener("click", () => void change(() => send({ action: "pause" })));
+resume.addEventListener("click", () => void change(() => send({ action: "resume" })));
+retryStop.addEventListener("click", () => void change(() => send({ action: "share", enabled: false })));
+forget.addEventListener("click", () => void change(() => send({ action: "forget" })));
+void send({ action: "status" }).catch(report);

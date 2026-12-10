@@ -831,6 +831,7 @@ export interface WorkspaceFileViewDto {
 
 export interface BrowserPageDto {
   id: string;
+  windowId?: string;
   loading?: boolean;
   title?: string;
   url?: string;
@@ -943,6 +944,9 @@ export interface BrowserSessionDto {
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   /** Explicit private sign-in pause; viewers must not reconnect automatically. */
   privateSignIn?: boolean;
@@ -976,11 +980,16 @@ export interface BrowserSessionDto {
 
 /** An operator browser owned by one Chat, or the explicitly shared saved singleton. */
 export interface ProjectBrowserSessionDto {
+  /** Routing policy on the current or pending Chrome grant. */
+  browser?: ChromeBrowserGrantMode;
   owner?: BrowserOwner;
   profileMode?: BrowserProfileMode;
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   privateSignIn?: boolean;
   id: string;
@@ -1013,7 +1022,11 @@ export interface SavedBrowserDto {
   promotedAt: string;
 }
 
+export type ChromeBrowserGrantMode = "chrome" | "chrome_with_pine_fallback";
+
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Chrome routing policy for the current or next exact Run grant. */
+  browser?: ChromeBrowserGrantMode;
   /** Required when granting the instance-wide saved browser to a chat's Agent. */
   controllerProjectId?: string;
   nextRun?: boolean;

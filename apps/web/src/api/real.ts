@@ -1335,7 +1335,7 @@ export const realApi = {
     return requestJson(`${base}/pages`, { method: "POST", body: JSON.stringify({ expectedControlEpoch }) });
   },
   pairLocalBrowser(projectId: string): Promise<LocalBrowserPairingDto> {
-    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST" });
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST", body: JSON.stringify({ mode: "chrome" }) });
   },
   listLocalBrowsers(projectId: string): Promise<LocalBrowserConnectionDto[]> {
     return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser`);

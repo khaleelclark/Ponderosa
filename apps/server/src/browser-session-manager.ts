@@ -8,6 +8,7 @@ import type {
   AgentEvent,
   ArtifactDto,
   BrowserControlOwner,
+  ChromeBrowserGrantMode,
   BrowserOperatorInputRequest,
   BrowserUploadResponseDto,
   BrowserSessionDto,
@@ -195,7 +196,7 @@ interface ManagedSession {
   controlRevocationPending?: boolean;
   controlRevocationError?: string;
   detaching?: Promise<void>;
-  nextRun?: { agentId: string; epoch: number; runId?: string; conversationId?: string; claim?: Promise<boolean> };
+  nextRun?: { agentId: string; epoch: number; browser?: ChromeBrowserGrantMode; runId?: string; conversationId?: string; claim?: Promise<boolean> };
   localRevision?: number;
   dto: BrowserSessionDto;
   driver?: BrowserDriver;
@@ -452,6 +453,25 @@ export class BrowserSessionManager {
   }
 
   private syncLocalState(session: ManagedSession): void {
+    const localDisconnectReason = session.driver?.localDisconnectReason?.();
+    if (session.dto.status === "failed" && localDisconnectReason && session.dto.localDisconnectReason) {
+      session.dto = { ...session.dto, localDisconnectReason, localFallbackEligible: session.driver?.localFallbackEligible?.(),
+        localActionUncertain: session.driver?.localActionUncertain?.() };
+      return;
+    }
+    if (session.dto.status === "ready" && localDisconnectReason) {
+      session.nextRun = undefined;
+      session.lastFrame = undefined;
+      session.agentActivity = undefined;
+      session.dto = { ...session.dto, status: "failed", localDisconnectReason, localPaused: true,
+        localFallbackEligible: session.driver?.localFallbackEligible?.(), localActionUncertain: session.driver?.localActionUncertain?.(),
+        controlOwner: "operator", controlEpoch: session.dto.controlEpoch + 1, nextRunAgentId: undefined,
+        activePageId: undefined, pages: [], url: undefined, title: undefined, pendingFileChooser: undefined,
+        pageRevision: session.dto.pageRevision + 1, frameRevision: session.dto.frameRevision + 1,
+        failure: localDisconnectReason === "stopped" ? "Chrome sharing stopped." : "Chrome is offline. Check its last action before continuing." };
+      this.lifecycle(session, `local_browser_${localDisconnectReason}`);
+      return;
+    }
     if (session.dto.status === "ready" && session.driver?.suspend && !session.driver.isAlive()) {
       session.nextRun = undefined;
       session.dto = { ...session.dto, status: "failed", controlOwner: "operator", controlEpoch: session.dto.controlEpoch + 1, nextRunAgentId: undefined,
@@ -465,7 +485,9 @@ export class BrowserSessionManager {
     session.localRevision = revision;
     const manualControl = session.driver?.manualState?.();
     session.dto = { ...session.dto, localPaused: session.driver?.paused?.(), manualControl,
-      controlOwner: manualControl && manualControl !== "automation" ? "operator" : session.dto.controlOwner,
+      localActionUncertain: session.driver?.localActionUncertain?.(),
+      controlOwner: (manualControl && manualControl !== "automation") ||
+        (session.driver?.localDisconnectReason && session.driver.paused?.()) ? "operator" : session.dto.controlOwner,
       controlEpoch: session.dto.controlEpoch + (changed ? 1 : 0) };
     if (changed) {
       session.nextRun = undefined;
@@ -719,6 +741,7 @@ export class BrowserSessionManager {
     work: (driver: BrowserDriver) => Promise<T>,
     commit: (result: T) => U,
     affectsRestartReadiness?: boolean,
+    onUncertain?: () => void,
   ): Promise<U>;
   private async pageAction<T, U>(
     scope: BrowserScope,
@@ -728,6 +751,7 @@ export class BrowserSessionManager {
     work: (driver: BrowserDriver) => Promise<T>,
     commit?: (result: T) => U,
     affectsRestartReadiness = true,
+    onUncertain?: () => void,
   ): Promise<T | U> {
     if (this.ready(scope) !== session) {
       throw new BrowserSessionError("browser session changed before the action could start", 409);
@@ -742,12 +766,23 @@ export class BrowserSessionManager {
       if (driver.controlRevision?.() !== driverRevision || (owner && driver.paused?.())) throw new BrowserSessionError("Local browser control paused or changed. This action was discarded.", 409);
       this.assertLifecycle(scope, session, driver, lifecycleEpoch);
       if (owner) this.assertControl(session, owner, controlEpoch);
-      const result = await work(driver);
-      this.syncLocalState(session);
-      if (driver.controlRevision?.() !== driverRevision) throw new BrowserSessionError("Local browser control changed. This result was discarded.", 409);
-      this.assertLifecycle(scope, session, driver, lifecycleEpoch);
-      if (owner) this.assertControl(session, owner, controlEpoch);
-      return commit ? commit(result) : result;
+      driver.setActionActor?.(owner);
+      const mutationRevision = driver.localMutationRevision?.();
+      const wasUncertain = driver.localActionUncertain?.();
+      try {
+        const result = await work(driver);
+        this.syncLocalState(session);
+        if (driver.controlRevision?.() !== driverRevision) throw new BrowserSessionError("Local browser control changed. This result was discarded.", 409);
+        this.assertLifecycle(scope, session, driver, lifecycleEpoch);
+        if (owner) this.assertControl(session, owner, controlEpoch);
+        return commit ? commit(result) : result;
+      } catch (error) {
+        if (driver.localMutationRevision?.() !== mutationRevision) driver.markLocalActionUncertain?.();
+        if (!wasUncertain && driver.localActionUncertain?.()) onUncertain?.();
+        throw error;
+      } finally {
+        driver.setActionActor?.(undefined);
+      }
     }, affectsRestartReadiness);
   }
 
@@ -1043,13 +1078,20 @@ export class BrowserSessionManager {
     if (failures.length) throw new AggregateError(failures, "browser upload cleanup did not complete");
   }
 
-  authorizeNextRun(scope: BrowserScope, agentId: string | undefined, expectedEpoch: number): BrowserSessionDto {
+  authorizeNextRun(scope: BrowserScope, agentId: string | undefined, expectedEpoch: number, browser?: ChromeBrowserGrantMode): BrowserSessionDto {
     const session = this.ready(scope);
     this.assertControl(session, "operator", expectedEpoch);
     session.dto = { ...session.dto, nextRunAgentId: agentId, controlEpoch: session.dto.controlEpoch + 1 };
-    session.nextRun = agentId ? { agentId, epoch: session.dto.controlEpoch } : undefined;
+    session.nextRun = agentId ? { agentId, epoch: session.dto.controlEpoch, browser } : undefined;
     this.lifecycle(session, agentId ? "next_run_authorized" : "next_run_revoked");
     return publicDto(session);
+  }
+
+  nextRunBrowser(scope: BrowserScope, agentId?: string, runId?: string, conversationId?: string): ChromeBrowserGrantMode | undefined {
+    const session = this.sessions.get(scope.agentId), grant = session?.nextRun;
+    if (!session || !sameScope(session.dto, scope) || !grant) return undefined;
+    if (agentId && (grant.agentId !== agentId || grant.runId !== runId || grant.conversationId !== conversationId)) return undefined;
+    return grant.browser;
   }
 
   bindNextRun(scope: BrowserScope, agentId: string, runId: string, conversationId?: string): void {
@@ -1156,6 +1198,9 @@ export class BrowserSessionManager {
       if (owner === "agent") throw new BrowserSessionError("Finish the pending operator handoff before granting Agent control.", 409);
       return this.revokeAgentControl(scope);
     }
+    if (owner === "agent" && session.driver.localDisconnectReason && session.driver.paused?.()) {
+      throw new BrowserSessionError("Resume Chrome sharing before giving Agent control.", 409, "chrome_manual_control");
+    }
     if (owner === "agent" && session.driver.manualState?.() && session.driver.manualState() !== "automation") throw new BrowserSessionError("Resume agent control explicitly before giving an agent control.", 409);
     return this.pageAction(scope, session, undefined, undefined, async () => {
       if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
@@ -1238,6 +1283,7 @@ export class BrowserSessionManager {
       const safe = redactPageInfo(page);
       return {
         id: page.pageId,
+        ...(page.windowId !== undefined && { windowId: page.windowId }),
         loading: page.loading ?? false,
         ...(safe.title ? { title: safe.title } : {}),
         ...(safe.url ? { url: safe.url } : {}),
@@ -1697,10 +1743,22 @@ export class BrowserSessionManager {
     } else {
       throw new BrowserSessionError("browser action requires click, fill, key, pointer, or scroll");
     }
+    const auditAction = action === "fill" ? "type" : action === "pointer" ? "click" : action;
+    let uncertainRecorded = false;
+    const recordUncertain = () => {
+      if (!consequence || uncertainRecorded) return;
+      uncertainRecorded = true;
+      this.emit(scope, {
+        type: "browser_action", sessionId: session.dto.id, executionId: scope.runId, actor: "agent",
+        action: auditAction, summary: "Browser action outcome unconfirmed. Reconcile before retrying.",
+        consequence, attemptId, outcome: "uncertain",
+      });
+    };
     const contextualWork = async (driver: BrowserDriver): Promise<BrowserPageInfo> => {
       try {
         return await work(driver);
       } catch (error) {
+        if (error instanceof BrowserDriverActionError && ["click_unconfirmed", "fill_unconfirmed"].includes(error.reason)) recordUncertain();
         if (!(error instanceof BrowserDriverActionError)) throw error;
         const selector = typeof input.selector === "string" ? input.selector : "";
         const detail = error.reason === "selector_count_timeout" ? "could not be counted before the deadline; no input was attempted"
@@ -1722,11 +1780,11 @@ export class BrowserSessionManager {
       this.updateInfo(session, info);
       this.emit(scope, {
         type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
-        actor: "agent", action: action === "fill" ? "type" : action === "pointer" ? "click" : action, summary, url: session.dto.url,
+        actor: "agent", action: auditAction, summary, url: session.dto.url,
         ...(consequence ? { consequence, attemptId } : {}),
       });
       return publicDto(session);
-    });
+    }, true, recordUncertain);
   }
 
   async operatorInput(scope: BrowserScope, input: BrowserOperatorInputRequest): Promise<BrowserSessionDto> {

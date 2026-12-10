@@ -1,140 +1,186 @@
 import { applicationUrl, serverOrigin, AuthenticationRequired } from "./policy.js";
 import { upload, clearUploads } from "./uploads.js";
 import type { LocalBrowserCommand as Command } from "@ponderosa/core";
-type Connection = { server: string; token: string; id: string; tabId: number; windowId: number; attached: number[]; paused: boolean; epoch: number; revoked?: boolean };
-type Access = { readonly epoch: number; readonly deadline?: number; tabId: number };
+
+type Pairing = { server: string; token: string; id: string; instanceId: string; epoch: number };
+type Connection = Pairing & {
+  tabId?: number;
+  attached: number[];
+  sharing: boolean;
+  paused: boolean;
+  offline: boolean;
+  error?: string;
+};
+type Access = { readonly epoch: number; readonly deadline: number; readonly tabId?: number; readonly windowId?: number; document?: string; uniqueContextId?: string };
 let connection: Connection | undefined;
-let stopping: Promise<void> | undefined;
+let transition: Promise<void> | undefined;
 let connecting = false;
+let polling: Connection | undefined;
 const attaching = new Map<number, Promise<void>>();
+const blankTabs = new Set<number>();
+const contexts = new Map<number, Map<string, string>>();
 const detaching = new Map<number, Promise<void>>();
-let pausing: Promise<void> | undefined;
-let resuming: Promise<void> | undefined;
-async function pause(current: Connection): Promise<void> {
-  if (connection !== current || current.revoked) return;
-  if (pausing) return pausing;
-  current.paused = true;
-  current.epoch++;
-  pausing = (async () => {
-    await Promise.allSettled(attaching.values());
-    await clearAgentCursors(current);
-    for (const tabId of [...current.attached]) await detach(current, tabId);
-    if (connection !== current || current.revoked) return;
-    await api(current, `connections/${current.id}/state`, { paused: true, epoch: current.epoch });
-    await chrome.storage.session.set({ connection: current });
-    await chrome.action.setBadgeText({ text: "II" });
-  })();
-  try { await pausing; } catch (error) { revoke(current); throw error; } finally { pausing = undefined; }
+class CaptureUnavailable extends Error {}
+class TargetMoved extends Error {}
+class TargetMovedBeforeDispatch extends Error {}
+
+class TransportError extends Error {
+  constructor(readonly status: number) { super("Ponderosa is unavailable. Chrome sharing is off."); }
 }
-async function resume(current: Connection): Promise<void> {
-  if (pausing) await pausing;
-  if (connection !== current || current.revoked) throw new Error("Disconnected");
-  // Explicit popup action only. No commands from the paused epoch survive this transition.
-  current.epoch++;
-  current.paused = false;
-  const access: Access = { epoch: current.epoch, tabId: current.tabId };
-  try {
-    await pages(current, access);
-    access.tabId = current.tabId;
-    await guard(current, access);
-    check(current, access);
-    await api(current, `connections/${current.id}/state`, { paused: false, epoch: current.epoch });
-    check(current, access);
-    await chrome.storage.session.set({ connection: current });
-    check(current, access);
-    await chrome.action.setBadgeText({ text: "ON" });
-    check(current, access);
-  } catch (error) { await pause(current); throw error; }
-}
-const api = async (current: Connection, path: string, body: unknown = {}) => {
-  const response = await fetch(`${current.server}/api/local-browser/${path}`, {
+const api = async (current: Connection, endpoint: string, body: unknown = {}) => {
+  const response = await fetch(`${current.server}/api/local-browser/connections/${current.id}/${endpoint}`, {
     method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
     body: JSON.stringify(body), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(14_000),
-  });
-  if (!response.ok) throw new Error("Ponderosa connection was lost. Reconnect the window to continue.");
+  }).catch(() => { throw new TransportError(0); });
+  if (!response.ok) throw new TransportError(response.status);
   return response.json() as Promise<unknown>;
 };
-function stop(): Promise<void> {
-  if (stopping) return stopping;
-  const current = connection;
-  if (!current) return Promise.resolve();
-  current.revoked = true;
-  stopping = (async () => { try {
-    if (current) {
-      await Promise.allSettled(attaching.values());
-      await clearAgentCursors(current);
-      const failures: unknown[] = [];
-      for (const tabId of [...current.attached]) {
-        try { await detach(current, tabId); } catch (error) { failures.push(error); }
+const persist = ({ server, token, id, instanceId, epoch }: Connection) =>
+  chrome.storage.local.set({ pairing: { server, token, id, instanceId, epoch } });
+const badge = (current: Connection) => chrome.action.setBadgeText({
+  text: current.sharing ? current.paused ? "II" : "ON" : current.offline ? "!" : "",
+});
+function setSharing(current: Connection, sharing: boolean, paused = !sharing, report = true): Promise<void> {
+  const previous = transition;
+  const epoch = ++current.epoch;
+  current.sharing = false;
+  current.paused = true;
+  current.error = undefined;
+  const change = (async () => {
+    await previous?.catch(() => {});
+    if (connection !== current || current.epoch !== epoch) return;
+    try {
+      await persist(current);
+      await quiesce(current);
+      if (connection !== current || current.epoch !== epoch) return;
+      if (report) await api(current, "state", { paused, epoch, shareAllWindows: sharing });
+      if (connection !== current || current.epoch !== epoch) return;
+      current.offline = !report;
+      current.sharing = sharing;
+      current.paused = paused;
+      if (sharing) startLoop(current);
+    } catch (error) {
+      if (connection === current && current.epoch === epoch) {
+        current.offline = error instanceof TransportError;
+        current.error = error instanceof TransportError && [401, 410].includes(error.status)
+          ? "Pairing expired. Forget this pairing and enter a new code."
+          : error instanceof Error ? error.message : "Could not change sharing.";
       }
-      if (failures.length) throw new Error("Could not confirm disconnection. Close the connected window to stop access.");
-      await api(current, `connections/${current.id}/detached`).catch(() => {});
+      throw error;
+    } finally {
+      await badge(current);
     }
-    connection = undefined;
-    await chrome.storage.session.remove("connection");
-    await chrome.action.setBadgeText({ text: "" });
-  } finally { stopping = undefined; } })();
-  return stopping;
+  })();
+  transition = change;
+  void change.finally(() => { if (transition === change) transition = undefined; }).catch(() => {});
+  return change;
 }
-const revoke = (expected = connection) => {
-  if (!expected || connection !== expected) return;
-  void stop().catch(() => chrome.action.setBadgeText({ text: "!" }).catch(() => {}));
-};
 function check(current: Connection, access: Access): void {
-  if (current.paused) throw new AuthenticationRequired("Browser access is paused. Resume in the extension.");
-  if (connection !== current || current.revoked || current.epoch !== access.epoch || (access.deadline !== undefined && Date.now() >= access.deadline)) throw new Error("Connection or command expired");
+  if (connection !== current || !current.sharing || current.paused || current.epoch !== access.epoch ||
+      !Number.isFinite(access.deadline) || Date.now() >= access.deadline) throw new Error("Chrome command expired or sharing changed.");
 }
-const allowed = (url: string) => url === "about:blank" || Boolean(applicationUrl(url));
-async function detach(current: Connection, tabId: number): Promise<void> {
+function tabUrl(raw: string, tabId: number): URL {
+  return raw === "about:blank" && blankTabs.has(tabId) ? new URL(raw) : applicationUrl(raw);
+}
+async function scopedTab(current: Connection, tabId: number, access: Access): Promise<ChromeTab> {
+  check(current, access);
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.id !== tabId || tab.windowId === undefined || tab.incognito) throw new Error("Tab is outside the shared Chrome profile.");
+  if (tab.windowId !== access.windowId) throw new TargetMoved("The tab moved. Refresh the Chrome tab list.");
+  const window = await chrome.windows.get(tab.windowId);
+  check(current, access);
+  if (window.type !== "normal" || window.incognito || !tab.url) throw new Error("Tab is outside a shared Chrome window.");
+  tabUrl(tab.url, tabId);
+  if (tab.pendingUrl && tab.pendingUrl !== tab.url) throw new Error("Tab navigation is pending.");
+  return tab;
+}
+async function attach(current: Connection, access: Access, tabId: number): Promise<void> {
+  if (current.attached.includes(tabId)) return;
+  const pending = chrome.debugger.attach({ tabId }, "1.3").then(async () => {
+    current.attached.push(tabId);
+    await chrome.storage.session.set({ attached: current.attached });
+    check(current, access);
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+  });
+  attaching.set(tabId, pending);
+  try { await pending; } finally { attaching.delete(tabId); }
+  check(current, access);
+}
+async function assertDocument(current: Connection, access: Access, tabId: number) {
+  await scopedTab(current, tabId, access);
+  check(current, access);
+  const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+  check(current, access);
+  const frame = (tree.frameTree as { frame?: { id?: string; loaderId?: string; url?: string } } | undefined)?.frame;
+  if (!frame?.id || !frame.loaderId || !frame.url) throw new Error("The tab document is unavailable.");
+  tabUrl(frame.url, tabId);
+  const document = `${frame.id}:${frame.loaderId}`;
+  if (access.document !== undefined && access.document !== document) throw new Error("The tab document changed.");
+  access.document = document;
+  const uniqueContextId = contexts.get(tabId)?.get(frame.id);
+  if (!uniqueContextId || (access.uniqueContextId && access.uniqueContextId !== uniqueContextId)) {
+    throw new Error("The tab execution context changed.");
+  }
+  access.uniqueContextId = uniqueContextId;
+  return frame.loaderId;
+}
+const cdp = async (current: Connection, access: Access, method: string, params?: Record<string, unknown>) => {
+  const tabId = access.tabId;
+  if (tabId === undefined) throw new Error("Choose a Chrome tab first.");
+  await scopedTab(current, tabId, access);
+  await attach(current, access, tabId);
+  const loaderId = await assertDocument(current, access, tabId);
+  check(current, access);
+  if (method === "Runtime.evaluate") params = { ...params, uniqueContextId: access.uniqueContextId };
+  if (method === "Page.reload") params = { ...params, loaderId };
+  const result = await chrome.debugger.sendCommand({ tabId }, method, params);
+  check(current, access);
+  // Navigation intentionally replaces the document. Before returning observations,
+  // revalidate the original document so a redirect cannot escape the guard.
+  if (["Runtime.evaluate", "Runtime.callFunctionOn", "Page.captureScreenshot"].includes(method)) await assertDocument(current, access, tabId);
+  return result;
+};
+function detach(current: Connection, tabId: number): Promise<void> {
   const pending = detaching.get(tabId);
   if (pending) return pending;
-  // Keep ownership until Chrome confirms detachment. Pause/stop must await an
-  // in-flight attempt rather than mistake its tab for an already detached one.
   const attempt = Promise.resolve().then(async () => {
     try { await chrome.debugger.detach({ tabId }); }
     catch (error) {
       if (!(error instanceof Error) || !/not attached|no tab|tab.*closed|target.*closed/i.test(error.message)) throw error;
     }
     current.attached = current.attached.filter(id => id !== tabId);
-  });
+    contexts.delete(tabId);
+  }).finally(() => detaching.delete(tabId));
   detaching.set(tabId, attempt);
-  try { await attempt; } finally { detaching.delete(tabId); }
+  return attempt;
 }
-async function scopedTab(current: Connection, tabId: number, access: Access): Promise<ChromeTab> {
-  check(current, access);
-  const tab = await chrome.tabs.get(tabId);
-  check(current, access);
-  if (tab.windowId !== current.windowId || !tab.url || !allowed(tab.url)) throw new Error("Tab is outside the connected window or requires manual sign-in.");
-  return tab;
+async function quiesce(current: Connection): Promise<void> {
+  await Promise.allSettled(attaching.values());
+  await clearAgentCursors(current);
+  const results = await Promise.allSettled(current.attached.map(tabId => detach(current, tabId)));
+  await chrome.storage.session.set({ attached: current.attached });
+  if (results.some(result => result.status === "rejected")) throw new Error("Could not detach from every shared tab. Close those tabs or retry stopping.");
 }
-const cdp = async (current: Connection, access: Access, method: string, params?: Record<string, unknown>) => {
-  const tabId = access.tabId;
-  await scopedTab(current, tabId, access);
-  if (!current.attached.includes(tabId)) {
-    check(current, access);
-    const pending = chrome.debugger.attach({ tabId }, "1.3").then(() => { current.attached.push(tabId); });
-    attaching.set(tabId, pending);
-    try { await pending; } finally { attaching.delete(tabId); }
-    check(current, access);
-    await chrome.storage.session.set({ connection: current });
-    await scopedTab(current, tabId, access);
-  }
+function safeUrl(url: URL) {
+  return url.protocol === "https:" ? url.origin + url.pathname : url.href;
+}
+async function pages(current: Connection, access: Access) {
   check(current, access);
-  const result = await chrome.debugger.sendCommand({ tabId }, method, params);
+  const candidates = await chrome.tabs.query({ windowType: "normal" });
   check(current, access);
-  return result;
-};
-async function pages(current: Connection, access: Access): Promise<unknown> {
-  check(current, access);
-  const candidates = await chrome.tabs.query({ windowId: current.windowId });
-  check(current, access);
-  const tabs = candidates.filter(tab => {
-    if (!tab.url || tab.url.startsWith("chrome:") || tab.url.startsWith("edge:")) return false;
-    return allowed(tab.url);
+  const tabs = candidates.flatMap(tab => {
+    if (tab.id === undefined || tab.windowId === undefined || tab.incognito) return [];
+    const newBlank = blankTabs.has(tab.id) && (!tab.pendingUrl || tab.pendingUrl === "about:blank");
+    const url = tab.url || (newBlank ? "about:blank" : "");
+    try {
+      return [{ pageId: String(tab.id), windowId: String(tab.windowId), url: safeUrl(tabUrl(url, tab.id)),
+        title: (tab.title || "Untitled").slice(0, 512) }];
+    } catch { return []; }
   });
-  if (!tabs.length || tabs.length > 50) throw new Error("Connect a window with 1–50 application tabs.");
-  if (!tabs.some(tab => tab.id === current.tabId)) current.tabId = tabs.find(tab => tab.active)?.id ?? tabs[0]!.id!;
-  return { activePageId: String(current.tabId), pages: tabs.map(tab => ({ pageId: String(tab.id), url: tab.url, title: tab.title ?? "Untitled", active: tab.id === current.tabId, isNew: false, closable: tabs.length > 1 })) };
+  if (tabs.length > 50) throw new Error("Chrome Sharing supports up to 50 eligible tabs.");
+  if (!tabs.some(tab => Number(tab.pageId) === current.tabId)) current.tabId = tabs[0] ? Number(tabs[0].pageId) : undefined;
+  const activePageId = tabs.find(tab => Number(tab.pageId) === current.tabId)?.pageId ?? "";
+  return { activePageId, pages: tabs.map(tab => ({ ...tab, active: tab.pageId === activePageId, isNew: tab.url === "about:blank", closable: true })) };
 }
 
 /** This fixed function, not code supplied by Ponderosa, is evaluated in the tab. */
@@ -169,8 +215,9 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
     setTimeout(() => marker.remove(), 2_500);
     return true;
   }
-  if (action === "info") return { url: location.href, title: document.title, width: innerWidth, height: innerHeight };
+  if (action === "info") return { url: location.protocol === "https:" ? location.origin + location.pathname : location.href, title: document.title.slice(0, 512), width: innerWidth, height: innerHeight };
   if (action === "guard") return { blocked: false };
+  if (action === "visible") return document.visibilityState === "visible";
   const selector = typeof args.selector === "string" && args.selector.length <= 2000 ? args.selector : undefined;
   if (action === "inspect") {
     const markers = [...document.querySelectorAll<HTMLElement>("[data-ponderosa-agent-cursor]")];
@@ -211,8 +258,7 @@ async function evaluate(current: Connection, access: Access, action: string, arg
   return result;
 }
 async function guard(current: Connection, access: Access): Promise<void> {
-  if (connection !== current || current.revoked) throw new Error("Disconnected");
-  await scopedTab(current, access.tabId, access);
+  check(current, access);
   const result = await evaluate(current, access, "guard") as { blocked?: boolean } | undefined;
   if (!result || result.blocked) throw new AuthenticationRequired("Sign-in requires manual control. Browser access is paused.");
 }
@@ -223,47 +269,64 @@ async function showAgentCursor(current: Connection, access: Access, x: number, y
   catch (error) { if (error instanceof AuthenticationRequired) throw error; }
 }
 async function clearAgentCursors(current: Connection): Promise<void> {
+  if (!current.attached.length) return;
   const expression = `(${pageOperation.toString()})("clearAgentCursor",{})`;
-  await Promise.allSettled(current.attached.map(tabId => chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression, returnByValue: true })));
+  const clearing = Promise.allSettled(current.attached.map(tabId =>
+    chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression, returnByValue: true })));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Chrome may suspend a background renderer. Cleanup must not delay detachment indefinitely.
+    await Promise.race([clearing, new Promise<void>(resolve => { timer = setTimeout(resolve, 500); })]);
+  } finally { clearTimeout(timer); }
 }
 async function execute(current: Connection, command: Command): Promise<unknown> {
-  // Each command owns its original authority; Resume cannot refresh it.
-  const access: Access = { epoch: command.connectionEpoch, deadline: command.expiresAt, tabId: current.tabId };
   const args = command.args;
-  await pages(current, access);
-  check(current, access);
-  access.tabId = current.tabId;
-  if (command.action === "pages") return pages(current, access);
+  const inventory = { epoch: command.connectionEpoch, deadline: command.expiresAt };
+  check(current, inventory);
+  if (command.action === "pages") return pages(current, inventory);
   if (command.action === "newPage") {
-    const tab = await chrome.tabs.create({ windowId: current.windowId, url: "about:blank", active: true });
-    check(current, access);
-    if (tab.id === undefined) throw new Error("Tab could not be created");
+    const window = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    check(current, inventory);
+    if (window.id === undefined || window.type !== "normal" || window.incognito) throw new Error("Open a normal Chrome window first.");
+    const tab = await chrome.tabs.create({ windowId: window.id, url: "about:blank", active: false });
+    check(current, inventory);
+    if (tab.id === undefined) throw new Error("Tab could not be created.");
+    blankTabs.add(tab.id);
+    await clearAgentCursors(current);
+    check(current, inventory);
     current.tabId = tab.id;
-    return pages(current, access);
+    return pages(current, inventory);
+  }
+  if (typeof args.pageId !== "string" || !/^\d+$/.test(args.pageId) || !Number.isSafeInteger(Number(args.pageId))) {
+    throw new Error("Choose an exact Chrome tab.");
+  }
+  if (typeof args.windowId !== "string" || !/^\d+$/.test(args.windowId) || !Number.isSafeInteger(Number(args.windowId))) {
+    throw new Error("Refresh the Chrome tab list to locate this tab.");
+  }
+  const tabId = Number(args.pageId);
+  const access: Access = { ...inventory, tabId, windowId: Number(args.windowId) };
+  try { await scopedTab(current, tabId, access); }
+  catch (error) {
+    check(current, access);
+    // Only the first read-only lookup can certify that the command never dispatched.
+    if (error instanceof TargetMoved) throw new TargetMovedBeforeDispatch(error.message);
+    throw error;
   }
   if (command.action === "activatePage" || command.action === "closePage") {
-    const tabId = Number(args.pageId);
-    if (!Number.isSafeInteger(tabId)) throw new Error("Invalid tab");
+    await clearAgentCursors(current);
     await scopedTab(current, tabId, access);
     check(current, access);
     if (command.action === "activatePage") {
-      await chrome.tabs.update(tabId, { active: true }); check(current, access); current.tabId = tabId;
+      current.tabId = tabId;
     } else {
-      const state = await pages(current, access) as { pages: unknown[] };
-      check(current, access);
-      if (state.pages.length <= 1) throw new Error("Keep at least one connected tab open");
       if (current.attached.includes(tabId)) await detach(current, tabId);
       await scopedTab(current, tabId, access);
       check(current, access);
       await chrome.tabs.remove(tabId);
+      check(current, access);
+      if (current.tabId === tabId) current.tabId = undefined;
     }
     return pages(current, access);
-  }
-  if (args.pageId !== undefined) {
-    const tabId = Number(args.pageId);
-    if (!Number.isSafeInteger(tabId)) throw new Error("Invalid tab");
-    await scopedTab(current, tabId, access);
-    access.tabId = tabId;
   }
   await guard(current, access);
   if (command.action === "upload") {
@@ -279,22 +342,38 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
   if (command.action === "info" || command.action === "inspect") return evaluate(current, access, command.action, args);
   if (command.action === "capture") {
     await evaluate(current, access, "clearAgentCursor");
-    const result = await cdp(current, access, "Page.captureScreenshot", { format: "png", fromSurface: true });
+    if (!await evaluate(current, access, "visible")) throw new CaptureUnavailable();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new CaptureUnavailable()), 3_000); });
+    let result: Record<string, unknown>;
+    try {
+      result = await Promise.race([cdp(current, access, "Page.captureScreenshot", { format: "png", fromSurface: true }), expired]);
+    } catch (error) {
+      if (error instanceof CaptureUnavailable && current.epoch === access.epoch) await detach(current, tabId);
+      throw error;
+    } finally { clearTimeout(timeout); }
     await guard(current, access);
     return result.data;
   }
   if (command.action === "navigate") {
-    if (typeof args.url !== "string" || !allowed(args.url)) throw new Error("Only application pages can be opened.");
-    await cdp(current, access, "Page.navigate", { url: args.url }); return null;
+    if (typeof args.url !== "string") throw new Error("Only application pages can be opened.");
+    tabUrl(args.url, tabId);
+    const result = await cdp(current, access, "Page.navigate", { url: args.url });
+    if (result.errorText) throw new Error("Chrome could not navigate.");
+    return null;
   }
   if (command.action === "click" || command.action === "pointer") {
-    const point = command.action === "click" ? await evaluate(current, access, "point", args) as { x: number; y: number } : { x: Number(args.x), y: Number(args.y) };
-    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) throw new Error("Invalid click");
+    const point = command.action === "click"
+      ? await evaluate(current, access, "point", args) as { x: number; y: number }
+      : { x: args.x as number, y: args.y as number };
+    const { width, height } = await evaluate(current, access, "info") as { width: number; height: number };
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0 ||
+        point.x >= width || point.y >= height) throw new Error("Click is outside the tab viewport.");
     await guard(current, access);
     await showAgentCursor(current, access, point.x, point.y);
     await cdp(current, access, "Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
     await cdp(current, access, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
-    return null;
+    return { activity: { pageId: String(tabId), ...point } };
   }
   if (command.action === "type" || command.action === "fill") {
     if (typeof args.text !== "string" || args.text.length > 32_000) throw new Error("Text exceeds the local input limit");
@@ -303,12 +382,16 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
       : await evaluate(current, access, "activePoint").catch(error => { if (error instanceof AuthenticationRequired) throw error; return undefined; }) as { x: number; y: number } | undefined;
     await guard(current, access);
     if (point) await showAgentCursor(current, access, point.x, point.y);
-    await cdp(current, access, "Input.insertText", { text: args.text }); return null;
+    await cdp(current, access, "Input.insertText", { text: args.text });
+    return point ? { activity: { pageId: String(tabId), ...point } } : null;
   }
   if (command.action === "scroll") {
     if (![args.deltaX, args.deltaY].every(value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 4000)) throw new Error("Invalid scroll");
-    await showAgentCursor(current, access, 100, 100);
-    await cdp(current, access, "Input.dispatchMouseEvent", { type: "mouseWheel", x: 100, y: 100, deltaX: args.deltaX, deltaY: args.deltaY }); return null;
+    const { width, height } = await evaluate(current, access, "info") as { width: number; height: number };
+    const x = Math.floor(width / 2), y = Math.floor(height / 2);
+    await showAgentCursor(current, access, x, y);
+    await cdp(current, access, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: args.deltaX, deltaY: args.deltaY });
+    return null;
   }
   if (command.action === "key") {
     const keys: Record<string, number> = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 };
@@ -327,113 +410,190 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
       const history = await cdp(current, access, "Page.getNavigationHistory") as { currentIndex: number; entries: { id: number; url: string }[] };
       const entry = history.entries[history.currentIndex + (key === "BrowserBack" ? -1 : 1)];
       if (!entry) return null;
-      if (!allowed(entry.url)) throw new Error("Return to that site manually.");
+      tabUrl(entry.url, tabId);
       await cdp(current, access, "Page.navigateToHistoryEntry", { entryId: entry.id }); return null;
     }
-    if (!(key in keys)) throw new Error("Use the local browser for this keyboard shortcut");
+    if (!Object.hasOwn(keys, key)) throw new Error("Use the local browser for this keyboard shortcut");
     await cdp(current, access, "Input.dispatchKeyEvent", { type: "rawKeyDown", key, modifiers, windowsVirtualKeyCode: keys[key] });
     await cdp(current, access, "Input.dispatchKeyEvent", { type: "keyUp", key, modifiers, windowsVirtualKeyCode: keys[key] }); return null;
   }
   throw new Error("Unsupported command");
 }
+
+function startLoop(current: Connection) {
+  if (polling === current) return;
+  polling = current;
+  void loop(current).finally(() => {
+    if (polling === current) polling = undefined;
+    if (connection === current && current.sharing) startLoop(current);
+  });
+}
 async function loop(current: Connection): Promise<void> {
   try {
-    while (connection === current && !current.revoked) {
-      const command = await api(current, `connections/${current.id}/poll`) as Command | null;
-      if (connection !== current || current.revoked) break;
-      if (!command) continue;
-      if (command.action === "disconnect") { await stop(); break; }
-      if (current.paused || command.connectionEpoch !== current.epoch) continue;
+    while (connection === current && current.sharing) {
+      const pollEpoch = current.epoch;
+      let command: Command | null;
+      try {
+        // Chrome resets the MV3 idle timer on extension API calls, including while paused.
+        await chrome.storage.session.get("attached");
+        if (current.epoch !== pollEpoch) continue;
+        command = await api(current, "poll") as Command | null;
+      } catch (error) {
+        if (current.epoch !== pollEpoch) continue;
+        throw error;
+      }
+      if (connection !== current || !current.sharing || !command || command.connectionEpoch !== current.epoch) continue;
+      if (command.action === "disconnect") { await setSharing(current, false); continue; }
+      if (current.paused) continue;
       const epoch = current.epoch;
-      let value: unknown, failed = false;
+      let value: unknown, failed = false, targetMoved = false;
       let expiry: ReturnType<typeof setTimeout> | undefined;
       try {
         if (!Number.isFinite(command.expiresAt) || command.expiresAt <= Date.now()) throw new Error("Command expired");
-        expiry = setTimeout(() => { if (!current.paused && current.epoch === epoch) revoke(current); }, Math.min(15_000, command.expiresAt - Date.now()));
+        expiry = setTimeout(() => {
+          if (current.epoch === epoch) void setSharing(current, false).catch(() => {});
+        }, Math.min(15_000, command.expiresAt - Date.now()));
         value = await execute(current, command);
+      } catch (error) {
+        if (current.epoch === epoch && error instanceof AuthenticationRequired) await setSharing(current, true, true);
+        else {
+          failed = true;
+          if (error instanceof CaptureUnavailable) value = { captureUnavailable: true };
+          if (error instanceof TargetMovedBeforeDispatch) {
+            targetMoved = true;
+            value = { targetMovedBeforeDispatch: true };
+          }
+        }
+      } finally {
+        clearTimeout(expiry);
+        if (["click", "pointer", "fill", "type", "scroll"].includes(command.action) && current.epoch === epoch) {
+          // Keep the marker visible through a paint, then remove it before returning control.
+          if (!failed) await new Promise(resolve => setTimeout(resolve, 150));
+          if (current.epoch === epoch) await clearAgentCursors(current);
+        }
       }
-      catch (error) {
-        if (error instanceof AuthenticationRequired || current.paused) { if (!current.paused) await pause(current); }
-        else failed = true;
-      }
-      finally { clearTimeout(expiry); }
-      if (connection !== current || current.revoked) break;
-      if (current.paused || current.epoch !== epoch) continue;
-      try { await api(current, `connections/${current.id}/result`, { id: command.id, value, failed }); }
-      catch (error) { if (current.paused || current.epoch !== epoch) continue; throw error; }
-      // Fail closed: no uncertain action is repeated or silently resumed.
-      if (failed) { await stop(); break; }
+      if (connection !== current || !current.sharing || current.paused || current.epoch !== epoch) continue;
+      try { await api(current, "result", { id: command.id, value, failed }); }
+      catch (error) { if (current.epoch === epoch) throw error; }
+      // The hub fences any failed command. Do not replay it.
+      if (failed && !targetMoved && !["info", "pages", "inspect", "capture"].includes(command.action) && current.epoch === epoch) await setSharing(current, false);
     }
-  } catch { if (connection === current) await stop(); }
-}
-async function connect(server: string, code: string): Promise<void> {
-  if (connection || stopping) throw new Error("Disconnect the existing window first.");
-  const origin = serverOrigin(server);
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab?.id === undefined || tab.windowId === undefined) throw new Error("Open the window you want to connect.");
-  let paused = false;
-  try { allowed(tab.url ?? ""); } catch { paused = true; }
-  const probe: Connection = { server: origin, token: "", id: "", tabId: tab.id, windowId: tab.windowId, attached: [], paused, epoch: 0 };
-  let current: Connection | undefined;
-  try {
-    const response = await fetch(`${origin}/api/local-browser/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, protocolVersion: 4, paused, url: paused ? "about:blank" : tab.url, title: paused ? "Local browser paused" : (tab.title ?? "Connected window").slice(0, 512) }), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");
-    const paired = await response.json() as { token: string; connection: { id: string } };
-    current = { ...probe, token: paired.token, id: paired.connection.id };
-    connection = current;
-    await chrome.storage.session.set({ connection: current });
-    await chrome.action.setBadgeBackgroundColor({ color: "#477a5b" });
-    await chrome.action.setBadgeText({ text: paused ? "II" : "ON" });
-    void loop(current).catch(() => revoke(current));
-  } catch (error) {
-    if (current) await stop(); else for (const id of [...probe.attached]) await detach(probe, id);
-    throw error;
+  } catch {
+    if (connection === current && current.sharing) {
+      // A lost poll or result has an uncertain outcome. Do not replay commands.
+      const offline = setSharing(current, false, true, false);
+      await offline.catch(() => {});
+      if (current.offline && !current.error) await api(current, "detached", { reason: "offline" }).catch(() => {});
+    }
   }
 }
+
+async function connect(server: string, code: string): Promise<void> {
+  if (connection || connecting) throw new Error("Forget the existing pairing first.");
+  connecting = true;
+  try {
+    const origin = serverOrigin(server);
+    if (!/^[A-Za-z0-9_-]{32}$/.test(code)) throw new Error("Paste the pairing code from Ponderosa.");
+    const stored = await chrome.storage.local.get("instanceId");
+    const instanceId = typeof stored.instanceId === "string" ? stored.instanceId : crypto.randomUUID();
+    await chrome.storage.local.set({ instanceId });
+    const response = await fetch(`${origin}/api/local-browser/claim`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, protocolVersion: 5, instanceId, paused: true, url: "about:blank", title: "Chrome" }),
+      credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");
+    const paired = await response.json() as { token?: unknown; connection?: { id?: unknown } };
+    const id = paired.connection?.id;
+    if (typeof id !== "string" || !/^[a-f0-9-]+$/.test(id) || typeof paired.token !== "string" || !paired.token) {
+      throw new Error("Ponderosa returned an invalid pairing.");
+    }
+    const current: Connection = { server: origin, token: paired.token, id, instanceId, attached: [],
+      sharing: false, paused: true, offline: false, epoch: 0 };
+    await persist(current);
+    connection = current;
+    await chrome.action.setBadgeBackgroundColor({ color: "#477a5b" });
+    await badge(current);
+  } finally { connecting = false; }
+}
+
+function status(error = connection?.error) {
+  return { site: connection?.server, sharing: connection?.sharing, paused: connection?.paused, offline: connection?.offline,
+    changing: Boolean(transition), retryStop: Boolean(connection?.attached.length && !connection.sharing && !transition), error };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.tab || !sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/popup.html`)) return false;
+  if (sender.id !== chrome.runtime.id || sender.tab?.incognito || sender.url !== `chrome-extension://${chrome.runtime.id}/popup.html`) return false;
   void (async () => {
     try {
       await initialized;
-      if (message.action === "connect") {
-        if (connecting) throw new Error("A connection is already being established.");
-        connecting = true;
-        try { await connect(String(message.server), String(message.code)); } finally { connecting = false; }
+      const current = connection;
+      if (message.action === "connect") await connect(String(message.server), String(message.code));
+      else if (current && message.action === "share" && typeof message.enabled === "boolean") await setSharing(current, message.enabled);
+      else if (current?.sharing && message.action === "pause") await setSharing(current, true, true);
+      else if (current?.sharing && message.action === "resume") await setSharing(current, true, false);
+      else if (current && message.action === "forget") {
+        await setSharing(current, false, true, false);
+        // Clear the local credential even if the instance no longer accepts it.
+        await api(current, "detached", { reason: "stopped" }).catch(() => {});
+        await chrome.storage.local.remove("pairing");
+        connection = undefined;
+        blankTabs.clear();
+        await chrome.action.setBadgeText({ text: "" });
       }
-      else if (message.action === "disconnect") await stop();
-      else if (message.action === "pause" && connection) await pause(connection);
-      else if (message.action === "resume" && connection) {
-        if (resuming) await resuming;
-        else { resuming = resume(connection); try { await resuming; } finally { resuming = undefined; } }
-      }
-      respond({ connected: Boolean(connection), paused: connection?.paused, revoked: connection?.revoked, error: connection?.revoked ? "Could not confirm disconnection. Close the connected window or retry disconnect." : connection && pausing ? "Pausing browser access. Wait for browser control to detach." : undefined, site: connection ? `window ${connection.windowId}` : undefined });
-    } catch (error) { respond({ error: error instanceof Error ? error.message : "Connection failed" }); }
+      respond(status());
+    } catch (error) { respond(status(connection?.error ?? (error instanceof Error ? error.message : "Connection failed."))); }
   })();
   return true;
 });
+
 chrome.tabs.onUpdated.addListener((id, changes) => {
   const current = connection;
-  if (!current || !changes.url) return;
-  void chrome.tabs.get(id).then(tab => {
-    if (connection !== current || tab.windowId !== current.windowId) return;
-    if (/^(chrome|edge):/.test(changes.url!)) {
-      if (current.attached.includes(id)) void detach(current, id).catch(() => revoke(current));
-      return;
-    }
-    try { allowed(changes.url!); } catch (error) { if (error instanceof AuthenticationRequired) void pause(current).catch(() => {}); }
-  }).catch(() => {});
+  if (!current?.sharing || current.paused || !changes.url || !current.attached.includes(id)) return;
+  try { tabUrl(changes.url, id); }
+  catch {
+    // The owner locally changes a controlled tab to a sign-in or unsupported page.
+    void setSharing(current, true, true).catch(() => {});
+  }
 });
-chrome.tabs.onRemoved.addListener(id => { if (connection) connection.attached = connection.attached.filter(tabId => tabId !== id); });
-chrome.tabs.onDetached.addListener((id, info) => { const current = connection; if (current && info.oldWindowId === current.windowId && current.attached.includes(id)) void detach(current, id).catch(() => revoke(current)); });
-chrome.windows.onRemoved.addListener(id => { if (id === connection?.windowId) revoke(); });
-chrome.debugger.onDetach.addListener(target => {
+chrome.tabs.onRemoved.addListener(id => {
+  blankTabs.delete(id);
+  if (connection) connection.attached = connection.attached.filter(tabId => tabId !== id);
+});
+chrome.tabs.onActivated.addListener(() => { if (connection?.sharing) void clearAgentCursors(connection); });
+chrome.windows.onFocusChanged.addListener(() => { if (connection?.sharing) void clearAgentCursors(connection); });
+chrome.debugger.onEvent.addListener((target, method, params) => {
+  const tabId = target.tabId;
+  if (tabId === undefined) return;
+  if (method === "Runtime.executionContextsCleared") contexts.delete(tabId);
+  if (method === "Runtime.executionContextDestroyed") {
+    const frames = contexts.get(tabId);
+    for (const [frame, context] of frames ?? []) if (context === params?.executionContextUniqueId) frames?.delete(frame);
+  }
+  if (method !== "Runtime.executionContextCreated") return;
+  const context = params?.context as { uniqueId?: string; auxData?: { isDefault?: boolean; frameId?: string } } | undefined;
+  if (!context?.uniqueId || !context.auxData?.isDefault || !context.auxData.frameId) return;
+  const frames = contexts.get(tabId) ?? new Map<string, string>();
+  frames.set(context.auxData.frameId, context.uniqueId);
+  contexts.set(tabId, frames);
+});
+chrome.debugger.onDetach.addListener((target, reason) => {
   const current = connection, tabId = target.tabId;
-  if (!current || tabId === undefined || !current.attached.includes(tabId) || detaching.has(tabId)) return;
-  void chrome.tabs.get(tabId).then(() => { if (connection === current && current.attached.includes(tabId)) revoke(); }).catch(() => {
-    current.attached = current.attached.filter(id => id !== tabId);
-  });
+  if (tabId === undefined || detaching.has(tabId)) return;
+  contexts.delete(tabId);
+  if (!current || !current.attached.includes(tabId)) return;
+  current.attached = current.attached.filter(id => id !== tabId);
+  if (current.sharing && !current.paused && reason === "canceled_by_user") {
+    void setSharing(current, true, true).catch(() => {});
+  }
 });
-// Never silently restore authority after a worker/browser restart.
-const initialized = chrome.storage.session.get("connection").then(async stored => {
-  if (stored.connection) { connection = stored.connection as Connection; connection.attached ??= [connection.tabId]; await stop(); }
+
+// Pairing survives restarts. Authority always requires a fresh local opt-in.
+const initialized = Promise.all([chrome.storage.local.get("pairing"), chrome.storage.session.get("attached")]).then(async ([local, session]) => {
+  if (!local.pairing) return;
+  const current: Connection = { ...local.pairing as Pairing, attached: session.attached as number[] ?? [],
+    sharing: false, paused: true, offline: false };
+  connection = current;
+  await quiesce(current).catch(error => { current.error = error instanceof Error ? error.message : "Chrome did not release its tabs."; });
 });
+chrome.runtime.onStartup.addListener(() => { void initialized; });
