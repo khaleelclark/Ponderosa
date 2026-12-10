@@ -169,17 +169,6 @@ try {
     await node.press('Enter');
     await stepInspector.getByRole('textbox', { name: 'Name', exact: true }).waitFor();
 
-    // Header toggle replaces the focused element in the DOM.
-    const collapse = button(page, 'Collapse Workspace Header'), expand = button(page, 'Expand Workspace Header');
-    await collapse.click();
-    await keyboardFocus(page, expand);
-    await expand.click();
-    assert.deepEqual(await style(collapse), { focused: true, ring: false });
-    await keyboardFocus(page, collapse);
-    await collapse.press('Enter');
-    assert.deepEqual(await style(expand), { focused: true, ring: true });
-    await expand.click();
-
     const advanced = stepInspector.getByRole('button', { name: 'Advanced', exact: true });
     if (await advanced.getAttribute('aria-expanded') !== 'true') await advanced.click();
     await stepInspector.getByRole('spinbutton', { name: 'Timeout (Seconds)', exact: true }).fill('0');

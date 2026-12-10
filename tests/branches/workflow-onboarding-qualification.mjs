@@ -47,7 +47,23 @@ try{
   const inspector=page.getByRole(mobile?'dialog':'region',{name:'Workflow inspector',exact:true});
   const back=button('Back to workflow',inspector);
   const publish=button('Publish workflow',inspector);
-  const settingsTab=page.getByRole('tab',{name:'Settings',exact:true});
+  const viewPicker=page.getByRole('button',{name:/^Workflow Views:/});
+  const workflowMenu=button('Workflow Actions');
+  const settingsTab=page.getByRole('tab',{name:'Settings',exact:true}).or(viewPicker);
+  const selectWorkflow=async()=>{
+   if(await viewPicker.isVisible()){
+    await click(viewPicker);
+    await click(page.getByRole('menuitem',{name:'Workflow',exact:true}));
+   }else await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+  };
+  const headerAction=name=>button(name,page.locator('[data-workspace-header-actions]'));
+  const clickHeaderAction=async name=>{
+   if(await headerAction(name).isVisible())await click(headerAction(name));
+   else {
+    await click(workflowMenu);
+    await click(page.getByRole('menuitem',{name,exact:true}));
+   }
+  };
   async function publishWithDelayedReadback(path,{previousVersion,moveFocus=false,ready}){
    const versionReadback=new RegExp(path+'/versions/'+(previousVersion?'(?!'+previousVersion+'$)':'')+'[^/]+$');
    const readbackGate=Promise.withResolvers();
@@ -127,7 +143,7 @@ try{
    assert.equal(requests.filter(path=>path.endsWith('/executions')).length,0);
    steps.push('Ponderosa sidebar has no Workflows link; /branches → Try an example');
 
-   await click(button('Run once'));
+   await clickHeaderAction('Run once');
    await button('Run once',inspector).waitFor();
    await inspector.getByText('Optional. For example, enter Review the quarterly report.',{exact:true}).waitFor();
    assert.equal(await inspector.getByRole('textbox',{name:'Run Input'}).evaluate(node=>node===document.activeElement),false);
@@ -191,7 +207,7 @@ try{
     await click(button('Retry creation'));
    }
    await page.getByRole('heading',{name:'Quarterly report approval',exact:true}).waitFor();
-   await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
+   await page.waitForFunction(()=>['branch-workflow-tab','branch-view-picker'].includes(document.activeElement?.id));
    const blankId=branchId();
    if(!mobile){
     assert.equal(blankId,firstNamedId);
@@ -247,11 +263,11 @@ try{
    const manualPath=`/api/branches/${blankId}`;
    await click(publish);
    await inspector.waitFor({state:'hidden'});
-   await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Run once');
-   assert.equal(await button('Run once').isEnabled(),true);
+   await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Run once'||['branch-workflow-tab','branch-view-picker'].includes(document.activeElement?.id));
+   if(await headerAction('Run once').isVisible())assert.equal(await headerAction('Run once').isEnabled(),true);
    const firstVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.deepEqual(f.ok(await f.api('GET',manualPath+'/executions')),[]);
-   await click(button('Run once'));
+   await clickHeaderAction('Run once');
    await inspector.getByRole('textbox',{name:'Run Input'}).fill('Review the quarterly report.');
    await click(button('Run once',inspector));
    await page.waitForURL(url=>url.searchParams.has('execution')&&url.searchParams.get('branch')===blankId);
@@ -269,32 +285,18 @@ try{
    assert.equal(manualRun.steps[0].result.output,'Publish sample');
    steps.push('Create manual workflow → publish → Run once → choose an inline approval result → Results');
 
-   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   await selectWorkflow();
    const approval=page.getByLabel('Select Review Result',{exact:true});
    await click(approval);
    const draftPrompt='Review the revised quarterly report.';
    const prompt=inspector.getByRole('textbox',{name:'Review Prompt',exact:true});
    await prompt.fill(draftPrompt);
    await click(back);
-   const actions=page.getByRole('group',{name:'Workflow publication actions'});
-   const runPublished=button('Run published version',actions);
-   const reviewPublish=button('Review and publish changes',actions);
-   const fitActions=async()=>{
-    for(const control of [runPublished,reviewPublish]){
-     const box=await control.boundingBox();
-     assert.ok(box&&box.x>=0&&box.x+box.width<=viewport.width&&box.y+box.height<=viewport.height);
-    }
-   };
-   await fitActions();
-   const expandHeader=button('Expand Workspace Header');
-   if(await expandHeader.isVisible()){
-    await click(expandHeader);
-    await fitActions();
-   }
-   await click(button('Collapse Workspace Header'));
-   await fitActions();
-   await click(expandHeader);
-   await click(runPublished);
+   const reviewPublish=headerAction('Review and publish changes');
+   const actionRow=page.locator('[data-workspace-header-actions]').filter({has:workflowMenu});
+   const rowBox=await actionRow.boundingBox();
+   assert.ok(rowBox&&rowBox.x>=0&&rowBox.x+rowBox.width<=viewport.width+1);
+   await clickHeaderAction('Run published version');
    await inspector.getByText('This run uses the last published version. Your edits are still a draft.',{exact:true}).waitFor();
    const versionText=inspector.getByText('Published version: '+firstVersion,{exact:true});
    assert.equal(await versionText.isVisible(),false);
@@ -305,33 +307,33 @@ try{
    await manualDetails.getByText('Choose what the manual workflow returns.',{exact:true}).waitFor();
    const pinnedRun=f.ok(await f.api('GET',`/api/branch-executions/${runId()}`));
    assert.equal(pinnedRun.execution.versionId,firstVersion);
-   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   await selectWorkflow();
    await click(approval);
    assert.equal(await prompt.inputValue(),draftPrompt);
    await click(back);
-   await click(reviewPublish);
+   await clickHeaderAction('Review and publish changes');
    await page.route('**/api/branches/deploy',route=>route.fulfill({status:409,json:{error:'Fixture refused publication'}}),{times:1});
    await click(publish);
    await inspector.getByRole('alert').getByText('Fixture refused publication',{exact:true}).waitFor();
    assert.equal(f.ok(await f.api('GET',manualPath)).versionId,firstVersion);
    await publishWithDelayedReadback(manualPath,{previousVersion:firstVersion,ready:async()=>{
     await reviewPublish.waitFor({state:'hidden'});
-    await page.waitForFunction(()=>document.activeElement?.id==='branch-workflow-tab');
+    await page.waitForFunction(()=>['branch-workflow-tab','branch-view-picker'].includes(document.activeElement?.id));
    }});
    const secondVersion=f.ok(await f.api('GET',manualPath)).versionId;
    assert.notEqual(secondVersion,firstVersion);
-   await click(button('Run once'));
+   await clickHeaderAction('Run once');
    await click(button('Run once',inspector));
    await page.waitForURL(url=>url.searchParams.get('execution')!==pinnedRun.execution.id&&url.searchParams.get('tab')==='executions');
    await manualDetails.getByText(draftPrompt,{exact:true}).waitFor();
    assert.equal(f.ok(await f.api('GET',`/api/branch-executions/${runId()}`)).execution.versionId,secondVersion);
    steps.push('Dirty draft stays editable while Run uses published prompt, then successful publication restores focus and uses the edited prompt');
 
-   await click(page.getByRole('tab',{name:'Workflow',exact:true}));
+   await selectWorkflow();
    await click(approval);
    await prompt.fill('Publish while focus moves elsewhere.');
    await click(back);
-   await click(reviewPublish);
+   await clickHeaderAction('Review and publish changes');
    await publishWithDelayedReadback(manualPath,{previousVersion:secondVersion,moveFocus:true,ready:()=>reviewPublish.waitFor({state:'hidden'})});
    steps.push('Republication readback preserves focus moved to Settings');
 
@@ -384,7 +386,7 @@ try{
    const importPath=`/api/branches/${branchId()}`;
    const imported=f.ok(await f.api('GET',importPath));
    assert.deepEqual(f.ok(await f.api('GET',importPath+'/executions')),[]);
-   await click(button('Run once'));
+   await clickHeaderAction('Run once');
    await inspector.getByRole('textbox',{name:'Run Input'}).fill('First imported run');
    await click(button('Run once',inspector));
    await page.waitForURL(url=>url.searchParams.has('execution'));
@@ -405,7 +407,7 @@ try{
    await prompt.fill('Keep focus in Settings on first publish.');
    await click(back);
    await click(button('Publish to run'));
-   await publishWithDelayedReadback(`/api/branches/${branchId()}`,{moveFocus:true,ready:()=>button('Run once').waitFor()});
+   await publishWithDelayedReadback(`/api/branches/${branchId()}`,{moveFocus:true,ready:()=>headerAction('Run once').or(workflowMenu).first().waitFor()});
    steps.push('First publication readback preserves focus moved to Settings');
 
 

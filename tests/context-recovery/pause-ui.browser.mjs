@@ -85,8 +85,6 @@ try {
             const snap = async (n) => { await page.screenshot({ path: out + '/' + cell + '-' + n + '.png' }); await writeFile(out + '/' + cell + '-' + n + '.html', await page.content()); await writeFile(out + '/' + cell + '-' + n + '.txt', await page.locator('body').innerText()); };
             try {
                 await page.goto(origin + `/projects/${chat.projectId}/agents/${agent.id}`);
-                if (mobile)
-                    await page.getByRole('button', { name: 'Expand Workspace Header', exact: true }).tap();
                 const pauseButton = page.getByRole('button', { name: 'Pause', exact: true });
                 await pauseButton.waitFor();
                 let tabs = 0;
@@ -101,8 +99,6 @@ try {
                 row.checks.push('keyboard Pause binds exact Run; visible hold and unchanged cancelled receipt');
                 await snap('paused');
                 await page.reload();
-                if (mobile)
-                    await page.getByRole('button', { name: 'Expand Workspace Header', exact: true }).tap();
                 await page.getByRole('button', { name: 'Resume', exact: true }).waitFor();
                 assert.equal((await f.detail(agent.id)).coordinationV3.pause.id, row.pause.id);
                 assert((await f.detail(agent.id)).messages.some(m => m.text === 'Controlled held task'));
@@ -119,8 +115,6 @@ try {
                 row.unknownReceipt = store.sqlite.prepare('SELECT state,error FROM agent_pause_recoveries WHERE run_id=?').get(recoveryRun.id);
                 assert.equal(row.unknownReceipt.state, 'outcome_unknown');
                 await page.reload();
-                if (mobile)
-                    await page.getByRole('button', { name: 'Expand Workspace Header', exact: true }).tap();
                 await page.getByRole('button', { name: 'Resume', exact: true }).waitFor();
                 await page.getByRole('alert').filter({ hasText: 'Controlled provider connection lost' }).waitFor();
                 const response = page.waitForResponse(r => r.url().endsWith('/resume') && r.request().method() === 'POST');

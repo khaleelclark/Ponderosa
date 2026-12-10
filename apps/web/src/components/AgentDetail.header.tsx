@@ -31,6 +31,7 @@ import {
   type AgentHeaderChat,
 } from "./HeaderRelationshipLinks";
 import { TabbedWorkspaceFrame } from "./WorkspaceFrame";
+import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 import { useAgentRunClock } from "./useAgentRunClock";
 import type { WorkspaceConnectionStatus } from "../hooks/useWorkspaceStream";
 import { SemanticStatus, semanticStatusColorToken } from "./SemanticStatus";
@@ -213,6 +214,70 @@ export function AgentDetailHeader({
     {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
     {tab!=='chat'&&<Button color="inherit" variant="text" onClick={()=>onTabChange('chat')}>Back To Chat</Button>}
   </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
+  const renderMenu = (compact: boolean, openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
+    label="Agent Chat Actions"
+    transcriptMarkdown={transcriptMarkdown}
+    transcriptFileName={transcriptFileName(transcriptTitle)}
+    showExports={false}
+    actions={[
+      ...(compact ? chats.map(chat => ({ label: `Open Chat ${chat.title}`, onSelect: () => onOpenChat(chat.id) })) : []),
+      ...(compact && lineageAgent ? [{ label: `Open Agent ${lineageAgent.title}`, onSelect: () => onOpenAgent(lineageAgent.id) }] : []),
+      ...(openUsage ? [{ label: "Provider Usage", onSelect: openUsage }] : []),
+      {
+        label: "Technical Details",
+        icon: <DataObjectOutlinedIcon fontSize="small" />,
+        onSelect: onOpenTechnical,
+      },
+      {
+        label: "Rename",
+        icon: <DriveFileRenameOutlineIcon fontSize="small" />,
+        onSelect: onRename,
+      },
+      {
+        label: "Create Agent",
+        icon: <PersonAddAlt1Icon fontSize="small" />,
+        onSelect: onCreateAgent,
+      },
+      ...(onDuplicate
+        ? [
+            {
+              label: "Duplicate…",
+              icon: <ContentCopyOutlinedIcon fontSize="small" />,
+              onSelect: onDuplicate,
+            },
+          ]
+        : []),
+      {
+        label: "Export Agent Package…",
+        icon: <DownloadOutlinedIcon fontSize="small" />,
+        onSelect: onExportPackage,
+      },
+      {
+        label: "Copy Chat Transcript",
+        icon: <ContentCopyOutlinedIcon fontSize="small" />,
+        onSelect: () => void copyText(transcriptMarkdown)
+          .then(() => notify({ key: "copy-transcript", message: "Copied" }))
+          .catch(error => notify({ key: "copy-transcript", message: error instanceof Error ? error.message : "Chat transcript could not be copied.", severity: "error" })),
+      },
+      {
+        label: "Download Chat Transcript",
+        icon: <DownloadOutlinedIcon fontSize="small" />,
+        onSelect: () => downloadMarkdownTranscript(transcriptMarkdown, transcriptFileName(transcriptTitle)),
+      },
+      {
+        label: "Delegated Under",
+        icon: <AccountTreeOutlinedIcon fontSize="small" />,
+        onSelect: onChangeReportingLine,
+      },
+      {
+        label: "Delete",
+        icon: <DeleteOutlineIcon fontSize="small" />,
+        destructive: true,
+        onSelect: onDelete,
+      },
+    ].filter(action => !auditOnly || ["Technical Details", "Provider Usage"].includes(action.label) ||
+      action.label.startsWith("Open Chat ") || action.label.startsWith("Open Agent "))}
+  />;
   return (
     <TabbedWorkspaceFrame
       icon={<SmartToyOutlinedIcon />}
@@ -269,76 +334,8 @@ export function AgentDetailHeader({
           agentNameForId={agentNameForId}
         />
       </Stack>}
-      actions={
-        <Stack
-          direction="row"
-          spacing={1}
-          useFlexGap
-          flexWrap="wrap"
-          sx={{ alignItems: "center" }}
-        >
-          <ChatOverflowMenu
-            label="Agent Chat Actions"
-            transcriptMarkdown={transcriptMarkdown}
-            transcriptFileName={transcriptFileName(transcriptTitle)}
-            showExports={false}
-            actions={[
-              {
-                label: "Technical Details",
-                icon: <DataObjectOutlinedIcon fontSize="small" />,
-                onSelect: onOpenTechnical,
-              },
-              {
-                label: "Rename",
-                icon: <DriveFileRenameOutlineIcon fontSize="small" />,
-                onSelect: onRename,
-              },
-              {
-                label: "Create Agent",
-                icon: <PersonAddAlt1Icon fontSize="small" />,
-                onSelect: onCreateAgent,
-              },
-              ...(onDuplicate
-                ? [
-                    {
-                      label: "Duplicate…",
-                      icon: <ContentCopyOutlinedIcon fontSize="small" />,
-                      onSelect: onDuplicate,
-                    },
-                  ]
-                : []),
-              {
-                label: "Export Agent Package…",
-                icon: <DownloadOutlinedIcon fontSize="small" />,
-                onSelect: onExportPackage,
-              },
-              {
-                label: "Copy Chat Transcript",
-                icon: <ContentCopyOutlinedIcon fontSize="small" />,
-                onSelect: () => void copyText(transcriptMarkdown)
-                  .then(() => notify({ key: "copy-transcript", message: "Copied" }))
-                  .catch(error => notify({ key: "copy-transcript", message: error instanceof Error ? error.message : "Chat transcript could not be copied.", severity: "error" })),
-              },
-              {
-                label: "Download Chat Transcript",
-                icon: <DownloadOutlinedIcon fontSize="small" />,
-                onSelect: () => downloadMarkdownTranscript(transcriptMarkdown, transcriptFileName(transcriptTitle)),
-              },
-              {
-                label: "Delegated Under",
-                icon: <AccountTreeOutlinedIcon fontSize="small" />,
-                onSelect: onChangeReportingLine,
-              },
-              {
-                label: "Delete",
-                icon: <DeleteOutlineIcon fontSize="small" />,
-                destructive: true,
-                onSelect: onDelete,
-              },
-            ].filter(action=>!auditOnly||["Technical Details","Copy chat transcript","Download chat transcript"].includes(action.label))}
-          />
-        </Stack>
-      }
+      actions={renderMenu(false)}
+      compactActions={<PrimaryHeaderActionsOutlet renderTrigger={openUsage => renderMenu(true, openUsage)} fallback={renderMenu(true)} />}
       tabs={{
         activeLabel: tab === "technical" ? "Technical Details" : undefined,
         label: "Agent Details",
