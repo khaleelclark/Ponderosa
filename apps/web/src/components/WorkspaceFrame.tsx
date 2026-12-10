@@ -355,7 +355,8 @@ export function TabbedWorkspaceFrame<T extends string>({
         alignItems: "center",
         columnGap: { xs: .25, md: .75 },
         minHeight: layout.workspaceHeaderHeight,
-        px: { xs: .5, md: 1.5 },
+        // Keep the center of the hamburger clear of the drawer edge gesture.
+        px: { xs: 1.25, md: 1.5 },
       }}>
         <Box ref={navigation} component="span" sx={{ gridArea: "nav", display: "flex" }}>
           <MobileNavigationButton />
