@@ -22,18 +22,18 @@ function fixture(){
 
 test('workflow Home uses exact cross-workflow totals and distinct execution cards with canonical outcomes',t=>{
  const f=fixture();t.after(()=>f.client.clear());f.set('active',home());f.set('outcomes',home());const html=f.render();
- assert.match(html,/Across your workflows/);assert.match(html,/>120</);assert.match(html,/>55</);
+ assert.match(html,/Across your workflows/);assert.match(html,/>120 active</);assert.match(html,/>55</);
  assert.match(html,/Execution run-one/);assert.match(html,/Execution run-two/);assert.match(html,/Waiting for approval/);
  for(const state of ['Completed','Failed','Canceled','Skipped','Merged'])assert.match(html,new RegExp(`>${state}<`));
  assert.doesNotMatch(html,/No executions are active|loaded workflow directory|Start your first workflow|No Agents/);
- assert.match(html,/Load More Active Executions/);assert.match(html,/Load More Outcomes/);assert.match(html,/View All/);
+ assert.match(html,/Load More Active Executions/);assert.match(html,/Load More Outcomes/);assert.match(html,/View All/);assert.match(html,/data-home-attention="approval"/);assert.match(html,/Approval is required/);
  assert.match(html,/Workflows without Agent steps are available/);
 });
 
 test('Home distinguishes loading and initial failure from valid zero and preserves cached cards on refresh failure',t=>{
  const f=fixture();t.after(()=>f.client.clear());let html=f.render();assert.match(html,/Loading Home summary/);assert.doesNotMatch(html,/Nothing currently needs your attention|No executions are active/);
  f.fail('active');f.fail('outcomes');html=f.render();assert.match(html,/Active Executions Could Not Be Loaded/);assert.match(html,/Unavailable/);assert.doesNotMatch(html,/Nothing currently needs your attention|No executions are active/);
- f.set('active',home());f.set('outcomes',home());f.fail('active');html=f.render();assert.match(html,/Active Executions Unavailable/);assert.match(html,/Execution run-one/);assert.match(html,/>120</);assert.match(html,/Retry Active Executions/);
+ f.set('active',home());f.set('outcomes',home());f.fail('active');html=f.render();assert.match(html,/Active Executions Unavailable/);assert.match(html,/Execution run-one/);assert.match(html,/>120 active</);assert.match(html,/Retry Active Executions/);
  f.set('active',home());f.fail('outcomes',{fetchMeta:{fetchMore:{direction:'forward'}}});html=f.render();assert.match(html,/Next page unavailable · current results retained/);assert.doesNotMatch(html,/Home could not refresh/);assert.match(html,/Execution run-one/);assert.match(html,/Retry Next Page/);
  const empty=home();empty.workflowCount=0;empty.activeExecutionCount=0;empty.openActionCount=0;empty.activeExecutions={items:[]};empty.recentOutcomes={items:[]};empty.attention={items:[]};f.set('active',empty);f.set('outcomes',empty);html=f.render();assert.match(html,/Start your first workflow/);assert.match(html,/Try an example/);assert.match(html,/New Workflow/);assert.match(html,/Import Workflow/);assert.match(html,/Nothing currently needs your attention/);assert.match(html,/No executions are active right now/);assert.doesNotMatch(html,/could not|Retry Next Page|Load More/);
 });
@@ -43,7 +43,7 @@ test('one section may fail or remain pending without claiming the other section 
  assert.match(html,/Execution run-one/);assert.match(html,/Loading recent outcomes/);assert.doesNotMatch(html,/Finished workflow executions will appear/);
  f.fail('outcomes');html=f.render();assert.match(html,/Recent Outcomes Unavailable/);assert.match(html,/HTTP 503/);assert.match(html,/Home summary could not be fully loaded/);assert.match(html,/Execution run-one/);assert.doesNotMatch(html,/Finished workflow executions will appear/);
  f.set('outcomes',home());f.client.removeQueries({queryKey:queryKeys.branchesHome.section('active')});html=f.render();assert.match(html,/Loading active executions/);assert.doesNotMatch(html,/No executions are active/);
- f.fail('active');html=f.render();assert.match(html,/Active Executions Unavailable/);assert.match(html,/>120</);assert.doesNotMatch(html,/No executions are active/);assert.match(html,/>Completed</);
+ f.fail('active');html=f.render();assert.match(html,/Active Executions Unavailable/);assert.match(html,/>120 active</);assert.doesNotMatch(html,/No executions are active/);assert.match(html,/>Completed</);
 });
 
 test('explicit pagination deduplicates execution IDs rather than grouping multiple runs of one workflow',()=>{

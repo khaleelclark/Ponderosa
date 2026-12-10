@@ -355,7 +355,7 @@ export function GlobalChatSearch({ open, onClose, onExited, onSelect, initialSea
     }
   };
 
-  return <Dialog open={open} onClose={onClose} onTransitionExited={onExited} disableRestoreFocus fullWidth maxWidth="sm" fullScreen={fullScreen} aria-labelledby="global-chat-search-title" PaperProps={{ sx: { border: 1, borderColor: "divider", borderRadius: { sm: 2 }, bgcolor: "background.paper", backgroundImage: "none", display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" } }}>
+  return <Dialog open={open} onClose={onClose} onTransitionExited={onExited} disableRestoreFocus fullWidth maxWidth="sm" fullScreen={fullScreen} aria-labelledby="global-chat-search-title" PaperProps={{ sx: { maxHeight: fullScreen ? "100%" : "min(70dvh, 42rem)", border: 1, borderColor: "divider", borderRadius: { sm: 2 }, bgcolor: "background.paper", backgroundImage: "none", display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" } }}>
     <Box component="header" sx={{ p: 0, flexShrink: 0, bgcolor: "background.paper", borderBottom: 1, borderColor: "divider" }}>
       <Typography
         id="global-chat-search-title"

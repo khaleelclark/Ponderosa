@@ -10,7 +10,7 @@ import {Box,Button,Stack,Tooltip,Typography} from '@mui/material';
 import {branchTabs,type BranchTab} from '../../branchesRouting';
 import {TabbedWorkspaceFrame} from '../WorkspaceFrame';
 import {SemanticStatusCircle,semanticStatusColorToken} from '../SemanticStatus';
-import {ChatOverflowMenu} from '../ChatOverflowMenu';
+import {ChatOverflowMenu,type ChatOverflowAction} from '../ChatOverflowMenu';
 import type {BranchRunCountsDto} from '@ponderosa/core';
 import {branchRunStatus} from './branchRunStatus';
 
@@ -26,14 +26,19 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
  const executionIcon=<Tooltip describeChild title={executionTooltip}><Box component="span" sx={{position:'relative',display:'inline-flex'}}><PlayCircleOutline/>
   <Box component="span" aria-hidden sx={theme=>({position:'absolute',top:-3,right:-4,color:semanticStatusColorToken(activity.status,theme.palette.mode)})}><SemanticStatusCircle/></Box>
  </Box></Tooltip>;
- const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
+ const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',shortLabel:'Runs',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
  const tabs={idPrefix:'branch',value:tab,label:'Workflow Views',onChange:onTab,items:branchTabs.map(value=>({value,...tabItems[value]}))};
  const runAction=onRun&&<Button ref={runButton} variant={!onReview&&runLabel==='Run once'?'contained':'soft'} disabled={runPending||runDisabled} aria-describedby={runDisabled&&published?'branch-availability-feedback':undefined}
-  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{minHeight:44,whiteSpace:'nowrap',px:{xs:1,sm:1.5},'& .MuiButton-startIcon':{display:{xs:'none',sm:'inline-flex'}}}}>{runPending?'Submitting…':runLabel}</Button>;
- return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name} compactMobile collapsedIconTabs retainCollapsedActions statusBeforePrimaryActions
-  titleControl={<Stack sx={{minWidth:0}}><Typography component="h1" variant="body2" fontWeight={800} noWrap title={name}>{name}</Typography><Stack direction="row" useFlexGap flexWrap="wrap" alignItems="flex-start" gap={.5}>
+  onClick={onRun} startIcon={runLabel==='Run once'?<PlayArrowOutlined/>:undefined} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5},'& .MuiButton-startIcon':{display:{xs:'none',sm:'inline-flex'}}}}>{runPending?'Submitting…':runLabel}</Button>;
+ return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name}
+  collapsedActions={<BranchHeaderActions onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}
+    quickActions={[
+      ...(onRun?[{label:runLabel,onSelect:onRun,disabled:runPending||runDisabled,icon:<PlayArrowOutlined fontSize="small"/>}]:[]),
+      ...(onReview?[{label:'Review and publish changes',onSelect:onReview,disabled:reviewDisabled||reviewPending}]:[]),
+    ]}/>}
+  meta={<Stack direction="row" useFlexGap flexWrap="wrap" alignItems="center" gap={.5}>
    {availability}{dirty&&<Tooltip describeChild title="Unpublished Changes"><Typography component="span" tabIndex={0} aria-label="Editing" variant="caption" color="warning.main" sx={{alignSelf:'center'}}>Editing</Typography></Tooltip>}
-  </Stack></Stack>}
+  </Stack>}
   actionRow={onReview&&<Stack role="group" aria-label="Workflow publication actions" direction="row" useFlexGap flexWrap="wrap" justifyContent="flex-end" gap={.5} sx={{px:1.5,py:.5,minWidth:0}}>
    {runAction}
    <Button variant="contained" disabled={reviewDisabled} aria-busy={reviewPending||undefined} onClick={onReview} sx={{minHeight:44,px:{xs:1,sm:1.5}}}>Review and publish changes</Button>
@@ -44,9 +49,10 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
 }
 
 /** The existing global usage observer renders into the Branch's own menu. */
-function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables}:Pick<Parameters<typeof BranchWorkspaceHeader>[0],'onRename'|'onDiscard'|'discardDisabled'|'onExport'|'onUpdate'|'onHistory'|'onEditJson'|'onVariables'>):JSX.Element{
+function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions}:Pick<Parameters<typeof BranchWorkspaceHeader>[0],'onRename'|'onDiscard'|'discardDisabled'|'onExport'|'onUpdate'|'onHistory'|'onEditJson'|'onVariables'> & {quickActions?:ChatOverflowAction[]}):JSX.Element{
  const renderMenu=useCallback((openUsage?: (anchor:HTMLElement)=>void,fullTrigger?:ReactNode)=><Box sx={{display:"flex",alignItems:"center",gap:.5}}>{fullTrigger}<ChatOverflowMenu label="Workflow Actions" showExports={false} transcriptMarkdown="" transcriptFileName="" actions={[
   ...(openUsage&&!fullTrigger?[{label:'Provider Usage',icon:<DataUsageOutlined fontSize="small"/>,onSelect:openUsage}]:[]),
+  ...(quickActions??[]),
   {label:'Rename…',onSelect:onRename},
   ...(onHistory?[{label:'Version History',onSelect:onHistory}]:[]),
   ...(onVariables?[{label:'Workflow variables',onSelect:onVariables}]:[]),
@@ -55,6 +61,6 @@ function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpda
   {label:'Export Template',onSelect:()=>onExport('template')},
   {label:'Export Full',onSelect:()=>onExport('full')},
   {label:'Apply Package Update…',onSelect:onUpdate},
- ]}/></Box>,[onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables]);
+ ]}/></Box>,[onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions]);
  return <PrimaryHeaderActionsOutlet renderTrigger={renderMenu} fallback={renderMenu()}/>;
 }

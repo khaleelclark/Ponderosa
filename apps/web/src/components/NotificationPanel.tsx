@@ -527,7 +527,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
       setClearing(false);
     }
   };
-  return <><Dialog TransitionProps={{onEntered:()=>setEntered(true),onExit:()=>setEntered(false)}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="md" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
+  return <><Dialog TransitionProps={{onEntered:()=>setEntered(true),onExit:()=>setEntered(false)}} open={open} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth="sm" aria-labelledby="notifications-title" PaperProps={{ sx: { overflow: "hidden", maxHeight: fullScreen ? "100%" : "85dvh" } }}>
     <Box component="header" sx={{ px: { xs: 2, sm: 3 }, pt: "max(16px, env(safe-area-inset-top, 0px))", pb: 1, flexShrink: 0 }}>
       <Typography
         id="notifications-title"
@@ -605,7 +605,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
             </List>
           </Box>;
         })}
-        {firstPage && !loadFailed && !loading && visibleNotifications.length === 0 && totalForFilter === 0 ? <Box sx={{ py: 3, textAlign: "center" }}><Typography fontWeight={650}>{filter === "attention" ? "Nothing Needs Attention" : "No Unread Updates"}</Typography><Typography variant="body2" color="text.secondary">{filter === "attention" ? "Questions remain until answered or skipped; other alerts can be dismissed." : "New Agent responses and broadcasts will appear here."}</Typography></Box> : null}
+        {firstPage && !loadFailed && !loading && visibleNotifications.length === 0 && totalForFilter === 0 ? <Box sx={{ py: 1, textAlign: "center" }}><Typography fontWeight={650}>{filter === "attention" ? "Nothing Needs Attention" : "No Unread Updates"}</Typography><Typography variant="body2" color="text.secondary">{filter === "attention" ? "Questions remain until answered or skipped; other alerts can be dismissed." : "New Agent responses and broadcasts will appear here."}</Typography></Box> : null}
         {reconcilingOlder ? <Typography variant="caption" color="text.secondary" role="status">
           Refreshing loaded notification history…
         </Typography> : null}

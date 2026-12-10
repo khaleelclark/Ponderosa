@@ -1,5 +1,6 @@
 import { alpha, createTheme, getContrastRatio } from "@mui/material/styles";
 import type { Theme } from "@mui/material/styles";
+import { WORKSPACE_SIDEBAR_DEFAULT_WIDTH } from "./workspaceSidebarState";
 import { readBrowserStorage } from "./browserStorage";
 
 import {COLOR_MODE_STORAGE_KEY, THEME_BACKGROUNDS, resolveColorMode, type ColorMode} from "./browserTheme";
@@ -19,7 +20,12 @@ const ponderosaFocusIndicator = {
 /** Shared geometry for navigation and collection surfaces. */
 export const ponderosaLayoutTokens = {
   sidebarRailWidth: 64,
-  sidebarPanelWidth: 296,
+  sidebarPanelWidth: WORKSPACE_SIDEBAR_DEFAULT_WIDTH,
+  workspaceHeaderHeight: 50,
+  iconControlSize: 32,
+  controlHeight: 36,
+  primaryControlHeight: 40,
+  controlRadius: 8,
   contentMaxWidth: 1320,
   compactControlHeight: 40,
   touchTarget: 44,
@@ -267,7 +273,13 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
       MuiButton: {
         defaultProps: { variant: "soft" },
         styleOverrides: {
-          root: { minHeight: 44, borderRadius: 10, paddingInline: 16, transition: "background-color 180ms ease, border-color 180ms ease, color 180ms ease" },
+          root: { minHeight: ponderosaLayoutTokens.controlHeight,
+            "&.MuiButton-contained": { minHeight: ponderosaLayoutTokens.primaryControlHeight },
+            "@media (max-width: 899.95px), (pointer: coarse)": {
+              minHeight: ponderosaLayoutTokens.touchTarget,
+              "&.MuiButton-contained": { minHeight: ponderosaLayoutTokens.touchTarget },
+            },
+            borderRadius: ponderosaLayoutTokens.controlRadius, paddingInline: 12, transition: "background-color 180ms ease, border-color 180ms ease, color 180ms ease" },
           containedPrimary: filledButton(colors.brand, "#FFFFFF", colors.brandHover, dark ? "#284A3A" : "#0D261D"),
           containedError: filledButton(dark ? "#A33931" : "#A02F28", "#FFFFFF", dark ? "#B04438" : "#8E2923", dark ? "#8C3028" : "#77221D"),
           outlined: {
@@ -368,7 +380,7 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
         styleOverrides: {
           root: {
             backgroundColor: colors.inputSurface,
-            borderRadius: 10,
+            borderRadius: ponderosaLayoutTokens.controlRadius,
             "& fieldset": {
               borderColor: dark ? colors.textMuted : colors.border,
             },
@@ -384,9 +396,14 @@ export function createPonderosaTheme(mode: ColorMode, variant: "standard" | "ass
       MuiIconButton: {
         styleOverrides: {
           root: {
-            minWidth: 44,
-            minHeight: 44,
-            borderRadius: 8,
+            minWidth: ponderosaLayoutTokens.iconControlSize,
+            minHeight: ponderosaLayoutTokens.iconControlSize,
+            padding: 4,
+            borderRadius: ponderosaLayoutTokens.controlRadius,
+            "@media (max-width: 899.95px), (pointer: coarse)": {
+              minWidth: ponderosaLayoutTokens.touchTarget,
+              minHeight: ponderosaLayoutTokens.touchTarget,
+            },
           },
         },
       },

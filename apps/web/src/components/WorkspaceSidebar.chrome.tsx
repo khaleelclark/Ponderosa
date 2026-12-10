@@ -4,7 +4,7 @@ import MenuIcon from '@mui/icons-material/Menu';
 import type {OperatorProfileDto} from '@ponderosa/core';
 import {OperatorAvatar} from './OperatorAvatar';
 import {useWorkspaceSidebarResize} from './useWorkspaceSidebarState';
-import {clampWorkspaceSidebarWidth} from '../workspaceSidebarState';
+import {clampWorkspaceSidebarWidth,WORKSPACE_SIDEBAR_DEFAULT_WIDTH} from '../workspaceSidebarState';
 import type {ReactNode} from "react";
 import { routeToPath } from "../routeRegistry";
 import { isUnmodifiedPrimaryClick } from "../nativeNavigation";
@@ -125,10 +125,10 @@ export function SettingsSidebarPanel({
 
 /** Product-neutral horizontal chrome; directory contents remain product-owned. */
 export function SidebarHeader({title='Ponderosa',drawer=false,homeLabel=`${title} Home`,selected=false,hideTitle=false,onHome,onCollapse,actions}:{title?:string;drawer?:boolean;homeLabel?:string;selected?:boolean;hideTitle?:boolean;onHome():void;onCollapse?():void;actions?:ReactNode}):JSX.Element {
- return <Stack component="nav" aria-label="Workspace Navigation" data-workspace-sidebar-header direction="row" alignItems="center" gap={.25} sx={{gridRow:1,px:1.25,py:.75,minWidth:0,borderBottom:1,borderColor:'divider','& > .MuiIconButton-root':{flexShrink:0}}}>
+ return <Stack component="nav" aria-label="Workspace Navigation" data-workspace-sidebar-header direction="row" alignItems="center" gap={.25} sx={{gridRow:1,px:1,py:.25,minWidth:0,borderBottom:1,borderColor:'divider','& > .MuiIconButton-root':{flexShrink:0}}}>
   <ButtonBase aria-label={homeLabel} aria-current={selected?'page':undefined} onClick={onHome} sx={{flex:hideTitle?'0 0 44px':1,minWidth:0,minHeight:44,justifyContent:hideTitle?'center':'flex-start',gap:.75,borderRadius:1.5,px:.5,py:.25,bgcolor:selected?'action.selected':'transparent','&:hover':{bgcolor:'action.hover'}}}>
-   <Box component="img" src="/icons/app-icon.png" alt="" sx={{width:32,height:32,flex:'0 0 32px',borderRadius:1,objectFit:'cover'}}/>
-   {!hideTitle&&<Typography noWrap sx={{minWidth:0,fontSize:"1rem",fontWeight:750}}>{title}</Typography>}
+   <Box component="img" src="/icons/app-icon.png" alt="" sx={{width:26,height:26,flex:'0 0 26px',borderRadius:1,objectFit:'cover'}}/>
+   {!hideTitle&&<Typography noWrap sx={{minWidth:0,fontSize:".875rem",fontWeight:750}}>{title}</Typography>}
   </ButtonBase>
   {actions}
   {onCollapse&&<Tooltip title={drawer?'Close Navigation':'Collapse Sidebar'}><IconButton aria-label={drawer?'Close Workspace Navigation':'Collapse Sidebar'} onClick={onCollapse}>{drawer?<CloseIcon fontSize="small"/>:<MenuIcon/>}</IconButton></Tooltip>}
@@ -180,7 +180,7 @@ export function SidebarOperatorFooter({profile,onSettings,drawer=false}:{profile
  );
 }
 
-export function SharedSidebarFrame({children,drawer=false,collapsed=false,width=390,onWidthChange,label='Workspace navigation'}:{children:ReactNode;drawer?:boolean;collapsed?:boolean;width?:number;onWidthChange?(width:number):void;label?:string}):JSX.Element|null {
+export function SharedSidebarFrame({children,drawer=false,collapsed=false,width=WORKSPACE_SIDEBAR_DEFAULT_WIDTH,onWidthChange,label='Workspace navigation'}:{children:ReactNode;drawer?:boolean;collapsed?:boolean;width?:number;onWidthChange?(width:number):void;label?:string}):JSX.Element|null {
  const {resizing,resizeStart}=useWorkspaceSidebarResize(width,onWidthChange);
  if(collapsed&&!drawer)return null;
  return <Box component="aside" aria-label={label} sx={{position:'relative',width:drawer?'min(92vw, 390px)':width,maxWidth:'100vw',height:'100%',minWidth:0,minHeight:0,borderRight:1,borderColor:'divider',display:'grid',gridTemplateColumns:'minmax(0,1fr)',gridTemplateRows:'auto auto minmax(0,1fr) auto',bgcolor:sidebarSurface,overflow:'hidden',transition:resizing?'none':'width 180ms cubic-bezier(0.2, 0, 0, 1)','@media (prefers-reduced-motion: reduce)':{transition:'none'}}}>

@@ -1,3 +1,4 @@
+import { ponderosaLayoutTokens as layout } from "../theme";
 import SearchIcon from "@mui/icons-material/Search";
 import {
   Alert,
@@ -125,7 +126,7 @@ export function CollectionHeader({
   compactPrimaryAction,
 }: Pick<CollectionWorkspaceProps, "title" | "detail" | "icon" | "scope" | "primaryAction" | "compactPrimaryAction">): JSX.Element {
   const compact = useContext(CollectionCompactContext);
-  if (compact) return <Stack component="header" direction="row" spacing={0.5} sx={{ px: 1, minHeight: 48, alignItems: "center", minWidth: 0, borderBottom: 1, borderColor: "divider" }}>
+  if (compact) return <Stack component="header" direction="row" spacing={0.5} sx={{ px: 1, minHeight: layout.workspaceHeaderHeight, alignItems: "center", minWidth: 0, borderBottom: 1, borderColor: "divider" }}>
     <MobileNavigationButton />
     <Box sx={{ flex: 1, minWidth: 0 }} title={detail}>
       {icon ? <IconTitle icon={icon} title={title} component="h1" /> : <Typography variant="h6" component="h1" fontWeight={800} noWrap>{title}</Typography>}
@@ -137,7 +138,7 @@ export function CollectionHeader({
     component="header"
     direction="row"
     spacing={1}
-    sx={{ px: { xs: 1, md: 3 }, py: 2, alignItems: "flex-start", borderBottom: 1, borderColor: "divider" }}
+    sx={{ px: { xs: 1, md: 2 }, py: 1, alignItems: "flex-start", borderBottom: 1, borderColor: "divider" }}
   >
     <MobileNavigationButton />
     <Stack

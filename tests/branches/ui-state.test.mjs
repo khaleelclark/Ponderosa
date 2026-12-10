@@ -38,7 +38,7 @@ test('Branch header reuses ordered shared icon tabs and unpublished status witho
  const html=renderBranchHeader({name:'A long workflow name',tab:'workflow',published:false,dirty:true,onTab(){},onExport(){},onUpdate(){}});
  assert.ok(html.includes('A long workflow name'),'Selected workflow name is present');assert.ok(html.includes('aria-label="Editing"'),'Dirty indication is accessible');
  assert.ok(!/aria-label="Review &amp; publish"|SaveOutlined/.test(html),'Publication has one canvas entry point');assert.ok(html.includes('Unpublished Changes'),'Editing tooltip explains unpublished changes');
- const names=[...html.matchAll(/role="tab"[^>]*>(.*?)<\/button>/g)].map(match=>match[1].replace(/<style[^>]*>[\s\S]*?<\/style>/g,'').replace(/<[^>]*>/g,''));
+ const names=[...html.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g)].map(match=>match[1]);
  assert.deepEqual(names,['Workflow','Executions','Chats','Settings']);
  for(const tab of ['workflow','chats','executions','settings'])assert.ok(new RegExp(`id="branch-${tab}-tab"[^>]*aria-controls="branch-${tab}-panel"`).test(html),`Tab/panel association for ${tab}`);
  for(const tab of ['executions'])assert.ok(new RegExp(`disabled=""[^>]*id="branch-${tab}-tab"|id="branch-${tab}-tab"[^>]*disabled=""`).test(html),`Unpublished ${tab} remains disabled`);
@@ -322,7 +322,7 @@ test('both products share ordered accessible sidebar controls and preserve norma
    const end=drawer?'Close Workspace Navigation':'Collapse Sidebar';
    const labels=[home,search,bell,end].map(label=>html.indexOf('aria-label="'+label+'"'));
    assert.ok(labels.every(i=>i>=0));assert.deepEqual([...labels].sort((a,b)=>a-b),labels);
-   assert.match(html,/width:32px;height:32px/);
+   assert.match(html,/width:26px;height:26px/);
    assert.match(html,drawer?/data-testid="CloseIcon"/:/data-testid="MenuIcon"/);
    assert.doesNotMatch(html,/data-testid="ChevronLeftIcon"/);
   }
@@ -1189,7 +1189,7 @@ test('Editing label has the Unpublished Changes tooltip and disappears at every 
 
 test('compact shared tabs keep canonical IDs, selection, disabled eligibility and names while omitting visible labels',async()=>{
  const {WorkspaceTabBar}=await import('../../apps/web/src/components/WorkspaceFrame.tsx');const items=[{value:'workflow',label:'Workflow',icon:React.createElement('svg',{'data-icon':'workflow'})},{value:'chats',label:'Chats',icon:React.createElement('svg',{'data-icon':'chats'})},{value:'executions',label:'Executions',disabled:true,icon:React.createElement('svg',{'data-icon':'executions'})},{value:'settings',label:'Settings',icon:React.createElement('svg',{'data-icon':'settings'})}];
- const render=value=>renderToStaticMarkup(React.createElement(WorkspaceTabBar,{compact:true,idPrefix:'branch',label:'Workflow Views',items,value,onChange(){}}));
+ const render=value=>renderToStaticMarkup(React.createElement(WorkspaceTabBar,{density:'icon',idPrefix:'branch',label:'Workflow Views',items,value,onChange(){}}));
  const html=render('chats'),tabs=[...html.matchAll(/<button[^>]*role="tab"[^>]*>[\s\S]*?<\/button>/g)].map(m=>m[0]);assert.equal(tabs.length,4);assert.equal((html.match(/role="tablist"/g)??[]).length,1);
  for(let i=0;i<items.length;i++){const item=items[i];assert.ok(tabs[i].includes(`id="branch-${item.value}-tab"`));assert.ok(tabs[i].includes(`aria-controls="branch-${item.value}-panel"`));assert.ok(tabs[i].includes(`aria-label="${item.label}"`));assert.ok(tabs[i].includes(`aria-selected="${item.value==='chats'}"`));assert.ok(tabs[i].includes(`data-icon="${item.value}"`));assert.ok(!tabs[i].includes(`>${item.label}<`),'Compact labels remain accessible instead of consuming row width')}
  assert.ok(tabs[2].includes('disabled=""'));assert.ok(!html.includes('<span aria-disabled="true"'),'Disabled tab remains a direct semantic child of tablist');assert.equal((render(false).match(/aria-selected="true"/g)??[]).length,0,'Work-open false value must not falsely select Chat');
@@ -1249,7 +1249,7 @@ test('Branch notifications stay in the sidebar and drawer rather than the shared
 test('Branch usage reuses its canonical menu and forwards the persistent usage anchor',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchWorkspaceHeader.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('branch.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
+ const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,quickActions:undefined,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
  const render=vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),menu=render(open).props.children[1],anchor={isConnected:true};
  assert.equal(menu.props.label,'Workflow Actions');assert.equal(menu.props.showExports,false);assert.deepEqual(Array.from(menu.props.actions,item=>item.label),['Provider Usage','Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…']);assert.equal(menu.props.actions[2].disabled,true);
  for(const action of menu.props.actions)action.onSelect(anchor);assert.deepEqual(calls,[anchor,'rename','discard','template','full','update']);
@@ -1269,22 +1269,17 @@ test('an open usage panel reanchors to the current header trigger and preserves 
 
 });
 
-test('expanded Branch actions share the title row while ordinary frame defaults remain unchanged',async()=>{
- const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/WorkspaceFrame.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('frame.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- const frame=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='TabbedWorkspaceFrame');
- const component=()=>null,scope={React,Box:component,Stack:component,Tooltip:component,IconButton:component,Typography:component,IconTitle:component,MobileNavigationButton:component,PrimaryHeaderActionsOutlet:component,CompactWorkspaceHeader:component,WorkspaceTabBar:component,KeyboardArrowUpIcon:component,KeyboardArrowDownIcon:component,useWorkspaceHeaderCollapse:()=>({collapsed:false,toggleCollapsed(){}}),useMediaQuery:()=>false,useRef:()=>({current:null}),useLayoutEffect(){},workspaceHeaderSurfaceSx:()=>({})};
- const render=vm.runInNewContext(ts.transpile(`(${frame.getText(ast).replace(/^export /,'')})`,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope);
- const props={title:'Workflow',icon:React.createElement('svg'),primaryActions:React.createElement('button',null,'Owner menu'),tabs:{value:'workflow',items:[{value:'workflow',label:'Workflow'}]}};
- const branch=render({...props,statusBeforePrimaryActions:true}),grid=branch.props.children[0].props.children;
- assert.equal(grid.props.children[2].props.sx.gridRow.xs,1,'Actions cannot create another row above the tabs');assert.equal(grid.props.children[2].props.sx.flexWrap,'nowrap');assert.equal(grid.props.children[2].props.children[0],props.primaryActions);assert.equal(grid.props.children[3].props.children.props.sx.gridColumn.xs,4,'Collapse gets its own trailing column');assert.equal(grid.props.children[1].props.sx.overflow,'visible','Status and controls cannot be clipped to meet the row limit');
- assert.equal(grid.props.children[1].props.children[0].props.children[0].props.children.type,scope.Typography,'A desktop Branch narrowed by its sidebar keeps title space instead of reserving another decorative icon');
- const ordinary=render({...props,primaryActions:undefined}),ordinaryGrid=ordinary.props.children[0].props.children;
- assert.equal(ordinaryGrid.props.children[2].props.sx.gridRow.xs,2);assert.equal(ordinaryGrid.props.children[1].props.sx.overflow,'hidden');
- scope.useWorkspaceHeaderCollapse=()=>({collapsed:true,toggleCollapsed(){}});const collapsed=render({...props,statusBeforePrimaryActions:true});assert.equal(collapsed.props.primaryActions,props.primaryActions,'Collapsed and expanded Branch headers keep one usage destination contract');assert.equal(collapsed.props.singleRow,false,'Ordinary defaults keep their existing compact layout');assert.equal(render({...props,collapsedSingleRow:true}).props.singleRow,true,'Branches explicitly opts into one collapsed row');
- const compact=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='CompactWorkspaceHeader'),renderCompact=vm.runInNewContext(ts.transpile(`(${compact.getText(ast).replace(/^export /,'')})`,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope);
- const ordinaryCompact=renderCompact({...props,tabs:React.createElement('div')}),single=renderCompact({...props,tabs:React.createElement('div'),singleRow:true});
- assert.match(ordinaryCompact.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateAreas,/".*" "/,'Other consumers retain their current two-row narrow arrangement');
- assert.equal(single.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateAreas,undefined,'The Branch narrow override retains the single-row areas');assert.match(single.props.children[0].props.sx['@container (max-width: 40rem)'].gridTemplateColumns,/44px/,'A scrollable tab remains a full touch target');
+test('Workflow header keeps exact labeled actions available in both header states',()=>{
+ const run=()=>{},review=()=>{};
+ const frame=BranchWorkspaceHeader({
+  name:'Workflow',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},
+  onRun:run,onReview:review,
+ }).props.children;
+ assert.equal(frame.props.actionRow.props.children[0].props.onClick,run);
+ assert.equal(frame.props.actionRow.props.children[1].props.onClick,review);
+ assert.deepEqual(frame.props.collapsedActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
+  ['Run once',run],['Review and publish changes',review],
+ ]);
 });
 
 
@@ -1738,7 +1733,7 @@ test('every Branch tab keeps a labeled Run once action with the overflow',()=>{
  let opened=0;const props={name:'An unusually long workflow title',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},onRename(){},onRun(){opened++}};
  const action=extra=>BranchWorkspaceHeader({...props,...extra}).props.children.props.primaryActions.props.children[0];
  for(const tab of ['workflow','executions','chats','settings']){
-  const run=action({tab});assert.equal(run.props.children,'Run once');assert.equal(run.props.sx.minHeight,44);run.props.onClick();
+  const run=action({tab});assert.equal(run.props.children,'Run once');assert.equal(run.props.sx.whiteSpace,'nowrap');run.props.onClick();
  }
  assert.equal(opened,4);assert.equal(action({tab:'workflow',runPending:true}).props.disabled,true);
  assert.equal(action({tab:'executions',runDisabled:true}).props.disabled,true);
