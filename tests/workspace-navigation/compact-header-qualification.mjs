@@ -70,6 +70,7 @@ try {
           assert.ok(tabRect.y >= toggleRect.y + toggleRect.height - 1, 'Touch tabs occupy a second row');
           assert.ok(tabRect.width >= 44 && tabRect.height >= 44, 'Touch tabs retain 44px targets');
           assert.equal(await tab.getAttribute('aria-selected'), 'true');
+          assert.equal(await header.locator('[data-workspace-tabs-divider]').count(),0);
           const navigation = header.getByRole('button', { name: 'Open Workspace Navigation', exact: true });
           await navigation.tap();
           await page.getByRole('button', { name: 'Close Workspace Navigation', exact: true }).tap();
@@ -79,13 +80,18 @@ try {
           assert.ok((await header.boundingBox()).height <= 55, 'Expanded desktop header is one compact row');
           const tabsRect = await tabList.boundingBox();
           const actionsRect = await toggle(true).locator('..').boundingBox();
-          assert.ok(Math.abs(actionsRect.x - tabsRect.x - tabsRect.width)<16, 'Tabs sit directly before the trailing actions');
+          assert.ok(Math.abs(actionsRect.x - tabsRect.x - tabsRect.width)<24, 'Tabs sit directly before the trailing actions');
           await tab.focus();
           await page.keyboard.press('Enter');
           assert.equal(await tab.getAttribute('aria-selected'), 'true');
         }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Document does not overflow horizontally');
         assert.ok(toggleRect.x + toggleRect.width <= width, 'Toggle remains inside viewport');
+        if (width===1440) {
+          const divider=header.locator('[data-workspace-tabs-divider]');
+          const box=await divider.boundingBox();
+          assert.ok(box&&box.width===1&&box.height===20,'The desktop tab rule stays compact');
+        }
         if (screen.label === 'Workflow Views') {
           const play = header.getByRole('button', { name: 'Run once', exact: true });
           await play.locator('svg').waitFor();
@@ -109,6 +115,7 @@ try {
           }
           await page.waitForFunction(() => document.querySelector('[data-tab-density]')?.dataset.tabDensity === 'icon');
           assert.equal(await density.getAttribute('data-tab-density'), 'icon');
+          assert.equal(await header.locator('[data-workspace-tabs-divider]').count(),0);
         }
         if (process.env.PONDEROSA_SCREENSHOTS) {
           await page.screenshot({ path: `${process.env.PONDEROSA_SCREENSHOTS}/${width}-${screen.label.replaceAll(' ', '-').toLowerCase()}.png` });

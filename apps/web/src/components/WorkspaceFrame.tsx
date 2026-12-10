@@ -127,12 +127,12 @@ const touch = "@media (max-width: 899.95px), (pointer: coarse)";
 const tabIconSize = 20;
 const labeledTabSx = {
   typography: "button",
-  px: .875,
+  px: 1.5,
   gap: .5,
   whiteSpace: "nowrap",
   fontSize: ".8125rem",
 } as const;
-const shortTabSx = { px: .375, gap: .375 } as const;
+const shortTabSx = { px: 1.25, gap: .375 } as const;
 
 function workspaceTabLabel(item: WorkspaceTabItem<string>, density: TabDensity) {
   return density === "short" ? item.shortLabel ?? item.label : item.label;
@@ -323,7 +323,7 @@ export function TabbedWorkspaceFrame<T extends string>({
   const navigation = useRef<HTMLSpanElement>(null);
   const fullTabs = useRef<HTMLDivElement>(null);
   const shortTabs = useRef<HTMLDivElement>(null);
-  const [fit, setFit] = useState({ density: "icon" as TabDensity, icons: false });
+  const [fit, setFit] = useState({ density: "icon" as TabDensity, icons: false, divider: false });
   const targetSize = touchTargets ? layout.touchTarget : layout.controlHeight;
   const iconWidth = tabs.items.length * targetSize;
   useLayoutEffect(() => {
@@ -340,12 +340,17 @@ export function TabbedWorkspaceFrame<T extends string>({
       const titleWidth = (heading?.scrollWidth ?? titleBox.scrollWidth) + (mobile || collapsed ? 0 : 28);
       const reserve = (minimum: number, maximum: number) => Math.min(maximum * em, Math.max(minimum * em, titleWidth));
       // Budget against the same typography and padding the actual tabs use.
+      const fullWidth = full.getBoundingClientRect().width + reserve(6, 13);
+      const shortWidth = short.getBoundingClientRect().width + reserve(5, 7);
       const density = mobile ? "icon"
-        : available >= full.getBoundingClientRect().width + reserve(6, 13) ? "full"
-        : available >= short.getBoundingClientRect().width + reserve(5, 7) ? "short"
+        : available >= fullWidth ? "full"
+        : available >= shortWidth ? "short"
         : "icon";
       const icons = available >= iconWidth + reserve(mobile ? 4 : 6, mobile ? 5 : 8);
-      setFit(previous => previous.density === density && previous.icons === icons ? previous : { density, icons });
+      // Budget the rule and its margins only after choosing a labeled mode.
+      const divider = density !== "icon" && available >= (density === "full" ? fullWidth : shortWidth) + 15;
+      setFit(previous => previous.density === density && previous.icons === icons && previous.divider === divider
+        ? previous : { density, icons, divider });
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -410,13 +415,16 @@ export function TabbedWorkspaceFrame<T extends string>({
           {statusBeforePrimaryActions && status}
         </Box>
         <Box data-tab-density={picker ? "picker" : density} sx={{
-          gridArea: "tabs", minWidth: 0, justifySelf: band ? "stretch" : "start",
+          gridArea: "tabs", display: "flex", alignItems: "center", minWidth: 0, justifySelf: band ? "stretch" : "start",
           ...(band ? {
             display: "flex", alignItems: "center", justifyContent: mobile ? "space-between" : "flex-end", gap: .5,
             borderTop: "1px solid", borderColor: "divider", gridColumn: "1 / -1",
           } : {}),
         }}>
           {picker ? <WorkspaceTabPicker {...tabs} /> : <WorkspaceTabBar {...tabs} density={density} />}
+          {!band && fit.divider && <Box aria-hidden data-workspace-tabs-divider sx={{
+            flex: "0 0 1px", alignSelf: "center", height: 20, bgcolor: "divider", ml: 1.25, mr: .5,
+          }} />}
           {mobile && band && meta && <Box sx={{ flex: "0 1 auto", minWidth: 0, pr: .5 }}>{meta}</Box>}
         </Box>
         <Stack ref={trailing} direction="row" spacing={.25} sx={{
