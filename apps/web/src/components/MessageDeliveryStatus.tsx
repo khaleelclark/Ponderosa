@@ -42,6 +42,7 @@ function deliveryLabel(
   if (receipt.contextRolloverHold === "retry_available") return `Context refresh stopped before the replacement started. ${recipientName}'s unfinished work is held; review activity before trying again.`;
   if (receipt.contextRolloverHold === "review_required") return `Context refresh could not safely continue. ${recipientName}'s unfinished work is held; review activity before recovery.`;
   if (pausedRunId && receipt.executionId === pausedRunId && messageDeliveryPhase(receipt) === "Working") return `Message delivered to ${recipientName}. Work is paused.`;
+  if (receipt.replyRecoveryCancelled) return "Reply recovery was cancelled.";
   const waiting = deliveryWaitLabel(receipt);
   if (waiting) return receipt.steeringWaitReason
     ? `Steer for ${recipientName}: ${waiting.detail} Provider acceptance does not guarantee immediate reconsideration or stop a running tool.`
@@ -65,7 +66,7 @@ function deliveryLabel(
     case "recovering": return `${receipt.providerAcknowledged ? `Message delivered to ${recipientName}, but whether the work finished is unconfirmed` : `Delivery to ${recipientName} was unconfirmed`}. Recovery is running and auditing current state first.`;
     case "recovered": return `Recovered and processed by ${recipientName}.`;
     case "undelivered": return `Undelivered to ${recipientName}: provider acknowledgement was not confirmed.`;
-    case "retry_exhausted": return `Required reply from ${recipientName} was not published after ${receipt.attemptCount} attempts; automatic recovery stopped.`;
+    case "retry_exhausted": return "No reply was published.";
     case "failed": return receipt.providerAcknowledged
       ? `Message delivered to ${recipientName}, but the follow-up failed or could not confirm whether the work finished. Check ${recipientName}'s activity before trying again.`
       : `Delivery to ${recipientName} failed.`;
@@ -79,6 +80,7 @@ function compactDeliveryLabel(receipt: MessageDeliveryReceiptDto, pausedRunId?: 
   if (receipt.taskDecisionRepairHold) return "Task Check Held";
   if (receipt.contextRecoveryRequired) return "Connecting";
   if (receipt.settingsTransitionHold) return "Waiting For Context";
+  if (receipt.replyRecoveryCancelled) return "Reply cancelled";
   const waiting = deliveryWaitLabel(receipt);
   if (waiting) return waiting.compact;
   const phase = messageDeliveryPhase(receipt);
@@ -98,7 +100,7 @@ function compactDeliveryLabel(receipt: MessageDeliveryReceiptDto, pausedRunId?: 
     case "recovering": return "Recovering";
     case "recovered": return "Recovered";
     case "undelivered": return "Undelivered";
-    case "retry_exhausted": return "Reply Exhausted";
+    case "retry_exhausted": return "Reply needs review";
     case "failed": return receipt.providerAcknowledged ? "Follow-Up Failed" : "Failed";
     case "cancelled": return receipt.providerAcknowledged ? receipt.runStopState === "stopped" ? "Stopped" : receipt.runStopState === "stopping" ? "Stopping" : "Stop Unconfirmed" : "Cancelled";
   }
@@ -147,6 +149,7 @@ export function MessageDeliveryStatus({
   compactSuccess = false,
   compactSuccessTooltip = true,
   hideCancelAction = false,
+  actionsOnly = false,
 }: {
   projectId?: string;
   receipts?: MessageDeliveryReceiptDto[];
@@ -157,6 +160,7 @@ export function MessageDeliveryStatus({
   compactSuccess?: boolean;
   compactSuccessTooltip?: boolean;
   hideCancelAction?: boolean;
+  actionsOnly?: boolean;
 }): JSX.Element | null {
   const readOnly=useWorkspaceReadOnly();
   const queryClient = useQueryClient();
@@ -269,6 +273,7 @@ export function MessageDeliveryStatus({
         queryClient.invalidateQueries({ queryKey: queryKeys.conversations.detailAll }),
         queryClient.invalidateQueries({ queryKey: queryKeys.collaborationAll }),
         queryClient.invalidateQueries({ queryKey: queryKeys.inboxAll }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.notifications.all }),
       ]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not retry message delivery.");
@@ -316,11 +321,11 @@ export function MessageDeliveryStatus({
             : InfoOutlinedIcon;
       const shortLabel = receipt.state === "delivered" && receipt.injectionKind === "steer" && receipt.providerAcknowledged
         ? `Instructions Delivered To ${name}`
-        : receipt.state === "cancelled" && receipt.providerAcknowledged
+        : receipt.state === "cancelled" && receipt.providerAcknowledged && !receipt.replyRecoveryCancelled
         ? `Delivered · ${compactDeliveryLabel(receipt, pausedRunId)}`
         : compactDeliveryLabel(receipt, pausedRunId);
       return <Stack key={receipt.activationId} direction="row" spacing={0.5} useFlexGap flexWrap="wrap" sx={{ justifyContent: "flex-end", maxWidth: "100%", "& > .MuiButton-root": { minWidth: 0, px: { xs: 0.5, sm: 1 }, whiteSpace: "nowrap", fontSize: { xs: 11, sm: 13 }, "@media (pointer: coarse)": { minHeight: 44 } } }}>
-        <Tooltip title={detailedLabel}>
+        {!actionsOnly ? <Tooltip title={detailedLabel}>
           <Box component="span" sx={{ display: "inline-flex", minWidth: 0, maxWidth: "100%" }}>
             <ButtonBase
               aria-label={`${receipts.length > 1 ? `${name} · ` : ""}${shortLabel}. ${detailedLabel}${onOpenAgent ? ` Open direct chat with ${name}.` : ""}`}
@@ -354,7 +359,7 @@ export function MessageDeliveryStatus({
               </Box>
             </ButtonBase>
           </Box>
-        </Tooltip>
+        </Tooltip> : null}
         {!readOnly && projectId && !receipt.contextRolloverHold && !receipt.settingsTransitionHold && !receipt.taskDecisionRepairHold && receipt.injectionKind === "steer" && receipt.injectionId && (receipt.state === "unconfirmed" || receipt.state === "waiting_for_run") ? <>
           <Button size="small" onClick={() => setReviewContinuation(receipt)} sx={{ minHeight: 28, py: 0.25 }}>Review Interrupted Work</Button>
           <Typography variant="caption" color="text.secondary">Review may close the earlier Run’s idle session.</Typography>
@@ -371,14 +376,14 @@ export function MessageDeliveryStatus({
           disabled={pendingRetryId === receipt.activationId}
           onClick={() => receipt.retryMayDuplicate ? setConfirmRetry(receipt) : void retryDelivery(receipt)}
           sx={{ minHeight: 28, py: 0.25 }}
-        >{pendingRetryId === receipt.activationId ? "Trying Again…" : receipt.providerAcknowledged ? "Try Work Again" : "Try Delivery Again"}</Button> : null}
+        >{pendingRetryId === receipt.activationId ? "Trying Again…" : receipt.state === "retry_exhausted" ? "Retry" : receipt.providerAcknowledged ? "Try Work Again" : "Try Delivery Again"}</Button> : null}
         {!readOnly && !hideCancelAction && !receipt.contextRolloverHold && !receipt.settingsTransitionHold && !receipt.taskDecisionRepairHold && receipt.canRetry && projectId ? <Button
           color={receipt.providerAcknowledged ? "inherit" : "error"}
           size="small"
           disabled={pendingCancelId === receipt.activationId}
           onClick={() => void cancelDelivery(receipt)}
           sx={{ minHeight: 28, py: 0.25 }}
-        >{pendingCancelId === receipt.activationId ? "Dismissing…" : receipt.providerAcknowledged ? "Dismiss" : "Cancel Delivery"}</Button> : null}
+        >{pendingCancelId === receipt.activationId ? "Dismissing…" : receipt.state === "retry_exhausted" ? "Cancel reply" : receipt.providerAcknowledged ? "Dismiss" : "Cancel Delivery"}</Button> : null}
       </Stack>;
     })}
     {error ? <Alert severity="error"><Typography>Delivery Action Failed</Typography><Typography variant="body2">{error}</Typography></Alert> : null}

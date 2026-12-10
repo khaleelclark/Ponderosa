@@ -153,6 +153,8 @@ for (const activeTurnRefusedSteering of [false, true]) test(
   if (!activeTurnRefusedSteering) {
     assert.equal(f.store.steerPendingActivation({...proof, idempotencyKey:randomUUID(), now:now(elapsed)}).steered, true);
     assert.equal(f.store.settingsTransitionUnsubmittedActivation(proof), true, 'Steer from the queue preserves refusal evidence');
+    assert.deepEqual(state(), {dispatch_policy:'steer_or_run',available_at:now(elapsed),steering_deferrals:0,state:'retry_pending'});
+    assert.equal(f.sqlite.prepare("SELECT priority FROM agent_activations WHERE id=?").get(activationId).priority,120);
   }
   assert.ok(f.store.leaseNextRun({workerId:'fixture',now:now(elapsed)}).activationIds.includes(activationId));
 });

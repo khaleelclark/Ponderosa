@@ -27,8 +27,7 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
         )
       ))
     OR (CASE WHEN ${activation}.state='retry_pending'
-      AND ${activation}.kind='human_message' AND ${activation}.prompt_class='human'
-      AND ${activation}.steering_wait_reason IN ('provider_not_ready','provider_unsupported','preparation_retry')
+      AND ${activation}.kind IN ('human_message','ordinary_message','urgent_message','coordination_request')
       THEN (
         -- Steer can leave attachments to a completed Run even though none
         -- of the attempts were accepted. Every attempt must agree.

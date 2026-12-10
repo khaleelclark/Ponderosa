@@ -657,6 +657,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
         attemptCount,
         latestAttemptAt,
         requiredReplyExhausted,
+        mayHaveBeenDelivered,
         recipientCurrentlyAuthorized,
       }) => {
         const injection = injections.get(activation.id);
@@ -667,7 +668,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
         const settingsHold = settingsHolds.get(activation.id);
         const decisionRepair = decisionRepairs.has(heldRollover?.root_activation_id ?? activation.id) || Boolean(heldRollover && decisionRepairRuns.has(heldRollover.candidate_run_id));
         let state: MessageDeliveryReceiptDto["state"];
-        if (settingsHold || decisionRepair) state = "unconfirmed";
+        if (activation.state === "cancelled") state = "cancelled";
+        else if (settingsHold || decisionRepair) state = "unconfirmed";
         else if (heldRollover) state = "run_unconfirmed";
         else if (requiredReplyExhausted) state = "retry_exhausted";
         else if (activation.state === "outcome_unknown") {
@@ -686,7 +688,6 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             state = recovery.state === "wait_for_run" ? "waiting_for_run" : "recovery_queued";
           }
         } else if (activation.state === "failed") state = "failed";
-        else if (activation.state === "cancelled") state = "cancelled";
         else if (activation.state === "consumed") state = "processed";
         else if (injection?.state === "acknowledged") state = "delivered";
         else if (
@@ -730,7 +731,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ].filter((value): value is string => Boolean(value)).sort().at(-1)!,
           attemptCount,
           ...(injection?.state === "acknowledged" ? { providerAcknowledged: true as const } : {}),
-          ...(state === "cancelled" && injection?.state === "acknowledged" ? {
+          ...(state === "cancelled" && requiredReplyExhausted ? { replyRecoveryCancelled: true as const } : {}),
+          ...(state === "cancelled" && !requiredReplyExhausted && injection?.state === "acknowledged" ? {
             // A scheduler cancellation is a fence, not an observed process
             // exit. Only the completed teardown operation confirms stopping.
             runStopState: injection.run_stop_operation_state === "completed" ? "stopped" as const
@@ -750,7 +752,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             )
               ? {
                 canRetry: true as const,
-                ...(heldRollover || activation.state === "outcome_unknown"
+                ...(heldRollover || activation.state === "outcome_unknown" || (requiredReplyExhausted && mayHaveBeenDelivered)
                   ? { retryMayDuplicate: true as const }
                   : {}),
               }
