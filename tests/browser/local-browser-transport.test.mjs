@@ -371,10 +371,22 @@ test('Chrome pairing HTTP requires explicit mode, exact Chat, instance and beare
   const body = { code: pairing.code, protocolVersion: 5, instanceId: v5Instance, paused: true, url: 'about:blank', title: 'Chrome' };
   assert.equal((await post('/api/local-browser/claim', { ...body, protocolVersion: 4 })).statusCode, 409);
   const claimed = (await post('/api/local-browser/claim', body)).json();
-  assert.equal(claimed.connection.instanceId, v5Instance);
+  assert.deepEqual(Object.keys(claimed).sort(), ['connection', 'token']);
+  assert.deepEqual(Object.keys(claimed.connection), ['id']);
+  assert.equal((await app.inject('/api/projects/chat/local-browser')).json()[0].instanceId, v5Instance);
   assert.equal((await post('/api/local-browser/claim', body)).statusCode, 401);
   const state = `/api/local-browser/connections/${claimed.connection.id}/state`;
   assert.equal((await post(state, { paused: false, shareAllWindows: true, epoch: 1 }, 'wrong')).statusCode, 401);
   assert.equal((await post(state, { paused: false, shareAllWindows: true, epoch: 1 }, claimed.token)).statusCode, 200);
   assert.deepEqual((await app.inject('/api/projects/other/local-browser')).json(), []);
+
+  const legacyCode = hub.pairing('chat').code;
+  const legacy = await post('/api/local-browser/claim', { ...body, code: legacyCode, protocolVersion: 4 });
+  assert.equal(legacy.statusCode, 200);
+  const { token: legacyToken, connection: legacyConnection } = legacy.json();
+  assert.equal(typeof legacyToken, 'string');
+  assert.deepEqual(legacyConnection, {
+    id: legacyConnection.id, projectId: 'chat', url: 'about:blank', title: 'Chrome',
+    connected: true, claimed: false, paused: true,
+  });
 });

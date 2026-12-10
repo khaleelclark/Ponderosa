@@ -49,8 +49,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     if ((body?.protocolVersion !== 4 && body?.protocolVersion !== 5) || typeof body.paused !== "boolean") throw new BrowserSessionError("Update the Ponderosa extension to version 0.4.0 for managed file uploads.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
     if (body.protocolVersion === 5 && typeof body.instanceId !== "string") throw new BrowserSessionError("Chrome instance identity is required.");
-    return hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused,
+    const claim = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused,
       ...(body.protocolVersion === 5 && { instanceId: body.instanceId as string }) });
+    // Bootstrap carries no Chat metadata. That projection belongs to the owner-scoped list.
+    return body.protocolVersion === 5 ? { token: claim.token, connection: { id: claim.connection.id } } : claim;
   }));
   app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown; shareAllWindows?: boolean } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
     if (typeof request.body?.paused !== "boolean" || typeof request.body.epoch !== "number") throw new BrowserSessionError("Invalid browser state.");
