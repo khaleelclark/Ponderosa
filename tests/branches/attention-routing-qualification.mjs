@@ -264,7 +264,7 @@ try{
    ];
    for(const [item,destination] of items){
     await home();
-    const article=card(item.id).locator('..').locator('..');
+    const article=card(item.id);
     if(item.id===delivery.id)await article.getByText('Operations review Agent · Operations review Chat',{exact:true}).waitFor();
     if(item.id===gateNotice.id)await article.getByText(/Review sample request/).waitFor();
     await card(item.id).scrollIntoViewIfNeeded();
