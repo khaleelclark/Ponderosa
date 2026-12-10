@@ -200,6 +200,14 @@
       "afterSha256": "e80626e6382ad3ab0ae0ff5694fb1f95a4e1cb7b58ca7ffafecceb448b897091"
     },
     {
+      "path": "tests/browser/local-browser-engine-claim.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server; isolated Engine and inert provider; no browser or account",
+      "origin": "Chrome pairing bootstrap survives full Engine product projection"
+    },
+    {
       "oldPath": "apps/server/test/local-browser-transport.test.mjs",
       "path": "tests/browser/local-browser-transport.test.mjs",
       "feature": "browser",
