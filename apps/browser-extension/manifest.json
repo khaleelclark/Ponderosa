@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ponderosa Chrome Sharing",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "minimum_chrome_version": "118",
   "description": "Opt in to sharing HTTPS tabs from all normal windows in this Chrome profile with Ponderosa.",
   "permissions": [

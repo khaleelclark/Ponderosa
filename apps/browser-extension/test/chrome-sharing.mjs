@@ -80,6 +80,17 @@ try {
   const extensionOrigin = `chrome-extension://${new URL(worker.url()).hostname}`;
   const popup = await context.newPage();
   await popup.goto(`${extensionOrigin}/popup.html`);
+  await popup.evaluate(() => chrome.action.openPopup());
+  const popupSize = await until(() => popup.evaluate(() => {
+    const view = chrome.extension.getViews({ type: "popup" })[0];
+    if (view?.document.readyState !== "complete") return null;
+    const form = view.document.querySelector("#connect").getBoundingClientRect();
+    const size = { width: view.innerWidth, buttonWidth: form.width, buttonHeight: form.height };
+    view.close();
+    return size;
+  }));
+  assert.ok(popupSize.width >= 350 && popupSize.buttonWidth >= 310 && popupSize.buttonHeight <= 45,
+    `Native toolbar popup should fit the pairing form: ${JSON.stringify(popupSize)}`);
   const send = message => popup.evaluate(message => chrome.runtime.sendMessage(message), message);
   const tabs = () => worker.evaluate(() => chrome.tabs.query({}));
   const openWindow = url => worker.evaluate(url => chrome.windows.create({ url, focused: false }), url);
