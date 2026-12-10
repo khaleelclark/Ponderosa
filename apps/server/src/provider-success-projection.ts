@@ -632,7 +632,7 @@ export function projectProviderSteerResult(value: unknown): RuntimeSteerResult {
   const budget = new ProjectionBudget("steering");
   const record = dataRecord(value, ["status", "turnId", "reason"], "steering", budget, 0);
   const status = enumString(record, "status", [
-    "accepted", "not_active", "not_steerable", "unsupported",
+    "accepted", "not_active", "not_steerable", "turn_ended", "unsupported",
   ] as const, "steering", budget, 1);
   if (status === "accepted") {
     if (record.has("reason")) reject("steering");

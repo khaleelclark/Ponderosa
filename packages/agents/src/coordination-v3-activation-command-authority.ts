@@ -773,10 +773,11 @@ export class CoordinationV3ActivationCommandAuthority {
       if (replay) return { ...replay, replayed: true };
       const changed = this.sqlite.prepare(`
         UPDATE agent_activations
-        SET dispatch_policy = 'steer_or_run', priority = CASE WHEN priority < 100 THEN 100 ELSE priority END,
-          updated_at = ?
+        SET dispatch_policy = 'steer_or_run', priority = MAX(priority, 120),
+          available_at = CASE WHEN steering_wait_reason IS NOT NULL THEN MIN(available_at, ?) ELSE available_at END,
+          steering_deferrals = 0, steering_wait_reason = NULL, updated_at = ?
         WHERE id = ? AND project_id = ? AND state IN ('pending', 'retry_pending')
-      `).run(now, input.activationId, input.projectId).changes;
+      `).run(now, now, input.activationId, input.projectId).changes;
       const result = changed === 1
         ? { steered: true, status: "steered" as const }
         : { steered: false, status: "delivery_started" as const };

@@ -533,7 +533,7 @@ export function registerConversationDeliveryRoutes(
           activations: recipientAgentIds.map((agentId, index) => ({
             agentId,
             kind: "human_message" as const,
-            priority: 100,
+            priority: request.body?.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
             dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" as const : "next_run" as const,
             promptClass: "human" as const,
             dedupeKey: `communication:${eventId}:${agentId}:${index}`,
@@ -897,7 +897,8 @@ export function registerConversationDeliveryRoutes(
           activations: recipients.map((recipient, index) => ({
             agentId: recipient.agentId,
             kind: "human_message",
-            priority: request.body.voiceReply ? 110 : 100,
+            priority: request.body.voiceReply ? 110
+              : request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
             dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
             promptClass: "human",
             dedupeKey: `communication:${eventId}:${recipient.agentId}:${index}`,

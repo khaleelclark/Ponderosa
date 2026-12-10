@@ -97,7 +97,8 @@ function status(extra, api = {}) {
 for (const [extra, expected, compact] of [
   [{ state: 'unconfirmed', taskDecisionRepairHold: true }, /could not verify the Decision status for Reader.s work/u, 'Task Check Held'],
   [{ state: 'run_unconfirmed', providerAcknowledged: true }, /lost contact before confirming whether the work finished/u, 'Work Unconfirmed'],
-  [{ state: 'retry_exhausted', providerAcknowledged: true }, /after 6 attempts; automatic recovery stopped/u, 'Reply Exhausted'],
+  [{ state: 'retry_exhausted', providerAcknowledged: true }, /No reply was published/u, 'Reply needs review'],
+  [{ state: 'cancelled', providerAcknowledged: true, replyRecoveryCancelled: true }, /Reply recovery was cancelled/u, 'Reply cancelled'],
   [{ state: 'cancelled', providerAcknowledged: false }, /cancelled/u, 'Cancelled'],
   [{ state: 'cancelled', providerAcknowledged: true, runStopState: 'stopping' }, /termination has not been confirmed/u, 'Delivered · Stopping'],
   [{ state: 'cancelled', providerAcknowledged: true, runStopState: 'unconfirmed' }, /whether its work stopped is unconfirmed/u, 'Delivered · Stop Unconfirmed'],
@@ -120,10 +121,10 @@ test('Q01 uncertain-work retry requires explicit confirmation and retains its id
   const calls = []; let fail = true;
   const render = status({ state: 'retry_exhausted', providerAcknowledged: true, canRetry: true, retryMayDuplicate: true }, { retryMessageDelivery: async (project, activation, body) => { calls.push({ project, activation, ...body }); if (fail) throw Error('Accepted retry response lost'); } });
   const button = label => render().find(node => node.type === mui.Button && text(node) === label);
-  button('Try Work Again').props.onClick(); assert.equal(calls.length, 0);
+  button('Retry').props.onClick(); assert.equal(calls.length, 0);
   assert.equal(render().find(node => node.type === mui.Dialog).props.open, true);
   button('Cancel').props.onClick(); assert.equal(calls.length, 0);
-  button('Try Work Again').props.onClick(); button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
+  button('Retry').props.onClick(); button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
   assert.ok(render().some(node => node.type === mui.Alert && text(node).includes('response lost')));
   fail = false; button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
   assert.equal(calls.length, 2); assert.deepEqual(calls[1], calls[0]);

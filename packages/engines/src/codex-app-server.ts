@@ -1159,13 +1159,14 @@ export class CodexAppServerSession implements RuntimeSession {
     await this.validateBillingMode();
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
-    if (!this.activeTurnId) return { status: "not_active" };
+    const turnId = this.activeTurnId;
+    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active" };
     const content = codexTurnContent(input);
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
-        expectedTurnId: this.activeTurnId,
+        expectedTurnId: turnId,
         input: content,
         ...(input.clientMessageId ? { clientUserMessageId: input.clientMessageId } : {}),
       }, null);
@@ -1178,8 +1179,8 @@ export class CodexAppServerSession implements RuntimeSession {
         return { status: "not_steerable", reason: rpcError?.message };
       }
       if (/no active turn|turn.*not found|expectedTurnId/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
-        this.activeTurnId = undefined;
-        return { status: "not_active", reason: rpcError?.message };
+        if (this.activeTurnId === turnId) this.activeTurnId = undefined;
+        return { status: "turn_ended", reason: rpcError?.message };
       }
       throw error;
     }

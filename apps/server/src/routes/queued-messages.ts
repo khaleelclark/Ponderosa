@@ -528,7 +528,8 @@ export function registerQueuedMessageRoutes(
         projectId: activation.projectId,
         idempotencyKey,
       });
-      if (replay) return replay satisfies SteerQueuedMessageResponse;
+      if (replay) return { prioritized: replay.steered, replayed: true,
+        status: replay.steered ? "prioritized" : "delivery_started" } satisfies SteerQueuedMessageResponse;
     } catch (error) {
       if (error instanceof CoordinationIdempotencyConflictError) {
         return reply.code(409).send({ error: error.message });
@@ -578,13 +579,15 @@ export function registerQueuedMessageRoutes(
       const result = coordinationV3.steerPendingActivation({
         activationId: activation.id, projectId: agent.projectId, idempotencyKey,
       });
-      if (!result.steered) return reply.code(409).send(result satisfies SteerQueuedMessageResponse);
+      const response: SteerQueuedMessageResponse = { prioritized: result.steered, replayed: result.replayed,
+        status: result.steered ? "prioritized" : "delivery_started" };
+      if (!response.prioritized) return reply.code(409).send(response);
       if (conversationId) {
         bestEffort(() => appendWorkspace({ type: "queued_message_changed", conversationId, deliveryId: activation.id, action: "steered" }));
       }
       bestEffort(() => publishCoordinationV3Changed(agent.id, { conversationIds: conversationId ? [conversationId] : [] }));
       bestEffort(notifyScheduler);
-      return result satisfies SteerQueuedMessageResponse;
+      return response;
     } finally {
       releaseDeliveryLease();
     }
@@ -760,7 +763,7 @@ export function registerQueuedMessageRoutes(
     bestEffort(() => {
       const cursor = workspace.cursor();
       workspace.forEachNotification((notification) => {
-        if (notification.dedupeKey?.startsWith(`communication-delivery:${activationId}:`)) {
+        if (notification.dedupeKey === "communication-delivery:" + activationId || notification.dedupeKey?.startsWith(`communication-delivery:${activationId}:`)) {
           workspace.setNotificationStatus(notification.id, "dismissed");
         }
       });

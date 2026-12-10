@@ -218,6 +218,8 @@ export interface MessageDeliveryReceiptDto {
   providerAcknowledged?: true;
   /** Observed scheduler evidence; cancelling a delivery alone does not prove a Run stopped. */
   runStopState?: "stopping" | "stopped" | "unconfirmed";
+  /** The operator closed an exhausted reply recovery, independently of prior Run work. */
+  replyRecoveryCancelled?: true;
   /** Only the latest terminal attempt may be retried. */
   canRetry?: true;
   /** The previous attempt may already have completed; a retry can duplicate work. */
@@ -756,9 +758,9 @@ export interface SteerQueuedMessageRequest {
 }
 
 export interface SteerQueuedMessageResponse {
-  steered: boolean;
+  prioritized: boolean;
   replayed: boolean;
-  status: "steered" | "delivery_started";
+  status: "prioritized" | "delivery_started";
 }
 
 // ─── Messages / Runs / Work items / Artifacts ────────────────────────────────
