@@ -51,6 +51,31 @@ test('confirmed queue deletion fences stale queue/history reads without hiding o
  assert.equal(messageHiddenByQueue(projectMessageDeliveryReceipts([source],[{communicationEventId:'message',deliveryReceipts:[next]}],projected)[0]),false,'New canonical attempt supersedes historical proof');
  client.clear();
 });
+test('recipient deletion clears both queues and keeps the delivered sibling in Chat', () => {
+  const { QueryClient } = require('@tanstack/react-query'), client = new QueryClient();
+  const a = { deliveryId: 'a-delivery', messageId: 'message', targetAgentId: 'a', conversationId: 'chat', status: 'queued' };
+  const b = { deliveryId: 'b-delivery', messageId: 'message', targetAgentId: 'b', conversationId: 'chat', status: 'queued' };
+  const next = { ...a, deliveryId: 'next', messageId: 'newer' };
+  const pending = { targetAgentId: 'a', activationId: a.deliveryId, state: 'queued', queuedForNextRun: true,
+    attemptCount: 1, updatedAt: '2026-12-10T00:00:00Z' };
+  const delivered = { ...pending, activationId: b.deliveryId, targetAgentId: 'b', state: 'delivered',
+    queuedForNextRun: undefined, providerAcknowledged: true };
+  const removed = { ...pending, state: 'cancelled', queuedForNextRun: undefined, queueDeliveryCancelled: true };
+  const source = { id: 'message', communicationEventId: 'message', conversationId: 'chat', deliveryReceipts: [pending, delivered] };
+  client.setQueryData(queryKeys.queuedMessages.conversation('chat'), [a, b, next]);
+  client.setQueryData(queryKeys.queuedMessages.agent('a'), [a, next]);
+  client.setQueryData(queryKeys.agents.detail('a'), { messages: [source] });
+  applyQueuedMessageCancellation(client, { cancelled: true, replayed: false, status: 'cancelled', message: {
+    conversationId: 'chat', communicationEventId: 'message', agentId: 'a', deliveryReceipts: [removed, delivered],
+  } }, a.deliveryId);
+  assert.deepEqual(client.getQueryData(queryKeys.queuedMessages.conversation('chat')), [b, next]);
+  assert.deepEqual(client.getQueryData(queryKeys.queuedMessages.agent('a')), [next]);
+  const projected = client.getQueryData(queryKeys.agents.detail('a')).messages[0];
+  assert.equal(messageHiddenByQueue(projected), false);
+  assert.equal(messageHiddenByQueue(projected, undefined, 'a'), true);
+  assert.equal(messageHiddenByQueue(projected, undefined, 'b'), false);
+  client.clear();
+});
 class CapturedRetirementStorageError extends Error {}
 const widget = name => Object.assign(() => null, { displayName: name });
 const mui = new Proxy({}, { get: (target, name) => target[name] ??= widget(name) });

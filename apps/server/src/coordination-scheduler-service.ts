@@ -345,12 +345,7 @@ return new CoordinationV3Scheduler(
     // A leased delivery is preparing and no longer editable queue state.
     // Started is reserved for the durable provider-submission boundary.
     for (const activation of lease.activations) {
-      const payload = activation.payload && typeof activation.payload === "object"
-        ? activation.payload as { communication?: CommunicationEvent; dispatch?: { conversationId?: string; sourceConversationId?: string } }
-        : undefined;
-      const communication = payload?.communication;
-      if (communication?.sender.kind !== "user" || communication.sender.userId !== "local-operator") continue;
-      const conversationId = payload?.dispatch?.sourceConversationId ?? payload?.dispatch?.conversationId ?? communication.conversationId;
+      const conversationId = coordinationV3.queuedOperatorMessage(activation.id, lease.projectId)?.conversationId;
       if (conversationId) appendWorkspace({
         type: "queued_message_changed", conversationId, deliveryId: activation.id, action: "preparing",
       });

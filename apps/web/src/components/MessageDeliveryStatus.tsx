@@ -170,7 +170,7 @@ export function MessageDeliveryStatus({
   const [confirmRetry, setConfirmRetry] = useState<MessageDeliveryReceiptDto>();
   const [reviewContinuation, setReviewContinuation] = useState<MessageDeliveryReceiptDto>();
   const [error, setError] = useState<string>();
-  receipts=receipts?.filter(receipt=>!receipt.contextRecoveryRequired);
+  receipts=receipts?.filter(receipt=>!receipt.contextRecoveryRequired && !receipt.queueDeliveryCancelled);
   if (!receipts?.length) return null;
   const allSuccessful = receipts.every(receipt => severity(receipt) === "success");
   const showSteeringDelivery = receipts.some(receipt => receipt.injectionKind === "steer" &&

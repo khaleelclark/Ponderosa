@@ -658,6 +658,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
         latestAttemptAt,
         requiredReplyExhausted,
         mayHaveBeenDelivered,
+        explicitlyCancelledQueue,
         recipientCurrentlyAuthorized,
       }) => {
         const injection = injections.get(activation.id);
@@ -714,6 +715,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             : {}),
           state,
           ...(deleted ? { queueDeletionConfirmed: true as const } : {}),
+          ...(explicitlyCancelledQueue && !mayHaveBeenDelivered ? { queueDeliveryCancelled: true as const } : {}),
           ...(decisionRepair ? {taskDecisionRepairHold:true as const} : {}),
           ...(settingsHold ? {settingsTransitionHold:settingsHold.retryable && !heldRollover && !decisionRepair ? "retry_available" as const : "review_required" as const} : {}),
           ...(heldRollover ? {contextRolloverHold:!decisionRepair && canRetryHeldHumanRollover(heldRollover)

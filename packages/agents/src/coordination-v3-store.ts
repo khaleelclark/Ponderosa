@@ -681,6 +681,10 @@ export class CoordinationV3Store {
     return this.activationCommandAuthority.replayCancelPendingActivation(input);
   }
 
+  queuedOperatorMessage(activationId: string, projectId: string) {
+    return this.activationCommandAuthority.queuedOperatorMessage(activationId, projectId);
+  }
+
   queuedMessageCancellationChange(
     activationId: string,
   ): ReturnType<CoordinationV3ActivationCommandAuthority["queuedMessageCancellationChange"]> {

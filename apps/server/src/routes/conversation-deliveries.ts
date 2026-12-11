@@ -992,25 +992,21 @@ export function registerConversationDeliveryRoutes(
     const perAgentPosition = new Map<string, number>();
     return pending.flatMap((activation) => {
       if (activation.dispatchPolicy !== "next_run") return [];
-      const payload = activation.payload && typeof activation.payload === "object"
-        ? activation.payload as { communication?: CommunicationEvent; dispatch?: { conversationId?: string; text?: string } }
-        : undefined;
-      const communication = payload?.communication;
-      if (payload?.dispatch?.conversationId !== conversation.id ||
-          communication?.sender.kind !== "user" || communication.sender.userId !== "local-operator") return [];
+      const queued = coordinationV3.queuedOperatorMessage(activation.id, conversation.projectId);
+      if (queued?.conversationId !== conversation.id) return [];
       const position = (perAgentPosition.get(activation.agentId) ?? 0) + 1;
       perAgentPosition.set(activation.agentId, position);
       const message = store.getProjectedConversationMessageById(
-        conversation.id, "main", communication.eventId,
+        conversation.id, "main", queued.communicationEventId,
       );
       return [{
         deliveryId: activation.id,
-        communicationEventId: communication.eventId,
-        attachmentCount: (payload?.dispatch as {attachments?:unknown[]}|undefined)?.attachments?.length??0,
-        messageId: message?.id ?? communication.eventId,
+        communicationEventId: queued.communicationEventId,
+        attachmentCount: queued.attachmentCount,
+        messageId: message?.id ?? queued.communicationEventId,
         conversationId: conversation.id,
         targetAgentId: activation.agentId,
-        text: payload.dispatch?.text ?? message?.text ?? communication.text,
+        text: queued.text,
         position,
         createdAt: activation.createdAt,
         status: "queued",
