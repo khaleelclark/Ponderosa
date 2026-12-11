@@ -683,3 +683,51 @@ test('review of uncertain guidance can settle a pending workflow cancellation wi
  f.branches.intervene(job.id,{commandKey:'review-cancel',expectedRevision:actions.revision,action:'resolve_guidance',attemptId:review.attemptId,injectionId:review.injectionId,externalEffectsReconciled:true,updateApplied:true,reason:'Reviewed original effects'});
  assert.equal(f.branches.execution(job.id).state,'canceled');assert.equal(f.store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(lease.injectionId).state,'outcome_unknown');
 });
+
+test('terminal Agent result is sealed once during drain and its Script successor waits through restart', async t => {
+ const f=fixture(t),execution=f.branches.accept(f.branch.id,'drained-agent-result','input');
+ f.branches.advance();
+ await f.branches.unitSaver.drain();
+ complete(f,execution.id,'sealed while drained');
+ const {BranchScriptService}=await import('../../apps/server/dist/branch-script-service.js');
+ let service=new BranchScriptService(f.branches,f.store,'drained');
+ for(let i=0;i<3;i++)await service.tick(false);
+ await f.branches.unitSaver.drain();
+ const sealed=f.branches.detail(execution.id).sealedResults;
+ assert.equal(sealed.length,1);
+ assert.equal(sealed[0].result.output,'sealed while drained');
+ assert.deepEqual(f.branches.detail(execution.id).steps.map(step=>step.state),['completed']);
+ await service.stop();
+ f.reopen();
+ service=new BranchScriptService(f.branches,f.store,'drained');
+ for(let i=0;i<3;i++)await service.tick(false);
+ assert.deepEqual(f.branches.detail(execution.id).sealedResults,sealed);
+ assert.equal(f.branches.detail(execution.id).steps.length,1);
+ try {
+  await until(async()=>{await service.tick(true);return f.branches.execution(execution.id).state==='completed'},'Script successor after resume');
+ } finally {await service.stop()}
+ assert.equal(f.branches.execution(execution.id).output,'done\n');
+ assert.equal(f.branches.detail(execution.id).steps.filter(step=>step.stepId==='script').length,1);
+ assert.equal(f.branches.detail(execution.id).attempts.filter(attempt=>attempt.stepExecutionId!==sealed[0].stepExecutionId).length,1);
+});
+
+test('a terminal failure is recorded during drain before any retry is scheduled',async t=>{
+ const f=fixture(t);
+ const branch=f.branches.deploy({...f.deployment,branchId:f.branch.id,expectedVersionId:f.branch.versionId,idempotencyKey:'retry-version',
+  definition:{...f.deployment.definition,policy:{maxConcurrentExecutions:2,failure:{action:'retry',delayMs:1000,maxAttempts:2}}}});
+ const execution=f.branches.accept(branch.id,'deferred-failure','input');
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const requestId=f.branches.detail(execution.id).attempts[0].requestId;
+ f.coordination.updateRequest({requestId,updateId:'failed-during-drain',kind:'failed',actor:{kind:'agent',id:f.agent.id},payload:{text:'Controlled failure'}});
+ f.branches.advance(undefined,false);
+ f.branches.advance(undefined,false);
+ await f.branches.unitSaver.drain();
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed']);
+ f.reopen();
+ f.branches.advance(undefined,false);
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed']);
+ f.branches.advance();
+ f.branches.advance();
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed','prepared']);
+ await f.branches.unitSaver.drain();
+});

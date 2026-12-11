@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer as createHttpServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -329,14 +330,15 @@ test('resume requires a fresh broker check even with a recently live retained dr
     const ready = await f.api('GET', '/api/ready', 503);
     assert.equal(ready.acceptingDurableIntake, true);
     assert.equal(ready.leasingRuns, false);
-    assert.equal(ready.deploymentDrain.retainedBrowserCustody, 1);
+    assert.equal(ready.deploymentDrain.retainedBrowserCustody, 0);
+    assert.ok(ready.deploymentDrain.blockers.some(item => item.kind === 'browser_broker'));
     assert.equal(f.alive(), true);
   } finally {
     await rename(hiddenSocket, f.socket);
   }
 });
 
-test('broker loss after resume pauses admission and requires explicit resume after recovery', options, async t => {
+test('broker loss pauses admission and recovery starts queued work once', options, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pbr-scheduler-'));
   const socket = path.join(root, 'browser.sock');
   const hiddenSocket = `${socket}.held`;
@@ -371,9 +373,6 @@ test('broker loss after resume pauses admission and requires explicit resume aft
     } finally {
       await rename(hiddenSocket, socket);
     }
-    assert.equal(await paused(), true);
-    assertUndelivered();
-    assert.equal((await f.api('POST', '/api/deployment/resume').then(f.ok)).leasingRuns, true);
     const detail = await f.settled(agent.id);
     assert.deepEqual(runs().map(run => run.status), ['completed']);
     assert.deepEqual(injections().map(injection => injection.state), ['acknowledged']);
@@ -384,6 +383,76 @@ test('broker loss after resume pauses admission and requires explicit resume aft
     finally { await broker.close(); }
   }
 });
+
+for (const manual of [false, true]) {
+  test(`a timed-out broker check respects unresolved custody${manual ? ' and operator drain' : ''}`, options, async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'pbr-timeout-'));
+    const socket = path.join(root, 'browser.sock');
+    let timeoutNext = false, custodyFailed = false;
+    let permitCustody;
+    const custodyGate = new Promise(resolve => { permitCustody = resolve; });
+    const broker = createHttpServer(async (req, res) => {
+      let body = '';
+      for await (const part of req) body += part;
+      const message = JSON.parse(body);
+      if (message.operation === 'verify_application_lease' && timeoutNext) {
+        timeoutNext = false;
+        return;
+      }
+      if (message.operation === 'check_custody') await custodyGate;
+      const result = message.operation === 'negotiate_owner' ? { ownerProtocol: message.ownerProtocol }
+        : message.operation === 'claim' ? { ownerProtocol: message.ownerProtocol, lease: 'synthetic-lease', sessions: [] }
+        : message.operation === 'check_custody' ? [] : true;
+      res.end(JSON.stringify(message.operation === 'check_custody' && custodyFailed
+        ? { error: 'Browser service has unresolved custody.' } : { result }));
+    });
+    broker.listen(socket);
+    await once(broker, 'listening');
+    let f;
+    try {
+      f = await schedulerFixture({ browserServiceSocket: socket });
+      const chat = await f.createChat('Timeout recovery');
+      const agent = await f.createIdleAgent(chat, 'Queued worker');
+      custodyFailed = true;
+      timeoutNext = true;
+      await until(async () => {
+        const { body } = await f.api('GET', '/api/ready');
+        return body.deploymentDrain.browserBrokerHold?.reason.includes('timed out');
+      }, 'broker timeout observed');
+      permitCustody();
+      await f.send(agent.id, 'Only one synthetic turn');
+      const held = await until(async () => {
+        const { body } = await f.api('GET', '/api/ready');
+        return body.deploymentDrain.browserBrokerHold?.reason.includes('unresolved browser custody') && body;
+      }, 'recovery held by custody');
+      assert.equal(held.deploymentDrain.retainedBrowserCustody, 0);
+      assert.equal(held.leasingRuns, false);
+      assert.equal(f.turns.length, 0);
+      if (manual) await f.api('POST', '/api/deployment/drain').then(f.ok);
+      custodyFailed = false;
+      await until(async () => {
+        const { body } = await f.api('GET', '/api/ready');
+        return body.deploymentDrain.browserBrokerHold?.recoveredAt && body;
+      }, 'custody recovered');
+      if (manual) {
+        const { body } = await f.api('GET', '/api/ready');
+        assert.equal(body.leasingRuns, false);
+        assert.equal(body.deploymentDrain.state, 'draining');
+        assert.equal(f.turns.length, 0);
+        await f.api('POST', '/api/deployment/resume').then(f.ok);
+      }
+      await f.settled(agent.id);
+      assert.equal(f.turns.length, 1);
+    } finally {
+      permitCustody();
+      try { await f?.dispose(); } finally {
+        broker.closeAllConnections();
+        await new Promise(resolve => broker.close(resolve));
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+}
 
 test('broker failure during candidate preflight cannot reach the Run lease transaction', async t => {
   let brokerAlive = true;

@@ -764,7 +764,7 @@ export function createServerReadModels(context: ReadModelContext) {
       if (run.ownershipState !== "running" || !run.lastEventReceivedAt) continue;
       const received = Date.parse(run.lastEventReceivedAt);
       const persisted = run.lastEventPersistedAt ? Date.parse(run.lastEventPersistedAt) : 0;
-      if (received > persisted && now - received >= runtimeStallAfterMs && !backgroundTasksPending(run, now)) transitionRun(agentId, run, "stalled");
+      if (received > persisted && now - received >= runtimeStallAfterMs && !run.pendingRuntimeApprovals?.size && !backgroundTasksPending(run, now)) transitionRun(agentId, run, "stalled");
     }
   }
 

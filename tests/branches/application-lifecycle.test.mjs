@@ -32,7 +32,11 @@ test('application drain sees real Branch Script authority even with zero provide
  const f=await fixture(t),branch=f.deploy('Supervised Script',[{id:'script',kind:'script',runtime:'node',cwdRef:'workspace',timeoutMs:15000,source:"import {writeFileSync,existsSync} from 'node:fs';import {setTimeout} from 'node:timers/promises';writeFileSync('started','yes');while(!existsSync('release'))await setTimeout(20);process.stdout.write('finished');"}]);
  const execution=f.branches.accept(branch.id,'one','Test input');await f.open();
  const initially=await f.api('GET','/api/ready',undefined,503);assert.equal(initially.checks.runtimes.ok,false,'The fixture intentionally configures no provider account');assert.equal(initially.deploymentDrain.workflowAuthorities,0);assert.equal(f.branches.execution(execution.id).state,'queued');
+ const operations=`/api/branch-executions/${execution.id}/operations`;
+ assert.equal((await f.api('GET',operations)).label,'Deployment paused');
+ assert.equal((await f.api('GET',`/api/branches/${branch.id}/executions`))[0].deploymentPaused,true);
  await f.api('POST','/api/deployment/resume');await until(()=>existsSync(path.join(f.root,'started')),'owned Script start');
+ assert.equal((await f.api('GET',operations)).deploymentPaused,undefined);
  const identity=JSON.parse(f.store.sqlite.prepare("SELECT process_identity_json FROM branch_attempts WHERE state='running'").get().process_identity_json);f.identities.push(identity);
  const drain=await f.api('POST','/api/deployment/drain');assert.equal(drain.schedulerRuns,0);assert.equal(drain.localRuns,0);assert.ok(drain.workflowAuthorities>0);assert.equal(drain.readyForRestart,false);assert.ok(drain.blockers.some(row=>row.kind==='workflow'));
  await writeFile(path.join(f.root,'release'),'release');await until(()=>f.branches.execution(execution.id).state==='completed','Script result');

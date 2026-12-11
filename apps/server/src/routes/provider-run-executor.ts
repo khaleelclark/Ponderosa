@@ -97,6 +97,7 @@ export interface ProviderRunExecutionInput {
   activeRun: ActiveRun;
   availableRuntimeTools: RuntimeDynamicToolSpec[];
   capabilityRestrictions:RuntimeCapabilityRestrictions;
+  connectedToolApprovals:import("@ponderosa/core").ConnectedToolApproval[];
   agent: AgentDto;
   agentMessageUrl: string;
   broadcastCanonicalTipId: string | undefined;
@@ -219,6 +220,7 @@ export function startProviderRunExecution(
     activeRun,
     availableRuntimeTools,
     capabilityRestrictions,
+    connectedToolApprovals,
     agent,
     agentMessageUrl,
     broadcastCanonicalTipId,
@@ -497,6 +499,11 @@ export function startProviderRunExecution(
         const current = runtimeRestrictions(
           new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id, runId), runtimeEngineId,
         );
+        const currentApprovals = runtimeEngineId === "codex"
+          ? (workspace.getPreferences().connectedToolApprovals ?? []).filter(rule => !capabilityRestrictions.restrictedConnectorNames.includes(rule.server))
+          : [];
+        if (JSON.stringify(currentApprovals) !== JSON.stringify(connectedToolApprovals))
+          throw new Error("Connected tool approvals changed before provider input. Work remains available for review.");
         if ((guardedRefresh && !guardedRefreshSubmitted && JSON.stringify(current) !== JSON.stringify(capabilityRestrictions)) ||
             newlyRestrictedRuntimeAccess(capabilityRestrictions.restrictedCapabilityIds, current.restrictedCapabilityIds, runtimeEngineId))
           throw new Error("Access was restricted before provider input. The original work remains available for review.");
@@ -532,6 +539,7 @@ export function startProviderRunExecution(
           environment,
           dynamicTools: availableRuntimeTools,
           capabilityRestrictions,
+          connectedToolApprovals,
           handleDynamicToolCall: createProviderDynamicToolHandler(
             app,
             availableRuntimeTools,
@@ -560,6 +568,8 @@ export function startProviderRunExecution(
               return { action: "accept", content: {} };
             }
             const rememberableConfirmation = runtimeElicitations.canRememberForRun(request);
+            const awaitingApproval = request.mode !== "url" && request.blocking !== false &&
+              (rememberableConfirmation || Boolean(nativeApproval && nativeApproval.kind !== "question"));
             const cursor = workspace.cursor();
             const providerName = humanizeProviderName(request.serverName);
             const decision = workspace.createDecision({
@@ -609,6 +619,7 @@ export function startProviderRunExecution(
               blocking: request.mode === "url" || request.blocking !== false,
               runtimeAction: {
                 kind: "mcp_elicitation",
+                ...(awaitingApproval ? { approval: true } : {}),
                 mode: request.mode,
                 serverName: request.serverName,
               },
@@ -624,6 +635,18 @@ export function startProviderRunExecution(
               id: `native-approval:${nativeApproval.sessionId}:${nativeApproval.requestId}`, name: nativeApproval.kind === "question" ? "native_question" : "native_approval", input: nativeApproval });
             const waiting = runtimeElicitations.wait(decision.id, request, requestSignal
               ? AbortSignal.any([currentRun.controller.signal, requestSignal]) : currentRun.controller.signal);
+            if (awaitingApproval) {
+              (currentRun.pendingRuntimeApprovals ??= new Set()).add(decision.id);
+              if (currentRun.ownershipState === "stalled") {
+                currentRun.ownershipState = "running";
+                try { resolveOperationalNotification(`provider-silence:${currentRun.executionId}`, true); }
+                catch { app.log.warn({ agentId: agent.id }, "Could not resolve provider silence notice"); }
+              }
+              void waiting.finally(() => {
+                currentRun.pendingRuntimeApprovals?.delete(decision.id);
+                currentRun.lastEventReceivedAt = new Date().toISOString();
+              });
+            }
             workspace.createNotification({
               projectId: decision.projectId,
               conversationId: decision.conversationId,

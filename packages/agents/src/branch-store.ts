@@ -33,7 +33,7 @@ import {selectBranchUnit} from './branch-unit-selection.js';
 import {TREE_SCHEMA,replayedTreeCallInput,scriptTreeLatestSupported,portableScriptTreeSupported,scriptTreeSnapshotSupported,treeIds,treeIdMapSupported,treeCoordinationLineageSupported,childTreeLineage} from './branch-tree-continuation.js';
 import {manualSerialTreeDefinitionSupported,automaticSerialTreeDefinitionSupported,scriptTreeRetryDefinitionSupported,resourceReservationSupported,scriptDefinitionSupported,scriptCutSupported,scriptFrontierSupported,portableScriptCutSupported,portableScriptSnapshotSupported,scriptLatestSupported,portableScriptDefinitionSupported,SCRIPT_CONTINUATION_COMPATIBILITY,type Selected} from './branch-script-continuation.js';
 import {BranchUnitSaver, type BranchUnitContext} from "./branch-unit-saver.js";
-import {readBranchRunCounts,readBranchLiveOutputs,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql} from './branch-run-status.js';
+import {readBranchRunCounts,readBranchLiveOutputs,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql,BRANCH_LIVE_REQUEST_LINEAGE_CTE,branchStartedRequestRunsSql} from './branch-run-status.js';
 import {workspaceRecencyCte,type WorkspaceStore} from './workspace-store.js';
 import {REQUEST_SOURCE_LINEAGE_CTE} from './coordination-v3-request-lineage.js';
 import { BranchTriggerStore } from "./branch-trigger-store.js";
@@ -2839,8 +2839,25 @@ export class BranchStore {
       }
     }
     const pending=[...decisions.values()].sort((a,b)=>a.id.localeCompare(b.id));
+    const stepsByRun=new Map<string,string[]>();
+    if(pending.some(decision=>decision.runtimeAction?.approval)){
+      for(const row of this.sqlite.prepare(`${BRANCH_LIVE_REQUEST_LINEAGE_CTE}
+        SELECT DISTINCT run.id run_id,s.id step_id
+        FROM branch_step_executions s JOIN branch_executions e ON e.id=s.execution_id
+        JOIN branch_paths p ON p.id=s.path_id AND p.step_execution_id=s.id
+        JOIN branch_attempts a ON a.step_execution_id=s.id
+        JOIN coordination_requests r ON r.id=a.request_id
+        JOIN scheduler_runs run ON run.id IN (${branchStartedRequestRunsSql('r')})
+        WHERE s.execution_id=:id AND e.cancel_requested=0 AND a.cancel_requested=0 AND a.state='waiting'
+        ORDER BY s.id`).all({id,now:new Date().toISOString()}) as Row[]){
+        const steps=stepsByRun.get(row.run_id)??[];
+        steps.push(row.step_id);stepsByRun.set(row.run_id,steps);
+      }
+    }
+    const approvalSteps=(decision:import('@ponderosa/core').DecisionDto)=>
+      decision.runtimeAction?.approval?stepsByRun.get(decision.coordinationRunId??decision.runId):undefined;
     const decisionGeneration=createHash('sha256');
-    for(const decision of pending)decisionGeneration.update(JSON.stringify([decision.id,decision.status,decision.updatedAt]));
+    for(const decision of pending)decisionGeneration.update(JSON.stringify([decision.id,decision.status,decision.updatedAt,approvalSteps(decision)]));
     // Gate/path/attempt additions checkpoint atomically. Script uncertainty
     // advances existing fences; Request count/versions also cover cleanup and
     // outcomes observed before the next Branch turn.
@@ -2895,7 +2912,10 @@ export class BranchStore {
       id,JSON.stringify(pending.map(decision=>decision.id)),focusGateId??null,id,id,after?.rank??null,after?.rank??null,after?.rank??null,after?.position??null);
     const definition=this.definition(execution),page=rows.slice(0,100);
     const items:BranchExecutionActionsDto['items']=page.map(row=>{
-      if(row.kind==='decision')return {kind:'decision',decision:decisions.get(row.id)!};
+      if(row.kind==='decision'){
+        const decision=decisions.get(row.id)!,stepExecutionIds=approvalSteps(decision);
+        return {kind:'decision',decision,...(stepExecutionIds?.length?{stepExecutionIds}:{})};
+      }
       if(row.kind==='schedule_update'){const occurrence=this.triggers.getTriggerOccurrence(row.id)!,status=this.coordination.branchScheduleUpdateStatus(row.id);return {kind:'schedule_update',occurrenceId:row.id,injectionId:status.injectionId!,eventCount:occurrence.schedule!.eventCount,lastScheduledAt:occurrence.schedule!.lastScheduledAt};}
       const step=this.stepDto(this.row('SELECT * FROM branch_step_executions WHERE id=? AND execution_id=?',row.step_id,id)!);
       if(row.kind==='attempt'){
@@ -3100,13 +3120,13 @@ export class BranchStore {
     return id;
   }
   /** Only the existing scheduler calls this reducer. A bounded scan is not runtime authority. */
-  advance(now = new Date().toISOString()): void {
+  advance(now = new Date().toISOString(), admit = true): void {
     for (const id of this.functionalCursors.keys()) {
       if (!this.row("SELECT 1 FROM branch_executions WHERE id=? AND state IN ('queued','running','waiting')", id)) this.functionalCursors.delete(id);
     }
-    this.advanceScheduledChecks(now);
+    if (admit) this.advanceScheduledChecks(now);
     this.capacityMemo={generation:this.unitGeneration,branches:new Map()};
-    try { this.advanceExecutions(now); } finally { this.capacityMemo=undefined; }
+    try { this.advanceExecutions(now, admit); } finally { this.capacityMemo=undefined; }
   }
   private isApprovalParked(id: string): boolean {
     // A gate resolution is a selected write. Other runnable or independently
@@ -3126,7 +3146,7 @@ export class BranchStore {
           AND child.state IN ('queued','running','waiting'))`, id));
   }
 
-  private advanceExecutions(now:string):void {
+  private advanceExecutions(now:string, admit:boolean):void {
     // A raw transaction can roll back changes after this call. Use only its
     // current visible state, without consulting or populating the parked set.
     const parked = JSON.stringify(this.sqlite.inTransaction ? [] : [...this.approvalParked]);
@@ -3166,8 +3186,8 @@ export class BranchStore {
             JOIN branch_step_executions s ON s.id=a.step_execution_id
             WHERE s.execution_id=? AND a.state IN ('prepared','waiting') AND a.cancel_requested=0
               AND NOT EXISTS(SELECT 1 FROM branch_gates g WHERE g.attempt_id=a.id AND g.state='waiting')`,execution.id)){
-            if(observed.request_id)this.reduceObservedRequest(execution,observed,now);
-            else {
+            if(observed.request_id)this.reduceObservedRequest(execution,observed,now,admit);
+            else if(admit) {
               const selected=this.definition(execution).steps.find(s=>s.id===observed.step_id);
               if(selected?.kind==='agent' && selected.jobHandling==='steer')this.reduceBranchGuidance(execution,observed,now);
               const step=this.definition(execution).steps.find(s=>s.id===observed.step_id)!;
@@ -3175,7 +3195,8 @@ export class BranchStore {
             }
             if(this.unit?.written.size){this.aggregate(execution.id,now);return;}
           }
-          if(this.resumeCheckpointInvocation(execution.id))return;
+          if(!admit)return;
+          if(this.resumeObservedFailure(execution,now) || this.resumeCheckpointInvocation(execution.id))return;
           // A full Branch admits no queued sibling either; yield before readiness and FIFO scans.
           if(execution.state==='queued'&&!this.hasRunnableCapacity(execution.id))return;
           if (!this.functionalReady(execution.id)) return;
@@ -3352,7 +3373,7 @@ export class BranchStore {
     }
   }
   /** Already-observed outcomes bypass functional checkpoint permits and ready controls. */
-  private reduceObservedRequest(execution:BranchExecutionDto,attempt:Row,now:string):void {
+  private reduceObservedRequest(execution:BranchExecutionDto,attempt:Row,now:string,admit:boolean):void {
     const step=this.definition(execution).steps.find(s=>s.id===attempt.step_id)!;
     if(step.kind!=='agent'&&attempt.purpose!=='recovery')return;
 
@@ -3382,7 +3403,7 @@ export class BranchStore {
           JOIN provider_inputs submitted ON submitted.scheduler_run_id=attached.run_id
           WHERE source.request_id=? AND submitted.execution_id=? AND submitted.agent_id=?`,
           attempt.request_id,event.sender.executionId,request.recipient_agent_id));
-      if(!authored){this.run("UPDATE branch_attempts SET error='Required user Communication is missing or belongs to another Request Run' WHERE id=?",attempt.id);this.finish(attempt.id,{failed:true},now);return;}
+      if(!authored){this.run("UPDATE branch_attempts SET error='Required user Communication is missing or belongs to another Request Run' WHERE id=?",attempt.id);this.finish(attempt.id,{failed:true},now,"failure",admit);return;}
       this.checkpoint(execution.id,`communication:${attempt.id}`,'user_communication_verified',{attemptId:attempt.id,requestId:attempt.request_id,communicationEventId:event!.eventId},now);
     }
     let output: string | undefined;
@@ -3399,8 +3420,23 @@ export class BranchStore {
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);}
       catch(error){this.waitPath(attempt.path_id);this.run('UPDATE branch_attempts SET error=? WHERE id=?',`State update rejected: ${(error as Error).message}; explicit reconciliation required`,attempt.id);return;}
     }
-    this.finish(attempt.id,result,now);
-
+    this.finish(attempt.id,result,now,undefined,admit);
+  }
+  /** Apply a failure policy only after admission resumes; the earlier result is already saved. */
+  private resumeObservedFailure(execution:BranchExecutionDto,now:string):boolean {
+    const attempt=this.row(`SELECT a.*,s.step_id,s.input_text,s.path_id FROM branch_attempts a
+      JOIN branch_step_executions s ON s.id=a.step_execution_id
+      JOIN branch_paths p ON p.id=s.path_id AND p.step_execution_id=s.id AND p.state='waiting'
+      JOIN branch_checkpoints c ON c.execution_id=s.execution_id AND c.transition_key='failure-held:'||a.id
+      WHERE s.execution_id=? AND a.state='failed' AND a.cancel_requested=0
+        AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=s.id AND newer.number>a.number)
+        AND NOT EXISTS(SELECT 1 FROM branch_checkpoints released
+          WHERE released.execution_id=s.execution_id AND released.transition_key='failure-released:'||a.id)
+      ORDER BY c.id LIMIT 1`,execution.id);
+    if(!attempt)return false;
+    this.checkpoint(execution.id,`failure-released:${attempt.id}`,'failure_policy_released',{attemptId:attempt.id},now);
+    this.routeSettledResult(execution,attempt,JSON.parse(attempt.result_json),"failure",now,true);
+    return true;
   }
   /** Reuse occurrence admission and exact scheduler steering; held checks are not executions. */
   private advanceScheduledChecks(now:string):void {
@@ -3457,7 +3493,7 @@ export class BranchStore {
       }
     }
   }
-  private finish(attemptId: string, result: BranchResult, now: string, outcome = result.failed ? "failure" : "success"): void {
+  private finish(attemptId: string, result: BranchResult, now: string, outcome = result.failed ? "failure" : "success", admit = true): void {
     const attempt = this.row("SELECT a.*, s.execution_id, s.step_id, s.path_id, s.input_text FROM branch_attempts a JOIN branch_step_executions s ON s.id = a.step_execution_id WHERE a.id = ?", attemptId)!;
     const execution = this.readExecution(attempt.execution_id)!;
     if (!["running", "waiting"].includes(execution.state) || attempt.cancel_requested) throw new Error("Execution no longer accepts results");
@@ -3468,15 +3504,27 @@ export class BranchStore {
     this.run("UPDATE branch_step_executions SET state = ?, result_json = ? WHERE id = ?", state, stableJson(result), attempt.step_execution_id);
     this.selectedWrite(execution.id);
     this.checkpoint(execution.id, `settled:${attemptId}`, "step_settled", { attemptId, result }, now);
+    this.routeSettledResult(execution,attempt,result,outcome,now,admit);
+  }
+  private routeSettledResult(execution:BranchExecutionDto,attempt:Row,result:BranchResult,outcome:string,now:string,admit:boolean):void {
+    const definition=this.definition(execution),step=definition.steps.find(s=>s.id===attempt.step_id)!;
     const edge = definition.edges.find(e => e.from === step.id && e.on === outcome);
     const policy = step.failure ?? definition.policy.failure;
     if (result.failed && !edge && outcome === "failure") {
-      if (policy.action === "retry" && attempt.number < policy.maxAttempts && !attempt.runtime_outcome_json) {
+      const willRetry=policy.action==="retry" && attempt.number<policy.maxAttempts && !attempt.runtime_outcome_json;
+      const willRecover=policy.action==="recover" && attempt.number<=policy.maxAttempts;
+      if(!admit&&(willRetry||willRecover||policy.action==="ask_human")){
+        this.checkpoint(execution.id,`failure-held:${attempt.id}`,'failure_policy_held',{attemptId:attempt.id},now);
+        this.waitPath(attempt.path_id);
+        this.aggregate(execution.id,now);
+        return;
+      }
+      if (policy.action === "retry" && willRetry) {
         const id = this.newAttempt(attempt.step_execution_id, attempt.input_text, now, policy.delayMs);
         if(policy.freshContext)this.run("UPDATE branch_resources SET retry_draining=1 WHERE step_execution_id=? AND state='active'",attempt.step_execution_id);
         this.checkpoint(execution.id, `retry:${id}`, "retry_scheduled", { attemptId: id, delayMs: policy.delayMs }, now); this.aggregate(execution.id, now); return;
       }
-      if (policy.action === "recover" && attempt.number <= policy.maxAttempts) {
+      if (policy.action === "recover" && willRecover) {
         const id = this.newAttempt(attempt.step_execution_id, attempt.input_text, now, 0, "recovery");
         this.checkpoint(execution.id, `recovery:${id}`, "recovery_requested", { attemptId: id }, now); this.aggregate(execution.id, now); return;
       }

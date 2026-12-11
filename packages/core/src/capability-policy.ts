@@ -75,6 +75,15 @@ export interface ConnectedToolsResponse {
   discoveryFailed?: boolean;
 }
 
+/** Installation-wide approval overrides for exact Codex MCP actions. */
+export interface ConnectedToolApproval { server: string; tool: string }
+export function validConnectedToolApproval(value: unknown): value is ConnectedToolApproval {
+  if (!value || typeof value !== "object") return false;
+  const { server, tool } = value as Partial<ConnectedToolApproval>;
+  return typeof server === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(server) &&
+    typeof tool === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(tool);
+}
+
 export interface RuntimeCapabilityRestrictions {
   restrictedCapabilityIds: string[];
   restrictedConnectorNames: string[];

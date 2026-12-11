@@ -479,8 +479,12 @@ export async function prepareAgentRun(
   const environmentPrompt = environmentFactsPrompt(environmentFacts);
   const availableRuntimeToolNames = availableRuntimeTools.map((tool) => tool.name);
   const ordinaryToolHash=providerToolContractHash(availableRuntimeTools,communicationPrompt);
-  const providerToolHash=capabilityPolicy.restrictedCapabilityIds.length
-    ?createHash('sha256').update(JSON.stringify({tools:ordinaryToolHash,restrictions:capabilityRestrictions})).digest('hex')
+  const connectedToolApprovals=runtimeEngineId==='codex'
+    ? (workspace.getPreferences().connectedToolApprovals??[]).filter(rule=>!capabilityRestrictions.restrictedConnectorNames.includes(rule.server))
+    : [];
+  const providerToolHash=capabilityPolicy.restrictedCapabilityIds.length || connectedToolApprovals.length
+    ?createHash('sha256').update(JSON.stringify({tools:ordinaryToolHash,restrictions:capabilityRestrictions,
+      ...(connectedToolApprovals.length?{connectedToolApprovals}:{})})).digest('hex')
     :ordinaryToolHash;
   const runtimeSessionContractHash = providerSessionContractHash(
     runtimeEngineId,
@@ -1834,6 +1838,7 @@ export async function prepareAgentRun(
     workingCopy,
     availableRuntimeTools,
     capabilityRestrictions,
+    connectedToolApprovals,
     availableRuntimeToolNames,
     historyRetrievalBoundary: effectiveProviderInputManifest.schemaVersion === 3
       ? effectiveProviderInputManifest.historyContext?.boundary : undefined,

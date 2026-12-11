@@ -317,10 +317,14 @@ app.post("/api/deployment/resume", async (_request, reply) => {
   if (!brokerVerified || retainedBrowserCustody) {
     setDeploymentDraining(true);
     await coordinationV3Scheduler.pauseLeasing();
-    return reply.code(409).send({ code: "browser_recovery_required", error: "Retained browser custody is unresolved.", retainedBrowserCustody });
+    return reply.code(409).send({
+      code: "browser_recovery_required",
+      error: deploymentDrainSnapshot().browserBrokerHold?.reason ?? "Retained browser custody is unresolved.",
+      retainedBrowserCustody,
+    });
   }
   setDeploymentDraining(false);
-  coordinationV3Scheduler.resumeLeasing();
+  coordinationV3Scheduler.resumeLeasing(true);
   return {
     acceptingDurableIntake: true,
     leasingRuns: true,

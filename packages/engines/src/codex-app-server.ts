@@ -1,3 +1,4 @@
+import { validConnectedToolApproval } from "@ponderosa/core";
 import { steeringPreflight } from "./steering-preflight.js";
 import { answerCodexNativeQuestions } from "./native-questions.js";
 import { codexTurnContent } from "./typed-input.js";
@@ -583,7 +584,7 @@ export class CodexAppServerSession implements RuntimeSession {
       throw new Error("persistent runtime opening requires a spawn-time termination registrar");
     }
     let session: CodexAppServerSession | undefined;
-    const {sandboxMode:effectiveSandboxMode,config:sessionConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
+    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
     const restrictedConnectors=new Set(opts.capabilityRestrictions?.restrictedConnectorNames??[]);
     const nativeApprovalRequests = new Set<string>();
     const pendingNativeApprovals = new Map<string, { turnId: string; controller: AbortController }>();
@@ -635,7 +636,17 @@ export class CodexAppServerSession implements RuntimeSession {
         }
         if (method === "mcpServer/elicitation/request") {
           if (!opts.handleElicitation) throw new Error("MCP elicitation is unavailable");
-          return opts.handleElicitation(normalizeElicitationRequest(params));
+          const request = object(params);
+          const turnId = request?.turnId;
+          if (!session || request?.threadId !== session.engineAgentId || typeof turnId !== "string") {
+            return { action: "cancel" };
+          }
+          const controller = new AbortController();
+          pendingNativeApprovals.set(String(requestId), { turnId, controller });
+          try {
+            return await opts.handleElicitation(normalizeElicitationRequest(params),
+              AbortSignal.any([opts.signal, controller.signal]));
+          } finally { pendingNativeApprovals.delete(String(requestId)); }
         }
         if (/request[_/]?user[_/]?input|ask[_/]?user[_/]?question/iu.test(method)) {
           throw new Error("Ponderosa cannot display this provider-native question. Call ponderosa_decision so the user receives it in their Chat.");
@@ -661,6 +672,27 @@ export class CodexAppServerSession implements RuntimeSession {
       },
     });
     const cliVersion = codexCliVersion(await rpc.initialize());
+    const approvalRules = (opts.connectedToolApprovals ?? [])
+      .filter(rule => validConnectedToolApproval(rule) && !restrictedConnectors.has(rule.server));
+    let sessionConfig: Record<string, unknown> | undefined = restrictedConfig;
+    if (approvalRules.length) {
+      // An override for an absent server would create an invalid MCP entry.
+      const actual = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>("config/read", {
+        cwd: opts.cwd, includeLayers: false,
+      });
+      const servers = { ...restrictedConfig?.mcp_servers } as Record<string, unknown>;
+      const tools = new Map<string, Map<string, { approval_mode: "approve" }>>();
+      for (const rule of approvalRules) {
+        if (!actual.config.mcp_servers || !Object.hasOwn(actual.config.mcp_servers, rule.server)) continue;
+        const serverTools = tools.get(rule.server) ?? new Map();
+        serverTools.set(rule.tool, { approval_mode: "approve" });
+        tools.set(rule.server, serverTools);
+      }
+      for (const [name, approved] of tools) Object.defineProperty(servers, name, {
+        value: { tools: Object.fromEntries(approved) }, enumerable: true,
+      });
+      if (tools.size) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
+    }
     if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
     opts.assertRuntimeCurrent?.();
     const fork = opts.transcriptFork ? await forkCodexTranscript(rpc,opts.transcriptFork.sourceSessionId,opts.transcriptFork.throughId,() => {

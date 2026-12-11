@@ -283,7 +283,7 @@ export function createRuntimeEventAuthority(context: RuntimeEventAuthorityContex
       try { alive = run.runtimeSession?.isAlive() === true; } catch { /* failed liveness checks do not renew */ }
       if (!alive) return;
       const now = executionLeaseNow();
-      if (backgroundTasksPending(run, now)) {
+      if (run.pendingRuntimeApprovals?.size || backgroundTasksPending(run, now)) {
         if (run.ownershipState === "stalled") {
           transitionRun(agentId, run, "running");
           resolveSilenceNotice(run);

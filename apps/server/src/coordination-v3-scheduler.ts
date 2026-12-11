@@ -104,6 +104,7 @@ export class CoordinationV3Scheduler {
   private stopped = false;
   private started = false;
   private leasingPaused = false;
+  private admissionHeld = false;
   private maintenanceDrains = 0;
   private passFailures = 0;
   private nextFailureLogAt = 0;
@@ -196,7 +197,7 @@ export class CoordinationV3Scheduler {
   }
 
   isLeasingRuns(): boolean {
-    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused && !this.admissionHeld;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -225,8 +226,9 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
   }
 
-  resumeLeasing(): void {
+  resumeLeasing(browserLeaseVerified = false): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (browserLeaseVerified) this.admissionHeld = false;
     this.leasingPaused = false;
     this.schedule(0);
   }
@@ -381,10 +383,11 @@ export class CoordinationV3Scheduler {
   }
 
   private async checkAdmission(): Promise<void> {
-    if (this.isLeasingRuns() && this.options.checkAdmission && !await this.options.checkAdmission()) {
-      // Set the fence without waiting for this very pass to finish.
-      this.leasingPaused = true;
-    }
+    if (!this.options.checkAdmission || this.stopped || (this.options.holdUntilStart && !this.started) ||
+        (this.leasingPaused && !this.admissionHeld)) return;
+    // Updating the automatic hold cannot release a manual pause, including one
+    // set while this probe is in flight.
+    this.admissionHeld = !await this.options.checkAdmission();
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {

@@ -13,7 +13,8 @@ import { browserResidueCleanupBlockers, browserResidueCleanupStatus } from "./br
 interface DeploymentControlContext {
   dataDir: string;
   startDrained?: boolean;
-  browserCustodyUnverified(): boolean;
+  browserBrokerHold(): ReadinessDto["deploymentDrain"]["browserBrokerHold"];
+  browserRecoveryIncomplete(): boolean;
   workflowStatus?():{authorities:number;pendingCleanupOperations:number;retainedTeardownFailures:number;blockers:ReadinessDto['deploymentDrain']['blockers']}|undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -89,9 +90,10 @@ export function createDeploymentControl(
     const projectCleanup = store.listPendingProjectDeletions();
     const committedProjectCleanup = store.listPendingProjectDeletionReceipts();
     const agentCleanup = store.listPendingAgentDeletionReceipts();
-    const retainedBrowserCustody = Math.max(
-      projectBrowserSessions.unresolvedRetainedCustody(browserSessions), Number(context.browserCustodyUnverified()),
-    );
+    const retainedBrowserCustody = projectBrowserSessions.unresolvedRetainedCustody(browserSessions);
+    const browserBrokerHold = context.browserBrokerHold();
+    const browserRecoveryIncomplete = context.browserRecoveryIncomplete();
+    const browserBrokerUnverified = Boolean(browserBrokerHold && !browserBrokerHold.recoveredAt);
     const browserResidue = browserResidueCleanupStatus(dataDir);
     const pendingCleanupOperations = runtimeCleanupOperations + browserCleanupOperations + browserResidue.pending + retainedBrowserCustody +
       projectCleanup.length + committedProjectCleanup.length + agentCleanup.length + workflow.pendingCleanupOperations;
@@ -130,6 +132,11 @@ export function createDeploymentControl(
       ...workflow.blockers,
       ...browserSessions.authorityBlockers("run_browser"),
       ...projectBrowserSessions.authorityBlockers("project_browser", deploymentDraining),
+      ...(browserBrokerUnverified || browserRecoveryIncomplete ? [{
+        kind: "browser_broker" as const,
+        status: "unverified",
+        reason: browserBrokerHold?.reason ?? "Browser startup recovery is incomplete.",
+      }] : []),
       ...(retainedBrowserCustody ? [{
         kind: "browser_custody" as const,
         status: "unresolved",
@@ -142,7 +149,7 @@ export function createDeploymentControl(
     );
     return {
       state: deploymentDraining ? "draining" as const : "accepting" as const,
-      readyForRestart: deploymentDraining && activeRunsCount === 0 && workflow.authorities === 0 && providerAuthorities === 0 &&
+      readyForRestart: deploymentDraining && !browserBrokerUnverified && !browserRecoveryIncomplete && activeRunsCount === 0 && workflow.authorities === 0 && providerAuthorities === 0 &&
         browserAuthorities === 0 && pendingCleanupOperations === 0 && retainedTeardownFailures === 0,
       activeRuns: activeRunsCount,
       schedulerRuns,
@@ -151,6 +158,7 @@ export function createDeploymentControl(
       providerAuthorities,
       browserAuthorities,
       retainedBrowserCustody,
+      ...(browserBrokerHold ? { browserBrokerHold } : {}),
       pendingCleanupOperations,
       retainedTeardownFailures,
       blockers: blockers.slice(0, 50),
