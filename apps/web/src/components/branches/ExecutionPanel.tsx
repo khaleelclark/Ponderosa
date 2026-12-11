@@ -151,6 +151,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    ? 'Loading executed definition…' : 'Executed definition unavailable'}</Typography>;
  // Presentation retention only. The shared Decision response owner reports
  // active/unconfirmed forms; it remains the sole authority for response recovery.
+ const [approvalDecisionId,setApprovalDecisionId]=useState<string>();
  const [retainedDecisionForms,setRetainedDecisionForms]=useState(()=>new Map<string,DecisionPrompt>());
  const retainDecisionForm=useCallback((decision:DecisionPrompt,retain:boolean)=>setRetainedDecisionForms(previous=>{
   if(retain&&previous.get(decision.id)===decision||!retain&&!previous.has(decision.id))return previous;
@@ -295,6 +296,19 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  ].filter(Boolean):[];
  useEffect(()=>{if(actions.data?.pages[0]&&actions.data.pages[0].revision!==execution.revision)void client.invalidateQueries({queryKey:actionsKey,exact:true})},[client,execution.id,execution.revision]);
  const pendingDecisions=Array.from(new Map<string,DecisionPrompt>([...retainedDecisionForms,...(actionItems?.filter(item=>item.kind==='decision').map(item=>[item.decision.id,item.decision] as const)??[])]).values());
+ const loadedStepIds=new Set(detail.steps.map(step=>step.id));
+ const approvalsByStep=new Map<string,DecisionPrompt[]>();
+ const stepApprovalIds=new Set<string>();
+ for(const item of actionItems??[]){
+  if(item.kind!=='decision'||!item.stepExecutionIds?.some(id=>loadedStepIds.has(id)))continue;
+  stepApprovalIds.add(item.decision.id);
+  for(const id of item.stepExecutionIds){
+   const approvals=approvalsByStep.get(id)??[];
+   approvals.push(item.decision);
+   approvalsByStep.set(id,approvals);
+  }
+ }
+ const openApproval=pendingDecisions.find(decision=>decision.id===approvalDecisionId);
  const guidanceReviews=actionItems?.filter(item=>item.kind==='guidance_review')??[];
  const scheduleUpdates=actionItems?.filter(item=>item.kind==='schedule_update')??[];
  const stopping=execution.stopping;
@@ -303,6 +317,8 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
  const fallback=branchExecutionStatus(execution);
  const headline=execution.runtimeData?{status:'waiting' as const,label:'Imported Runtime Data Held'}
   :stopping||!ongoing?fallback
+  :op?.deploymentPaused?{status:'waiting' as const,label:'Deployment paused'}
+  :stepApprovalIds.size?{status:'needs_attention' as const,label:'Needs your approval'}
   :execution.budgetWait?{status:'waiting' as const,label:'Waiting For Budget'}
   :op?.state==='blocked'&&op.agentWaits.some(wait=>wait.state==='context_blocked')?{status:'needs_attention' as const,label:'Blocked'}
   :manualWait?{status:'needs_attention' as const,label:'Needs Attention'}
@@ -310,7 +326,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   :fallback.status==='needs_attention'?fallback
   :op?branchExecutionStatus({...execution,effectiveStatus:op.state==='queued'?'queued':op.counts.running?'running':'waiting'})
   :fallback;
- const explanation=!ongoing||stopping||execution.runtimeData||execution.budgetWait?undefined
+ const explanation=!ongoing||stopping||execution.runtimeData||execution.budgetWait||op?.deploymentPaused||stepApprovalIds.size?undefined
   :op?.label??(operations.isPending||operations.data&&!op?'Loading Run Status…':undefined);
  // An accepted Stop/Skip is final: the server refuses step decisions while it drains.
  const attentionAttempts=stopping?[]:actionItems?.filter(item=>item.kind==='attempt')??[];
@@ -349,6 +365,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   stepLabel(step.stepId,gate.purpose==='approval'?'Approval required':'Review failed step')+visitSuffix(step);
  const providerSettings=branchRoutePath({branchId:execution.branchId,tab:'executions',executionId:execution.id,global:'providers'});
  const stepStatus=(step:BranchStepExecutionDto)=>{
+  if(approvalsByStep.has(step.id))return {status:'needs_decision' as const,label:'Needs your approval'};
   const wait=waits.find(item=>item.stepExecutionId===step.id);
   return branchStepStatus(step,agentWaits.find(item=>item.stepExecutionId===step.id),
    wait?.kind==='approval'||wait?.kind==='reconciliation'||wait?.kind==='disabled_branch',Boolean(wait));
@@ -489,7 +506,15 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   {!execution.runtimeData&&!actionItems&&!actions.error&&<Typography role="status" color="text.secondary">Loading current decisions and failures…</Typography>}
   {guidanceReviews.map(update=><Paper key={update.attemptId+':'+update.injectionId} variant="outlined" sx={{p:2,borderColor:'warning.main'}}><Stack spacing={1}><Typography fontWeight={650}>Guidance Delivery Needs Review</Typography><Typography>Inspect Agent work and external effects; delivery is unconfirmed and no separate Agent result is expected.</Typography><Typography variant="caption" sx={{overflowWrap:'anywhere'}}>Attempt {update.attemptId} · injection {update.injectionId}</Typography><Button sx={{alignSelf:'start'}} disabled={!actionsCurrent} onClick={()=>open({action:'resolve_guidance',attemptId:update.attemptId,injectionId:update.injectionId})}>Review Guidance Delivery</Button></Stack></Paper>)}
   {scheduleUpdates.map(update=><Paper key={update.occurrenceId+':'+update.injectionId} variant="outlined" sx={{p:2,borderColor:'warning.main'}}><Stack spacing={1}><Typography fontWeight={650}>Scheduled Update Needs Reconciliation</Typography><Typography>Scheduled delivery uncertain · inspect Agent work + external effects before reconciliation</Typography><Typography variant="caption" color="text.secondary">{update.eventCount} scheduled event{update.eventCount===1?'':'s'} · Latest: {new Date(update.lastScheduledAt).toLocaleString()}</Typography><Button sx={{alignSelf:'start'}} disabled={!actionsCurrent} onClick={()=>open({action:'resolve_schedule_update',occurrenceId:update.occurrenceId})}>Reconcile Scheduled Update</Button></Stack></Paper>)}
-  {!execution.runtimeData&&pendingDecisions.map(decision=><DecisionCard key={decision.id} decision={decision} onRetentionChange={retainDecisionForm} onResolved={()=>{retainDecisionForm(decision,false);refresh()}}/>)}
+  {!execution.runtimeData&&pendingDecisions.filter(decision=>!stepApprovalIds.has(decision.id)&&decision.id!==approvalDecisionId)
+   .map(decision=><DecisionCard key={decision.id} decision={decision} onRetentionChange={retainDecisionForm} onResolved={()=>{retainDecisionForm(decision,false);refresh()}}/>)}
+  {openApproval&&<Dialog open fullWidth maxWidth="sm" onClose={()=>setApprovalDecisionId(undefined)}>
+   <DialogTitle>Needs your approval</DialogTitle>
+   <DialogContent><DecisionCard decision={openApproval} onRetentionChange={retainDecisionForm} onResolved={()=>{
+    retainDecisionForm(openApproval,false);setApprovalDecisionId(undefined);refresh();
+   }}/></DialogContent>
+   <DialogActions><Button onClick={()=>setApprovalDecisionId(undefined)}>Close</Button></DialogActions>
+  </Dialog>}
 
   {attentionAttempts.map(({attempt,step,current})=>{
    const node=definition?.steps.find(node=>node.id===step.stepId);
@@ -524,7 +549,7 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
   <Box id="branch-run-steps" tabIndex={-1} component="section" aria-label="Steps">
    <Typography variant="h6" mb={1}>Steps</Typography>
    <Stack component="ol" spacing={0} sx={{listStyle:'none',m:0,p:0}}>
-    {(showAllSteps?detail.steps:detail.steps.slice(-5)).map(step=>{
+    {(showAllSteps?detail.steps:detail.steps.filter((step,index)=>index>=detail.steps.length-5||approvalsByStep.has(step.id))).map(step=>{
      const target=resultTarget(step);
      const outcome=step.resultOutputTechnical&&!target?'Technical output':undefined;
      return <Box component="li" key={step.id} sx={{display:'flex',alignItems:'center',flexWrap:'wrap',gap:{xs:0,sm:1},borderBottom:1,borderColor:'divider'}}>
@@ -536,6 +561,8 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
        </Box>
        <SemanticStatus {...stepStatus(step)}/>
       </ButtonBase>
+      {approvalsByStep.get(step.id)?.map(decision=><Button key={decision.id} size="small"
+       aria-label={`Review approval for ${visitLabel(step)}`} onClick={()=>setApprovalDecisionId(decision.id)}>Review approval</Button>)}
       {target&&target!==mainResultTarget&&<Button size="small" aria-label={`View result for ${visitLabel(step)}`} onClick={()=>openResult(target)}>View result</Button>}
      </Box>;
     })}
@@ -579,6 +606,14 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
     (primaryBlock||headline.label==='Blocked')&&<Typography variant="body2" color="text.secondary">No output yet.</Typography>}
 
   {runLinks}
+  {op?.browserBrokerHold&&<Accordion disableGutters>
+   <AccordionSummary expandIcon={<ExpandMoreIcon/>}>Deployment Activity</AccordionSummary>
+   <AccordionDetails>
+    <Typography>{op.browserBrokerHold.reason}</Typography>
+    <Typography variant="body2">Observed {new Date(op.browserBrokerHold.failedAt).toLocaleString()}</Typography>
+    {op.browserBrokerHold.recoveredAt&&<Typography variant="body2">Recovered {new Date(op.browserBrokerHold.recoveredAt).toLocaleString()}</Typography>}
+   </AccordionDetails>
+  </Accordion>}
   <Box component="details" open={technicalOpen} onToggle={event=>setTechnicalOpen(event.currentTarget.open)} sx={{borderTop:1,borderColor:'divider',pt:1,'& > summary':{cursor:'pointer',minHeight:44,display:'flex',alignItems:'center',gap:1,'&:focus-visible':{outline:'2px solid',outlineColor:'primary.main'}}}}>
    <Typography component="summary" color="text.secondary" fontWeight={600}>Technical Details<ExpandMoreIcon sx={{ml:'auto',transform:technicalOpen?'rotate(180deg)':undefined}}/></Typography>
    {technicalOpen&&<Stack spacing={2} sx={{pt:1,minWidth:0}}>

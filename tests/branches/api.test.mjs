@@ -1081,3 +1081,68 @@ for(const coupling of [undefined,true])test(`failed speaker move preserves role 
  const after=await previous.trigger();assert.deepEqual(after,coupling===true?{...before,updatedAt:after.updatedAt}:before);
  assert.deepEqual(await next.trigger(),nextBefore);
 }));
+
+test('a scheduled Branch exposes the exact pending tool approval and future turns use saved grants and revocations', {timeout:30000}, async t=>{
+ let phase='default', store;
+ const opened=[];
+ await withFixture(t,async f=>{
+  const route='/api/workspace/capabilities/tool-approvals';
+  const rule={server:'chunking',tool:'store'};
+  const workflow=await branch(f,'Scheduled connector fixture');
+  const owned=await chat(f,workflow);
+  const agent=f.ok(await f.api('POST',`/api/branches/engine/projects/${owned.projectId}/agents`,{
+   title:'Tool worker',engine:'codex',conversationId:owned.id,idempotencyKey:randomUUID()
+  }));
+  const runs=`/api/branches/${workflow.id}/executions`;
+  const scheduled=()=>{
+   const definition={schema:'ponderosa.branch.v1',name:workflow.name,entry:'worker',controls:[],edges:[],
+    trigger:{kind:'schedule',configRef:'timer'},
+    steps:[{id:'worker',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Use the controlled connector'}],
+    policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
+   return {chatId:'',branchId:workflow.id,idempotencyKey:randomUUID(),definition,
+    bindings:{agents:{worker:agent.id},directories:{},triggers:{timer:{enabled:true,
+     sourceConfig:{scheduleKind:'interval',everyMs:60_000,startsAt:new Date(Date.now()+1000).toISOString()}}}}};
+  };
+  const waitForRun=async(n)=>until(async()=>{
+   const list=f.ok(await f.api('GET',runs));return list.length===n&&list[0];
+  },`scheduled Run ${n}`);
+  const read=async(run,suffix='')=>f.ok(await f.api('GET',`/api/branch-executions/${run.id}${suffix}`));
+  const waitComplete=run=>until(async()=>{const detail=await read(run);return detail.execution.state==='completed'&&detail},'recorded result');
+  const first=f.ok(await f.api('POST','/api/branches/deploy',{...scheduled(),expectedVersionId:''}));
+  const defaultRun=await waitForRun(1);
+  assert.equal(defaultRun.admissionSource,'automatic');
+  await waitComplete(defaultRun);
+  assert.deepEqual(opened.at(-1),[]);
+  assert.deepEqual(f.ok(await f.api('PUT',route,{...rule,allow:true})),{scope:'installation',rules:[rule]});
+  await f.reopen();
+  assert.deepEqual(f.ok(await f.api('GET','/api/branches/engine/workspace/capabilities/tool-approvals')).rules,[rule]);
+  phase='always';
+  const second=f.ok(await f.api('POST','/api/branches/deploy',{...scheduled(),expectedVersionId:first.versionId}));
+  await waitComplete(await waitForRun(2));
+  assert.deepEqual(opened.at(-1),[rule]);
+  phase='revoked';
+  assert.deepEqual(f.ok(await f.api('PUT',route,{...rule,allow:false})).rules,[]);
+  f.ok(await f.api('POST','/api/branches/deploy',{...scheduled(),expectedVersionId:second.versionId}));
+  const held=await waitForRun(3);
+  const action=await until(async()=>(await read(held,'/actions')).items.find(item=>item.kind==='decision'),'exact approval');
+  const detail=await read(held);
+  assert.deepEqual(action.stepExecutionIds,[detail.steps[0].id]);
+  assert.equal(action.decision.runtimeAction.approval,true);
+  assert.deepEqual(opened.at(-1),[]);
+  assert.equal(store.sqlite.prepare("SELECT COUNT(*) AS n FROM scheduler_runs WHERE agent_id=?").get(agent.id).n,3);
+  const decisionRoute=`/api/branches/engine/decisions/${action.decision.id}`;
+  assert.equal(f.ok(await f.api('GET',decisionRoute+'/action')).serverName,'chunking');
+  f.ok(await f.api('POST',decisionRoute+'/respond',{optionId:'submit',content:{}}));
+  await waitComplete(held);
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir)),
+  onProviderOpen:options=>opened.push(options.connectedToolApprovals),
+  providerRunPlan:()=>({run:async session=>{
+   if(phase==='revoked'){
+    const approval=await session.elicit({mode:'form',serverName:'chunking',message:'Approve the fixture write?',
+     requestedSchema:{type:'object',properties:{}}});
+    assert.equal(approval.action,'accept');
+   }
+   const result=await session.tool('ponderosa_update_request',{text:'controlled result'});
+   assert.equal(result.success,true,result.text);
+  }})});
+});

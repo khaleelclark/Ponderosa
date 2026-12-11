@@ -33,9 +33,12 @@ export function WorkspaceConnectionNotice({ connection, hasSavedData }: { connec
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const detailsId = useId();
   const disconnected = connection.status === "stale" || connection.status === "unavailable" || connection.prolongedDisconnect;
-  const phaseIssues = connection.refreshErrorResources ?? [];
+  const phaseIssues = connection.status === "live" ? connection.refreshErrorResources ?? [] : [];
+  const statusDelayed = phaseIssues.includes("Agent Statuses");
+  const lastConfirmedAt = statusDelayed ? connection.agentStatusesConfirmedAt : connection.lastSuccessfulSyncAt;
   const visible = foreground && (disconnected || phaseIssues.length > 0 || (matureIssues && issues.length > 0));
-  const label = disconnected || refresh.shared ? (!online ? "Offline" : "Reconnecting")
+  const label = disconnected ? (!online ? "Offline" : "Reconnecting")
+    : statusDelayed ? "Agent statuses delayed"
     : phaseIssues.length ? `${phaseIssues.join(" / ")} Delayed` : "Refresh Delayed";
   useEffect(() => { if (!visible) setAnchor(null); }, [visible]);
   return <>
@@ -53,8 +56,8 @@ export function WorkspaceConnectionNotice({ connection, hasSavedData }: { connec
           ? saved ? "Saved data remains visible. Messages and Agent statuses may be out of date." : "Workspace data has not loaded yet."
           : "Some previously loaded data could not refresh."}</Typography>
         <Typography variant="body2" sx={{ mt: 1 }}>This does not mean an Agent stopped or that its work failed.</Typography>
-        <Typography variant="caption" component="p" sx={{ mt: 1 }}>{connection.lastSuccessfulSyncAt
-          ? `Last confirmed: ${new Date(connection.lastSuccessfulSyncAt).toLocaleString()}.`
+        <Typography variant="caption" component="p" sx={{ mt: 1 }}>{lastConfirmedAt
+          ? `Last confirmed: ${new Date(lastConfirmedAt).toLocaleString()}.`
           : saved ? "Current catch-up has not been confirmed yet." : "Waiting for the first verified sync."}</Typography>
         {disconnected ? <Typography variant="caption" component="p">{connection.retrying
           ? "Checking the connection and refreshing saved state. Live updates are not confirmed yet."

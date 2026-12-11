@@ -101,7 +101,9 @@ export class CoordinationV3Scheduler {
   private workflowJob?: Promise<void>;
   private contextRecoveryJob?: Promise<void>;
   private stopped = false;
+  private started = false;
   private leasingPaused = false;
+  private admissionHeld = false;
   private maintenanceDrains = 0;
   private passFailures = 0;
   private nextFailureLogAt = 0;
@@ -135,6 +137,7 @@ export class CoordinationV3Scheduler {
       workerId: string;
       maxConcurrentRuns?: number;
       pollMs?: number;
+      holdUntilStart?: boolean;
       leaseMs?: number;
       coalesceLimit?: number;
       maxDeliveryFailures?: number;
@@ -165,6 +168,8 @@ export class CoordinationV3Scheduler {
       onRunLeased?: (lease: SchedulerLease) => void;
       /** Keep durable work queued while its provider is known unavailable. */
       blockedAgentIds?: () => readonly string[] | Promise<readonly string[]>;
+      /** Fresh supervision check before new Run, steering or workflow admission. */
+      checkAdmission?: () => Promise<boolean>;
       /** Preflight exactly the candidate that the subsequent claim may lease. */
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
@@ -179,8 +184,10 @@ export class CoordinationV3Scheduler {
 
   start(): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (this.started) return;
     this.store.pruneSettledOutboxes();
     this.store.maintainCommunicationV4NextRunDeliveries();
+    this.started = true;
     this.schedule(0);
   }
 
@@ -189,7 +196,7 @@ export class CoordinationV3Scheduler {
   }
 
   isLeasingRuns(): boolean {
-    return !this.stopped && !this.leasingPaused;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused && !this.admissionHeld;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -218,8 +225,9 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
   }
 
-  resumeLeasing(): void {
+  resumeLeasing(browserLeaseVerified = false): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (browserLeaseVerified) this.admissionHeld = false;
     this.leasingPaused = false;
     this.schedule(0);
   }
@@ -301,6 +309,7 @@ export class CoordinationV3Scheduler {
           if (typeof agentId === "string") this.options.onMessageDeliveryChanged?.(agentId);
         }
       }
+      if (this.options.checkAdmission) await this.checkAdmission();
       if (this.isLeasingRuns() && this.options.reconcileContextRecoveries && !this.contextRecoveryJob) {
         const job=this.trackDispatch(async()=>{
           try { await this.options.reconcileContextRecoveries!(); }
@@ -337,6 +346,7 @@ export class CoordinationV3Scheduler {
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
+        if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
@@ -369,6 +379,14 @@ export class CoordinationV3Scheduler {
     // Callers may await this pass's work, but the admission lock is already free.
     await Promise.all(jobs);
     return dispatched;
+  }
+
+  private async checkAdmission(): Promise<void> {
+    if (!this.options.checkAdmission || this.stopped || (this.options.holdUntilStart && !this.started) ||
+        (this.leasingPaused && !this.admissionHeld)) return;
+    // Updating the automatic hold cannot release a manual pause, including one
+    // set while this probe is in flight.
+    this.admissionHeld = !await this.options.checkAdmission();
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {
@@ -593,7 +611,7 @@ export class CoordinationV3Scheduler {
   }
 
   private schedule(delayMs: number): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || (this.options.holdUntilStart && !this.started)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Poll admission independently of slow preparation/provider startup.

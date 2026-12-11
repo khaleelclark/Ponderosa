@@ -215,6 +215,7 @@ export async function resolveCoordinationResultArtifacts(input: {
 }
 
 interface CoordinationSchedulerContext {
+  checkAdmission?: () => Promise<boolean>;
   contextRecoveryMaintenance: {reconcile():Promise<void>;recovering(agentId:string):boolean};
   contextRecoveryRunning?(agentId:string):boolean;
   resourceAdmission?: import("./resource-admission.js").ResourceAdmission;
@@ -335,7 +336,11 @@ export function createCoordinationScheduler(
   // Stop retires runtime authority, not the persistent Agent's accepted context.
   // Later independent input must pass the existing measurable-context recovery gate.
 
-return new CoordinationV3Scheduler(
+  const transitionChanges = store.sqlite.prepare("SELECT total_changes() AS changes").pluck();
+  let lastTransitionChanges: unknown;
+  let lastTransitionCursor: number | undefined;
+  let nextTransitionCheck = 0;
+  return new CoordinationV3Scheduler(
   coordinationV3,
   async (lease, prompt) => {
     const activationPayloads = lease.activations
@@ -455,6 +460,7 @@ return new CoordinationV3Scheduler(
     workflowOperations: context.workflowOperations,
     maxConcurrentRuns: opts.communicationV3?.maxConcurrentRuns ?? workspace.getPreferences().maxConcurrentAgentRuns,
     pollMs: opts.communicationV3?.pollMs,
+    holdUntilStart: true,
     leaseMs: coordinationV3LeaseMs,
     maxDeliveryFailures: opts.communicationV3?.maxDeliveryFailures,
     dispatchSteering: async (lease, prompt, compilation) => {
@@ -775,10 +781,19 @@ return new CoordinationV3Scheduler(
       return blocked;
     },
     reconcileContextRecoveries: () => context.contextRecoveryMaintenance.reconcile(),
+    checkAdmission: context.checkAdmission,
     prepareRunAdmission: async excludedAgentIds => {
       const notices={app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,createOperationalNotification:context.createOperationalNotification,
         resolveOperationalNotification:context.resolveOperationalNotification};
-      reconcileSettingsTransitionReservations(notices);
+      // Parked reservations need a new proof after relevant writes. Also
+      // revisit host-side evidence periodically, since it can change outside SQLite.
+      if (performance.now() >= nextTransitionCheck || transitionChanges.get() !== lastTransitionChanges ||
+          workspace.cursor() !== lastTransitionCursor) {
+        reconcileSettingsTransitionReservations(notices);
+        lastTransitionChanges = transitionChanges.get();
+        lastTransitionCursor = workspace.cursor();
+        nextTransitionCheck = performance.now() + 5_000;
+      }
       const candidate=coordinationV3.peekNextRunnable({excludedAgentIds});
       const safe=await requestSettingsTransition({...notices,opts,engines,
         engineAuthStatuses:context.engineAuthStatuses,cachedModelOptions:context.cachedModelOptions,excludedAgentIds,candidate});

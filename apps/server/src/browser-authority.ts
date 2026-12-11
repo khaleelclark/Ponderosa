@@ -411,6 +411,11 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   };
 
   return {
+    verifyBrowserBrokerLease: service ? () => service.verifyLease() : undefined,
+    async verifyRetainedBrowserCustody(): Promise<boolean> {
+      const generations = await service?.checkCustody();
+      return projectBrowserSessions.unresolvedRetainedCustody(browserSessions, generations) === 0;
+    },
     restoreSharedBrowsers: async () => {
       // Recovery is an awaited startup obligation. Starting it from each
       // manager constructor allowed it to recreate residue directories after

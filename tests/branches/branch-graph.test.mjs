@@ -208,6 +208,44 @@ test('durable gate edits input, replays exact resolution, and rejects conflicts'
  f.branches.settleScript(lease,{failed:false,output:lease.input});f.branches.advance();assert.equal(f.branches.execution(f.execution.id).output,'edited');
 });
 
+test('a persisted approval gate leaves the reducer until approval then advances once',async t=>{
+ const f=fixture(t,{steps:[{id:'a',kind:'human_gate',prompt:'Review',editable:false},script('b')],edges:[edge('approved','a','b','approved')]});
+ f.branches.advance();
+ await f.branches.unitSaver.drain();
+ f.reopen();
+ const id=f.execution.id, gate=f.branches.detail(id).gates[0];
+ assert.equal(gate.state,'waiting');
+ const read=f.branches.readExecution.bind(f.branches);
+ let visits=0;
+ f.branches.readExecution=(id,...args)=>{visits++;return read(id,...args);};
+ f.branches.advance(); // Discover the existing gate from durable state.
+ visits=0;
+ for(let tick=0;tick<3;tick++) f.branches.advance();
+ assert.equal(visits,0,'idle gate must not enter the reducer');
+ const approval={commandKey:'approve-parked',expectedRevision:gate.revision,decision:'approve'};
+ f.branches.resolveGate(gate.id,approval);
+ await f.branches.unitSaver.drain();
+ f.branches.advance();
+ f.branches.advance();
+ const lease=f.branches.claimScript('worker');
+ assert.ok(lease);
+ assert.equal(f.branches.claimScript('worker'),undefined);
+ f.branches.settleScript(lease,{failed:false,output:'one suffix'});
+ f.branches.resolveGate(gate.id,approval);
+ f.branches.advance();
+ assert.equal(f.branches.execution(id).output,'one suffix');
+ assert.equal(f.branches.detail(id).attempts.length,2);
+
+ const canceled=f.branches.accept(f.branch.id,'cancel-parked','input');
+ f.branches.advance();
+ visits=0;
+ f.branches.advance();
+ assert.equal(visits,0,'the second approval must park before cancellation');
+ f.branches.cancel(canceled.id);
+ f.branches.advance();
+ assert.equal(f.branches.execution(canceled.id).state,'canceled');
+});
+
 test('gate rejection with no rejection route is skipped and canceled gates cannot resolve',t=>{
  const f=fixture(t,{steps:[{id:'a',label:'',kind:'human_gate',prompt:'Review',editable:false}]});f.branches.advance();
  const gate=f.branches.detail(f.execution.id).gates[0];f.branches.resolveGate(gate.id,{commandKey:'reject',expectedRevision:0,decision:'reject'});

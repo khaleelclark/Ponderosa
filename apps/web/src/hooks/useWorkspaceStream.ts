@@ -84,7 +84,8 @@ export interface WorkspaceConnectionState {
   lastSuccessfulSyncAt?: string;
   prolongedDisconnect: boolean;
   announcement?: string;
-  refreshErrorResources?: string[];
+  refreshErrorResources?: PhaseResource[];
+  agentStatusesConfirmedAt?: string;
   diagnostics?: { disconnects: number; replayEvents: number; replayMs: number; refreshMs: number };
 }
 
@@ -559,9 +560,9 @@ export function useWorkspaceStream(
     // their own query boundary: traffic elsewhere cannot starve this proof.
     let recoveryGeneration = 0;
     const inFlightPhaseQueries = new Set<Query>();
-    const phaseReadTimers = new Set<ReturnType<typeof createForegroundTimer>>();
+    const phaseReadTimers = new Map<Query, ReturnType<typeof createForegroundTimer>>();
     const recoveryQueries = new Set<Query>();
-    const failedPhaseQueries = new Set<Query>();
+    const delayedPhaseQueries = new Set<Query>();
     let nextCoordinationUrgentAt = 0;
     const pendingRosterProjects = new Set<string>();
     let phaseCatchUpCursor: number | undefined;
@@ -580,9 +581,41 @@ export function useWorkspaceStream(
     ];
     const activePhaseQueries = () => phaseQueries().filter(query => query.isActive());
     let observedActivePhaseQueries = new Set(activePhaseQueries());
-    const resourceName = (query: Query): PhaseResource => query.queryKey[0] === queryKeys.agents.healthAll[0]
-      ? "Agent Statuses" : query.queryKey[0] === queryKeys.agents.organizationAll[0]
-        ? "Agent Organization" : "Agent Directory";
+    const resourceName = (query: Query): PhaseResource => {
+      const key = query.queryKey;
+      if (key[0] === queryKeys.agents.healthAll[0] || key[7] === "active" || key[8] === "outcomes" || key[10] === "activity")
+        return "Agent Statuses";
+      return key[0] === queryKeys.agents.organizationAll[0] ? "Agent Organization" : "Agent Directory";
+    };
+    const updateDelayedReads = () => {
+      const resources = [...new Set([...delayedPhaseQueries].map(resourceName))].sort();
+      const confirmed = [...delayedPhaseQueries]
+        .filter(query => resourceName(query) === "Agent Statuses" && query.state.dataUpdatedAt)
+        .map(query => query.state.dataUpdatedAt);
+      setConnection(current => ({ ...current,
+        refreshErrorResources: resources.length ? resources : undefined,
+        agentStatusesConfirmedAt: confirmed.length ? new Date(Math.min(...confirmed)).toISOString() : undefined,
+      }));
+    };
+    const watchPhaseRead = (query: Query) => {
+      const pending = query.state.fetchStatus === "fetching" || query.state.status === "error";
+      if (!query.isActive() || !pending) {
+        phaseReadTimers.get(query)?.dispose();
+        phaseReadTimers.delete(query);
+        if (delayedPhaseQueries.delete(query)) updateDelayedReads();
+        return;
+      }
+      // The status snapshot owns the initial loading state.
+      if (resourceName(query) === "Agent Statuses" && query.state.data === undefined) return;
+      if (phaseReadTimers.has(query)) return;
+      const timer = createForegroundTimer(() => {
+        if (stopped || !query.isActive()) return;
+        delayedPhaseQueries.add(query);
+        updateDelayedReads();
+      }, STALE_NOTICE_DELAY_MS);
+      phaseReadTimers.set(query, timer);
+      timer.start();
+    };
     const markPhaseEvidenceStale = (projectId?: string) => {
       const matches = (query: Query) => phaseQueryMatchesProject(query.queryKey, projectId);
       for (const [query, boundary] of capturePhaseQueryBoundaries(activePhaseQueries().filter(matches))) {
@@ -602,7 +635,7 @@ export function useWorkspaceStream(
       const active = new Set(activePhaseQueries());
       for (const query of phaseQueryBoundaries.keys()) if (!active.has(query)) phaseQueryBoundaries.delete(query);
       for (const query of recoveryQueries) if (!active.has(query)) recoveryQueries.delete(query);
-      for (const query of failedPhaseQueries) if (!active.has(query)) failedPhaseQueries.delete(query);
+      for (const query of phaseReadTimers.keys()) if (!active.has(query)) watchPhaseRead(query);
     };
     const completePhaseRefresh = (verified = false) => {
       prunePhaseQueries();
@@ -610,14 +643,12 @@ export function useWorkspaceStream(
         || (phaseCatchUpCursor !== undefined && cursor.current < phaseCatchUpCursor)) return;
       const recovered = awaitingRecovery && !recoveryQueries.size;
       if (recovered) awaitingRecovery = false;
-      if (!failedPhaseQueries.size) clearConnectionTimers();
+      clearConnectionTimers();
       setConnection(current => ({ ...current, status: "live",
         phaseEvidenceFresh: phaseQueryBoundaries.size === 0, stalePhaseResources: staleResources(),
         lastSuccessfulSyncAt: verified && (recovered || phaseQueryBoundaries.size === 0)
           ? new Date().toISOString() : current.lastSuccessfulSyncAt, prolongedDisconnect: false,
         retrying: false, announcement: undefined,
-        refreshErrorResources: current.refreshErrorResources && failedPhaseQueries.size
-          ? [...new Set([...failedPhaseQueries].map(resourceName))] : undefined,
         diagnostics: { ...diagnostics } }));
     };
     const runPhaseRefresh = () => {
@@ -636,39 +667,24 @@ export function useWorkspaceStream(
         inFlightPhaseQueries.add(query);
         const startedAt = Date.now();
         let verified = false;
-        const stalledRead = createForegroundTimer(() => {
-          if (stopped || generation !== recoveryGeneration || !query.isActive()) return;
-          failedPhaseQueries.add(query);
-          setConnection(current => ({ ...current,
-            refreshErrorResources: [...new Set([...failedPhaseQueries].map(resourceName))] }));
-        }, STALE_NOTICE_DELAY_MS);
-        phaseReadTimers.add(stalledRead);
-        stalledRead.start();
         // Each visible query proves a finite boundary independently. A slow
         // directory cannot prevent a different Agent's status from refreshing.
         void reconcilePhaseQueriesAfterBoundary(queryClient, [query], new Map([[query, boundary]]),
           () => !stopped && !disconnected && browserPageIsVisible() && generation === recoveryGeneration)
           .then(reconciled => {
             if (stopped || generation !== recoveryGeneration) return;
-            if (!reconciled) {
-              if (query.isActive()) failedPhaseQueries.add(query);
-              return;
-            }
+            if (!reconciled) return;
             verified = true;
-            failedPhaseQueries.delete(query);
             recoveryQueries.delete(query);
             // A newer event still requires its own distinct fetch. Never erase
             // that boundary when an older, correctly fenced batch completes.
             if (phaseQueryBoundaries.get(query) === boundary) phaseQueryBoundaries.delete(query);
           })
-          .catch(() => { if (!stopped && generation === recoveryGeneration && query.isActive()) failedPhaseQueries.add(query); })
+          .catch(() => { /* Query state owns read failure and its grace period. */ })
           .finally(() => {
-            stalledRead.dispose();
-            phaseReadTimers.delete(stalledRead);
             inFlightPhaseQueries.delete(query);
             if (stopped) return;
             diagnostics.refreshMs = Date.now() - startedAt;
-            if (failedPhaseQueries.size) foregroundWarning.start();
             completePhaseRefresh(verified);
             if (phaseQueryBoundaries.size) phaseRefresh.schedule();
           });
@@ -689,6 +705,8 @@ export function useWorkspaceStream(
     const onVisibilityChange = () => {
       // Hidden time is suspension, not evidence of a sustained foreground
       // failure. Preserve canonical data and useful background stream work.
+      delayedPhaseQueries.clear();
+      updateDelayedReads();
       recoveryGeneration += 1;
       markPhaseEvidenceStale();
       for (const query of activePhaseQueries()) recoveryQueries.add(query);
@@ -703,6 +721,16 @@ export function useWorkspaceStream(
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     const unsubscribePhaseQueryCache = queryClient.getQueryCache().subscribe(event => {
+      if (event.type === "updated" && observedActivePhaseQueries.has(event.query)) {
+        watchPhaseRead(event.query);
+        // A polling refresh can fail without any corresponding stream event.
+        if (event.action.type === "error" && !phaseQueryBoundaries.has(event.query)) {
+          const boundary = capturePhaseQueryBoundaries([event.query]).get(event.query)!;
+          phaseQueryBoundaries.set(event.query, boundary);
+          schedulePhaseReconciliation();
+        }
+        return;
+      }
       if (!["observerAdded", "observerRemoved", "observerOptionsUpdated", "removed"].includes(event.type)) return;
       const next = new Set(activePhaseQueries());
       const added = [...next].filter(query => !observedActivePhaseQueries.has(query));
@@ -710,6 +738,7 @@ export function useWorkspaceStream(
       if (!changed) return;
       observedActivePhaseQueries = next;
       for (const [query, boundary] of capturePhaseQueryBoundaries(added)) {
+        watchPhaseRead(query);
         phaseQueryBoundaries.set(query, boundary);
         if (awaitingRecovery) recoveryQueries.add(query);
       }
@@ -991,12 +1020,10 @@ export function useWorkspaceStream(
     let instanceMismatchDelay = INSTANCE_MISMATCH_INITIAL_DELAY_MS;
     const foregroundWarning = createForegroundTimer(() => {
       if (stopped) return;
-      if (disconnected || awaitingRecovery && !transportCaughtUp()) setConnection(current => ({ ...current,
+      if (!transportCaughtUp()) setConnection(current => ({ ...current,
         status: current.lastSuccessfulSyncAt ? "stale" : "unavailable", prolongedDisconnect: true,
         retrying: false, announcement: "Live workspace updates are unavailable.",
-        refreshErrorResources: failedPhaseQueries.size ? [...new Set([...failedPhaseQueries].map(resourceName))] : undefined, diagnostics: { ...diagnostics } }));
-      else if (failedPhaseQueries.size) setConnection(current => ({ ...current,
-        refreshErrorResources: [...new Set([...failedPhaseQueries].map(resourceName))], diagnostics: { ...diagnostics } }));
+        diagnostics: { ...diagnostics } }));
     }, STALE_NOTICE_DELAY_MS);
     const clearConnectionTimers = () => foregroundWarning.clear();
     const beginRecovery = (cancelPending = false) => {
@@ -1031,6 +1058,14 @@ export function useWorkspaceStream(
       if (stopped) return;
       const nextSubscription = api.subscribeWorkspace(lastSeenId, {
         onEvent: apply,
+        onCursor: through => {
+          if (stopped || through <= cursor.current) return;
+          const finishingReplay = phaseCatchUpCursor !== undefined
+            && cursor.current < phaseCatchUpCursor && through >= phaseCatchUpCursor;
+          cursor.current = through;
+          persistWorkspaceCursor(through, instanceId.current ?? undefined);
+          if (finishingReplay) schedulePhaseReconciliation(true);
+        },
         onStatus: (status) => {
           const changedInstance = Boolean(
             instanceId.current && instanceId.current !== status.instanceId,
@@ -1087,6 +1122,7 @@ export function useWorkspaceStream(
       });
       subscription = nextSubscription;
     };
+    for (const query of observedActivePhaseQueries) watchPhaseRead(query);
     foregroundWarning.start();
     if (retryGeneration > 0) beginRecovery(true);
     connect(cursor.current);
@@ -1096,7 +1132,7 @@ export function useWorkspaceStream(
       subscription?.close();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       foregroundWarning.dispose();
-      for (const timer of phaseReadTimers) timer.dispose();
+      for (const timer of phaseReadTimers.values()) timer.dispose();
       phaseReadTimers.clear();
       if (replayReconcileTimer) clearTimeout(replayReconcileTimer);
       if (replayChatTimer) clearTimeout(replayChatTimer);

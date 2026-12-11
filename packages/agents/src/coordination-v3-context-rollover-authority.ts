@@ -286,14 +286,21 @@ export class CoordinationV3ContextRolloverAuthority {
   settingsTransitionReservationHeld(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
     if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
+      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id FROM activation_sources held
+        JOIN agent_activations a ON a.id=held.activation_id
+        WHERE a.id=? AND a.agent_id=? AND a.project_id=?
+          AND held.source_kind='settings_transition_reservation_wait'`)
+        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string}[];
+      if (!holds.length) return false;
+      const held = ['pending','retry_pending','attached','outcome_unknown'].includes(holds[0]!.state);
+      // An unchanged hold cannot release work. Only a changed fingerprint
+      // needs the historical proof, including ambiguous steering attempts.
+      if (!held || holds.every(hold => hold.source_id === input.fingerprint)) return held;
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND ${transitionUnsubmittedActivationSql('a')}`)
         .get(input.activationId,input.agentId,input.projectId);
-      if (!pending) return Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources held
-        JOIN agent_activations a ON a.id=held.activation_id WHERE a.id=? AND a.agent_id=? AND a.project_id=?
-          AND a.state IN ('pending','retry_pending','attached','outcome_unknown')
-          AND held.source_kind='settings_transition_reservation_wait'`).get(input.activationId,input.agentId,input.projectId));
+      if (!pending) return true;
       const removed=this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
         AND source_kind='settings_transition_reservation_wait' AND source_id<>?`).run(input.activationId,input.fingerprint);
       const stillHeld=Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?

@@ -40,6 +40,8 @@ export interface BranchFolderDto {
 }
 
 export interface WorkspacePreferencesDto {
+  /** Installation-wide, operator-set Codex MCP approvals. */
+  connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
   notificationScopes?: Record<string, "all" | "attention" | "muted">;
   /** Presentation-only, single-level Project groups in the navigation rail. */
@@ -692,6 +694,7 @@ export interface DecisionDto {
    * runtime bridge. Sensitive URLs and submitted fields are never persisted. */
   runtimeAction?: {
     kind: "mcp_elicitation";
+    approval?: boolean;
     mode: "url" | "form" | "openai/form";
     serverName: string;
   };
@@ -1153,11 +1156,14 @@ export interface ReadinessDto {
     workflowAuthorities:number;
     providerAuthorities: number;
     browserAuthorities: number;
+    /** Durable checkpoints without an exact live authority or observed termination. */
+    retainedBrowserCustody: number;
+    browserBrokerHold?: { failedAt: string; reason: string; recoveredAt?: string };
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */
     blockers: Array<{
-      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "project_cleanup" | "agent_cleanup";
+      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "browser_custody" | "browser_broker" | "project_cleanup" | "agent_cleanup";
       reason: string;
       id?: string;
       projectId?: string;
@@ -1177,6 +1183,7 @@ export interface ReadinessDto {
     processContainment: ReadinessCheckDto;
     /** Browser profile/upload residue awaiting durable cleanup. Diagnostic only. */
     browserResidueCleanup: ReadinessCheckDto;
+    retainedBrowserCustody: ReadinessCheckDto;
     runtimes: ReadinessCheckDto;
     communicationMigration: ReadinessCheckDto;
   };

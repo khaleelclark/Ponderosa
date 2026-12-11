@@ -518,6 +518,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     projectBrowserScope,
     projectBrowserSessions,
     restoreSharedBrowsers,
+    verifyRetainedBrowserCustody,
+    verifyBrowserBrokerLease,
   } = createBrowserAuthority({
     assets,
     dataDir: opts.dataDir,
@@ -823,7 +825,49 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   });
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
-  app.addHook("onReady", restoreSharedBrowsers);
+  let browserRecoveryIncomplete = false;
+  let brokerHold: { failedAt: string; reason: string; recoveredAt?: string } | undefined;
+  function holdBrowserBroker(reason: string): false {
+    if (!brokerHold || brokerHold.recoveredAt || brokerHold.reason !== reason) {
+      brokerHold = { failedAt: new Date().toISOString(), reason };
+      app.log.warn(brokerHold, "Browser broker admission paused");
+    }
+    return false;
+  }
+  function recoverBrowserBroker(): void {
+    if (!brokerHold || brokerHold.recoveredAt) return;
+    brokerHold = { ...brokerHold, recoveredAt: new Date().toISOString() };
+    app.log.info(brokerHold, "Browser broker admission recovered");
+  }
+  async function checkBrowserAdmission(requireCustody: boolean): Promise<boolean> {
+    if (browserRecoveryIncomplete) return holdBrowserBroker("Browser startup recovery is incomplete.");
+    try {
+      if (verifyBrowserBrokerLease && !await verifyBrowserBrokerLease())
+        return holdBrowserBroker("The current browser broker lease could not be verified.");
+      if (requireCustody && !await verifyRetainedBrowserCustody())
+        return holdBrowserBroker("Retained browser custody could not be verified.");
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "";
+      return holdBrowserBroker(detail === "Browser service did not respond. No replacement was opened."
+        ? "The browser broker verification timed out."
+        : detail === "Browser service has unresolved custody."
+          ? "The broker reports unresolved browser custody."
+          : "The browser broker verification failed.");
+    }
+    recoverBrowserBroker();
+    return true;
+  }
+  app.addHook("onReady", async () => {
+    try { await restoreSharedBrowsers(); }
+    catch (error) {
+      browserRecoveryIncomplete = true;
+      app.log.warn({ err: error }, "Retained browser startup recovery is incomplete.");
+    }
+    if (browserRecoveryIncomplete || projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
+      deploymentControl.setDraining(true);
+      await coordinationV3Scheduler.pauseLeasing();
+    }
+  });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ProjectDeletionInProgressError) {
       return reply.code(409).send({ error: error.message });
@@ -946,6 +990,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
+    checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
         const codex = engines.get("codex");
@@ -1010,6 +1055,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   deploymentControl = createDeploymentControl(app, {
     dataDir: opts.dataDir,
     startDrained: opts.startDrained,
+    browserBrokerHold: () => brokerHold,
+    browserRecoveryIncomplete: () => browserRecoveryIncomplete,
     workflowStatus:()=>{
       const scripts=branchScripts?.authorityStatus();
       if(!scripts)return undefined;
@@ -1238,6 +1285,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     isClosed: () => closed,
     setDeploymentDraining: deploymentControl.setDraining,
     deploymentDrainSnapshot,
+    verifyBrowserBrokerForResume: () => checkBrowserAdmission(true),
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,
@@ -1496,6 +1544,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     });
   };
   branchScripts=new BranchScriptService(branches,store,coordinationV3WorkerId,{...opts.branches,resources:branchResources,installations:branchInstallations,appendAudit:appendWorkspace,
+    canAdmit:()=>coordinationV3Scheduler.isLeasingRuns(),
     reconcileScheduleHolds: () => {
       try { reconcileScheduleHolds(); }
       catch (error) { app.log.error(freshFailureDiagnostic(error, "Schedule hold notices could not be refreshed")); }
@@ -1507,7 +1556,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let scheduleDiagnosticCursor: {createdAt:string;id:string}|undefined;
   const assistantCheckPolicies=new CapabilityPolicyStore(store.sqlite);
   branchSources=new BranchTriggerSourceService({store,triggers:branches.triggers,
-    sourceAvailable:()=>!closed&&!deploymentControl.isDraining(),
+    sourceAvailable:()=>!closed&&coordinationV3Scheduler.isLeasingRuns(),
     logDiagnosticFailure:()=>app.log.error({code:'branch_source_diagnostic_write_failed'},'Branch source diagnostic could not be persisted'),
     notify:()=>coordinationV3Scheduler.notify(),
     assistantSchedule:trigger=>{
@@ -1570,7 +1619,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       } else resolveOperationalNotification(key);
     },
   });
-  registerCapabilityRoutes(app,{store,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,policyChange:activeAccessRevocation.policyChange});
+  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,policyChange:activeAccessRevocation.policyChange});
   const outputApps=new OutputAgentApps(store,branches,workspace,application.createChat,application.packageEngine,async preferred=>{
     for(const [id,registration] of engines){
       if((preferred&&id!==preferred)||!providerEnabled(id))continue;
@@ -1589,6 +1638,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id)});
   registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
+    deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns(), brokerHold }),
     providerStatus:async id=>{const registration=engines.get(id);return registration?{...await runtimeStatus(id,registration),enabled:providerEnabled(id)}:{authentication:'error',intakeReady:false,availabilityDetail:'Provider is not configured'};},
 notify:()=>coordinationV3Scheduler.notify(),
   });

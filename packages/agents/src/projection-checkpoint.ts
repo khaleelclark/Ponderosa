@@ -15,7 +15,7 @@ const NON_CANONICAL_ROOTS = new Set([
   "workspaces", "working-copies", "browser-profiles", "browser-sessions", "diagnostics", "launcher-state",
   // Separate owners validate/recover these physical bytes and host identity;
   // none are inputs to the authored-history SQLite projectors.
-  "host-secrets", "draft-attachments", "runtime-attachments", "retained-browser-sessions",
+  "host-secrets", "draft-attachments", "runtime-attachments", "retained-browser-sessions", "retained-browser-terminations",
 ]);
 const NON_CANONICAL_FILES = new Set([
   CHECKPOINT_FILE, ".ponderosa-daemon.lock", "ponderosa.db", "ponderosa.db-shm", "ponderosa.db-wal",

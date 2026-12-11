@@ -87,13 +87,11 @@ export function HomeView({
     activeAgentQuery.requestState.isInitialLoading ||
     outcomeQuery.requestState.isInitialLoading;
   const homeInitialError = activeAgentQuery.requestState.isInitialError || outcomeQuery.requestState.isInitialError;
-  const homeRefreshError = activeAgentQuery.requestState.isRefreshError || outcomeQuery.requestState.isRefreshError;
   const homeRefreshing = activeAgentQuery.requestState.isRefreshing || outcomeQuery.requestState.isRefreshing;
 
   const homeReads=[workspaceRead("workspace","Active Agents",activeAgentQuery),workspaceRead("workspace","Recent Outcomes",outcomeQuery)];
   return (
     <HomeLayout context="Across your chats" loading={homeLoading} status={homeLoading ? "Loading Home summary" : homeInitialError ? "Home summary could not be fully loaded" :
-      homeRefreshError ? "Home refresh failed. Last loaded results are still available." :
       homeRefreshing ? "Refreshing Home summary" : "Home summary loaded"}>
       {homeInitialError&&<WorkspaceQueryError initial read={homeReads.find(read=>read.error)!}/>}
       <WorkspaceQueryErrors reportOnly reads={homeReads}/>
@@ -161,7 +159,6 @@ export function HomeView({
             title="Working Now"
             description="Active and waiting Agent work across the organization."
           >
-            <WorkspaceQueryError reportOnly={homeInitialError} read={workspaceRead("workspace","Active Agents",activeAgentQuery)}/>
             {working.length ? (
               <Box sx={homeItemsGridSx}>
                 {working.slice(0, 8).map(item => {
@@ -196,7 +193,6 @@ export function HomeView({
           </Section>
 
           <Section title="Recent Outcomes" description="Recently finished assigned work across chats.">
-            <WorkspaceQueryError reportOnly={homeInitialError} read={workspaceRead("workspace","Recent Outcomes",outcomeQuery)}/>
             {recentOutcomes.length ? (
               <Box sx={homeItemsGridSx}>
                 {recentOutcomes.map(item => (

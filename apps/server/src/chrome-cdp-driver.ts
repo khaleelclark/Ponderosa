@@ -12,6 +12,7 @@ import { redactBrowserText } from "./browser-security.js";
 import { connectPlaywrightMechanics, PlaywrightMechanicsError } from "./playwright-browser-mechanics.js";
 import type { BrowserProtocolConnection, BrowserProtocolReply } from "./approved-chrome-connection.js";
 import { recordHostedDisplayProcess, reserveHostedDisplay } from "./browser-session-residue.js";
+import { BrowserLaunchCgroup } from "./browser-launch-cgroup.js";
 import { CHILD_BROWSER_PROFILE_PATH, openBrowserProfileDescriptor } from "./browser-profile-launch.js";
 
 const VIEWPORT = { width: 1280, height: 720 } as const;
@@ -35,6 +36,10 @@ export function browserRuntimeCapabilities(env: NodeJS.ProcessEnv = process.env)
 }
 
 export interface BrowserDriverLaunchOptions {
+  /** Host-only process launcher assigned by the local supervisor. */
+  containment?: BrowserLaunchCgroup;
+  /** Binds a retained checkpoint before dispatch to its exact supervisor launch. */
+  retainedLaunchGeneration?: string;
   /** Exact custody negotiated with the independent broker. */
   owner?: import("@ponderosa/core").BrowserOwner;
   /** Cancels an in-flight launch before it can retain browser authority. */
@@ -121,6 +126,8 @@ export interface BrowserTerminationHandle {
    * own distinct authority. */
   readonly terminationAuthority?: object;
   readonly processIdentity?: RuntimeProcessIdentity;
+  /** Host-only proof that the sealed containment for this launch is empty after close. */
+  verifyContainedTermination?(): boolean;
   isAlive(): boolean;
   close(): Promise<void>;
 }
@@ -230,6 +237,7 @@ export async function spawnHostedDisplay(
   publish?: (display: HostedDisplay) => boolean,
   size: { width: number; height: number } = VIEWPORT,
   signal?: AbortSignal,
+  spawnOwned: (bin: string, args: string[], options: import("node:child_process").SpawnOptions) => ChildProcess = spawn,
 ): Promise<HostedDisplay> {
   for (let attempt = 0; attempt < 64; attempt += 1) {
     throwIfLaunchAborted(signal);
@@ -240,7 +248,7 @@ export async function spawnHostedDisplay(
       await fs.rm(reservationPath, { force: true });
       continue;
     }
-    const child = spawn(executable, [
+    const child = spawnOwned(executable, [
       `:${displayNumber}`,
       "-screen", "0", `${size.width}x${size.height}x24`,
       "-nolisten", "tcp", "-noreset",
@@ -667,10 +675,15 @@ export class ChromeCdpDriver implements BrowserDriver {
     readonly terminationAuthority: object,
     readonly processIdentity: RuntimeProcessIdentity | undefined,
     private readonly nativeProcessAuthority?: NativeProcessTreeAuthority,
+    private readonly containment?: BrowserLaunchCgroup,
   ) {}
 
   isAlive(): boolean {
     return (this.nativeProcessAuthority?.isAlive() ?? processGroupAlive(this.child)) || Boolean(this.display && processGroupAlive(this.display.child));
+  }
+
+  verifyContainedTermination(): boolean {
+    return this.containment?.verifyContainedTermination() === true;
   }
 
   static async create(
@@ -689,6 +702,8 @@ export class ChromeCdpDriver implements BrowserDriver {
     // Hosts without the packaged display service keep the existing isolated
     // headless browser available and advertise hostedHeaded=false. Hosted
     // deployments include Xvfb, so clients never need local browser software.
+    const containment = launch.containment;
+    const spawnOwned = containment ? containment.spawn.bind(containment) : spawn;
     const terminationAuthority = {};
     let display: HostedDisplay | undefined;
     let child: ChildProcess | undefined;
@@ -702,6 +717,7 @@ export class ChromeCdpDriver implements BrowserDriver {
           await fs.rm(display.reservationPath, { force: true }).catch((error) => failures.push(error));
         }
       }
+      await containment?.close();
       if (!launch.retainProfile) await removeBrowserProfile(profileDir).catch((error) => failures.push(error));
       if (failures.length) throw new AggregateError(failures, "host browser cleanup did not complete");
     };
@@ -715,11 +731,12 @@ export class ChromeCdpDriver implements BrowserDriver {
           processIdentity: runtimeProcessIdentity(spawned.child),
           isAlive: () => processGroupAlive(spawned.child),
           close: closeAll,
+          verifyContainedTermination: () => containment?.verifyContainedTermination() === true,
         };
         onSpawned(displayHandle);
         externallyOwned = true;
         return true;
-      }, VIEWPORT, launch.signal);
+      }, VIEWPORT, launch.signal, spawnOwned);
     }
     throwIfLaunchAborted(launch.signal);
     try {
@@ -756,7 +773,7 @@ export class ChromeCdpDriver implements BrowserDriver {
           child = contained.child;
           nativeProcessAuthority = contained.authority;
         } else {
-          child = spawn(executable, browserArgs, {
+          child = spawnOwned(executable, browserArgs, {
             stdio: ["ignore", "ignore", "pipe", "pipe", "pipe", ...(profile ? [profile.fd] : [])],
             env: browserEnv,
             detached: true,
@@ -782,6 +799,7 @@ export class ChromeCdpDriver implements BrowserDriver {
           processIdentity: runtimeProcessIdentity(child),
           isAlive: () => nativeProcessAuthority?.isAlive() ?? processGroupAlive(child!),
           close: closeAll,
+          verifyContainedTermination: () => containment?.verifyContainedTermination() === true,
         };
         onSpawned(browserHandle, { complete: true, coversReturnedDriver: true });
         externallyOwned = true;
@@ -797,7 +815,7 @@ export class ChromeCdpDriver implements BrowserDriver {
         child, display, connection, profileDir, Boolean(launch.retainProfile), onConsole, onPageEvent,
         capabilities.multiPage,
         capabilities.fileUpload,
-        terminationAuthority, processIdentity, nativeProcessAuthority,
+        terminationAuthority, processIdentity, nativeProcessAuthority, containment,
       );
       let removeAbortListener: (() => void) | undefined;
       const aborted = new Promise<never>((_resolve, reject) => {
@@ -1902,6 +1920,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       await terminateBrowserProcess(this.display.child);
       await fs.rm(this.display.reservationPath, { force: true });
     }
+    await this.containment?.close();
     if (!this.retainProfile) await removeBrowserProfile(this.profileDir);
   }
 }
@@ -1943,17 +1962,29 @@ export function findBrowserExecutable(
   return candidates.find((candidate) => (options.exists ?? existsSync)(candidate));
 }
 
-export function chromeBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable()): BrowserDriverFactory {
+export function chromeBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable(), containLaunches = false): BrowserDriverFactory {
   return async (sessionId, onConsole, onSpawned, onPageEvent, launch = {}) => {
     if (!executable) {
       throw new Error("host browser is unavailable; set PONDEROSA_BROWSER_EXECUTABLE to a Chromium/Chrome binary");
     }
     const profileDir = launch.profileDir ?? path.join(dataDir, "browser-sessions", sessionId);
-    if (launch.nativeManual) {
-      const { createNativeHostedBrowser } = await import("./native-hosted-browser.js");
-      return createNativeHostedBrowser(executable, profileDir, onConsole, onSpawned, onPageEvent, launch);
+    const containment = containLaunches ? new BrowserLaunchCgroup() : undefined;
+    let published = false;
+    const publish: Parameters<BrowserDriverFactory>[2] = onSpawned && ((...args) => {
+      published = true;
+      onSpawned(...args);
+    });
+    try {
+      const options = { ...launch, containment };
+      if (launch.nativeManual) {
+        const { createNativeHostedBrowser } = await import("./native-hosted-browser.js");
+        return await createNativeHostedBrowser(executable, profileDir, onConsole, publish, onPageEvent, options);
+      }
+      return await ChromeCdpDriver.create(executable, profileDir, onConsole, publish, onPageEvent, options);
+    } catch (error) {
+      if (!published) await containment?.close();
+      throw error;
     }
-    return ChromeCdpDriver.create(executable, profileDir, onConsole, onSpawned, onPageEvent, launch);
   };
 }
 

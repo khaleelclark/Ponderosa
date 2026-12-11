@@ -114,7 +114,7 @@ const predecessorVersions = [
   "0029_assistant_workspace.sql", "0030_agent_run_pauses.sql",
   "0031_branch_initial_checkpoints.sql", "0032_branch_unit_snapshots.sql",
   "0033_branch_checkpoint_invocations.sql", "0042_destination_retained_sources.sql", "0043_package_export_cache.sql", "0044_memory_scope_provisioning.sql", "0045_agent_import_submission_intents.sql", "0046_retained_coordination_cut_sources.sql", "0047_memory_exposure_receipts.sql",
-  "0048_lifecycle_run_lookup.sql", "0050_coordination_retry_and_deadlines.sql", "0051_chat_archives.sql", "0052_pending_checkpoint_audit.sql",
+  "0048_lifecycle_run_lookup.sql", "0050_coordination_retry_and_deadlines.sql", "0051_chat_archives.sql", "0052_pending_checkpoint_audit.sql", "0053_branch_checkpoint_capture_time.sql",
 ] as const;
 // Pine Production 0024 and ui096 0027 predate native task stops in the
 // launch baseline. Reconstruct their exact layouts only in memory.

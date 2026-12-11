@@ -151,6 +151,7 @@ export function registerWorkspacePreferenceRoutes(
 
   app.patch<{ Body: UpdateWorkspacePreferencesRequest }>("/api/workspace/preferences", async (request, reply) => {
     const patch = request.body ?? {};
+    if ("connectedToolApprovals" in patch) return reply.code(400).send({ error: "Use Tool permissions to update connected tool approvals" });
     if ("providerBillingModes" in patch) return reply.code(400).send({ error: "Provider authentication is configured through the native CLI" });
     if ('outputApps' in patch) return reply.code(400).send({error:'Use output-app designation settings to change output roles'});
     if (patch.notificationScopes !== undefined) return reply.code(400).send({ error: "use the resource notification settings endpoint" });
