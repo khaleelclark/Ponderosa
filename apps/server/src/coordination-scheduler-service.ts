@@ -336,7 +336,11 @@ export function createCoordinationScheduler(
   // Stop retires runtime authority, not the persistent Agent's accepted context.
   // Later independent input must pass the existing measurable-context recovery gate.
 
-return new CoordinationV3Scheduler(
+  const transitionChanges = store.sqlite.prepare("SELECT total_changes() AS changes").pluck();
+  let lastTransitionChanges: unknown;
+  let lastTransitionCursor: number | undefined;
+  let nextTransitionCheck = 0;
+  return new CoordinationV3Scheduler(
   coordinationV3,
   async (lease, prompt) => {
     const activationPayloads = lease.activations
@@ -783,7 +787,15 @@ return new CoordinationV3Scheduler(
     prepareRunAdmission: async excludedAgentIds => {
       const notices={app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,createOperationalNotification:context.createOperationalNotification,
         resolveOperationalNotification:context.resolveOperationalNotification};
-      reconcileSettingsTransitionReservations(notices);
+      // Parked reservations need a new proof after relevant writes. Also
+      // revisit host-side evidence periodically, since it can change outside SQLite.
+      if (performance.now() >= nextTransitionCheck || transitionChanges.get() !== lastTransitionChanges ||
+          workspace.cursor() !== lastTransitionCursor) {
+        reconcileSettingsTransitionReservations(notices);
+        lastTransitionChanges = transitionChanges.get();
+        lastTransitionCursor = workspace.cursor();
+        nextTransitionCheck = performance.now() + 5_000;
+      }
       const candidate=coordinationV3.peekNextRunnable({excludedAgentIds});
       const safe=await requestSettingsTransition({...notices,opts,engines,
         engineAuthStatuses:context.engineAuthStatuses,cachedModelOptions:context.cachedModelOptions,excludedAgentIds,candidate});

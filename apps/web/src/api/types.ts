@@ -23,6 +23,7 @@ export interface StreamHandlers {
 export interface WorkspaceStreamHandlers {
   onEvent(envelope: WorkspaceEventEnvelope): void;
   onStatus?(status: WorkspaceStreamStatusDto): void;
+  onCursor?(cursor: number): void;
   onOpen?(): void;
   onError?(error: unknown): void;
 }

@@ -185,7 +185,7 @@ export function useConversations(projectId: string | undefined, enabled = true) 
 export function useAgentHealth(projectId: string | undefined, enabled = true) {
   return useQuery({
     queryKey: queryKeys.agents.health(projectId),
-    queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", signal),
+    queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(projectId) && enabled,
     refetchInterval: (query) => {
       const agents = query.state.data?.agents ?? [];

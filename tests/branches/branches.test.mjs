@@ -55,7 +55,8 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
    SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
  db.exec(`ALTER TABLE branch_unit_snapshots DROP COLUMN captured_at;
   DROP INDEX branch_checkpoints_pending_audit;
-  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql')`);
+  DROP INDEX branch_paths_execution_state;
+  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql','0054_branch_path_execution_lookup.sql')`);
  f.reopen();
  const migrated=f.store.sqlite;
  const plan=migrated.prepare(`EXPLAIN QUERY PLAN SELECT c.*,e.branch_id,b.chat_id FROM branch_checkpoints c
@@ -63,6 +64,9 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
    WHERE c.audit_published=0 ORDER BY c.id LIMIT 100`).all().map(row=>row.detail).join('\n');
  assert.match(plan,/branch_checkpoints_pending_audit/);
  assert.doesNotMatch(plan,/TEMP B-TREE/);
+ const pathPlan=migrated.prepare("EXPLAIN QUERY PLAN SELECT id FROM branch_paths WHERE execution_id=? AND state='canceling'")
+   .all(executions[0].id).map(row=>row.detail).join('\n');
+ assert.match(pathPlan,/SEARCH .*branch_paths_execution_state/);
  const audit=[];
  const append=event=>audit.push(event);
  f.branches.advance();

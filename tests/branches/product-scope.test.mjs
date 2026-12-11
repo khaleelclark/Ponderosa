@@ -250,6 +250,42 @@ test('live workspace streams scope draft invalidations and preference payloads t
  }finally{for(const record of Object.values(streams))record.abort.abort();await Promise.all(Object.values(streams).map(record=>record.done));}
 }));
 
+test('workspace replay acknowledges a filtered tail without publishing foreign events', async t => withFixture(t, async f => {
+  const {products} = await setup(f);
+  const origin = await f.listen();
+  const abort = new AbortController();
+  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)]);
+  const url = origin + '/api/workspace/stream';
+  try {
+    const first = await fetch(url, {signal});
+    const reader = first.body.getReader();
+    const initial = Buffer.from((await reader.read()).value).toString();
+    const {cursor} = JSON.parse(initial.match(/data: (.+)\n/u)[1]);
+    await reader.cancel();
+    assert.ok(cursor > 0);
+    const {chat} = products.branches[0];
+    const draft = `/api/branches/engine/conversations/${chat.id}/draft`;
+    const initialDraft = f.ok(await f.api('GET', draft + '?ownerId=replay-browser'));
+    f.ok(await f.api('PUT', draft, {ownerId:'replay-browser', clientId:'replay-tab', text:'private', attachmentIds:[], expectedRevision:initialDraft.revision}));
+    const response = await fetch(url + '?lastEventId=' + cursor, {signal});
+    let trace = '';
+    const next = response.body.getReader();
+    try {
+      while (!trace.includes('event: workspace_cursor')) {
+        const chunk = await next.read();
+        assert.equal(chunk.done, false);
+        trace += Buffer.from(chunk.value).toString();
+      }
+      const status = JSON.parse(trace.match(/event: workspace_status\ndata: (.+)\n/u)[1]);
+      const through = JSON.parse(trace.match(/event: workspace_cursor\ndata: (.+)\n/u)[1]);
+      assert.ok(through.cursor > cursor);
+      assert.equal(through.cursor, status.cursor);
+      assert.equal(trace.includes(chat.id), false);
+      assert.doesNotMatch(trace, /event: message/u);
+    } finally { await next.cancel(); }
+  } finally { abort.abort(); }
+}));
+
 test('pending Branch Output roles stay private in snapshots, live events and replay until their plan completes',async t=>{
  let store;
  await withFixture(t,async f=>{

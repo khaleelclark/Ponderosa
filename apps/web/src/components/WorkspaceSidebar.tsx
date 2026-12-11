@@ -82,7 +82,7 @@ import {
   useWorkspaceSidebarNavigation,
   useWorkspaceSidebarResize,
 } from "./useWorkspaceSidebarState";
-import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
+import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import { SearchSnippet, routeForGlobalSearchSelection } from "./GlobalChatSearch";
 
 export function WorkspaceSidebar({
@@ -285,7 +285,7 @@ export function WorkspaceSidebar({
       !chatDirectoryQuery.requestState.hasResolved && !chatDirectoryQuery.requestState.isInitialError),
   );
   const activityQuery = useWorkspaceActivity(projectionConversationIds, preferences.chatFolders ?? [], showingChats && sidebarVisible && documentVisible);
-  const activityFresh = workspaceConnection.phaseEvidenceFresh && !activityQuery.isError && !activityQuery.isStale;
+  const activityFresh = !workspaceConnection.prolongedDisconnect;
   const emptyUnread: UnreadNotificationProjection = {
     importantCount: 0,
     ordinaryCount: 0,
@@ -361,7 +361,7 @@ export function WorkspaceSidebar({
   };
   const rail = (
     <ProjectRail
-      sections={{ active: showingSettings ? undefined : activeItem, agentsActivity, agentsActivityFresh: workspaceConnection.phaseEvidenceFresh && !activeWorkspaceAgentQuery.isError, onSelect: selectSidebar }}
+      sections={{ active: showingSettings ? undefined : activeItem, agentsActivity, agentsActivityFresh: !workspaceConnection.prolongedDisconnect, onSelect: selectSidebar }}
       drawer={drawer}
       route={route}
       profile={preferences.profile}
@@ -664,7 +664,7 @@ export function WorkspaceSidebar({
             starred={starred} nested={Boolean(agent.managerAgentId)} selected={route.kind === "agent" && route.agentId === agent.id}
             onOpen={() => onNavigate({ kind: "agent", projectId: agentProject.id, agentId: agent.id })} onStar={() => toggleStar("agent", agent.id)}
             onContextAction={anchor => openResourceMenu(anchor, { kind: "agent", projectId: agentProject.id, agentId: agent.id })}
-            status={<SidebarActivityBadge agent={{ title: agent.title, health }} fresh={phaseResourceFresh(workspaceConnection,'Agent Directory')} />} />
+            status={<SidebarActivityBadge agent={{ title: agent.title, health }} fresh={!workspaceConnection.prolongedDisconnect} />} />
         </Stack>
       );
     });

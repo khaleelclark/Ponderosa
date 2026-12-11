@@ -91,6 +91,7 @@ const schemaExtensions = [
   "0051_chat_archives.sql",
   "0052_pending_checkpoint_audit.sql",
   "0053_branch_checkpoint_capture_time.sql",
+  "0054_branch_path_execution_lookup.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

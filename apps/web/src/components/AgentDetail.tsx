@@ -112,6 +112,7 @@ export function AgentDetail({
   engineCapabilities,
   onRefreshCapabilities,
   projectedStatus,
+  statusLoading,
   projectedHealth,
   statusByAgentId,
   healthByAgentId,
@@ -948,6 +949,7 @@ export function AgentDetail({
         lineageLabel={lineageLabel}
         status={status}
         health={projectedHealth}
+        statusLoading={statusLoading}
         connectionStatus={agentConnectionStatus}
         phaseEvidenceFresh={phaseResourceFresh(workspaceConnection,'Agent Statuses')}
         startedAt={status === "running" ? runtimeActivity?.startedAt : undefined}

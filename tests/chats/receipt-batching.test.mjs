@@ -405,6 +405,11 @@ test('uncertain retry-pending hold survives database reopen without blocking ano
  assert.equal(v3.holdSettingsTransitionReservation(input),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation({...input,scopeKey:'agent:wrong'}),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation(input),true);
+ const prepare = t.mock.method(db,'prepare');
+ assert.equal(v3.settingsTransitionReservationHeld(input),true);
+ assert.equal(prepare.mock.calls.some(call=>String(call.arguments[0]).includes('WITH attempts AS')),false,
+   'an unchanged reservation never scans historical prompt injections');
+ prepare.mock.restore();
  assert.equal(v3.deliveryReceiptsForCommunication(project.id,held.id)[0].settingsTransitionHold,'review_required');
  const prior=db.prepare('SELECT run_id,activation_id,attached_at,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(held.activationId);
  store.close();store=new AgentStore(root);db=store.sqlite;v3=new CoordinationV3Store(db);

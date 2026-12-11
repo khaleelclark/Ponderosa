@@ -328,6 +328,7 @@ export function ProjectShell({
           onRefreshCapabilities: refreshCapabilities,
           projectedStatus: statusByAgentId.get(route.agentId),
           projectedHealth: healthByAgentId.get(route.agentId),
+          statusLoading: healthQuery.data === undefined,
           statusByAgentId: statusByAgentId,
           healthByAgentId: healthByAgentId,
           agents: agents,

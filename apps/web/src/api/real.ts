@@ -1402,6 +1402,13 @@ export const realApi = {
           cursor = Math.max(cursor ?? 0, envelope.id);
           handlers.onEvent(envelope);
         });
+        source.addEventListener("workspace_cursor", (event) => {
+          if (!isCurrent()) return;
+          const through = Number(event.lastEventId);
+          if (!Number.isSafeInteger(through) || through <= (cursor ?? 0)) return;
+          cursor = through;
+          handlers.onCursor?.(through);
+        });
         source.addEventListener("workspace_status", (event) => {
           if (!isCurrent()) return;
           const status = JSON.parse(event.data as string) as WorkspaceStreamStatusDto;
