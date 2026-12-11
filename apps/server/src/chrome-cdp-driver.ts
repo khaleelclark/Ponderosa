@@ -79,6 +79,7 @@ export interface BrowserPageInfo {
 }
 
 export interface ManagedBrowserPageInfo extends BrowserPageInfo {
+  windowId?: string;
   pageId: string;
   loading?: boolean;
   openerPageId?: string;
@@ -142,6 +143,12 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
   networkQuery?(query: BrowserNetworkQuery): Promise<BrowserNetworkResult>;
   stopNetworkObservation?(): Promise<void>;
+  setActionActor?(owner: import("@ponderosa/core").BrowserControlOwner | undefined): void;
+  localFallbackEligible?(): boolean;
+  localActionUncertain?(): boolean;
+  localMutationRevision?(): number;
+  markLocalActionUncertain?(): void;
+  localDisconnectReason?(): import("@ponderosa/core").LocalBrowserDisconnectReason | undefined;
   consoleQuery?(query: BrowserConsoleQuery): Promise<BrowserConsoleResult>;
   recordingStart?(pageId: string): Promise<BrowserRecordingStatus>;
   recordingStop?(id: string): Promise<BrowserRecordingData>;

@@ -2,6 +2,13 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/guarded-hosted-response.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, synthetic browser receipt fixtures"
+    },
+    {
       "path": "tests/browser/guarded-hosted-submit.test.mjs",
       "feature": "browser",
       "lane": "server",
@@ -244,6 +251,13 @@
       "testBodiesSha256": "9eb186a253aa13d24cc14c834f77b2d9d4a1c51aecc6d26bc86e26ffc8f891bc",
       "beforeSha256": "d3a7e0dbb677ce95f292b50f3417346ca7a5f205a06fe5b7c4e9e8bf151f1791",
       "afterSha256": "e80626e6382ad3ab0ae0ff5694fb1f95a4e1cb7b58ca7ffafecceb448b897091"
+    },
+    {
+      "path": "tests/browser/local-browser-engine-claim.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, synthetic Core and Branches browser scopes"
     },
     {
       "oldPath": "apps/server/test/local-browser-transport.test.mjs",

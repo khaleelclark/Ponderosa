@@ -7,7 +7,11 @@ export interface LocalBrowserCommand {
   connectionEpoch: number;
   args: Record<string, unknown>;
 }
+export type LocalBrowserDisconnectReason = "offline" | "stopped";
 export interface LocalBrowserConnectionDto {
+  instanceId?: string;
+  shareAllWindows?: boolean;
+  disconnectReason?: LocalBrowserDisconnectReason;
   id: string;
   projectId: string;
   url: string;

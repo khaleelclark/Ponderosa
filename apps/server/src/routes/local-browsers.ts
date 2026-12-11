@@ -15,6 +15,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
 }): void {
   const hub = context.localBrowserHub ?? new LocalBrowserHub();
   const origin = process.env.PONDEROSA_LOCAL_BROWSER_ORIGIN;
+  const wholeChromeOrigin = process.env.PONDEROSA_CHROME_SHARING_EXTENSION_ORIGIN;
+  if (wholeChromeOrigin && !/^chrome-extension:\/\/[a-p]{32}$/u.test(wholeChromeOrigin)) {
+    throw new Error("Chrome Sharing requires an exact extension origin.");
+  }
   const desktop = process.env.PONDEROSA_LOCAL_BROWSER_MACOS === "1";
   const singleTab = process.env.PONDEROSA_LOCAL_BROWSER_SINGLE_TAB === "1";
   const encodedKey = process.env.PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY;
@@ -43,11 +47,18 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
   };
   app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
     check(request.params.projectId);
-    return { enabled: Boolean((key || singleTab) && context.projectBrowserScope(request.params.projectId).owner?.kind === "chat"), ...(desktop && key ? { desktop: "macos" } : {}), ...(singleTab ? { singleTab: true } : {}) };
+    const chat = context.projectBrowserScope(request.params.projectId).owner?.kind === "chat";
+    return { enabled: Boolean((key || singleTab) && chat), ...(wholeChromeOrigin && chat ? { wholeChrome: true } : {}), ...(desktop && key ? { desktop: "macos" } : {}), ...(singleTab ? { singleTab: true } : {}) };
   }));
-  app.post<{ Params: { projectId: string }; Body: { tabUrl?: unknown } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { projectId: string }; Body: { tabUrl?: unknown; mode?: unknown } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
     check(request.params.projectId);
-    const scope = key || singleTab ? context.projectBrowserScope(request.params.projectId) : undefined;
+    const scope = context.projectBrowserScope(request.params.projectId);
+    if (request.body?.mode === "chrome") {
+      if (!wholeChromeOrigin || scope.owner?.kind !== "chat" || request.body?.tabUrl !== undefined) {
+        throw new BrowserSessionError("Chrome Sharing is unavailable for this Chat.", 409);
+      }
+      return hub.pairing(scope.agentId, undefined, undefined, true);
+    }
     if (scope?.owner?.kind === "chat" && request.body?.tabUrl !== undefined) {
       const raw = request.body.tabUrl;
       const url = typeof raw === "string" && raw.length <= 2048 ? URL.parse(raw) : null;
@@ -71,10 +82,20 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(scope.agentId, connectionId));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; networkObservation?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; networkObservation?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
     const body = request.body;
     if (body?.protocolVersion !== 5 || typeof body.paused !== "boolean") throw new BrowserSessionError("Use the isolated-profile Ponderosa browser extension.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
+    if (body.instanceId !== undefined) {
+      if (!wholeChromeOrigin || request.headers.origin !== wholeChromeOrigin ||
+          typeof body.instanceId !== "string" || body.singleTab || body.desktopChat !== undefined || body.proof !== undefined) {
+        throw new BrowserSessionError("Use the configured Chrome Sharing extension.", 403);
+      }
+      const grant = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused, instanceId: body.instanceId },
+        projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId),
+        undefined, false, body.submissionClick === true);
+      return { token: grant.token, connection: { id: grant.connection.id } };
+    }
     if (body.singleTab === true) {
       if (!singleTab || !/^chrome-extension:\/\/[a-p]{32}$/.test(request.headers.origin ?? "")) {
         throw new BrowserSessionError("Single-tab pairing must be approved in the extension.", 403);
@@ -100,10 +121,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     // The extension uses the opaque grant. The Chat-owned connection list serves metadata.
     return { token: issued.token, connection: { id: issued.connection.id } };
   }));
-  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown; shareAllWindows?: boolean } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
     if (typeof request.body?.paused !== "boolean" || typeof request.body.epoch !== "number") throw new BrowserSessionError("Invalid browser state.");
-    const owner = hub.state(request.params.id, token(request.headers), request.body.paused, request.body.epoch);
-    context.deleteProjectBrowserGrant(owner);
+    const owner = hub.state(request.params.id, token(request.headers), request.body.paused, request.body.epoch, request.body.shareAllWindows);
+    if (owner) context.deleteProjectBrowserGrant(owner);
     return { ok: true };
   }));
   app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, async () => {
@@ -118,7 +139,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     hub.result(request.params.id, token(request.headers), request.body.id, request.body.value, request.body.failed, request.body.reinspect === true);
     return { ok: true };
   }));
-  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, () => {
-    hub.detached(request.params.id, token(request.headers)); return { ok: true };
+  app.post<{ Params: { id: string }; Body: { reason?: "offline" | "stopped" } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, () => {
+    const reason = request.body?.reason;
+    if (reason !== undefined && reason !== "offline" && reason !== "stopped") throw new BrowserSessionError("Invalid Chrome disconnect reason.");
+    hub.detached(request.params.id, token(request.headers), reason);
+    return { ok: true };
   }));
 }

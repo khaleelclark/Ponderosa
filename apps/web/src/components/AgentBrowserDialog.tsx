@@ -1,4 +1,5 @@
 import { BrowserObservations } from "./browser/BrowserObservations";
+import { ProjectBrowserDialog } from "./ProjectBrowserDialog";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import {
   Alert,
@@ -25,6 +26,7 @@ import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 
 export function AgentBrowserDialog({
   projectId,
+  conversationId,
   agentId,
   runId,
   agentTitle,
@@ -32,6 +34,7 @@ export function AgentBrowserDialog({
   onClose,
 }: {
   projectId: string;
+  conversationId?: string;
   agentId: string;
   runId: string;
   agentTitle: string;
@@ -58,6 +61,11 @@ export function AgentBrowserDialog({
       ? String(browser.queryError)
       : undefined;
 
+  if (browser.missing || session?.status === "closed") {
+    return <ProjectBrowserDialog projectId={projectId} conversationId={conversationId}
+      agent={{ id: agentId, runId }} open embedded backLabel={backLabel}
+      workspaceControls={<PrimaryHeaderActionsOutlet />} onClose={onClose} />;
+  }
   return (
     <Box
       ref={browserSurface.root}
@@ -171,13 +179,14 @@ export function AgentBrowserDialog({
               onNew={() => browser.newPage.mutate()}
               onClose={(pageId) => browser.closePage.mutate(pageId)}
             />
-          {!operator && session?.status === "ready" ? <Button size="small" aria-pressed={browser.followAgent} onClick={() => browser.setFollowAgent(!browser.followAgent)}>{browser.followAgent ? "Following Agent" : "Follow Agent"}</Button> : null}
+          {!operator && session?.status === "ready" ? <Button size="small" aria-pressed={browser.followAgent} onClick={() => browser.setFollowAgent(!browser.followAgent)}>{browser.followAgent ? "Stop Following" : "Follow Agent"}</Button> : null}
           <BrowserViewport
             adapter={adapter}
             session={session}
             viewedPageId={browser.viewedPageId}
             active
             pollingEnabled={browserSurface.focused}
+            agentName={agentTitle}
             operatorControl={operator && !browser.inputError}
             sendInput={browser.sendInput}
             refreshFrame={browser.refreshFrame}

@@ -145,6 +145,7 @@ export type AgentEvent =
       attemptId?: string;
       /** Local submission tab, bound to the session above. */
       pageId?: string;
+      outcome?: "uncertain";
     }
   | {
       type: "browser_console";

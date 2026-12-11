@@ -30,6 +30,7 @@ export function BrowserViewport<Session extends BrowserSession>({
   viewedPageId,
   keyboardTarget,
   preferBinary = true,
+  agentName,
 }: {
   adapter: BrowserEndpointAdapter<Session>;
   session?: Session;
@@ -43,14 +44,17 @@ export function BrowserViewport<Session extends BrowserSession>({
   viewedPageId?: string;
   keyboardTarget?: Element | null;
   preferBinary?: boolean;
+  agentName?: string;
 }): JSX.Element {
   const [hasFrame, setHasFrame] = useState(false);
   const [frameError, setFrameError] = useState<string>();
-  const [metadata, setMetadata] = useState<BrowserFrameMetadata>();
+  const pageId = viewedPageId ?? session?.activePageId;
+  const frameScope = JSON.stringify([session?.id, session?.controlEpoch, pageId]);
+  const [frame, setFrame] = useState<{ scope: string; metadata: BrowserFrameMetadata }>();
+  const metadata = frame?.scope === frameScope ? frame.metadata : undefined;
   const container = useRef<HTMLDivElement>(null);
   const image = useRef<HTMLCanvasElement>(null);
   const [imageBounds, setImageBounds] = useState({ width: 0, height: 0, left: 0 });
-  const frameContext = useRef<BrowserFrameMetadata>();
   const frameAbort = useRef<AbortController>();
   const frameVisibility = useRef<() => void>();
   const pollingEnabledRef = useRef(pollingEnabled);
@@ -60,12 +64,14 @@ export function BrowserViewport<Session extends BrowserSession>({
   }, [pollingEnabled]);
   useEffect(() => {
     if (!metadata?.activity) return;
-    const timer = setTimeout(() => setMetadata(current => current ? { ...current, activity: undefined } : current), Math.max(0, metadata.activity.at + 2_500 - Date.now()));
+    const expires = metadata.activity.at + 2_500;
+    const timer = setTimeout(() => setFrame(current => current?.scope === frameScope &&
+      current.metadata.activity?.at === expires - 2_500
+      ? { ...current, metadata: { ...current.metadata, activity: undefined } } : current), Math.max(0, expires - Date.now()));
     return () => clearTimeout(timer);
-  }, [metadata?.activity?.at]);
+  }, [metadata?.activity?.at, frameScope]);
   const rawSendInput = sendInput;
-  sendInput = input => rawSendInput({ ...input, expectedPageId: frameContext.current?.pageId ?? viewedPageId, expectedViewport: frameContext.current?.viewport });
-  const pageId = viewedPageId ?? session?.activePageId;
+  sendInput = input => rawSendInput({ ...input, expectedPageId: metadata?.pageId ?? pageId, expectedViewport: metadata?.viewport });
   useEffect(() => {
     if (!active || !operatorControl || !pageId || !adapter.resizeViewport || !container.current || !session || session.location === "local") return;
     let cancelled = false;
@@ -146,8 +152,8 @@ export function BrowserViewport<Session extends BrowserSession>({
       } finally { decoded.close(); }
       shown = arrival;
       setHasFrame(true);
-      frameContext.current = nextMetadata;
-      setMetadata(current => JSON.stringify(current) === JSON.stringify(nextMetadata) ? current : nextMetadata);
+      setFrame(current => current?.scope === frameScope && JSON.stringify(current.metadata) === JSON.stringify(nextMetadata)
+        ? current : nextMetadata ? { scope: frameScope, metadata: nextMetadata } : undefined);
       setFrameError(current => current ? undefined : current);
     };
     const capture = async () => {
@@ -261,8 +267,9 @@ export function BrowserViewport<Session extends BrowserSession>({
       if (frameVisibility.current === updateVisibility) frameVisibility.current = undefined;
       refreshFrame.current = () => undefined;
       setHasFrame(false);
+      setFrame(undefined);
     };
-  }, [active, adapter, refreshFrame, session?.id, session?.status, pageId, preferBinary]);
+  }, [active, adapter, refreshFrame, session?.status, frameScope, pageId, preferBinary]);
 
   const viewport = session?.status === "opening"
     ? <Stack spacing={1} alignItems="center"><CircularProgress /><Typography color="grey.300">Starting browser…</Typography></Stack>
@@ -338,6 +345,9 @@ export function BrowserViewport<Session extends BrowserSession>({
           />
           {!hasFrame ? <Stack sx={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center" }}><CircularProgress size={24} /></Stack> : null}</>;
 
+  const activity = active && hasFrame && session?.controlOwner === "agent" && !session.localPaused && !session.privateSignIn &&
+    metadata?.activity && metadata.pageId === pageId && metadata.activity.pageId === pageId &&
+    Date.now() - metadata.activity.at < 2_500 ? metadata.activity : undefined;
   return <Stack spacing={1} sx={{ minHeight: 0, minWidth: 0, width: "100%", height: "100%" }}>
     <Box
       ref={container}
@@ -359,16 +369,21 @@ export function BrowserViewport<Session extends BrowserSession>({
       }}
     >
       {viewport}
-      {!operatorControl && metadata?.activity && metadata.pageId === pageId && Date.now() - metadata.activity.at < 2_500 ? <Box aria-label={metadata.activity.kind === "fill" ? "Agent Filling Field" : "Agent Click"}
+      {metadata && activity ? <Box
         sx={{ pointerEvents: "none", position: "absolute", zIndex: 1,
-          left: imageBounds.left + metadata.activity.x / metadata.viewport.width * imageBounds.width,
-          top: metadata.activity.y / metadata.viewport.height * imageBounds.height,
-          ...(metadata.activity.kind === "fill" ? {
-            width: (metadata.activity.width ?? 0) / metadata.viewport.width * imageBounds.width,
-            height: (metadata.activity.height ?? 0) / metadata.viewport.height * imageBounds.height,
-            border: "2px solid", borderColor: "info.main", bgcolor: "rgba(100,180,220,.12)", borderRadius: .5,
-          } : { color: "info.main", filter: "drop-shadow(0 1px 2px black)", transform: "translate(-5px,-5px)" }) }}>
-        {metadata.activity.kind === "click" ? <NearMeIcon sx={{ transform: "rotate(-90deg)", fontSize: 26 }} /> : null}
+          left: imageBounds.left + activity.x / metadata.viewport.width * imageBounds.width,
+          top: activity.y / metadata.viewport.height * imageBounds.height,
+        }}>
+        {activity.kind === "fill" && session?.location !== "local" ? <Box sx={{ position: "absolute",
+          width: (activity.width ?? 0) / metadata.viewport.width * imageBounds.width,
+          height: (activity.height ?? 0) / metadata.viewport.height * imageBounds.height,
+          border: "2px solid", borderColor: "info.main", bgcolor: "rgba(100,180,220,.12)", borderRadius: .5,
+        }} /> : null}
+        <Stack direction="row" alignItems="center" aria-label={`${agentName ?? "Agent"} ${activity.kind === "fill" ? "filling field" : "browser pointer"}`}
+          sx={{ position: "relative", transform: activity.x > metadata.viewport.width * .8 ? "translate(calc(-100% + 12px), -5px)" : "translate(-5px, -5px)", whiteSpace: "nowrap" }}>
+          <NearMeIcon sx={{ transform: "rotate(-90deg)", fontSize: 22, color: "info.main", filter: "drop-shadow(0 1px 2px black)" }} />
+          <Typography variant="caption" noWrap sx={{ px: .5, maxWidth: 140, borderRadius: .5, bgcolor: "info.dark", color: "info.contrastText" }}>{agentName ?? "Agent"}</Typography>
+        </Stack>
       </Box> : null}
       {operatorControl ? <Box component="textarea"
         ref={keyboard}
