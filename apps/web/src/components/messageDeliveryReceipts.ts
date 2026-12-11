@@ -1,4 +1,4 @@
-import type { ActiveMessageDeliveryReceiptsDto, CancelQueuedMessageResponse, QueuedConversationMessageDto, MessageDeliveryReceiptDto } from "@ponderosa/core";
+import type { AgentDetailDto, ActiveMessageDeliveryReceiptsDto, CancelQueuedMessageResponse, QueuedConversationMessageDto, MessageDeliveryReceiptDto } from "@ponderosa/core";
 import { replaceEqualDeep, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { queryKeys } from "../queryKeys";
 import { productApiPath } from "../api/productScope";
@@ -12,11 +12,12 @@ export interface ReceiptSource {
 }
 
 /** Queue presentation never removes delivered work or another legitimate recipient. */
-export function messageHiddenByQueue(source: ReceiptSource, queuedIds?: ReadonlySet<string>): boolean {
-  const receipts = source.deliveryReceipts;
+export function messageHiddenByQueue(source: ReceiptSource, queuedIds?: ReadonlySet<string>, agentId?: string): boolean {
+  const receipts = agentId ? source.deliveryReceipts?.filter(receipt => receipt.targetAgentId === agentId) : source.deliveryReceipts;
+  if (agentId && receipts?.some(receipt => receipt.queueDeliveryCancelled)) return true;
   if (receipts?.length && receipts.every(receipt => receipt.queueDeletionConfirmed)) return true;
   if (!(source.id && queuedIds?.has(source.id) || source.communicationEventId && queuedIds?.has(source.communicationEventId))) return false;
-  return !receipts?.length || receipts.every(receipt => receipt.queuedForNextRun);
+  return !receipts?.length || receipts.every(receipt => receipt.queuedForNextRun || receipt.queueDeliveryCancelled);
 }
 
 const receiptScope = (source: ReceiptSource) => JSON.stringify([
@@ -26,14 +27,32 @@ function newerReceipt(left: MessageDeliveryReceiptDto, right: MessageDeliveryRec
   const staleQueue = ["queued","retrying","cancelled"].includes(right.state) && !right.providerAcknowledged &&
     !right.executionId && !right.recoveryExecutionId && !right.injectionId;
   return left.updatedAt > right.updatedAt || left.updatedAt === right.updatedAt &&
-    left.activationId === right.activationId && left.attemptCount === right.attemptCount && left.queueDeletionConfirmed && staleQueue
+    left.activationId === right.activationId && left.attemptCount === right.attemptCount && (left.queueDeletionConfirmed || left.queueDeliveryCancelled) && staleQueue
     ? left : right;
 }
 
 /** Commit response evidence enters the existing exact receipt cache, never a hidden-ID list. */
-export function applyQueuedMessageCancellation(client: QueryClient, response: CancelQueuedMessageResponse): void {
-  if (!response.cancelled || !response.message) return;
+export function applyQueuedMessageCancellation(client: QueryClient, response: CancelQueuedMessageResponse, deliveryId?: string): void {
+  if (!response.message) return;
   const message = response.message;
+  if (deliveryId) {
+    const keys = [queryKeys.queuedMessages.conversation(message.conversationId)];
+    const agentId = message.agentId ?? message.deliveryReceipts.find(receipt => receipt.activationId === deliveryId)?.targetAgentId;
+    for (const key of agentId ? [...keys, queryKeys.queuedMessages.agent(agentId)] : keys) {
+      void client.cancelQueries({ queryKey: key, exact: true }, { revert: false });
+      client.setQueryData<QueuedConversationMessageDto[]>(key, rows => rows?.filter(row => row.deliveryId !== deliveryId));
+    }
+    if (agentId) {
+      for (const [key, data] of client.getQueriesData<AgentDetailDto>({ queryKey: queryKeys.agents.detailPrefix(agentId) })) {
+        if (!data?.messages.some(row => row.communicationEventId === message.communicationEventId)) continue;
+        void client.cancelQueries({ queryKey: key, exact: true }, { revert: false });
+        client.setQueryData<AgentDetailDto>(key, current => current && ({
+          ...current,
+          messages: projectMessageDeliveryReceipts(current.messages, [message], current.messages),
+        }));
+      }
+    }
+  }
   const prefix = queryKeys.conversations.activeDeliveryReceiptsPrefix(message.conversationId);
   for (const [key, data] of client.getQueriesData<ActiveMessageDeliveryReceiptsDto>({queryKey:prefix})) {
     if (key[4] !== undefined && key[4] !== productApiPath("/api/conversations")) continue;
@@ -63,14 +82,14 @@ export function projectMessageDeliveryReceipts<T extends ReceiptSource>(
     for (const receipt of saved?.deliveryReceipts ?? []) {
       const timeline = current.get(receipt.targetAgentId);
       if (timeline) current.set(receipt.targetAgentId, newerReceipt(timeline, receipt));
-      else if (receipt.queueDeletionConfirmed) current.set(receipt.targetAgentId,receipt);
+      else if (receipt.queueDeletionConfirmed || receipt.queueDeliveryCancelled) current.set(receipt.targetAgentId,receipt);
     }
     const latest = (deliveryReceipts ?? source.deliveryReceipts ?? []).map(receipt => {
       const timeline = current.get(receipt.targetAgentId);
       return timeline ? newerReceipt(timeline, receipt) : receipt;
     });
     for (const receipt of current.values()) {
-      if (receipt.queueDeletionConfirmed && !latest.some(value => value.targetAgentId === receipt.targetAgentId)) latest.push(receipt);
+      if ((receipt.queueDeletionConfirmed || receipt.queueDeliveryCancelled) && !latest.some(value => value.targetAgentId === receipt.targetAgentId)) latest.push(receipt);
     }
     return replaceEqualDeep(source, { ...source, deliveryReceipts: latest });
   });

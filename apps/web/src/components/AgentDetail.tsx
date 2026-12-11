@@ -466,15 +466,15 @@ export function AgentDetail({
   });
   const visibleQueuedMessages = useMemo(() => reconcileQueuedMessages(
     detail?.messages ?? [], queuedMessagesQuery.data ?? [],
-  ), [detail?.messages, queuedMessagesQuery.data]);
+  ).filter(message => message.targetAgentId === agentId), [agentId, detail?.messages, queuedMessagesQuery.data]);
   const visibleChatMessages = useMemo(() => {
     const queuedCommunicationIds = new Set(
       visibleQueuedMessages.map(message => message.messageId),
     );
     return (detail?.messages ?? []).filter(
-      message => !messageHiddenByQueue(message, queuedCommunicationIds),
+      message => !messageHiddenByQueue(message, queuedCommunicationIds, agentId),
     );
-  }, [detail?.messages, visibleQueuedMessages]);
+  }, [agentId, detail?.messages, visibleQueuedMessages]);
 
   const persistedModel = detail
     ? (detail.agent.model ?? inheritedRuntime.model)

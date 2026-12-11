@@ -1,3 +1,4 @@
+import { ApiRequestError } from "../api/types";
 import {useMutationNotification} from "./MutationNotifications";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { CancelQueuedMessageResponse } from "@ponderosa/core";
@@ -41,10 +42,18 @@ export function useQueuedMessageCommandMutation<Variables extends string | { del
           return dispatch(variables, request).then(response=>{
             if(command.command === "cancel" && activeOwner.current === owner &&
                 productApiPath("/api/conversations") === namespace) {
-              applyQueuedMessageCancellation(queryClient,response as CancelQueuedMessageResponse);
+              applyQueuedMessageCancellation(queryClient, response as CancelQueuedMessageResponse, command.deliveryId);
             }
             notify({key,message:"",dismiss:true});return response;
           },error=>{
+            if (command.command === "cancel" && error instanceof ApiRequestError && error.status === 409 &&
+                (error.body as CancelQueuedMessageResponse | undefined)?.status === "delivery_started") {
+              if (activeOwner.current === owner && productApiPath("/api/conversations") === namespace) {
+                applyQueuedMessageCancellation(queryClient, error.body as CancelQueuedMessageResponse, command.deliveryId);
+                notify({ key, incident, severity: "info", message: "Already started" });
+              }
+              return error.body as Response;
+            }
             notify({key,incident,severity:"error",message:"Queue Action Needs Review",description:"Review the queued message in its original Chat before retrying.",details:error instanceof Error?error.message:String(error)});throw error;
           });
         });

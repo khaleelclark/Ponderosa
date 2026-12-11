@@ -275,3 +275,58 @@ export async function queuedTrayLostAcknowledgementDeletionRegression():Promise<
   assert(writes===2&&readCapturedSubmissions(scope)[0]?.pending.idempotencyKey===id,'No replay, new operation identity or premature local removal');
  }finally{release?.();root.unmount();client.clear();globalThis.fetch=nativeFetch;host.remove();removeCapturedSubmission(id);setStandaloneProductScope(undefined);}
 }
+
+export async function queuedTrayAlreadyStartedRegression(): Promise<void> {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const nativeFetch = globalThis.fetch;
+  const row: QueuedConversationMessageDto = {
+    deliveryId: 'race-delivery', messageId: 'race-message', targetAgentId: 'race-agent',
+    conversationId: 'race-chat', position: 1, text: 'Already leasing',
+    createdAt: '2026-12-11T00:00:00Z', status: 'queued',
+  };
+  const next = { ...row, deliveryId: 'next-delivery', messageId: 'next-message', position: 2, text: 'Keep queued' };
+  let attempts = 0;
+  client.setQueryData(queryKeys.queuedMessages.agent(row.targetAgentId), [row, next]);
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input), window.location.href);
+    if (init?.method === 'POST' && url.pathname.endsWith('/cancel')) {
+      attempts++;
+      return new Response(JSON.stringify({
+        cancelled: false, replayed: false, status: 'delivery_started', error: 'Already started',
+        message: {
+          conversationId: row.conversationId, communicationEventId: row.messageId, agentId: row.targetAgentId,
+          deliveryReceipts: [{ targetAgentId: row.targetAgentId, activationId: row.deliveryId,
+            state: 'preparing', updatedAt: row.createdAt, attemptCount: 1 }],
+        },
+      }), { status: 409, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.pathname.endsWith('/queued-messages')) {
+      return Response.json(attempts ? [next] : [row, next]);
+    }
+    throw Error('Unexpected queue request');
+  };
+  function Surface() {
+    const queue = useQueuedConversationMessagesController(row.conversationId);
+    return <QueuedMessageTray messages={queue.query.data ?? []} busy={queue.cancel.isPending}
+      onDelete={message => queue.cancel.mutateAsync(message.deliveryId)} onEdit={() => {}} onSteer={() => {}}/>;
+  }
+  try {
+    root.render(<QueryClientProvider client={client}><MutationNotificationProvider><Surface/></MutationNotificationProvider></QueryClientProvider>);
+    const select = () => host.querySelector<HTMLButtonElement>('[aria-label="Delete Queued Message 1"]');
+    await until(() => Boolean(select()), 'The pending row renders');
+    select()!.click();
+    await until(() => document.body.textContent?.includes('Already started') === true, 'The race is explained without a retry');
+    await until(() => !host.querySelector('[data-delivery-id="race-delivery"]'), 'The started row leaves the queue');
+    assert(host.querySelector('[data-delivery-id="next-delivery"]'), 'The newer item stays queued');
+    assert(client.getQueryData<QueuedConversationMessageDto[]>(queryKeys.queuedMessages.agent(row.targetAgentId))?.[0]?.deliveryId === next.deliveryId,
+      'The Agent queue reconciles the same delivery');
+    assert(attempts === 1, 'An authoritative race result does not retry');
+  } finally {
+    root.unmount();
+    client.clear();
+    globalThis.fetch = nativeFetch;
+    host.remove();
+  }
+}
