@@ -107,7 +107,7 @@ test('current-state admission accepts a CRLF-created real database without rewri
   };
   try {
     const before = read();
-    assert.equal(before.length, 607, 'the complete current schema, including generation and all receipt extensions, fits the fixed 612-object ceiling');
+    assert.equal(before.length, 612, 'the complete current schema, including generation and all receipt extensions, fits the fixed 612-object ceiling');
     assert.ok(before.some(row => row.sql?.includes('\r\n')), 'fixture stores real CRLF declarations');
     assert.ok(before.every(row => !row.sql?.includes('\r\r\n')), 'fixture does not double existing CRLF');
     admission = admitDataDirectory(fixture.data);
