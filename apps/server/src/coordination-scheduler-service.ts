@@ -760,9 +760,16 @@ export function createCoordinationScheduler(
         lastTransitionCursor = workspace.cursor();
         nextTransitionCheck = performance.now() + 5_000;
       }
+      const atHostCapacity = () => context.resourceAdmission &&
+        coordinationV3.activeRunCount() >= context.resourceAdmission.capacity();
+      if (atHostCapacity()) {
+        await context.resourceAdmission?.observe();
+        if (atHostCapacity()) return null;
+      }
       if (!coordinationV3.peekNextRunnable()) return null;
 
       await context.resourceAdmission?.observe();
+      if (atHostCapacity()) return null;
       const intake = new Map(await Promise.all([...engines.entries()].map(async ([id, registration]) => {
         let timer: NodeJS.Timeout | undefined;
         try {
@@ -781,10 +788,10 @@ export function createCoordinationScheduler(
           if (timer) clearTimeout(timer);
         }
       })));
+      if (atHostCapacity() || ![...intake.values()].includes(true)) return null;
       const blocked = [...new Set([
         ...store.listAgentEngineAssignments()
           .filter((candidate) => intake.get(candidate.activeEngine) !== true)
-          .concat(context.resourceAdmission && coordinationV3.activeRunCount() >= context.resourceAdmission.capacity() ? store.listAgentEngineAssignments() : [])
           .map((candidate) => candidate.id),
         ...[...runtimeAuthorities].flatMap(([agentId, authority]) =>
           authority.opening || authority.closing || authority.oneShots.size > 0 ? [agentId] : []),

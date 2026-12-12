@@ -351,6 +351,7 @@ export class CoordinationV3Scheduler {
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
         if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
           workerId: this.options.workerId,

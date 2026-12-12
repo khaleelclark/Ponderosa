@@ -597,6 +597,24 @@ test('maintenance can make a candidate eligible before empty-pass selection', as
  f.pass();
 });
 
+test('negative preflight preserves maintenance without repeating the Run lease path', async t => {
+ const f=fixture(t);f.branches.advance();
+ let maintenancePasses=0;
+ const lease=f.coordination.leaseNextRun.bind(f.coordination);
+ f.coordination.leaseNextRun=()=>assert.fail('empty preflight repeated the lease path');
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async()=>assert.fail('unexpected dispatch'),{
+  workerId:'empty-pass',maintainRunAdmission:()=>{
+   maintenancePasses++;
+   f.coordination.maintainRunAdmission();
+  },blockedAgentIds:()=>[],prepareRunAdmission:async()=>null,
+ });
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(maintenancePasses,1);
+ f.coordination.leaseNextRun=lease;
+ assert.ok(f.coordination.peekNextRunnable(),'held work stays queued');
+ f.pass();
+});
+
 function savedResultFixture(t,{shared=false,split=false,receipt=true}={}){
  const f=fixture(t);
  f.branches.advance();
