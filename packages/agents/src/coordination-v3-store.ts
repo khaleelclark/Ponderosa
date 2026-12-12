@@ -1193,6 +1193,22 @@ export class CoordinationV3Store {
     return this.schedulerLeaseAuthority.peekNextRunnable(input);
   }
 
+  private repairRunAdmissionDecisions(now: string): void {
+    this.sqlite.transaction(() => {
+      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
+        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
+          .all(runId) as Array<{ id: string }>;
+        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
+      }
+    })();
+  }
+
+  /** Settle queued ownership and Decision repair before testing for a candidate. */
+  maintainRunAdmission(now = new Date().toISOString()): void {
+    this.repairRunAdmissionDecisions(now);
+    this.sqlite.transaction(() => this.activationLifecycle.settleUnauthorizedPendingActivations(now))();
+  }
+
   leaseNextRun(input: {
     workerId: string;
     now?: string;
@@ -1201,14 +1217,7 @@ export class CoordinationV3Store {
     excludedAgentIds?: readonly string[];
     expectedActivationId?: string | null;
   }): SchedulerLease | undefined {
-    this.sqlite.transaction(() => {
-      const now = input.now ?? new Date().toISOString();
-      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
-        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
-          .all(runId) as Array<{ id: string }>;
-        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
-      }
-    })();
+    this.repairRunAdmissionDecisions(input.now ?? new Date().toISOString());
     return this.schedulerLeaseAuthority.leaseNextRun(input);
   }
 
