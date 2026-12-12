@@ -1,7 +1,7 @@
 import type { ConversationDto } from "./dto/conversations.js";
 import type { AgentPortablePackageDto } from "./dto/agents.js";
 import type { TriggerBudgetPeriod, TriggerSourceConfig, TriggerSourceKind, TriggerScheduleConfig } from "./dto/branch-triggers.js";
-import type { DecisionDto, WorkspaceNotificationDto } from "./dto/workspace.js";
+import type { BrowserBrokerHoldDto, DecisionDto, WorkspaceNotificationDto } from "./dto/workspace.js";
 /** Branch definitions are desired structure. Runtime records never live in a package. */
 /** Local operational policy; never part of portable definitions or execution snapshots. */
 export interface BranchExecutionBudgetPolicy { limit: number; period: TriggerBudgetPeriod }
@@ -126,6 +126,7 @@ export interface BranchCheckpointInvocationDto {
   requiredWatermark?:number; savedSnapshotId?:number; savedContentHash?:string; lastSavedSnapshotId?:number;
 }
 export interface BranchExecutionDto {
+  deploymentPaused?: boolean;
   runtimeData?:{planId:string;sourceExecutionId:string;manifestSha256:string;held:true;currentAuthority:false};
   checkpointInvocation?:BranchCheckpointInvocationDto;
   id: string; branchId: string; versionId: string; bindingRevisionId: string;
@@ -213,7 +214,7 @@ export interface BranchStepEvidenceDto {
 export type BranchExecutionActionDto =
   | { kind: 'schedule_update'; occurrenceId: string; injectionId: string; eventCount: number; lastScheduledAt: string }
   | { kind: 'guidance_review'; attemptId: string; injectionId: string }
-  | { kind: 'decision'; decision: DecisionDto }
+  | { kind: 'decision'; decision: DecisionDto; stepExecutionIds?: string[] }
   | { kind: 'gate'; gate: BranchGateDto; step: BranchStepExecutionDto }
   | { kind: 'attempt'; attempt: BranchAttemptDto; step: BranchStepExecutionDto; current: boolean };
 export interface BranchExecutionActionsDto {
@@ -237,6 +238,8 @@ export interface BranchOperationalSummaryDto {
   revision: number;
   state: "queued" | "running" | "waiting_agent" | "waiting_human" | "retrying" | "provider_unavailable" | "provider_attention" | "needs_reconciliation" | "blocked" | "completed" | "failed" | "canceled" | "skipped" | "merged";
   label: string; observedAt: string;
+  deploymentPaused?: boolean;
+  browserBrokerHold?: BrowserBrokerHoldDto;
   counts: { completed:number; running:number; retrying:number; failed:number; waitingAgent:number; waitingHuman:number; needsReconciliation:number; mapItems:number; mapSettled:number };
   agentWaits: Array<{requestId:string;stepId:string;stepExecutionId:string;agentId:string;agentName:string;engineId?:string;state:"waiting_agent"|"agent_busy"|"agent_running"|"waiting_dependency"|"waiting_human"|"provider_retry"|"retry_pending"|"provider_unavailable"|"provider_attention"|"needs_reconciliation"|"context_blocked"|"context_recovering"|"context_uncertain";label:string;since:string;reason?:string;nextRetryAt?:string;contextRetryActivationId?:string;contextRetryKey?:string}>;
   additionalAgentWaits: number;

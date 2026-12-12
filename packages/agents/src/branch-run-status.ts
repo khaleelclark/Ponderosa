@@ -19,7 +19,7 @@ export const BRANCH_LIVE_REQUEST_LINEAGE_CTE=`WITH branch_live_sources AS MATERI
 
 /** Canonical Request attachment, including answer/Join continuations. The
  * alias is restricted to the two existing projection callers. */
-function branchStartedRequestRunsSql(requestAlias:'request'|'r'):string {
+export function branchStartedRequestRunsSql(requestAlias:'request'|'r'):string {
   return `SELECT scheduler.id FROM request_source_lineage source
     CROSS JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
     CROSS JOIN scheduler_runs scheduler ON scheduler.id=attached.run_id AND scheduler.agent_id=${requestAlias}.recipient_agent_id AND scheduler.project_id=${requestAlias}.project_id

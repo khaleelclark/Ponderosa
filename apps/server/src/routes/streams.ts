@@ -166,7 +166,8 @@ export function registerStreamRoutes(
       let replayEvents = snapshot
         ? []
         : workspace.readSince(replayFrom, MAX_SSE_REPLAY_EVENTS);
-      if (!sseReplayWithinBudget(replayEvents, performance.now() - replayStartedAt)) {
+      if ((!snapshot && (replayEvents.at(-1)?.id ?? replayFrom) !== highWaterMark) ||
+          !sseReplayWithinBudget(replayEvents, performance.now() - replayStartedAt)) {
         reset = true;
         snapshot = true;
         replayFrom = highWaterMark;
@@ -180,6 +181,7 @@ export function registerStreamRoutes(
         "x-accel-buffering": "no",
       });
       let cursor = replayFrom;
+      let filteredCursor: number | undefined;
       let replaying = true;
       const queued: WorkspaceEventEnvelope[] = [];
       let queuedBytes = 0;
@@ -219,13 +221,24 @@ export function registerStreamRoutes(
         request.log.warn({err:error}, "workspace stream projection failed; reconnect to replay");
         closeStream();
       };
+      // The browser must be able to finish replay even when its last events
+      // belong to another product. Send only the acknowledged position.
+      const flushFilteredCursor = (): boolean => {
+        if (filteredCursor === undefined) return true;
+        const through = filteredCursor;
+        filteredCursor = undefined;
+        if (writer.write("workspace_cursor", through, { cursor: through })) return true;
+        serverMetrics.sseBackpressure();
+        closeStream();
+        return false;
+      };
       const writeEvent = (event: WorkspaceEventEnvelope, replayed = false) => {
         try {
         if (event.id <= cursor) return;
-        if (encodedBytes(event) > MAX_SSE_EVENT_BYTES) {
-          // Advance explicitly through canonical reconciliation, never loop
-          // over an event that cannot fit on this bounded transport.
+        if (event.id > cursor + 1 || encodedBytes(event) > MAX_SSE_EVENT_BYTES) {
+          // Reconcile from a snapshot if a frame is missing or cannot fit.
           cursor = event.id;
+          filteredCursor = undefined;
           if (!writer.write("workspace_status", event.id, {
             instanceId: workspace.instanceId(), cursor, reset: true, snapshot: true,
           } satisfies import("@ponderosa/core").WorkspaceStreamStatusDto)) {
@@ -235,7 +248,12 @@ export function registerStreamRoutes(
           return;
         }
         const product=requestProduct(request);
-        if(!workspaceEventInProduct(store,workspace,event.event,product)){cursor=event.id;return;}
+        if (!workspaceEventInProduct(store, workspace, event.event, product)) {
+          filteredCursor = event.id;
+          cursor = event.id;
+          return;
+        }
+        if (!flushFilteredCursor()) return;
         const scoped=event.event.type==='preferences_updated'?{...event,event:{...event.event,preferences:productPreferences(store,event.event.preferences,product)}}:event;
         const accepted = writer.write(
           "message",
@@ -277,8 +295,9 @@ export function registerStreamRoutes(
         if (streamClosed) break;
         writeEvent(event);
       }
-      if (streamClosed) return;
+      if (streamClosed || !flushFilteredCursor()) return;
       heartbeat = setInterval(() => {
+        if (!flushFilteredCursor()) return;
         if (!writer.write("heartbeat", undefined, { ts: new Date().toISOString() })) {
           serverMetrics.sseBackpressure();
           closeStream();

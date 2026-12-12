@@ -30,6 +30,7 @@ export interface AgentDetailProps {
     agentId?: string;
   }): Promise<unknown> | unknown;
   projectedStatus?: AgentStatus;
+  statusLoading?: boolean;
   projectedHealth?: AgentHealthDto;
   statusByAgentId: ReadonlyMap<string, AgentStatus>;
   healthByAgentId: ReadonlyMap<string, AgentHealthDto>;

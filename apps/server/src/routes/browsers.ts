@@ -8,6 +8,7 @@ import type {
   BrowserOperatorRecordingResult,
   CreateBrowserProfileRequest,
   BrowserControlRequest,
+  ChromeBrowserGrantMode,
   BrowserOperatorInputRequest,
   ProjectBrowserControlRequest,
   ProjectBrowserNavigateRequest,
@@ -29,7 +30,7 @@ import { createHostedDesktopAccess } from "../hosted-desktop-access.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { SAVED_BROWSER_SCOPE_ID } from "@ponderosa/core";
 
-export type ProjectBrowserGrant = { agentId: string; runId: string };
+export type ProjectBrowserGrant = { agentId: string; runId: string; browser?: ChromeBrowserGrantMode };
 
 interface ActiveProjectBrowserController {
   grant: ProjectBrowserGrant;
@@ -504,6 +505,13 @@ export function registerBrowserRoutes(
         return reply.code(400).send({ error: "owner and expectedControlEpoch are required" });
       }
       try {
+        const browser = request.body.browser;
+        if (browser !== undefined && (
+          (browser !== "chrome" && browser !== "chrome_with_pine_fallback")
+          || request.body.owner !== "agent"
+          || projectId === SAVED_BROWSER_SCOPE_ID
+          || projectBrowserSessions.get(projectBrowserScope(projectId).agentId)?.location !== "local"
+        )) return reply.code(400).send({ error: "Select a supported mode when granting this Chat's Chrome browser to an Agent." });
         const previousGrant = getProjectBrowserGrant(projectId);
         const controllerProjectId = projectId === SAVED_BROWSER_SCOPE_ID ? request.body.controllerProjectId : projectId;
         if (request.body.owner === "agent" && (!controllerProjectId || !chatExists(controllerProjectId) || projectDeletionInProgress(controllerProjectId))) return reply.code(404).send({ error: "Select an agent from an available chat." });
@@ -524,7 +532,7 @@ export function registerBrowserRoutes(
         if (request.body.nextRun === true || (automatic && !automaticController)) {
           const agentId = request.body.owner === "agent" ? request.body.agentId : undefined;
           if (request.body.owner === "agent" && (!agentId || !agentExists(controllerProjectId!, agentId) || agentDeletionInProgress(agentId))) return reply.code(404).send({ error: "Agent is not available in this chat." });
-          return projectBrowserDto(projectId, projectBrowserSessions.authorizeNextRun(projectBrowserScope(projectId), agentId, request.body.expectedControlEpoch));
+          return projectBrowserDto(projectId, projectBrowserSessions.authorizeNextRun(projectBrowserScope(projectId), agentId, request.body.expectedControlEpoch, browser));
         }
         if (request.body.owner === "operator") {
           const current = projectBrowserSessions.get(projectBrowserScope(projectId).agentId);
@@ -548,10 +556,13 @@ export function registerBrowserRoutes(
         if (!controller) {
           return reply.code(409).send({ error: "agent control requires an active Run in this Project" });
         }
-        setProjectBrowserGrant(projectId, controller.grant);
+        const previousMode = previousGrant?.runId === controller.grant.runId ? previousGrant.browser : undefined;
+        const modeDuringHandoff = previousMode ?? (browser !== undefined ? "chrome" : undefined);
+        const grant = modeDuringHandoff ? { ...controller.grant, browser: modeDuringHandoff } : controller.grant;
+        setProjectBrowserGrant(projectId, grant);
         try {
           const session = await projectBrowserSessions.setControl(
-            projectBrowserScope(projectId, controller.grant),
+            projectBrowserScope(projectId, grant),
             "agent",
             request.body.expectedControlEpoch,
           );
@@ -559,10 +570,14 @@ export function registerBrowserRoutes(
           if (privateScope) {
             await browserSessions.closeRun(privateScope, "project_browser_granted");
           }
+          if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);
+          if (browser !== undefined && browser !== modeDuringHandoff) setProjectBrowserGrant(projectId, { ...grant, browser });
           return projectBrowserDto(projectId, session);
         } catch (error) {
-          if (previousGrant) setProjectBrowserGrant(projectId, previousGrant);
-          else deleteProjectBrowserGrant(projectId);
+          if (getProjectBrowserGrant(projectId) === grant) {
+            if (previousGrant) setProjectBrowserGrant(projectId, previousGrant);
+            else deleteProjectBrowserGrant(projectId);
+          }
           throw error;
         }
       } catch (error) {

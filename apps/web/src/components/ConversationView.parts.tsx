@@ -306,24 +306,17 @@ function ConversationHeader({
   const browserAction = <Tooltip title="Open Browser">
     <span><IconButton aria-label="Open Browser" disabled={actionsDisabled} onClick={() => onAction("browser")}><LanguageIcon /></IconButton></span>
   </Tooltip>;
-  const renderCollapsedMenu = (openUsage:(anchor:HTMLElement)=>void,fullTrigger?:ReactNode)=><Stack direction="row" spacing={0.5} sx={{alignItems:"center",flexWrap:"nowrap"}}>
-    {fullTrigger}
-    {fullTrigger && !auditOnly ? browserAction : null}
-    {!auditOnly || !fullTrigger ? <ChatOverflowMenu
-      label={menuLabel} transcriptMarkdown={transcriptMarkdown}
-      transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
-      actions={[
-        ...(auditOnly ? [] : chatActions),
-        ...(!fullTrigger ? [
-          {label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage},
-          ...(!auditOnly ? [{label:"Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}] : []),
-        ] : []),
-      ]}
-    /> : null}
-  </Stack>;
+  const renderCompactMenu = (openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
+    label={menuLabel} transcriptMarkdown={transcriptMarkdown}
+    transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
+    actions={[
+      ...(!auditOnly ? [{label:"Open Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}, ...chatActions] : []),
+      ...(openUsage ? [{label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage}] : []),
+    ]}
+  />;
   return (
     <TabbedWorkspaceFrame
-      collapsedActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCollapsedMenu}/>}
+      compactActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCompactMenu} fallback={renderCompactMenu()}/>}
       icon={<ChatBubbleOutlineIcon />}
       title={title}
       titleControl={titleControl}

@@ -55,7 +55,8 @@ test('checkpoint audit scans only unpublished rows after upgrading through 0052 
    SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
  db.exec(`ALTER TABLE branch_unit_snapshots DROP COLUMN captured_at;
   DROP INDEX branch_checkpoints_pending_audit;
-  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql')`);
+  DROP INDEX branch_paths_execution_state;
+  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql','0054_branch_path_execution_lookup.sql')`);
  f.reopen();
  const migrated=f.store.sqlite;
  assert.deepEqual(migrated.prepare("SELECT name FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql') ORDER BY name").all().map(row=>row.name),
@@ -66,6 +67,9 @@ test('checkpoint audit scans only unpublished rows after upgrading through 0052 
    WHERE c.audit_published=0 ORDER BY c.id LIMIT 100`).all().map(row=>row.detail).join('\n');
  assert.match(plan,/branch_checkpoints_pending_audit/);
  assert.doesNotMatch(plan,/TEMP B-TREE/);
+ const pathPlan=migrated.prepare("EXPLAIN QUERY PLAN SELECT id FROM branch_paths WHERE execution_id=? AND state='canceling'")
+   .all(executions[0].id).map(row=>row.detail).join('\n');
+ assert.match(pathPlan,/SEARCH .*branch_paths_execution_state/);
  const audit=[];
  const append=event=>audit.push(event);
  f.branches.publishAudit(append);
@@ -678,4 +682,52 @@ test('review of uncertain guidance can settle a pending workflow cancellation wi
  const actions=f.branches.currentActions(job.id),review=actions.items.find(item=>item.kind==='guidance_review');assert.ok(review);
  f.branches.intervene(job.id,{commandKey:'review-cancel',expectedRevision:actions.revision,action:'resolve_guidance',attemptId:review.attemptId,injectionId:review.injectionId,externalEffectsReconciled:true,updateApplied:true,reason:'Reviewed original effects'});
  assert.equal(f.branches.execution(job.id).state,'canceled');assert.equal(f.store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(lease.injectionId).state,'outcome_unknown');
+});
+
+test('terminal Agent result is sealed once during drain and its Script successor waits through restart', async t => {
+ const f=fixture(t),execution=f.branches.accept(f.branch.id,'drained-agent-result','input');
+ f.branches.advance();
+ await f.branches.unitSaver.drain();
+ complete(f,execution.id,'sealed while drained');
+ const {BranchScriptService}=await import('../../apps/server/dist/branch-script-service.js');
+ let service=new BranchScriptService(f.branches,f.store,'drained');
+ for(let i=0;i<3;i++)await service.tick(false);
+ await f.branches.unitSaver.drain();
+ const sealed=f.branches.detail(execution.id).sealedResults;
+ assert.equal(sealed.length,1);
+ assert.equal(sealed[0].result.output,'sealed while drained');
+ assert.deepEqual(f.branches.detail(execution.id).steps.map(step=>step.state),['completed']);
+ await service.stop();
+ f.reopen();
+ service=new BranchScriptService(f.branches,f.store,'drained');
+ for(let i=0;i<3;i++)await service.tick(false);
+ assert.deepEqual(f.branches.detail(execution.id).sealedResults,sealed);
+ assert.equal(f.branches.detail(execution.id).steps.length,1);
+ try {
+  await until(async()=>{await service.tick(true);return f.branches.execution(execution.id).state==='completed'},'Script successor after resume');
+ } finally {await service.stop()}
+ assert.equal(f.branches.execution(execution.id).output,'done\n');
+ assert.equal(f.branches.detail(execution.id).steps.filter(step=>step.stepId==='script').length,1);
+ assert.equal(f.branches.detail(execution.id).attempts.filter(attempt=>attempt.stepExecutionId!==sealed[0].stepExecutionId).length,1);
+});
+
+test('a terminal failure is recorded during drain before any retry is scheduled',async t=>{
+ const f=fixture(t);
+ const branch=f.branches.deploy({...f.deployment,branchId:f.branch.id,expectedVersionId:f.branch.versionId,idempotencyKey:'retry-version',
+  definition:{...f.deployment.definition,policy:{maxConcurrentExecutions:2,failure:{action:'retry',delayMs:1000,maxAttempts:2}}}});
+ const execution=f.branches.accept(branch.id,'deferred-failure','input');
+ f.branches.advance();await f.branches.unitSaver.drain();
+ const requestId=f.branches.detail(execution.id).attempts[0].requestId;
+ f.coordination.updateRequest({requestId,updateId:'failed-during-drain',kind:'failed',actor:{kind:'agent',id:f.agent.id},payload:{text:'Controlled failure'}});
+ f.branches.advance(undefined,false);
+ f.branches.advance(undefined,false);
+ await f.branches.unitSaver.drain();
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed']);
+ f.reopen();
+ f.branches.advance(undefined,false);
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed']);
+ f.branches.advance();
+ f.branches.advance();
+ assert.deepEqual(f.branches.detail(execution.id).attempts.map(a=>a.state),['failed','prepared']);
+ await f.branches.unitSaver.drain();
 });

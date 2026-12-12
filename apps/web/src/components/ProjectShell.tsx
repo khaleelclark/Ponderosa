@@ -328,6 +328,7 @@ export function ProjectShell({
           onRefreshCapabilities: refreshCapabilities,
           projectedStatus: statusByAgentId.get(route.agentId),
           projectedHealth: healthByAgentId.get(route.agentId),
+          statusLoading: healthQuery.data === undefined,
           statusByAgentId: statusByAgentId,
           healthByAgentId: healthByAgentId,
           agents: agents,
@@ -371,6 +372,7 @@ export function ProjectShell({
   const browserAgent = route.agentId ? agents.find(agent => agent.id === route.agentId) : undefined;
   main = route.agentId && route.runId ? (
     <RecoverableLazyRoute key={"agent-browser:" + (`${route.agentId}:${route.runId}`)} load={loadAgentBrowserDialog} componentProps={{projectId: projectId,
+conversationId: route.conversationId ?? browserAgent?.conversationId,
 agentId: route.agentId,
 runId: route.runId,
 agentTitle: browserAgent?.title ?? "Agent",

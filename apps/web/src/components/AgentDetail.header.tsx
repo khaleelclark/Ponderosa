@@ -31,6 +31,7 @@ import {
   type AgentHeaderChat,
 } from "./HeaderRelationshipLinks";
 import { TabbedWorkspaceFrame } from "./WorkspaceFrame";
+import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 import { useAgentRunClock } from "./useAgentRunClock";
 import type { WorkspaceConnectionStatus } from "../hooks/useWorkspaceStream";
 import { SemanticStatus, semanticStatusColorToken } from "./SemanticStatus";
@@ -55,6 +56,7 @@ export const AGENT_DETAIL_TABS: Array<{
 function AgentRunState({
   status,
   health,
+  statusLoading,
   connectionStatus,
   phaseEvidenceFresh,
   startedAt,
@@ -67,6 +69,7 @@ function AgentRunState({
   visibleMobileLabel?: boolean;
   contact?: boolean;
   health?: AgentHealthDto;
+  statusLoading?: boolean;
   connectionStatus: WorkspaceConnectionStatus;
   phaseEvidenceFresh: boolean;
   startedAt?: string;
@@ -112,6 +115,7 @@ function AgentRunState({
   const faded = (connectionStatus === "stale" || connectionStatus === "unavailable")
     && !["error", "failed", "needs_attention", "needs_decision", "blocked"].includes(presentation.status);
   const accessibleDetail = `${presentation.accessibleLabel}${elapsed ? `; ${elapsed}` : ""}; ${connectionState.toLocaleLowerCase()}. ${details}`;
+  if (!paused && statusLoading) return <Typography component="span" variant="caption" role="status">Loading status…</Typography>;
   if (contact) return <Tooltip title={accessibleDetail}><Box component="span" role="status" tabIndex={0} aria-label={accessibleDetail} sx={{display:'flex',alignItems:'center',justifyContent:'center',gap:.75,minWidth:0,minHeight:24,color:'text.secondary',opacity:faded?.65:1}}>
     <Typography component="span" variant="caption" noWrap>{presentation.label}</Typography>
     <Box component="span" aria-hidden="true" sx={{width:7,height:7,flex:'0 0 7px',borderRadius:'50%',bgcolor:theme=>semanticStatusColorToken(presentation.status,theme.palette.mode)}}/>
@@ -151,6 +155,7 @@ interface AgentDetailHeaderProps {
   lineageLabel: string;
   status: AgentStatus;
   health?: AgentHealthDto;
+  statusLoading?: boolean;
   connectionStatus: WorkspaceConnectionStatus;
   phaseEvidenceFresh: boolean;
   startedAt?: string;
@@ -183,6 +188,7 @@ export function AgentDetailHeader({
   lineageAgentId,
   lineageLabel,
   health,
+  statusLoading,
   status,
   connectionStatus,
   phaseEvidenceFresh,
@@ -210,9 +216,73 @@ export function AgentDetailHeader({
   const notify=useMutationNotification();
   // Pause/Resume and Stop live only in the composer's Run Controls menu.
   if(standalone)return <><Stack direction="row" spacing={1} sx={{alignItems:'center',px:1,minWidth:0,flexWrap:'wrap',...(conversationChrome?.statusHost&&tab==='chat'?{height:0,minHeight:0,overflow:'hidden'}:{})}}>
-    {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
+    {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
     {tab!=='chat'&&<Button color="inherit" variant="text" onClick={()=>onTabChange('chat')}>Back To Chat</Button>}
-  </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
+  </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
+  const renderMenu = (compact: boolean, openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
+    label="Agent Chat Actions"
+    transcriptMarkdown={transcriptMarkdown}
+    transcriptFileName={transcriptFileName(transcriptTitle)}
+    showExports={false}
+    actions={[
+      ...(compact ? chats.map(chat => ({ label: `Open Chat ${chat.title}`, onSelect: () => onOpenChat(chat.id) })) : []),
+      ...(compact && lineageAgent ? [{ label: `Open Agent ${lineageAgent.title}`, onSelect: () => onOpenAgent(lineageAgent.id) }] : []),
+      ...(openUsage ? [{ label: "Provider Usage", onSelect: openUsage }] : []),
+      {
+        label: "Technical Details",
+        icon: <DataObjectOutlinedIcon fontSize="small" />,
+        onSelect: onOpenTechnical,
+      },
+      {
+        label: "Rename",
+        icon: <DriveFileRenameOutlineIcon fontSize="small" />,
+        onSelect: onRename,
+      },
+      {
+        label: "Create Agent",
+        icon: <PersonAddAlt1Icon fontSize="small" />,
+        onSelect: onCreateAgent,
+      },
+      ...(onDuplicate
+        ? [
+            {
+              label: "Duplicate…",
+              icon: <ContentCopyOutlinedIcon fontSize="small" />,
+              onSelect: onDuplicate,
+            },
+          ]
+        : []),
+      {
+        label: "Export Agent Package…",
+        icon: <DownloadOutlinedIcon fontSize="small" />,
+        onSelect: onExportPackage,
+      },
+      {
+        label: "Copy Chat Transcript",
+        icon: <ContentCopyOutlinedIcon fontSize="small" />,
+        onSelect: () => void copyText(transcriptMarkdown)
+          .then(() => notify({ key: "copy-transcript", message: "Copied" }))
+          .catch(error => notify({ key: "copy-transcript", message: error instanceof Error ? error.message : "Chat transcript could not be copied.", severity: "error" })),
+      },
+      {
+        label: "Download Chat Transcript",
+        icon: <DownloadOutlinedIcon fontSize="small" />,
+        onSelect: () => downloadMarkdownTranscript(transcriptMarkdown, transcriptFileName(transcriptTitle)),
+      },
+      {
+        label: "Delegated Under",
+        icon: <AccountTreeOutlinedIcon fontSize="small" />,
+        onSelect: onChangeReportingLine,
+      },
+      {
+        label: "Delete",
+        icon: <DeleteOutlineIcon fontSize="small" />,
+        destructive: true,
+        onSelect: onDelete,
+      },
+    ].filter(action => !auditOnly || ["Technical Details", "Provider Usage"].includes(action.label) ||
+      action.label.startsWith("Open Chat ") || action.label.startsWith("Open Agent "))}
+  />;
   return (
     <TabbedWorkspaceFrame
       icon={<SmartToyOutlinedIcon />}
@@ -263,82 +333,15 @@ export function AgentDetailHeader({
           paused={paused}
           accessRestricted={accessRestricted}
           health={health}
+          statusLoading={statusLoading}
           connectionStatus={connectionStatus}
           phaseEvidenceFresh={phaseEvidenceFresh}
           startedAt={startedAt}
           agentNameForId={agentNameForId}
         />
       </Stack>}
-      actions={
-        <Stack
-          direction="row"
-          spacing={1}
-          useFlexGap
-          flexWrap="wrap"
-          sx={{ alignItems: "center" }}
-        >
-          <ChatOverflowMenu
-            label="Agent Chat Actions"
-            transcriptMarkdown={transcriptMarkdown}
-            transcriptFileName={transcriptFileName(transcriptTitle)}
-            showExports={false}
-            actions={[
-              {
-                label: "Technical Details",
-                icon: <DataObjectOutlinedIcon fontSize="small" />,
-                onSelect: onOpenTechnical,
-              },
-              {
-                label: "Rename",
-                icon: <DriveFileRenameOutlineIcon fontSize="small" />,
-                onSelect: onRename,
-              },
-              {
-                label: "Create Agent",
-                icon: <PersonAddAlt1Icon fontSize="small" />,
-                onSelect: onCreateAgent,
-              },
-              ...(onDuplicate
-                ? [
-                    {
-                      label: "Duplicate…",
-                      icon: <ContentCopyOutlinedIcon fontSize="small" />,
-                      onSelect: onDuplicate,
-                    },
-                  ]
-                : []),
-              {
-                label: "Export Agent Package…",
-                icon: <DownloadOutlinedIcon fontSize="small" />,
-                onSelect: onExportPackage,
-              },
-              {
-                label: "Copy Chat Transcript",
-                icon: <ContentCopyOutlinedIcon fontSize="small" />,
-                onSelect: () => void copyText(transcriptMarkdown)
-                  .then(() => notify({ key: "copy-transcript", message: "Copied" }))
-                  .catch(error => notify({ key: "copy-transcript", message: error instanceof Error ? error.message : "Chat transcript could not be copied.", severity: "error" })),
-              },
-              {
-                label: "Download Chat Transcript",
-                icon: <DownloadOutlinedIcon fontSize="small" />,
-                onSelect: () => downloadMarkdownTranscript(transcriptMarkdown, transcriptFileName(transcriptTitle)),
-              },
-              {
-                label: "Delegated Under",
-                icon: <AccountTreeOutlinedIcon fontSize="small" />,
-                onSelect: onChangeReportingLine,
-              },
-              {
-                label: "Delete",
-                icon: <DeleteOutlineIcon fontSize="small" />,
-                destructive: true,
-                onSelect: onDelete,
-              },
-            ].filter(action=>!auditOnly||["Technical Details","Copy chat transcript","Download chat transcript"].includes(action.label))}
-          />
-        </Stack>
-      }
+      actions={renderMenu(false)}
+      compactActions={<PrimaryHeaderActionsOutlet renderTrigger={openUsage => renderMenu(true, openUsage)} fallback={renderMenu(true)} />}
       tabs={{
         activeLabel: tab === "technical" ? "Technical Details" : undefined,
         label: "Agent Details",

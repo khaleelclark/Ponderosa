@@ -224,3 +224,315 @@ test('operator observation reports driver unavailability rather than silently op
  await assert.rejects(manager.operatorRecordingStart(scope,context,'page'),e=>e.statusCode===409&&/unavailable/.test(e.message));
  assert.equal(opens,1);
 });
+
+test('Chrome fallback uses the exact Run and saved profile, preserves the last step and does not replay', async t => {
+  const { default: Fastify } = await import('../../apps/server/node_modules/fastify/fastify.js');
+  const { registerAgentRuntimeToolRoutes } = await import('../../apps/server/dist/routes/agent-runtime-tools.js');
+  const { BrowserProfileAuthority } = await import('../../apps/server/dist/browser-profile-authority.js');
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-pine-fallback-'));
+  const chat = { id: randomUUID(), projectId: randomUUID() };
+  const chatKey = chatBrowserOwnerId(chat.id);
+  const agent = { id: randomUUID(), projectId: chat.projectId, conversationId: chat.id };
+  const profileWriter = new BrowserProfileAuthority(root);
+  const profile = profileWriter.createProfile(chatKey, 'Synthetic Pine profile', chat.projectId);
+  profileWriter.promoteSavedBrowser(chatKey, profile.id);
+  profileWriter.setSavedBrowserAccess(chat.projectId, agent.id, true);
+  profileWriter.close();
+  const profiles = new BrowserProfileAuthority(root);
+  assert.equal(profiles.savedBrowser().profileId, profile.id);
+  assert.equal(profiles.hasSavedBrowserAccess(chat.projectId, agent.id), true);
+  t.after(async () => { profiles.close(); await rm(root, { recursive: true, force: true }); });
+
+  for (const mode of ['offline', 'stopped', 'silent', 'uncertain', 'scheduled', 'sign-in', 'operator-chrome', 'operator-fallback', 'next-fallback']) {
+    const app = Fastify();
+    const run = { runId: randomUUID(), conversationId: chat.id, messageCapability: 'fixture-capability' };
+    const grant = { agentId: agent.id, runId: run.runId };
+    if (mode === 'operator-chrome') grant.browser = 'chrome';
+    if (mode === 'operator-fallback') grant.browser = 'chrome_with_pine_fallback';
+    const grants = new Map(['scheduled', 'next-fallback'].includes(mode) ? [] : [[chatKey, grant]]);
+    let chrome = mode === 'scheduled' ? undefined : { id: randomUUID(), status: 'ready', location: 'local', activePageId: '7', controlEpoch: 2, pages: [] };
+    if (mode === 'next-fallback') chrome.nextRunAgentId = agent.id;
+    let pine;
+    const pineKey = 'project-browser:saved-browser';
+    const calls = [];
+    const manager = {
+      get: id => id === chatKey ? chrome : pine,
+      nextRunBrowser: (_scope, id, runId, conversationId) =>
+        mode === 'next-fallback' && id === agent.id && runId === run.runId && conversationId === chat.id
+          ? 'chrome_with_pine_fallback' : undefined,
+      claimNextRun: async scope => {
+        if (mode !== 'next-fallback' || scope.agentId !== chatKey || !chrome.nextRunAgentId) return false;
+        delete chrome.nextRunAgentId;
+        return true;
+      },
+      open: async scope => {
+        if (scope.agentId === chatKey) return chrome;
+        assert.equal(profiles.description(scope).profileId, profile.id);
+        calls.push('open-pine');
+        return pine ??= { id: randomUUID(), status: 'ready', location: 'hosted', profileId: profile.id,
+          privateSignIn: mode === 'sign-in', controlOwner: 'operator', controlEpoch: 1, pages: [], activePageId: 'pine-tab' };
+      },
+      setControl: async (scope, owner) => { assert.equal(scope.agentId, pineKey); pine.controlOwner = owner; return pine; },
+      inspect: async scope => { calls.push(`inspect:${scope.agentId}`); return 'synthetic observation'; },
+      act: async scope => { calls.push(`act:${scope.agentId}`); return scope.agentId === chatKey ? chrome : pine; },
+    };
+    const capability = { agentId: agent.id, conversationId: chat.id,
+      availableToolNames: ['open','act','inspect'].map(op => 'ponderosa_browser_' + op) };
+    const scope = (owner, current) => owner === 'saved-browser' ? {
+      projectId: owner, agentId: pineKey, runId: 'project:saved-browser', owner: { kind: 'saved', version: 1 },
+      actorRunId: current?.runId,
+    } : {
+      projectId: chat.projectId, agentId: chatKey, runId: 'chat-scope', owner: { kind: 'chat', conversationId: chat.id, version: 1 },
+      actorRunId: current?.runId,
+    };
+    registerAgentRuntimeToolRoutes(app, {
+      assets: { pendingGeneratedArtifactImports: () => [] },
+      store: { getAgent: id => id === agent.id ? agent : undefined, getConversation: id => id === chat.id ? chat : undefined },
+      agentMessageCapabilities: new Map([['fixture-capability', capability]]), activeRuns: new Map([[agent.id, run]]),
+      capabilityOwnsAuthoritativeRun: (provided, active) => provided === capability && active === run,
+      browserSessions: { get: () => undefined }, projectBrowserSessions: manager, browserProfiles: profiles,
+      projectBrowserGrants: grants, deletingProjectIds: new Set(), deletingAgentIds: new Set(), deletingConversationIds: new Set(),
+      projectBrowserScope: scope,
+    });
+    const invoke = (payload, token = 'fixture-capability') => app.inject({ path: '/api/agent-browser', method: 'POST',
+      headers: { authorization: 'Bearer ' + token }, payload });
+    try {
+      assert.equal((await invoke({ operation: 'open', browser: 'pine' }, 'foreign')).statusCode, 401);
+      if (mode === 'operator-chrome') {
+        assert.equal((await invoke({ operation: 'open', browser: 'pine' })).json().code, 'browser_selection_conflict');
+      }
+      const browser = mode === 'scheduled' ? 'pine' : ['operator-fallback', 'next-fallback'].includes(mode) ? undefined : 'chrome_with_pine_fallback';
+      const opened = await invoke({ operation: 'open', browser });
+      assert.equal(opened.statusCode, 200, opened.body);
+      if (mode === 'next-fallback') assert.equal(grants.get(chatKey).browser, 'chrome_with_pine_fallback');
+      if (mode === 'scheduled') {
+        assert.equal(opened.json().session.profileId, profile.id);
+        assert.equal(grants.get('saved-browser').runId, run.runId);
+        assert.ok(calls.includes('open-pine'));
+        continue;
+      }
+      if (mode === 'offline') {
+        assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button',
+          attempt_id: 'earlier-step', consequence: 'submission' })).statusCode, 200);
+      }
+      assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button',
+        attempt_id: 'known-step', consequence: 'submission' })).statusCode, 200);
+      chrome = { ...chrome, status: 'failed', localDisconnectReason: mode === 'stopped' ? 'stopped' : 'offline',
+        localFallbackEligible: ['offline', 'sign-in', 'operator-chrome', 'operator-fallback', 'next-fallback'].includes(mode), localActionUncertain: mode === 'uncertain' };
+      const result = await invoke({ operation: 'act', action: 'click', selector: 'button', attempt_id: 'never-replay' });
+      assert.equal(result.statusCode, 409, result.body);
+      assert.ok(!calls.includes(`act:${pineKey}`));
+      if (['offline', 'operator-fallback', 'next-fallback'].includes(mode)) {
+        assert.deepEqual(result.json().lastConfirmed, { operation: 'act', pageId: '7', attemptId: 'known-step' });
+        assert.equal(grants.get('saved-browser').runId, run.runId);
+        assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button' })).statusCode, 409);
+        assert.equal((await invoke({ operation: 'inspect' })).statusCode, 200);
+        assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button', attempt_id: 'known-step' })).statusCode, 409);
+        if (mode === 'offline') {
+          assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button',
+            attempt_id: 'earlier-step', consequence: 'submission' })).statusCode, 409);
+        }
+        assert.equal((await invoke({ operation: 'act', action: 'click', selector: 'button' })).statusCode, 200);
+        assert.equal(calls.filter(call => call === `act:${pineKey}`).length, 1);
+      } else {
+        assert.equal(grants.has('saved-browser'), false);
+        if (mode !== 'sign-in') assert.ok(!calls.includes('open-pine'));
+      }
+    } finally { await app.close(); }
+  }
+});
+
+test('operator Chrome mode follows only the exact current or next Run grant', async t => {
+  const { default: Fastify } = await import('../../apps/server/node_modules/fastify/fastify.js');
+  const { registerBrowserRoutes } = await import('../../apps/server/dist/routes/browsers.js');
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-chrome-mode-'));
+  const app = Fastify(), grants = new Map();
+  const conversationId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+  const ownerId = chatBrowserOwnerId(conversationId);
+  const scope = { projectId: randomUUID(), agentId: ownerId, conversationId, runId: 'chat-scope',
+    owner: { kind: 'chat', conversationId, version: 1 } };
+  let controller;
+  const driver = {
+    isAlive: () => true, close: async () => {}, cancelPendingFileChooser: async () => {},
+    pages: async () => ({ activePageId: '', pages: [] }),
+    pageInfo: async () => ({ url: 'about:blank', title: '' }),
+  };
+  const manager = new BrowserSessionManager(root, async () => driver, () => {});
+  t.after(async () => {
+    await app.close();
+    await manager.closeAll('fixture_shutdown');
+    await rm(root, { recursive: true, force: true });
+  });
+  registerBrowserRoutes(app, {
+    browserProfiles: { savedBrowser: () => undefined },
+    projectBrowserSessions: manager, browserSessions: manager, liveSseClosures: new Set(),
+    projectExists: id => id === ownerId, agentExists: (id, agent) => id === ownerId && agent === agentId,
+    projectDeletionInProgress: () => false, agentDeletionInProgress: () => false,
+    projectBrowserScope: id => {
+      if (id === 'saved-browser') return { agentId: 'saved-browser' };
+      assert.equal(id, ownerId);
+      return scope;
+    },
+    projectBrowserDto: (_id, session) => session,
+    getProjectBrowserGrant: id => grants.get(id),
+    setProjectBrowserGrant: (id, grant) => grants.set(id, grant),
+    deleteProjectBrowserGrant: id => grants.delete(id),
+    activeProjectBrowserController: () => controller,
+  });
+  const open = await manager.open(scope, undefined, 'operator', async () => driver);
+  const control = (epoch, browser) => app.inject({ method: 'PUT', url: `/api/projects/${ownerId}/browser/control`,
+    payload: { owner: 'agent', expectedControlEpoch: epoch, agentId, currentOrNext: true, browser } });
+  assert.equal((await control(open.controlEpoch, 'pine')).statusCode, 400);
+  const queued = await control(open.controlEpoch, 'chrome_with_pine_fallback');
+  assert.equal(queued.statusCode, 200, queued.body);
+  assert.equal(queued.json().nextRunAgentId, agentId);
+  assert.equal(manager.nextRunBrowser(scope, agentId, runId, conversationId), undefined, 'unbound mode is not a Run grant');
+  manager.bindNextRun(scope, agentId, runId, conversationId);
+  assert.equal(manager.nextRunBrowser(scope, agentId, runId, conversationId), 'chrome_with_pine_fallback');
+  assert.equal(manager.nextRunBrowser(scope, agentId, randomUUID(), conversationId), undefined);
+  assert.equal(manager.nextRunBrowser(scope, agentId, runId, randomUUID()), undefined);
+  manager.expireNextRun(scope, agentId, runId);
+  assert.equal(manager.nextRunBrowser(scope), undefined);
+  controller = { grant: { agentId, runId }, privateScope: () => undefined };
+  const active = await control(queued.json().controlEpoch, 'chrome');
+  assert.equal(active.statusCode, 200, active.body);
+  assert.deepEqual(grants.get(ownerId), { agentId, runId, browser: 'chrome' });
+  assert.equal((await control(queued.json().controlEpoch, 'chrome_with_pine_fallback')).statusCode, 409);
+  assert.deepEqual(grants.get(ownerId), { agentId, runId, browser: 'chrome' });
+});
+
+test('Chrome effects are never repeated when acknowledgement or a post-dispatch read fails', { timeout: 20000 }, async t => {
+  const { default: Fastify } = await import('../../apps/server/node_modules/fastify/fastify.js');
+  const { LocalBrowserHub } = await import('../../apps/server/dist/local-browser-hub.js');
+  const { registerAgentRuntimeToolRoutes } = await import('../../apps/server/dist/routes/agent-runtime-tools.js');
+
+  for (const failure of ['ack', 'info', 'fence', 'stop', 'inspect', 'frame', 'preflight', 'trailing-move', 'malformed-marker']) await t.test(failure, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'pbr-reconcile-'));
+    const app = Fastify(), hub = new LocalBrowserHub();
+    const chat = { id: randomUUID(), projectId: randomUUID() };
+    const agent = { id: randomUUID(), projectId: chat.projectId, conversationId: chat.id };
+    const run = { runId: randomUUID(), conversationId: chat.id, messageCapability: 'fixture' };
+    const ownerId = chatBrowserOwnerId(chat.id);
+    const scope = { projectId: chat.projectId, agentId: ownerId, runId: 'chat-scope', conversationId: chat.id,
+      owner: { kind: 'chat', conversationId: chat.id, version: 1 } };
+    const grant = { agentId: agent.id, runId: run.runId, browser: 'chrome_with_pine_fallback' };
+    const grants = new Map([[ownerId, grant]]);
+    const transport = hub.claim(hub.pairing(ownerId, true).code, {
+      instanceId: randomUUID(), url: 'about:blank', title: 'Chrome', paused: true,
+    });
+    const { id } = transport.connection, token = transport.token;
+    hub.state(id, token, false, 1, true);
+    const audit = [];
+    let effects = 0, pineChecks = 0;
+    const manager = new BrowserSessionManager(root, async () => { throw new Error('Unexpected Pine launch'); }, (_scope, event) => audit.push(event));
+    t.after(async () => {
+      const connection = hub.list(ownerId).find(connection => connection.id === id);
+      if (connection?.connected && connection.shareAllWindows) hub.detached(id, token, 'stopped');
+      await app.close();
+      await manager.closeAll('fixture_shutdown');
+      await rm(root, { recursive: true, force: true });
+    });
+    const capability = { agentId: agent.id, conversationId: chat.id, availableToolNames: ['open', 'act', 'inspect'].map(name => 'ponderosa_browser_' + name) };
+    registerAgentRuntimeToolRoutes(app, {
+      assets: { pendingGeneratedArtifactImports: () => [] },
+      store: { getAgent: () => agent, getConversation: () => chat },
+      agentMessageCapabilities: new Map([['fixture', capability]]), activeRuns: new Map([[agent.id, run]]),
+      capabilityOwnsAuthoritativeRun: (provided, active) => provided === capability && active === run,
+      browserSessions: manager, projectBrowserSessions: manager,
+      browserProfiles: { hasSavedBrowserAccess: () => { pineChecks++; return false; } },
+      projectBrowserGrants: grants, deletingProjectIds: new Set(), deletingAgentIds: new Set(), deletingConversationIds: new Set(),
+      projectBrowserScope: id => id === ownerId ? scope : { agentId: 'saved-browser' },
+    });
+    const invoke = payload => app.inject({ method: 'POST', path: '/api/agent-browser', headers: { authorization: 'Bearer fixture' }, payload });
+    let windowId = '9';
+    const command = async action => {
+      const pending = await hub.poll(id, token);
+      assert.equal(pending?.action, action);
+      if (['click', 'inspect', 'info', 'capture'].includes(action)) {
+        assert.equal(pending.args.pageId, '7');
+        assert.equal(pending.args.windowId, windowId);
+      }
+      return pending.id;
+    };
+    const send = async (action, value, failed = false) => hub.result(id, token, await command(action), value, failed);
+    const page = { pageId: '7', windowId: '9', url: 'https://fixture.invalid', title: 'Synthetic' };
+    const pages = { activePageId: '7', pages: [page] };
+    const info = { ...page, width: 1280, height: 720 };
+    const opening = manager.open(scope, undefined, 'agent', hub.factory(ownerId, id));
+    await send('pages', pages);
+    await opening;
+    const open = invoke({ operation: 'open' });
+    await send('inspect', 'Synthetic');
+    await send('info', info);
+    assert.equal((await open).statusCode, 200);
+
+    const attempt = { operation: 'act', action: 'click', selector: 'button', attempt_id: 'applied-once', consequence: 'submission' };
+    let act = invoke(attempt);
+    let clickId = await command('click');
+    const moved = { targetMovedBeforeDispatch: true };
+    if (failure === 'preflight') {
+      hub.result(id, token, clickId, moved, true);
+      const refused = await act;
+      assert.equal(refused.statusCode, 409);
+      assert.equal(refused.json().code, 'chrome_target_moved');
+      assert.equal(manager.get(ownerId).localActionUncertain, false);
+      assert.equal(audit.some(event => event.attemptId === attempt.attempt_id), false);
+      windowId = '10';
+      const refresh = manager.refreshLocalPages(scope);
+      await send('pages', { activePageId: '7', pages: [{ ...page, windowId }] });
+      const refreshed = await refresh;
+      assert.equal(refreshed.activePageId, '7');
+      assert.equal(refreshed.pages[0].windowId, '10');
+      act = invoke(attempt);
+      clickId = await command('click');
+    }
+    effects++;
+    if (failure === 'malformed-marker') hub.result(id, token, clickId, { ...moved, extra: true }, true);
+    else if (failure !== 'ack') hub.result(id, token, clickId, {}, false);
+    if (failure === 'info' || failure === 'fence' || failure === 'stop') {
+      const infoId = await command('info');
+      if (failure === 'fence') hub.result(id, token, infoId, info, false);
+    }
+    if (failure === 'stop') hub.state(id, token, true, 2, false);
+    else if (['inspect', 'frame', 'preflight'].includes(failure)) {
+      await send('info', { ...info, windowId });
+      await send('inspect', 'Synthetic', failure === 'inspect');
+      if (failure !== 'inspect') await send('info', { ...info, windowId });
+    } else if (failure === 'trailing-move') await send('info', moved, true);
+    else if (failure !== 'malformed-marker') hub.detached(id, token, 'offline');
+
+    const response = await act;
+    const confirmed = ['inspect', 'frame', 'preflight'].includes(failure);
+    assert.equal(response.statusCode, confirmed ? 200 : 409, response.body);
+    if (failure === 'inspect') assert.equal(response.json().outcome, 'confirmed');
+    if (!confirmed) {
+      assert.match(response.json().nextAction, /verify the action outcome/i);
+      assert.equal(response.json().uncertainAttemptId, attempt.attempt_id);
+      assert.equal(manager.get(ownerId).localActionUncertain, true);
+      assert.notEqual(manager.get(ownerId).localFallbackEligible, true);
+    }
+    if (failure === 'frame') {
+      const frame = manager.captureFrame(scope, '7');
+      const rejected = assert.rejects(frame, error => error.code === 'chrome_capture_unavailable');
+      await send('pages', pages);
+      await send('info', info);
+      await send('capture', { captureUnavailable: true }, true);
+      await rejected;
+      assert.equal(manager.get(ownerId).localActionUncertain, false);
+    }
+    const replay = await invoke(attempt);
+    assert.equal(replay.statusCode, 409, replay.body);
+    assert.match(replay.json().error, /already issued/);
+    if (!confirmed) {
+      const next = await invoke({ ...attempt, attempt_id: 'unreconciled-next' });
+      assert.equal(next.statusCode, 409, next.body);
+      assert.match(next.json().nextAction, /verify the action outcome/i);
+    }
+    const attemptEvents = audit.filter(event => event.type === 'browser_action' && event.attemptId === attempt.attempt_id);
+    assert.equal(attemptEvents.length, 1);
+    assert.equal(attemptEvents[0].outcome, confirmed ? undefined : 'uncertain');
+    assert.equal(pineChecks, 0);
+    assert.equal(effects, 1);
+    assert.equal(grants.get(ownerId), grant);
+  });
+});

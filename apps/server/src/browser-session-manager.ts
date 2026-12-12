@@ -2,12 +2,13 @@ import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, 
 import type {LogEvent} from "@ponderosa/agents";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
 import { createHash, randomUUID } from "node:crypto";
-import { promises as fs, mkdirSync, writeFileSync, renameSync } from "@ponderosa/native-host/fs";
+import { promises as fs } from "@ponderosa/native-host/fs";
 import path from "node:path";
 import type {
   AgentEvent,
   ArtifactDto,
   BrowserControlOwner,
+  ChromeBrowserGrantMode,
   BrowserOperatorInputRequest,
   BrowserUploadResponseDto,
   BrowserSessionDto,
@@ -187,6 +188,7 @@ interface ManagedSession {
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
   cleanupSource?: RetainedBrowserScope;
   observedTermination?: boolean;
+  retainedLaunchGeneration?: string;
   safeForRestart?: boolean;
   /** Changes when browser work is admitted or observed during a drain. */
   activityGeneration?: number;
@@ -195,7 +197,7 @@ interface ManagedSession {
   controlRevocationPending?: boolean;
   controlRevocationError?: string;
   detaching?: Promise<void>;
-  nextRun?: { agentId: string; epoch: number; runId?: string; conversationId?: string; claim?: Promise<boolean> };
+  nextRun?: { agentId: string; epoch: number; browser?: ChromeBrowserGrantMode; runId?: string; conversationId?: string; claim?: Promise<boolean> };
   localRevision?: number;
   dto: BrowserSessionDto;
   driver?: BrowserDriver;
@@ -408,6 +410,25 @@ export class BrowserSessionManager {
     };
   }
 
+  unresolvedRetainedCustody(peer: BrowserSessionManager, brokerGenerations?: ReadonlyMap<string, string>): number {
+    const sessions = [...this.sessions.values(), ...peer.sessions.values()];
+    try {
+      return this.retainedBrowsers.snapshot().filter(entry => !sessions.some(session =>
+        this.retainedBrowsers.matches(entry, session.dto) &&
+        Boolean(entry.record?.launchGeneration) &&
+        entry.record?.launchGeneration === session.retainedLaunchGeneration &&
+        (!brokerGenerations || brokerGenerations.get(session.dto.id) === session.retainedLaunchGeneration) &&
+        !session.retainedAdoptionUnconfirmed &&
+        !session.closingDriver && !session.cleanup && !session.cleanupError &&
+        (session.dto.status === "ready" && session.driver?.isAlive() ||
+          session.dto.status === "opening" && (session.opening || session.spawnHandles.size)),
+      )).length;
+    } catch {
+      // Unreadable inventory must also block resuming leases.
+      return 1;
+    }
+  }
+
   authorityBlockers(kind: "run_browser" | "project_browser", allowRetained = false): Array<{
     kind: "run_browser" | "project_browser";
     reason: string;
@@ -452,6 +473,25 @@ export class BrowserSessionManager {
   }
 
   private syncLocalState(session: ManagedSession): void {
+    const localDisconnectReason = session.driver?.localDisconnectReason?.();
+    if (session.dto.status === "failed" && localDisconnectReason && session.dto.localDisconnectReason) {
+      session.dto = { ...session.dto, localDisconnectReason, localFallbackEligible: session.driver?.localFallbackEligible?.(),
+        localActionUncertain: session.driver?.localActionUncertain?.() };
+      return;
+    }
+    if (session.dto.status === "ready" && localDisconnectReason) {
+      session.nextRun = undefined;
+      session.lastFrame = undefined;
+      session.agentActivity = undefined;
+      session.dto = { ...session.dto, status: "failed", localDisconnectReason, localPaused: true,
+        localFallbackEligible: session.driver?.localFallbackEligible?.(), localActionUncertain: session.driver?.localActionUncertain?.(),
+        controlOwner: "operator", controlEpoch: session.dto.controlEpoch + 1, nextRunAgentId: undefined,
+        activePageId: undefined, pages: [], url: undefined, title: undefined, pendingFileChooser: undefined,
+        pageRevision: session.dto.pageRevision + 1, frameRevision: session.dto.frameRevision + 1,
+        failure: localDisconnectReason === "stopped" ? "Chrome sharing stopped." : "Chrome is offline. Check its last action before continuing." };
+      this.lifecycle(session, `local_browser_${localDisconnectReason}`);
+      return;
+    }
     if (session.dto.status === "ready" && session.driver?.suspend && !session.driver.isAlive()) {
       session.nextRun = undefined;
       session.dto = { ...session.dto, status: "failed", controlOwner: "operator", controlEpoch: session.dto.controlEpoch + 1, nextRunAgentId: undefined,
@@ -465,7 +505,9 @@ export class BrowserSessionManager {
     session.localRevision = revision;
     const manualControl = session.driver?.manualState?.();
     session.dto = { ...session.dto, localPaused: session.driver?.paused?.(), manualControl,
-      controlOwner: manualControl && manualControl !== "automation" ? "operator" : session.dto.controlOwner,
+      localActionUncertain: session.driver?.localActionUncertain?.(),
+      controlOwner: (manualControl && manualControl !== "automation") ||
+        (session.driver?.localDisconnectReason && session.driver.paused?.()) ? "operator" : session.dto.controlOwner,
       controlEpoch: session.dto.controlEpoch + (changed ? 1 : 0) };
     if (changed) {
       session.nextRun = undefined;
@@ -496,16 +538,10 @@ export class BrowserSessionManager {
     if (reason !== "prepared_for_application_restart" && reason !== "application_detached") this.markActivity(session);
     if ((session.driver?.suspend || this.retainShared) && session.dto.location === "hosted" && (session.dto.status === "opening" || session.dto.status === "ready") &&
         (!session.cleanupSource || reason === "promoted_to_saved_browser")) {
-      const directory = path.join(this.dataDir, "retained-browser-sessions");
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      const filename = path.join(directory, `${session.dto.id}.json`);
       // Checkpoint identity, not page content, credentials, or outstanding grants.
       const { id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId } = session.dto;
-      this.retainedBrowsers.beforeWrite(session.dto, session.cleanupSource);
-      const body = JSON.stringify({ checkpointVersion: 2, id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId });
-      writeFileSync(`${filename}.next`, body, { mode: 0o600 });
-      renameSync(`${filename}.next`, filename);
-      this.retainedBrowsers.written(session.dto, body);
+      const body = JSON.stringify({ checkpointVersion: session.retainedLaunchGeneration ? 3 : 2, id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId, launchGeneration: session.retainedLaunchGeneration });
+      this.retainedBrowsers.write(session.dto, body, session.cleanupSource);
     }
     this.emit(session.dto, {
       type: "browser_session",
@@ -719,6 +755,7 @@ export class BrowserSessionManager {
     work: (driver: BrowserDriver) => Promise<T>,
     commit: (result: T) => U,
     affectsRestartReadiness?: boolean,
+    onUncertain?: () => void,
   ): Promise<U>;
   private async pageAction<T, U>(
     scope: BrowserScope,
@@ -728,6 +765,7 @@ export class BrowserSessionManager {
     work: (driver: BrowserDriver) => Promise<T>,
     commit?: (result: T) => U,
     affectsRestartReadiness = true,
+    onUncertain?: () => void,
   ): Promise<T | U> {
     if (this.ready(scope) !== session) {
       throw new BrowserSessionError("browser session changed before the action could start", 409);
@@ -742,12 +780,23 @@ export class BrowserSessionManager {
       if (driver.controlRevision?.() !== driverRevision || (owner && driver.paused?.())) throw new BrowserSessionError("Local browser control paused or changed. This action was discarded.", 409);
       this.assertLifecycle(scope, session, driver, lifecycleEpoch);
       if (owner) this.assertControl(session, owner, controlEpoch);
-      const result = await work(driver);
-      this.syncLocalState(session);
-      if (driver.controlRevision?.() !== driverRevision) throw new BrowserSessionError("Local browser control changed. This result was discarded.", 409);
-      this.assertLifecycle(scope, session, driver, lifecycleEpoch);
-      if (owner) this.assertControl(session, owner, controlEpoch);
-      return commit ? commit(result) : result;
+      driver.setActionActor?.(owner);
+      const mutationRevision = driver.localMutationRevision?.();
+      const wasUncertain = driver.localActionUncertain?.();
+      try {
+        const result = await work(driver);
+        this.syncLocalState(session);
+        if (driver.controlRevision?.() !== driverRevision) throw new BrowserSessionError("Local browser control changed. This result was discarded.", 409);
+        this.assertLifecycle(scope, session, driver, lifecycleEpoch);
+        if (owner) this.assertControl(session, owner, controlEpoch);
+        return commit ? commit(result) : result;
+      } catch (error) {
+        if (driver.localMutationRevision?.() !== mutationRevision) driver.markLocalActionUncertain?.();
+        if (!wasUncertain && driver.localActionUncertain?.()) onUncertain?.();
+        throw error;
+      } finally {
+        driver.setActionActor?.(undefined);
+      }
     }, affectsRestartReadiness);
   }
 
@@ -798,6 +847,7 @@ export class BrowserSessionManager {
     const now = new Date().toISOString();
     const launchDescription = localFactory ? { profileMode: "disposable" as const } : this.launchDescription(scope);
     const session: ManagedSession = {
+      retainedLaunchGeneration: this.retainShared && !localFactory ? randomUUID() : undefined,
       dto: {
         id: randomUUID(),
         ...scope,
@@ -882,6 +932,7 @@ export class BrowserSessionManager {
           (event) => this.commitPageEvent(session.dto, session, 1, event), {
             ...(nativeManual ? { ...launch?.driver, nativeManual: true, initialUrl, connectOnOpen } : { ...launch?.driver, nativeManual: false }),
             owner: scope.owner,
+            retainedLaunchGeneration: session.retainedLaunchGeneration,
             signal: session.launchAbort.signal,
           });
         } finally {
@@ -929,6 +980,10 @@ export class BrowserSessionManager {
     const session = this.owned(scope);
     if (session.dto.location === "local") throw new BrowserSessionError("Disconnect and reconnect the tab from the local browser extension.", 409);
     if (session.dto.status === "opening" && session.opening) return session.opening;
+    const retained = this.retainedBrowsers.beginCleanup(session.dto);
+    if (retained && !this.retainedHandles(session).length && !session.observedTermination) {
+      throw new BrowserSessionError("Retained browser reconnect has no confirmed termination authority.", 409, "browser_recovery_required");
+    }
     const previousUrl = session.replayUrl;
     const previousDriver = session.driver;
     session.driver = undefined;
@@ -949,7 +1004,6 @@ export class BrowserSessionManager {
     };
     session.lastFrame = undefined;
     session.frameCapture = undefined;
-    this.lifecycle(session, "reconnect_requested");
     let reconnecting!: Promise<BrowserSessionDto>;
     reconnecting = (async () => {
       let createdDriver: BrowserDriver | undefined;
@@ -962,6 +1016,10 @@ export class BrowserSessionManager {
         if (this.sessions.get(scope.agentId) !== session || session.dto.status !== "opening") {
           throw new BrowserSessionError("browser session closed while it was reconnecting", 409);
         }
+        this.retainedBrowsers.finishCleanup(retained, session.observedTermination === true);
+        session.observedTermination = false;
+        session.retainedLaunchGeneration = this.retainShared ? randomUUID() : undefined;
+        this.lifecycle(session, "reconnect_requested");
         const launchDescription: BrowserLaunchDescription = {
           profileMode: session.dto.profileMode,
           ...(session.dto.profileId ? { profileId: session.dto.profileId } : {}),
@@ -986,6 +1044,7 @@ export class BrowserSessionManager {
           (event) => this.commitPageEvent(scope, session, reconnectEpoch, event), {
             ...launch?.driver,
             owner: scope.owner,
+            retainedLaunchGeneration: session.retainedLaunchGeneration,
             signal: session.launchAbort.signal,
           });
         } finally {
@@ -1043,13 +1102,20 @@ export class BrowserSessionManager {
     if (failures.length) throw new AggregateError(failures, "browser upload cleanup did not complete");
   }
 
-  authorizeNextRun(scope: BrowserScope, agentId: string | undefined, expectedEpoch: number): BrowserSessionDto {
+  authorizeNextRun(scope: BrowserScope, agentId: string | undefined, expectedEpoch: number, browser?: ChromeBrowserGrantMode): BrowserSessionDto {
     const session = this.ready(scope);
     this.assertControl(session, "operator", expectedEpoch);
     session.dto = { ...session.dto, nextRunAgentId: agentId, controlEpoch: session.dto.controlEpoch + 1 };
-    session.nextRun = agentId ? { agentId, epoch: session.dto.controlEpoch } : undefined;
+    session.nextRun = agentId ? { agentId, epoch: session.dto.controlEpoch, browser } : undefined;
     this.lifecycle(session, agentId ? "next_run_authorized" : "next_run_revoked");
     return publicDto(session);
+  }
+
+  nextRunBrowser(scope: BrowserScope, agentId?: string, runId?: string, conversationId?: string): ChromeBrowserGrantMode | undefined {
+    const session = this.sessions.get(scope.agentId), grant = session?.nextRun;
+    if (!session || !sameScope(session.dto, scope) || !grant) return undefined;
+    if (agentId && (grant.agentId !== agentId || grant.runId !== runId || grant.conversationId !== conversationId)) return undefined;
+    return grant.browser;
   }
 
   bindNextRun(scope: BrowserScope, agentId: string, runId: string, conversationId?: string): void {
@@ -1156,6 +1222,9 @@ export class BrowserSessionManager {
       if (owner === "agent") throw new BrowserSessionError("Finish the pending operator handoff before granting Agent control.", 409);
       return this.revokeAgentControl(scope);
     }
+    if (owner === "agent" && session.driver.localDisconnectReason && session.driver.paused?.()) {
+      throw new BrowserSessionError("Resume Chrome sharing before giving Agent control.", 409, "chrome_manual_control");
+    }
     if (owner === "agent" && session.driver.manualState?.() && session.driver.manualState() !== "automation") throw new BrowserSessionError("Resume agent control explicitly before giving an agent control.", 409);
     return this.pageAction(scope, session, undefined, undefined, async () => {
       if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
@@ -1238,6 +1307,7 @@ export class BrowserSessionManager {
       const safe = redactPageInfo(page);
       return {
         id: page.pageId,
+        ...(page.windowId !== undefined && { windowId: page.windowId }),
         loading: page.loading ?? false,
         ...(safe.title ? { title: safe.title } : {}),
         ...(safe.url ? { url: safe.url } : {}),
@@ -1697,10 +1767,22 @@ export class BrowserSessionManager {
     } else {
       throw new BrowserSessionError("browser action requires click, fill, key, pointer, or scroll");
     }
+    const auditAction = action === "fill" ? "type" : action === "pointer" ? "click" : action;
+    let uncertainRecorded = false;
+    const recordUncertain = () => {
+      if (!consequence || uncertainRecorded) return;
+      uncertainRecorded = true;
+      this.emit(scope, {
+        type: "browser_action", sessionId: session.dto.id, executionId: scope.runId, actor: "agent",
+        action: auditAction, summary: "Browser action outcome unconfirmed. Reconcile before retrying.",
+        consequence, attemptId, outcome: "uncertain",
+      });
+    };
     const contextualWork = async (driver: BrowserDriver): Promise<BrowserPageInfo> => {
       try {
         return await work(driver);
       } catch (error) {
+        if (error instanceof BrowserDriverActionError && ["click_unconfirmed", "fill_unconfirmed"].includes(error.reason)) recordUncertain();
         if (!(error instanceof BrowserDriverActionError)) throw error;
         const selector = typeof input.selector === "string" ? input.selector : "";
         const detail = error.reason === "selector_count_timeout" ? "could not be counted before the deadline; no input was attempted"
@@ -1722,11 +1804,11 @@ export class BrowserSessionManager {
       this.updateInfo(session, info);
       this.emit(scope, {
         type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
-        actor: "agent", action: action === "fill" ? "type" : action === "pointer" ? "click" : action, summary, url: session.dto.url,
+        actor: "agent", action: auditAction, summary, url: session.dto.url,
         ...(consequence ? { consequence, attemptId } : {}),
       });
       return publicDto(session);
-    });
+    }, true, recordUncertain);
   }
 
   async operatorInput(scope: BrowserScope, input: BrowserOperatorInputRequest): Promise<BrowserSessionDto> {
@@ -2163,15 +2245,21 @@ export class BrowserSessionManager {
 
   async restoreRetained(ids: string[], factory: BrowserDriverFactory, resolveOwner: (dto: BrowserSessionDto) => BrowserScope = dto => dto): Promise<void> {
     this.retainedBrowsers.recordBrokerClaim(ids);
-    for (const id of ids) {
-      if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid retained browser identity.");
-      let recorded: BrowserSessionDto;
-      try { recorded = JSON.parse(await fs.readFile(path.join(this.dataDir, "retained-browser-sessions", `${id}.json`), "utf8")) as BrowserSessionDto; }
-      catch { continue; }
+    const checkpoints = new Map(this.retainedBrowsers.snapshot().map(entry => [entry.filename, entry]));
+    const brokerIds = new Set(ids);
+    for (const id of brokerIds) {
+      const checkpoint = checkpoints.get(`${id}.json`);
+      // An equal session ID cannot tie an unbound receipt to a broker launch.
+      if (!checkpoint?.record?.launchGeneration || !checkpoint.body || checkpoint.conflict) continue;
+      checkpoints.delete(`${id}.json`);
+      const { checkpointVersion: _version, launchGeneration: _generation, ...fields } = JSON.parse(checkpoint.body.toString("utf8"));
+      const recorded = fields as BrowserSessionDto;
       let resolved: BrowserScope;
+      let retainedLaunchGeneration: string | undefined;
       try {
-        if ((recorded as BrowserSessionDto & { checkpointVersion?: number }).checkpointVersion !== 2 || !recorded.owner) continue;
-        if (!this.retainedBrowsers.beginCleanup(recorded)) continue;
+        const retained = this.retainedBrowsers.beginCleanup(recorded);
+        if (!retained) continue;
+        retainedLaunchGeneration = retained.record?.launchGeneration;
         resolved = resolveOwner(recorded);
       } catch { continue; } // Unknown custody stays retained and unexposed.
       const dto = { ...recorded, ...resolved };
@@ -2180,47 +2268,45 @@ export class BrowserSessionManager {
       const expectedRun = dto.owner!.kind === "chat" ? `chat:v1:${dto.owner!.conversationId}` : "project:saved-browser";
       if (dto.id !== id || dto.agentId !== expectedAgent || dto.runId !== expectedRun || this.sessions.has(dto.agentId) ||
           !sameScope(recorded, resolved)) continue;
-      this.assertAdmission(dto);
+      try { this.assertAdmission(dto); } catch { continue; }
       const session: ManagedSession = {
+        retainedLaunchGeneration,
         dto: { ...dto, status: "ready", location: "hosted", controlOwner: "operator", controlEpoch: dto.controlEpoch + 1, nextRunAgentId: undefined, pages: [], pageRevision: 0, frameRevision: 0, capabilities: { ...browserRuntimeCapabilities(), retainedAcrossAppRestart: true }, updatedAt: new Date().toISOString() },
         spawnHandles: new Set(), lateCleanups: new Set(), stagedUploadDirs: new Map(), queue: Promise.resolve(), lifecycleEpoch: 1, launchAbort: new AbortController(), launchFactoryPending: false,
       };
       this.sessions.set(dto.agentId, session);
       try {
         const launch = await this.acquireLaunch(dto, session, { profileMode: dto.profileMode, profileId: dto.profileId });
-        session.driver = await factory(id, () => {}, undefined, event => this.commitPageEvent(session.dto, session, 1, event), { ...launch?.driver, owner: dto.owner });
+        session.driver = await factory(id, () => {}, undefined, event => this.commitPageEvent(session.dto, session, 1, event), { ...launch?.driver, owner: dto.owner, retainedLaunchGeneration });
         session.dto.manualControl = session.driver.manualState?.();
         session.dto.capabilities.nativeDisplay = Boolean(session.driver.resizeDesktop);
         session.localRevision = session.driver.controlRevision?.();
         this.updatePages(session, await session.driver.pages());
         this.lifecycle(session, "application_reattached");
-      } catch (error) {
+      } catch {
         // Adoption can have reached the broker even if its response failed.
         // Retain the exact lease and recovery obligation until cleanup is proven.
         session.dto = { ...session.dto, status: "failed", failure: "Retained browser adoption is unconfirmed; explicit recovery is required." };
         session.cleanupError = "Retained adoption is unconfirmed; broker cleanup must be proven before replacement.";
         session.retainedAdoptionUnconfirmed = !session.driver;
         if (!session.driver) this.retainedBrowsers.quarantine(id);
-        throw error;
       }
     }
-    const directory = path.join(this.dataDir, "retained-browser-sessions");
-    const checkpoints = await fs.readdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
-    for (const filename of checkpoints) {
-      if (!/^[a-f0-9-]{36}\.json$/.test(filename) || ids.includes(filename.slice(0, -5))) continue;
-      let recorded: BrowserSessionDto;
-      try { recorded = JSON.parse(await fs.readFile(path.join(directory, filename), "utf8")) as BrowserSessionDto; }
-      catch { continue; }
+    for (const checkpoint of checkpoints.values()) {
+      if (!checkpoint.record || !checkpoint.body || checkpoint.conflict) continue;
+      const { checkpointVersion: _version, launchGeneration: _generation, ...fields } = JSON.parse(checkpoint.body.toString("utf8"));
+      const recorded = fields as BrowserSessionDto;
       let owner: BrowserScope;
       try {
-        if ((recorded as BrowserSessionDto & { checkpointVersion?: number }).checkpointVersion !== 2 || !recorded.owner) continue;
         if (!this.retainedBrowsers.beginCleanup(recorded)) continue;
         owner = resolveOwner(recorded);
         if (!sameScope(recorded, owner)) continue;
+        if (!brokerIds.has(recorded.id) && this.retainedBrowsers.reconcileTermination(recorded)) continue;
       } catch { continue; }
       if (this.sessions.has(owner.agentId)) continue;
       this.sessions.set(owner.agentId, {
-        dto: { ...recorded, ...owner, status: "failed", location: "hosted", controlOwner: "operator", controlEpoch: recorded.controlEpoch + 1, pages: [], pageRevision: 0, frameRevision: 0, capabilities: browserRuntimeCapabilities(), updatedAt: new Date().toISOString(), failure: "The browser service stopped. Live tabs and unsaved forms could not be retained. Open a new browser explicitly to continue; remembered sign-ins remain in its profile." },
+        retainedAdoptionUnconfirmed: true,
+        dto: { ...recorded, ...owner, status: "failed", location: "hosted", controlOwner: "operator", controlEpoch: recorded.controlEpoch + 1, pages: [], pageRevision: 0, frameRevision: 0, capabilities: browserRuntimeCapabilities(), updatedAt: new Date().toISOString(), failure: "The browser service stopped before cleanup was confirmed. This retained browser requires recovery." },
         spawnHandles: new Set(), lateCleanups: new Set(), stagedUploadDirs: new Map(), queue: Promise.resolve(), lifecycleEpoch: 1, launchAbort: new AbortController(), launchFactoryPending: false,
       });
     }

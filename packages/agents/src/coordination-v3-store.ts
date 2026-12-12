@@ -1183,6 +1183,22 @@ export class CoordinationV3Store {
     return this.schedulerLeaseAuthority.peekNextRunnable(input);
   }
 
+  private repairRunAdmissionDecisions(now: string): void {
+    this.sqlite.transaction(() => {
+      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
+        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
+          .all(runId) as Array<{ id: string }>;
+        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
+      }
+    })();
+  }
+
+  /** Settle queued ownership and Decision repair before testing for a candidate. */
+  maintainRunAdmission(now = new Date().toISOString()): void {
+    this.repairRunAdmissionDecisions(now);
+    this.sqlite.transaction(() => this.activationLifecycle.settleUnauthorizedPendingActivations(now))();
+  }
+
   leaseNextRun(input: {
     workerId: string;
     now?: string;
@@ -1191,14 +1207,7 @@ export class CoordinationV3Store {
     excludedAgentIds?: readonly string[];
     expectedActivationId?: string | null;
   }): SchedulerLease | undefined {
-    this.sqlite.transaction(() => {
-      const now = input.now ?? new Date().toISOString();
-      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
-        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
-          .all(runId) as Array<{ id: string }>;
-        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
-      }
-    })();
+    this.repairRunAdmissionDecisions(input.now ?? new Date().toISOString());
     return this.schedulerLeaseAuthority.leaseNextRun(input);
   }
 
@@ -1413,7 +1422,19 @@ export class CoordinationV3Store {
   markPromptSubmitted(input: {
     injectionId: string; runId: string; fencingToken: number; providerSessionId?: string; now?: string;
   }): void {
-    this.runLifecycleAuthority.markPromptSubmitted(input);
+    const now = input.now ?? new Date().toISOString();
+    this.sqlite.transaction(() => {
+      const run = this.sqlite.prepare(`
+        SELECT project_id, agent_id, scope_key FROM scheduler_runs
+        WHERE id=? AND fencing_token=? AND status IN ('leased','running')
+          AND side_effects_fenced_at IS NULL AND lease_expires_at>?
+      `).get(input.runId, input.fencingToken, now) as {
+        project_id: string; agent_id: string; scope_key: string;
+      } | undefined;
+      if (!run || !this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(run.project_id, run.agent_id, run.scope_key))
+        throw new Error("Provider input is no longer authorized for this Run and scope.");
+      this.runLifecycleAuthority.markPromptSubmitted({ ...input, now });
+    })();
   }
 
   acknowledgePromptInjection(input: {

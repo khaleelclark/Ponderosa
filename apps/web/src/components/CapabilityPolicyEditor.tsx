@@ -1,7 +1,7 @@
 import BlockOutlinedIcon from "@mui/icons-material/BlockOutlined";
 import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
 import {Accordion,AccordionDetails,AccordionSummary,Alert,Box,Button,Chip,Divider,FormControlLabel,Paper,Stack,Switch,Typography} from "@mui/material";
-import {CAPABILITY_IDS,parseConnectorCapabilityId,type CapabilityCatalogEntry,type CapabilityPolicyHistory,type CapabilityPolicyResponse,type CapabilityScopeKind,type ConnectedToolsResponse} from "@ponderosa/core";
+import {CAPABILITY_IDS,parseConnectorCapabilityId,validConnectedToolApproval,type ConnectedToolApproval,type CapabilityCatalogEntry,type CapabilityPolicyHistory,type CapabilityPolicyResponse,type CapabilityScopeKind,type ConnectedToolsResponse} from "@ponderosa/core";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import {useInfiniteQuery,useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
 import {useEffect,useId,useMemo,useRef,useState} from "react";
@@ -12,6 +12,8 @@ import {useMutationNotification} from "./MutationNotifications";
 import {capabilityDraftDirty,reconcileCapabilityDraft,type CapabilityDraft} from "./capabilityPolicyDraft";
 
 export type {CapabilityPolicyResponse} from "@ponderosa/core";
+const toolApprovalsPath="/api/workspace/capabilities/tool-approvals";
+type ToolApprovals = {scope:"installation";rules:ConnectedToolApproval[]};
 
 type CapabilityPolicyEditorProps = { endpoint: string; scopeKind: Extract<CapabilityScopeKind,"product"|"branch"|"chat"|"agent">;
   title?: string; description?: string; immediateSave?: boolean;
@@ -25,6 +27,16 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
   const restrictionId=useId();
   const query=useQuery({queryKey:["capability-policy",endpoint],queryFn:({signal})=>requestJson<CapabilityPolicyResponse>(endpoint,{signal})});
   const [connectedOpen,setConnectedOpen]=useState(false);
+  const approvals=useQuery({queryKey:["connected-tool-approvals"],enabled:connectedOpen,
+    queryFn:({signal})=>requestJson<ToolApprovals>(toolApprovalsPath,{signal})});
+  const saveApproval=useMutation({
+    mutationFn:(rule:ConnectedToolApproval&{allow:boolean})=>requestJson<ToolApprovals>(
+      toolApprovalsPath,{method:"PUT",body:JSON.stringify(rule)}),
+    onMutate:()=>client.cancelQueries({queryKey:["connected-tool-approvals"]}),
+    onSuccess:data=>client.setQueryData(["connected-tool-approvals"],data),
+  });
+  const hasApproval=(rule:ConnectedToolApproval)=>approvals.data?.rules.some(saved=>
+    saved.server===rule.server&&saved.tool===rule.tool)??false;
   const refreshConnected=useRef(false);
   const connectedKey=["connected-tools",endpoint];
   const connected=useQuery({
@@ -114,6 +126,7 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
         const explanationId=inherited?`${restrictionId}-${item.id}`:undefined;
         const inheritedLabel=source?.scopeKind==="global"||source?.scopeKind==="product"?"Restricted by workspace settings":`Restricted by ${source?.label}`;
         const restrictedHere=own.has(item.id);
+        const connector=parseConnectorCapabilityId(item.id);
         const effectiveRestricted=inherited||restrictedHere;
         const state=!item.available?(restrictedHere?"Unavailable · restricted here":"Unavailable"):effectiveRestricted?(inherited?"Restricted":"Restricted here"):"Allowed";
         return <Box key={item.id} sx={{px:2,py:1.5,borderTop:index?1:0,borderColor:"divider"}}><Stack direction="row" gap={1.5} sx={{flexWrap:"wrap",alignItems:"center"}}>
@@ -129,7 +142,20 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
             {inherited&&<Typography id={explanationId} variant="caption" color="text.secondary"
               sx={{overflowWrap:"anywhere",textAlign:"right"}}>{inheritedLabel}</Typography>}
           </Stack>
-        </Stack>{failedConnector===item.id&&saveError}<Box component="details" sx={{mt:1,"& summary":{cursor:"pointer",fontSize:"0.875rem",color:"text.secondary"},"& summary:focus-visible":{outline:"2px solid",outlineColor:"primary.main",outlineOffset:2}}}><summary>Included Tools{item.includedTools?.length?` (${item.includedTools.length})`:""}</summary><Stack spacing={1} sx={{pt:1}}>{item.includedTools?.map(tool=><Box key={tool.name} sx={{minWidth:0,overflowWrap:"anywhere"}}><Typography variant="body2" fontWeight={650}>{tool.name}</Typography><Typography variant="body2" color="text.secondary">{tool.description??"The provider did not report a description for this tool."}</Typography></Box>)}{item.toolDetailsReason&&<Typography variant="body2" color="text.secondary">{item.toolDetailsReason}</Typography>}{!item.includedTools?.length&&!item.toolDetailsReason&&<Typography variant="body2" color="text.secondary">No tool definitions are currently reported.</Typography>}</Stack></Box></Box>;
+        </Stack>{failedConnector===item.id&&saveError}<Box component="details" sx={{mt:1,"& summary":{cursor:"pointer",fontSize:"0.875rem",color:"text.secondary"},"& summary:focus-visible":{outline:"2px solid",outlineColor:"primary.main",outlineOffset:2}}}><summary>Included Tools{item.includedTools?.length?` (${item.includedTools.length})`:""}</summary><Stack spacing={1} sx={{pt:1}}>{item.includedTools?.map(tool=><Box key={tool.name} sx={{minWidth:0,overflowWrap:"anywhere"}}><Typography variant="body2" fontWeight={650}>{tool.name}</Typography><Typography variant="body2" color="text.secondary">{tool.description??"The provider did not report a description for this tool."}</Typography>
+          {connector?.engineId==="codex"&&approvals.data&&validConnectedToolApproval({server:connector.connectorName,tool:tool.name})&&(()=>{
+            const rule={server:connector.connectorName,tool:tool.name};
+            const allowed=hasApproval(rule);
+            const effective=effectiveRestricted?"Restricted":allowed?"Always Allow · installation-wide":"Provider default";
+            return <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
+              <FormControlLabel label="Always Allow" control={<Switch
+                checked={allowed} disabled={saveApproval.isPending||(!allowed&&(!item.available||effectiveRestricted))}
+                slotProps={{input:{"aria-label":`Always Allow ${connector.connectorName} ${tool.name}`}}}
+                onChange={(_,allow)=>saveApproval.mutate({...rule,allow})}/>}/>
+              <Typography variant="caption" color="text.secondary">{effective}</Typography>
+            </Stack>;
+          })()}
+          </Box>)}{item.toolDetailsReason&&<Typography variant="body2" color="text.secondary">{item.toolDetailsReason}</Typography>}{!item.includedTools?.length&&!item.toolDetailsReason&&<Typography variant="body2" color="text.secondary">No tool definitions are currently reported.</Typography>}</Stack></Box></Box>;
   });
   return <Stack component="section" aria-label={title} spacing={2} sx={{minWidth:0,containerType:"inline-size",containerName:"capabilities"}}>
     {heading}
@@ -150,6 +176,14 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
         <Stack spacing={1}>
           {connected.isFetching&&<Typography role="status">{connected.data?"Refreshing connected tools…":"Loading connected tools…"}</Typography>}
           {discoveryError&&<Alert severity="error">{discoveryError}</Alert>}
+          {(approvals.error||saveApproval.error)&&<Alert severity="error">{(saveApproval.error??approvals.error)?.message} <Button onClick={()=>void approvals.refetch()}>Reload approvals</Button></Alert>}
+          {scopeKind==="product"&&Boolean(approvals.data?.rules.length)&&<Box component="details">
+            <summary>Saved installation-wide approvals</summary>
+            {approvals.data?.rules.map(rule=><Stack key={rule.server+":"+rule.tool} direction="row" alignItems="center" gap={1} flexWrap="wrap">
+              <Typography variant="body2">{rule.server} / {rule.tool} · Always Allow</Typography>
+              <Button disabled={saveApproval.isPending} onClick={()=>saveApproval.mutate({...rule,allow:false})}>Revoke</Button>
+            </Stack>)}
+          </Box>}
           {connected.isFetched&&<Button sx={{alignSelf:"start","&[aria-disabled=true]":{color:"text.disabled"}}} aria-disabled={connected.isFetching} onClick={refreshInventory}>{discoveryError||!connected.data?"Retry":"Refresh"}</Button>}
           {connected.data?.selectionLimited&&<Typography variant="body2" color="text.secondary">Showing services from the first 100 distinct Agent setups. Open an Agent’s Settings for its exact services.</Typography>}
           {connectedRows.size>0&&<Paper variant="outlined">{renderRows([...connectedRows.values()])}</Paper>}

@@ -436,7 +436,7 @@ test('runtime event-consumer stall surfaces at 30 seconds and clears only after 
  assert.equal(persisted.length,1);
 });
 
-test('provider liveness distinguishes confirmed background tasks from silence', t => {
+test('provider liveness distinguishes pending approvals and confirmed background tasks from silence', t => {
  const startedAt = Date.parse('2030-01-01T00:00:00Z');
  t.mock.timers.enable({apis:['Date'],now:startedAt+360000});
  let observedAt=Date.now(), heartbeat, silenceNotices=0;
@@ -455,6 +455,11 @@ test('provider liveness distinguishes confirmed background tasks from silence', 
  assert.equal(run.ownershipState,'running');
  assert.equal(silenceNotices,0);
  t.mock.timers.setTime(observedAt+20000);
+ run.pendingRuntimeApprovals=new Set(['owned-tool-approval']);
+ heartbeat();
+ assert.equal(run.ownershipState,'running');
+ assert.equal(silenceNotices,0);
+ run.pendingRuntimeApprovals.clear();
  heartbeat();
  assert.equal(run.ownershipState,'stalled');
  assert.equal(silenceNotices,1);

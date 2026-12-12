@@ -403,6 +403,7 @@ export interface OpenRuntimeSessionOptions {
   dynamicTools?: RuntimeDynamicToolSpec[];
   /** Resolved restriction-only controls translated by the provider adapter. */
   capabilityRestrictions?:RuntimeCapabilityRestrictions;
+  connectedToolApprovals?: import("./capability-policy.js").ConnectedToolApproval[];
   handleDynamicToolCall?: RuntimeDynamicToolHandler;
   /** User-facing provider requests are handled by the host without exposing
    * engine-specific request methods outside packages/engines. */

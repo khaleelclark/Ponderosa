@@ -143,6 +143,7 @@ export type AgentEvent =
       consequence?: "submission" | "purchase" | "message" | "account_change" | "other";
       /** Caller-generated retry identity; repeated attempts stay distinguishable. */
       attemptId?: string;
+      outcome?: "uncertain";
     }
   | {
       type: "browser_console";

@@ -23,6 +23,7 @@ import type {
   ActiveRun,
   AgentMessageCapability,
 } from "../app-contracts.js";
+import type { ProjectBrowserGrant } from "./browsers.js";
 import type { AssetStore, GeneratedArtifactImportReceipt } from "../assets.js";
 import { legacyPublicationDecision, FilePublicationError, publicationOwnerIsCurrent, readPublicationSource } from "../file-publication.js";
 
@@ -38,7 +39,7 @@ interface AgentRuntimeToolRoutesContext {
   browserProfiles: BrowserProfileAuthority;
   workspace: WorkspaceStore;
   publishWorkspaceSince(cursor: number): void;
-  projectBrowserGrants: Map<string, { agentId: string; runId: string }>;
+  projectBrowserGrants: Map<string, ProjectBrowserGrant>;
   deletingProjectIds: ReadonlySet<string>;
   deletingAgentIds: ReadonlySet<string>;
   deletingConversationIds: ReadonlySet<string>;
@@ -151,6 +152,12 @@ export function registerAgentRuntimeToolRoutes(
   } = context;
   // Keep the browser selected by a Run even after a shared control grant is revoked.
   const savedBrowserUsedByRun = new WeakSet<ActiveRun>();
+  const chromeRoutes = new WeakMap<ActiveRun, {
+    sessionId: string; fallback: boolean; pine?: boolean; requireInspect?: boolean;
+    attempts: Set<string>;
+    uncertainAttemptId?: string;
+    lastConfirmed?: { operation: string; pageId?: string; attemptId?: string };
+  }>();
   const projectImportReceipt = (
     receipt: GeneratedArtifactImportReceipt,
     recoveryArtifactIds?: Map<string, Set<string>>,
@@ -682,7 +689,7 @@ export function registerAgentRuntimeToolRoutes(
       recording_id?: unknown;
       consequence?: unknown;
       attempt_id?: unknown;
-      browser?: "saved" | "temporary";
+      browser?: "saved" | "temporary" | "chrome" | "pine" | "chrome_with_pine_fallback";
     };
   }>("/api/agent-browser", async (request, reply) => {
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -705,9 +712,97 @@ export function registerAgentRuntimeToolRoutes(
     if (deletingProjectIds.has(agent.projectId) || deletingAgentIds.has(agent.id)) {
       return reply.code(409).send({ error: "browser owner deletion is in progress" });
     }
-    const requestedBrowser = request.body?.browser;
-    if (requestedBrowser !== undefined && (request.body?.operation !== "open" || (requestedBrowser !== "saved" && requestedBrowser !== "temporary"))) {
-      return reply.code(400).send({ error: "browser may be saved or temporary when opening a browser" });
+    const requestedSelection = request.body?.browser;
+    if (requestedSelection !== undefined && (operation !== "open" ||
+        !["saved", "temporary", "chrome", "pine", "chrome_with_pine_fallback"].includes(requestedSelection))) {
+      return reply.code(400).send({ error: "Select a browser when opening the browser." });
+    }
+    const localScope = projectBrowserScope(chatOwnerId);
+    const chatBrowser = projectBrowserSessions.get(localScope.agentId);
+    let initialChatGrant = projectBrowserGrants.get(chatOwnerId);
+    let ownsChrome = initialChatGrant?.agentId === agent.id && initialChatGrant.runId === active.runId;
+    const grantedMode = ownsChrome ? initialChatGrant?.browser : chatBrowser?.nextRunAgentId === agent.id
+      ? projectBrowserSessions.nextRunBrowser(localScope, agent.id, active.runId, active.conversationId) : undefined;
+    if (grantedMode && requestedSelection && requestedSelection !== "chrome" &&
+        requestedSelection !== "chrome_with_pine_fallback") {
+      return reply.code(409).send({ code: "browser_selection_conflict", error: "The operator assigned Chrome to this Run. Ask the operator to change its browser grant." });
+    }
+    const selection = grantedMode ?? requestedSelection;
+    const wantsChrome = selection === "chrome" || selection === "chrome_with_pine_fallback";
+    if (wantsChrome && !ownsChrome && chatBrowser?.location === "local" && chatBrowser.nextRunAgentId === agent.id) {
+      try {
+        if (await projectBrowserSessions.claimNextRun(localScope, agent.id, active.runId, active.conversationId)) {
+          if (activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active)) {
+            await projectBrowserSessions.revokeAgentControl(localScope);
+            return reply.code(409).send({ error: "Run ended before Chrome access could be granted." });
+          }
+          initialChatGrant = { agentId: agent.id, runId: active.runId, ...(grantedMode && { browser: grantedMode }) };
+          projectBrowserGrants.set(chatOwnerId, initialChatGrant);
+          ownsChrome = true;
+        }
+      } catch {
+        return reply.code(409).send({ code: "chrome_grant_required", error: "The next-Run Chrome grant changed." });
+      }
+    }
+    let chromeRoute = chromeRoutes.get(active);
+    let requestedBrowser = selection === "pine" ? "saved" : wantsChrome ? undefined : selection;
+    let startingPine = selection === "pine";
+    if (wantsChrome && !chromeRoute && chatBrowser?.status !== "ready" && !ownsChrome &&
+        !chatBrowser?.localDisconnectReason && selection === "chrome_with_pine_fallback") {
+      startingPine = true;
+      requestedBrowser = "saved";
+    } else if (!chromeRoute && chatBrowser?.location === "local" && ownsChrome && (wantsChrome || selection === undefined)) {
+      chromeRoute = { sessionId: chatBrowser.id, fallback: selection === "chrome_with_pine_fallback", attempts: new Set() };
+      chromeRoutes.set(active, chromeRoute);
+    } else if (wantsChrome && !chromeRoute) {
+      return reply.code(409).send({ code: "chrome_grant_required", error: "Give this Run control of the paired Chrome browser before continuing." });
+    }
+    if (chromeRoute && !chromeRoute.pine && ownsChrome && chatBrowser?.id === chromeRoute.sessionId) {
+      if (grantedMode) chromeRoute.fallback = grantedMode === "chrome_with_pine_fallback";
+      else if (chatBrowser.status === "ready" && selection === "chrome_with_pine_fallback") chromeRoute.fallback = true;
+    }
+    const pauseForChrome = (error: string, nextAction: string) => reply.code(409).send({
+      code: "chrome_handoff_paused", error, nextAction, lastConfirmed: chromeRoute?.lastConfirmed,
+      uncertainAttemptId: chromeRoute?.uncertainAttemptId,
+    });
+    const reconcileChrome = () => pauseForChrome(
+      "A Chrome action may have taken effect.",
+      "Ask the operator to check the original Chrome tab and verify the action outcome before starting another Run.",
+    );
+    let handoff = false;
+    const stillEligible = () => {
+      const current = projectBrowserSessions.get(projectBrowserScope(chatOwnerId).agentId);
+      return chromeRoute && current?.id === chromeRoute.sessionId && current.localFallbackEligible === true &&
+        !current.localActionUncertain && projectBrowserGrants.get(chatOwnerId) === initialChatGrant;
+    };
+    const chromeAttempt = chromeRoute && operation === "act" && typeof request.body.attempt_id === "string" &&
+      request.body.attempt_id.length > 0 && request.body.attempt_id.length <= 120
+      ? request.body.attempt_id : undefined;
+    if (chromeAttempt && chromeRoute?.attempts.has(chromeAttempt)) {
+      return pauseForChrome("This Chrome attempt was already issued.", "Check its outcome before taking any further action. The same attempt will not be sent again.");
+    }
+    if (chromeRoute && !chromeRoute.pine) {
+      if (chatBrowser?.id === chromeRoute.sessionId && chatBrowser.localActionUncertain && operation !== "inspect" && operation !== "close") {
+        return reconcileChrome();
+      }
+      if (chatBrowser?.status === "ready" && chatBrowser.localPaused) return pauseForChrome(
+        "Chrome is paused for manual control.", "Finish sign-in or reconciliation locally, then resume and grant the Run control.");
+      if (!ownsChrome || chatBrowser?.id !== chromeRoute.sessionId || chatBrowser?.status !== "ready") {
+        if (!chromeRoute.fallback || !ownsChrome || !stillEligible() || !chromeRoute.lastConfirmed) return pauseForChrome(
+          "The assigned Chrome session is unavailable.", "Check Chrome and reconcile its last action before choosing another browser.");
+        if (operation === "close") return pauseForChrome("The assigned Chrome session ended.", "Ask the operator to close the disconnected Chrome browser.");
+        requestedBrowser = "saved";
+        startingPine = true;
+        handoff = true;
+      } else if (selection === "saved" || selection === "pine" || selection === "temporary") {
+        return pauseForChrome("This Run already controls Chrome.", "Release Chrome before choosing another browser.");
+      }
+    }
+    if (chromeRoute?.pine && selection && selection !== "pine" && selection !== "saved") {
+      return pauseForChrome("This Run moved to Pine.", "Continue on Pine with the existing grant.");
+    }
+    if (chromeRoute?.requireInspect && operation !== "inspect" && operation !== "close") {
+      return pauseForChrome("This Run moved to Pine.", "Inspect the current Pine tabs before sending another action.");
     }
     if (requestedBrowser === "saved" && typeof request.body?.url === "string") {
       return reply.code(400).send({ error: "Open the saved browser without a URL, then inspect its tabs before navigating." });
@@ -722,7 +817,7 @@ export function registerAgentRuntimeToolRoutes(
       const savedPending = requestedBrowser !== "temporary" && projectBrowserSessions.get(projectBrowserScope("saved-browser").agentId)?.nextRunAgentId === agent.id;
       if (savedPending && !browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id)) return reply.code(403).send({ error: "Saved-browser access was not authorized; no control was granted." });
       const ownerProjectId = savedPending ? "saved-browser" : chatOwnerId;
-      if (requestedBrowser !== "saved" && requestedBrowser !== "temporary" && await projectBrowserSessions.claimNextRun(projectBrowserScope(ownerProjectId), agent.id, active.runId, active.conversationId)) {
+      if (!chromeRoute?.pine && requestedBrowser !== "saved" && requestedBrowser !== "temporary" && await projectBrowserSessions.claimNextRun(projectBrowserScope(ownerProjectId), agent.id, active.runId, active.conversationId)) {
         if (activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active)) {
           const current = projectBrowserSessions.get(projectBrowserScope(ownerProjectId).agentId);
           if (current) await projectBrowserSessions.setControl(projectBrowserScope(ownerProjectId), "operator", current.controlEpoch);
@@ -738,8 +833,11 @@ export function registerAgentRuntimeToolRoutes(
         return reply.code(409).send({ code: "browser_selection_conflict", error: "This Agent already has a temporary browser. Close it explicitly before switching to the saved browser; no tabs were closed." });
       }
       const chatGrant = projectBrowserGrants.get(chatOwnerId);
-      if (chatGrant?.agentId === agent.id && chatGrant.runId === active.runId) {
+      if (!handoff && chatGrant?.agentId === agent.id && chatGrant.runId === active.runId) {
         return reply.code(409).send({ code: "browser_selection_conflict", error: "This Run currently controls the chat browser. Release it before using the saved browser; no tabs were closed." });
+      }
+      if (startingPine && !browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id)) {
+        return pauseForChrome("Pine access is unavailable for this Agent and saved profile.", "Ask the operator to grant Pine access.");
       }
       if (!browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id)) {
         const saved = browserProfiles.savedBrowser();
@@ -785,11 +883,22 @@ export function registerAgentRuntimeToolRoutes(
         return reply.code(202).send({ code: "saved_browser_permission_pending", decisionId: decision.id, message: "A saved-browser approval is waiting for the operator in Ponderosa. End this Run without asking them to re-lend the browser. After approval resumes you, call ponderosa_browser_open with browser: saved again." });
       }
       const savedScope = projectBrowserScope("saved-browser");
-      const current = projectBrowserSessions.get(savedScope.agentId);
+      let current = projectBrowserSessions.get(savedScope.agentId);
+      if (startingPine && (!current || current.status === "closed") && !projectBrowserGrants.has("saved-browser")) {
+        try {
+          current = await projectBrowserSessions.open(savedScope, undefined, "operator", undefined,
+            process.platform === "linux", process.platform === "linux");
+        } catch {
+          return pauseForChrome("The authorized saved Pine browser did not open.", "Ask the operator to check the saved browser.");
+        }
+      }
       if (!current || current.status !== "ready") {
         return reply.code(409).send({ code: "saved_browser_unavailable", error: "The saved browser is not open. Ask the operator to reopen it; no replacement was started." });
       }
-      if (current.manualControl && current.manualControl !== "automation") {
+      if (startingPine && current.profileId !== browserProfiles.savedBrowser()?.profileId) {
+        return pauseForChrome("The authorized Pine profile is unavailable.", "Ask the operator to reopen the saved Pine profile.");
+      }
+      if (current.privateSignIn || (current.manualControl && current.manualControl !== "automation")) {
         return reply.code(409).send({ code: "saved_browser_connection_required", error: "The saved browser is under manual control. The operator must connect Chrome for agent access; its tabs were not replaced." });
       }
       const existing = projectBrowserGrants.get("saved-browser");
@@ -801,7 +910,7 @@ export function registerAgentRuntimeToolRoutes(
         projectBrowserGrants.set("saved-browser", grant);
         try {
           await projectBrowserSessions.setControl(savedScope, "agent", current.controlEpoch);
-          if (projectBrowserGrants.get("saved-browser") !== grant || !browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id) || activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active)) {
+          if ((handoff && !stillEligible()) || projectBrowserGrants.get("saved-browser") !== grant || !browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id) || activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active)) {
             const latest = projectBrowserSessions.get(savedScope.agentId);
             if (latest?.status === "ready" && latest.controlOwner === "agent") await projectBrowserSessions.setControl(savedScope, "operator", latest.controlEpoch);
             throw new BrowserSessionError("Saved browser access changed before it could be granted.", 409);
@@ -813,9 +922,16 @@ export function registerAgentRuntimeToolRoutes(
         }
       }
     }
+    if (handoff && chromeRoute && stillEligible() && projectBrowserGrants.get("saved-browser")?.runId === active.runId) {
+      projectBrowserGrants.delete(chatOwnerId);
+      chromeRoute.pine = true;
+      chromeRoute.requireInspect = true;
+      savedBrowserUsedByRun.add(active);
+      return pauseForChrome("Chrome went offline and this Run now controls Pine.", "Inspect Pine before continuing. Chrome tabs and form state were not transferred.");
+    }
     const savedGrant = projectBrowserGrants.get("saved-browser");
     if (savedGrant?.agentId === agent.id && savedGrant.runId === active.runId) savedBrowserUsedByRun.add(active);
-    if (request.body?.operation !== "open" && savedBrowserUsedByRun.has(active) &&
+    if ((request.body?.operation !== "open" || chromeRoute?.pine) && savedBrowserUsedByRun.has(active) &&
         (savedGrant?.agentId !== agent.id || savedGrant.runId !== active.runId)) {
       const authorized = browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id);
       return reply.code(409).send(authorized
@@ -835,10 +951,17 @@ export function registerAgentRuntimeToolRoutes(
           runId: active.runId,
           conversationId: chat.id,
         };
+    const confirm = (session: {activePageId?: string}) => {
+      if (chromeRoute && !chromeRoute.pine) chromeRoute.lastConfirmed = {
+        operation, pageId: session.activePageId,
+        ...(operation === "act" && typeof request.body.attempt_id === "string" && { attemptId: request.body.attempt_id }),
+      };
+    };
     try {
       switch (request.body?.operation) {
         case "open": {
           const session = await sessionManager.open(scope, request.body.url);
+          confirm(session);
           const snapshot = await sessionManager.inspect(scope);
           if (borrowingProjectBrowser && ownerProjectId === "saved-browser") savedBrowserUsedByRun.add(active);
           else savedBrowserUsedByRun.delete(active);
@@ -847,6 +970,7 @@ export function registerAgentRuntimeToolRoutes(
         case "navigate": {
           if (typeof request.body.url !== "string") throw new BrowserSessionError("url is required");
           const session = await sessionManager.navigate(scope, request.body.url, "agent");
+          confirm(session);
           return { session, snapshot: await sessionManager.inspect(scope) };
         }
         case "inspect": {
@@ -854,16 +978,20 @@ export function registerAgentRuntimeToolRoutes(
             throw new BrowserSessionError("selector must be a string");
           }
           const session = sessionManager.get(scope.agentId);
+          const snapshot = await sessionManager.inspect(scope, request.body.selector as string | undefined);
+          if (chromeRoute) chromeRoute.requireInspect = false;
+          if (session && !chromeRoute?.lastConfirmed) confirm(session);
           return {
             session,
             pages: session ? { activePageId: session.activePageId, pages: session.pages } : undefined,
-            snapshot: await sessionManager.inspect(scope, request.body.selector as string | undefined),
+            snapshot,
           };
         }
         case "new_page": {
           const current = sessionManager.get(scope.agentId);
           if (!current) throw new BrowserSessionError("browser session is unavailable", 404);
           const session = await sessionManager.newPage(scope, current.controlEpoch, "agent");
+          confirm(session);
           return { session, pages: { activePageId: session.activePageId, pages: session.pages } };
         }
         case "switch_page": {
@@ -871,6 +999,7 @@ export function registerAgentRuntimeToolRoutes(
           const current = sessionManager.get(scope.agentId);
           if (!current) throw new BrowserSessionError("browser session is unavailable", 404);
           const session = await sessionManager.activatePage(scope, request.body.page_id, "agent", current.controlEpoch);
+          confirm(session);
           return { session, pages: { activePageId: session.activePageId, pages: session.pages }, snapshot: await sessionManager.inspect(scope) };
         }
         case "close_page": {
@@ -878,6 +1007,7 @@ export function registerAgentRuntimeToolRoutes(
           const current = sessionManager.get(scope.agentId);
           if (!current) throw new BrowserSessionError("browser session is unavailable", 404);
           const session = await sessionManager.closePage(scope, request.body.page_id, "agent", current.controlEpoch);
+          confirm(session);
           return { session, pages: { activePageId: session.activePageId, pages: session.pages }, snapshot: await sessionManager.inspect(scope) };
         }
         case "upload": {
@@ -894,6 +1024,7 @@ export function registerAgentRuntimeToolRoutes(
             "agent",
             current.controlEpoch,
           );
+          confirm(response.session);
           return {
             session: response.session,
             upload: response.upload,
@@ -902,8 +1033,33 @@ export function registerAgentRuntimeToolRoutes(
           };
         }
         case "act": {
-          const session = await sessionManager.act(scope, request.body);
-          return { session, snapshot: await sessionManager.inspect(scope) };
+          if (!chromeRoute || chromeRoute.pine) {
+            const session = await sessionManager.act(scope, request.body);
+            return { session, snapshot: await sessionManager.inspect(scope) };
+          }
+          if (chromeAttempt && request.body.consequence) chromeRoute.attempts.add(chromeAttempt);
+          let session;
+          try {
+            session = await sessionManager.act(scope, request.body);
+          } catch (error) {
+            const current = sessionManager.get(scope.agentId);
+            if (current?.id === chromeRoute.sessionId && projectBrowserGrants.get(chatOwnerId) === projectGrant) {
+              if (current.localActionUncertain) {
+                if (chromeAttempt) chromeRoute.uncertainAttemptId = chromeAttempt;
+                return reconcileChrome();
+              }
+              if (chromeAttempt && error instanceof BrowserSessionError && error.code === "chrome_target_moved") {
+                chromeRoute.attempts.delete(chromeAttempt);
+              }
+            }
+            throw error;
+          }
+          confirm(session);
+          try {
+            return { session, snapshot: await sessionManager.inspect(scope) };
+          } catch {
+            return { outcome: "confirmed", note: "Chrome confirmed the action. The follow-up view is unavailable. Check the page before continuing." };
+          }
         }
         case "console":
           return sessionManager.consoleQuery(scope, request.body.query);

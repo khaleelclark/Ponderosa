@@ -103,6 +103,11 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
     activationId??null,activationId??null,activationId??null,agent.activeEngine,agent.activeEngine));
 }
 
+// These tool definitions and prompt contract are fixed for this process.
+const transitionToolContracts = [false, true].map(memory =>
+ providerToolContractHash([...providerDynamicTools(memory),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
+);
+
 export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
   project=agent&&store.getChatContext(agent.conversationId),memory=localMemoryFor(app),session=store.resumeSessionState(agentId);
@@ -113,7 +118,7 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  try{const packet=store.acceptedProviderSessionInput(agentId);
   contractEvidence=packet&&[packet.executionId,packet.systemPromptHash,typeof packet.exactSystemPrompt==='string'?createHash('sha256').update(packet.exactSystemPrompt).digest('hex'):null,packet.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:null];
  }catch{contractEvidence='saved_contract_unavailable';}
- const currentTools=providerToolContractHash([...providerDynamicTools(Boolean(memory)),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt());
+ const currentTools=transitionToolContracts[memory?1:0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const prefs=workspace.getPreferences();
  const fingerprint=['settings-transition.v3',currentTools,contractEvidence,row,session,
@@ -178,6 +183,7 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
  const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM activation_sources held
   JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'
+    AND a.state IN ('pending','retry_pending','attached','outcome_unknown')
     AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}`).all() as Array<{id:string;project_id:string;agent_id:string}>;
  for(const row of rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);

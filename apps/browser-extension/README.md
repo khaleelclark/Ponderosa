@@ -1,67 +1,25 @@
-# Ponderosa Local Browser — experimental window connection (0.4.1)
+# Ponderosa Chrome Sharing preview
 
-Connect one explicitly chosen Chrome/Edge desktop window to a Ponderosa Chat.
-Existing and subsequently added HTTPS application tabs in that window are included.
-Use a dedicated window containing only the work you want Ponderosa to access.
-Other windows are outside the grant. This is an unpacked extension, not a store release.
+Chrome Sharing pairs a Chrome profile with a Ponderosa instance. After pairing, turn on **Share all Chrome windows** to give Ponderosa access to eligible HTTPS tabs in every normal window in that profile, including tabs opened later. Pairing starts with sharing off.
 
-## Install and connect
+## Install and pair
 
-1. Keep the extracted extension folder somewhere permanent. Open
-   `chrome://extensions` or `edge://extensions`, enable Developer mode, then
-   **Load unpacked** and select the folder containing `manifest.json`.
-   For an upgrade, disconnect the old extension and replace it with this version.
-   Chrome may ask you to approve the added tabs permission.
-2. In Ponderosa's Browser choose **… → Connect local browser** and create a code.
-   The private code expires after five minutes; a connected window has no fixed
-   five-minute lifetime.
-3. Open a dedicated normal browser window. Connect before or after signing in,
-   even on a sign-in/new-tab page. Leave unrelated personal tabs in another window.
-4. From that window, open the extension. Enter the Ponderosa
-   HTTPS origin and pairing code, confirm the window-wide grant, and choose
-   **Connect this window**. Approve server-hostname access if requested.
-5. Back in Ponderosa select the connected window. Use the normal tab strip to
-   view, switch, create, and close tabs. Give a running Agent control using the
-   existing Browser options when ready.
+1. Extract the preview ZIP to a folder you can keep. Open `chrome://extensions`, turn on **Developer mode**, then choose **Load unpacked** and select the folder containing `manifest.json`.
+2. From the Pine Browser panel, create a Chrome Sharing pairing code for the Ponderosa instance you want to use. The code expires after five minutes.
+3. Open the extension and enter the Ponderosa HTTPS address and pairing code. Choose **Pair with Ponderosa**, then approve access to the server address.
+4. Check the instance address shown in the extension and turn on **Share all Chrome windows**. Return to Pine Browser to open the shared Chrome tabs.
 
-## Boundaries
+## Control access
 
-- One connected window, up to 50 HTTPS application tabs. Blank tabs created by
-  Ponderosa are supported; Chrome/Edge settings/new-tab pages are not automated.
-- The extension uses the tabs permission to enumerate the selected window and
-  debugger permission to interact with its tabs. No arbitrary remote JavaScript
-  or CDP commands are accepted. Credentials, cookies and profiles are not copied.
-- New tabs inside the connected window are included. Popup windows are **not**
-  automatically included. Moving a tab out removes access. Closing the window
-  ends the connection. Watching another tab does not change the Agent's work target.
-- **Pause for manual control** detaches all controlled tabs but keeps the pairing.
-  Known sign-in URLs or encountered password/OTP forms automatically pause access.
-  Finish signing in directly in Chrome/Edge, then explicitly choose **Resume browser
-  access** in the extension. No new code is needed. Paused commands and screenshots
-  are blocked, and interrupted commands are never replayed. **Disconnect window**
-  ends the pairing without closing tabs. Network failures and browser/server
-  restarts still require a new pairing; these are distinct from an authentication pause.
-- Agents can attach authorized chat artifacts (PDF, DOCX, or text, up to 10 MiB)
-  to a selected file input. Bytes are transferred in memory; no access to arbitrary
-  local paths is granted. With multiple file inputs, supply an explicit selector.
-  Embedded cross-origin frame upload controls are not supported yet. Attachment
-  verification confirms the file input, not a successful final site submission.
-  Downloads remain manual. Resizing Ponderosa does not resize Chrome.
-- A short-lived, non-interactive Agent cursor marks click, fill, typing, and
-  scroll actions in the connected tab. It is hidden from Agent inspection and
-  screenshots and cleared when browser control pauses or disconnects. Agent
-  tools issue discrete actions, so the cursor marks action targets rather than
-  pretending to track continuous mouse motion.
-- Google/iCIMS compatibility is not guaranteed. This does not bypass CAPTCHA or
-  authentication restrictions. Manual Chrome/Edge consent and real sign-in testing
-  remain user qualification.
+- Normal windows in the paired Chrome profile are in scope, with up to 50 eligible tabs. Incognito, other profiles, Chrome settings and other internal pages are excluded. Blank tabs opened by Ponderosa can be used to navigate to an HTTPS site.
+- Tabs retain their identity when moved between windows. Refresh the tab list if a tab moves before a command is sent. Selecting a tab in Pine Browser keeps Chrome's current focus. Bring a background tab to the front in Chrome to see its live frame.
+- Choose **Take manual control** before signing in or entering sensitive information. Known sign-in pages and detected password or one-time-code inputs pause automation. Choose **Resume sharing** when ready.
+- Turn off **Share all Chrome windows** to stop active access and release the connection while keeping the pairing. Use **Forget pairing** to remove the pairing from this Chrome profile. Sharing stays off after a Chrome restart. A server restart or expired pairing may require a fresh code.
+- The extension uses a fixed set of Chrome debugger commands. It keeps the pairing token on the device and sends it only to the selected server. Cookies, password stores, and profiles are never exported. Managed PDF, DOCX, and text attachments up to 10 MiB go to a selected file input. Downloads remain manual.
+- The Agent cursor marks the coordinates of pointer, click, and text actions. It disappears when the action finishes, the tab switches, or you take control.
 
-Build: `pnpm --filter @ponderosa/browser-extension build`. Load `dist`, not `src`.
-Maintained transport checks are in `tests/browser/local-browser-transport.test.mjs`,
-registered in the server lane of the root runner `tests/shared/run-tests.mjs`.
-This package has no `test:built` script, and the former
-`test/extension-load.check.mjs` is not retained. The controlled transport checks do
-not load an installed MV3 extension or qualify sign-in, current local-window
-pairing availability, or native-browser parity. New local-window pairing remains
-deferred for this release; the retained experimental instructions above do not
-make it a current setup path.
+## Build and test
+
+Run `pnpm --filter @ponderosa/browser-extension build` from the repository root. Load `apps/browser-extension/dist` as the unpacked extension.
+
+Run `xvfb-run -a node apps/browser-extension/test/chrome-sharing.mjs` on Linux with Playwright Chromium and OpenSSL installed. It creates a temporary browser profile, uses a synthetic HTTPS site and transport, and removes the profile after the test. Its optional `SHARING_PLAYWRIGHT` and `SHARING_CHROME` environment variables select local Playwright and Chromium binaries.

@@ -8,6 +8,15 @@ import type { HistoryWindowDto } from "./common.js";
 import type { ProjectDto, ProjectSort } from "./projects.js";
 import type { AssetDto } from "./artifacts.js";
 
+/** First observed failure of one continuous browser broker admission hold. */
+export interface BrowserBrokerHoldDto {
+  failedAt: string;
+  phase: "startup" | "lease" | "custody";
+  code: "timeout" | "lease_rejected" | "unresolved_custody" | "unknown";
+  reason: string;
+  recoveredAt?: string;
+}
+
 /** Durable switches for the two operator-visible communication scopes. */
 export interface NotificationPreferencesDto {
   directResponses: boolean;
@@ -40,6 +49,8 @@ export interface BranchFolderDto {
 }
 
 export interface WorkspacePreferencesDto {
+  /** Installation-wide, operator-set Codex MCP approvals. */
+  connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
   notificationScopes?: Record<string, "all" | "attention" | "muted">;
   /** Presentation-only, single-level Project groups in the navigation rail. */
@@ -692,6 +703,7 @@ export interface DecisionDto {
    * runtime bridge. Sensitive URLs and submitted fields are never persisted. */
   runtimeAction?: {
     kind: "mcp_elicitation";
+    approval?: boolean;
     mode: "url" | "form" | "openai/form";
     serverName: string;
   };
@@ -831,6 +843,7 @@ export interface WorkspaceFileViewDto {
 
 export interface BrowserPageDto {
   id: string;
+  windowId?: string;
   loading?: boolean;
   title?: string;
   url?: string;
@@ -943,6 +956,9 @@ export interface BrowserSessionDto {
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   /** Explicit private sign-in pause; viewers must not reconnect automatically. */
   privateSignIn?: boolean;
@@ -976,11 +992,16 @@ export interface BrowserSessionDto {
 
 /** An operator browser owned by one Chat, or the explicitly shared saved singleton. */
 export interface ProjectBrowserSessionDto {
+  /** Routing policy on the current or pending Chrome grant. */
+  browser?: ChromeBrowserGrantMode;
   owner?: BrowserOwner;
   profileMode?: BrowserProfileMode;
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   privateSignIn?: boolean;
   id: string;
@@ -1013,7 +1034,11 @@ export interface SavedBrowserDto {
   promotedAt: string;
 }
 
+export type ChromeBrowserGrantMode = "chrome" | "chrome_with_pine_fallback";
+
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Chrome routing policy for the current or next exact Run grant. */
+  browser?: ChromeBrowserGrantMode;
   /** Required when granting the instance-wide saved browser to a chat's Agent. */
   controllerProjectId?: string;
   nextRun?: boolean;
@@ -1140,11 +1165,14 @@ export interface ReadinessDto {
     workflowAuthorities:number;
     providerAuthorities: number;
     browserAuthorities: number;
+    /** Durable checkpoints without an exact live authority or observed termination. */
+    retainedBrowserCustody: number;
+    browserBrokerHold?: BrowserBrokerHoldDto;
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */
     blockers: Array<{
-      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "project_cleanup" | "agent_cleanup";
+      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "browser_custody" | "browser_broker" | "project_cleanup" | "agent_cleanup";
       reason: string;
       id?: string;
       projectId?: string;
@@ -1164,6 +1192,7 @@ export interface ReadinessDto {
     processContainment: ReadinessCheckDto;
     /** Browser profile/upload residue awaiting durable cleanup. Diagnostic only. */
     browserResidueCleanup: ReadinessCheckDto;
+    retainedBrowserCustody: ReadinessCheckDto;
     runtimes: ReadinessCheckDto;
     communicationMigration: ReadinessCheckDto;
   };

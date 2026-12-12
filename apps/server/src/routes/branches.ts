@@ -29,7 +29,7 @@ import {jobRadarOperatorOrigin} from '../job-radar-service.js';
 import {resolveBranchDiagnostic} from '../branch-diagnostic.js';
 import {workspaceNotificationPage} from './notifications.js';
 
-export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
+export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; deploymentAdmission?: Parameters<typeof branchOperationalSummary>[6]; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
   const { branches, store, sources, notify } = context;
   // These routes inherit the existing operator-only request hook. Agent capability
   // tokens cannot turn Branch read access into private historical Request access.
@@ -482,7 +482,7 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       return providers.get(id)!;
     };
     const project=async(items:typeof executions.activeExecutions.items)=>Promise.all(items.map(async({budgetWait,...item})=>{
-      const summary=await branchOperationalSummary(store.sqlite,{id:item.id,state:item.state,...(budgetWait?{budgetWait}:{})},providerStatus,false);
+      const summary=await branchOperationalSummary(store.sqlite,{id:item.id,state:item.state,...(budgetWait?{budgetWait}:{})},providerStatus,false,undefined,undefined,context.deploymentAdmission);
       return {...item,operational:{state:summary.state,label:summary.label}};
     }));
     const branchIds=[...new Set(attention.items.flatMap(item=>item.branchId?[item.branchId]:[]))];
@@ -830,7 +830,12 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
   });
   app.get<{ Params: { id: string; versionId: string } }>('/api/branches/:id/versions/:versionId', async (request, reply) => branches.version(request.params.id, request.params.versionId) ?? reply.code(404).send({ error: 'Branch version not found' }));
   app.get<{ Params: { id: string }; Querystring: { before?: string; state?: string | string[]; mergeFor?:string } }>('/api/branches/:id/executions', async (request, reply) => {
-    try { return branches.listExecutions(request.params.id, request.query.before, request.query.state,request.query.mergeFor); }
+    try {
+      const items=branches.listExecutions(request.params.id,request.query.before,request.query.state,request.query.mergeFor);
+      return context.deploymentAdmission?.().paused
+        ? items.map(item=>item.state==='queued'&&!item.stopping?{...item,deploymentPaused:true}:item)
+        : items;
+    }
     catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : 'Invalid history cursor' }); }
   });
   app.get<{ Params: { id: string; digest: string } }>('/api/branches/:id/results/:digest', (request, reply) => {
@@ -846,7 +851,8 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       (activationId,projectId,agentId)=>context.workspace?.findNotification(notice=>
         notice.projectId===projectId&&notice.agentId===agentId&&notice.status==='open'&&!notice.recoveredAt&&
         ['blocked','contract_evidence_pending'].includes(notice.workContext?.state??'')&&
-        Boolean(notice.workContext?.activationIds?.includes(activationId)),true)?.body
+        Boolean(notice.workContext?.activationIds?.includes(activationId)),true)?.body,
+      context.deploymentAdmission
     ):reply.code(404).send({error:"Execution not found"});
   });
   app.get<{Params:{id:string};Querystring:{cursor?:string;gate?:string}}>('/api/branch-executions/:id/actions',async(request,reply)=>{

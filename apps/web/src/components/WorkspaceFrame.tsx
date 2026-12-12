@@ -1,9 +1,7 @@
 import ViewCarouselOutlinedIcon from "@mui/icons-material/ViewCarouselOutlined";
-import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
-import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
 import {
   Box,
-  IconButton,
+  Button,
   Stack,
   Menu,
   MenuItem,
@@ -20,7 +18,6 @@ import {
   useId,
   useLayoutEffect,
   useRef,
-  useSyncExternalStore,
   useState,
   type ReactElement,
   type ReactNode,
@@ -32,70 +29,6 @@ import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 
 type WorkspaceTabItem<T extends string> = { value: T; label: string; shortLabel?: string; icon?: ReactElement; disabled?: boolean; description?: string };
 
-const WORKSPACE_HEADER_COLLAPSED_KEY = "ponderosa.workspace-header.collapsed.v1";
-const workspaceHeaderListeners = new Set<() => void>();
-let memoryHeaderCollapsed = false;
-
-function readHeaderCollapsed(): boolean {
-  try {
-    if (typeof window === "undefined") return memoryHeaderCollapsed;
-    const stored = window.localStorage.getItem(WORKSPACE_HEADER_COLLAPSED_KEY);
-    return stored === null ? memoryHeaderCollapsed : stored === "true";
-  } catch {
-    return memoryHeaderCollapsed;
-  }
-}
-
-function subscribeHeaderCollapsed(listener: () => void): () => void {
-  workspaceHeaderListeners.add(listener);
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key !== WORKSPACE_HEADER_COLLAPSED_KEY) return;
-    memoryHeaderCollapsed = event.newValue === "true";
-    listener();
-  };
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", handleStorage);
-  }
-  return () => {
-    workspaceHeaderListeners.delete(listener);
-    if (typeof window !== "undefined") {
-      window.removeEventListener("storage", handleStorage);
-    }
-  };
-}
-
-function writeHeaderCollapsed(collapsed: boolean): void {
-  memoryHeaderCollapsed = collapsed;
-  try {
-    window.localStorage.setItem(
-      WORKSPACE_HEADER_COLLAPSED_KEY,
-      String(collapsed),
-    );
-  } catch {
-    // The in-memory preference keeps controls usable without device storage.
-  }
-  workspaceHeaderListeners.forEach(listener => listener());
-}
-
-export function useWorkspaceHeaderCollapse(): {
-  collapsed: boolean;
-  toggleCollapsed(): void;
-} {
-  const mobile = useMediaQuery("(max-width: 899.95px)");
-  const [mobileCollapsed, setMobileCollapsed] = useState(true);
-  const collapsed = useSyncExternalStore(
-    subscribeHeaderCollapsed,
-    readHeaderCollapsed,
-    () => false,
-  );
-  return {
-    collapsed: mobile ? mobileCollapsed : collapsed,
-    toggleCollapsed: () => mobile
-      ? setMobileCollapsed(value => !value)
-      : writeHeaderCollapsed(!collapsed),
-  };
-}
-
 export interface TabbedWorkspaceFrameProps<T extends string> {
   icon: ReactElement;
   title: string;
@@ -106,11 +39,8 @@ export interface TabbedWorkspaceFrameProps<T extends string> {
   actions?: ReactNode;
   /** Reuse the persistent usage owner through an owner-specific action menu. */
   primaryActions?: ReactNode;
-  actionRow?: ReactNode;
-  /** A collapsed owner may reuse shared controls through its own action menu. */
-  collapsedActions?: ReactNode;
-  /** Keep owner status beside identity, ahead of shared usage controls. */
-  statusBeforePrimaryActions?: boolean;
+  /** Fold secondary controls into the owner menu when header space is limited. */
+  compactActions?: ReactNode;
   tabs: {
     idPrefix?: string;
     activeLabel?: string;
@@ -137,12 +67,6 @@ const shortTabSx = { px: 1.25, gap: .375 } as const;
 function workspaceTabLabel(item: WorkspaceTabItem<string>, density: TabDensity) {
   return density === "short" ? item.shortLabel ?? item.label : item.label;
 }
-const headerControl = {
-  width: layout.iconControlSize,
-  height: layout.iconControlSize,
-  [touch]: { width: layout.touchTarget, height: layout.touchTarget },
-};
-
 // MUI Tabs needs to clone its selection and keyboard props onto the Tab.
 const WorkspaceTab = forwardRef<HTMLDivElement, TabProps>(function WorkspaceTab(props, ref) {
   const tab = <Tab {...props} ref={ref} />;
@@ -191,21 +115,21 @@ export function WorkspaceTabBar<T extends string>({ value, items, onChange, labe
   );
 }
 
-function WorkspaceTabPicker<T extends string>({ value, items, onChange, label, activeLabel }: TabbedWorkspaceFrameProps<T>["tabs"]): JSX.Element {
+function WorkspaceTabPicker<T extends string>({ value, items, onChange, label, activeLabel, idPrefix }: TabbedWorkspaceFrameProps<T>["tabs"]): JSX.Element {
   const id = useId();
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const active = items.find(item => item.value === value);
   const name = `${label}: ${activeLabel ?? active?.label ?? "Choose view"}`;
   return <>
-    <Tooltip title={name} disableInteractive>
-      <IconButton aria-label={name} aria-haspopup="menu" aria-controls={anchor ? id : undefined}
-        aria-expanded={Boolean(anchor)} onClick={event => setAnchor(event.currentTarget)}
-        sx={{ ...headerControl, bgcolor: "action.selected", color: "secondary.main" }}>
-        {active?.icon ?? <ViewCarouselOutlinedIcon fontSize="small" />}
-      </IconButton>
-    </Tooltip>
+    <Button id={idPrefix ? `${idPrefix}-view-picker` : undefined} aria-label={name} aria-haspopup="menu" aria-controls={anchor ? id : undefined}
+      aria-expanded={Boolean(anchor)} onClick={event => setAnchor(event.currentTarget)}
+      startIcon={active?.icon ?? <ViewCarouselOutlinedIcon fontSize="small" />}
+      sx={{ minHeight: layout.controlHeight, [touch]: { minHeight: layout.touchTarget },
+        px: 1, whiteSpace: "nowrap", bgcolor: "action.selected", color: "secondary.main" }}>
+      Views
+    </Button>
     <Menu id={id} open={Boolean(anchor)} anchorEl={anchor} onClose={() => setAnchor(null)}
-      slotProps={{ list: { "aria-label": label } }}>
+      slotProps={{ list: { "aria-label": label, sx: { [touch]: { "& .MuiMenuItem-root": { minHeight: layout.touchTarget } } } } }}>
       {items.map(item => <MenuItem key={item.value} selected={item.value === value} aria-current={item.value === value ? "page" : undefined} disabled={item.disabled}
         onClick={() => { setAnchor(null); onChange(item.value); }}>
         {item.icon && <ListItemIcon>{item.icon}</ListItemIcon>}
@@ -312,9 +236,8 @@ export function CompactWorkspaceHeader({
 /** Chat, Agent and Workflow share the same responsive identity and navigation. */
 export function TabbedWorkspaceFrame<T extends string>({
   icon, title, titleControl, context, meta, status, actions, primaryActions,
-  actionRow, collapsedActions, statusBeforePrimaryActions = false, tabs,
+  compactActions, tabs,
 }: TabbedWorkspaceFrameProps<T>): JSX.Element {
-  const { collapsed, toggleCollapsed } = useWorkspaceHeaderCollapse();
   const mobile = useMediaQuery("(max-width: 899.95px)");
   const touchTargets = useMediaQuery("(max-width: 899.95px), (pointer: coarse)");
   const row = useRef<HTMLDivElement>(null);
@@ -323,7 +246,8 @@ export function TabbedWorkspaceFrame<T extends string>({
   const navigation = useRef<HTMLSpanElement>(null);
   const fullTabs = useRef<HTMLDivElement>(null);
   const shortTabs = useRef<HTMLDivElement>(null);
-  const [fit, setFit] = useState({ density: "icon" as TabDensity, icons: false, divider: false });
+  const [fit, setFit] = useState({ density: "icon" as TabDensity, icons: false, divider: false, compact: mobile });
+  const compact = compactActions !== undefined && fit.compact;
   const targetSize = touchTargets ? layout.touchTarget : layout.controlHeight;
   const iconWidth = tabs.items.length * targetSize;
   useLayoutEffect(() => {
@@ -337,7 +261,7 @@ export function TabbedWorkspaceFrame<T extends string>({
       const chrome = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 3 * parseFloat(style.columnGap);
       const available = container.clientWidth - chrome - controls.getBoundingClientRect().width - leading.offsetWidth;
       const heading = titleBox.querySelector("h1");
-      const titleWidth = (heading?.scrollWidth ?? titleBox.scrollWidth) + (mobile || collapsed ? 0 : 28);
+      const titleWidth = (heading?.scrollWidth ?? titleBox.scrollWidth) + (mobile ? 0 : 28);
       const reserve = (minimum: number, maximum: number) => Math.min(maximum * em, Math.max(minimum * em, titleWidth));
       // Budget against the same typography and padding the actual tabs use.
       const fullWidth = full.getBoundingClientRect().width + reserve(6, 13);
@@ -347,23 +271,22 @@ export function TabbedWorkspaceFrame<T extends string>({
         : available >= shortWidth ? "short"
         : "icon";
       const icons = available >= iconWidth + reserve(mobile ? 4 : 6, mobile ? 5 : 8);
-      // Budget the rule and its margins only after choosing a labeled mode.
-      const divider = density !== "icon" && available >= (density === "full" ? fullWidth : shortWidth) + 15;
-      setFit(previous => previous.density === density && previous.icons === icons && previous.divider === divider
-        ? previous : { density, icons, divider });
+      const divider = !mobile && available >= (
+        density === "full" ? fullWidth : density === "short" ? shortWidth : iconWidth + reserve(6, 8)
+      ) + 15;
+      const compact = container.clientWidth < 40 * em;
+      setFit(previous => previous.density === density && previous.icons === icons &&
+        previous.divider === divider && previous.compact === compact ? previous : { density, icons, divider, compact });
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     [container, titleBox, controls, leading, full, short].forEach(node => observer.observe(node));
     return () => observer.disconnect();
-  }, [collapsed, iconWidth, mobile]);
+  }, [compact, iconWidth, mobile, tabs.value, title]);
 
   const density = fit.density;
-  const band = !collapsed && (mobile || (density === "icon" && !fit.icons));
-  const picker = collapsed && density === "icon" && !fit.icons;
-  const hasAlternateControls = collapsed && collapsedActions !== undefined;
-  const toggleLabel = collapsed ? "Expand Workspace Header" : "Collapse Workspace Header";
+  const picker = tabs.value === false || (density === "icon" && !fit.icons);
 
   return (
     <Box data-workspace-header sx={theme => ({
@@ -389,8 +312,8 @@ export function TabbedWorkspaceFrame<T extends string>({
       </Box>
       <Box ref={row} sx={{
         display: "grid",
-        gridTemplateColumns: band ? "auto minmax(0, 1fr) auto" : "auto minmax(0, 1fr) max-content auto",
-        gridTemplateAreas: band ? '"nav identity actions" "tabs tabs tabs"' : '"nav identity tabs actions"',
+        gridTemplateColumns: "auto minmax(0, 1fr) max-content auto",
+        gridTemplateAreas: '"nav identity tabs actions"',
         alignItems: "center",
         columnGap: { xs: .25, md: .75 },
         minHeight: layout.workspaceHeaderHeight,
@@ -407,46 +330,32 @@ export function TabbedWorkspaceFrame<T extends string>({
               "& > .MuiStack-root > h1": { ml: 0, fontSize: ".9375rem" },
             },
           } : {}) }}>
-            {titleControl ?? (mobile || collapsed
+            {titleControl ?? (mobile
               ? <Typography component="h1" variant="body2" fontWeight={750} noWrap title={title}>{title}</Typography>
               : <IconTitle icon={icon} title={title} component="h1" />)}
-            {!collapsed && context && <Box sx={{ minWidth: 0, overflow: "hidden" }}>{context}</Box>}
           </Box>
-          {statusBeforePrimaryActions && status}
+          {!compact && context && <Box sx={{ minWidth: 0, overflow: "hidden", flex: "0 2 auto" }}>{context}</Box>}
         </Box>
         <Box data-tab-density={picker ? "picker" : density} sx={{
-          gridArea: "tabs", display: "flex", alignItems: "center", minWidth: 0, justifySelf: band ? "stretch" : "start",
-          ...(band ? {
-            display: "flex", alignItems: "center", justifyContent: mobile ? "space-between" : "flex-end", gap: .5,
-            borderTop: "1px solid", borderColor: "divider", gridColumn: "1 / -1",
-          } : {}),
+          gridArea: "tabs", display: "flex", alignItems: "center", minWidth: 0,
         }}>
           {picker ? <WorkspaceTabPicker {...tabs} /> : <WorkspaceTabBar {...tabs} density={density} />}
-          {!band && fit.divider && <Box aria-hidden data-workspace-tabs-divider sx={{
+          {!picker && fit.divider && <Box aria-hidden data-workspace-tabs-divider sx={{
             flex: "0 0 1px", alignSelf: "center", height: 20, bgcolor: "divider", ml: 1.25, mr: .5,
           }} />}
-          {mobile && band && meta && <Box sx={{ flex: "0 1 auto", minWidth: 0, pr: .5 }}>{meta}</Box>}
         </Box>
-        <Stack ref={trailing} direction="row" spacing={.25} sx={{
+        <Stack ref={trailing} data-workspace-header-actions direction="row" spacing={.25} sx={{
           gridArea: "actions", justifySelf: "end", alignItems: "center",
+          [touch]: { "& .MuiIconButton-root": { minWidth: layout.touchTarget, minHeight: layout.touchTarget } },
         }}>
-          {hasAlternateControls ? collapsedActions : <>
-            {!statusBeforePrimaryActions && status}
-            {!collapsed && !mobile && meta}
+          {status}
+          {compact ? compactActions : <>
+            {meta}
             {primaryActions === undefined ? <PrimaryHeaderActionsOutlet /> : primaryActions}
             {actions}
           </>}
-          <Tooltip title={toggleLabel} disableInteractive>
-            <IconButton size="small" aria-label={toggleLabel} aria-expanded={!collapsed} onClick={event => {
-              event.currentTarget.focus();
-              toggleCollapsed();
-            }} sx={headerControl}>
-              {collapsed ? <KeyboardArrowDownIcon /> : <KeyboardArrowUpIcon />}
-            </IconButton>
-          </Tooltip>
         </Stack>
       </Box>
-      {!collapsed && actionRow}
     </Box>
   );
 }

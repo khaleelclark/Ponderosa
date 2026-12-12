@@ -8,6 +8,7 @@ import {
   type BrowserOperatorRecordingAuthority,
 } from "./browser-session-manager.js";
 import { playwrightBrowserDriverFactory, type BrowserDriverFactory } from "./chrome-cdp-driver.js";
+import type { ProjectBrowserGrant } from "./routes/browsers.js";
 import type { ActiveRun } from "./app-contracts.js";
 import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import { BrowserProfileAuthority } from "./browser-profile-authority.js";
@@ -164,7 +165,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     browserProfiles,
     browserAdmissionAllowed,
   );
-  const projectBrowserGrants = new Map<string, { agentId: string; runId: string }>();
+  const projectBrowserGrants = new Map<string, ProjectBrowserGrant>();
   const service = !driverFactory && browserServiceSocket ? new BrowserServiceClient(browserServiceSocket) : undefined;
   // Project browsers remain broker-owned on every platform. macOS and Windows
   // use the ordinary CDP view, but must still survive an application restart.
@@ -372,12 +373,17 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   const projectBrowserDto = (projectId: string, session: BrowserSessionDto): ProjectBrowserSessionDto => {
     const grant = projectBrowserGrants.get(projectId);
     const ready = session.status === "ready";
+    const controlled = ready && session.controlOwner === "agent";
     return {
       id: session.id,
       nextRunAgentId: session.nextRunAgentId,
+      browser: controlled ? grant?.browser : session.nextRunAgentId ? projectBrowserSessions.nextRunBrowser(session) : undefined,
       profileMode: session.profileMode,
       location: session.location,
       localPaused: session.localPaused,
+      localDisconnectReason: session.localDisconnectReason,
+      localFallbackEligible: session.localFallbackEligible,
+      localActionUncertain: session.localActionUncertain,
       manualControl: session.manualControl,
       privateSignIn: session.privateSignIn,
       projectId: session.projectId,
@@ -387,8 +393,8 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       // persisted session projection instead of asking every client to
       // reinterpret stale control metadata after a reload.
       controlOwner: ready ? session.controlOwner : "operator",
-      ...(ready && grant ? { controllerAgentId: grant.agentId, controllerRunId: grant.runId } : {}),
-      ...(ready && grant ? { controllerAgentTitle: store.getAgent(grant.agentId)?.title, controllerProjectId: store.getAgent(grant.agentId)?.projectId } : {}),
+      ...(controlled && grant ? { controllerAgentId: grant.agentId, controllerRunId: grant.runId } : {}),
+      ...(controlled && grant ? { controllerAgentTitle: store.getAgent(grant.agentId)?.title, controllerProjectId: store.getAgent(grant.agentId)?.projectId } : {}),
       controlEpoch: session.controlEpoch,
       capabilities: session.capabilities,
       ...(session.url ? { url: session.url } : {}),
@@ -405,6 +411,11 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   };
 
   return {
+    verifyBrowserBrokerLease: service ? () => service.verifyLease() : undefined,
+    async verifyRetainedBrowserCustody(): Promise<boolean> {
+      const generations = await service?.checkCustody();
+      return projectBrowserSessions.unresolvedRetainedCustody(browserSessions, generations) === 0;
+    },
     restoreSharedBrowsers: async () => {
       // Recovery is an awaited startup obligation. Starting it from each
       // manager constructor allowed it to recreate residue directories after

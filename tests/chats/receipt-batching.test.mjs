@@ -405,6 +405,11 @@ test('uncertain retry-pending hold survives database reopen without blocking ano
  assert.equal(v3.holdSettingsTransitionReservation(input),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation({...input,scopeKey:'agent:wrong'}),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation(input),true);
+ const prepare = t.mock.method(db,'prepare');
+ assert.equal(v3.settingsTransitionReservationHeld(input),true);
+ assert.equal(prepare.mock.calls.some(call=>String(call.arguments[0]).includes('WITH attempts AS')),false,
+   'an unchanged reservation never scans historical prompt injections');
+ prepare.mock.restore();
  assert.equal(v3.deliveryReceiptsForCommunication(project.id,held.id)[0].settingsTransitionHold,'review_required');
  const prior=db.prepare('SELECT run_id,activation_id,attached_at,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(held.activationId);
  store.close();store=new AgentStore(root);db=store.sqlite;v3=new CoordinationV3Store(db);
@@ -543,7 +548,9 @@ test('unsupported-steer proof is lazy for ordinary receipt rows and retains the 
  const {transitionUnsubmittedActivationSql}=await import('../../packages/agents/dist/coordination-v3-transition-unsubmitted.js');
  const db=openCurrentMemoryDatabase();t.after(()=>db.close());
  const guarded=transitionUnsubmittedActivationSql('a');
- const legacy=guarded.replace('OR (CASE WHEN','OR (').replace('THEN NOT EXISTS','AND NOT EXISTS').replace('ELSE 0 END))','))');
+ const legacy=guarded.replaceAll('OR (CASE WHEN','OR (')
+  .replace('THEN (','AND (').replace('THEN NOT EXISTS','AND NOT EXISTS')
+  .replaceAll(/\n(\s*)ELSE 0 END\)/g,'\n$1)');
  // Ordinary rows cannot qualify for unsupported-steer recovery. Instrument the
  // expensive branch itself to prove SQLite never evaluates it for these rows.
  let evaluations=0;db.function('unsupported_probe',()=>{evaluations++;return 1;});

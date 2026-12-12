@@ -27,7 +27,7 @@ export class BranchScriptService {
   private readonly pendingScripts = new Map<string,BranchScriptLease>();
   private readonly active = new Map<string, { handle: RuntimeProcessHandle; done: Promise<void> }>();
   constructor(private readonly branches: BranchStore, private readonly store: AgentStore, private readonly workerId: string,
-    private readonly options: { reconcileScheduleHolds?: () => void; notifyAction?: (input: {dedupeKey:string;branchId:string;branchExecutionId:string;projectId?:string;chatId?:string;title:string;body:string})=>string; notifyGate?: (input:{dedupeKey:string;branchId:string;branchExecutionId:string;title:string;body:string})=>void; resolveGateNotification?: (dedupeKey:string)=>void; resources?: BranchResourceService; installations?:BranchInstallationService; maxConcurrentScripts?: number; appendAudit?: (event: WorkspaceEvent) => unknown } = {}) {
+    private readonly options: { canAdmit?: () => boolean; reconcileScheduleHolds?: () => void; notifyAction?: (input: {dedupeKey:string;branchId:string;branchExecutionId:string;projectId?:string;chatId?:string;title:string;body:string})=>string; notifyGate?: (input:{dedupeKey:string;branchId:string;branchExecutionId:string;title:string;body:string})=>void; resolveGateNotification?: (dedupeKey:string)=>void; resources?: BranchResourceService; installations?:BranchInstallationService; maxConcurrentScripts?: number; appendAudit?: (event: WorkspaceEvent) => unknown } = {}) {
     if (!Number.isSafeInteger(options.maxConcurrentScripts ?? 4) || (options.maxConcurrentScripts ?? 4) < 1) throw new Error("Invalid Script concurrency limit");
   }
   private publishAudit(): void { if (this.options.appendAudit) this.branches.publishAudit(this.options.appendAudit); }
@@ -49,7 +49,15 @@ export class BranchScriptService {
     await this.recoverScripts();
     this.publishAudit();
     if (this.stopped) { this.checkpointErrors(); return; }
-    if (!admit) { this.reconcileGateNotifications(); this.driveResources(false); await Promise.resolve(); this.checkpointErrors(); return; }
+    if (!admit || this.options.canAdmit?.() === false) {
+      this.branches.advance(undefined, false);
+      this.publishAudit();
+      this.reconcileGateNotifications();
+      this.driveResources(false);
+      await Promise.resolve();
+      this.checkpointErrors();
+      return;
+    }
     void this.options.installations?.tick().catch(() => undefined);
     this.branches.unitSaver.retryFailedSaves();
     this.branches.advance();
@@ -58,7 +66,7 @@ export class BranchScriptService {
     this.driveResources(admit);
     // Yield at resource start, not completion: stop must fence the next effect.
     await Promise.resolve();
-    if (this.stopped) { this.checkpointErrors(); return; }
+    if (this.stopped || this.options.canAdmit?.() === false) { this.checkpointErrors(); return; }
     if(this.options.notifyAction){
       for(const action of this.pendingActions.values())this.dispatchAction(action);
       for(let index=0;!this.stopped&&index<100;index++){
@@ -68,10 +76,10 @@ export class BranchScriptService {
     }
     // Waiting saver tickets consume no process slot and never await the global tick.
     for(const lease of this.pendingScripts.values()){
-      if(this.stopped || this.active.size >= (this.options.maxConcurrentScripts??4))break;
+      if(this.stopped || this.options.canAdmit?.() === false || this.active.size >= (this.options.maxConcurrentScripts??4))break;
       await this.dispatchScript(lease);
     }
-    for(let index=0;!this.stopped&&index<(this.options.maxConcurrentScripts??4)&&this.active.size<(this.options.maxConcurrentScripts??4);index++){
+    for(let index=0;!this.stopped&&this.options.canAdmit?.()!==false&&index<(this.options.maxConcurrentScripts??4)&&this.active.size<(this.options.maxConcurrentScripts??4);index++){
       const lease=this.branches.claimScript(this.workerId);if(!lease)break;
       this.pendingScripts.set(lease.attemptId,lease);await this.dispatchScript(lease);
     }

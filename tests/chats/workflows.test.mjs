@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import { AgentStore, WorkspaceStore, CoordinationV3Store } from '@ponderosa/agents';
@@ -688,13 +688,22 @@ test('UI018 maintenance excludes new upload references and retirement survives d
  registerDraftRoutes(app,service,workspace,8,()=>{},id=>reconciling.has(id));
  const put=async(owner,pendingSubmissions,extra={})=>{const current=workspace.getDraft(chat,owner);return app.inject({method:'PUT',url:`/api/conversations/${chat}/draft`,payload:{ownerId:owner,clientId:'tab',text:current.text,attachmentIds:[],expectedRevision:current.revision,pendingSubmissions,...extra}});};
  try{
+  const emptyOwner=randomUUID();
+  const unnecessary=()=>assert.fail('empty asset owner read conversation history');
+  assert.equal(await assets.reconcile(projectId,emptyOwner,unnecessary),0);
+  mkdirSync(path.join(root,'projects',projectId,'agents',emptyOwner,'attachments'),{recursive:true});
+  assert.equal(await assets.reconcile(projectId,emptyOwner,unnecessary),0);
+  const portableAssets=new AssetStore(root,{portableFiles:true});
+  try { assert.equal(await portableAssets.reconcile(projectId,emptyOwner,unnecessary),0); }
+  finally { portableAssets.close(); }
   const release=leaseAgentAssetReconciliation(new Map(),new Set(),()=>false,reconciling,chat);assert.ok(release);assert.equal(leaseAgentAssetReconciliation(new Map([[chat,1]]),new Set(),()=>false,new Set(),chat),undefined,'In-flight delivery excludes maintenance');
   const rejected=await put(ownerId,[target]);assert.equal(rejected.statusCode,409);assert.equal(workspace.getDraft(chat,ownerId).pendingSubmissions?.length??0,0,'Paused GC cannot admit an untracked old upload');release();
   assert.equal((await put(ownerId,[target])).statusCode,200);assert.equal((await put('another-owner',[other])).statusCode,200);
   const retirement=await put(ownerId,[target],{captureMetadataOnly:true,retirePendingSubmissionIds:[target.idempotencyKey]});assert.equal(retirement.statusCode,200);assert.ok(!retirement.json().pendingSubmissions?.length,'Logical removal completes before GC');
   const retained=new Set(workspace.draftRecoveryInventory().flatMap(item=>item.pendingUploads.filter(upload=>upload.agentId===chat).flatMap(upload=>upload.attachmentIds)));assert.ok(retained.has(shared.id));assert.ok(!retained.has(staged.id));
-  const complete=assets.completeDeletion;assets.completeDeletion=async()=>{throw Error('Controlled delayed cleanup');};await assert.rejects(assets.reconcile(projectId,chat,new Set([sent.id]),Date.now()+600000,retained),/delayed cleanup/);assets.completeDeletion=complete;assets.close();assets=new AssetStore(root);
-  await assets.reconcile(projectId,chat,new Set([sent.id]),Date.now()+600000,retained);assert.equal(await assets.read(projectId,chat,staged.id),undefined,'Restart resumes exact durable deletion receipt');assert.ok(await assets.read(projectId,chat,shared.id),'Another draft owner keeps shared upload');assert.ok(await assets.read(projectId,chat,sent.id),'Sent assets are preserved');
+  const reachability=()=>({associatedIds:new Set([sent.id]),retainedStagedIds:retained});
+  const complete=assets.completeDeletion;assets.completeDeletion=async()=>{throw Error('Controlled delayed cleanup');};await assert.rejects(assets.reconcile(projectId,chat,reachability,Date.now()+600000),/delayed cleanup/);assets.completeDeletion=complete;assets.close();assets=new AssetStore(root);
+  await assets.reconcile(projectId,chat,reachability,Date.now()+600000);assert.equal(await assets.read(projectId,chat,staged.id),undefined,'Restart resumes exact durable deletion receipt');assert.ok(await assets.read(projectId,chat,shared.id),'Another draft owner keeps shared upload');assert.ok(await assets.read(projectId,chat,sent.id),'Sent assets are preserved');
   await assets.reconcile(projectId,agentOwner,new Set(),Date.now()+600000);assert.equal(await assets.read(projectId,agentOwner,agentFile.id),undefined,'Existing Agent TTL path remains supported');assert.ok(workspace.getDraft(chat,ownerId).retiredPendingSubmissionIds.some(item=>item.idempotencyKey===target.idempotencyKey),'Cleanup never resurrects retired input');
  }finally{await app.close();assets.close();workspace.close();rmSync(root,{recursive:true,force:true});}
 });

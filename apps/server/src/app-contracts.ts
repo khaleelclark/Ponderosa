@@ -159,6 +159,7 @@ export interface ActiveRun {
   generation: number;
   ownershipState: RuntimeOwnershipState;
   lastEventReceivedAt?: string;
+  pendingRuntimeApprovals?: Set<string>;
   lastEventPersistedAt?: string;
   lastMeaningfulActivityAt?: string;
   runtimeSession?: RuntimeSession;

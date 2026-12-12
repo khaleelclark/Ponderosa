@@ -19,11 +19,12 @@ type ProviderStatus = (engineId: string) => Promise<ProviderIntakeStatus | undef
 /** A bounded operator projection of canonical Branch, Request, Run, and provider intake state. */
 export async function branchOperationalSummary(
   db: Database.Database,
-  execution: Pick<BranchExecutionDto, "id" | "state" | "budgetWait"> & Partial<Pick<BranchExecutionDto, "revision">>,
+  execution: Pick<BranchExecutionDto, "id" | "state" | "budgetWait"> & Partial<Pick<BranchExecutionDto, "revision" | "createdAt" | "updatedAt">>,
   providerStatus?: ProviderStatus,
   includeAgentWaits = true,
   coordination?: CoordinationV3Store,
   contextHoldReason?: (activationId: string, projectId: string, agentId: string) => string | undefined,
+  deploymentAdmission?: () => { paused: boolean; brokerHold?: BranchOperationalSummaryDto["browserBrokerHold"] },
 ): Promise<BranchOperationalSummaryDto> {
   const now = new Date().toISOString();
   const running = readBranchWorkingStepCount(db,execution.id,now);
@@ -177,6 +178,13 @@ export async function branchOperationalSummary(
   else if (totalWaits) { state = "waiting_agent"; label = "Waiting for Agent"; }
   else if (execution.state === "queued") { state = "queued"; label = execution.budgetWait ? "Waiting for automatic execution budget" : "Queued"; }
   else { state = "blocked"; label = "Waiting for other work"; }
+  const deployment = deploymentAdmission?.();
+  const deploymentPaused = activeExecution && deployment?.paused && !counts.running && !pendingGates && !humanRequests && !unknown;
+  if (deploymentPaused) { state = "blocked"; label = "Deployment paused"; }
+  const brokerHold = deployment?.brokerHold;
+  const relevantBrokerHold = brokerHold && (!brokerHold.recoveredAt && activeExecution ||
+    brokerHold.recoveredAt && execution.createdAt && execution.updatedAt &&
+      execution.createdAt <= brokerHold.recoveredAt && (activeExecution || execution.updatedAt >= brokerHold.failedAt));
   const agentWaits = classifiedWaits.slice(0, 100);
-  return { executionId: execution.id, revision: execution.revision ?? 0, state, label, observedAt: now, counts, agentWaits, additionalAgentWaits: Math.max(0, totalWaits - agentWaits.length) };
+  return { ...(deploymentPaused ? { deploymentPaused } : {}), ...(relevantBrokerHold ? { browserBrokerHold: brokerHold } : {}), executionId: execution.id, revision: execution.revision ?? 0, state, label, observedAt: now, counts, agentWaits, additionalAgentWaits: Math.max(0, totalWaits - agentWaits.length) };
 }

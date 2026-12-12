@@ -1,3 +1,4 @@
+import {admissionStatement} from './coordination-v3-admission-statements.js';
 import {branchInstallationHeld} from './branch-installation-hold.js';
 import {generationExitHeld} from './branch-generation-exit-fence.js';
 import {destinationAdmissionHeld} from './coordination-v3-destination-staging.js';
@@ -283,18 +284,19 @@ export class CoordinationV3RuntimeScopeAuthority {
     agentId: string,
     scopeKey: string,
   ): boolean {
-    if((destinationAdmissionHeld(this.sqlite,agentId,scopeKey.startsWith("conversation:")?scopeKey.slice(13):undefined)||branchInstallationHeld(this.sqlite,agentId,scopeKey.startsWith("conversation:")?scopeKey.slice(13):undefined)||generationExitHeld(this.sqlite,agentId,scopeKey.startsWith("conversation:")?scopeKey.slice(13):undefined)))return false;
-    const activeAgent = this.sqlite.prepare(`
+    const conversationPrefix = "conversation:";
+    const conversationId = scopeKey.startsWith(conversationPrefix) ? scopeKey.slice(conversationPrefix.length) : undefined;
+    if (destinationAdmissionHeld(this.sqlite, agentId, conversationId)
+        || branchInstallationHeld(this.sqlite, agentId, conversationId)
+        || generationExitHeld(this.sqlite, agentId, conversationId)) return false;
+    const activeAgent = admissionStatement(this.sqlite, `
       SELECT 1 FROM agents
       WHERE id = ? AND project_id = ? AND deleted_at IS NULL
     `).get(agentId, projectId);
     if (!activeAgent) return false;
     if (scopeKey === `agent:${agentId}`) return true;
-    const conversationPrefix = "conversation:";
-    if (!scopeKey.startsWith(conversationPrefix)) return false;
-    const conversationId = scopeKey.slice(conversationPrefix.length);
     if (!conversationId) return false;
-    return Boolean(this.sqlite.prepare(`
+    return Boolean(admissionStatement(this.sqlite, `
       SELECT 1
       FROM conversations conversation
       JOIN agent_conversation_memberships membership

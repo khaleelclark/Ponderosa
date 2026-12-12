@@ -1335,7 +1335,7 @@ export const realApi = {
     return requestJson(`${base}/pages`, { method: "POST", body: JSON.stringify({ expectedControlEpoch }) });
   },
   pairLocalBrowser(projectId: string): Promise<LocalBrowserPairingDto> {
-    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST" });
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST", body: JSON.stringify({ mode: "chrome" }) });
   },
   listLocalBrowsers(projectId: string): Promise<LocalBrowserConnectionDto[]> {
     return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser`);
@@ -1398,6 +1398,13 @@ export const realApi = {
           const envelope = JSON.parse(event.data as string) as WorkspaceEventEnvelope;
           cursor = Math.max(cursor ?? 0, envelope.id);
           handlers.onEvent(envelope);
+        });
+        source.addEventListener("workspace_cursor", (event) => {
+          if (!isCurrent()) return;
+          const through = Number(event.lastEventId);
+          if (!Number.isSafeInteger(through) || through <= (cursor ?? 0)) return;
+          cursor = through;
+          handlers.onCursor?.(through);
         });
         source.addEventListener("workspace_status", (event) => {
           if (!isCurrent()) return;

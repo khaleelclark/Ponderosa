@@ -437,6 +437,11 @@ function publicDto(asset: StoredAsset): AssetDto {
   return { id, agentId, ...(conversationId ? { conversationId } : {}), name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt };
 }
 
+type AssetReconciliationReachability = Set<string> | (() => {
+  associatedIds: Set<string>;
+  retainedStagedIds: ReadonlySet<string>;
+});
+
 export class AssetStore {
   private root?: string;
   private authority: AssetAuthority;
@@ -1435,27 +1440,35 @@ export class AssetStore {
   private async reconcileUntracked(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now = Date.now(),
-    retainedStagedIds: ReadonlySet<string> = new Set(),
+    retained: ReadonlySet<string> = new Set(),
   ): Promise<number> {
-    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, associatedIds, now, retainedStagedIds);
+    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, reachability, now, retained);
     const openedDirectory = await this.safeDirectory(projectId, agentId).catch(() => undefined);
     if (!openedDirectory) return 0;
     try {
       const directory = openedDirectory.path;
+      const pending = this.authority.pendingDeletions(projectId, agentId);
+      let entries: string[] | undefined;
+      if (!pending.length) {
+        entries = await readdir(directory).catch(() => []);
+        if (!entries.length) return 0;
+      }
+      const { associatedIds, retainedStagedIds } = typeof reachability === "function"
+        ? reachability() : { associatedIds: reachability, retainedStagedIds: retained };
       let removed = 0;
       const reachableIds = new Set([
         ...associatedIds,
         ...retainedStagedIds,
         ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
       ]);
-      for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
+      for (const receipt of pending) {
         if (reachableIds.has(receipt.assetId)) continue;
         await this.completeDeletion(receipt);
         removed += 1;
       }
-      const entries = await readdir(directory).catch(() => []);
+      entries ??= await readdir(directory).catch(() => []);
       const metadataIds = new Set<string>();
       for (const entry of entries) {
         if (!entry.endsWith(".json") || !ID.test(entry.slice(0, -5))) continue;
@@ -1494,19 +1507,23 @@ export class AssetStore {
   private async reconcilePortable(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now: number,
-    retainedStagedIds: ReadonlySet<string>,
+    retained: ReadonlySet<string>,
   ): Promise<number> {
     const relative = this.secureDirectory(projectId, agentId);
     const entries = listSecureDirectory({ root: this.dataDir, relativePath: relative });
     if (!entries) return 0;
+    const pending = this.authority.pendingDeletions(projectId, agentId);
+    if (!entries.length && !pending.length) return 0;
+    const { associatedIds, retainedStagedIds } = typeof reachability === "function"
+      ? reachability() : { associatedIds: reachability, retainedStagedIds: retained };
     let removed = 0;
     const reachableIds = new Set([
       ...associatedIds, ...retainedStagedIds,
       ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
     ]);
-    for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
+    for (const receipt of pending) {
       if (reachableIds.has(receipt.assetId)) continue;
       await this.completeDeletion(receipt);
       removed++;

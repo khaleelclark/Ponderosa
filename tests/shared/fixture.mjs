@@ -48,7 +48,7 @@ export function runtimeAttachmentPaths(value) {
 // The child is real but inert: no shell, network, provider account or user data.
 // Inert Windows roots cannot spawn descendants and are assigned to an exact
 // kill-on-close Job before publication; POSIX roots keep their detached group.
-export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, diagnosticProvider = false, beforeRuntimeClose, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, supportsVoiceReplyStream = false } = {}) {
+export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, supportsVoiceReplyStream = false } = {}) {
   const root = suppliedRoot ?? await mkdtemp(path.join(tmpdir(), 'ponderosa-regression-'));
   const dataDir = path.join(root, 'data');
   const plans = new Map(), sessions = new Map(), turns = [], children = [], failures = [], openingSessions = new Set(), commands = [], steers = [];
@@ -185,7 +185,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
         authStatus: async () => ({ authenticated: true, billingMode: 'subscription', source: 'cli_status', detail: 'Controlled diagnostic native mode; no provider account' }),
         availabilityProbe: async () => { providerProbes.push({ engineId: 'claude' }); return { available: true }; },
       }] : [])],
-    startDrained, communicationV3: { pollMs: 10, maxConcurrentRuns: schedulerMaxConcurrentRuns } };
+    browserServiceSocket, startDrained, communicationV3: { pollMs: 10, maxConcurrentRuns: schedulerMaxConcurrentRuns } };
   let app;
   const open = async () => { closingFixture = false; app = createServer({ ...options, ...(storeFactory ? { store: storeFactory(dataDir) } : {}) }); if (socketIdleTimeoutMs !== undefined) app.server.setTimeout(socketIdleTimeoutMs); await app.ready(); };
   const close = async () => { if (app) {

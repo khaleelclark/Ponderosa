@@ -959,7 +959,7 @@ export function ConversationView({
         <Box
           id="chat-workspace-main-panel"
           role="tabpanel"
-          aria-labelledby="chat-workspace-main-tab"
+          aria-label="Chat"
           tabIndex={-1}
           hidden={agentWorkOpen || activeView !== "main"}
           sx={{
@@ -1077,7 +1077,7 @@ export function ConversationView({
           <Box
             id="chat-workspace-collaboration-panel"
             role="tabpanel"
-            aria-labelledby="chat-workspace-collaboration-tab"
+            aria-label="Team Chat"
             tabIndex={-1}
             hidden={agentWorkOpen || activeView !== "collaboration"}
             sx={{
@@ -1178,7 +1178,7 @@ onClose: () => setAgentWorkOpen(false)}} />
           <Box
             id="chat-workspace-files-panel"
             role="tabpanel"
-            aria-labelledby="chat-workspace-files-tab"
+            aria-label="Files & Results"
             // Bound the nested list to the workspace; an auto-height wrapper
             // lets it grow behind this view's overflow-hidden ancestor.
             sx={{ height: "100%", minHeight: 0, minWidth: 0 }}
@@ -1193,7 +1193,7 @@ onClose: () => setAgentWorkOpen(false)}} />
             agents={conversationAgents}
           /></Box>
         ) : activeView === "agents" ? (
-          <Box id="chat-workspace-agents-panel" role="tabpanel" aria-labelledby="chat-workspace-agents-tab" sx={{ height: "100%", minHeight: 0, minWidth: 0 }}><ConversationAgentsPanel
+          <Box id="chat-workspace-agents-panel" role="tabpanel" aria-label="Agents" sx={{ height: "100%", minHeight: 0, minWidth: 0 }}><ConversationAgentsPanel
             searchValue={memberSearch}
             onSearchValueChange={setMemberSearch}
             agents={conversationAgents}
