@@ -548,7 +548,9 @@ test('unsupported-steer proof is lazy for ordinary receipt rows and retains the 
  const {transitionUnsubmittedActivationSql}=await import('../../packages/agents/dist/coordination-v3-transition-unsubmitted.js');
  const db=openCurrentMemoryDatabase();t.after(()=>db.close());
  const guarded=transitionUnsubmittedActivationSql('a');
- const legacy=guarded.replace('OR (CASE WHEN','OR (').replace('THEN NOT EXISTS','AND NOT EXISTS').replace('ELSE 0 END))','))');
+ const legacy=guarded.replaceAll('OR (CASE WHEN','OR (')
+  .replace('THEN (','AND (').replace('THEN NOT EXISTS','AND NOT EXISTS')
+  .replaceAll(/\n(\s*)ELSE 0 END\)/g,'\n$1)');
  // Ordinary rows cannot qualify for unsupported-steer recovery. Instrument the
  // expensive branch itself to prove SQLite never evaluates it for these rows.
  let evaluations=0;db.function('unsupported_probe',()=>{evaluations++;return 1;});
