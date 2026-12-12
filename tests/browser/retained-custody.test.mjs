@@ -384,25 +384,28 @@ test('broker loss pauses admission and recovery starts queued work once', option
   }
 });
 
-for (const manual of [false, true]) {
-  test(`a timed-out broker check respects unresolved custody${manual ? ' and operator drain' : ''}`, options, async () => {
+for (const [code, manual] of [['timeout', false], ['timeout', true], ['lease_rejected', false], ['unknown', false], ['unresolved_custody', true]]) {
+  test(`a broker ${code} holds until custody is known${manual ? ' and the operator resumes' : ''}`, options, async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'pbr-timeout-'));
     const socket = path.join(root, 'browser.sock');
-    let timeoutNext = false, custodyFailed = false;
+    let failNextLease = false, custodyFailed = false, custodyFailures = 0;
     let permitCustody;
     const custodyGate = new Promise(resolve => { permitCustody = resolve; });
     const broker = createHttpServer(async (req, res) => {
       let body = '';
       for await (const part of req) body += part;
       const message = JSON.parse(body);
-      if (message.operation === 'verify_application_lease' && timeoutNext) {
-        timeoutNext = false;
+      if (message.operation === 'verify_application_lease' && failNextLease) {
+        failNextLease = false;
+        if (code === 'timeout') return;
+        res.end(JSON.stringify({ error: code === 'lease_rejected' ? 'Browser application lease expired.' : 'Synthetic verification error' }));
         return;
       }
       if (message.operation === 'check_custody') await custodyGate;
       const result = message.operation === 'negotiate_owner' ? { ownerProtocol: message.ownerProtocol }
         : message.operation === 'claim' ? { ownerProtocol: message.ownerProtocol, lease: 'synthetic-lease', sessions: [] }
         : message.operation === 'check_custody' ? [] : true;
+      if (message.operation === 'check_custody' && custodyFailed) custodyFailures++;
       res.end(JSON.stringify(message.operation === 'check_custody' && custodyFailed
         ? { error: 'Browser service has unresolved custody.' } : { result }));
     });
@@ -414,27 +417,47 @@ for (const manual of [false, true]) {
       const chat = await f.createChat('Timeout recovery');
       const agent = await f.createIdleAgent(chat, 'Queued worker');
       custodyFailed = true;
-      timeoutNext = true;
-      await until(async () => {
+      const custodyFirst = code === 'unresolved_custody';
+      if (custodyFirst) {
+        await f.api('POST', '/api/deployment/drain').then(f.ok);
+        permitCustody();
+        assert.equal((await f.api('POST', '/api/deployment/resume')).status, 409);
+      } else {
+        failNextLease = true;
+      }
+      const first = await until(async () => {
         const { body } = await f.api('GET', '/api/ready');
-        return body.deploymentDrain.browserBrokerHold?.reason.includes('timed out');
-      }, 'broker timeout observed');
+        const hold = body.deploymentDrain.browserBrokerHold;
+        return hold?.code === code && hold;
+      }, 'first broker failure recorded');
+      assert.equal(first.phase, custodyFirst ? 'custody' : 'lease');
+      assert.ok(Date.parse(first.failedAt));
       permitCustody();
       await f.send(agent.id, 'Only one synthetic turn');
+      if (custodyFirst) {
+        failNextLease = true;
+        assert.equal((await f.api('POST', '/api/deployment/resume')).status, 409);
+      }
       const held = await until(async () => {
         const { body } = await f.api('GET', '/api/ready');
-        return body.deploymentDrain.browserBrokerHold?.reason.includes('unresolved browser custody') && body;
+        return custodyFailures >= (custodyFirst ? 1 : 2) && body;
       }, 'recovery held by custody');
+      assert.deepEqual(held.deploymentDrain.browserBrokerHold, first);
       assert.equal(held.deploymentDrain.retainedBrowserCustody, 0);
       assert.equal(held.leasingRuns, false);
       assert.equal(f.turns.length, 0);
-      if (manual) await f.api('POST', '/api/deployment/drain').then(f.ok);
+      if (manual && !custodyFirst) await f.api('POST', '/api/deployment/drain').then(f.ok);
       custodyFailed = false;
-      await until(async () => {
+      if (custodyFirst) await f.api('POST', '/api/deployment/resume').then(f.ok);
+      const recovered = await until(async () => {
         const { body } = await f.api('GET', '/api/ready');
-        return body.deploymentDrain.browserBrokerHold?.recoveredAt && body;
+        const hold = body.deploymentDrain.browserBrokerHold;
+        return hold?.recoveredAt && hold;
       }, 'custody recovered');
-      if (manual) {
+      const { recoveredAt, ...cause } = recovered;
+      assert.deepEqual(cause, first);
+      assert.ok(Date.parse(recoveredAt) >= Date.parse(first.failedAt));
+      if (manual && !custodyFirst) {
         const { body } = await f.api('GET', '/api/ready');
         assert.equal(body.leasingRuns, false);
         assert.equal(body.deploymentDrain.state, 'draining');

@@ -539,6 +539,64 @@ test('Branch provider admission rechecks after async preflight and leases the sa
  f.pass();
 });
 
+test('a scope revoked after scheduler preflight cannot lease or dispatch', async t => {
+ const f=fixture(t);f.branches.advance();
+ const candidate=f.coordination.peekNextRunnable();
+ assert.equal(candidate.scopeKey,`conversation:${f.chat.id}`);
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async()=>assert.fail('revoked scope ran'),{
+  workerId:'scope-race',
+  maintainRunAdmission:()=>f.coordination.maintainRunAdmission(),
+  blockedAgentIds:()=>f.coordination.peekNextRunnable()?[]:null,
+  prepareRunAdmission:async()=>{
+   await Promise.resolve();
+   f.store.sqlite.prepare('DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?')
+    .run(f.agent.id,f.chat.id);
+   return candidate.activationId;
+  },
+ });
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs').get().n,0);
+ assert.equal(f.store.sqlite.prepare('SELECT terminal_outcome FROM agent_activations WHERE id=?').get(candidate.activationId).terminal_outcome,'recipient_unavailable');
+ f.pass();
+});
+
+for (const revoked of ['scope', 'expiry']) test(`provider submission refuses a changed ${revoked} after lease`, t => {
+ const f=fixture(t);f.branches.advance();
+ const now=new Date().toISOString();
+ const lease=f.coordination.leaseNextRun({workerId:'submission-race',now,leaseMs:1_000});
+ assert.ok(lease);
+ f.coordination.preparePromptInjection({...lease,prompt:'Still unsent',now});
+ if (revoked==='scope') f.store.sqlite.prepare(
+  'DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?',
+ ).run(f.agent.id,f.chat.id);
+ const submissionTime=revoked==='expiry'?new Date(Date.parse(now)+1_000).toISOString():now;
+ assert.throws(()=>f.coordination.markPromptSubmitted({...lease,now:submissionTime}),/no longer authorized/);
+ const row=f.store.sqlite.prepare('SELECT state, submitted_at FROM scheduler_prompt_injections WHERE id=?').get(lease.injectionId);
+ assert.deepEqual(row,{state:'pending',submitted_at:null});
+ f.pass();
+});
+
+test('maintenance can make a candidate eligible before empty-pass selection', async t => {
+ const f=fixture(t);
+ let dispatches=0;
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async lease=>{
+  dispatches++;
+  f.coordination.markPromptSubmitted(lease);
+  f.coordination.acknowledgePromptInjection(lease);
+  return {accepted:true};
+ },{workerId:'maintenance-wake',maintainRunAdmission:()=>{
+  f.coordination.maintainRunAdmission();
+  f.branches.advance();
+ },blockedAgentIds:()=>f.coordination.peekNextRunnable()?[]:null,
+ prepareRunAdmission:async()=>f.coordination.peekNextRunnable()?.activationId??null});
+ assert.equal(f.coordination.peekNextRunnable(),undefined);
+ assert.equal(await scheduler.drainOnce(),1);
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(dispatches,1);
+ f.pass();
+});
+
 function savedResultFixture(t,{shared=false,split=false,receipt=true}={}){
  const f=fixture(t);
  f.branches.advance();

@@ -1,3 +1,4 @@
+import {admissionStatement} from './coordination-v3-admission-statements.js';
 import type Database from 'better-sqlite3';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
 import {readBranchExpertCopy} from './branch-expert-copy.js';
@@ -92,7 +93,7 @@ export function generationExitHoldSql(agent?:string,conversation?:string):string
    OR EXISTS(SELECT 1 FROM agents original_identity WHERE original_identity.id=${a} AND original_identity.conversation_id=json_extract(generation_exit_fence.receipt_json,'$.input.conversationId'))))`;
 }
 export function generationExitHeld(db:Database.Database,agentId?:string,conversationId?:string):boolean {
- return Boolean(db.prepare(`SELECT 1 FROM (SELECT ? AS agent_id,? AS conversation_id) identity_scope WHERE ${generationExitHoldSql('identity_scope.agent_id','identity_scope.conversation_id')}`).get(agentId??null,conversationId??null));
+ return Boolean(admissionStatement(db,`SELECT 1 FROM (SELECT ? AS agent_id,? AS conversation_id) identity_scope WHERE ${generationExitHoldSql('identity_scope.agent_id','identity_scope.conversation_id')}`).get(agentId??null,conversationId??null));
 }
 export function requireGenerationExitOpen(db:Database.Database,agentId?:string,conversationId?:string):void {
  if(generationExitHeld(db,agentId,conversationId))throw Error('Original Branch generation identities are permanently fenced for exit capture');

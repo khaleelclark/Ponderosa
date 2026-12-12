@@ -747,8 +747,21 @@ export function createCoordinationScheduler(
         conversationIds: [payload.conversationId],
       });
     },
+    maintainRunAdmission: () => coordinationV3.maintainRunAdmission(),
     blockedAgentIds: async () => {
-      if (!coordinationV3.peekNextRunnable()) return store.listAgentEngineAssignments().map(agent => agent.id);
+      const notices = {app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,
+        createOperationalNotification:context.createOperationalNotification,resolveOperationalNotification:context.resolveOperationalNotification};
+      // Parked reservations need a new proof after relevant writes. Also
+      // revisit host-side evidence periodically, since it can change outside SQLite.
+      if (performance.now() >= nextTransitionCheck || transitionChanges.get() !== lastTransitionChanges ||
+          workspace.cursor() !== lastTransitionCursor) {
+        reconcileSettingsTransitionReservations(notices);
+        lastTransitionChanges = transitionChanges.get();
+        lastTransitionCursor = workspace.cursor();
+        nextTransitionCheck = performance.now() + 5_000;
+      }
+      if (!coordinationV3.peekNextRunnable()) return null;
+
       await context.resourceAdmission?.observe();
       const intake = new Map(await Promise.all([...engines.entries()].map(async ([id, registration]) => {
         let timer: NodeJS.Timeout | undefined;
@@ -785,15 +798,6 @@ export function createCoordinationScheduler(
     prepareRunAdmission: async excludedAgentIds => {
       const notices={app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,createOperationalNotification:context.createOperationalNotification,
         resolveOperationalNotification:context.resolveOperationalNotification};
-      // Parked reservations need a new proof after relevant writes. Also
-      // revisit host-side evidence periodically, since it can change outside SQLite.
-      if (performance.now() >= nextTransitionCheck || transitionChanges.get() !== lastTransitionChanges ||
-          workspace.cursor() !== lastTransitionCursor) {
-        reconcileSettingsTransitionReservations(notices);
-        lastTransitionChanges = transitionChanges.get();
-        lastTransitionCursor = workspace.cursor();
-        nextTransitionCheck = performance.now() + 5_000;
-      }
       const candidate=coordinationV3.peekNextRunnable({excludedAgentIds});
       const safe=await requestSettingsTransition({...notices,opts,engines,
         engineAuthStatuses:context.engineAuthStatuses,cachedModelOptions:context.cachedModelOptions,excludedAgentIds,candidate});

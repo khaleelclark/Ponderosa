@@ -280,6 +280,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
     return this.sqlite.transaction(() => {
       this.recoverExpiredRunsInTransaction(now);
       this.activationLifecycle.settleUnauthorizedPendingActivations(now);
+      if (input.expectedActivationId === null) return undefined;
       const candidate = this.peekNextRunnable({now, excludedAgentIds});
       if (candidate && input.expectedActivationId !== undefined &&
           candidate.activationId !== input.expectedActivationId) return undefined;

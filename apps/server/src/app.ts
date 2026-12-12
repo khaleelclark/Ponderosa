@@ -19,6 +19,7 @@ import { CAPABILITY_IDS, chatBrowserOwnerId, browserOwnerId } from "@ponderosa/c
 import { AgentStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
 import { windowsJobObjectsSupported } from "@ponderosa/native-host";
 import type {
+  BrowserBrokerHoldDto,
   DecisionDto,
   RuntimeProcessHandle,
   TokenUsageRangeDto,
@@ -826,10 +827,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
   let browserRecoveryIncomplete = false;
-  let brokerHold: { failedAt: string; reason: string; recoveredAt?: string } | undefined;
-  function holdBrowserBroker(reason: string): false {
-    if (!brokerHold || brokerHold.recoveredAt || brokerHold.reason !== reason) {
-      brokerHold = { failedAt: new Date().toISOString(), reason };
+  let brokerHold: BrowserBrokerHoldDto | undefined;
+  function holdBrowserBroker(phase: BrowserBrokerHoldDto["phase"], code: BrowserBrokerHoldDto["code"], reason: string): false {
+    if (!brokerHold || brokerHold.recoveredAt) {
+      brokerHold = { failedAt: new Date().toISOString(), phase, code, reason };
       app.log.warn(brokerHold, "Browser broker admission paused");
     }
     return false;
@@ -840,19 +841,30 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     app.log.info(brokerHold, "Browser broker admission recovered");
   }
   async function checkBrowserAdmission(requireCustody: boolean): Promise<boolean> {
-    if (browserRecoveryIncomplete) return holdBrowserBroker("Browser startup recovery is incomplete.");
+    if (browserRecoveryIncomplete)
+      return holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
+    let phase: BrowserBrokerHoldDto["phase"] = "lease";
     try {
       if (verifyBrowserBrokerLease && !await verifyBrowserBrokerLease())
-        return holdBrowserBroker("The current browser broker lease could not be verified.");
-      if (requireCustody && !await verifyRetainedBrowserCustody())
-        return holdBrowserBroker("Retained browser custody could not be verified.");
+        return holdBrowserBroker(phase, "lease_rejected", "The current browser broker lease could not be verified.");
+      if (requireCustody) {
+        phase = "custody";
+        if (!await verifyRetainedBrowserCustody())
+          return holdBrowserBroker(phase, "unresolved_custody", "Retained browser custody could not be verified.");
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : "";
-      return holdBrowserBroker(detail === "Browser service did not respond. No replacement was opened."
-        ? "The browser broker verification timed out."
-        : detail === "Browser service has unresolved custody."
-          ? "The broker reports unresolved browser custody."
-          : "The browser broker verification failed.");
+      switch (detail) {
+        case "Browser service did not respond. No replacement was opened.":
+          return holdBrowserBroker(phase, "timeout", "The browser broker verification timed out.");
+        case "Browser application lease expired.":
+        case "Browser service has no confirmed application lease.":
+          return holdBrowserBroker(phase, "lease_rejected", "The browser broker rejected the current application lease.");
+        case "Browser service has unresolved custody.":
+          return holdBrowserBroker(phase, "unresolved_custody", "The broker reports unresolved browser custody.");
+        default:
+          return holdBrowserBroker(phase, "unknown", "The browser broker verification failed.");
+      }
     }
     recoverBrowserBroker();
     return true;
@@ -864,6 +876,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       app.log.warn({ err: error }, "Retained browser startup recovery is incomplete.");
     }
     if (browserRecoveryIncomplete || projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
+      if (browserRecoveryIncomplete) holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
+      else holdBrowserBroker("startup", "unresolved_custody", "Retained browser custody could not be verified.");
       deploymentControl.setDraining(true);
       await coordinationV3Scheduler.pauseLeasing();
     }

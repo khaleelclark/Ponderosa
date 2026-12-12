@@ -166,8 +166,9 @@ export class CoordinationV3Scheduler {
       }) => void | Promise<void>;
       onMessageDeliveryChanged?: (agentId: string) => void;
       onRunLeased?: (lease: SchedulerLease) => void;
-      /** Keep durable work queued while its provider is known unavailable. */
-      blockedAgentIds?: () => readonly string[] | Promise<readonly string[]>;
+      maintainRunAdmission?: () => void;
+      /** Null indicates maintenance found no candidate, even before provider exclusions. */
+      blockedAgentIds?: () => readonly string[] | null | Promise<readonly string[] | null>;
       /** Fresh supervision check before new Run, steering or workflow admission. */
       checkAdmission?: () => Promise<boolean>;
       /** Preflight exactly the candidate that the subsequent claim may lease. */
@@ -332,7 +333,8 @@ export class CoordinationV3Scheduler {
         this.workflowJob = job;
         void job.then(() => { if (this.workflowJob === job) this.workflowJob = undefined; });
       }
-      if (this.isLeasingRuns() && this.options.dispatchSteering) {
+      if (this.isLeasingRuns()) this.options.maintainRunAdmission?.();
+      if (this.isLeasingRuns() && this.options.dispatchSteering && this.store.activeRunCount() > 0) {
         while (this.isLeasingRuns()) {
           const steering = this.store.leaseNextSteering({ workerId: this.options.workerId, now });
           if (!steering) break;
@@ -343,6 +345,7 @@ export class CoordinationV3Scheduler {
         // Dispatching yields to request handlers. Re-read quarantine before
         // each lease so newly creating/deleting Agents cannot cross this gate.
         const excludedAgentIds = await this.options.blockedAgentIds?.();
+        if (excludedAgentIds === null) break;
         if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;

@@ -8,6 +8,15 @@ import type { HistoryWindowDto } from "./common.js";
 import type { ProjectDto, ProjectSort } from "./projects.js";
 import type { AssetDto } from "./artifacts.js";
 
+/** First observed failure of one continuous browser broker admission hold. */
+export interface BrowserBrokerHoldDto {
+  failedAt: string;
+  phase: "startup" | "lease" | "custody";
+  code: "timeout" | "lease_rejected" | "unresolved_custody" | "unknown";
+  reason: string;
+  recoveredAt?: string;
+}
+
 /** Durable switches for the two operator-visible communication scopes. */
 export interface NotificationPreferencesDto {
   directResponses: boolean;
@@ -1158,7 +1167,7 @@ export interface ReadinessDto {
     browserAuthorities: number;
     /** Durable checkpoints without an exact live authority or observed termination. */
     retainedBrowserCustody: number;
-    browserBrokerHold?: { failedAt: string; reason: string; recoveredAt?: string };
+    browserBrokerHold?: BrowserBrokerHoldDto;
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */

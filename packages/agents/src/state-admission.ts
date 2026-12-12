@@ -1,3 +1,4 @@
+import { rememberAdmittedBranchSchema } from './branch-installation-hold.js';
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, fsyncSync, lstatSync,
@@ -512,6 +513,7 @@ export function admitDataDirectory(dataDir: string, primary = "ponderosa.db", in
         verifyDatabase(upgrading, marker.generationId);
       });
     }
+    rememberAdmittedBranchSchema(sqlite);
     sqlite.pragma("journal_mode=WAL");
     sqlite.pragma("synchronous=FULL"); sqlite.pragma("busy_timeout=500");
     const state: RootState = { authority, root, primary, marker, client: sqlite,
