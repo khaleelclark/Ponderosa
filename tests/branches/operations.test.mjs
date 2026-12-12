@@ -561,6 +561,22 @@ test('a scope revoked after scheduler preflight cannot lease or dispatch', async
  f.pass();
 });
 
+for (const revoked of ['scope', 'expiry']) test(`provider submission refuses a changed ${revoked} after lease`, t => {
+ const f=fixture(t);f.branches.advance();
+ const now=new Date().toISOString();
+ const lease=f.coordination.leaseNextRun({workerId:'submission-race',now,leaseMs:1_000});
+ assert.ok(lease);
+ f.coordination.preparePromptInjection({...lease,prompt:'Still unsent',now});
+ if (revoked==='scope') f.store.sqlite.prepare(
+  'DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?',
+ ).run(f.agent.id,f.chat.id);
+ const submissionTime=revoked==='expiry'?new Date(Date.parse(now)+1_000).toISOString():now;
+ assert.throws(()=>f.coordination.markPromptSubmitted({...lease,now:submissionTime}),/no longer authorized/);
+ const row=f.store.sqlite.prepare('SELECT state, submitted_at FROM scheduler_prompt_injections WHERE id=?').get(lease.injectionId);
+ assert.deepEqual(row,{state:'pending',submitted_at:null});
+ f.pass();
+});
+
 test('maintenance can make a candidate eligible before empty-pass selection', async t => {
  const f=fixture(t);
  let dispatches=0;
