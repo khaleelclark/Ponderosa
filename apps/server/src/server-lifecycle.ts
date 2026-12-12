@@ -986,7 +986,8 @@ export function registerServerLifecycle(
           for (const { id, chat } of projectOwners) {
             if (isClosed()) break;
             removed += await assets.reconcile(
-              project.id, id, associatedIds(id, chat), Date.now(), retainedUploads(id), {
+              project.id, id, () => ({ associatedIds: associatedIds(id, chat), retainedStagedIds: retainedUploads(id) }),
+              Date.now(), undefined, {
                 acquire: () => acquireAssetLease(id, chat),
                 protectedNow: assetId => protectedNow(id, chat, assetId),
                 shouldContinue: () => !isClosed(),

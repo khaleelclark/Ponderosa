@@ -443,6 +443,11 @@ type AssetReconciliationGuard = {
   shouldContinue(): boolean;
 };
 
+type AssetReconciliationReachability = Set<string> | (() => {
+  associatedIds: Set<string>;
+  retainedStagedIds: ReadonlySet<string>;
+});
+
 export class AssetStore {
   private root?: string;
   private authority: AssetAuthority;
@@ -1479,20 +1484,24 @@ export class AssetStore {
   private async reconcileUntracked(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now = Date.now(),
     retainedStagedIds: ReadonlySet<string> = new Set(),
     guard?: AssetReconciliationGuard,
   ): Promise<number> {
-    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, associatedIds, now, retainedStagedIds, guard);
+    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, reachability, now, retainedStagedIds, guard);
     const openedDirectory = await this.safeDirectory(projectId, agentId).catch(() => undefined);
     if (!openedDirectory) return 0;
     try {
       const directory = openedDirectory.path;
+      if (!this.authority.pendingDeletions(projectId, agentId).length &&
+          !(await readdir(directory).catch(() => [])).length) return 0;
+      const { associatedIds, retainedStagedIds: retained } = typeof reachability === "function"
+        ? reachability() : { associatedIds: reachability, retainedStagedIds };
       let removed = 0;
       const reachableIds = new Set([
         ...associatedIds,
-        ...retainedStagedIds,
+        ...retained,
         ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
       ]);
       const isProtected = (id: string): boolean =>
@@ -1544,17 +1553,19 @@ export class AssetStore {
   private async reconcilePortable(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now: number,
     retainedStagedIds: ReadonlySet<string>,
     guard?: AssetReconciliationGuard,
   ): Promise<number> {
     const relative = this.secureDirectory(projectId, agentId);
     const entries = listSecureDirectory({ root: this.dataDir, relativePath: relative });
-    if (!entries) return 0;
+    if (!entries || (!entries.length && !this.authority.pendingDeletions(projectId, agentId).length)) return 0;
+    const { associatedIds, retainedStagedIds: retained } = typeof reachability === "function"
+      ? reachability() : { associatedIds: reachability, retainedStagedIds };
     let removed = 0;
     const reachableIds = new Set([
-      ...associatedIds, ...retainedStagedIds,
+      ...associatedIds, ...retained,
       ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
     ]);
     const isProtected = (id: string): boolean =>
