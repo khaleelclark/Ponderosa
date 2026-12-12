@@ -871,8 +871,24 @@ export function registerServerLifecycle(
     webPushDelivery?.start();
     const reconcileAssets = async () => {
       await drafts.reconcileAttachmentCleanup();
-      const retainedUploads=(ownerId:string):Set<string>=>new Set(workspace.draftRecoveryInventory().flatMap(item=>item.pendingUploads.filter(upload=>upload.agentId===ownerId).flatMap(upload=>upload.attachmentIds)));
-      let processedAgents = 0;
+      let draftCursor: number | undefined;
+      const uploadsByOwner = new Map<string, Set<string>>();
+      const retainedUploads = (ownerId: string): ReadonlySet<string> => {
+        // The sweep yields between owners. Refresh if a draft changed during it.
+        const cursor = workspace.cursor();
+        if (draftCursor !== cursor) {
+          uploadsByOwner.clear();
+          for (const { pendingUploads } of workspace.draftRecoveryInventory()) {
+            for (const { agentId, attachmentIds } of pendingUploads) {
+              let ids = uploadsByOwner.get(agentId);
+              if (!ids) uploadsByOwner.set(agentId, ids = new Set());
+              for (const id of attachmentIds) ids.add(id);
+            }
+          }
+          draftCursor = cursor;
+        }
+        return uploadsByOwner.get(ownerId) ?? new Set();
+      };
       for (const project of store.listProjects()) {
         for (const agent of store.listAgents(project.id)) {
           const releaseAssetReconciliation = leaseAgentAssetReconciliation(
@@ -884,18 +900,13 @@ export function registerServerLifecycle(
           );
           if (!releaseAssetReconciliation) continue;
           try {
-            const associated = store.getMessageAttachmentIds(agent.id);
-            await assets.reconcile(
-              project.id,
-              agent.id,
-              associated,
-              Date.now(),
-              retainedUploads(agent.id),
-            );
+            await assets.reconcile(project.id, agent.id, () => ({
+              associatedIds: store.getMessageAttachmentIds(agent.id),
+              retainedStagedIds: retainedUploads(agent.id),
+            }));
           } finally {
             releaseAssetReconciliation();
           }
-          processedAgents += 1;
           await new Promise<void>((resolve) => setImmediate(resolve));
           if (isClosed()) return;
         }
@@ -904,8 +915,12 @@ export function registerServerLifecycle(
         for(const conversation of store.listConversations(project.id)){
           const release=leaseAgentAssetReconciliation(conversationDeliveryLeases,deletingConversationIds,attachmentDeletionInProgress,reconcilingAssetAgentIds,conversation.id);
           if(!release)continue;
-          try{await assets.reconcile(project.id,conversation.id,store.getConversationAttachmentIds(conversation.id),Date.now(),retainedUploads(conversation.id));}
-          finally{release();}
+          try {
+            await assets.reconcile(project.id, conversation.id, () => ({
+              associatedIds: store.getConversationAttachmentIds(conversation.id),
+              retainedStagedIds: retainedUploads(conversation.id),
+            }));
+          } finally { release(); }
           await new Promise<void>(resolve=>setImmediate(resolve));
           if(isClosed())return;
         }
