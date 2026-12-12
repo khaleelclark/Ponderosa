@@ -688,9 +688,16 @@ export class CodexAppServerSession implements RuntimeSession {
         serverTools.set(rule.tool, { approval_mode: "approve" });
         tools.set(rule.server, serverTools);
       }
-      for (const [name, approved] of tools) Object.defineProperty(servers, name, {
-        value: { tools: Object.fromEntries(approved) }, enumerable: true,
-      });
+      for (const [name, approved] of tools) {
+        const server = object(actual.config.mcp_servers?.[name]);
+        // Thread overrides can supersede the app-server CLI connector binding.
+        const stdio = typeof server?.command === "string"
+          ? { command: server.command, args: server.args ?? [] }
+          : {};
+        Object.defineProperty(servers, name, {
+          value: { ...stdio, tools: Object.fromEntries(approved) }, enumerable: true,
+        });
+      }
       if (tools.size) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
     }
     if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
