@@ -1863,6 +1863,14 @@
       "origin": "Managed settings and voice transitions preserve accepted work and guard live authorization"
     },
     {
+      "path": "tests/context-recovery/direct-message-tool-change.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server and isolated inert Codex",
+      "origin": "Branches direct-message provider evidence and restart-safe tool-contract recovery"
+    },
+    {
       "path": "tests/context-recovery/native-model-context.test.mjs",
       "feature": "context-recovery",
       "lane": "server",

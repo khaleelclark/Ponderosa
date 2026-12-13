@@ -4,6 +4,8 @@
 
 export { AgentEventPersistenceError } from "./store-event-projection.js";
 export { AgentStore, AgentDeletionConflictError } from "./store.js";
+export { directMessageSource, retainedDirectMessageHistory } from "./direct-message-history.js";
+export { transitionUnsubmittedActivationSql } from "./coordination-v3-transition-unsubmitted.js";
 export { communicationMentionBindings } from "./store-mention-bindings.js";
 export { readRetainedChatAttachment, retainedChatAttachmentContent, retainChatAttachment, presentRetainedChatAttachment } from "./chat-attachment-retention.js";
 export { CommunicationRevisionValidationError } from "./store-communication-journal-authority.js";

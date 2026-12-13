@@ -18,6 +18,7 @@ import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
 import { delegationOriginsForActivation, hasOutstandingDelegation, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import type { DirectMessageHistoryProof } from "./direct-message-history.js";
 
 const MAX_INTERNAL_ROLLOVER_FAILURE_CHARACTERS = 1_000;
 const UNSAFE_INTERNAL_ROLLOVER_FAILURE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
@@ -36,12 +37,14 @@ function boundedInternalRolloverFailure(error: string): string {
  * replacement and the still-pending user work. */
 export interface SettingsTransition {
   reason:"settings"|"voice"|"prompt";
-  targetSystemPromptHash?:string; targetRestrictionsHash?:string;
+  targetSystemPromptHash?:string; targetRestrictionsHash?:string; targetToolApprovalsHash?:string;
   activationId:string; sourceRunId:string; sourceFence:number;
   oldSessionId:string; oldContractHash:string;
   engineId:string; model:string; effort?:string; speed?:string;
   targetModel:string; targetEffort?:string; targetSpeed?:string;
   authorizationSignatureHash?:string; authorizationOriginRunId?:string;
+  diagnostics?: { contractChanges: string[]; historyProof: "legacy_recovered" | "manifest_verified" | "existing_tail";
+    derivedDirectMessage?: DirectMessageHistoryProof; recoveredDirectActivationIds?: string[] };
 }
 
 /** One operator working-folder choice, retained on its existing rollover. */
@@ -417,6 +420,7 @@ export class CoordinationV3ContextRolloverAuthority {
            (t.reason!=='settings' && t.reason!=='voice' && t.reason!=='prompt') ||
            (t.targetSystemPromptHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash)) ||
            (t.targetRestrictionsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetRestrictionsHash)) ||
+           (t.targetToolApprovalsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetToolApprovalsHash)) ||
            (t.reason==='prompt' && (!/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash??'') ||
             t.model!==t.targetModel || (t.effort??null)!==(t.targetEffort??null) ||
             (t.speed??'standard')!==(t.targetSpeed??'standard'))) ||

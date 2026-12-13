@@ -7,6 +7,8 @@ import {
   type RetainedNormalRuntimeContract,
   type Adapter,
   type ModelOption,
+  type ConnectedToolApproval,
+  type RuntimeCapabilityRestrictions,
 } from "@ponderosa/core";
 import {
   projectProviderEffortOptions,
@@ -16,6 +18,18 @@ import {
 
 export function providerDynamicTools(localMemoryEnabled=false): RuntimeDynamicToolSpec[] {
   return [...PONDEROSA_RUNTIME_TOOLS,...(localMemoryEnabled?localMemoryTools:[])];
+}
+
+export function effectiveConnectedToolApprovals(engineId: string, rules: readonly ConnectedToolApproval[] | undefined,
+  restrictions: RuntimeCapabilityRestrictions): ConnectedToolApproval[] {
+  return engineId === "codex" ? (rules ?? []).filter(rule => !restrictions.restrictedConnectorNames.includes(rule.server)) : [];
+}
+
+export function effectiveProviderToolHash(toolHash: string, restricted: boolean, restrictions: RuntimeCapabilityRestrictions,
+  connectedToolApprovals: readonly ConnectedToolApproval[]): string {
+  if (!restricted && !connectedToolApprovals.length) return toolHash;
+  return createHash("sha256").update(JSON.stringify({tools:toolHash,restrictions,
+    ...(connectedToolApprovals.length ? {connectedToolApprovals} : {})})).digest("hex");
 }
 
 /** Historical definitions are evidence only; callers must verify the full saved digest. */
