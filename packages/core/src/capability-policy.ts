@@ -118,7 +118,7 @@ export const BUILT_IN_CAPABILITIES: CapabilityDescriptor[] = [
     categoryId: "browser",
     categoryLabel: "Browser",
     label: "Use the host desktop",
-    description: "View and control permitted apps in the Engine’s separate desktop while Computer Use is enabled.",
+    description: "View and control permitted apps while Computer Use is enabled. On Mac, the operator can enable control of the signed-in desktop.",
     runtimeToolNames: ["ponderosa_computer_use"],
   },
   {

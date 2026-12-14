@@ -246,7 +246,7 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
       };
       return {
         executionId: item.executionId,
-        entry: { ...base, kind: "notice", title: labels[event.phase], detail: event.app === "editor" ? "Text editor" : "Browser" },
+        entry: { ...base, kind: "notice", title: labels[event.phase], detail: event.app === "desktop" ? "Mac Desktop" : event.app === "editor" ? "Text editor" : "Browser" },
       };
     }
     case "browser_session":

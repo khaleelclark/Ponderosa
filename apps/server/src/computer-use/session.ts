@@ -18,6 +18,7 @@ export interface DesktopLaunch {
   signal: AbortSignal;
   // The driver fences input locally before reporting an intervention.
   onOperatorInput(): void;
+  onScreenChange(): void;
 }
 
 interface DesktopOwner {
@@ -65,12 +66,24 @@ function lost(): ComputerUseError {
   return new ComputerUseError(409, "desktop_lost", "This desktop is no longer available.");
 }
 
-export function parseComputerInput(value: unknown, width: number, height: number): ComputerUseInput {
-  const obj = value as Partial<Record<"kind" | "x" | "y" | "key" | "text", unknown>> | null;
-  if (obj?.kind === "click" || obj?.kind === "move") {
-    const { x, y } = obj;
-    if (typeof x === "number" && typeof y === "number" && Number.isInteger(x) && Number.isInteger(y) &&
-        x >= 0 && x < width && y >= 0 && y < height) return { kind: obj.kind, x, y };
+export function parseComputerInput(value: unknown, width: number, height: number, app?: ComputerUseApp): ComputerUseInput {
+  const obj = value as Partial<Record<"kind" | "x" | "y" | "toX" | "toY" | "dx" | "dy" | "key" | "text", unknown>> | null;
+  function within(value: unknown, limit: number): value is number {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < limit;
+  }
+  if (obj && within(obj.x, width) && within(obj.y, height)) {
+    const { kind, x, y } = obj;
+    if (kind === "click" || kind === "move") return { kind, x, y };
+    if (app === "desktop") {
+      if (kind === "right_click" || kind === "double_click") return { kind, x, y };
+      if (kind === "drag" && within(obj.toX, width) && within(obj.toY, height)) {
+        return { kind, x, y, toX: obj.toX, toY: obj.toY };
+      }
+      if (kind === "scroll" && typeof obj.dx === "number" && typeof obj.dy === "number" &&
+          within(obj.dx + 1200, 2401) && within(obj.dy + 1200, 2401) && (obj.dx !== 0 || obj.dy !== 0)) {
+        return { kind, x, y, dx: obj.dx, dy: obj.dy };
+      }
+    }
   }
   if (obj?.kind === "key" && typeof obj.key === "string" && /^(?:(?:Control|Ctrl|Alt|Shift|Super|control|ctrl|alt|shift|super)\+){0,3}[A-Za-z0-9_]{1,24}$/u.test(obj.key)) {
     return { kind: "key", key: obj.key };
@@ -141,6 +154,10 @@ export class ComputerUseSessions {
         session.observation = undefined;
         session.operation?.controller.abort();
         this.recordOperatorInput(session);
+      }, onScreenChange: () => {
+        if (this.current !== session || controller.signal.aborted) return;
+        session.revision++;
+        session.observation = undefined;
       } }),
     ).catch((error: unknown) => {
       if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {
@@ -226,7 +243,8 @@ export class ComputerUseSessions {
       revision,
       done: session.desktop!.frame(session.controller.signal).finally(() => { session.capture = undefined; }),
     };
-    const png = await session.capture.done.catch(() => {
+    const png = await session.capture.done.catch(error => {
+      if (error instanceof ComputerUseError) throw error;
       throw new ComputerUseError(503, "frame_unavailable", "The current screen could not be captured.");
     });
     this.assertCurrent(session);
@@ -244,7 +262,7 @@ export class ComputerUseSessions {
 
   async input(session: Session, human: boolean, value: unknown, revision: unknown): Promise<ComputerUseSession> {
     this.assertCurrent(session);
-    const input = parseComputerInput(value, session.desktop!.width, session.desktop!.height);
+    const input = parseComputerInput(value, session.desktop!.width, session.desktop!.height, session.app);
     if (!human && (session.operation || session.waitingForOperator || session.humanUntil > Date.now() ||
         revision !== session.revision || session.observation !== session.revision)) throw this.refresh();
     const staleHumanFrame = human && revision !== undefined && revision !== session.revision;
@@ -278,7 +296,8 @@ export class ComputerUseSessions {
       await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();
-      if ("x" in input) session.cursor = { x: input.x, y: input.y };
+      if (input.kind === "drag") session.cursor = { x: input.toX, y: input.toY };
+      else if ("x" in input) session.cursor = { x: input.x, y: input.y };
     });
     const operation = { human, controller, done };
     session.operation = operation;
@@ -320,8 +339,8 @@ export class ComputerUseSessions {
     if (session?.owner.run.runId === runId) await this.close(session);
   }
 
-  async shutdown(): Promise<void> {
-    if (this.current) await this.close(this.current);
+  async shutdown(app?: ComputerUseApp): Promise<void> {
+    if (this.current && (!app || this.current.app === app)) await this.close(this.current);
   }
 
   close(session: Session): Promise<void> {

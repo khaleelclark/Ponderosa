@@ -4,15 +4,17 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
-  createMacEditorLauncher, macEditorAvailable, macEditorDiagnostics,
-  MacEditorStartupCleanupError, startMacEditor,
-} from "../../apps/server/dist/computer-use/mac-editor-driver.js";
+  createMacDesktopLauncher, macDesktopAvailable, macDesktopDiagnostics,
+  MacDesktopStartupCleanupError, startMacDesktop,
+} from "../../apps/server/dist/computer-use/mac-desktop-driver.js";
 
 const ready = { event: "ready", revision: 0, mode: "foreground", width: 640, height: 360 };
 const header = Buffer.from("89504e470d0a1a0a0000000d4948445200000280000001680802000000000000000000000049454e44ae426082", "hex");
 const png = header.toString("base64");
 const limits = { startup: 200, response: 250, graceful: 30, kill: 25 };
-const editor = (onOperatorInput = () => {}) => ({ app: "editor", signal: new AbortController().signal, onOperatorInput });
+const desktopOptions = (onOperatorInput = () => {}, onScreenChange = () => {}) => ({
+  app: "desktop", signal: new AbortController().signal, onOperatorInput, onScreenChange,
+});
 
 function fixture({ autoExit = true, startup = ready } = {}) {
   const child = new EventEmitter();
@@ -30,7 +32,7 @@ function fixture({ autoExit = true, startup = ready } = {}) {
   child.kill = signal => { kills.push(signal); if (autoExit) queueMicrotask(finish); return true; };
   const reply = packet => child.stdout.write(JSON.stringify(packet) + "\n");
   queueMicrotask(() => { if (startup) reply(startup); });
-  return { child, requests, kills, finish, reply, launch: createMacEditorLauncher(() => child, limits) };
+  return { child, requests, kills, finish, reply, launch: createMacDesktopLauncher(() => child, limits) };
 }
 
 function responds(f, op, response) {
@@ -48,7 +50,7 @@ async function takeFrame(f, desktop, revision = 0) {
 
 test("a native frame is consumed once and close waits for a confirmed exit", async () => {
   const f = fixture({ autoExit: false });
-  const options = editor();
+  const options = desktopOptions();
   const desktop = await f.launch(options);
   await assert.rejects(desktop.input({ kind: "type", text: "before frame" }, options.signal), /fresh/);
   await takeFrame(f, desktop);
@@ -68,15 +70,15 @@ test("a native frame is consumed once and close waits for a confirmed exit", asy
   assert.deepEqual(f.kills, []);
 });
 
-test("a native focus refusal reports that input did not apply", async () => {
+test("a protected Mac input refusal reports that input did not apply", async () => {
   const f = fixture();
-  const options = editor();
+  const options = desktopOptions();
   const desktop = await f.launch(options);
   await takeFrame(f, desktop);
   const input = desktop.input({ kind: "type", text: "fixture" }, options.signal);
   const id = f.requests.at(-1).id;
-  f.reply({ id, ok: false, code: "focusRequired" });
-  await assert.rejects(input, { code: "mac_editor_focus_required" });
+  f.reply({ id, ok: false, code: "secureInput" });
+  await assert.rejects(input, { code: "mac_desktop_secure_input" });
   assert.equal(desktop.lost.aborted, false);
   await desktop.close();
 });
@@ -84,7 +86,7 @@ test("a native focus refusal reports that input did not apply", async () => {
 test("local input invalidates both an old frame and a newer in-flight capture", async () => {
   let interventions = 0;
   const f = fixture();
-  const options = editor(() => { interventions++; });
+  const options = desktopOptions(() => { interventions++; });
   const desktop = await f.launch(options);
   await takeFrame(f, desktop);
   f.reply({ event: "localInput", revision: 1 });
@@ -104,7 +106,7 @@ test("local input invalidates both an old frame and a newer in-flight capture", 
 
 test("cancellation after dispatch drains the exact reply and cannot replay input", async () => {
   const f = fixture();
-  const desktop = await f.launch(editor());
+  const desktop = await f.launch(desktopOptions());
   const signal = new AbortController();
   await takeFrame(f, desktop);
   const cancelled = desktop.input({ kind: "type", text: "once" }, signal.signal);
@@ -121,21 +123,21 @@ test("cancellation after dispatch drains the exact reply and cannot replay input
 });
 
 test("startup denial reports the permission, and uncertain teardown retains cleanup authority", async () => {
-  const denied = fixture({ startup: { event: "unavailable", code: "permission" } });
-  await assert.rejects(denied.launch(editor()), { code: "mac_editor_permission" });
+  const denied = fixture({ startup: { event: "unavailable", code: "screenRecording" } });
+  await assert.rejects(denied.launch(desktopOptions()), { code: "mac_desktop_screen_recording" });
   const stuck = fixture({ autoExit: false, startup: null });
-  const launch = createMacEditorLauncher(() => stuck.child, { ...limits, startup: 25 });
+  const launch = createMacDesktopLauncher(() => stuck.child, { ...limits, startup: 25 });
   let error;
-  await assert.rejects(launch(editor()), value => {
+  await assert.rejects(launch(desktopOptions()), value => {
     error = value;
-    return value instanceof MacEditorStartupCleanupError;
+    return value instanceof MacDesktopStartupCleanupError;
   });
   assert.deepEqual(stuck.kills, ["SIGTERM", "SIGKILL"]);
   stuck.finish();
   await error.retryCleanup();
 
   const f = fixture({ autoExit: false });
-  const desktop = await f.launch(editor());
+  const desktop = await f.launch(desktopOptions());
   await assert.rejects(desktop.close(), /timed out/);
   await assert.rejects(desktop.frame(new AbortController().signal), /complete/);
   assert.equal(f.requests.filter(r => r.op === "close").length, 1);
@@ -145,18 +147,18 @@ test("startup denial reports the permission, and uncertain teardown retains clea
 
 test("malformed frames and out-of-order replies fail closed", async () => {
   const f = fixture();
-  const desktop = await f.launch(editor());
+  const desktop = await f.launch(desktopOptions());
   const capture = desktop.frame(new AbortController().signal);
   responds(f, "frame", { png: "AAAA", revision: 0 });
-  await assert.rejects(capture, { code: "mac_editor_protocol" });
+  await assert.rejects(capture, { code: "mac_desktop_protocol" });
   assert.equal(desktop.lost.aborted, true);
   await desktop.close();
 
   const wrongId = fixture();
-  const next = await wrongId.launch(editor());
+  const next = await wrongId.launch(desktopOptions());
   const pending = next.frame(new AbortController().signal);
   wrongId.reply({ id: 999, ok: true, png, revision: 0 });
-  await assert.rejects(pending, { code: "mac_editor_protocol" });
+  await assert.rejects(pending, { code: "mac_desktop_protocol" });
   await next.close();
 });
 
@@ -175,9 +177,9 @@ test("a real piped helper fragments ready and confirms native close", async () =
       } else process.exit(1);
     });
   `;
-  const launch = createMacEditorLauncher(() => spawn(process.execPath, ["-e", script],
+  const launch = createMacDesktopLauncher(() => spawn(process.execPath, ["-e", script],
     { stdio: ["pipe", "pipe", "ignore"] }));
-  const desktop = await launch(editor());
+  const desktop = await launch(desktopOptions());
   const cancelled = new AbortController();
   cancelled.abort();
   await assert.rejects(desktop.frame(cancelled.signal), { name: "AbortError" });
@@ -187,17 +189,57 @@ test("a real piped helper fragments ready and confirms native close", async () =
 });
 
 test("permission status from a real child survives native exit and cannot enable an unpackaged helper", async () => {
-  const script = 'process.stdout.write(JSON.stringify({event:"unavailable",code:"permission"})+"\\n");';
-  const launch = createMacEditorLauncher(() => spawn(process.execPath, ["-e", script],
+  const script = 'process.stdout.write(JSON.stringify({event:"unavailable",code:"screenRecording"})+"\\n");';
+  const launch = createMacDesktopLauncher(() => spawn(process.execPath, ["-e", script],
     { stdio: ["pipe", "pipe", "ignore"] }), limits);
-  await assert.rejects(launch(editor()), { code: "mac_editor_permission" });
-  assert.equal(macEditorAvailable(), false);
-  assert.deepEqual(await macEditorDiagnostics(), {
-    installed: false, graphicalSession: false, screenRecording: false, code: "helperUnavailable",
-  });
-  await assert.rejects(startMacEditor(editor()), /could not complete/);
+  await assert.rejects(launch(desktopOptions()), { code: "mac_desktop_screen_recording" });
+  assert.equal(macDesktopAvailable(), false);
+  assert.equal(await macDesktopDiagnostics(), "helperUnavailable");
+  await assert.rejects(startMacDesktop(desktopOptions()), /could not complete/);
   let children = 0;
-  await assert.rejects(createMacEditorLauncher(() => { children++; throw Error("unexpected spawn"); })(
-    { ...editor(), app: "browser" }), { code: "invalid_input" });
+  await assert.rejects(createMacDesktopLauncher(() => { children++; throw Error("unexpected spawn"); })(
+    { ...desktopOptions(), app: "browser" }), { code: "invalid_input" });
   assert.equal(children, 0);
+});
+
+test("an app switch fences a displayed frame without recording an operator action", async () => {
+  let interventions = 0;
+  let changes = 0;
+  const f = fixture();
+  const options = desktopOptions(() => { interventions++; }, () => { changes++; });
+  const desktop = await f.launch(options);
+  await takeFrame(f, desktop);
+  f.reply({ event: "screenChanged", revision: 1 });
+  await assert.rejects(desktop.input({ kind: "click", x: 10, y: 10 }, options.signal), /fresh/);
+  assert.equal(changes, 1);
+  assert.equal(interventions, 0);
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("Stop terminates the Mac helper even while a native action is waiting", async () => {
+  const f = fixture({ autoExit: false });
+  const controller = new AbortController();
+  const desktop = await f.launch({ ...desktopOptions(), signal: controller.signal });
+  await takeFrame(f, desktop);
+  const input = desktop.input({ kind: "click", x: 10, y: 10 }, controller.signal);
+  const rejected = assert.rejects(input, { name: "AbortError" });
+  controller.abort();
+  assert.deepEqual(f.kills, ["SIGTERM"]);
+  await rejected;
+  await assert.rejects(desktop.frame(controller.signal), { name: "AbortError" });
+  let stopped = false;
+  const closing = desktop.close().then(() => { stopped = true; });
+  await Promise.resolve();
+  assert.equal(stopped, false);
+  f.finish();
+  await closing;
+  assert.deepEqual(f.requests.map(r => r.op), ["frame", "input"]);
+});
+
+test("rejects oversized dimensions before accepting Mac screen frames", async () => {
+  const f = fixture({ startup: { ...ready, width: 1920, height: 900 } });
+  await assert.rejects(f.launch(desktopOptions()), { code: "mac_desktop_protocol" });
 });

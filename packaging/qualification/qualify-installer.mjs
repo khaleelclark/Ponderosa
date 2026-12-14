@@ -171,17 +171,17 @@ try {
       status: "pass",
       detail: `${identity.exactVersion} (${identity.bundleVersion}) ${identity.exactCommit}`,
     });
-    const editorApp = path.join(installedApplication, "Contents", "Helpers", "Ponderosa Computer Use Editor.app");
+    const desktopApp = path.join(installedApplication, "Contents", "Helpers", "Ponderosa Computer Use Desktop.app");
     assert(capture("plutil", [
-      "-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(editorApp, "Contents", "Info.plist"),
-    ]).trim() === "app.ponderosa.computer-use.editor", "Unexpected Computer Use Editor bundle identity.");
-    verifyMacosApplication(editorApp);
-    const editorExecutable = path.join(editorApp, "Contents", "MacOS", "ponderosa-computer-use-editor");
-    run(editorExecutable, ["--self-test"]);
+      "-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(desktopApp, "Contents", "Info.plist"),
+    ]).trim() === "app.ponderosa.computer-use.desktop", "Unexpected Computer Use Desktop bundle identity.");
+    verifyMacosApplication(desktopApp);
+    const desktopExecutable = path.join(desktopApp, "Contents", "MacOS", "ponderosa-computer-use-desktop");
+    run(desktopExecutable, ["--self-test"]);
     installerChecks.push({
-      id: "macos-computer-use-editor",
+      id: "macos-computer-use-desktop",
       status: "pass",
-      detail: "Signed nested Editor identity and deterministic input fence passed without opening windows",
+      detail: "Signed nested Desktop helper and deterministic coordinate, keyboard and transport checks passed without capturing or sending input",
     });
 
   }

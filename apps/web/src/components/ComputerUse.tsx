@@ -1,7 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper, Stack, Switch, Typography, useMediaQuery } from "@mui/material";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacEditorPermission } from "@ponderosa/core";
+import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacDesktopPermission } from "@ponderosa/core";
 import { productApiPath } from "../api/productScope";
 import { requestJson } from "../api/real";
 import { createBrowserInputQueue } from "../browserInputQueue";
@@ -24,7 +24,7 @@ export function ComputerUseSettings() {
   const status = useComputerUseStatus();
   const client = useQueryClient();
   const change = useMutation({
-    mutationFn: (body: { enabled: boolean; allowMacForeground?: true }) => requestJson<ComputerUseStatus>(endpoint, {
+    mutationFn: (body: { enabled: boolean; allowMacDesktop?: boolean }) => requestJson<ComputerUseStatus>(endpoint, {
       method: "PATCH", body: JSON.stringify(body),
     }),
     onSuccess: async next => {
@@ -35,17 +35,17 @@ export function ComputerUseSettings() {
   });
   const [open, setOpen] = useState(false);
   const enabled = status.data?.enabled === true;
-  const macEditor = status.data?.macEditor;
-  const permissionPath = `${endpoint}/mac-editor/permission`;
+  const macDesktop = status.data?.macDesktop;
+  const permissionPath = `${endpoint}/mac-desktop/permission`;
   const permission = useQuery({
-    queryKey: ["mac-editor-permission"],
-    queryFn: ({ signal }) => requestJson<{ code: MacEditorPermission }>(permissionPath, { signal, cache: "no-store" }),
-    enabled: enabled && macEditor?.foregroundAllowed === true,
+    queryKey: ["mac-desktop-permission"],
+    queryFn: ({ signal }) => requestJson<{ code: MacDesktopPermission }>(permissionPath, { signal, cache: "no-store" }),
+    enabled: enabled && macDesktop?.allowed === true,
     retry: false,
   });
   const requestPermission = useMutation({
-    mutationFn: () => requestJson<{ code: MacEditorPermission }>(permissionPath, { method: "POST" }),
-    onSuccess: data => client.setQueryData(["mac-editor-permission"], data),
+    mutationFn: () => requestJson<{ code: MacDesktopPermission }>(permissionPath, { method: "POST" }),
+    onSuccess: data => client.setQueryData(["mac-desktop-permission"], data),
   });
   return <Paper component="section" variant="outlined" sx={{ p: 2.5 }}>
     <Typography variant="h6" component="h2">Computer Use</Typography>
@@ -53,19 +53,24 @@ export function ComputerUseSettings() {
       disabled={!status.data || change.isPending || (!enabled && !status.data.available)}
       onChange={(_, checked) => change.mutate({ enabled: checked })} />} />
     <Typography variant="body2" color="text.secondary">Agents with permission can use supported apps on this Engine. Turning this off stops the desktop.</Typography>
-    {macEditor && enabled ? <Stack spacing={1} alignItems="start" sx={{ my: 1 }}>
-      <Typography variant="body2">The Mac Editor opens in the foreground of the signed-in desktop. The keyboard controls a dedicated Ponderosa Editor window.</Typography>
-      {!macEditor.foregroundAllowed ? <Button disabled={change.isPending}
-        onClick={() => change.mutate({ enabled: true, allowMacForeground: true })}>Allow Mac Editor in Foreground</Button> : null}
-      {permission.data?.code === "permission" ? <>
-        <Typography variant="body2">Grant Screen Recording to Ponderosa Engine on the Mac running it.</Typography>
+    {macDesktop && enabled ? <Stack spacing={1} alignItems="start" sx={{ my: 1 }}>
+      <Typography variant="body2">Authorized agents can see your signed-in Mac desktop and use its apps, mouse, and keyboard.</Typography>
+      <FormControlLabel label="Allow Mac Desktop Control" control={<Switch checked={macDesktop.allowed}
+        disabled={change.isPending} onChange={(_, checked) => change.mutate({ enabled: true, allowMacDesktop: checked })} />} />
+      {permission.data?.code === "screenRecording" || permission.data?.code === "accessibility" ||
+       permission.data?.code === "inputMonitoring" ? <>
+        <Typography variant="body2">
+          {permission.data.code === "screenRecording" ? "Grant Screen Recording to let Ponderosa see the desktop." :
+            permission.data.code === "accessibility" ? "Grant Accessibility to let Ponderosa use the mouse and keyboard." :
+            "Grant Input Monitoring so Ponderosa can pause when you use the Mac."}
+        </Typography>
         <Stack direction="row" spacing={1}>
-          <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Open macOS Permission Prompt</Button>
+          <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Request macOS Permission</Button>
           <Button disabled={permission.isFetching} onClick={() => void permission.refetch()}>Check Permission</Button>
         </Stack>
       </> : null}
-      {permission.data?.code === "graphicalSession" ? <Typography variant="body2">Sign in to the Mac desktop to use the Editor.</Typography> : null}
-      {permission.data?.code === "ready" ? <Typography variant="body2">Mac Editor is ready.</Typography> : null}
+      {permission.data?.code === "graphicalSession" ? <Typography variant="body2">Sign in to the Mac desktop to use Computer Use.</Typography> : null}
+      {permission.data?.code === "ready" ? <Typography variant="body2">Mac Desktop is ready.</Typography> : null}
       {permission.isError || permission.data?.code === "preflightFailed" ? <Button onClick={() => void permission.refetch()}>Retry Permission Check</Button> : null}
       {requestPermission.error ? <Alert severity="error">{requestPermission.error.message}</Alert> : null}
     </Stack> : null}
@@ -131,6 +136,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
 }) {
   const { id, width, height } = session;
   const canvas = useRef<HTMLCanvasElement>(null);
+  const dragStart = useRef<{ x: number; y: number; revision: number }>();
   const visibleRevision = useRef<number>();
   const inputRevision = useRef<number>();
   const inputGeneration = useRef(0);
@@ -211,13 +217,19 @@ function DesktopView({ session, stopping, onStop, onClose }: {
   const send = (input: ComputerUseInput, revision?: number) => {
     if (interactive) queue.enqueue({ input, revision });
   };
+  function point(element: HTMLCanvasElement, clientX: number, clientY: number) {
+    if (!interactive) return;
+    const box = element.getBoundingClientRect();
+    const x = Math.floor((clientX - box.left) * width / box.width);
+    const y = Math.floor((clientY - box.top) * height / box.height);
+    if (x >= 0 && x < width && y >= 0 && y < height) return { x, y };
+  }
   const cursor = paintedRevision === session.revision ? session.cursor : undefined;
-  const keyboardOnly = session.mode === "foreground" && session.app === "editor";
   return <>
     <DialogContent dividers>
       <Stack spacing={1}>
         <Typography role="status">
-          {session.mode === "foreground" ? "Foreground window" : "Separate desktop"} · {session.app === "editor" ? "Editor" : "Browser"} · {session.agentName}
+          {session.app === "desktop" ? "Mac Desktop" : session.app === "editor" ? "Editor" : "Browser"} · {session.agentName}
           {session.humanActive ? " · Operator active" : ""}
         </Typography>
         <Box sx={{ display: "grid", justifyItems: "center" }}>
@@ -226,15 +238,41 @@ function DesktopView({ session, stopping, onStop, onClose }: {
               tabIndex={interactive ? 0 : -1} aria-label="Desktop screen. Focus to send keyboard input."
               sx={{ display: "block", width: "auto", maxWidth: "100%", maxHeight: "65dvh", aspectRatio: `${width} / ${height}`, bgcolor: "action.hover", touchAction: "manipulation" }}
               onClick={event => {
-                const revision = visibleRevision.current;
-                if (revision === undefined || !interactive) return;
-                const box = event.currentTarget.getBoundingClientRect();
-                const x = Math.floor((event.clientX - box.left) * width / box.width);
-                const y = Math.floor((event.clientY - box.top) * height / box.height);
-                if (x >= 0 && x < width && y >= 0 && y < height) {
+                if (session.app === "desktop") return;
+                const target = point(event.currentTarget, event.clientX, event.clientY);
+                if (target) {
                   event.currentTarget.focus();
-                  if (!keyboardOnly) send({ kind: "click", x, y }, revision);
+                  send({ kind: "click", ...target }, visibleRevision.current);
                 }
+              }}
+              onPointerDown={event => {
+                if (session.app !== "desktop" || event.button !== 0 || !event.isPrimary) return;
+                const revision = visibleRevision.current;
+                const target = point(event.currentTarget, event.clientX, event.clientY);
+                if (target && revision !== undefined) {
+                  dragStart.current = { ...target, revision };
+                  event.currentTarget.focus();
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                }
+              }}
+              onPointerCancel={() => { dragStart.current = undefined; }}
+              onPointerUp={event => {
+                if (!event.isPrimary || event.button !== 0) return;
+                const start = dragStart.current;
+                dragStart.current = undefined;
+                const target = point(event.currentTarget, event.clientX, event.clientY);
+                if (!start || !target) return;
+                const { x, y, revision } = start;
+                if (Math.hypot(target.x - x, target.y - y) > 5) {
+                  send({ kind: "drag", x, y, toX: target.x, toY: target.y }, revision);
+                } else send({ kind: "click", x, y }, revision);
+              }}
+              onContextMenu={event => {
+                if (session.app !== "desktop") return;
+                const target = point(event.currentTarget, event.clientX, event.clientY);
+                if (!target) return;
+                event.preventDefault();
+                send({ kind: "right_click", ...target }, visibleRevision.current);
               }}
               onKeyDown={event => {
                 if (!interactive || event.key === "Tab" || event.key === "Escape") return;

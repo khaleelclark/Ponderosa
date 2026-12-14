@@ -37,7 +37,7 @@
       "requirements": "Opt-in macOS host with Chrome; disposable profile and synthetic sign-in"
     },
     {
-      "path": "tests/computer-use/mac-editor-driver.test.mjs",
+      "path": "tests/computer-use/mac-desktop-driver.test.mjs",
       "feature": "computer-use",
       "lane": "server",
       "moduleBase": "apps/server/package.json",

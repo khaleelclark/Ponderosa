@@ -4,14 +4,14 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { MacEditorPermission } from "@ponderosa/core";
+import type { MacDesktopPermission } from "@ponderosa/core";
 import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 type Packet = Record<string, unknown>;
 type Operation = "frame" | "input" | "close";
-const width = 640;
-const height = 360;
+const maxDimension = 1920;
+const maxPixels = 950_000;
 const maxFrameBytes = 4 * 1024 * 1024;
 const maxLineBytes = Math.ceil(maxFrameBytes / 3) * 4 + 1024;
 const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
@@ -27,8 +27,8 @@ function installedHelper(): string | undefined {
     if (path.basename(contents) !== "Contents" || !path.dirname(contents).endsWith(".app") ||
         directory !== path.join(root, "app", "server", "dist", "computer-use") ||
         realpathSync(process.execPath) !== path.join(root, "runtime", "node")) return undefined;
-    const helper = path.join(contents, "Helpers", "Ponderosa Computer Use Editor.app", "Contents", "MacOS",
-      "ponderosa-computer-use-editor");
+    const helper = path.join(contents, "Helpers", "Ponderosa Computer Use Desktop.app", "Contents", "MacOS",
+      "ponderosa-computer-use-desktop");
     if (realpathSync(helper) !== helper || !statSync(helper).isFile()) return undefined;
     accessSync(helper, constants.X_OK);
     return helper;
@@ -37,71 +37,77 @@ function installedHelper(): string | undefined {
   }
 }
 
-export function macEditorAvailable(): boolean {
+export function macDesktopAvailable(): boolean {
   return installedHelper() !== undefined;
 }
 
-export interface MacEditorDiagnostics {
-  installed: boolean;
-  graphicalSession: boolean;
-  screenRecording: boolean;
-  code: MacEditorPermission;
-}
+type RequestablePermission = Extract<MacDesktopPermission, "screenRecording" | "accessibility" | "inputMonitoring">;
 
-export async function requestMacEditorPermission(): Promise<void> {
+export async function requestMacDesktopPermission(permission: RequestablePermission): Promise<void> {
   const helper = installedHelper();
   if (!helper) throw nativeError("missingHelper");
-  // macOS attributes capture permission to the Engine when it spawns the helper.
-  await run(helper, ["--request-screen-recording"],
-    { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
+  // Request in the same installed Engine launch context that uses the permission.
+  await run(helper, ["--request-permission", permission],
+    { timeout: 5000, killSignal: "SIGKILL", maxBuffer: 2048 });
 }
 
-export async function macEditorDiagnostics(): Promise<MacEditorDiagnostics> {
+export async function macDesktopDiagnostics(): Promise<MacDesktopPermission> {
   const helper = installedHelper();
-  const unavailable = { graphicalSession: false, screenRecording: false };
-  if (!helper) return { ...unavailable, installed: false, code: "helperUnavailable" };
+  if (!helper) return "helperUnavailable";
   try {
     const { stdout } = await run(helper, ["--preflight"], { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
-    const packet = JSON.parse(stdout) as Packet;
-    if (typeof packet.graphicalSession !== "boolean" || typeof packet.screenRecording !== "boolean" ||
-        (!packet.graphicalSession && packet.screenRecording)) throw protocolError();
-    return {
-      installed: true, graphicalSession: packet.graphicalSession, screenRecording: packet.screenRecording,
-      code: !packet.graphicalSession ? "graphicalSession" : packet.screenRecording ? "ready" : "permission",
-    };
+    const code = stdout.trim();
+    switch (code) {
+      case "ready":
+      case "graphicalSession":
+      case "screenRecording":
+      case "accessibility":
+      case "inputMonitoring":
+        return code;
+      default:
+        return "preflightFailed";
+    }
   } catch {
-    return { ...unavailable, installed: true, code: "preflightFailed" };
+    return "preflightFailed";
   }
 }
 
-export class MacEditorStartupCleanupError extends AggregateError {
+export class MacDesktopStartupCleanupError extends AggregateError {
   constructor(startup: unknown, cleanup: unknown, readonly retryCleanup: () => Promise<void>) {
-    super([startup, cleanup], "Mac Editor startup cleanup is pending.");
+    super([startup, cleanup], "Mac Desktop startup cleanup is pending.");
   }
 }
 
 function protocolError(): ComputerUseError {
-  return new ComputerUseError(503, "mac_editor_protocol", "The Mac Editor helper returned an invalid response.");
+  return new ComputerUseError(503, "mac_desktop_protocol", "The Mac Desktop helper returned an invalid response.");
 }
 
 function nativeError(code: unknown): ComputerUseError {
   switch (code) {
-    case "permission":
-      return new ComputerUseError(503, "mac_editor_permission", "Screen Recording access is required for the Mac Editor.");
+    case "screenRecording":
+      return new ComputerUseError(403, "mac_desktop_screen_recording", "Grant Screen Recording in Computer Use settings.");
+    case "accessibility":
+      return new ComputerUseError(403, "mac_desktop_accessibility", "Grant Accessibility in Computer Use settings.");
+    case "inputMonitoring":
+      return new ComputerUseError(403, "mac_desktop_input_monitoring", "Grant Input Monitoring so Computer Use can pause for your physical input.");
     case "graphicalSession":
-      return new ComputerUseError(503, "mac_editor_graphical_session", "Start the Engine in a signed-in Mac desktop session.");
-    case "focusRequired":
-      return new ComputerUseInputRefusal(409, "mac_editor_focus_required", "Select the native Ponderosa Computer Use Editor text area on the Mac, then inspect a fresh frame.");
+      return new ComputerUseError(503, "mac_desktop_graphical_session", "Start the Engine in a signed-in Mac desktop session.");
+    case "desktopLocked":
+      return new ComputerUseInputRefusal(409, "mac_desktop_locked", "Unlock the Mac and reopen Computer Use.");
+    case "secureInput":
+      return new ComputerUseInputRefusal(409, "mac_desktop_secure_input", "The Mac is accepting protected input. Enter it yourself, then inspect a fresh frame.");
+    case "displayChanged":
+      return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
-      return new ComputerUseInputRefusal(409, "operator_active", "The Mac Editor is waiting for the operator to yield control.");
+      return new ComputerUseInputRefusal(409, "operator_active", "The Mac Desktop is waiting for the operator to yield control.");
     case "staleFrame":
     case "geometryChanged":
-      return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Editor frame before acting.");
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Desktop frame before acting.");
     case "unsupportedInput":
     case "invalidInput":
-      return new ComputerUseInputRefusal(400, "invalid_input", "Use plain text or a supported editing key in the Mac Editor.");
+      return new ComputerUseInputRefusal(400, "invalid_input", "Use a supported key, plain text, or a point on an active Mac display.");
     default:
-      return new ComputerUseError(503, "mac_editor_unavailable", "The Mac Editor could not complete the operation.");
+      return new ComputerUseError(503, "mac_desktop_unavailable", "The Mac Desktop could not complete the operation.");
   }
 }
 
@@ -118,7 +124,7 @@ function bounded<T>(promise: Promise<T>, timeout: number, signal?: AbortSignal):
   let abort: (() => void) | undefined;
   return new Promise<T>((resolve, reject) => {
     abort = () => reject(signal?.reason);
-    timer = setTimeout(() => reject(new Error("Mac Editor helper timed out.")), timeout);
+    timer = setTimeout(() => reject(new Error("Mac Desktop helper timed out.")), timeout);
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     promise.then(resolve, reject);
@@ -128,7 +134,7 @@ function bounded<T>(promise: Promise<T>, timeout: number, signal?: AbortSignal):
   });
 }
 
-function decodeFrame(value: unknown): Buffer {
+function decodeFrame(value: unknown, width: number, height: number): Buffer {
   if (typeof value !== "string" || value.length > Math.ceil(maxFrameBytes / 3) * 4) throw protocolError();
   const png = Buffer.from(value, "base64");
   if (png.length < 45 || png.length > maxFrameBytes || png.toString("base64") !== value ||
@@ -140,12 +146,12 @@ function decodeFrame(value: unknown): Buffer {
 
 interface Timeouts { startup: number; response: number; graceful: number; kill: number }
 
-export function createMacEditorLauncher(
+export function createMacDesktopLauncher(
   spawnHelper: () => Child,
   times: Timeouts = { startup: 13_000, response: 13_000, graceful: 1100, kill: 1000 },
 ): (options: DesktopLaunch) => Promise<ComputerUseDesktop> {
   return async options => {
-    if (options.app !== "editor") throw nativeError("unsupportedInput");
+    if (options.app !== "desktop") throw nativeError("unsupportedInput");
     options.signal.throwIfAborted();
     const child = spawnHelper();
     const ready = deferred<void>();
@@ -153,10 +159,13 @@ export function createMacEditorLauncher(
     const lost = new AbortController();
     let didExit = false;
     let started = false;
+    let width = 0;
+    let height = 0;
     let healthy = true;
     let closing: Promise<void> | undefined;
     let closedForCommands = false;
     let closeSent = false;
+    let terminationSent = false;
     let nextId = 0;
     let revision = 0;
     let observation: number | undefined;
@@ -178,6 +187,7 @@ export function createMacEditorLauncher(
 
     function finishExit() {
       didExit = true;
+      options.signal.removeEventListener("abort", terminate);
       exited.resolve();
     }
 
@@ -193,23 +203,41 @@ export function createMacEditorLauncher(
       if (!didExit && !closeSent) fail(nativeError("closed"));
     });
 
+    function terminate() {
+      if (didExit || terminationSent) return;
+      terminationSent = true;
+      closedForCommands = true;
+      child.kill("SIGTERM");
+    }
+    options.signal.addEventListener("abort", terminate, { once: true });
+    if (options.signal.aborted) terminate();
+
     function notify(packet: Packet) {
       switch (packet.event) {
-        case "ready":
-          if (started || closedForCommands || packet.revision !== 0 || packet.width !== width || packet.height !== height ||
-              packet.mode !== "foreground") throw protocolError();
+        case "ready": {
+          const { width: w, height: h } = packet;
+          if (started || closedForCommands || packet.revision !== 0 || packet.mode !== "foreground" ||
+              typeof w !== "number" || typeof h !== "number" || !Number.isInteger(w) || !Number.isInteger(h) ||
+              w < 1 || h < 1 || w > maxDimension || h > maxDimension || w * h > maxPixels) throw protocolError();
+          width = w;
+          height = h;
           started = true;
           ready.resolve();
           break;
+        }
         case "unavailable":
           if (started || typeof packet.code !== "string") throw protocolError();
           fail(nativeError(packet.code));
           break;
+        case "screenChanged":
         case "localInput":
           if (!started || packet.revision !== revision + 1) throw protocolError();
           revision++;
           observation = undefined;
-          if (!closedForCommands && !options.signal.aborted) options.onOperatorInput();
+          if (!closedForCommands && !options.signal.aborted) {
+            if (packet.event === "localInput") options.onOperatorInput();
+            else options.onScreenChange();
+          }
           break;
         case "closed":
           if (!started) throw protocolError();
@@ -280,7 +308,7 @@ export function createMacEditorLauncher(
       closedForCommands = true;
       closing = (async () => {
         if (didExit) return;
-        if (started && healthy && !closeSent) {
+        if (started && healthy && !closeSent && !terminationSent) {
           try {
             if (pending) await bounded(pending.promise, times.graceful);
             closeSent = true; // At most one native close, even if its acknowledgment is lost.
@@ -290,7 +318,7 @@ export function createMacEditorLauncher(
           } catch { /* Confirm process exit through the fallback below. */ }
         }
         if (didExit) return;
-        child.kill("SIGTERM");
+        terminate();
         try { await bounded(exited.promise, times.kill); }
         catch {
           child.kill("SIGKILL");
@@ -306,7 +334,7 @@ export function createMacEditorLauncher(
       if (!healthy || didExit) throw nativeError("closed");
     } catch (error) {
       try { await close(); }
-      catch (cleanup) { throw new MacEditorStartupCleanupError(error, cleanup, close); }
+      catch (cleanup) { throw new MacDesktopStartupCleanupError(error, cleanup, close); }
       throw error;
     }
 
@@ -327,7 +355,7 @@ export function createMacEditorLauncher(
         if (!response.ok) throw nativeError(response.code);
         if (response.revision !== before || revision !== before) throw nativeError("staleFrame");
         let png: Buffer;
-        try { png = decodeFrame(response.png); }
+        try { png = decodeFrame(response.png, width, height); }
         catch (error) { fail(error); throw error; }
         observation = revision;
         return png;
@@ -346,8 +374,8 @@ export function createMacEditorLauncher(
   };
 }
 
-export function startMacEditor(options: DesktopLaunch): Promise<ComputerUseDesktop> {
+export function startMacDesktop(options: DesktopLaunch): Promise<ComputerUseDesktop> {
   const helper = installedHelper();
   if (!helper) return Promise.reject(nativeError("missingHelper"));
-  return createMacEditorLauncher(() => spawn(helper, ["--serve"], { stdio: ["pipe", "pipe", "ignore"] }))(options);
+  return createMacDesktopLauncher(() => spawn(helper, ["--serve"], { stdio: ["pipe", "pipe", "ignore"] }))(options);
 }

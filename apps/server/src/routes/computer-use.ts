@@ -6,7 +6,7 @@ import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { linuxBrowserBrokerAvailable, startLinuxBrokeredBrowser } from "../computer-use/linux-browser-client.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
-import { macEditorAvailable, macEditorDiagnostics, requestMacEditorPermission } from "../computer-use/mac-editor-driver.js";
+import { macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission } from "../computer-use/mac-desktop-driver.js";
 import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
 import { findBrowserExecutable } from "../chrome-cdp-driver.js";
 
@@ -81,41 +81,44 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   const { store, workspace, sessions } = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
   const enabled = () => workspace.getPreferences().computerUseEnabled === true;
-  const foregroundAllowed = () => workspace.getPreferences().computerUseMacForegroundAllowed === true;
+  const macDesktopAllowed = () => workspace.getPreferences().computerUseMacDesktopAllowed === true;
   const status = (): ComputerUseStatus => ({
     enabled: enabled(), available: context.available(), session: sessions.status(),
-    ...(macEditorAvailable() ? { macEditor: { foregroundAllowed: foregroundAllowed() } } : {}),
+    ...(macDesktopAvailable() ? { macDesktop: { allowed: macDesktopAllowed() } } : {}),
   });
 
   app.get("/api/computer-use", async () => status());
-  app.get("/api/computer-use/mac-editor/permission", async () => ({ code: (await macEditorDiagnostics()).code }));
-  app.post("/api/computer-use/mac-editor/permission", async (_request, reply) => {
-    if (!enabled() || !foregroundAllowed()) {
-      return reply.code(409).send({ error: "Enable foreground Editor access in Computer Use settings first." });
+  app.get("/api/computer-use/mac-desktop/permission", async () => ({ code: await macDesktopDiagnostics() }));
+  app.post("/api/computer-use/mac-desktop/permission", async (_request, reply) => {
+    if (!enabled() || !macDesktopAllowed()) {
+      return reply.code(409).send({ error: "Allow Mac Desktop control in Computer Use settings first." });
     }
     try {
-      const { code } = await macEditorDiagnostics();
-      if (code === "permission" && enabled() && foregroundAllowed()) await requestMacEditorPermission();
-      return { code };
+      const code = await macDesktopDiagnostics();
+      if ((code === "screenRecording" || code === "accessibility" || code === "inputMonitoring") && enabled() && macDesktopAllowed()) {
+        await requestMacDesktopPermission(code);
+      }
+      return { code: await macDesktopDiagnostics() };
     } catch (error) { return handleError(error, reply); }
   });
-  app.patch<{ Body: { enabled?: unknown; allowMacForeground?: unknown } }>("/api/computer-use", async (request, reply) => {
+  app.patch<{ Body: { enabled?: unknown; allowMacDesktop?: unknown } }>("/api/computer-use", async (request, reply) => {
     const next = request.body?.enabled;
-    const foreground = request.body?.allowMacForeground;
+    const allowDesktop = request.body?.allowMacDesktop;
     if (typeof next !== "boolean") return reply.code(400).send({ error: "Choose whether to enable Computer Use." });
-    if (foreground !== undefined && (foreground !== true || !next || !macEditorAvailable())) {
-      return reply.code(400).send({ error: "Foreground consent requires the installed Mac Editor." });
+    if (allowDesktop !== undefined && (typeof allowDesktop !== "boolean" || (allowDesktop && (!next || !macDesktopAvailable())))) {
+      return reply.code(400).send({ error: "Mac Desktop control requires the installed macOS package." });
     }
     if (next && !context.available()) return reply.code(503).send({ error: "No supported desktop driver is available on this Engine." });
-    const nextForeground = next && (foreground === true || foregroundAllowed());
-    if (next !== enabled() || nextForeground !== foregroundAllowed()) {
+    const nextDesktop = next && (allowDesktop ?? macDesktopAllowed());
+    if (next !== enabled() || nextDesktop !== macDesktopAllowed()) {
       const cursor = workspace.cursor();
-      workspace.updatePreferences({ computerUseEnabled: next, computerUseMacForegroundAllowed: nextForeground });
+      workspace.updatePreferences({ computerUseEnabled: next, computerUseMacDesktopAllowed: nextDesktop });
       context.publishWorkspaceSince(cursor);
       context.notifyScheduler();
     }
     try {
       if (!next) await sessions.shutdown();
+      else if (!nextDesktop) await sessions.shutdown("desktop");
       return status();
     } catch (error) { return handleError(error, reply); }
   });
@@ -158,7 +161,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         if (!enabled() || capability.inputVerificationPending || context.capabilities.get(token!) !== capability ||
             context.activeRuns.get(agent.id) !== run || !context.ownsRun(capability, run) ||
             run.runtimeEngineId !== "codex" || !capability.availableToolNames.includes(PONDEROSA_COMPUTER_USE_TOOL.name)) return false;
-        if (target === "editor" && process.platform === "darwin" && !foregroundAllowed()) return false;
+        if (target === "desktop" && !macDesktopAllowed()) return false;
         const current = store.getAgent(agent.id);
         const chat = store.getConversation(agent.conversationId);
         if (current?.conversationId !== agent.conversationId || current.projectId !== agent.projectId ||
@@ -168,18 +171,24 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           const { restrictedCapabilityIds } = policies.resolveForAgent(agent.id, run.runId);
           return !restrictedCapabilityIds.includes(CAPABILITY_IDS.computerUse) &&
             !restrictedCapabilityIds.includes(CAPABILITY_IDS.filesystemWrite) &&
-            (target !== "browser" || (savedBrowserAllowed() && !restrictedCapabilityIds.includes(CAPABILITY_IDS.browserRead) &&
-              !restrictedCapabilityIds.includes(CAPABILITY_IDS.browserInteract)));
+            (target === "editor" || (!restrictedCapabilityIds.includes(CAPABILITY_IDS.browserRead) &&
+              !restrictedCapabilityIds.includes(CAPABILITY_IDS.browserInteract))) &&
+            (target !== "browser" || savedBrowserAllowed());
         } catch { return false; }
       };
       try {
         const { operation, app: target, input, revision, url } = request.body ?? {};
         if (operation === "open") {
-          if (target !== "editor" && target !== "browser") return reply.code(400).send({ error: "Choose editor or browser." });
+          if (target !== "editor" && target !== "browser" && target !== "desktop") {
+            return reply.code(400).send({ error: "Choose desktop, editor, or browser." });
+          }
           if (!context.available()) return reply.code(503).send({ error: "Computer Use is unavailable on this Engine." });
-          if (target === "editor" && process.platform === "darwin") {
-            if (!macEditorAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Mac Editor requires the installed Ponderosa Engine package." });
-            if (!foregroundAllowed()) return reply.code(403).send({ code: "foreground_consent_required", error: "Ask the operator to allow the Mac Editor to open in the foreground in Computer Use settings." });
+          if (target === "editor" && process.platform !== "linux") {
+            return reply.code(400).send({ code: "app_unavailable", error: "Editor is available on Linux. Use Desktop for Mac apps." });
+          }
+          if (target === "desktop") {
+            if (!macDesktopAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Mac Desktop requires the installed Ponderosa Engine package." });
+            if (!macDesktopAllowed()) return reply.code(403).send({ code: "mac_desktop_consent_required", error: "Ask the operator to allow Mac Desktop control in Computer Use settings." });
           }
           let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
           if (target === "browser") {

@@ -174,7 +174,8 @@ export function registerWorkspacePreferenceRoutes(
         });
       })) return reply.code(400).send({ error: `invalid ${key}` });
     }
-    if (Object.hasOwn(patch, "computerUseEnabled") || Object.hasOwn(patch, "computerUseMacForegroundAllowed")) {
+    if (Object.hasOwn(patch, "computerUseEnabled") || Object.hasOwn(patch, "computerUseMacDesktopAllowed") ||
+        Object.hasOwn(patch, "computerUseMacForegroundAllowed")) {
       return reply.code(400).send({ error: "Use Computer Use settings." });
     }
     if (patch.speech !== undefined && !validSpeechPreferences(patch.speech)) {

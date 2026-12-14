@@ -532,14 +532,14 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
 
 export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
   name: "ponderosa_computer_use",
-  description: "Use a permitted app on the Ponderosa Engine host. Open Editor to edit plain text. On a Mac, Editor uses editing keys and requires enabled foreground access and Screen Recording. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Inspect the screen before submitting one input using the latest observation revision. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
+  description: "Use a permitted desktop on the Ponderosa Engine host. Open Desktop on macOS to see the signed-in Mac desktop and use real apps after the operator enables Mac Desktop control and grants macOS permissions. Open Editor on Linux to edit plain text. On Mac Desktop, Super is Command. Right click, double click, drag and scroll are available on Mac Desktop. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Inspect the screen before submitting one input using the latest observation revision. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["open", "inspect", "wait_for_operator", "input", "close"] },
-      app: { type: "string", enum: ["editor", "browser"], description: "Required for open." },
+      app: { type: "string", enum: ["editor", "browser", "desktop"], description: "Required for open." },
       url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
       revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
       input: {
@@ -547,9 +547,13 @@ export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
         additionalProperties: false,
         required: ["kind"],
         properties: {
-          kind: { type: "string", enum: ["click", "move", "key", "type"] },
+          kind: { type: "string", enum: ["click", "move", "right_click", "double_click", "drag", "scroll", "key", "type"] },
           x: { type: "integer", minimum: 0 },
           y: { type: "integer", minimum: 0 },
+          toX: { type: "integer", minimum: 0, description: "Drag destination horizontal coordinate." },
+          toY: { type: "integer", minimum: 0, description: "Drag destination vertical coordinate." },
+          dx: { type: "integer", minimum: -1200, maximum: 1200, description: "Horizontal scroll in pixels, positive to the right." },
+          dy: { type: "integer", minimum: -1200, maximum: 1200, description: "Vertical scroll in pixels, positive downward." },
           key: { type: "string", maxLength: 64 },
           text: { type: "string", maxLength: 1024 },
         },
