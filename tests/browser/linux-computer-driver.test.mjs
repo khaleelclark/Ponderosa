@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmodSync, existsSync, readdirSync } from 'node:fs';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
-import { linuxComputerUseAvailable, startLinuxComputerUse } from '../../apps/server/dist/computer-use/linux-driver.js';
+import {
+  LinuxComputerUseStartupCleanupError,
+  linuxComputerUseAvailable,
+  startLinuxComputerUse,
+} from '../../apps/server/dist/computer-use/linux-driver.js';
 
 const run = promisify(execFile);
 const skip = !linuxComputerUseAvailable();
@@ -79,6 +83,12 @@ test('isolated Editor has private mounts and X11, accepts bounded input, and cle
   await assert.rejects(desktop.input({ kind: 'key', key: 'ctrl+Return+Return' }), /Unsupported/);
   await assert.rejects(desktop.input({ kind: 'type', text: 'a\0b' }), /control characters/);
   await assert.rejects(desktop.input({ kind: 'key', key: 'Return' }, AbortSignal.abort()), { name: 'AbortError' });
+  const pendingFrame = desktop.frame();
+  const cancelledInput = new AbortController();
+  const pendingInput = desktop.input({ kind: 'type', text: 'Do not dispatch' }, cancelledInput.signal);
+  cancelledInput.abort();
+  await assert.rejects(pendingInput, { name: 'AbortError' });
+  await pendingFrame;
   await desktop.input({ kind: 'move', x: 100, y: 100 });
   await Promise.all([
     desktop.input({ kind: 'click', x: 100, y: 100 }),
@@ -100,32 +110,46 @@ test('isolated Editor has private mounts and X11, accepts bounded input, and cle
   assert.deepEqual(await readdir(stateDir), []);
 });
 
-test('Browser uses a leased profile and either starts contained or fails closed', { skip, timeout: 20000 }, async t => {
+test('offline desktop rejects Browser before creating a session or modifying its profile', async t => {
   const stateDir = await mkdtemp(path.join(tmpdir(), 'ponderosa-computer-profile-'));
   const profileDir = path.join(stateDir, 'authorized');
-  let desktop;
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await mkdir(profileDir, { mode: 0o700 });
+  const marker = path.join(profileDir, 'retained');
+  await writeFile(marker, 'synthetic profile data');
+  assert.equal(linuxComputerUseAvailable('browser'), false);
+  await assert.rejects(startLinuxComputerUse({ app: 'browser', stateDir, profileDir }), /offline Linux desktop/);
+  assert.deepEqual(await readdir(stateDir), ['authorized']);
+  assert.deepEqual(await readdir(profileDir), ['retained']);
+  assert.equal(await readFile(marker, 'utf8'), 'synthetic profile data');
+});
+
+test('cancelled startup exposes a retry when removing the desktop directory fails', { skip, timeout: 25000 }, async t => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), 'ponderosa-computer-cleanup-'));
   t.after(async () => {
-    await desktop?.close();
+    await chmod(stateDir, 0o700);
     await rm(stateDir, { recursive: true, force: true });
   });
-  await mkdir(profileDir, { mode: 0o700 });
-  const diskLock = path.join(profileDir, 'SingletonLock');
-  await symlink('fixture-is-owned-elsewhere', diskLock);
-  const options = { app: 'browser', stateDir, profileDir };
-  if (!['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome-stable'].some(existsSync)) {
-    await assert.rejects(startLinuxComputerUse(options), /required/);
-    return;
-  }
-  await assert.rejects(startLinuxComputerUse(options), /already in use/);
-  await rm(diskLock);
-  try {
-    desktop = await startLinuxComputerUse(options);
-    assert.equal((await desktop.frame()).subarray(1, 4).toString(), 'PNG');
-  } catch (error) {
-    assert.match(error.message, /normal sandbox could not start/);
-    t.diagnostic(error.message);
-  } finally {
-    await desktop?.close();
-  }
-  assert.deepEqual(await readdir(stateDir), ['authorized']);
+  const controller = new AbortController();
+  const watcher = setInterval(() => {
+    const root = readdirSync(stateDir)[0];
+    if (!root || !existsSync(path.join(stateDir, root, 'Xauthority'))) return;
+    clearInterval(watcher);
+    chmodSync(stateDir, 0o500);
+    controller.abort();
+  }, 2);
+  t.after(() => clearInterval(watcher));
+  let retryCleanup;
+  const launch = startLinuxComputerUse({ app: 'editor', stateDir, signal: controller.signal });
+  await assert.rejects(launch, error => {
+    assert.ok(error instanceof LinuxComputerUseStartupCleanupError);
+    assert.match(error.errors[0].message, /abort|cancel/i);
+    assert.equal(error.errors[1].code, 'EACCES');
+    retryCleanup = error.retryCleanup;
+    return true;
+  });
+  await assert.rejects(retryCleanup(), { code: 'EACCES' });
+  await chmod(stateDir, 0o700);
+  await Promise.all([retryCleanup(), retryCleanup()]);
+  assert.deepEqual(await readdir(stateDir), []);
 });

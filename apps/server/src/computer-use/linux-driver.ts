@@ -1,15 +1,14 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
-import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
-import { processGroupAlive, terminateProcessGroup } from "@ponderosa/engines";
-import { CdpConnection, findBrowserExecutable, spawnHostedDisplay } from "../chrome-cdp-driver.js";
+import { terminateProcessGroup } from "@ponderosa/engines";
+import { spawnHostedDisplay } from "../chrome-cdp-driver.js";
 
 interface Desktop {
   readonly width: number;
@@ -25,6 +24,12 @@ const height = 800;
 const run = promisify(execFile);
 const namedKeys = /^(?:[A-Za-z0-9]|Return|Enter|Escape|Tab|space|BackSpace|Delete|Insert|Home|End|Page_Up|Page_Down|Left|Right|Up|Down|F(?:[1-9]|1[0-2]))$/u;
 const modifiers = new Set(["ctrl", "alt", "shift", "super"]);
+
+export class LinuxComputerUseStartupCleanupError extends AggregateError {
+  constructor(startup: unknown, cleanup: unknown, readonly retryCleanup: () => Promise<void>) {
+    super([startup, cleanup], "Private computer startup cleanup is pending.");
+  }
+}
 
 async function assertPrivateDirectory(directory: string): Promise<void> {
   const entry = await lstat(directory);
@@ -120,21 +125,21 @@ text.focus_set()
 window.mainloop()
 `;
 
-export function linuxComputerUseAvailable(): boolean {
-  return process.platform === "linux" && process.getuid?.() !== 0 &&
+export function linuxComputerUseAvailable(app = "editor"): boolean {
+  return app === "editor" && process.platform === "linux" && process.getuid?.() !== 0 &&
     ["/usr/bin/bwrap", "/usr/bin/Xvfb", "/usr/bin/xset", "/usr/bin/xdotool", "/usr/bin/python3"].every(existsSync);
 }
 
-/** The caller owns the exact profile lease. Launch aborts never fall back to a
- * host GUI, relaxed Chromium sandbox, or shared network namespace. */
+/** The workspace opt-in currently admits the offline Editor only. */
 export async function startLinuxComputerUse(options: {
   app: string;
   profileDir?: string;
   stateDir?: string;
   signal?: AbortSignal;
 }): Promise<Desktop> {
-  if (!linuxComputerUseAvailable()) throw new Error("Private Linux desktop dependencies are unavailable.");
-  if (options.app !== "editor" && options.app !== "browser") throw new Error("Unsupported private desktop application.");
+  if (options.app === "browser") throw new Error("Browser is unavailable in the offline Linux desktop.");
+  if (options.app !== "editor") throw new Error("Unsupported private desktop application.");
+  if (!linuxComputerUseAvailable(options.app)) throw new Error("Private Linux desktop dependencies are unavailable.");
   options.signal?.throwIfAborted();
   if (options.stateDir) await assertPrivateDirectory(options.stateDir);
   const root = await mkdtemp(path.join(path.resolve(options.stateDir ?? tmpdir()), "ponderosa-computer-"));
@@ -142,7 +147,6 @@ export async function startLinuxComputerUse(options: {
   const lost = new AbortController();
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
   let application: ChildProcess | undefined;
-  let browser: CdpConnection | undefined;
   let closed = false;
   let draining: Promise<void> | undefined;
   let queue = Promise.resolve();
@@ -153,11 +157,6 @@ export async function startLinuxComputerUse(options: {
     draining = (async () => {
       await queue;
       if (application) {
-        if (browser && processGroupAlive(application)) {
-          void browser.send("Browser.close").catch(() => undefined);
-          const deadline = Date.now() + 2000;
-          while (processGroupAlive(application) && Date.now() < deadline) await delay(25);
-        }
         await terminateProcessGroup(application, { label: "private computer application", termGraceMs: 2000, killConfirmationMs: 3000 });
         application = undefined;
       }
@@ -177,7 +176,6 @@ export async function startLinuxComputerUse(options: {
     await writeFile(passwd, `desktop:x:${uid}:${gid}:Private desktop:/home/desktop:/bin/false\n`, { mode: 0o600 });
     await writeFile(group, `desktop:x:${gid}:\n`, { mode: 0o600 });
 
-    const chrome = options.app === "browser";
     const sandbox = [
       "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
       "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home/desktop", "--tmpfs", "/run",
@@ -194,81 +192,56 @@ export async function startLinuxComputerUse(options: {
       "--setenv", "XAUTHORITY", "/run/computer.Xauthority", "--setenv", "XAUTHLOCALHOSTNAME", hostname(),
       "--chdir", "/home/desktop",
     ];
-    let command: string[];
-    if (chrome) {
-      const executable = findBrowserExecutable("");
-      if (!executable) throw new Error("Chrome or Chromium is required for the private Browser app.");
-      const browserBinary = await realpath(executable);
-      if (browserBinary.startsWith("/opt/google/chrome/")) {
-        sandbox.push("--ro-bind", "/opt/google/chrome", "/opt/google/chrome");
-      } else if (!browserBinary.startsWith("/usr/bin/") && !browserBinary.startsWith("/usr/lib/")) {
-        throw new Error("The browser binary is outside the supported system locations.");
-      }
-      const profile = options.profileDir ? path.resolve(options.profileDir) : path.join(root, "browser");
-      await mkdir(profile, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
-      await assertPrivateDirectory(profile);
-      try {
-        await lstat(path.join(profile, "SingletonLock"));
-        throw new Error("The authorized browser profile is already in use or needs recovery.");
-      } catch (error) {
-        if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
-      }
-      sandbox.push("--bind", profile, "/profile");
-      command = [browserBinary, "--user-data-dir=/profile", "--ozone-platform=x11", "--remote-debugging-pipe",
-        "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
-        "--disable-dev-shm-usage", "--class=ponderosa-computer-browser", `--window-size=${width},${height}`,
-        "--window-position=0,0", "about:blank"];
-    } else {
-      const script = path.join(root, "editor.py");
-      await writeFile(script, editor, { mode: 0o600 });
-      sandbox.push("--ro-bind", script, "/run/editor.py");
-      command = ["/usr/bin/python3", "-I", "/run/editor.py"];
-    }
+    const script = path.join(root, "editor.py");
+    await writeFile(script, editor, { mode: 0o600 });
+    sandbox.push("--ro-bind", script, "/run/editor.py");
 
-    display = await spawnHostedDisplay("/usr/bin/Xvfb", undefined, { width, height }, options.signal, (binary, args, spawnOptions) => {
+    display = await spawnHostedDisplay("/usr/bin/Xvfb", pending => {
+      display = pending;
+      return true;
+    }, { width, height }, options.signal, (binary, args, spawnOptions) => {
       writeFileSync(authority, xAuthority(args[0]!), { mode: 0o600 });
-      return spawn(binary, [...args, "-auth", authority, "-fbdir", root], spawnOptions);
+      return spawn(binary, [...args, "-auth", authority, "-fbdir", root], { ...spawnOptions, stdio: "ignore" });
     });
     const socket = "/tmp/.X11-unix/X" + display.display.slice(1);
     sandbox.push("--ro-bind", socket, socket, "--ro-bind", authority, "/run/computer.Xauthority",
       "--setenv", "DISPLAY", display.display);
     const hostEnv = { DISPLAY: display.display, XAUTHORITY: authority, HOME: root, LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
-    const xdo = (args: string[]) => run("/usr/bin/xdotool", args, { env: hostEnv, timeout: 3000, maxBuffer: 8192 });
+    const xdo = (args: string[]) => run("/usr/bin/xdotool", args, { env: hostEnv, timeout: 1000, killSignal: "SIGKILL", maxBuffer: 8192 });
     await run("/usr/bin/xset", ["q"], { env: hostEnv, timeout: 3000, maxBuffer: 8192 });
     options.signal?.throwIfAborted();
 
     const observeLoss = () => { if (!closed) lost.abort(Error("Private desktop process exited.")); };
     display.child.once("exit", observeLoss);
-    application = spawn("/usr/bin/bwrap", [...sandbox, "--", ...command], {
-      cwd: root, env: {}, detached: true, stdio: ["ignore", "ignore", "pipe", ...(chrome ? ["pipe", "pipe"] as const : [])],
+    application = spawn("/usr/bin/bwrap", [...sandbox, "--", "/usr/bin/python3", "-I", "/run/editor.py"], {
+      cwd: root, env: {}, detached: true, stdio: "ignore",
     });
     application.once("error", observeLoss);
     application.once("exit", observeLoss);
-    let stderr = "";
-    application.stderr?.on("data", chunk => { if (stderr.length < 4096) stderr += String(chunk).slice(0, 4096 - stderr.length); });
-    if (chrome) browser = new CdpConnection(application.stdio[3] as Writable, application.stdio[4] as Readable);
     const deadline = Date.now() + 8000;
     let windowId: string | undefined;
     while (!lost.signal.aborted && Date.now() < deadline) {
       options.signal?.throwIfAborted();
-      const selector = chrome ? ["--class", "^ponderosa-computer-browser$"] : ["--name", "^Ponderosa Editor$"];
-      const found = await xdo(["search", "--onlyvisible", ...selector]).catch(() => undefined);
+      const found = await xdo(["search", "--onlyvisible", "--name", "^Ponderosa Editor$"]).catch(() => undefined);
       windowId = found?.stdout.trim().split("\n").at(-1);
       if (windowId && /^\d+$/u.test(windowId)) break;
       await delay(40);
     }
     if (!windowId || lost.signal.aborted) {
-      if (chrome && /sandbox|namespace/i.test(stderr)) throw new Error("Chromium's normal sandbox could not start in the private desktop.");
       throw new Error("The application could not start in the private desktop sandbox.");
     }
     await xdo(["windowfocus", windowId]);
     options.signal?.throwIfAborted();
     lost.signal.throwIfAborted();
 
+    function assertCurrent(signal?: AbortSignal): void {
+      signal?.throwIfAborted();
+      if (closed || lost.signal.aborted) throw new Error("Private computer desktop is closed.");
+    }
+
     function serialized<T>(work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
       const task = queue.then(() => {
-        signal?.throwIfAborted();
-        if (closed || lost.signal.aborted) throw new Error("Private computer desktop is closed.");
+        assertCurrent(signal);
         return work();
       });
       queue = task.then(() => {}, () => {});
@@ -281,16 +254,29 @@ export async function startLinuxComputerUse(options: {
       input: (value: unknown, signal?: AbortSignal) => serialized(async () => {
         if (!value || typeof value !== "object") throw new Error("Unsupported private desktop input.");
         const input = value as Record<string, unknown>;
+        const dispatch = async (args: string[]) => {
+          assertCurrent(signal);
+          // Finish each short X sequence so cancellation cannot strand a held modifier or button.
+          try { await xdo(args); }
+          catch {
+            lost.abort(Error("Private desktop input did not finish."));
+            lost.signal.throwIfAborted();
+          }
+          assertCurrent(signal);
+        };
         switch (input.kind) {
-          case "click": await xdo([...mouseCoordinates(input.x, input.y), "click", "1"]); break;
-          case "move": await xdo(mouseCoordinates(input.x, input.y)); break;
-          case "key": await xdo(["key", "--clearmodifiers", keyChord(input.key)]); break;
+          case "click": await dispatch([...mouseCoordinates(input.x, input.y), "click", "1"]); break;
+          case "move": await dispatch(mouseCoordinates(input.x, input.y)); break;
+          case "key": await dispatch(["key", "--clearmodifiers", keyChord(input.key)]); break;
           case "type": {
             const text = input.text;
             if (typeof text !== "string" || !text.length || Buffer.byteLength(text) > 1024 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(text)) {
               throw new Error("Private desktop text must be at most 1024 bytes without control characters.");
             }
-            await xdo(["type", "--clearmodifiers", "--delay", "0", "--", text]);
+            const characters = Array.from(text);
+            for (let offset = 0; offset < characters.length; offset += 32) {
+              await dispatch(["type", "--clearmodifiers", "--delay", "0", "--", characters.slice(offset, offset + 32).join("")]);
+            }
             break;
           }
           default: throw new Error("Unsupported private desktop input.");
@@ -299,7 +285,7 @@ export async function startLinuxComputerUse(options: {
     };
   } catch (error) {
     try { await close(); }
-    catch (cleanup) { throw new AggregateError([error, cleanup], "Private computer startup and teardown failed."); }
+    catch (cleanup) { throw new LinuxComputerUseStartupCleanupError(error, cleanup, close); }
     throw error;
   }
 }
