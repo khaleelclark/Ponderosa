@@ -2,6 +2,13 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/linux-computer-driver.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux host desktop dependencies when installed; disposable app and profile"
+    },
+    {
       "path": "tests/computer-use/engine.test.mjs",
       "feature": "computer-use",
       "lane": "server",
