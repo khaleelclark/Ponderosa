@@ -73,6 +73,9 @@ test("human input preempts an outstanding Agent operation and discards the old o
   };
   const interrupted = assert.rejects(sessions.input(session, false, click, view.revision), { code: "input_uncertain" });
   await ready;
+  // The displayed click predates the Agent's action. It must still yield
+  // control, but the stale coordinates must never reach the desktop.
+  await assert.rejects(sessions.input(session, true, click, view.revision), { code: "fresh_screen_required" });
   await sessions.input(session, true, { kind: "type", text: "operator text" });
   await interrupted;
   assert.deepEqual(actions, [{ kind: "type", text: "operator text" }]);

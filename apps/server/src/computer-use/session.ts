@@ -240,7 +240,7 @@ export class ComputerUseSessions {
     const input = parseComputerInput(value, session.desktop!.width, session.desktop!.height);
     if (!human && (session.operation || session.waitingForOperator || session.humanUntil > Date.now() ||
         revision !== session.revision || session.observation !== session.revision)) throw this.refresh();
-    if (human && revision !== undefined && revision !== session.revision) throw this.refresh();
+    const staleHumanFrame = human && revision !== undefined && revision !== session.revision;
 
     if (session.operation?.human) throw new ComputerUseError(409, "operator_busy", "The previous operator input is still finishing.");
     // Invalidate before awaiting earlier input. An Agent cannot queue any more
@@ -253,6 +253,7 @@ export class ComputerUseSessions {
       session.humanActions++;
       session.humanUntil = Date.now() + humanQuietMs;
       preceding?.controller.abort();
+      if (staleHumanFrame) throw this.refresh();
     }
     const controller = new AbortController();
     const done = Promise.resolve().then(async () => {
