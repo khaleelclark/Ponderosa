@@ -22,6 +22,14 @@ test("Codex restrictions narrow the sandbox and disable the connector in both pr
   });
 });
 
+test("Codex Apps uses its feature switch without inventing an MCP transport", () => {
+  const builtin = { ...restrictions, restrictedConnectorNames: ["codex_app"] };
+  assert.deepEqual(codexCapabilityRuntimeOptions("workspace-write", builtin), {
+    sandboxMode: "read-only",
+    config: { features: { apps: false } },
+  });
+});
+
 test("Claude restrictions become explicit provider-native tool denies", () => {
   assert.deepEqual(claudeCapabilityRestrictionArgs(restrictions), [
     "--disallowedTools",
@@ -40,13 +48,21 @@ const {CodexAppServerSession}=await import('../../packages/engines/dist/codex-ap
 const {ClaudeStreamSession}=await import('../../packages/engines/dist/claude-stream-session.js');
 const {until}=await import('../shared/fixture.mjs');
 
-for(const resumed of [false,true])test(`Codex ${resumed?'resume':'start'} transports the restricted sandbox and disabled connector configuration`,{timeout:20000},async t=>{
+for(const [resumed,configuredApps] of [[false,false],[true,true]])test(`Codex ${resumed?'resume':'start'} disables Apps and the configured connectors`,{timeout:20000},async t=>{
  const root=await mkdtemp(path.join(tmpdir(),'codex-restriction-wire-')),handles=[];let session,passed=false;
  t.after(async()=>{try{await session?.close();for(const handle of handles){await handle.close();assert.equal(handle.isAlive(),false)}}finally{if(passed)await rm(root,{recursive:true,force:true});else t.diagnostic(`Retained adapter fixture: ${root}`)}});
- await writeFile(path.join(root,'app-server'),`const fs=require('node:fs'),readline=require('node:readline');fs.writeFileSync('argv.json',JSON.stringify(process.argv.slice(2)));const lines=readline.createInterface({input:process.stdin});lines.on('line',line=>{const call=JSON.parse(line);fs.appendFileSync('rpc.jsonl',line+'\\n');if(call.id!==undefined)process.stdout.write(JSON.stringify({id:call.id,result:call.method==='thread/goal/get'?{goal:null}:call.method.startsWith('thread/')?{thread:{id:'fixture-thread'}}:{}})+'\\n')});`);
- session=await CodexAppServerSession.open({bin:process.execPath,signal:new AbortController().signal,agentId:randomUUID(),cwd:root,history:[],sandboxMode:'workspace-write',killGraceMs:100,capabilityRestrictions:restrictions,...(resumed?{resumeSessionId:'fixture-thread'}:{}),onRuntimeSpawned:handle=>handles.push(handle)});
+ const configured = configuredApps ? { codex_app: { command: "/unused" } } : {};
+ await writeFile(path.join(root,'app-server'),`const fs=require('node:fs'),readline=require('node:readline');fs.writeFileSync('argv.json',JSON.stringify(process.argv.slice(2)));const lines=readline.createInterface({input:process.stdin});lines.on('line',line=>{const call=JSON.parse(line);fs.appendFileSync('rpc.jsonl',line+'\\n');if(call.id!==undefined)process.stdout.write(JSON.stringify({id:call.id,result:call.method==='config/read'?{config:{mcp_servers:${JSON.stringify(configured)}}}:call.method==='thread/goal/get'?{goal:null}:call.method.startsWith('thread/')?{thread:{id:'fixture-thread'}}:{}})+'\\n')});`);
+ const capabilities = {...restrictions,restrictedConnectorNames:[...restrictions.restrictedConnectorNames,"codex_app"]};
+ session=await CodexAppServerSession.open({bin:process.execPath,signal:new AbortController().signal,agentId:randomUUID(),cwd:root,history:[],sandboxMode:'workspace-write',killGraceMs:100,capabilityRestrictions:capabilities,...(resumed?{resumeSessionId:'fixture-thread'}:{}),onRuntimeSpawned:handle=>handles.push(handle)});
  const calls=(await readFile(path.join(root,'rpc.jsonl'),'utf8')).trim().split('\n').map(JSON.parse),call=calls.find(item=>item.method===(resumed?'thread/resume':'thread/start'));
- assert.equal(call.params.sandbox,'read-only');assert.deepEqual(call.params.config,{apps:{'job-tracker':{enabled:false}},mcp_servers:{'job-tracker':{enabled:false}}});assert.equal(call.params.approvalPolicy,'never');
+ assert.equal(call.params.sandbox,'read-only');
+ assert.deepEqual(call.params.config, {
+   features: { apps: false },
+   apps: { "job-tracker": { enabled: false } },
+   mcp_servers: { "job-tracker": { enabled: false }, ...(configuredApps ? { codex_app: { enabled: false } } : {}) },
+ });
+ assert.equal(call.params.approvalPolicy,'never');
  const argv=JSON.parse(await readFile(path.join(root,'argv.json'),'utf8'));assert.ok(argv.includes('sandbox_mode="read-only"'));assert.equal(calls.some(item=>item.method==='turn/start'),false);passed=true;
 });
 

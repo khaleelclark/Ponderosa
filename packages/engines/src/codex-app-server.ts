@@ -130,14 +130,21 @@ interface AppServerSessionOptions extends OpenRuntimeSessionOptions {
 export function codexCapabilityRuntimeOptions(
   sandboxMode: string,
   restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"],
-): { sandboxMode: string; config?: Record<string, Record<string, { enabled: boolean }>> } {
+): { sandboxMode: string; config?: {
+  features?: { apps: false };
+  apps?: Record<string, { enabled: false }>;
+  mcp_servers?: Record<string, { enabled: false }>;
+} } {
   const restrictedConnectors = [...new Set(restrictions?.restrictedConnectorNames ?? [])].sort();
+  const disableApps = restrictedConnectors.includes("codex_app");
+  const otherConnectors = restrictedConnectors.filter(name => name !== "codex_app");
+  const disabled = Object.fromEntries(otherConnectors.map(name => [name, { enabled: false } as const]));
   return {
     sandboxMode: restrictions?.filesystemWriteRestricted ? "read-only" : sandboxMode,
     ...(restrictedConnectors.length ? {
       config: {
-        apps: Object.fromEntries(restrictedConnectors.map(name => [name, { enabled: false }])),
-        mcp_servers: Object.fromEntries(restrictedConnectors.map(name => [name, { enabled: false }])),
+        ...(disableApps ? { features: { apps: false } } : {}),
+        ...(otherConnectors.length ? { apps: disabled, mcp_servers: disabled } : {}),
       },
     } : {}),
   };
@@ -684,12 +691,17 @@ export class CodexAppServerSession implements RuntimeSession {
     const approvalRules = (opts.connectedToolApprovals ?? [])
       .filter(rule => validConnectedToolApproval(rule) && !restrictedConnectors.has(rule.server));
     let sessionConfig: Record<string, unknown> | undefined = restrictedConfig;
-    if (approvalRules.length) {
+    if (approvalRules.length || restrictedConfig?.features?.apps === false) {
       // An override for an absent server would create an invalid MCP entry.
       const actual = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>("config/read", {
         cwd: opts.cwd, includeLayers: false,
       });
       const servers = { ...restrictedConfig?.mcp_servers } as Record<string, unknown>;
+      // Codex exposes its built-in Apps as codex_app without an MCP transport.
+      // Only add the server override if the same name has a configured transport.
+      const disableConfiguredAppsMcp = restrictedConfig?.features?.apps === false &&
+        Object.hasOwn(actual.config.mcp_servers ?? {}, "codex_app");
+      if (disableConfiguredAppsMcp) servers.codex_app = { enabled: false };
       const tools = new Map<string, Map<string, { approval_mode: "approve" }>>();
       for (const rule of approvalRules) {
         if (!actual.config.mcp_servers || !Object.hasOwn(actual.config.mcp_servers, rule.server)) continue;
@@ -707,7 +719,7 @@ export class CodexAppServerSession implements RuntimeSession {
           value: { ...stdio, tools: Object.fromEntries(approved) }, enumerable: true,
         });
       }
-      if (tools.size) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
+      if (tools.size || disableConfiguredAppsMcp) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
     }
     if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
     opts.assertRuntimeCurrent?.();
