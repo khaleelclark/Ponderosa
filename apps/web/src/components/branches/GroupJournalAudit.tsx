@@ -2,7 +2,7 @@ import {useRef,useState} from 'react';
 import {useMutation} from '@tanstack/react-query';
 import {Alert,Button,Paper,Stack,Typography} from '@mui/material';
 import type {BranchGroupDiscoveryItem,BranchGroupClient,GroupJournalAuditReadback} from '@ponderosa/core';
-import {groupAuditSelectionMatches,groupAuditMatches,groupAuditProjection} from './groupJournalAudit';
+import {groupAuditSelectionMatches,groupAuditMatches,groupAuditProjection} from './groupJournalAuditEvidence';
 /** This panel never supplies values to ordinary scoped commands or mutation state. */
 export function GroupJournalAudit({row,api,onRead,onStale}:{row:BranchGroupDiscoveryItem;api:BranchGroupClient;onRead():void;onStale():void}):JSX.Element {
  const [audit,setAudit]=useState<GroupJournalAuditReadback>(),epoch=useRef(0);

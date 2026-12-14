@@ -2,8 +2,8 @@
 import '../shared/web-typescript-loader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generationHistoryKindLabel,generationOneSelectionMatches,generationCaptureEvidence,generationCaptureBudgetMatches,generationCaptureBudgetLabel,generationHistoryPreviewMatches,generationOnePreviewMatches,generationSelectionMatches,generationOneCaptureMatches,generationOneReceiptProjection} from '../../apps/web/src/components/branches/branchGenerationOne.ts';
-import {disclosureReviewMatches,historicalFactGeneration} from '../../apps/web/src/components/branches/branchDisclosureReview.ts';
+import {generationHistoryKindLabel,generationOneSelectionMatches,generationCaptureEvidence,generationCaptureBudgetMatches,generationCaptureBudgetLabel,generationHistoryPreviewMatches,generationOnePreviewMatches,generationSelectionMatches,generationOneCaptureMatches,generationOneReceiptProjection} from '../../apps/web/src/components/branches/branchGenerationOneState.ts';
+import {disclosureReviewMatches,historicalFactGeneration} from '../../apps/web/src/components/branches/branchDisclosureReviewEvidence.ts';
 const hash=i=>i.toString(16).padStart(64,'0');
 export function historyFixture(generation){
  const historicalPartition=Array.from({length:generation},(_,i)=>({executionId:'source',stepId:'step',generation:i,checkpointId:i+1,checkpointHash:hash(i+1),envelopeSha256:hash(i+100),intakeFence:{identity:`fence${i}`,sha256:hash(i+200)},discloseTo:['current-a','current-b']}));

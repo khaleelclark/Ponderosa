@@ -9,9 +9,9 @@ import {currentProductScope} from '../../api/productScope';
 import {createClientId} from '../../clientId';
 import {ConfirmDialog} from '../ConfirmationDialogs';
 import {useWorkspaceReadOnly} from '../WorkspaceReadOnlyContext';
-import {disclosureReceiptMatches} from './branchDisclosureReview';
+import {disclosureReceiptMatches} from './branchDisclosureReviewEvidence';
 import {GroupJournalAudit} from './GroupJournalAudit';
-import {treeCut,treePreviewSupported,captureResourceIds,type GroupCaptureCut,type GroupCaptureStatus,groupPreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal,type GroupCommand,type GroupJournal} from './branchGroupReview';
+import {treeCut,treePreviewSupported,captureResourceIds,type GroupCaptureCut,type GroupCaptureStatus,groupPreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal,type GroupCommand,type GroupJournal} from './branchGroupReviewState';
 type Action='capture'|'prepare'|'approve'|'revoke'|'admit';
 const Evidence=({title,value}:{title:string;value:unknown})=><details><summary>{title}</summary><Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:360,overflow:'auto',fontSize:12}}>{JSON.stringify(value,null,2)}</Typography></details>;
 /** Whole-group actions use server eligibility and exact retained command identities. */

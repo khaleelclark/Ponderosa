@@ -3,7 +3,7 @@ import '../shared/web-typescript-loader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {BranchGroupClient} from '../../packages/core/src/branch-group-client.ts';
-import {treePreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal} from '../../apps/web/src/components/branches/branchGroupReview.ts';
+import {treePreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal} from '../../apps/web/src/components/branches/branchGroupReviewState.ts';
 import {groupReviewEvidenceMatches} from '../../apps/web/src/components/branches/branchGroupReviewEvidence.ts';
 const hash=n=>n.toString(16).padStart(64,'0');
 const owners=['parent','child'].map((executionId,i)=>({executionId,branchId:`branch${i}`,resourceStepId:`step${i}`,sourceChatId:`chat${i}`,agentIds:[`original${i}`]}));

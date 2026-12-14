@@ -6,7 +6,7 @@ import {requestJson} from '../../api/real';
 import {ApiRequestError} from '../../api/types';
 import {createClientId} from '../../clientId';
 import {ConfirmDialog} from '../ConfirmationDialogs';
-import {resourceInspectionMatches,resourceReleaseInput,resourceReleaseMatches,type ResourceReviewInspection,type TemporaryCopyHistory} from './branchResourceReview';
+import {resourceInspectionMatches,resourceReleaseInput,resourceReleaseMatches,type ResourceReviewInspection,type TemporaryCopyHistory} from './branchResourceReviewEvidence';
 
 type Choice='keep_destination'|'use_source';
 type Resolution=NonNullable<ImportAgentPackageRequest['accessSettingsResolution']>;
