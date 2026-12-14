@@ -13,9 +13,12 @@ try {
   browser = await chromium.launch({ executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || "/usr/bin/google-chrome" });
   const desktop = await browser.newPage({ viewport: {width: 1200, height: 850}, serviceWorkers: "block" });
   const phone = await browser.newPage({ viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true, serviceWorkers: "block" });
+  f.ok(await f.api("PATCH", "/api/workspace/preferences", {onboardingCompletedAt: new Date().toISOString()}));
+  desktop.setDefaultTimeout(8_000);
+  phone.setDefaultTimeout(8_000);
   const setting = origin + "/settings/general";
   await desktop.goto(setting);
-  await desktop.getByRole("switch", {name:"Allow Computer Use"}).click();
+  await desktop.getByRole("checkbox", {name:"Allow Computer Use"}).click();
   await desktop.getByRole("button", {name:"Open Computer Use Viewer"}).waitFor();
   const chat = await f.createChat("Computer Use mounted fixture");
   const agent = await f.createIdleAgent(chat, "Desktop fixture Agent");
