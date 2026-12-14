@@ -616,6 +616,10 @@ export class ChromeCdpDriver implements BrowserDriver {
     if (pageId) await this.stopPreview(pageId);
   }
 
+  private inspectedApplicationButtons = new Map<string, {
+    pageId: string; url: string; name: string; element: import("playwright-core").ElementHandle;
+  }>();
+
   private readonly frameReferences = new Map<string, { frame: import("playwright-core").Frame; targetId: string; url: string }>();
 
   private async actionLocator(selector: string, check?: () => void) {
@@ -1892,6 +1896,31 @@ export class ChromeCdpDriver implements BrowserDriver {
       clearTimeout(frameTimer);
     }
     check?.();
+    // Text-only native application buttons often have no stable CSS identity.
+    // Keep the exact inspected node so a locator cannot silently retarget a replacement.
+    const buttons: typeof this.inspectedApplicationButtons = new Map();
+    for (const control of snapshot.controls) {
+      const name = control.name || control.text;
+      if (control.addressable || control.tag !== "button" || control.disabled ||
+          typeof name !== "string" || !/^(?:submit|send)(?: (?:my|the))? application$/i.test(name)) continue;
+      const locator = current.mainFrame().getByRole("button", { name, exact: true });
+      try {
+        if (await this.playwright.run(() => locator.count(), 500) !== 1) continue;
+        const element = await locator.elementHandle({ timeout: 500 });
+        if (!element) continue;
+        if (!await element.isVisible() || !await element.isEnabled()) {
+          await element.dispose();
+          continue;
+        }
+        check?.();
+        const target = "inspected:" + randomUUID();
+        buttons.set(target, { element, name, pageId: page.pageId, url: snapshot.url });
+        Object.assign(control, { controlId: target, selector: target, identityKind: "inspected-button", addressable: true });
+      } catch { check?.(); }
+    }
+    check?.();
+    for (const button of this.inspectedApplicationButtons.values()) void button.element.dispose().catch(() => {});
+    this.inspectedApplicationButtons = buttons;
     this.inspectionCache.set(page.pageId, { regions: encodedRegions, characters: regionCharacters });
     this.frameReferences.clear();
     for (const [key, value] of frameReferences) this.frameReferences.set(key, value);
@@ -1930,6 +1959,31 @@ export class ChromeCdpDriver implements BrowserDriver {
     };
   }
 
+  private async inspectedButton(selector: string, page: ManagedBrowserPage, check?: () => void) {
+    const target = this.inspectedApplicationButtons.get(selector);
+    if (!target || target.pageId !== page.pageId || target.url !== page.url) {
+      throw new BrowserDriverActionError("selector_not_found");
+    }
+    const { element, name } = target;
+    const current = await this.playwright.page(page.targetId);
+    const locator = current.mainFrame().getByRole("button", { name, exact: true });
+    try {
+      const matches = await this.playwright.run(() => locator.count(), 1000);
+      if (matches > 1) throw new BrowserDriverActionError("selector_ambiguous");
+      if (!matches || !await locator.evaluate((candidate, inspected) => candidate === inspected, element, { timeout: 1000 })) {
+        throw new BrowserDriverActionError("selector_not_found");
+      }
+      if (!await element.isEnabled() || !await element.isVisible()) {
+        throw new BrowserDriverActionError("selector_not_interactable");
+      }
+    } catch (error) {
+      if (error instanceof BrowserDriverActionError) throw error;
+      throw new BrowserDriverActionError("selector_not_found");
+    }
+    check?.();
+    return element;
+  }
+
   async click(selector: string): Promise<BrowserPageInfo> {
     try { return await this.playwright.run(check => this.clickPage(selector, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("click_unconfirmed"); }
@@ -1938,12 +1992,13 @@ export class ChromeCdpDriver implements BrowserDriver {
   private async clickPage(selector: string, check?: () => void): Promise<BrowserPageInfo> {
     check?.();
     const page = this.currentPage();
-    const locator = await this.uniqueActionLocator(selector, check);
+    const locator = selector.startsWith("inspected:")
+      ? await this.inspectedButton(selector, page, check) : await this.uniqueActionLocator(selector, check);
     check?.();
     try { await locator.scrollIntoViewIfNeeded({ timeout: 10_000 }); }
     catch { throw new BrowserDriverActionError("selector_not_interactable"); }
     check?.();
-    let bounds: Awaited<ReturnType<typeof locator.boundingBox>>;
+    let bounds: { x: number; y: number; width: number; height: number } | null;
     try { bounds = await locator.boundingBox({ timeout: 5_000 }); }
     catch { throw new BrowserDriverActionError("selector_not_interactable"); }
     check?.();

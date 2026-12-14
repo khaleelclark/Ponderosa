@@ -132,7 +132,11 @@ export class LocalBrowserHub {
     if (pending.command.action === "network") { pending.resolve(failed ? noNetworkEvidence("interrupted") : value); return; }
     if (failed && reinspect && connection.tabOnly && value && typeof value === "object" &&
         "pageModeLimited" in value && value.pageModeLimited === true) {
-      pending.reject(new BrowserSessionError("This action is unavailable with local page controls. Continue with supported preparation or use the tab manually.", 409));
+      const operation = pending.command.action === "click" ? "This control does not support a selector click in the paired local tab."
+        : pending.command.action === "pointer" ? "Coordinate clicks are unavailable with local page controls."
+          : `The paired local tab does not support the ${pending.command.action} action.`;
+      pending.reject(new BrowserSessionError(`${operation} Use the tab manually, then return control for a fresh inspection.`,
+        409, "local_page_control_unsupported"));
       return;
     }
     if (failed && reinspect && connection.tabOnly && ["inspect", "click", "submissionClick", "fill", "key", "type"].includes(pending.command.action)) {

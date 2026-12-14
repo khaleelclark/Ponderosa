@@ -1876,6 +1876,9 @@ export class BrowserSessionManager {
     if ((input.consequence !== undefined && !consequence) || (input.attempt_id !== undefined && !attemptId) || Boolean(consequence) !== Boolean(attemptId)) {
       throw new BrowserSessionError("consequential browser actions require both a valid consequence and attempt_id");
     }
+    if (consequence === "submission" && action !== "click") {
+      throw new BrowserSessionError("Submission requires a verified selector click on the current page.", 409);
+    }
     const localSubmission = session.dto.location === "local" && consequence === "submission";
     const pageId = session.dto.activePageId;
     if (localSubmission && (action !== "click" || !pageId || input.page_id !== pageId || !session.driver.submissionClick)) {

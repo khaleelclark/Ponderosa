@@ -185,11 +185,19 @@ test('a known stale control keeps single-tab preparation connected', async () =>
   hub.result(connection.id, token, fresh.id, 'changed form', false);
   assert.equal(await next, 'changed form');
   const pointer = driver.pointer(10, 10);
-  const unsupported = assert.rejects(pointer, /unavailable with local page controls/);
+  const unsupported = assert.rejects(pointer, { code: 'local_page_control_unsupported' });
   const unavailable = await hub.poll(connection.id, token);
   assert.equal(unavailable.action, 'pointer');
   hub.result(connection.id, token, unavailable.id, { pageModeLimited: true }, true, true);
   await unsupported;
+  const dropdown = driver.click('#start-date');
+  const limitation = assert.rejects(dropdown, error => error.statusCode === 409 &&
+    error.code === 'local_page_control_unsupported' && /selector click.*Use the tab manually/.test(error.message));
+  const click = await hub.poll(connection.id, token);
+  assert.equal(click.action, 'click');
+  assert.equal(click.args.selector, '#start-date');
+  hub.result(connection.id, token, click.id, { pageModeLimited: true }, true, true);
+  await limitation;
   const continued = driver.inspect();
   const accepted = await hub.poll(connection.id, token);
   hub.result(connection.id, token, accepted.id, 'still connected', false);
@@ -729,14 +737,37 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     f.ok(await f.api('POST', root + '/local-browser/' + grant.connection.id + '/connect', {}));
     const session = f.ok(await f.api('GET', root + '/browser'));
     assert.equal(session.capabilities.submissionClick, true);
-    const provider = await f.hold(agent.id);
-    const controlled = f.ok(await f.api('PUT', root + '/browser/control', {
+    const preparation = await f.hold(agent.id);
+    const firstGrant = f.ok(await f.api('PUT', root + '/browser/control', {
       owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch,
     }));
+    assert.equal(firstGrant.activePageId, pageId);
+    assert.match(JSON.stringify(f.ok(await f.tool(preparation, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
+    preparation.finish();
+    await f.settled(agent.id);
+    const returned = f.ok(await f.api('GET', root + '/browser'));
+    assert.equal(returned.id, session.id);
+    assert.equal(returned.activePageId, pageId);
+    assert.equal(returned.controlOwner, 'operator');
+    assert.ok(returned.controlEpoch > firstGrant.controlEpoch);
+    const provider = await f.hold(agent.id);
+    assert.equal((await f.tool(provider, 'ponderosa_browser_inspect', {})).status, 404);
+    const controlled = f.ok(await f.api('PUT', root + '/browser/control', {
+      owner: 'agent', agentId: agent.id, expectedControlEpoch: returned.controlEpoch,
+    }));
+    assert.equal(controlled.id, session.id);
+    assert.equal(controlled.activePageId, pageId);
+    assert.notEqual(controlled.controllerRunId, firstGrant.controllerRunId);
+    assert.match(JSON.stringify(f.ok(await f.tool(provider, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
     const click = (attempt_id, page_id = pageId) => f.tool(provider, 'ponderosa_browser_act', {
       action: 'click', selector: '#submit', page_id, consequence: 'submission', attempt_id,
     });
     assert.equal((await click(first, '6')).status, 409);
+    const pointer = await f.tool(provider, 'ponderosa_browser_act', {
+      action: 'pointer', page_id: pageId, x: 10, y: 10, consequence: 'submission', attempt_id: first,
+    });
+    assert.equal(pointer.status, 409);
+    assert.match(JSON.stringify(pointer.body), /verified selector/);
     assert.equal(actions(first).length, 0);
     f.ok(await click(first));
     assert.deepEqual(actions(first).map(e => [e.action, e.sessionId, e.executionId, e.pageId]), [
