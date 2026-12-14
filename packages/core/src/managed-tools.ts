@@ -532,7 +532,7 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
 
 export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
   name: "ponderosa_computer_use",
-  description: "Use a permitted desktop on the Ponderosa Engine host. Open Desktop on macOS with the target bundleId. It captures that app’s window and uses background Accessibility actions. For another app, close first, then open with its bundleId. Open Editor on Linux to edit plain text. Mac Desktop supports click on accessible controls, type into a focused editable text field, and menu with an exact path such as File → New. These actions do not move the real pointer or type into the foreground app. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Inspect the screen before submitting one input using the latest observation revision. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
+  description: "Use this tool for requested Mac app tasks. Open Desktop with the target bundleId; it opens the app directly in the background if needed. For another app, close first, then open with its bundleId. Set observe=true on open and input to get the resulting frame in the same call. If a completed action returns an observationError, inspect before the next action. Mac Desktop captures the app window and supports click on accessible controls, type into a focused editable text field, and menu with an exact path such as File → New. These actions do not move the real pointer or type into the foreground app. Open Editor on Linux to edit plain text. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Use the latest observation revision for each input. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -542,6 +542,7 @@ export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
       app: { type: "string", enum: ["editor", "browser", "desktop"], description: "Required for open." },
       url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
       bundleId: { type: "string", maxLength: 160, description: "Target for Mac Desktop open (for example com.apple.calculator or com.apple.TextEdit)." },
+      observe: { type: "boolean", description: "Return a fresh frame after opening or applying input." },
       revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
       input: {
         type: "object",

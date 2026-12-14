@@ -30,6 +30,14 @@ test("Codex Apps uses its feature switch without inventing an MCP transport", ()
   });
 });
 
+test("Managed Mac Desktop disables native CUA without changing the shell sandbox", () => {
+  const disabled = { cua_repl: { enabled: false } };
+  assert.deepEqual(codexCapabilityRuntimeOptions("workspace-write", undefined, true), {
+    sandboxMode: "workspace-write",
+    config: { features: { computer_use: false }, apps: disabled, mcp_servers: disabled },
+  });
+});
+
 test("Claude restrictions become explicit provider-native tool denies", () => {
   assert.deepEqual(claudeCapabilityRestrictionArgs(restrictions), [
     "--disallowedTools",

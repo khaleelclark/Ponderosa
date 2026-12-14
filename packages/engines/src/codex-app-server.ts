@@ -1,4 +1,4 @@
-import { validConnectedToolApproval } from "@ponderosa/core";
+import { PONDEROSA_COMPUTER_USE_TOOL, validConnectedToolApproval } from "@ponderosa/core";
 import { steeringPreflight } from "./steering-preflight.js";
 import { answerCodexNativeQuestions } from "./native-questions.js";
 import { codexTurnContent } from "./typed-input.js";
@@ -130,12 +130,16 @@ interface AppServerSessionOptions extends OpenRuntimeSessionOptions {
 export function codexCapabilityRuntimeOptions(
   sandboxMode: string,
   restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"],
+  managedMacDesktop = false,
 ): { sandboxMode: string; config?: {
   features?: { apps?: false; computer_use?: false };
   apps?: Record<string, { enabled: false }>;
   mcp_servers?: Record<string, { enabled: false }>;
 } } {
-  const restrictedConnectors = [...new Set(restrictions?.restrictedConnectorNames ?? [])].sort();
+  const restrictedConnectors = [...new Set([
+    ...(restrictions?.restrictedConnectorNames ?? []),
+    ...(managedMacDesktop ? ["cua_repl"] : []),
+  ])].sort();
   const disableApps = restrictedConnectors.includes("codex_app");
   const disableComputerUse = restrictedConnectors.includes("cua_repl");
   const otherConnectors = restrictedConnectors.filter(name => name !== "codex_app");
@@ -596,8 +600,11 @@ export class CodexAppServerSession implements RuntimeSession {
       throw new Error("persistent runtime opening requires a spawn-time termination registrar");
     }
     let session: CodexAppServerSession | undefined;
-    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
+    const managedMacDesktop = process.platform === "darwin" &&
+      opts.dynamicTools?.some(tool => tool.name === PONDEROSA_COMPUTER_USE_TOOL.name);
+    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions,managedMacDesktop);
     const restrictedConnectors=new Set(opts.capabilityRestrictions?.restrictedConnectorNames??[]);
+    if (managedMacDesktop) restrictedConnectors.add("cua_repl");
     const nativeApprovalRequests = new Set<string>();
     const pendingNativeApprovals = new Map<string, { turnId: string; controller: AbortController }>();
     const approvalPolicy = opts.handleElicitation ? "on-request" : "never";

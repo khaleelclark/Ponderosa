@@ -25,13 +25,13 @@ test("the real host desktop is opt-in and images reach only the admitted tool ro
     const first = await f.hold(subject.id);
     const second = await f.hold(guest.id);
     assert.equal((await f.tool(first, tool, { operation:"open",app:"browser",url:"https://example.test/" })).status, 503);
-    const lease = f.ok(await f.tool(first, tool, { operation:"open",app:"editor" }));
+    const inspected = await first.tool(tool, { operation:"open",app:"editor",observe:true });
+    assert.equal(inspected.success, true, inspected.text);
+    assert.match(inspected.imageUrl, /^data:image\/png;base64,iVBORw0KGgo/u);
+    const lease = JSON.parse(inspected.text);
     assert.equal(lease.mode, "separate");
     assert.equal((await f.tool(second, tool, { operation:"open",app:"editor" })).status, 409);
     assert.equal((await f.tool(second, tool, { operation:"inspect" })).status, 409);
-    const inspected = await first.tool(tool, { operation:"inspect" });
-    assert.equal(inspected.success, true, inspected.text);
-    assert.match(inspected.imageUrl, /^data:image\/png;base64,iVBORw0KGgo/u);
     const screenshot = await f.api("GET", endpoint + "/frame?sessionId=" + lease.id);
     const { revision } = JSON.parse(inspected.text);
     assert.equal(screenshot.headers["x-ponderosa-frame-revision"], String(revision));
@@ -43,7 +43,10 @@ test("the real host desktop is opt-in and images reach only the admitted tool ro
     const fresh = await waiting;
     assert.equal(fresh.success, true, fresh.text);
     assert.notEqual(fresh.imageUrl, inspected.imageUrl);
-    f.ok(await f.tool(first, tool, { operation:"input", revision:JSON.parse(fresh.text).revision, input:{kind:"type",text:" Agent continued"} }));
+    const continued = await first.tool(tool, { operation:"input", observe:true, revision:JSON.parse(fresh.text).revision, input:{kind:"type",text:" Agent continued"} });
+    assert.equal(continued.success, true, continued.text);
+    assert.match(continued.imageUrl, /^data:image\/png;base64,iVBORw0KGgo/u);
+    assert.equal(JSON.parse(continued.text).revision, JSON.parse(fresh.text).revision + 1);
 
     f.ok(await f.api("POST", endpoint + "/stop", {sessionId:lease.id}));
     assert.equal((await f.tool(first, tool, { operation:"open",app:"editor" })).status, 409);

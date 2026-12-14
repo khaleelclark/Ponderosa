@@ -144,7 +144,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown } }>(
+  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown; observe?: unknown } }>(
     "/api/agent-computer-use", { bodyLimit: 8 * 1024 }, async (request, reply) => {
       const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
       const capability = token ? context.capabilities.get(token) : undefined;
@@ -176,8 +176,22 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             (target !== "browser" || savedBrowserAllowed());
         } catch { return false; }
       };
+      const sendObservation = ({ png, view }: Awaited<ReturnType<ComputerUseSessions["frame"]>>) => {
+        const { agentName: _privateName, ...metadata } = view;
+        return reply.type("image/png").header("x-ponderosa-computer-view", JSON.stringify(metadata)).send(png);
+      };
       try {
-        const { operation, app: target, input, revision, url, bundleId } = request.body ?? {};
+        const { operation, app: target, input, revision, url, bundleId, observe } = request.body ?? {};
+        const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>) => {
+          if (observe !== true) return view;
+          try {
+            const current = sessions.byAgent(run);
+            if (current.id === view.id) return sendObservation(await sessions.frame(current, false));
+          } catch {
+            // The open or input succeeded. A failed capture must never invite replay.
+          }
+          return { ...view, observationError: "The action completed. Inspect again before the next input." };
+        };
         if (operation === "open") {
           if (target !== "editor" && target !== "browser" && target !== "desktop") {
             return reply.code(400).send({ error: "Choose desktop, editor, or browser." });
@@ -209,24 +223,20 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             }
             launch = options => openSavedBrowser(context, options, profileId, () => authorized("browser"), initialUrl);
           }
-          return await sessions.open({
+          return await observeCompleted(await sessions.open({
             run, agentName: agent.title,
             signal: run.controller.signal, authorized,
             report: (phase, app) => context.report(agent.id, run, {
               type: "computer_use_control", executionId: run.executionId, phase, app,
             }),
-          }, target, launch, target === "desktop" ? bundleId as string : undefined);
+          }, target, launch, target === "desktop" ? bundleId as string : undefined));
         }
         const session = sessions.byAgent(run);
         if (operation === "inspect" || operation === "wait_for_operator") {
-          const { png, view } = operation === "inspect"
-            ? await sessions.frame(session, false) : await sessions.waitForOperator(session);
-          // Keep the frame and view metadata on the same response. Only ASCII
-          // coordinates and capability IDs travel in the internal HTTP header.
-          const { agentName: _privateName, ...metadata } = view;
-          return reply.type("image/png").header("x-ponderosa-computer-view", JSON.stringify(metadata)).send(png);
+          return sendObservation(operation === "inspect"
+            ? await sessions.frame(session, false) : await sessions.waitForOperator(session));
         }
-        if (operation === "input") return await sessions.input(session, false, input, revision);
+        if (operation === "input") return await observeCompleted(await sessions.input(session, false, input, revision));
         if (operation === "close") {
           await sessions.close(session);
           return { closed: true };
