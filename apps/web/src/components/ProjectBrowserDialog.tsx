@@ -1,3 +1,4 @@
+import { ComputerUseViewer } from "./ComputerUse";
 import { BrowserObservations } from "./browser/BrowserObservations";
 import CloseIcon from "@mui/icons-material/Close";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
@@ -39,6 +40,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
   windowOptions?: import("./browser/BrowserWindow").BrowserWindowOptions;
 }): JSX.Element {
   const browserSurface = useBrowserSurfaceFocus(open, true);
+  const [desktopOpen, setDesktopOpen] = useState(false);
   const [view, setView] = useState<"chat" | "saved">("chat");
   const [watchedChrome, setWatchedChrome] = useState<string>();
   const [takeover, setTakeover] = useState<{ sessionId: string; agentId: string; runId: string; kind: "chat" | "saved"; browser?: ChromeBrowserGrantMode }>();
@@ -205,8 +207,10 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
       </Typography> : null}
       {showingPine && watchedRun && watchedChrome === watchedRun && session?.controlOwner === "agent" && session.status === "ready" ?
         <Alert severity="info">This Run moved from Chrome to Pine. Check the Pine tabs before continuing.</Alert> : null}
+      {open && desktopOpen ? <ComputerUseViewer onClose={() => setDesktopOpen(false)} /> : null}
       <Menu anchorEl={menu} open={Boolean(menu)} onClose={() => setMenu(null)}>
         {!agent && chatOwnerId ? <MenuItem onClick={() => { setMenu(null); setView("chat"); setLocalSetup(true); }}>Connect This Chrome</MenuItem> : null}
+        <MenuItem onClick={() => { setMenu(null); setDesktopOpen(true); }}>Computer Use Viewer</MenuItem>
         {session?.manualControl ? <MenuItem disabled={manualControl.isPending || (!manual && !operator)} onClick={() => { setMenu(null); manualControl.mutate("pause"); }}>Browser Controls & Sign-In</MenuItem> : null}
         <MenuItem disabled>{session?.profileMode === "trusted" ? "Sign-Ins Remembered" : "Temporary Browsing"}</MenuItem>
         <MenuItem onClick={() => { setMenu(null); setHelpOpen(true); }}>Browser Help</MenuItem>
