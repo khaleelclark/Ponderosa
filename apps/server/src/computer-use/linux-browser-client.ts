@@ -1,6 +1,7 @@
-import { lstatSync } from "node:fs";
+import { accessSync, constants, lstatSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import type { ComputerUseInput } from "@ponderosa/core";
+import { validateBrowserUrl } from "../browser-security.js";
 import type { ComputerUseDesktop } from "./session.js";
 
 const endpoint = "/run/ponderosa-linux-browser/broker.sock";
@@ -9,10 +10,12 @@ const maxReply = 6 * 1024 * 1024;
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 export function linuxBrowserBrokerAvailable(): boolean {
+  if (process.platform !== "linux") return false;
   try {
     const parent = lstatSync("/run/ponderosa-linux-browser");
     const socket = lstatSync(endpoint);
-    return process.platform === "linux" && parent.isDirectory() && parent.uid === 0 &&
+    accessSync(endpoint, constants.W_OK);
+    return parent.isDirectory() && parent.uid === 0 &&
       !(parent.mode & 0o022) && socket.isSocket() && socket.uid === 0;
   } catch {
     return false;
@@ -89,9 +92,14 @@ async function idle(profileId: string): Promise<void> {
 export async function startLinuxBrokeredBrowser(options: {
   profileId: string;
   signal: AbortSignal;
+  initialUrl?: string;
 }): Promise<ComputerUseDesktop> {
   const { profileId, signal } = options;
   if (!profilePattern.test(profileId)) throw new Error("Linux Browser requires a provisioned profile ID.");
+  const initialUrl = options.initialUrl ? new URL(validateBrowserUrl(options.initialUrl)) : undefined;
+  if (initialUrl && (initialUrl.protocol !== "https:" || initialUrl.port)) {
+    throw new Error("Linux Browser requires an approved HTTPS origin on port 443.");
+  }
   signal.throwIfAborted();
   const socket = await connect();
   if (signal.aborted) {
@@ -102,6 +110,23 @@ export async function startLinuxBrokeredBrowser(options: {
   try {
     admitted = await exchange(socket, { op: "open", profileId }, 30_000);
     if (admitted.ready !== true) throw new Error("The Linux Browser broker denied this profile.");
+    if (initialUrl) {
+      const navigation = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      const location = initialUrl.href;
+      const startupInput = async (input: ComputerUseInput) => {
+        navigation.throwIfAborted();
+        const result = await exchange(socket, { op: "input", input }, 5000);
+        if (result.ok !== true) throw new Error("Linux Browser navigation was refused.");
+      };
+      await startupInput({ kind: "key", key: "Control+l" });
+      // The normal browser input remains bounded to 1 KiB. The launch URL has
+      // its own bound and is typed in the private seat before publishing a view.
+      for (let offset = 0; offset < location.length; offset += 32) {
+        await startupInput({ kind: "type", text: location.slice(offset, offset + 32) });
+      }
+      await startupInput({ kind: "key", key: "Enter" });
+      navigation.throwIfAborted();
+    }
     signal.throwIfAborted();
   } catch (failure) {
     socket.destroy();

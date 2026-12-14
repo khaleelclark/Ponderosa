@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
+import { linuxBrowserBrokerAvailable, startLinuxBrokeredBrowser } from "../computer-use/linux-browser-client.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
 import { macEditorAvailable, macEditorDiagnostics, requestMacEditorPermission } from "../computer-use/mac-editor-driver.js";
 import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
@@ -25,8 +26,8 @@ interface Context {
   report(agentId: string, run: ActiveRun, event: Extract<AgentEvent, { type: "computer_use_control" }>): void;
 }
 
-export function macComputerUseBrowserAvailable(): boolean {
-  return process.platform === "darwin" && Boolean(findBrowserExecutable());
+export function computerUseBrowserAvailable(): boolean {
+  return process.platform === "darwin" ? Boolean(findBrowserExecutable()) : linuxBrowserBrokerAvailable();
 }
 
 async function openSavedBrowser(context: Context, options: DesktopLaunch, profileId: string, allowed: () => boolean, initialUrl: string) {
@@ -47,9 +48,11 @@ async function openSavedBrowser(context: Context, options: DesktopLaunch, profil
   });
   try {
     checkAccess();
-    const desktop = await startMacBrowserComputerUse({
-      sessionId: options.sessionId, lease, profileRoot: browserProfileRoot, signal: options.signal, initialUrl,
-    });
+    const desktop = process.platform === "linux"
+      ? await startLinuxBrokeredBrowser({ profileId: profile.id.replaceAll("-", ""), signal: options.signal, initialUrl })
+      : await startMacBrowserComputerUse({
+          sessionId: options.sessionId, lease, profileRoot: browserProfileRoot, signal: options.signal, initialUrl,
+        });
     return { ...desktop, close: async () => {
       await desktop.close();
       lease.release();
@@ -180,12 +183,16 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           }
           let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
           if (target === "browser") {
-            if (!macComputerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
+            if (!computerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
             const profileId = savedProfileId = context.browserProfiles.savedBrowser()?.profileId;
             if (!profileId || !savedBrowserAllowed()) return reply.code(403).send({ code: "saved_browser_access_required", error: "Ask the operator to grant this Agent access to the saved browser in Browser settings." });
             let initialUrl: string;
             try { initialUrl = validateBrowserUrl(typeof url === "string" ? url : ""); }
             catch { return reply.code(400).send({ code: "invalid_url", error: "Open Browser with a valid HTTP or HTTPS URL." }); }
+            const parsed = new URL(initialUrl);
+            if (process.platform === "linux" && (parsed.protocol !== "https:" || parsed.port)) {
+              return reply.code(400).send({ code: "invalid_url", error: "Open Browser with an approved HTTPS origin on port 443." });
+            }
             launch = options => openSavedBrowser(context, options, profileId, () => authorized("browser"), initialUrl);
           }
           return await sessions.open({

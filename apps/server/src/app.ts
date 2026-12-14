@@ -50,7 +50,7 @@ import { createBrowserAuthority } from "./browser-authority.js";
 import { ComputerUseSessions } from "./computer-use/session.js";
 import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
 import { macEditorAvailable, startMacEditor } from "./computer-use/mac-editor-driver.js";
-import { macComputerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
+import { computerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
 import { createCommunicationProjectionReconciler } from "./communication-projection-reconciler.js";
@@ -580,7 +580,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const desktopSessions = new ComputerUseSessions(process.platform === "darwin" ? startMacEditor : startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
   const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
-    (linuxComputerUseAvailable() || macEditorAvailable() || macComputerUseBrowserAvailable());
+    (linuxComputerUseAvailable() || macEditorAvailable() || computerUseBrowserAvailable());
   const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
     await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
   };

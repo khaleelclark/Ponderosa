@@ -2,6 +2,20 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/linux-browser-package.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, Python3, disposable Debian staging tree"
+    },
+    {
+      "path": "tests/browser/linux-browser-relay.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, disposable local Unix socket"
+    },
+    {
       "path": "tests/browser/linux-computer-driver.test.mjs",
       "feature": "browser",
       "lane": "server",

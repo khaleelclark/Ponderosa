@@ -532,14 +532,15 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
 
 export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
   name: "ponderosa_computer_use",
-  description: "Use a permitted app in a separate desktop on the Ponderosa Engine host. Open the offline text editor, inspect the screen, then submit one input using the latest observation revision. After human intervention, reconnect, uncertain input or a screen change, inspect before acting. Do not retry uncertain input without confirming the screen. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention in this Run. Confirm the expected result from the screen and ask a focused question if it is ambiguous. The host desktop closes when the Run ends.",
+  description: "Use a permitted app on the Ponderosa Engine host. Open Editor to edit plain text. On a Mac, Editor uses editing keys and requires enabled foreground access and Screen Recording. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Inspect the screen before submitting one input using the latest observation revision. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["open", "inspect", "wait_for_operator", "input", "close"] },
-      app: { type: "string", enum: ["editor"], description: "Required for open." },
+      app: { type: "string", enum: ["editor", "browser"], description: "Required for open." },
+      url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
       revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
       input: {
         type: "object",
