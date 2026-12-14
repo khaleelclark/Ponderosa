@@ -48,19 +48,35 @@ const {CodexAppServerSession}=await import('../../packages/engines/dist/codex-ap
 const {ClaudeStreamSession}=await import('../../packages/engines/dist/claude-stream-session.js');
 const {until}=await import('../shared/fixture.mjs');
 
-for(const [resumed,configuredApps] of [[false,false],[true,true]])test(`Codex ${resumed?'resume':'start'} disables Apps and the configured connectors`,{timeout:20000},async t=>{
+const codexCases = [
+ {name:"start disables generated Apps", restricted:"codex_app"},
+ {name:"resume preserves the configured Apps transport", resumed:true, restricted:"codex_app", transport:{command:"/unused"}},
+ {name:"start disables generated CUA with a complete inert transport", restricted:"cua_repl"},
+ {name:"resume preserves the configured CUA transport", resumed:true, restricted:"cua_repl", transport:{url:"https://fixture.invalid/mcp"}},
+];
+for(const {name,resumed,restricted,transport} of codexCases)test(`Codex ${name}`,{timeout:20000},async t=>{
  const root=await mkdtemp(path.join(tmpdir(),'codex-restriction-wire-')),handles=[];let session,passed=false;
  t.after(async()=>{try{await session?.close();for(const handle of handles){await handle.close();assert.equal(handle.isAlive(),false)}}finally{if(passed)await rm(root,{recursive:true,force:true});else t.diagnostic(`Retained adapter fixture: ${root}`)}});
- const configured = configuredApps ? { codex_app: { command: "/unused" } } : {};
+ const configured = { unrestrained_fixture: { command: "/unused" }, ...(transport ? { [restricted]: transport } : {}) };
  await writeFile(path.join(root,'app-server'),`const fs=require('node:fs'),readline=require('node:readline');fs.writeFileSync('argv.json',JSON.stringify(process.argv.slice(2)));const lines=readline.createInterface({input:process.stdin});lines.on('line',line=>{const call=JSON.parse(line);fs.appendFileSync('rpc.jsonl',line+'\\n');if(call.id!==undefined)process.stdout.write(JSON.stringify({id:call.id,result:call.method==='config/read'?{config:{mcp_servers:${JSON.stringify(configured)}}}:call.method==='thread/goal/get'?{goal:null}:call.method.startsWith('thread/')?{thread:{id:'fixture-thread'}}:{}})+'\\n')});`);
- const capabilities = {...restrictions,restrictedConnectorNames:[...restrictions.restrictedConnectorNames,"codex_app"]};
+ const capabilities = {...restrictions,restrictedConnectorNames:[...restrictions.restrictedConnectorNames,restricted]};
  session=await CodexAppServerSession.open({bin:process.execPath,signal:new AbortController().signal,agentId:randomUUID(),cwd:root,history:[],sandboxMode:'workspace-write',killGraceMs:100,capabilityRestrictions:capabilities,...(resumed?{resumeSessionId:'fixture-thread'}:{}),onRuntimeSpawned:handle=>handles.push(handle)});
  const calls=(await readFile(path.join(root,'rpc.jsonl'),'utf8')).trim().split('\n').map(JSON.parse),call=calls.find(item=>item.method===(resumed?'thread/resume':'thread/start'));
  assert.equal(call.params.sandbox,'read-only');
+ const disabled = { enabled: false };
+ const cua = restricted === "cua_repl";
+ const expectedMcp = {
+   "job-tracker": disabled,
+   ...(cua || transport ? {
+     [restricted]: cua && !transport ? { ...disabled, command: process.execPath, args: ["--version"] } : disabled,
+   } : {}),
+ };
+ const configRead = calls.findIndex(item=>item.method==="config/read");
+ assert.ok(configRead >= 0 && configRead < calls.indexOf(call));
  assert.deepEqual(call.params.config, {
-   features: { apps: false },
-   apps: { "job-tracker": { enabled: false } },
-   mcp_servers: { "job-tracker": { enabled: false }, ...(configuredApps ? { codex_app: { enabled: false } } : {}) },
+   features: cua ? { computer_use: false } : { apps: false },
+   apps: { "job-tracker": disabled, ...(cua ? { cua_repl: disabled } : {}) },
+   mcp_servers: expectedMcp,
  });
  assert.equal(call.params.approvalPolicy,'never');
  const argv=JSON.parse(await readFile(path.join(root,'argv.json'),'utf8'));assert.ok(argv.includes('sandbox_mode="read-only"'));assert.equal(calls.some(item=>item.method==='turn/start'),false);passed=true;

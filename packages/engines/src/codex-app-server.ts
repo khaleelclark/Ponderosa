@@ -131,19 +131,22 @@ export function codexCapabilityRuntimeOptions(
   sandboxMode: string,
   restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"],
 ): { sandboxMode: string; config?: {
-  features?: { apps: false };
+  features?: { apps?: false; computer_use?: false };
   apps?: Record<string, { enabled: false }>;
   mcp_servers?: Record<string, { enabled: false }>;
 } } {
   const restrictedConnectors = [...new Set(restrictions?.restrictedConnectorNames ?? [])].sort();
   const disableApps = restrictedConnectors.includes("codex_app");
+  const disableComputerUse = restrictedConnectors.includes("cua_repl");
   const otherConnectors = restrictedConnectors.filter(name => name !== "codex_app");
   const disabled = Object.fromEntries(otherConnectors.map(name => [name, { enabled: false } as const]));
   return {
     sandboxMode: restrictions?.filesystemWriteRestricted ? "read-only" : sandboxMode,
     ...(restrictedConnectors.length ? {
       config: {
-        ...(disableApps ? { features: { apps: false } } : {}),
+        ...(disableApps || disableComputerUse ? {
+          features: { ...(disableApps ? { apps: false } : {}), ...(disableComputerUse ? { computer_use: false } : {}) },
+        } : {}),
         ...(otherConnectors.length ? { apps: disabled, mcp_servers: disabled } : {}),
       },
     } : {}),
@@ -691,7 +694,8 @@ export class CodexAppServerSession implements RuntimeSession {
     const approvalRules = (opts.connectedToolApprovals ?? [])
       .filter(rule => validConnectedToolApproval(rule) && !restrictedConnectors.has(rule.server));
     let sessionConfig: Record<string, unknown> | undefined = restrictedConfig;
-    if (approvalRules.length || restrictedConfig?.features?.apps === false) {
+    const disableComputerUse = restrictedConfig?.features?.computer_use === false;
+    if (approvalRules.length || restrictedConfig?.features?.apps === false || disableComputerUse) {
       // An override for an absent server would create an invalid MCP entry.
       const actual = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>("config/read", {
         cwd: opts.cwd, includeLayers: false,
@@ -702,6 +706,10 @@ export class CodexAppServerSession implements RuntimeSession {
       const disableConfiguredAppsMcp = restrictedConfig?.features?.apps === false &&
         Object.hasOwn(actual.config.mcp_servers ?? {}, "codex_app");
       if (disableConfiguredAppsMcp) servers.codex_app = { enabled: false };
+      // The exact restriction can come from discovery of Codex's generated CUA server.
+      // The feature does not tombstone that server, and an absent TOML entry needs a transport even while disabled.
+      const disableGeneratedCua = disableComputerUse && !Object.hasOwn(actual.config.mcp_servers ?? {}, "cua_repl");
+      if (disableGeneratedCua) servers.cua_repl = { enabled: false, command: process.execPath, args: ["--version"] };
       const tools = new Map<string, Map<string, { approval_mode: "approve" }>>();
       for (const rule of approvalRules) {
         if (!actual.config.mcp_servers || !Object.hasOwn(actual.config.mcp_servers, rule.server)) continue;
@@ -719,7 +727,7 @@ export class CodexAppServerSession implements RuntimeSession {
           value: { ...stdio, tools: Object.fromEntries(approved) }, enumerable: true,
         });
       }
-      if (tools.size || disableConfiguredAppsMcp) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
+      if (tools.size || disableConfiguredAppsMcp || disableGeneratedCua) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
     }
     if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
     opts.assertRuntimeCurrent?.();
