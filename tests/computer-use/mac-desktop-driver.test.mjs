@@ -8,7 +8,7 @@ import {
   MacDesktopStartupCleanupError, startMacDesktop,
 } from "../../apps/server/dist/computer-use/mac-desktop-driver.js";
 
-const ready = { event: "ready", revision: 0, mode: "foreground", width: 640, height: 360 };
+const ready = { event: "ready", revision: 0, mode: "separate", width: 640, height: 360 };
 const header = Buffer.from("89504e470d0a1a0a0000000d4948445200000280000001680802000000000000000000000049454e44ae426082", "hex");
 const png = header.toString("base64");
 const limits = { startup: 200, response: 250, graceful: 30, kill: 25 };
@@ -195,7 +195,7 @@ test("permission status from a real child survives native exit and cannot enable
   await assert.rejects(launch(desktopOptions()), { code: "mac_desktop_screen_recording" });
   assert.equal(macDesktopAvailable(), false);
   assert.equal(await macDesktopDiagnostics(), "helperUnavailable");
-  await assert.rejects(startMacDesktop(desktopOptions()), /could not complete/);
+  await assert.rejects(startMacDesktop(desktopOptions(), "com.apple.TextEdit"), /could not complete/);
   let children = 0;
   await assert.rejects(createMacDesktopLauncher(() => { children++; throw Error("unexpected spawn"); })(
     { ...desktopOptions(), app: "browser" }), { code: "invalid_input" });

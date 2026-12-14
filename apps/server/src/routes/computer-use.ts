@@ -6,7 +6,7 @@ import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { linuxBrowserBrokerAvailable, startLinuxBrokeredBrowser } from "../computer-use/linux-browser-client.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
-import { macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission } from "../computer-use/mac-desktop-driver.js";
+import { macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission, startMacDesktop } from "../computer-use/mac-desktop-driver.js";
 import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
 import { findBrowserExecutable } from "../chrome-cdp-driver.js";
 
@@ -95,7 +95,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     }
     try {
       const code = await macDesktopDiagnostics();
-      if ((code === "screenRecording" || code === "accessibility" || code === "inputMonitoring") && enabled() && macDesktopAllowed()) {
+      if ((code === "screenRecording" || code === "accessibility") && enabled() && macDesktopAllowed()) {
         await requestMacDesktopPermission(code);
       }
       return { code: await macDesktopDiagnostics() };
@@ -144,7 +144,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown } }>(
+  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown } }>(
     "/api/agent-computer-use", { bodyLimit: 8 * 1024 }, async (request, reply) => {
       const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
       const capability = token ? context.capabilities.get(token) : undefined;
@@ -177,7 +177,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         } catch { return false; }
       };
       try {
-        const { operation, app: target, input, revision, url } = request.body ?? {};
+        const { operation, app: target, input, revision, url, bundleId } = request.body ?? {};
         if (operation === "open") {
           if (target !== "editor" && target !== "browser" && target !== "desktop") {
             return reply.code(400).send({ error: "Choose desktop, editor, or browser." });
@@ -186,11 +186,16 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           if (target === "editor" && process.platform !== "linux") {
             return reply.code(400).send({ code: "app_unavailable", error: "Editor is available on Linux. Use Desktop for Mac apps." });
           }
+          let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
           if (target === "desktop") {
             if (!macDesktopAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Mac Desktop requires the installed Ponderosa Engine package." });
             if (!macDesktopAllowed()) return reply.code(403).send({ code: "mac_desktop_consent_required", error: "Ask the operator to allow Mac Desktop control in Computer Use settings." });
+            if (typeof bundleId !== "string" || bundleId.length > 160 ||
+                !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu.test(bundleId)) {
+              return reply.code(400).send({ code: "mac_app_required", error: "Open Mac Desktop with the target app’s bundle ID." });
+            }
+            launch = options => startMacDesktop(options, bundleId);
           }
-          let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
           if (target === "browser") {
             if (!computerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
             const profileId = savedProfileId = context.browserProfiles.savedBrowser()?.profileId;
@@ -210,7 +215,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             report: (phase, app) => context.report(agent.id, run, {
               type: "computer_use_control", executionId: run.executionId, phase, app,
             }),
-          }, target, launch);
+          }, target, launch, target === "desktop" ? bundleId as string : undefined);
         }
         const session = sessions.byAgent(run);
         if (operation === "inspect" || operation === "wait_for_operator") {

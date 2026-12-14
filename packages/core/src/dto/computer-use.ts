@@ -2,9 +2,7 @@ export type ComputerUseApp = "editor" | "browser" | "desktop";
 
 export type ComputerUseInput =
   | { kind: "click" | "move"; x: number; y: number }
-  | { kind: "right_click" | "double_click"; x: number; y: number }
-  | { kind: "drag"; x: number; y: number; toX: number; toY: number }
-  | { kind: "scroll"; x: number; y: number; dx: number; dy: number }
+  | { kind: "menu"; path: string[] }
   | { kind: "key"; key: string }
   | { kind: "type"; text: string };
 
@@ -28,4 +26,4 @@ export interface ComputerUseStatus {
   session?: ComputerUseSession;
 }
 
-export type MacDesktopPermission = "ready" | "helperUnavailable" | "graphicalSession" | "screenRecording" | "accessibility" | "inputMonitoring" | "preflightFailed";
+export type MacDesktopPermission = "ready" | "helperUnavailable" | "graphicalSession" | "screenRecording" | "accessibility" | "preflightFailed";

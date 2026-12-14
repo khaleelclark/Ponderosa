@@ -23,7 +23,7 @@ export function packageMacosDesktop(application, bundleVersion, signingIdentity)
 <key>CFBundleVersion</key><string>${bundleVersion}</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
-<key>NSScreenCaptureUsageDescription</key><string>Show the Mac desktop during an authorized Computer Use session.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Show the target Mac app during an authorized Computer Use session.</string>
 </dict></plist>
 `);
   execFileSync("xcrun", [

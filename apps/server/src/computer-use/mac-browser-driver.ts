@@ -193,7 +193,7 @@ export async function startMacBrowserComputerUse(options: MacBrowserDesktopOptio
             await command(lifetime, "Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...params,
               ...(text ? { text } : {}), ...(selectAll ? { code: "KeyA", commands: ["selectAll"] } : {}) }, targetSession);
             await command(lifetime, "Input.dispatchKeyEvent", { type: "keyUp", ...params }, targetSession);
-          } else {
+          } else if ("x" in input) {
             const point = { x: input.x, y: input.y };
             await dispatch("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
             if (input.kind === "click") {

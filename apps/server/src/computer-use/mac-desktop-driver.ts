@@ -41,7 +41,7 @@ export function macDesktopAvailable(): boolean {
   return installedHelper() !== undefined;
 }
 
-type RequestablePermission = Extract<MacDesktopPermission, "screenRecording" | "accessibility" | "inputMonitoring">;
+type RequestablePermission = Extract<MacDesktopPermission, "screenRecording" | "accessibility">;
 
 export async function requestMacDesktopPermission(permission: RequestablePermission): Promise<void> {
   const helper = installedHelper();
@@ -62,7 +62,6 @@ export async function macDesktopDiagnostics(): Promise<MacDesktopPermission> {
       case "graphicalSession":
       case "screenRecording":
       case "accessibility":
-      case "inputMonitoring":
         return code;
       default:
         return "preflightFailed";
@@ -88,8 +87,10 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(403, "mac_desktop_screen_recording", "Grant Screen Recording in Computer Use settings.");
     case "accessibility":
       return new ComputerUseError(403, "mac_desktop_accessibility", "Grant Accessibility in Computer Use settings.");
-    case "inputMonitoring":
-      return new ComputerUseError(403, "mac_desktop_input_monitoring", "Grant Input Monitoring so Computer Use can pause for your physical input.");
+    case "targetUnavailable":
+      return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
+    case "unsupportedAction":
+      return new ComputerUseInputRefusal(400, "mac_app_action_unsupported", "This control does not support background interaction. Inspect the app and choose another supported action.");
     case "graphicalSession":
       return new ComputerUseError(503, "mac_desktop_graphical_session", "Start the Engine in a signed-in Mac desktop session.");
     case "desktopLocked":
@@ -99,13 +100,13 @@ function nativeError(code: unknown): ComputerUseError {
     case "displayChanged":
       return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
-      return new ComputerUseInputRefusal(409, "operator_active", "The Mac Desktop is waiting for the operator to yield control.");
+      return new ComputerUseInputRefusal(409, "operator_active", "The target app is currently in front. Use another app, then inspect the target again.");
     case "staleFrame":
     case "geometryChanged":
       return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Desktop frame before acting.");
     case "unsupportedInput":
     case "invalidInput":
-      return new ComputerUseInputRefusal(400, "invalid_input", "Use a supported key, plain text, or a point on an active Mac display.");
+      return new ComputerUseInputRefusal(400, "invalid_input", "Use a supported action in the selected Mac app.");
     default:
       return new ComputerUseError(503, "mac_desktop_unavailable", "The Mac Desktop could not complete the operation.");
   }
@@ -216,7 +217,7 @@ export function createMacDesktopLauncher(
       switch (packet.event) {
         case "ready": {
           const { width: w, height: h } = packet;
-          if (started || closedForCommands || packet.revision !== 0 || packet.mode !== "foreground" ||
+          if (started || closedForCommands || packet.revision !== 0 || packet.mode !== "separate" ||
               typeof w !== "number" || typeof h !== "number" || !Number.isInteger(w) || !Number.isInteger(h) ||
               w < 1 || h < 1 || w > maxDimension || h > maxDimension || w * h > maxPixels) throw protocolError();
           width = w;
@@ -345,7 +346,7 @@ export function createMacDesktopLauncher(
     }
 
     return {
-      width, height, mode: "foreground", lost: lost.signal, close,
+      width, height, mode: "separate", lost: lost.signal, close,
       async frame(signal) {
         assertOperation(signal);
         observation = undefined;
@@ -374,8 +375,8 @@ export function createMacDesktopLauncher(
   };
 }
 
-export function startMacDesktop(options: DesktopLaunch): Promise<ComputerUseDesktop> {
+export function startMacDesktop(options: DesktopLaunch, bundleId: string): Promise<ComputerUseDesktop> {
   const helper = installedHelper();
   if (!helper) return Promise.reject(nativeError("missingHelper"));
-  return createMacDesktopLauncher(() => spawn(helper, ["--serve"], { stdio: ["pipe", "pipe", "ignore"] }))(options);
+  return createMacDesktopLauncher(() => spawn(helper, ["--serve", bundleId], { stdio: ["pipe", "pipe", "ignore"] }))(options);
 }

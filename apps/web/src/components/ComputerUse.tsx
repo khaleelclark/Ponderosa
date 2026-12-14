@@ -54,15 +54,13 @@ export function ComputerUseSettings() {
       onChange={(_, checked) => change.mutate({ enabled: checked })} />} />
     <Typography variant="body2" color="text.secondary">Agents with permission can use supported apps on this Engine. Turning this off stops the desktop.</Typography>
     {macDesktop && enabled ? <Stack spacing={1} alignItems="start" sx={{ my: 1 }}>
-      <Typography variant="body2">Authorized agents can see your signed-in Mac desktop and use its apps, mouse, and keyboard.</Typography>
+      <Typography variant="body2">Authorized agents can see and interact with supported Mac app windows while you use other apps.</Typography>
       <FormControlLabel label="Allow Mac Desktop Control" control={<Switch checked={macDesktop.allowed}
         disabled={change.isPending} onChange={(_, checked) => change.mutate({ enabled: true, allowMacDesktop: checked })} />} />
-      {permission.data?.code === "screenRecording" || permission.data?.code === "accessibility" ||
-       permission.data?.code === "inputMonitoring" ? <>
+      {permission.data?.code === "screenRecording" || permission.data?.code === "accessibility" ? <>
         <Typography variant="body2">
           {permission.data.code === "screenRecording" ? "Grant Screen Recording to let Ponderosa see the desktop." :
-            permission.data.code === "accessibility" ? "Grant Accessibility to let Ponderosa use the mouse and keyboard." :
-            "Grant Input Monitoring so Ponderosa can pause when you use the Mac."}
+            "Grant Accessibility so Ponderosa can interact with Mac app controls."}
         </Typography>
         <Stack direction="row" spacing={1}>
           <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Request macOS Permission</Button>
@@ -136,7 +134,6 @@ function DesktopView({ session, stopping, onStop, onClose }: {
 }) {
   const { id, width, height } = session;
   const canvas = useRef<HTMLCanvasElement>(null);
-  const dragStart = useRef<{ x: number; y: number; revision: number }>();
   const visibleRevision = useRef<number>();
   const inputRevision = useRef<number>();
   const inputGeneration = useRef(0);
@@ -238,46 +235,16 @@ function DesktopView({ session, stopping, onStop, onClose }: {
               tabIndex={interactive ? 0 : -1} aria-label="Desktop screen. Focus to send keyboard input."
               sx={{ display: "block", width: "auto", maxWidth: "100%", maxHeight: "65dvh", aspectRatio: `${width} / ${height}`, bgcolor: "action.hover", touchAction: "manipulation" }}
               onClick={event => {
-                if (session.app === "desktop") return;
                 const target = point(event.currentTarget, event.clientX, event.clientY);
                 if (target) {
                   event.currentTarget.focus();
                   send({ kind: "click", ...target }, visibleRevision.current);
                 }
               }}
-              onPointerDown={event => {
-                if (session.app !== "desktop" || event.button !== 0 || !event.isPrimary) return;
-                const revision = visibleRevision.current;
-                const target = point(event.currentTarget, event.clientX, event.clientY);
-                if (target && revision !== undefined) {
-                  dragStart.current = { ...target, revision };
-                  event.currentTarget.focus();
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                }
-              }}
-              onPointerCancel={() => { dragStart.current = undefined; }}
-              onPointerUp={event => {
-                if (!event.isPrimary || event.button !== 0) return;
-                const start = dragStart.current;
-                dragStart.current = undefined;
-                const target = point(event.currentTarget, event.clientX, event.clientY);
-                if (!start || !target) return;
-                const { x, y, revision } = start;
-                if (Math.hypot(target.x - x, target.y - y) > 5) {
-                  send({ kind: "drag", x, y, toX: target.x, toY: target.y }, revision);
-                } else send({ kind: "click", x, y }, revision);
-              }}
-              onContextMenu={event => {
-                if (session.app !== "desktop") return;
-                const target = point(event.currentTarget, event.clientX, event.clientY);
-                if (!target) return;
-                event.preventDefault();
-                send({ kind: "right_click", ...target }, visibleRevision.current);
-              }}
               onKeyDown={event => {
                 if (!interactive || event.key === "Tab" || event.key === "Escape") return;
                 const input = desktopInput(event);
-                if (input) { event.preventDefault(); send(input); }
+                if (input && (session.app !== "desktop" || input.kind === "type")) { event.preventDefault(); send(input); }
               }} />
             {cursor && ready ? <Box aria-label="Desktop cursor" sx={{
               position: "absolute", pointerEvents: "none", top: `${cursor.y / height * 100}%`, left: `${cursor.x / width * 100}%`,
@@ -294,7 +261,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     </DialogContent>
     <DialogActions>
       <Box onKeyDown={event => { if (event.key === "Escape" && event.target instanceof HTMLTextAreaElement) event.stopPropagation(); }}>
-      <BrowserKeyboard label="Desktop keyboard" disabled={!interactive} onKey={key => send({ kind: "key", key: desktopKeys[key] ?? key })}
+      <BrowserKeyboard label="Desktop keyboard" disabled={!interactive} onKey={key => { if (session.app !== "desktop") send({ kind: "key", key: desktopKeys[key] ?? key }); }}
         onText={value => {
           if (new TextEncoder().encode(value).length > 1024 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(value)) {
             setInputError("Enter at most 1,024 bytes of plain text at a time.");

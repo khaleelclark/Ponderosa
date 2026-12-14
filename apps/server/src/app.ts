@@ -49,7 +49,7 @@ import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
 import { ComputerUseSessions } from "./computer-use/session.js";
 import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
-import { macDesktopAvailable, startMacDesktop } from "./computer-use/mac-desktop-driver.js";
+import { macDesktopAvailable } from "./computer-use/mac-desktop-driver.js";
 import { computerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
@@ -577,7 +577,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
-  const desktopSessions = new ComputerUseSessions(process.platform === "darwin" ? startMacDesktop : startLinuxComputerUse,
+  const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
   const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
     (linuxComputerUseAvailable() || macDesktopAvailable() || computerUseBrowserAvailable());

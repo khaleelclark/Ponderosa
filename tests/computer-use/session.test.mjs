@@ -206,12 +206,18 @@ test("a failed partial launch holds the seat until the driver confirms cleanup",
   assert.deepEqual(sessions.authorityStatus(), {active:false,closing:false,failed:false});
 });
 
-test("Mac Desktop gesture coordinates and scroll deltas are bounded and platform scoped", () => {
-  const drag = { kind: "drag", x: 5, y: 8, toX: 99, toY: 59 };
-  assert.deepEqual(parseComputerInput(drag, 100, 60, "desktop"), drag);
-  assert.throws(() => parseComputerInput({ ...drag, toY: 60 }, 100, 60, "desktop"), { code: "invalid_input" });
-  assert.throws(() => parseComputerInput(drag, 100, 60, "browser"), { code: "invalid_input" });
-  const scroll = { kind: "scroll", x: 0, y: 59, dx: -1200, dy: 1200 };
-  assert.deepEqual(parseComputerInput(scroll, 100, 60, "desktop"), scroll);
-  assert.throws(() => parseComputerInput({ ...scroll, dy: 1201 }, 100, 60, "desktop"), { code: "invalid_input" });
+test("Mac app menu paths are bounded and unavailable to other drivers", () => {
+  const menu = { kind: "menu", path: ["File", "New"] };
+  assert.deepEqual(parseComputerInput(menu, 100, 60, "desktop"), menu);
+  assert.throws(() => parseComputerInput(menu, 100, 60, "browser"), { code: "invalid_input" });
+  assert.throws(() => parseComputerInput({ kind: "menu", path: ["File", ""] }, 100, 60, "desktop"), { code: "invalid_input" });
+});
+
+test("a second Mac target requires a new seat even for the same Run", async () => {
+  const { sessions, owner } = fixture();
+  const run = owner("background-app");
+  const first = await sessions.open(run, "desktop", undefined, "com.apple.calculator");
+  assert.equal((await sessions.open(run, "desktop", undefined, "com.apple.calculator")).id, first.id);
+  await assert.rejects(sessions.open(run, "desktop", undefined, "com.apple.TextEdit"), { code: "desktop_busy" });
+  await sessions.shutdown();
 });

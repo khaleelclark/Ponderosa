@@ -1,12 +1,12 @@
 import AppKit
-import Carbon
+import ApplicationServices
 import ScreenCaptureKit
 import Security
-import os
 
 enum Refused: String, Error {
-    case graphicalSession, screenRecording, accessibility, inputMonitoring, desktopLocked
-    case displayChanged, imageFailed, staleFrame, humanActive, secureInput, invalidInput, unsupportedInput, interruptedInput
+    case graphicalSession, screenRecording, accessibility, desktopLocked
+    case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
+    case actionUncertain, imageFailed
 }
 
 func permissionFailure() -> Refused? {
@@ -14,78 +14,54 @@ func permissionFailure() -> Refused? {
     guard SessionGetInfo(callerSecuritySession, nil, &attributes) == errAuthorizationSuccess,
           attributes.contains(.sessionHasGraphicAccess) else { return .graphicalSession }
     guard CGPreflightScreenCaptureAccess() else { return .screenRecording }
-    guard CGPreflightPostEventAccess() else { return .accessibility }
-    guard CGPreflightListenEventAccess() else { return .inputMonitoring }
+    guard AXIsProcessTrusted() else { return .accessibility }
     return nil
 }
 
-struct DisplayLayout: Equatable {
-    struct Display: Equatable {
-        let id: CGDirectDisplayID
-        let bounds: CGRect
-    }
-
-    let displays: [Display]
-    let bounds: CGRect
-    let width: Int
-    let height: Int
-
-    init(_ displays: [Display]) throws {
-        let bounds = displays.reduce(CGRect.null) { $0.union($1.bounds) }
-        guard !bounds.isEmpty, bounds.width.isFinite, bounds.height.isFinite,
-              displays.allSatisfy({ !$0.bounds.isEmpty }) else { throw Refused.displayChanged }
-        let scale = min(1, 1920 / max(bounds.width, bounds.height), sqrt(950_000 / (bounds.width * bounds.height)))
-        self.displays = displays
-        self.bounds = bounds
-        self.width = max(1, Int(bounds.width * scale))
-        self.height = max(1, Int(bounds.height * scale))
-    }
-
-    static func current() throws -> Self {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success,
-              count > 0, count < ids.count else { throw Refused.displayChanged }
-        return try Self(ids.prefix(Int(count)).sorted().compactMap { id in
-            CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay ? Display(id: id, bounds: CGDisplayBounds(id)) : nil
-        })
-    }
-
-    func pixels(_ display: Display) -> CGRect {
-        let x = CGFloat(width) / bounds.width
-        let y = CGFloat(height) / bounds.height
-        // Quartz mouse coordinates start at the top, and bitmap drawing starts at the bottom.
-        func column(_ coordinate: CGFloat) -> CGFloat { floor((coordinate - bounds.minX) * x) }
-        func row(_ coordinate: CGFloat) -> CGFloat { floor((bounds.maxY - coordinate) * y) }
-        return CGRect(x: column(display.bounds.minX), y: row(display.bounds.maxY),
-                      width: column(display.bounds.maxX) - column(display.bounds.minX),
-                      height: row(display.bounds.minY) - row(display.bounds.maxY))
-    }
-
-    func point(x: Int?, y: Int?) throws -> CGPoint {
-        guard let x, let y, x >= 0, y >= 0, x < width, y < height else { throw Refused.invalidInput }
-        // Invert the same pixel placement used for capture, including one-pixel rounding at display edges.
-        for display in displays {
-            let box = pixels(display)
-            let target = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(height - y) - 0.5)
-            if box.contains(target) {
-                return CGPoint(x: display.bounds.minX + (target.x - box.minX) * display.bounds.width / box.width,
-                               y: display.bounds.minY + (box.maxY - target.y) * display.bounds.height / box.height)
-            }
-        }
-        throw Refused.invalidInput
-    }
+func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+    return value as? T
 }
+
+func children(_ element: AXUIElement) -> [AXUIElement] {
+    var items: CFArray?
+    guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 100, &items) == .success
+    else { return [] }
+    return items as? [AXUIElement] ?? []
+}
+
+func bounds(_ element: AXUIElement) -> CGRect? {
+    guard let position: AXValue = attribute(element, kAXPositionAttribute),
+          let size: AXValue = attribute(element, kAXSizeAttribute) else { return nil }
+    var point = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position, .cgPoint, &point), AXValueGetValue(size, .cgSize, &extent) else { return nil }
+    let rect = CGRect(origin: point, size: extent)
+    return rect.isEmpty || rect.isInfinite ? nil : rect
+}
+
+func matchingBounds(_ first: CGRect, _ second: CGRect) -> Bool {
+    abs(first.minX - second.minX) <= 2 && abs(first.minY - second.minY) <= 2 &&
+        abs(first.width - second.width) <= 2 && abs(first.height - second.height) <= 2
+}
+
+func point(_ frame: CGRect, x: Int?, y: Int?, width: Int, height: Int) throws -> CGPoint {
+    guard let x, let y, x >= 0, y >= 0, x < width, y < height else { throw Refused.invalidInput }
+    return CGPoint(x: frame.minX + (CGFloat(x) + 0.5) * frame.width / CGFloat(width),
+                   y: frame.minY + (CGFloat(y) + 0.5) * frame.height / CGFloat(height))
+}
+
+func backgroundSafeRole(_ role: String?, subrole: String?) -> Bool {
+    role != nil && subrole != kAXSecureTextFieldSubrole
+}
+
 struct Input: Decodable, Sendable {
     let kind: String
     let text: String?
-    let key: String?
+    let path: [String]?
     let x: Int?
     let y: Int?
-    let toX: Int?
-    let toY: Int?
-    let dx: Int?
-    let dy: Int?
 }
 
 struct Request: Decodable, Sendable {
@@ -177,101 +153,42 @@ func privateChannel(_ descriptor: Int32) -> Bool {
     }())
 }
 
-private let inputGate = NSLock()
-private let stopping = OSAllocatedUnfairLock(initialState: false)
-private let inputEvents: [CGEventType] = [
-    .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
-    .leftMouseDown, .leftMouseUp, .leftMouseDragged,
-    .rightMouseDown, .rightMouseUp, .rightMouseDragged,
-    .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-]
-
 @MainActor
-final class DesktopDriver: NSObject, NSApplicationDelegate {
+final class BackgroundApp: NSObject, NSApplicationDelegate {
     private let output = Output()
-    private let marker = Int64.random(in: 1...Int64.max)
-    private var layout: DisplayLayout?
-    private var source: CGEventSource?
-    private var tap: CFMachPort?
+    private let bundleID: String
+    private var target: NSRunningApplication?
+    private var application: AXUIElement?
+    private var window: AXUIElement?
+    private var width = 0
+    private var height = 0
+    private var observedBounds: CGRect?
     private var revision = 0
-    private var frontmost: pid_t?
-    private var observation: (revision: Int, app: pid_t, hardware: [UInt32])?
-    private var humanUntil = ContinuousClock.now
-    private var nextNotice = ContinuousClock.now
     private var closing = false
 
+    init(bundleID: String) { self.bundleID = bundleID }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        do {
-            try assertDesktop()
-            let layout = try DisplayLayout.current()
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            let mask = inputEvents.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-            guard let source = CGEventSource(stateID: .privateState),
-                  let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                       options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, pointer in
-                           // The tap's run-loop source is installed only on the main thread.
-                           MainActor.assumeIsolated {
-                               if let pointer {
-                                   Unmanaged<DesktopDriver>.fromOpaque(pointer).takeUnretainedValue()
-                                       .observe(type, marker: event.getIntegerValueField(.eventSourceUserData))
-                               }
-                           }
-                           return Unmanaged.passUnretained(event)
-                       }, userInfo: context),
-                  let listener = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-                throw Refused.inputMonitoring
-            }
-            frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            self.layout = layout
-            self.source = source
-            self.tap = tap
-            source.userData = marker
-            source.localEventsSuppressionInterval = 0
-            CFRunLoopAddSource(CFRunLoopGetMain(), listener, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            guard CGEvent.tapIsEnabled(tap: tap) else { throw Refused.inputMonitoring }
-            for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification,
-                         NSWorkspace.willSleepNotification] {
-                NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionUnavailable(_:)),
-                                                                  name: name, object: nil)
-            }
-            output.send(Reply(event: "ready", revision: 0, width: layout.width, height: layout.height, mode: "foreground"))
-            readRequests { [weak self] request, finished in
-                Task { @MainActor in
-                    defer { finished.signal() }
-                    await self?.receive(request)
+        Task { @MainActor [self] in
+            do {
+                try await start()
+                output.send(Reply(event: "ready", revision: 0, width: width, height: height, mode: "separate"))
+                readRequests { [weak self] request, finished in
+                    Task { @MainActor in
+                        defer { finished.signal() }
+                        await self?.receive(request)
+                    }
                 }
+            } catch let error as Refused {
+                output.send(Reply(event: "unavailable", code: error.rawValue), exitAfter: true)
+            } catch {
+                output.send(Reply(event: "unavailable", code: "targetUnavailable"), exitAfter: true)
             }
-        } catch let error as Refused {
-            output.send(Reply(event: "unavailable", code: error.rawValue), exitAfter: true)
-        } catch {
-            output.send(Reply(event: "unavailable", code: "startupFailed"), exitAfter: true)
         }
     }
 
-    @objc private func sessionUnavailable(_ notification: Notification) { end() }
-
-    private func observe(_ type: CGEventType, marker: Int64) {
-        guard !closing else { return }
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            end()
-            return
-        }
-        guard marker != self.marker else { return }
-        observation = nil
-        let now = ContinuousClock.now
-        humanUntil = now + .milliseconds(350)
-        // A burst of mouse moves invalidates the observation immediately but needs only bounded notifications.
-        if now >= nextNotice {
-            nextNotice = now + .milliseconds(250)
-            revision += 1
-            output.send(Reply(event: "localInput", revision: revision))
-        }
-    }
-
-    private func assertDesktop() throws {
+    private func assertSession() throws {
         if let failure = permissionFailure() { throw failure }
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) { throw Refused.inputMonitoring }
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
               session[kCGSessionLoginDoneKey as String] as? Bool == true,
@@ -280,240 +197,224 @@ final class DesktopDriver: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func hardwareCounts() -> [UInt32] {
-        inputEvents.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
-    }
-
-    private func frontmostProcess() -> pid_t? {
-        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if app != frontmost {
-            frontmost = app
-            observation = nil
-            revision += 1
-            output.send(Reply(event: "screenChanged", revision: revision))
+    private func start() async throws {
+        try assertSession()
+        let candidates = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame && !$0.isTerminated
         }
-        return app
-    }
-
-    private func frame(_ layout: DisplayLayout) async throws -> Data {
-        let app = frontmostProcess()
-        let startRevision = revision
-        let hardware = hardwareCounts()
-        let visible = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let canvas = CGContext(data: nil, width: layout.width, height: layout.height, bitsPerComponent: 8,
-                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw Refused.imageFailed }
-
-        canvas.setFillColor(NSColor.black.cgColor)
-        canvas.fill(CGRect(x: 0, y: 0, width: layout.width, height: layout.height))
-        for display in layout.displays {
-            let rect = layout.pixels(display)
-            guard rect.width > 0, rect.height > 0,
-                  let visibleDisplay = visible.displays.first(where: { $0.displayID == display.id }) else {
-                throw Refused.displayChanged
+        guard candidates.count <= 1 else { throw Refused.targetUnavailable }
+        let app: NSRunningApplication
+        if let running = candidates.first {
+            app = running
+        } else {
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+                  Bundle(url: url)?.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame else {
+                throw Refused.targetUnavailable
             }
-            let configuration = SCStreamConfiguration()
-            configuration.width = Int(rect.width)
-            configuration.height = Int(rect.height)
-            configuration.showsCursor = true
-            let filter = SCContentFilter(display: visibleDisplay, excludingWindows: [])
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-            guard !closing else { throw Refused.staleFrame }
-            canvas.draw(image, in: rect)
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         }
-        try assertDesktop()
-        guard try DisplayLayout.current() == layout else { throw Refused.displayChanged }
-        guard let image = canvas.makeImage(),
-              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+        guard app.activationPolicy == .regular,
+              app.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame else { throw Refused.targetUnavailable }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(ax, 0.15) == .success else { throw Refused.targetUnavailable }
+        target = app
+        application = ax
+        let deadline = ContinuousClock.now + .seconds(5)
+        repeat {
+            try assertTarget()
+            if let (window, _, frame) = try await selectedWindow() {
+                let scale = min(1, 1600 / max(frame.width, frame.height), sqrt(900_000 / (frame.width * frame.height)))
+                width = max(1, Int(frame.width * scale))
+                height = max(1, Int(frame.height * scale))
+                self.window = window
+                return
+            }
+            try await Task.sleep(for: .milliseconds(150))
+        } while ContinuousClock.now < deadline
+        throw Refused.targetUnavailable
+    }
+
+    private func assertTarget() throws {
+        try assertSession()
+        guard getppid() > 1, let target, !target.isTerminated else { throw Refused.targetUnavailable }
+    }
+
+    private func owned(_ element: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success && pid == target?.processIdentifier
+    }
+
+    private func currentWindow() -> AXUIElement? {
+        guard let application else { return nil }
+        return attribute(application, kAXFocusedWindowAttribute) ?? attribute(application, kAXMainWindowAttribute)
+    }
+
+    private func selectedWindow() async throws -> (AXUIElement, SCWindow, CGRect)? {
+        guard let candidate = currentWindow(), owned(candidate), let frame = bounds(candidate) else { return nil }
+        let inventory = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        try assertTarget()
+        let matches = inventory.windows.filter {
+            $0.owningApplication?.processID == target?.processIdentifier && matchingBounds($0.frame, frame)
+        }
+        guard matches.count == 1, let match = matches.first else { return nil }
+        return (candidate, match, frame)
+    }
+
+    private func frame() async throws -> Data {
+        observedBounds = nil
+        guard let (window, match, before) = try await selectedWindow() else { throw Refused.targetUnavailable }
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.showsCursor = false
+        config.preservesAspectRatio = false
+        let image = try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: match), configuration: config)
+        try assertTarget()
+        guard bounds(window) == before else { throw Refused.staleFrame }
+        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
               png.count <= 4 * 1024 * 1024 else { throw Refused.imageFailed }
-        // A Viewer can keep receiving pixels during input, but those pixels cannot authorize a write.
-        let currentApp = frontmostProcess()
-        if let app, app == currentApp, startRevision == revision, hardware == hardwareCounts(),
-           ContinuousClock.now >= humanUntil {
-            observation = (revision, app, hardware)
-        }
+        self.window = window
+        observedBounds = before
         return png
+    }
+
+    // Visit only this window's accessible subtree, even when another app overlaps it.
+    private func descendants(_ root: AXUIElement, until match: (AXUIElement) -> Bool) -> AXUIElement? {
+        var todo = [root]
+        let deadline = ContinuousClock.now + .milliseconds(900)
+        var remaining = 280
+        while let node = todo.popLast(), remaining > 0, ContinuousClock.now < deadline {
+            remaining -= 1
+            guard owned(node) else { continue }
+            if match(node) { return node }
+            todo.append(contentsOf: children(node).reversed())
+        }
+        return nil
+    }
+
+    private func writable(_ element: AXUIElement, _ name: String) -> Bool {
+        var enabled = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(element, name as CFString, &enabled) == .success && enabled.boolValue
+    }
+
+    private func perform(_ element: AXUIElement, action: String) throws {
+        guard owned(element) else { throw Refused.targetUnavailable }
+        let result = AXUIElementPerformAction(element, action as CFString)
+        if result == .actionUnsupported || result == .notImplemented { throw Refused.unsupportedAction }
+        guard result == .success else { throw Refused.actionUncertain }
+    }
+
+    private func apply(_ request: Request, window: AXUIElement) throws {
+        guard let input = request.input, request.revision == revision,
+              let observed = observedBounds, bounds(window) == observed else { throw Refused.staleFrame }
+        observedBounds = nil
+        let assertBackground = {
+            try self.assertTarget()
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != self.target?.processIdentifier
+            else { throw Refused.humanActive }
+            guard let current = self.currentWindow(), CFEqual(current, window) else { throw Refused.staleFrame }
+        }
+        try assertBackground()
+        switch input.kind {
+        case "click":
+            let location = try point(observed, x: input.x, y: input.y, width: width, height: height)
+            let control = descendants(window) { element in
+                guard bounds(element)?.contains(location) == true else { return false }
+                var names: CFArray?
+                return AXUIElementCopyActionNames(element, &names) == .success &&
+                    (names as? [String])?.contains(kAXPressAction) == true
+            }
+            guard let control else { throw Refused.unsupportedAction }
+            try assertBackground()
+            guard bounds(window) == observed else { throw Refused.staleFrame }
+            try perform(control, action: kAXPressAction)
+        case "type":
+            guard let text = input.text, !text.isEmpty, text.utf8.count <= 1024 else { throw Refused.invalidInput }
+            let editable = { (element: AXUIElement) in
+                let role: String? = attribute(element, kAXRoleAttribute)
+                let subrole: String? = attribute(element, kAXSubroleAttribute)
+                return (role == kAXTextAreaRole || role == kAXTextFieldRole) &&
+                    backgroundSafeRole(role, subrole: subrole) && self.writable(element, kAXSelectedTextAttribute)
+            }
+            let focused: AXUIElement? = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
+            let editableTarget: AXUIElement?
+            if let focused, owned(focused), editable(focused),
+               let owningWindow: AXUIElement = attribute(focused, kAXWindowAttribute), CFEqual(owningWindow, window) {
+                editableTarget = focused
+            } else {
+                var candidates: [AXUIElement] = []
+                _ = descendants(window) { element in
+                    if editable(element) { candidates.append(element) }
+                    return candidates.count > 1
+                }
+                editableTarget = candidates.count == 1 ? candidates.first : nil
+            }
+            guard let editableTarget else { throw Refused.unsupportedAction }
+            try assertBackground()
+            guard bounds(window) == observed else { throw Refused.staleFrame }
+            guard AXUIElementSetAttributeValue(editableTarget, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+            else { throw Refused.actionUncertain }
+        case "menu":
+            guard let path = input.path, (2...4).contains(path.count), let application,
+                  var element: AXUIElement = attribute(application, kAXMenuBarAttribute) else { throw Refused.invalidInput }
+            for title in path {
+                let direct = children(element).flatMap { child -> [AXUIElement] in
+                    let role: String? = attribute(child, kAXRoleAttribute)
+                    return role == kAXMenuRole ? children(child) : [child]
+                }
+                let matches = direct.filter { node in
+                    let name: String? = attribute(node, kAXTitleAttribute)
+                    return owned(node) && name == title
+                }
+                guard matches.count == 1, let next = matches.first else { throw Refused.unsupportedAction }
+                element = next
+            }
+            try assertBackground()
+            try perform(element, action: kAXPressAction)
+        default:
+            throw Refused.unsupportedAction
+        }
+        revision += 1
     }
 
     private func receive(_ request: Request) async {
         guard !closing else { return }
         if request.op == "close" { end(id: request.id); return }
         do {
-            try assertDesktop()
-            guard let layout, try DisplayLayout.current() == layout else { throw Refused.displayChanged }
-            let reply: Reply
+            try assertTarget()
             switch request.op {
             case "frame":
-                observation = nil
-                let png = try await frame(layout)
-                guard !closing else { return }
-                reply = Reply(id: request.id, ok: true, revision: revision, png: png)
+                let png = try await frame()
+                output.send(Reply(id: request.id, ok: true, revision: revision, png: png))
             case "input":
-                try apply(request, layout: layout)
-                reply = Reply(id: request.id, ok: true, revision: revision)
+                guard let window else { throw Refused.targetUnavailable }
+                try apply(request, window: window)
+                output.send(Reply(id: request.id, ok: true, revision: revision))
             default:
                 throw Refused.invalidInput
             }
-            output.send(reply)
         } catch let error as Refused {
             output.send(Reply(id: request.id, ok: false, code: error.rawValue))
             switch error {
-            case .graphicalSession, .screenRecording, .accessibility, .inputMonitoring, .desktopLocked, .displayChanged, .interruptedInput:
+            case .graphicalSession, .screenRecording, .accessibility, .desktopLocked, .targetUnavailable, .actionUncertain:
                 end()
             default:
                 break
             }
         } catch {
-            output.send(Reply(id: request.id, ok: false, code: "nativeFailure"))
-            end()
+            output.send(Reply(id: request.id, ok: false, code: "imageFailed"))
         }
-    }
-
-    private func apply(_ request: Request, layout: DisplayLayout) throws {
-        guard let input = request.input, let source else { throw Refused.invalidInput }
-        let frame = observation
-        observation = nil
-        guard ContinuousClock.now >= humanUntil else { throw Refused.humanActive }
-        guard let frame, frame.revision == request.revision, frame.revision == revision else { throw Refused.staleFrame }
-        let batches = try desktopEvents(input, source: source, layout: layout)
-        try assertDesktop()
-        guard !IsSecureEventInputEnabled() else { throw Refused.secureInput }
-        guard try DisplayLayout.current() == layout else { throw Refused.displayChanged }
-        let heldModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-        guard CGEventSource.flagsState(.hidSystemState).intersection(heldModifiers).isEmpty,
-              ![CGMouseButton.left, .right, .center].contains(where: { CGEventSource.buttonState(.hidSystemState, button: $0) })
-              else { throw Refused.humanActive }
-        for (index, events) in batches.enumerated() {
-            try inputGate.withLock {
-                guard getppid() > 1, !stopping.withLock({ $0 }) else { exit(0) }
-                guard frame.app == frontmostProcess(), frame.hardware == hardwareCounts(), !IsSecureEventInputEnabled() else {
-                    throw index == 0 ? Refused.staleFrame : Refused.interruptedInput
-                }
-                for event in events {
-                    event.setIntegerValueField(.eventSourceUserData, value: marker)
-                    event.post(tap: .cghidEventTap)
-                }
-            }
-        }
-        revision += 1
     }
 
     private func end(id: Int? = nil) {
         guard !closing else { return }
         closing = true
-        observation = nil
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        observedBounds = nil
         output.send(id.map { Reply(id: $0, ok: true) } ?? Reply(event: "closed"), exitAfter: true)
-    }
-}
-
-private let keyCodes: [String: CGKeyCode] = [
-    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
-    "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,
-    "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35,
-    "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, "enter": 36, "return": 36, "tab": 48, "space": 49,
-    "backspace": 51, "escape": 53, "home": 115, "page_up": 116, "delete": 117, "end": 119,
-    "page_down": 121, "left": 123, "right": 124, "down": 125, "up": 126,
-    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
-    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-]
-
-func keyboardShortcut(_ key: String) throws -> (CGKeyCode, CGEventFlags) {
-    let parts = key.lowercased().split(separator: "+", omittingEmptySubsequences: false)
-    guard parts.count <= 4, let name = parts.last, let code = keyCodes[String(name)] else { throw Refused.unsupportedInput }
-    var flags = CGEventFlags()
-    for modifier in parts.dropLast() {
-        let flag: CGEventFlags
-        switch modifier {
-        case "super": flag = .maskCommand
-        case "control", "ctrl": flag = .maskControl
-        case "alt": flag = .maskAlternate
-        case "shift": flag = .maskShift
-        default: throw Refused.unsupportedInput
-        }
-        guard !flags.contains(flag) else { throw Refused.invalidInput }
-        flags.insert(flag)
-    }
-    return (code, flags)
-}
-
-func desktopEvents(_ input: Input, source: CGEventSource, layout: DisplayLayout) throws -> [[CGEvent]] {
-    func key(_ code: CGKeyCode, _ flags: CGEventFlags = [], unicode: [UInt16] = []) throws -> [CGEvent] {
-        try [true, false].map { down in
-            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else {
-                throw Refused.unsupportedInput
-            }
-            event.flags = flags
-            if !unicode.isEmpty { event.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode) }
-            return event
-        }
-    }
-
-    func mouse(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton = .left, count: Int64 = 0) throws -> CGEvent {
-        guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
-            throw Refused.unsupportedInput
-        }
-        event.setIntegerValueField(.mouseEventClickState, value: count)
-        return event
-    }
-
-    switch input.kind {
-    case "key":
-        guard let name = input.key else { throw Refused.invalidInput }
-        let (code, flags) = try keyboardShortcut(name)
-        return [try key(code, flags)]
-    case "type":
-        guard let text = input.text, !text.isEmpty, text.utf8.count <= 1024 else { throw Refused.invalidInput }
-        var units: [UInt16] = []
-        var batches: [[CGEvent]] = []
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 9, 10:
-                if !units.isEmpty { batches.append(try key(0, unicode: units)); units.removeAll() }
-                batches.append(try key(scalar.value == 9 ? 48 : 36))
-            case 0..<32, 127:
-                throw Refused.invalidInput
-            default:
-                let next = Array(String(scalar).utf16)
-                if units.count + next.count > 20 { batches.append(try key(0, unicode: units)); units.removeAll() }
-                units += next
-            }
-        }
-        if !units.isEmpty { batches.append(try key(0, unicode: units)) }
-        return batches
-    default:
-        let point = try layout.point(x: input.x, y: input.y)
-        switch input.kind {
-        case "move":
-            return [[try mouse(.mouseMoved, point)]]
-        case "click":
-            return try [[mouse(.leftMouseDown, point, count: 1), mouse(.leftMouseUp, point, count: 1)]]
-        case "double_click":
-            return try [[mouse(.leftMouseDown, point, count: 1), mouse(.leftMouseUp, point, count: 1),
-                        mouse(.leftMouseDown, point, count: 2), mouse(.leftMouseUp, point, count: 2)]]
-        case "right_click":
-            return try [[mouse(.rightMouseDown, point, .right, count: 1), mouse(.rightMouseUp, point, .right, count: 1)]]
-        case "drag":
-            let end = try layout.point(x: input.toX, y: input.toY)
-            let delta = CGPoint(x: (end.x - point.x) / 8, y: (end.y - point.y) / 8)
-            let steps = try (1...8).map { step in
-                let position = CGPoint(x: point.x + delta.x * CGFloat(step), y: point.y + delta.y * CGFloat(step))
-                let event = try mouse(.leftMouseDragged, position)
-                event.setIntegerValueField(.mouseEventDeltaX, value: Int64(delta.x.rounded()))
-                event.setIntegerValueField(.mouseEventDeltaY, value: Int64(delta.y.rounded()))
-                return event
-            }
-            return try [[mouse(.leftMouseDown, point, count: 1)] + steps + [mouse(.leftMouseUp, end)]]
-        case "scroll":
-            guard let dx = input.dx, let dy = input.dy, (-1200...1200).contains(dx), (-1200...1200).contains(dy),
-                  dx != 0 || dy != 0,
-                  let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                      wheel1: Int32(-dy), wheel2: Int32(-dx), wheel3: 0) else { throw Refused.invalidInput }
-            event.location = point
-            return [[event]]
-        default:
-            throw Refused.unsupportedInput
-        }
     }
 }
 
@@ -523,61 +424,44 @@ struct DesktopHelper {
     static func main() throws {
         switch Array(CommandLine.arguments.dropFirst()) {
         case ["--self-test"]:
-            let layout = try DisplayLayout([
-                .init(id: 1, bounds: CGRect(x: 0, y: 0, width: 100, height: 100)),
-                .init(id: 2, bounds: CGRect(x: -100, y: -50, width: 100, height: 100)),
-            ])
-            let first = try layout.point(x: 0, y: 0)
-            let second = try layout.point(x: 100, y: 50)
-            precondition(first == CGPoint(x: -99.5, y: -49.5) && second == CGPoint(x: 0.5, y: 0.5))
+            let frame = CGRect(x: -100, y: 80, width: 200, height: 100)
+            let first = try point(frame, x: 0, y: 0, width: 100, height: 50)
+            precondition(first == CGPoint(x: -99, y: 81))
+            precondition(matchingBounds(frame, frame.offsetBy(dx: 1, dy: 1)))
+            precondition(!matchingBounds(frame, frame.offsetBy(dx: 3, dy: 0)))
+            precondition(!backgroundSafeRole(kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole))
             do {
-                _ = try layout.point(x: 100, y: 0)
-                preconditionFailure("display gap was accepted")
-            } catch Refused.invalidInput {}
-            let (code, flags) = try keyboardShortcut("Super+Shift+t")
-            precondition(code == 17 && flags == [.maskCommand, .maskShift])
-            do {
-                _ = try keyboardShortcut("Super+Super+t")
-                preconditionFailure("duplicate modifier accepted")
+                _ = try point(frame, x: 100, y: 0, width: 100, height: 50)
+                preconditionFailure("out-of-window click was accepted")
             } catch Refused.invalidInput {}
             let pipe = Pipe()
-            let frame = Data("{\"id\":1,\"op\":\"frame\"}\n".utf8)
-            try pipe.fileHandleForWriting.write(contentsOf: frame)
+            let data = Data("{\"id\":1,\"op\":\"frame\"}\n".utf8)
+            try pipe.fileHandleForWriting.write(contentsOf: data)
             let watchdog = DispatchWorkItem { exit(1) }
             DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: watchdog)
             var bytes = [UInt8](repeating: 0, count: 4096)
             let count = readPipe(pipe.fileHandleForReading.fileDescriptor, into: &bytes)
             watchdog.cancel()
-            precondition(count == frame.count && Data(bytes.prefix(count)) == frame)
-            print("PASS desktop coordinates, keyboard shortcuts and short requests on an open pipe")
+            precondition(count == data.count && Data(bytes.prefix(count)) == data)
+            print("PASS app window coordinates, protected text exclusion and short requests on an open pipe")
         case ["--preflight"]:
             print(permissionFailure()?.rawValue ?? "ready")
         case ["--request-permission", "screenRecording"]:
             if permissionFailure() == .screenRecording { _ = CGRequestScreenCaptureAccess() }
         case ["--request-permission", "accessibility"]:
             if permissionFailure() == .accessibility { _ = CGRequestPostEventAccess() }
-        case ["--request-permission", "inputMonitoring"]:
-            if permissionFailure() == .inputMonitoring { _ = CGRequestListenEventAccess() }
-        case ["--serve"]:
-            guard privateChannel(STDIN_FILENO), privateChannel(STDOUT_FILENO), getppid() > 1 else { exit(1) }
+        default:
+            let args = Array(CommandLine.arguments.dropFirst())
+            guard args.count == 2, args[0] == "--serve", args[1].utf8.count <= 160,
+                  privateChannel(STDIN_FILENO), privateChannel(STDOUT_FILENO), getppid() > 1 else { exit(1) }
             if let failure = permissionFailure() {
                 print("{\"event\":\"unavailable\",\"code\":\"\(failure.rawValue)\"}")
                 return
             }
-            // Finish a started down/up sequence before exiting. Stop never waits for the request pipe.
-            Darwin.signal(SIGTERM, SIG_IGN)
-            let stop = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-            stop.setEventHandler {
-                stopping.withLock { $0 = true }
-                inputGate.withLock { exit(0) }
-            }
-            stop.resume()
-            let driver = DesktopDriver()
+            let driver = BackgroundApp(bundleID: args[1])
             let app = NSApplication.shared
             app.delegate = driver
-            withExtendedLifetime((driver, stop)) { app.run() }
-        default:
-            exit(1)
+            withExtendedLifetime(driver) { app.run() }
         }
     }
 }

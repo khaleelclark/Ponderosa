@@ -181,7 +181,7 @@ try {
     installerChecks.push({
       id: "macos-computer-use-desktop",
       status: "pass",
-      detail: "Signed nested Desktop helper and deterministic coordinate, keyboard and transport checks passed without capturing or sending input",
+      detail: "Signed nested Desktop helper and deterministic window coordinate, protected field and transport checks passed without capturing or sending input",
     });
 
   }

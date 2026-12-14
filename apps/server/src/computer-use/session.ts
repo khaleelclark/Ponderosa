@@ -33,6 +33,7 @@ interface DesktopOwner {
 interface Session {
   id: string;
   app: ComputerUseApp;
+  target?: string;
   owner: DesktopOwner;
   started: Promise<ComputerUseDesktop>;
   desktop?: ComputerUseDesktop;
@@ -67,32 +68,27 @@ function lost(): ComputerUseError {
 }
 
 export function parseComputerInput(value: unknown, width: number, height: number, app?: ComputerUseApp): ComputerUseInput {
-  const obj = value as Partial<Record<"kind" | "x" | "y" | "toX" | "toY" | "dx" | "dy" | "key" | "text", unknown>> | null;
+  const obj = value as Partial<Record<"kind" | "x" | "y" | "key" | "text" | "path", unknown>> | null;
   function within(value: unknown, limit: number): value is number {
     return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < limit;
   }
   if (obj && within(obj.x, width) && within(obj.y, height)) {
     const { kind, x, y } = obj;
-    if (kind === "click" || kind === "move") return { kind, x, y };
-    if (app === "desktop") {
-      if (kind === "right_click" || kind === "double_click") return { kind, x, y };
-      if (kind === "drag" && within(obj.toX, width) && within(obj.toY, height)) {
-        return { kind, x, y, toX: obj.toX, toY: obj.toY };
-      }
-      if (kind === "scroll" && typeof obj.dx === "number" && typeof obj.dy === "number" &&
-          within(obj.dx + 1200, 2401) && within(obj.dy + 1200, 2401) && (obj.dx !== 0 || obj.dy !== 0)) {
-        return { kind, x, y, dx: obj.dx, dy: obj.dy };
-      }
-    }
+    if (kind === "click" || (kind === "move" && app !== "desktop")) return { kind, x, y };
   }
-  if (obj?.kind === "key" && typeof obj.key === "string" && /^(?:(?:Control|Ctrl|Alt|Shift|Super|control|ctrl|alt|shift|super)\+){0,3}[A-Za-z0-9_]{1,24}$/u.test(obj.key)) {
+  if (app === "desktop" && obj?.kind === "menu" && Array.isArray(obj.path) &&
+      obj.path.length >= 2 && obj.path.length <= 4 &&
+      obj.path.every(item => typeof item === "string" && item.length > 0 && item.length <= 100)) {
+    return { kind: "menu", path: obj.path };
+  }
+  if (app !== "desktop" && obj?.kind === "key" && typeof obj.key === "string" && /^(?:(?:Control|Ctrl|Alt|Shift|Super|control|ctrl|alt|shift|super)\+){0,3}[A-Za-z0-9_]{1,24}$/u.test(obj.key)) {
     return { kind: "key", key: obj.key };
   }
   if (obj?.kind === "type" && typeof obj.text === "string" && obj.text.length > 0 &&
       Buffer.byteLength(obj.text) <= 1024 && !/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(obj.text)) {
     return { kind: "type", text: obj.text };
   }
-  throw new ComputerUseError(400, "invalid_input", "Use a supported key, bounded text, or a position within the current screen.");
+  throw new ComputerUseError(400, "invalid_input", "Use a supported action within the current view.");
 }
 
 // A single private desktop seat per Engine. Cancellation invalidates observations
@@ -133,12 +129,12 @@ export class ComputerUseSessions {
     };
   }
 
-  async open(owner: DesktopOwner, app: ComputerUseApp, launch = this.launch): Promise<ComputerUseSession> {
+  async open(owner: DesktopOwner, app: ComputerUseApp, launch = this.launch, target?: string): Promise<ComputerUseSession> {
     if (this.stopped.has(owner.run)) throw new ComputerUseError(409, "desktop_stopped", "The operator stopped control for this Run.");
     if (!owner.authorized(app) || owner.signal.aborted) throw new ComputerUseError(403, "desktop_restricted", "Desktop access is restricted for this Run.");
     if (this.current) {
       const session = this.current;
-      if (session.owner.run !== owner.run || session.app !== app || session.closing) {
+      if (session.owner.run !== owner.run || session.app !== app || session.target !== target || session.closing) {
         throw new ComputerUseError(409, "desktop_busy", "The Engine desktop is already in use or closing.");
       }
       await session.started;
@@ -167,7 +163,7 @@ export class ComputerUseSessions {
       throw error;
     });
     const session: Session = {
-      id: sessionId, app, owner, started, controller, revision: 1, humanUntil: 0,
+      id: sessionId, app, target, owner, started, controller, revision: 1, humanUntil: 0,
       humanActions: 0, observedHumanActions: 0,
     };
     this.current = session;
@@ -237,7 +233,7 @@ export class ComputerUseSessions {
     }
     const revision = session.revision;
     // Capture is read-only and independent of input. Revalidate after it returns.
-    if ((session.operation && (!human || session.desktop!.mode === "foreground")) ||
+    if ((session.operation && (!human || session.app === "desktop" || session.desktop!.mode === "foreground")) ||
         (session.capture && session.capture.revision !== revision)) throw this.refresh();
     session.capture ??= {
       revision,
@@ -284,7 +280,7 @@ export class ComputerUseSessions {
       this.assertCurrent(session);
       const signal = AbortSignal.any([session.controller.signal, controller.signal]);
       signal.throwIfAborted();
-      if (human && session.desktop!.mode === "foreground") {
+      if (human && (session.app === "desktop" || session.desktop!.mode === "foreground")) {
         // A queued keyboard command needs a fresh native observation. It can
         // never reuse a view consumed by the preceding command.
         await session.capture?.done.catch(() => {});
@@ -296,8 +292,7 @@ export class ComputerUseSessions {
       await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();
-      if (input.kind === "drag") session.cursor = { x: input.toX, y: input.toY };
-      else if ("x" in input) session.cursor = { x: input.x, y: input.y };
+      if ("x" in input) session.cursor = { x: input.x, y: input.y };
     });
     const operation = { human, controller, done };
     session.operation = operation;
