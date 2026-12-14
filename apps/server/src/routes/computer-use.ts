@@ -53,7 +53,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown } }>("/api/computer-use/input", async (request, reply) => {
+  app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown } }>("/api/computer-use/input", { bodyLimit: 8 * 1024 }, async (request, reply) => {
     try {
       const session = sessions.byOperator(request.body?.sessionId);
       return await sessions.input(session, true, request.body?.input, request.body?.revision);
