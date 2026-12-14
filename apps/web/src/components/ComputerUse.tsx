@@ -61,6 +61,7 @@ export function ComputerUseSettings() {
         <Typography variant="body2">
           {permission.data.code === "screenRecording" ? "Grant Screen Recording to let Ponderosa see the desktop." :
             "Grant Accessibility so Ponderosa can interact with Mac app controls."}
+          {" If macOS does not show a prompt, open System Settings → Privacy & Security and enable the corresponding permission for Ponderosa."}
         </Typography>
         <Stack direction="row" spacing={1}>
           <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Request macOS Permission</Button>

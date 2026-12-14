@@ -449,7 +449,11 @@ struct DesktopHelper {
         case ["--request-permission", "screenRecording"]:
             if permissionFailure() == .screenRecording { _ = CGRequestScreenCaptureAccess() }
         case ["--request-permission", "accessibility"]:
-            if permissionFailure() == .accessibility { _ = CGRequestPostEventAccess() }
+            if permissionFailure() == .accessibility {
+                // Use the documented key without importing the legacy mutable C global.
+                let key = "AXTrustedCheckOptionPrompt"
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
         default:
             let args = Array(CommandLine.arguments.dropFirst())
             guard args.count == 2, args[0] == "--serve", args[1].utf8.count <= 160,
