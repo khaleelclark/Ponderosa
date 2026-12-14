@@ -70,6 +70,7 @@ export class PocketPlayer {
   }
 
   async play(source: PocketSource, rate: number, onStart: () => void, onGesture: () => void): Promise<void> {
+    if (typeof AudioContext !== "function") throw new Error("Pocket audio is unavailable in this browser.");
     this.audio = context;
     const audio = this.audio;
     const signal = this.abort.signal;

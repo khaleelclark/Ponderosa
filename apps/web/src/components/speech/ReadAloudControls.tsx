@@ -53,7 +53,7 @@ export function ReadAloudControls({ text, source }: {
     {running && <Tooltip title="Stop Read Aloud"><IconButton size="small" aria-label="Stop Read Aloud" onClick={event => { event.stopPropagation(); stopSpeech(ownerId); }}><StopIcon fontSize="inherit" /></IconButton></Tooltip>}
     <Box component="span" aria-live="polite" role="status" sx={visuallyHiddenSpeechStatusSx}>{error ?? (status === "speaking" ? "Reading message aloud" : status === "loading" ? "Preparing speech" : status === "paused" ? "Read aloud paused" : status === "stopped" ? "Read aloud stopped" : "")}</Box>
     {error && <Box component="span">
-      <Button size="small" onClick={() => start(false, completed)}>{completed ? `Retry from phrase ${completed + 1}` : "Retry read aloud"}</Button>
+      <Button size="small" onClick={() => start(false, completed)}>{completed ? `Retry from phrase ${completed + 1}` : "Retry from start"}</Button>
       {pocket && !deviceUnavailable && <Button size="small" onClick={() => start(true)}>Use device voice from start</Button>}
     </Box>}
   </Box>;
