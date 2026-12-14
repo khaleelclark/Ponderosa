@@ -123,6 +123,11 @@ def receive(listener):
 
 
 def main():
+    broker_pid_ns = os.environ.pop("PONDEROSA_BROKER_PID_NS", "")
+    if (not re.fullmatch(r"pid:\[[0-9]+\]", broker_pid_ns) or
+        os.readlink("/proc/self/ns/pid") == broker_pid_ns or
+        os.readlink("/proc/self") != str(os.getpid())):
+        raise RuntimeError("Browser requires a private PID namespace and procfs")
     if os.getuid() == 0 or len(Path("/proc/net/route").read_text().splitlines()) != 1:
         raise RuntimeError("Browser requires a private network and ordinary UID")
     os.environ.update({"DISPLAY": ":1", "XAUTHORITY": "/tmp/authority", "PATH": "/usr/bin:/bin"})

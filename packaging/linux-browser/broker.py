@@ -83,6 +83,18 @@ def configuration():
     return config
 
 
+def manager_supports_private_pids():
+    try:
+        version = subprocess.check_output(
+            ["/usr/bin/systemctl", "show", "--property=Version", "--value"],
+            timeout=5, text=True, env={},
+        ).strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+    release = re.match(r"([0-9]{1,5})(?:[.~-]|$)", version)
+    return release is not None and int(release[1]) >= 257
+
+
 def stop_seat():
     group = Path("/sys/fs/cgroup/system.slice") / SEAT / "cgroup.events"
     def inactive():
@@ -163,6 +175,7 @@ def run_seat(stream, profile, config, account):
                        f"{PACKAGE / 'worker.py'}:/worker.py {relay_socket}:/https.sock",
                 "-p", f"BindPaths={directory}:/profile",
                 "--setenv=HOME=/profile", "--setenv=LANG=C.UTF-8",
+                f"--setenv=PONDEROSA_BROKER_PID_NS={os.readlink('/proc/self/ns/pid')}",
             ]
             if BROKER:
                 args += ["-p", "BindsTo=" + BROKER, "-p", "After=" + BROKER]
@@ -230,6 +243,9 @@ def serve(listener):
                     if request["op"] == "idle":
                         stop_seat()
                         send(stream, {"closed": True})
+                        continue
+                    if not manager_supports_private_pids():
+                        send(stream, {"error": "private_pids_unavailable"})
                         continue
                     connection.settimeout(300)
                     run_seat(stream, request["profileId"], config, account)

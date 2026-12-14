@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import { stageLinuxBrowser } from "../../packaging/linux-browser/stage.mjs";
@@ -34,6 +35,11 @@ test("Debian Browser stages a fixed broker, desktop worker, pinned relay and san
     "import ast, pathlib, sys; [ast.parse(pathlib.Path(filename).read_bytes()) for filename in sys.argv[1:]]",
     path.join(broker, "broker.py"), path.join(broker, "worker.py")], { encoding: "utf8" });
   assert.equal(parser.status, 0, parser.stderr);
+
+  const isolation = spawnSync("/usr/bin/python3", ["-I",
+    fileURLToPath(new URL("./linux-browser-private-pids.py", import.meta.url)), broker],
+  { encoding: "utf8", timeout: 20_000 });
+  assert.equal(isolation.status, 0, isolation.stderr);
 
   await assert.rejects(startLinuxBrokeredBrowser({ profileId: "../host", signal: new AbortController().signal }),
     /provisioned profile ID/);

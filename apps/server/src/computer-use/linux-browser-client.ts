@@ -2,7 +2,7 @@ import { accessSync, constants, lstatSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import type { ComputerUseInput } from "@ponderosa/core";
 import { validateBrowserUrl } from "../browser-security.js";
-import type { ComputerUseDesktop } from "./session.js";
+import { ComputerUseError, type ComputerUseDesktop } from "./session.js";
 
 const endpoint = "/run/ponderosa-linux-browser/broker.sock";
 const profilePattern = /^[a-z0-9]{32,64}$/u;
@@ -109,6 +109,10 @@ export async function startLinuxBrokeredBrowser(options: {
   let admitted: Record<string, unknown> | undefined;
   try {
     admitted = await exchange(socket, { op: "open", profileId }, 30_000);
+    if (admitted.error === "private_pids_unavailable") {
+      throw new ComputerUseError(503, "private_pids_unavailable",
+        "Linux Browser requires a running systemd 257 or later with private PID namespaces. Use the offline Editor on Ubuntu 24.04.");
+    }
     if (admitted.ready !== true) throw new Error("The Linux Browser broker denied this profile.");
     if (initialUrl) {
       const navigation = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);

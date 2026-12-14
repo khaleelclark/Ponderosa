@@ -1,6 +1,8 @@
 # Linux Computer Use Browser provisioning
 
-The Debian package stages a fixed system broker, socket unit, sandbox root, relay and dedicated service account. The offline Editor remains available through its existing path. Browser is an administrator opt-in and needs a host with systemd private PID and network namespaces, Xvfb and stock Google Chrome at `/opt/google/chrome/chrome`. Ubuntu's unprivileged Bubblewrap and systemd user manager could not establish the required Chromium sandbox on the tested Pine host.
+The Debian package stages a fixed system broker, socket unit, sandbox root, relay and dedicated service account. The offline Editor remains available through its existing path. Browser is an administrator opt-in and needs systemd 257 or later with private PID and network namespaces, Xvfb and stock Google Chrome at `/opt/google/chrome/chrome`. Ubuntu's unprivileged Bubblewrap and systemd user manager could not establish the required Chromium sandbox on the tested Pine host.
+
+Ubuntu 24.04 (Noble) ships systemd 255. Browser refuses an open request there before allocating a seat or touching a profile. Use the offline Editor on Noble or run Browser on a supported systemd host. The broker checks the running system manager because upgrading the installed binaries alone can leave an older manager running. The worker also checks that its PID namespace differs from the broker's and that procfs exposes its local PID before starting the display or Chromium.
 
 The administrator provisions these inputs.
 
