@@ -25,10 +25,9 @@ preserved and reported rather than overwritten.
 
 AppImage uses host tools for Computer Use. On Ubuntu or Debian, install
 `bubblewrap`, `xvfb`, `x11-xserver-utils`, `xdotool`, `python3` and
-`python3-tk` separately. The Browser app additionally needs a native Chrome or
-Chromium package with its own sandbox enabled. The AppImage AppArmor profile
-applies to Engine's Electron renderer. The host must also permit Bubblewrap to
-create the private desktop's namespaces.
+`python3-tk` separately. Computer Use supports the offline Editor. The AppImage
+AppArmor profile applies to Engine's Electron renderer. The host must also
+permit Bubblewrap to create the private desktop's namespaces.
 
 Removing an AppImage file preserves saved data. The small system profile can
 remain for a later version. To remove that integration too, an administrator can

@@ -76,13 +76,10 @@ See the check results for the exact packages and machines exercised.
 
 The Debian package declares the host tools for the private desktop as APT
 dependencies. Run Engine as your normal user on a host that permits Bubblewrap
-to create private user, mount and network namespaces. The Editor uses the
-system Python and Tk. The Browser also needs a supported native Chrome or
-Chromium package with its own sandbox enabled. A default browser that can open
-the Engine web app may still be unsuitable for the private desktop.
-
-Computer Use remains unavailable if the required isolation cannot start.
-macOS and Windows do not yet support the private Computer Use desktop.
+to create private user, mount and network namespaces. Computer Use on Linux
+supports the offline Editor, which uses system Python and Tk. It remains
+unavailable if the required isolation cannot start. The Computer Use Browser
+and the macOS and Windows private desktops are unavailable.
 
 ## Open Ponderosa
 
