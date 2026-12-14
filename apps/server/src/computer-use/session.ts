@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import path from "node:path";
-import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentEvent, ComputerUseApp, ComputerUseInput, ComputerUseSession } from "@ponderosa/core";
 
@@ -15,16 +13,13 @@ export interface ComputerUseDesktop {
 
 export interface DesktopLaunch {
   app: ComputerUseApp;
-  profileDir: string;
   signal: AbortSignal;
 }
 
 interface DesktopOwner {
   // The Run object is never used as serialized authority.
   run: { runId: string };
-  agentId: string;
   agentName: string;
-  conversationId: string;
   signal: AbortSignal;
   authorized(app: ComputerUseApp): boolean;
   report?(phase: Extract<AgentEvent, { type: "computer_use_control" }>["phase"], app: ComputerUseApp): void;
@@ -87,7 +82,6 @@ export class ComputerUseSessions {
   private readonly stopped = new WeakSet<object>();
 
   constructor(
-    private readonly dataDir: string,
     private readonly launch: (options: DesktopLaunch) => Promise<ComputerUseDesktop>,
     private readonly reportCleanupFailure: () => void,
   ) {}
@@ -132,12 +126,9 @@ export class ComputerUseSessions {
       return this.dto(session);
     }
     const controller = new AbortController();
-    const profileKey = createHash("sha256").update(JSON.stringify([owner.conversationId, owner.agentId])).digest("hex");
-    const profileDir = path.join(this.dataDir, "computer-use", "profiles", profileKey);
-    const started = Promise.resolve().then(async () => {
-      if (app === "browser") await mkdir(path.dirname(profileDir), { recursive: true, mode: 0o700 });
-      return this.launch({ app, profileDir, signal: controller.signal });
-    }).catch((error: unknown) => {
+    const started = Promise.resolve().then(
+      () => this.launch({ app, signal: controller.signal }),
+    ).catch((error: unknown) => {
       if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {
         session.retryStartupCleanup = error.retryCleanup as () => Promise<void>;
         session.cleanupFailed = true;

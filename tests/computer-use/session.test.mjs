@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { ComputerUseSessions, parseComputerInput } from "../../apps/server/dist/computer-use/session.js";
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const click = { kind: "click", x: 5, y: 8 };
 
-function fixture(t) {
-  const dir = mkdtempSync(path.join(tmpdir(), "ponderosa-desktop-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+function fixture() {
   const actions = [];
   const launched = [];
   const failures = [];
@@ -20,44 +15,41 @@ function fixture(t) {
     input: async (action, signal) => { signal.throwIfAborted(); actions.push(action); },
     close: async () => {},
   };
-  const sessions = new ComputerUseSessions(dir, async opts => {
+  const sessions = new ComputerUseSessions(async opts => {
     launched.push(opts);
     return desktop;
   }, () => failures.push("cleanup"));
-  const owner = (runId, agentId = "agent", conversationId = "chat") => {
+  const owner = runId => {
     const controller = new AbortController();
     return {
-      run: { runId }, agentId, agentName: "Fixture",
-      conversationId, controller, signal: controller.signal, authorized: () => true,
+      run: { runId }, agentName: "Fixture",
+      controller, signal: controller.signal, authorized: () => true,
     };
   };
   return { sessions, desktop, actions, launched, failures, owner };
 }
 
-test("the same Run owns the seat, a profile stays within its Chat and Agent, and Stop fences the Run", async t => {
-  const { sessions, owner, launched } = fixture(t);
+test("the same Run owns the seat and Stop fences the Run", async () => {
+  const { sessions, owner, launched } = fixture();
   const a = owner("run-a");
   const b = owner("run-b");
-  const desktop = await sessions.open(a, "browser");
-  assert.equal((await sessions.open(a, "browser")).id, desktop.id);
+  const desktop = await sessions.open(a, "editor");
+  assert.equal((await sessions.open(a, "editor")).id, desktop.id);
   assert.equal(launched.length, 1);
   assert.throws(() => sessions.byAgent(b.run), { code: "desktop_lost" });
-  await assert.rejects(sessions.open(b, "browser"), { code: "desktop_busy" });
+  await assert.rejects(sessions.open(b, "editor"), { code: "desktop_busy" });
   await sessions.stop(sessions.byOperator(desktop.id));
-  await assert.rejects(sessions.open(a, "browser"), { code: "desktop_stopped" });
+  await assert.rejects(sessions.open(a, "editor"), { code: "desktop_stopped" });
   assert.throws(() => sessions.byOperator(desktop.id), { code: "desktop_lost" });
-  await sessions.open(b, "browser");
-  assert.equal(launched[1].profileDir, launched[0].profileDir);
+  await sessions.open(b, "editor");
   await sessions.closeForRun("run-a");
   assert.ok(sessions.status());
   await sessions.closeForRun("run-b");
-  await sessions.open(owner("run-c", "agent", "other-chat"), "browser");
-  assert.notEqual(launched[2].profileDir, launched[1].profileDir);
   await sessions.shutdown();
 });
 
-test("human input preempts an outstanding Agent operation and discards the old observation", async t => {
-  const { sessions, owner, desktop, actions } = fixture(t);
+test("human input preempts an outstanding Agent operation and discards the old observation", async () => {
+  const { sessions, owner, desktop, actions } = fixture();
   const a = owner("run");
   await sessions.open(a, "editor");
   const session = sessions.byAgent(a.run);
@@ -88,8 +80,8 @@ test("human input preempts an outstanding Agent operation and discards the old o
   await sessions.shutdown();
 });
 
-test("revocation fences a late screenshot and cleanup failure retains the desktop seat", async t => {
-  const { sessions, owner, desktop, failures } = fixture(t);
+test("revocation fences a late screenshot and cleanup failure retains the desktop seat", async () => {
+  const { sessions, owner, desktop, failures } = fixture();
   const a = owner("run");
   let grant = true;
   a.authorized = () => grant;
@@ -120,17 +112,15 @@ test("input validation refuses out-of-bounds coordinates and unexpected key or t
   }
 });
 
-test("a failed partial launch holds the seat until the driver confirms cleanup", async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), "ponderosa-desktop-cleanup-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+test("a failed partial launch holds the seat until the driver confirms cleanup", async () => {
   let canClean = false;
-  const sessions = new ComputerUseSessions(dir, async () => {
+  const sessions = new ComputerUseSessions(async () => {
     throw Object.assign(new Error("fixture partial launch"), { retryCleanup: async () => {
       if (!canClean) throw new Error("fixture display remains");
     } });
   }, () => {});
   const owner = {
-    run: {runId:"partial"}, agentId:"agent", agentName:"Fixture", conversationId:"chat",
+    run: {runId:"partial"}, agentName:"Fixture",
     signal: new AbortController().signal, authorized: () => true,
   };
   await assert.rejects(sessions.open(owner, "editor"), {code:"desktop_unavailable"});

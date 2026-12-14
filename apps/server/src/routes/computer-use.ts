@@ -96,10 +96,11 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
       try {
         const { operation, app: target, input, revision } = request.body ?? {};
         if (operation === "open") {
-          if (target !== "editor" && target !== "browser") return reply.code(400).send({ error: "Choose editor or browser." });
+          if (target === "browser") return reply.code(503).send({ code: "app_unavailable", error: "The desktop browser is unavailable. Use the existing Browser panel or tools." });
+          if (target !== "editor") return reply.code(400).send({ error: "Choose editor." });
           if (!context.available()) return reply.code(503).send({ error: "Computer Use is unavailable on this Engine." });
           return await sessions.open({
-            run, agentId: agent.id, agentName: agent.title, conversationId: agent.conversationId,
+            run, agentName: agent.title,
             signal: run.controller.signal, authorized,
             report: (phase, app) => context.report(agent.id, run, {
               type: "computer_use_control", executionId: run.executionId, phase, app,

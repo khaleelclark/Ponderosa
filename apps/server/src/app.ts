@@ -576,7 +576,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
-  const desktopSessions = new ComputerUseSessions(opts.dataDir, startLinuxComputerUse,
+  const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
   const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") && linuxComputerUseAvailable();
   const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
