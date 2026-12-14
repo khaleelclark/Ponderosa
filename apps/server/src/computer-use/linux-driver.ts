@@ -1,37 +1,28 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { processGroupAlive, terminateProcessGroup } from "@ponderosa/engines";
 import { CdpConnection, findBrowserExecutable, spawnHostedDisplay } from "../chrome-cdp-driver.js";
 
-export type LinuxComputerApp = "browser" | "notes";
-export type LinuxComputerMouseButton = "left" | "middle" | "right";
-
-export interface LinuxComputerDriver {
+interface Desktop {
   readonly width: number;
   readonly height: number;
-  isAlive(): boolean;
-  openApp(app: LinuxComputerApp): Promise<void>;
-  screenshot(): Promise<Buffer>;
-  pointer(x: number, y: number): Promise<void>;
-  click(x: number, y: number, button?: LinuxComputerMouseButton): Promise<void>;
-  type(text: string): Promise<void>;
-  key(key: string): Promise<void>;
+  readonly lost: AbortSignal;
+  frame(signal?: AbortSignal): Promise<Buffer>;
+  input(input: unknown, signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
 const width = 1280;
 const height = 800;
 const run = promisify(execFile);
-const buttons = new Map<LinuxComputerMouseButton, string>([["left", "1"], ["middle", "2"], ["right", "3"]]);
 const namedKeys = /^(?:[A-Za-z0-9]|Return|Enter|Escape|Tab|space|BackSpace|Delete|Insert|Home|End|Page_Up|Page_Down|Left|Right|Up|Down|F(?:[1-9]|1[0-2]))$/u;
 const modifiers = new Set(["ctrl", "alt", "shift", "super"]);
 
@@ -100,38 +91,58 @@ function framebufferPng(frame: Buffer): Buffer {
   ]);
 }
 
-function mouseCoordinates(x: number, y: number): string[] {
-  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) {
+function mouseCoordinates(x: unknown, y: unknown): string[] {
+  if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) {
     throw new Error("Pointer coordinates are outside the private desktop.");
   }
   return ["mousemove", String(x), String(y)];
 }
 
-function keyChord(key: string): string {
+function keyChord(key: unknown): string {
   if (typeof key !== "string" || key.length > 64) throw new Error("Unsupported private desktop key.");
   const parts = key.split("+");
   const target = parts.pop()!;
-  if (!namedKeys.test(target) || new Set(parts).size !== parts.length || parts.some(part => !modifiers.has(part))) {
+  const chord = parts.map(part => part.toLowerCase().replace(/^control$/u, "ctrl"));
+  if (!namedKeys.test(target) || new Set(chord).size !== chord.length || chord.some(part => !modifiers.has(part))) {
     throw new Error("Unsupported private desktop key.");
   }
-  return [...parts, target === "Enter" ? "Return" : target].join("+");
+  return [...chord, target === "Enter" ? "Return" : target].join("+");
 }
 
-/** The caller owns the state root and exact profile lease. The launch signal
- * bounds startup, then session teardown must explicitly await close(). */
-export async function createLinuxComputerDriver(options: {
-  stateDir: string;
-  browserProfileDir?: string;
+
+const editor = `import tkinter as tk
+window = tk.Tk(className="PonderosaEditor")
+window.title("Ponderosa Editor")
+window.geometry("${width}x${height}+0+0")
+text = tk.Text(window, wrap="word", font=("Sans", 16), undo=True)
+text.pack(fill="both", expand=True)
+text.focus_set()
+window.mainloop()
+`;
+
+export function linuxComputerUseAvailable(): boolean {
+  return process.platform === "linux" && process.getuid?.() !== 0 &&
+    ["/usr/bin/bwrap", "/usr/bin/Xvfb", "/usr/bin/xset", "/usr/bin/xdotool", "/usr/bin/python3"].every(existsSync);
+}
+
+/** The caller owns the exact profile lease. Launch aborts never fall back to a
+ * host GUI, relaxed Chromium sandbox, or shared network namespace. */
+export async function startLinuxComputerUse(options: {
+  app: string;
+  profileDir?: string;
+  stateDir?: string;
   signal?: AbortSignal;
-}): Promise<LinuxComputerDriver> {
-  if (process.platform !== "linux" || process.getuid?.() === 0) throw new Error("Computer use requires a non-root Linux Engine.");
+}): Promise<Desktop> {
+  if (!linuxComputerUseAvailable()) throw new Error("Private Linux desktop dependencies are unavailable.");
+  if (options.app !== "editor" && options.app !== "browser") throw new Error("Unsupported private desktop application.");
   options.signal?.throwIfAborted();
-  await assertPrivateDirectory(options.stateDir);
-  const root = await mkdtemp(path.join(path.resolve(options.stateDir), "computer-"));
+  if (options.stateDir) await assertPrivateDirectory(options.stateDir);
+  const root = await mkdtemp(path.join(path.resolve(options.stateDir ?? tmpdir()), "ponderosa-computer-"));
   const authority = path.join(root, "Xauthority");
-  const processes = new Map<ChildProcess, CdpConnection>();
-  const applications = new Map<LinuxComputerApp, ChildProcess>();
+  const lost = new AbortController();
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
+  let application: ChildProcess | undefined;
+  let browser: CdpConnection | undefined;
   let closed = false;
   let draining: Promise<void> | undefined;
   let queue = Promise.resolve();
@@ -141,18 +152,15 @@ export async function createLinuxComputerDriver(options: {
     if (draining) return draining;
     draining = (async () => {
       await queue;
-      const results = await Promise.allSettled([...processes].map(async ([child, connection]) => {
-        if (processGroupAlive(child)) {
-          void connection.send("Browser.close").catch(() => undefined);
-          // Let Chrome flush its profile and remove its singleton lock.
+      if (application) {
+        if (browser && processGroupAlive(application)) {
+          void browser.send("Browser.close").catch(() => undefined);
           const deadline = Date.now() + 2000;
-          while (processGroupAlive(child) && Date.now() < deadline) await delay(25);
+          while (processGroupAlive(application) && Date.now() < deadline) await delay(25);
         }
-        await terminateProcessGroup(child, { label: "private computer application", termGraceMs: 2000, killConfirmationMs: 3000 });
-        processes.delete(child);
-      }));
-      const failures = results.filter(result => result.status === "rejected");
-      if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Private computer application teardown failed.");
+        await terminateProcessGroup(application, { label: "private computer application", termGraceMs: 2000, killConfirmationMs: 3000 });
+        application = undefined;
+      }
       if (display) {
         await terminateProcessGroup(display.child, { label: "private computer display", termGraceMs: 2000, killConfirmationMs: 3000 });
         await rm(display.reservationPath, { force: true });
@@ -164,90 +172,130 @@ export async function createLinuxComputerDriver(options: {
   };
 
   try {
-    const profile = options.browserProfileDir ? path.resolve(options.browserProfileDir) : path.join(root, "browser");
-    const home = path.join(root, "home"), runtime = path.join(root, "runtime");
-    for (const directory of [home, runtime, path.join(root, "notes")]) await mkdir(directory, { mode: 0o700 });
-    await mkdir(profile, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
-    await assertPrivateDirectory(profile);
-    const notes = path.join(root, "notes.html");
-    await writeFile(notes, '<!doctype html><meta charset="utf-8"><title>Notes</title><textarea aria-label="Notes" autofocus style="box-sizing:border-box;width:100%;height:95vh;font:20px sans-serif"></textarea>', { mode: 0o600 });
+    const uid = process.getuid!(), gid = process.getgid!();
+    const passwd = path.join(root, "passwd"), group = path.join(root, "group");
+    await writeFile(passwd, `desktop:x:${uid}:${gid}:Private desktop:/home/desktop:/bin/false\n`, { mode: 0o600 });
+    await writeFile(group, `desktop:x:${gid}:\n`, { mode: 0o600 });
+
+    const chrome = options.app === "browser";
+    const sandbox = [
+      "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+      "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home/desktop", "--tmpfs", "/run",
+      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+      "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+      "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--ro-bind-try", "/usr/libexec", "/usr/libexec",
+      "--ro-bind-try", "/usr/share/fonts", "/usr/share/fonts",
+      "--ro-bind-try", "/usr/share/tcltk", "/usr/share/tcltk",
+      "--ro-bind-try", "/usr/share/X11", "/usr/share/X11",
+      "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+      "--ro-bind", passwd, "/etc/passwd", "--ro-bind", group, "/etc/group",
+      "--setenv", "HOME", "/home/desktop", "--setenv", "LANG", "C.UTF-8",
+      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "NO_AT_BRIDGE", "1",
+      "--setenv", "XAUTHORITY", "/run/computer.Xauthority", "--setenv", "XAUTHLOCALHOSTNAME", hostname(),
+      "--chdir", "/home/desktop",
+    ];
+    let command: string[];
+    if (chrome) {
+      const executable = findBrowserExecutable("");
+      if (!executable) throw new Error("Chrome or Chromium is required for the private Browser app.");
+      const browserBinary = await realpath(executable);
+      if (browserBinary.startsWith("/opt/google/chrome/")) {
+        sandbox.push("--ro-bind", "/opt/google/chrome", "/opt/google/chrome");
+      } else if (!browserBinary.startsWith("/usr/bin/") && !browserBinary.startsWith("/usr/lib/")) {
+        throw new Error("The browser binary is outside the supported system locations.");
+      }
+      const profile = options.profileDir ? path.resolve(options.profileDir) : path.join(root, "browser");
+      await mkdir(profile, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+      await assertPrivateDirectory(profile);
+      try {
+        await lstat(path.join(profile, "SingletonLock"));
+        throw new Error("The authorized browser profile is already in use or needs recovery.");
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+      }
+      sandbox.push("--bind", profile, "/profile");
+      command = [browserBinary, "--user-data-dir=/profile", "--ozone-platform=x11", "--remote-debugging-pipe",
+        "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
+        "--disable-dev-shm-usage", "--class=ponderosa-computer-browser", `--window-size=${width},${height}`,
+        "--window-position=0,0", "about:blank"];
+    } else {
+      const script = path.join(root, "editor.py");
+      await writeFile(script, editor, { mode: 0o600 });
+      sandbox.push("--ro-bind", script, "/run/editor.py");
+      command = ["/usr/bin/python3", "-I", "/run/editor.py"];
+    }
+
     display = await spawnHostedDisplay("/usr/bin/Xvfb", undefined, { width, height }, options.signal, (binary, args, spawnOptions) => {
       writeFileSync(authority, xAuthority(args[0]!), { mode: 0o600 });
       return spawn(binary, [...args, "-auth", authority, "-fbdir", root], spawnOptions);
     });
-    const env = { DISPLAY: display.display, XAUTHORITY: authority, HOME: home, XDG_RUNTIME_DIR: runtime,
-      LANG: "C.UTF-8", PATH: "/usr/bin:/bin", NO_AT_BRIDGE: "1" };
-    const xdo = (args: string[]) => run("/usr/bin/xdotool", args, { env, timeout: 3000, maxBuffer: 8192 });
-    await run("/usr/bin/xset", ["q"], { env, timeout: 3000, maxBuffer: 8192 });
+    const socket = "/tmp/.X11-unix/X" + display.display.slice(1);
+    sandbox.push("--ro-bind", socket, socket, "--ro-bind", authority, "/run/computer.Xauthority",
+      "--setenv", "DISPLAY", display.display);
+    const hostEnv = { DISPLAY: display.display, XAUTHORITY: authority, HOME: root, LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+    const xdo = (args: string[]) => run("/usr/bin/xdotool", args, { env: hostEnv, timeout: 3000, maxBuffer: 8192 });
+    await run("/usr/bin/xset", ["q"], { env: hostEnv, timeout: 3000, maxBuffer: 8192 });
     options.signal?.throwIfAborted();
 
-    const isAlive = () => !closed && display !== undefined && processGroupAlive(display.child);
-    function serialized<T>(work: () => T | Promise<T>): Promise<T> {
+    const observeLoss = () => { if (!closed) lost.abort(Error("Private desktop process exited.")); };
+    display.child.once("exit", observeLoss);
+    application = spawn("/usr/bin/bwrap", [...sandbox, "--", ...command], {
+      cwd: root, env: {}, detached: true, stdio: ["ignore", "ignore", "pipe", ...(chrome ? ["pipe", "pipe"] as const : [])],
+    });
+    application.once("error", observeLoss);
+    application.once("exit", observeLoss);
+    let stderr = "";
+    application.stderr?.on("data", chunk => { if (stderr.length < 4096) stderr += String(chunk).slice(0, 4096 - stderr.length); });
+    if (chrome) browser = new CdpConnection(application.stdio[3] as Writable, application.stdio[4] as Readable);
+    const deadline = Date.now() + 8000;
+    let windowId: string | undefined;
+    while (!lost.signal.aborted && Date.now() < deadline) {
+      options.signal?.throwIfAborted();
+      const selector = chrome ? ["--class", "^ponderosa-computer-browser$"] : ["--name", "^Ponderosa Editor$"];
+      const found = await xdo(["search", "--onlyvisible", ...selector]).catch(() => undefined);
+      windowId = found?.stdout.trim().split("\n").at(-1);
+      if (windowId && /^\d+$/u.test(windowId)) break;
+      await delay(40);
+    }
+    if (!windowId || lost.signal.aborted) {
+      if (chrome && /sandbox|namespace/i.test(stderr)) throw new Error("Chromium's normal sandbox could not start in the private desktop.");
+      throw new Error("The application could not start in the private desktop sandbox.");
+    }
+    await xdo(["windowfocus", windowId]);
+    options.signal?.throwIfAborted();
+    lost.signal.throwIfAborted();
+
+    function serialized<T>(work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
       const task = queue.then(() => {
-        if (!isAlive()) throw new Error("Private computer desktop is closed.");
+        signal?.throwIfAborted();
+        if (closed || lost.signal.aborted) throw new Error("Private computer desktop is closed.");
         return work();
       });
       queue = task.then(() => {}, () => {});
       return task;
     }
 
-    async function openApp(app: LinuxComputerApp): Promise<void> {
-      if (app !== "browser" && app !== "notes") throw new Error("Unsupported private desktop application.");
-      let child = applications.get(app);
-      if (!child || !processGroupAlive(child)) {
-        const appProfile = app === "browser" ? profile : path.join(root, "notes");
-        // Chrome forwards launches into a running profile. Never let a private
-        // launch reuse an already-running desktop outside this driver.
-        try {
-          await lstat(path.join(appProfile, "SingletonLock"));
-          throw new Error("The authorized browser profile is already in use or needs recovery.");
-        } catch (error) {
-          if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
-        }
-        if (closed) throw new Error("Private computer desktop is closed.");
-        const url = app === "browser" ? "about:blank" : `--app=${pathToFileURL(notes).href}`;
-        const executable = findBrowserExecutable("");
-        if (!executable) throw new Error("Chrome or Chromium is required for private desktop applications.");
-        child = spawn(executable, [
-          `--user-data-dir=${appProfile}`, "--ozone-platform=x11", "--remote-debugging-pipe",
-          "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
-          `--window-size=${width},${height}`, "--window-position=0,0", url,
-        ], { cwd: root, env, detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-        child.on("error", () => {});
-        const connection = new CdpConnection(child.stdio[3] as Writable, child.stdio[4] as Readable);
-        processes.set(child, connection);
-        applications.set(app, child);
-      }
-      const deadline = Date.now() + 8000;
-      while (!closed && processGroupAlive(child) && Date.now() < deadline) {
-        const found = await xdo(["search", "--onlyvisible", "--pid", String(child.pid)]).catch(() => undefined);
-        const windowId = found?.stdout.trim().split("\n").at(-1);
-        if (windowId && /^\d+$/u.test(windowId)) {
-          await xdo(["windowraise", windowId, "windowfocus", windowId]);
-          return;
-        }
-        await delay(40);
-      }
-      throw new Error("Private desktop application did not open.");
-    }
-
     return {
-      width, height, isAlive, close,
-      openApp: app => serialized(() => openApp(app)),
-      screenshot: () => serialized(async () => framebufferPng(await readFile(path.join(root, "Xvfb_screen0")))),
-      pointer: (x, y) => serialized(async () => { await xdo(mouseCoordinates(x, y)); }),
-      click: (x, y, button = "left") => serialized(async () => {
-        const code = buttons.get(button);
-        if (!code) throw new Error("Unsupported private desktop mouse button.");
-        await xdo([...mouseCoordinates(x, y), "click", code]);
-      }),
-      type: text => serialized(async () => {
-        if (typeof text !== "string" || !text.length || [...text].length > 1000 || /[\u0000-\u001f\u007f]/u.test(text)) {
-          throw new Error("Private desktop text must be one line of at most 1000 characters.");
+      width, height, close, lost: lost.signal,
+      frame: (signal?: AbortSignal) => serialized(async () => framebufferPng(await readFile(path.join(root, "Xvfb_screen0"), { signal })), signal),
+      input: (value: unknown, signal?: AbortSignal) => serialized(async () => {
+        if (!value || typeof value !== "object") throw new Error("Unsupported private desktop input.");
+        const input = value as Record<string, unknown>;
+        switch (input.kind) {
+          case "click": await xdo([...mouseCoordinates(input.x, input.y), "click", "1"]); break;
+          case "move": await xdo(mouseCoordinates(input.x, input.y)); break;
+          case "key": await xdo(["key", "--clearmodifiers", keyChord(input.key)]); break;
+          case "type": {
+            const text = input.text;
+            if (typeof text !== "string" || !text.length || Buffer.byteLength(text) > 1024 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(text)) {
+              throw new Error("Private desktop text must be at most 1024 bytes without control characters.");
+            }
+            await xdo(["type", "--clearmodifiers", "--delay", "0", "--", text]);
+            break;
+          }
+          default: throw new Error("Unsupported private desktop input.");
         }
-        await xdo(["type", "--clearmodifiers", "--delay", "0", "--", text]);
-      }),
-      key: key => serialized(async () => { await xdo(["key", "--clearmodifiers", keyChord(key)]); }),
+      }, signal),
     };
   } catch (error) {
     try { await close(); }
