@@ -1,7 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper, Stack, Switch, Typography, useMediaQuery } from "@mui/material";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus } from "@ponderosa/core";
+import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacEditorPermission } from "@ponderosa/core";
 import { productApiPath } from "../api/productScope";
 import { requestJson } from "../api/real";
 import { createBrowserInputQueue } from "../browserInputQueue";
@@ -24,8 +24,8 @@ export function ComputerUseSettings() {
   const status = useComputerUseStatus();
   const client = useQueryClient();
   const change = useMutation({
-    mutationFn: (enabled: boolean) => requestJson<ComputerUseStatus>(endpoint, {
-      method: "PATCH", body: JSON.stringify({ enabled }),
+    mutationFn: (body: { enabled: boolean; allowMacForeground?: true }) => requestJson<ComputerUseStatus>(endpoint, {
+      method: "PATCH", body: JSON.stringify(body),
     }),
     onSuccess: async next => {
       await client.cancelQueries({ queryKey: statusKey });
@@ -35,12 +35,40 @@ export function ComputerUseSettings() {
   });
   const [open, setOpen] = useState(false);
   const enabled = status.data?.enabled === true;
+  const macEditor = status.data?.macEditor;
+  const permissionPath = `${endpoint}/mac-editor/permission`;
+  const permission = useQuery({
+    queryKey: ["mac-editor-permission"],
+    queryFn: ({ signal }) => requestJson<{ code: MacEditorPermission }>(permissionPath, { signal, cache: "no-store" }),
+    enabled: enabled && macEditor?.foregroundAllowed === true,
+    retry: false,
+  });
+  const requestPermission = useMutation({
+    mutationFn: () => requestJson<{ code: MacEditorPermission }>(permissionPath, { method: "POST" }),
+    onSuccess: data => client.setQueryData(["mac-editor-permission"], data),
+  });
   return <Paper component="section" variant="outlined" sx={{ p: 2.5 }}>
     <Typography variant="h6" component="h2">Computer Use</Typography>
     <FormControlLabel label="Allow Computer Use" control={<Switch checked={enabled}
       disabled={!status.data || change.isPending || (!enabled && !status.data.available)}
-      onChange={(_, checked) => change.mutate(checked)} />} />
-    <Typography variant="body2" color="text.secondary">Agents with permission can work in a separate desktop on this Engine. Turning this off stops the desktop.</Typography>
+      onChange={(_, checked) => change.mutate({ enabled: checked })} />} />
+    <Typography variant="body2" color="text.secondary">Agents with permission can use supported apps on this Engine. Turning this off stops the desktop.</Typography>
+    {macEditor && enabled ? <Stack spacing={1} alignItems="start" sx={{ my: 1 }}>
+      <Typography variant="body2">The Mac Editor opens in the foreground of the signed-in desktop. The keyboard controls a dedicated Ponderosa Editor window.</Typography>
+      {!macEditor.foregroundAllowed ? <Button disabled={change.isPending}
+        onClick={() => change.mutate({ enabled: true, allowMacForeground: true })}>Allow Mac Editor in Foreground</Button> : null}
+      {permission.data?.code === "permission" ? <>
+        <Typography variant="body2">Grant Screen Recording to Ponderosa Computer Use Editor on the Mac running the Engine.</Typography>
+        <Stack direction="row" spacing={1}>
+          <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Open macOS Permission Prompt</Button>
+          <Button disabled={permission.isFetching} onClick={() => void permission.refetch()}>Check Permission</Button>
+        </Stack>
+      </> : null}
+      {permission.data?.code === "graphicalSession" ? <Typography variant="body2">Sign in to the Mac desktop to use the Editor.</Typography> : null}
+      {permission.data?.code === "ready" ? <Typography variant="body2">Mac Editor is ready.</Typography> : null}
+      {permission.isError || permission.data?.code === "preflightFailed" ? <Button onClick={() => void permission.refetch()}>Retry Permission Check</Button> : null}
+      {requestPermission.error ? <Alert severity="error">{requestPermission.error.message}</Alert> : null}
+    </Stack> : null}
     {status.data && !status.data.available ? <Alert severity="info">This Engine has no supported desktop driver.</Alert> : null}
     {status.isError ? <Alert severity="error">Computer Use status is unavailable. {status.error.message}</Alert> : null}
     {change.error ? <Alert severity="error">{change.error.message}</Alert> : null}
@@ -184,6 +212,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     if (interactive) queue.enqueue({ input, revision });
   };
   const cursor = paintedRevision === session.revision ? session.cursor : undefined;
+  const keyboardOnly = session.mode === "foreground" && session.app === "editor";
   return <>
     <DialogContent dividers>
       <Stack spacing={1}>
@@ -204,7 +233,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
                 const y = Math.floor((event.clientY - box.top) * height / box.height);
                 if (x >= 0 && x < width && y >= 0 && y < height) {
                   event.currentTarget.focus();
-                  send({ kind: "click", x, y }, revision);
+                  if (!keyboardOnly) send({ kind: "click", x, y }, revision);
                 }
               }}
               onKeyDown={event => {

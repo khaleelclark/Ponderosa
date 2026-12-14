@@ -16,6 +16,20 @@
       "requirements": "Opt-in Linux host desktop driver and built server; controlled provider"
     },
     {
+      "path": "tests/computer-use/mac-browser-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in macOS host with Chrome; disposable profile and synthetic sign-in"
+    },
+    {
+      "path": "tests/computer-use/mac-editor-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable native transport and private child pipes"
+    },
+    {
       "path": "tests/computer-use/session.test.mjs",
       "feature": "computer-use",
       "lane": "server",

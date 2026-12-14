@@ -113,6 +113,25 @@ test("local desktop intervention invalidates the frame and cancels Agent input",
   assert.deepEqual(reports, ["opened", "operator", "waiting", "resumed", "closed"]);
 });
 
+test("foreground viewer typing refreshes the native observation for every input", async () => {
+  const { sessions, owner, desktop, actions } = fixture();
+  const a = owner("run");
+  desktop.mode = "foreground";
+  let fresh = false;
+  desktop.frame = async () => { fresh = true; return png; };
+  desktop.input = async input => {
+    assert.equal(fresh, true);
+    fresh = false;
+    actions.push(input.text);
+  };
+  const view = await sessions.open(a, "editor");
+  const session = sessions.byOperator(view.id);
+  const next = await sessions.input(session, true, { kind: "type", text: "first" }, view.revision);
+  await sessions.input(session, true, { kind: "type", text: "second" }, next.revision);
+  assert.deepEqual(actions, ["first", "second"]);
+  await sessions.shutdown();
+});
+
 test("revocation fences a late screenshot and cleanup failure retains the desktop seat", async () => {
   const { sessions, owner, desktop, failures } = fixture();
   const a = owner("run");

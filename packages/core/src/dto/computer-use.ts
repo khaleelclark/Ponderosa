@@ -21,5 +21,8 @@ export interface ComputerUseSession {
 export interface ComputerUseStatus {
   enabled: boolean;
   available: boolean;
+  macEditor?: { foregroundAllowed: boolean };
   session?: ComputerUseSession;
 }
+
+export type MacEditorPermission = "ready" | "helperUnavailable" | "graphicalSession" | "permission" | "preflightFailed";

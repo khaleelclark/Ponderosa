@@ -51,6 +51,8 @@ export interface BranchFolderDto {
 export interface WorkspacePreferencesDto {
   /** Operator opt-in for Computer Use on this Engine host. */
   computerUseEnabled?: boolean;
+  /** Explicit operator consent to opening the owned Editor on the signed-in Mac desktop. */
+  computerUseMacForegroundAllowed?: boolean;
   /** Installation-wide, operator-set Codex MCP approvals. */
   connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */

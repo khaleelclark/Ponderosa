@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import type { MacEditorPermission } from "@ponderosa/core";
 import { ComputerUseError, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
@@ -44,7 +45,15 @@ export interface MacEditorDiagnostics {
   installed: boolean;
   graphicalSession: boolean;
   screenRecording: boolean;
-  code: "ready" | "helperUnavailable" | "graphicalSession" | "permission" | "preflightFailed";
+  code: MacEditorPermission;
+}
+
+export async function requestMacEditorPermission(): Promise<void> {
+  const helper = installedHelper();
+  if (!helper) throw nativeError("missingHelper");
+  const bundle = path.resolve(helper, "../../..");
+  await run("/usr/bin/open", ["-n", bundle, "--args", "--request-screen-recording"],
+    { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
 }
 
 export async function macEditorDiagnostics(): Promise<MacEditorDiagnostics> {
@@ -306,7 +315,7 @@ export function createMacEditorLauncher(
     }
 
     return {
-      width, height, lost: lost.signal, close,
+      width, height, mode: "foreground", lost: lost.signal, close,
       async frame(signal) {
         assertOperation(signal);
         observation = undefined;

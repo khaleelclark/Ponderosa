@@ -8,16 +8,16 @@ Production signing and notarization use the existing Engine DMG workflow.
 Keep the same Developer ID team and bundle ID across upgrades. An ad-hoc
 rebuild can require the operator to grant Screen Recording again.
 
-The helper requires a graphical login. The Engine can use `--preflight` from
-the same launch context to check graphical-session and Screen Recording
-availability without opening windows. To request permission, the operator
-can run the following command from their GUI session with `$editorApp` set to
-the installed nested app. Only the operator can complete the system prompt.
-Restart the helper and verify preflight afterward. Agent Runs never prompt.
+The helper requires a graphical login. In Computer Use settings, enable
+Computer Use and choose **Allow Mac Editor in Foreground**. If Screen Recording
+access is missing, choose **Open macOS Permission Prompt** and grant access
+to Ponderosa Computer Use Editor on the Mac that runs the Engine. Use **Check
+Permission** to verify the change. Agent Runs never prompt.
 
-```sh
-open -n "$editorApp" --args --request-screen-recording
-```
+The Engine runs `--preflight` from its own launch context to check the graphical
+session and capture permission without opening a window. Only the operator's
+permission action opens the exact installed nested app with
+`--request-screen-recording`.
 
 ## Engine transport
 

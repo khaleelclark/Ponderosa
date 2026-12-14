@@ -216,7 +216,8 @@ export class ComputerUseSessions {
     }
     const revision = session.revision;
     // Capture is read-only and independent of input. Revalidate after it returns.
-    if ((!human && session.operation) || (session.capture && session.capture.revision !== revision)) throw this.refresh();
+    if ((session.operation && (!human || session.desktop!.mode === "foreground")) ||
+        (session.capture && session.capture.revision !== revision)) throw this.refresh();
     session.capture ??= {
       revision,
       done: session.desktop!.frame(session.controller.signal).finally(() => { session.capture = undefined; }),
@@ -260,6 +261,15 @@ export class ComputerUseSessions {
       this.assertCurrent(session);
       const signal = AbortSignal.any([session.controller.signal, controller.signal]);
       signal.throwIfAborted();
+      if (human && session.desktop!.mode === "foreground") {
+        // A queued keyboard command needs a fresh native observation. It can
+        // never reuse a view consumed by the preceding command.
+        await session.capture?.done.catch(() => {});
+        signal.throwIfAborted();
+        await session.desktop!.frame(signal);
+        this.assertCurrent(session);
+        signal.throwIfAborted();
+      }
       await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();

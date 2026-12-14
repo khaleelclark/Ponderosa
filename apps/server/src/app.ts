@@ -49,6 +49,7 @@ import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
 import { ComputerUseSessions } from "./computer-use/session.js";
 import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
+import { macEditorAvailable, startMacEditor } from "./computer-use/mac-editor-driver.js";
 import { macComputerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
@@ -576,10 +577,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
-  const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
+  const desktopSessions = new ComputerUseSessions(process.platform === "darwin" ? startMacEditor : startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
   const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
-    (linuxComputerUseAvailable() || macComputerUseBrowserAvailable());
+    (linuxComputerUseAvailable() || macEditorAvailable() || macComputerUseBrowserAvailable());
   const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
     await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
   };

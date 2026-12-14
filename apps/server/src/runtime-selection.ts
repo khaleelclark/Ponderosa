@@ -24,12 +24,12 @@ export function computerUseToolEnabled(preferences: Pick<WorkspacePreferencesDto
 
 const macComputerUseTool: RuntimeDynamicToolSpec = {
   ...PONDEROSA_COMPUTER_USE_TOOL,
-  description: "Use a permitted app on this Mac Engine. Open Browser with a URL and approved access to the saved browser. Inspect the current window, then submit one input using the latest observation revision. The operator can interact in the viewer. Ask in chat and use wait_for_operator if sign-in or another operator step is needed. After a screen change, intervention, reconnect, or uncertain input, inspect before acting again. The session closes when the Run ends.",
+  description: "Use a permitted app on this Mac Engine. Open Editor with plain text and editing keys after the operator has enabled foreground access and Screen Recording. Open Browser with a URL and approved access to the saved browser. Inspect the current window, then submit one input using the latest observation revision. The operator can interact in the viewer. Ask in chat and use wait_for_operator if sign-in or another operator step is needed. After a screen change, intervention, reconnect, or uncertain input, inspect before acting again. The session closes when the Run ends.",
   inputSchema: {
     ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema,
     properties: {
       ...(PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties as Record<string, unknown>),
-      app: { type: "string", enum: ["browser"], description: "Required for open." },
+      app: { type: "string", enum: ["editor", "browser"], description: "Required for open." },
       url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
     },
   },

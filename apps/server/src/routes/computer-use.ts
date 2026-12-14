@@ -5,6 +5,7 @@ import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
+import { macEditorAvailable, macEditorDiagnostics, requestMacEditorPermission } from "../computer-use/mac-editor-driver.js";
 import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
 import { findBrowserExecutable } from "../chrome-cdp-driver.js";
 
@@ -77,16 +78,36 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   const { store, workspace, sessions } = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
   const enabled = () => workspace.getPreferences().computerUseEnabled === true;
-  const status = (): ComputerUseStatus => ({ enabled: enabled(), available: context.available(), session: sessions.status() });
+  const foregroundAllowed = () => workspace.getPreferences().computerUseMacForegroundAllowed === true;
+  const status = (): ComputerUseStatus => ({
+    enabled: enabled(), available: context.available(), session: sessions.status(),
+    ...(macEditorAvailable() ? { macEditor: { foregroundAllowed: foregroundAllowed() } } : {}),
+  });
 
   app.get("/api/computer-use", async () => status());
-  app.patch<{ Body: { enabled?: unknown } }>("/api/computer-use", async (request, reply) => {
+  app.get("/api/computer-use/mac-editor/permission", async () => ({ code: (await macEditorDiagnostics()).code }));
+  app.post("/api/computer-use/mac-editor/permission", async (_request, reply) => {
+    if (!enabled() || !foregroundAllowed()) {
+      return reply.code(409).send({ error: "Enable foreground Editor access in Computer Use settings first." });
+    }
+    try {
+      const { code } = await macEditorDiagnostics();
+      if (code === "permission" && enabled() && foregroundAllowed()) await requestMacEditorPermission();
+      return { code };
+    } catch (error) { return handleError(error, reply); }
+  });
+  app.patch<{ Body: { enabled?: unknown; allowMacForeground?: unknown } }>("/api/computer-use", async (request, reply) => {
     const next = request.body?.enabled;
+    const foreground = request.body?.allowMacForeground;
     if (typeof next !== "boolean") return reply.code(400).send({ error: "Choose whether to enable Computer Use." });
+    if (foreground !== undefined && (foreground !== true || !next || !macEditorAvailable())) {
+      return reply.code(400).send({ error: "Foreground consent requires the installed Mac Editor." });
+    }
     if (next && !context.available()) return reply.code(503).send({ error: "No supported desktop driver is available on this Engine." });
-    if (next !== enabled()) {
+    const nextForeground = next && (foreground === true || foregroundAllowed());
+    if (next !== enabled() || nextForeground !== foregroundAllowed()) {
       const cursor = workspace.cursor();
-      workspace.updatePreferences({ computerUseEnabled: next });
+      workspace.updatePreferences({ computerUseEnabled: next, computerUseMacForegroundAllowed: nextForeground });
       context.publishWorkspaceSince(cursor);
       context.notifyScheduler();
     }
@@ -134,6 +155,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         if (!enabled() || capability.inputVerificationPending || context.capabilities.get(token!) !== capability ||
             context.activeRuns.get(agent.id) !== run || !context.ownsRun(capability, run) ||
             run.runtimeEngineId !== "codex" || !capability.availableToolNames.includes(PONDEROSA_COMPUTER_USE_TOOL.name)) return false;
+        if (target === "editor" && process.platform === "darwin" && !foregroundAllowed()) return false;
         const current = store.getAgent(agent.id);
         const chat = store.getConversation(agent.conversationId);
         if (current?.conversationId !== agent.conversationId || current.projectId !== agent.projectId ||
@@ -152,6 +174,10 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         if (operation === "open") {
           if (target !== "editor" && target !== "browser") return reply.code(400).send({ error: "Choose editor or browser." });
           if (!context.available()) return reply.code(503).send({ error: "Computer Use is unavailable on this Engine." });
+          if (target === "editor" && process.platform === "darwin") {
+            if (!macEditorAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Mac Editor requires the installed Ponderosa Engine package." });
+            if (!foregroundAllowed()) return reply.code(403).send({ code: "foreground_consent_required", error: "Ask the operator to allow the Mac Editor to open in the foreground in Computer Use settings." });
+          }
           let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
           if (target === "browser") {
             if (!macComputerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
