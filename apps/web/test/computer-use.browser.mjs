@@ -19,7 +19,7 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { ComputerUseSettings } from ${JSON.stringify(web + "src/components/ComputerUse")};
     createRoot(document.getElementById("root")!).render(
-      <QueryClientProvider client={new QueryClient()}><ComputerUseSettings /></QueryClientProvider>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { staleTime: 15_000 } } })}><ComputerUseSettings /></QueryClientProvider>
     );
   `);
   const app = await createRsbuild({
@@ -55,11 +55,18 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
     const session = { id: "desk", app: "editor", mode: "separate", agentName: "Fixture Agent",
       width: 640, height: 360, revision: 7, humanActive: false, stopped: false, cursor: { x: 32, y: 36 } };
     let enabled = false, stops = 0, frames = 0, rejectInput = false;
+    let macAllowed = false, permissionCode = "screenRecording", requests = 0;
     const inputs = [];
     await page.route("**/api/computer-use**", async route => {
       const request = route.request();
       const url = new URL(request.url());
-      const status = () => ({ enabled, available: true, session: enabled && !session.stopped ? session : undefined });
+      const status = () => ({ enabled, available: true, session: enabled && !session.stopped ? session : undefined,
+        macDesktop: mobile ? undefined : { allowed: macAllowed } });
+      if (url.pathname.endsWith("/mac-desktop/permission")) {
+        assert.equal(macAllowed, true);
+        if (request.method() === "POST") requests++;
+        return route.fulfill({ json: { code: permissionCode } });
+      }
       if (url.pathname.endsWith("/frame")) {
         frames++;
         assert.equal(url.searchParams.get("sessionId"), session.id);
@@ -80,14 +87,35 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
         stops++;
         session.stopped = true;
       }
-      if (request.method() === "PATCH") enabled = request.postDataJSON().enabled;
+      if (request.method() === "PATCH") {
+        const patch = request.postDataJSON();
+        enabled = patch.enabled;
+        macAllowed = patch.allowMacDesktop ?? macAllowed;
+      }
       return route.fulfill({ json: status() });
     });
     await page.goto(`http://127.0.0.1:${preview.port}`);
     await hit(page.getByRole("checkbox", { name: "Allow Computer Use" }));
+    if (!mobile) {
+      await hit(page.getByRole("checkbox", { name: "Allow Mac Desktop Control" }));
+      await page.getByText(/macOS hasn’t granted Screen Recording/).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Check Permission", exact: true }).count(), 0);
+      const refreshed = page.waitForResponse(response => response.url().endsWith("/mac-desktop/permission") &&
+        response.request().method() === "GET");
+      await hit(page.getByRole("button", { name: "Request macOS Permission" }));
+      await refreshed;
+      assert.equal(requests, 1);
+      permissionCode = "accessibility";
+      await page.getByText(/macOS hasn’t granted Accessibility/).waitFor();
+      permissionCode = "ready";
+      await page.getByText(/Mac Desktop is ready/).waitFor();
+      permissionCode = "screenRecording";
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.getByText(/macOS hasn’t granted Screen Recording/).waitFor();
+    }
     const open = page.getByRole("button", { name: "Open Computer Use Viewer" });
     await hit(open);
-    await page.getByText("Separate desktop · Editor · Fixture Agent").waitFor();
+    await page.getByText("Editor · Fixture Agent", { exact: true }).waitFor();
     await page.getByLabel("Desktop cursor", { exact: true }).waitFor();
     const screen = page.getByLabel("Desktop screen. Focus to send keyboard input.", { exact: true });
     const box = await screen.boundingBox();
