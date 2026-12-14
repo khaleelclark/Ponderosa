@@ -162,13 +162,26 @@ final class Output: Sendable {
     }
 }
 
+func readPipe(_ descriptor: Int32, into bytes: inout [UInt8]) -> Int {
+    var count: Int
+    repeat {
+        count = bytes.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+    } while count < 0 && errno == EINTR
+    return count
+}
+
 func readRequests(_ receive: @escaping @Sendable (Request, DispatchSemaphore) -> Void) {
     DispatchQueue.global().async {
         var buffer = Data()
         var lastID = -1
         let finished = DispatchSemaphore(value: 0)
-        while let bytes = try? FileHandle.standardInput.read(upToCount: 4096), !bytes.isEmpty {
-            buffer.append(bytes)
+        // A sender keeps stdin open after writing each short request.
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = readPipe(STDIN_FILENO, into: &bytes)
+            if count == 0 { exit(0) }
+            guard count > 0 else { exit(1) }
+            buffer.append(contentsOf: bytes.prefix(count))
             while let end = buffer.firstIndex(of: 10) {
                 let line = buffer.prefix(upTo: end)
                 guard line.count <= 8192,
@@ -182,7 +195,6 @@ func readRequests(_ receive: @escaping @Sendable (Request, DispatchSemaphore) ->
             }
             guard buffer.count <= 8192 else { exit(1) }
         }
-        exit(0)
     }
 }
 
@@ -407,7 +419,17 @@ struct EditorHelper {
                 preconditionFailure("unsupported input admitted")
             } catch Refused.unsupportedInput {}
             _ = try editorCommand(Input(kind: "type", text: "fixture", key: nil))
-            print("PASS frame fencing and scoped input allowlist")
+            let pipe = Pipe()
+            let frame = Data("{\"id\":1,\"op\":\"frame\"}\n".utf8)
+            try pipe.fileHandleForWriting.write(contentsOf: frame)
+            let watchdog = DispatchWorkItem { exit(1) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: watchdog)
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            let count = readPipe(pipe.fileHandleForReading.fileDescriptor, into: &bytes)
+            watchdog.cancel()
+            try pipe.fileHandleForWriting.close()
+            precondition(count == frame.count && Data(bytes.prefix(count)) == frame)
+            print("PASS frame fencing, scoped input allowlist and short requests on an open pipe")
         case ["--preflight"]:
             let graphical = graphicalSession()
             let granted = graphical && CGPreflightScreenCaptureAccess()
