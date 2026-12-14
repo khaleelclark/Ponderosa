@@ -16,7 +16,11 @@ export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentSto
   let streams = 0;
   type CallPlayback = { scope: string; next: number; expires: number; open: boolean; cursor: number; purpose?: CallSource["purpose"] };
   const calls = new Map<string, CallPlayback>();
-  app.addHook("onClose", async () => voice.close());
+  const active = new Set<AbortController>();
+  app.addHook("preClose", async () => {
+    for (const controller of active) controller.abort();
+    await voice.close();
+  });
   app.get("/api/speech/pocket", async (_request, reply) => {
     return reply.header("Cache-Control", "no-store").send({ available: voice.available });
   });
@@ -119,10 +123,12 @@ export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentSto
       call.cursor = phraseEnd!;
     }
     const controller = new AbortController();
+    active.add(controller);
     const abort = () => controller.abort();
     reply.raw.once("close", abort);
     const release = () => {
       reply.raw.off("close", abort);
+      active.delete(controller);
       streams--;
       if (call) { call.open = false; call.expires = Date.now() + 120_000; }
     };
@@ -168,7 +174,7 @@ export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentSto
         finally { release(); }
       };
       return reply.type("application/octet-stream").header("Cache-Control", "no-store")
-        .header("X-Accel-Buffering", "no").send(Readable.from(chunks(), { objectMode: false, highWaterMark: 16_384 }));
+        .header("X-Accel-Buffering", "no").send(Readable.from(chunks(), { objectMode: false, highWaterMark: 16_384, signal: controller.signal }));
     } catch (error) {
       release();
       return reply.code(error instanceof PocketBusy ? 429 : 503).send({

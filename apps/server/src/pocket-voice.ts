@@ -94,9 +94,20 @@ export class PocketVoice {
     this.tail = job.catch(() => {});
     return job.finally(() => { this.waiting--; this.armIdle(); });
   }
-  close(): void {
+  async close(): Promise<void> {
     this.closed = true;
     clearTimeout(this.idle);
-    this.retire();
+    const child = this.child;
+    if (!child?.pid) return;
+    await new Promise<void>((resolve, reject) => {
+      const settled = () => { clearTimeout(force); clearTimeout(deadline); resolve(); };
+      const force = setTimeout(() => child.kill("SIGKILL"), 700);
+      const deadline = setTimeout(() => {
+        child.off("exit", settled);
+        reject(new PocketUnavailable("Pocket worker exit could not be verified."));
+      }, 3_000);
+      child.once("exit", settled);
+      this.retire(child);
+    });
   }
 }
