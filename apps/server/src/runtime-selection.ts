@@ -19,12 +19,25 @@ import {
 } from "./provider-success-projection.js";
 
 export function computerUseToolEnabled(preferences: Pick<WorkspacePreferencesDto, "computerUseEnabled">, engine?: string): boolean {
-  return process.platform === "linux" && preferences.computerUseEnabled === true && engine === "codex";
+  return (process.platform === "linux" || process.platform === "darwin") && preferences.computerUseEnabled === true && engine === "codex";
 }
+
+const macComputerUseTool: RuntimeDynamicToolSpec = {
+  ...PONDEROSA_COMPUTER_USE_TOOL,
+  description: "Use a permitted app on this Mac Engine. Open Browser with a URL and approved access to the saved browser. Inspect the current window, then submit one input using the latest observation revision. The operator can interact in the viewer. Ask in chat and use wait_for_operator if sign-in or another operator step is needed. After a screen change, intervention, reconnect, or uncertain input, inspect before acting again. The session closes when the Run ends.",
+  inputSchema: {
+    ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema,
+    properties: {
+      ...(PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties as Record<string, unknown>),
+      app: { type: "string", enum: ["browser"], description: "Required for open." },
+      url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
+    },
+  },
+};
 
 export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false): RuntimeDynamicToolSpec[] {
   return [...PONDEROSA_RUNTIME_TOOLS, ...(localMemoryEnabled ? localMemoryTools : []),
-    ...(computerUseEnabled ? [PONDEROSA_COMPUTER_USE_TOOL] : [])];
+    ...(computerUseEnabled ? [process.platform === "darwin" ? macComputerUseTool : PONDEROSA_COMPUTER_USE_TOOL] : [])];
 }
 
 export function effectiveConnectedToolApprovals(engineId: string, rules: readonly ConnectedToolApproval[] | undefined,

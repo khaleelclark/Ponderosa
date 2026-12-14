@@ -24,6 +24,7 @@ test("the real host desktop is opt-in and images reach only the admitted tool ro
     const guest = await f.createIdleAgent(chat, "Other run");
     const first = await f.hold(subject.id);
     const second = await f.hold(guest.id);
+    assert.equal((await f.tool(first, tool, { operation:"open",app:"browser",url:"https://example.test/" })).status, 503);
     const lease = f.ok(await f.tool(first, tool, { operation:"open",app:"editor" }));
     assert.equal(lease.mode, "separate");
     assert.equal((await f.tool(second, tool, { operation:"open",app:"editor" })).status, 409);

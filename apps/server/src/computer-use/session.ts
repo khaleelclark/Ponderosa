@@ -14,6 +14,7 @@ export interface ComputerUseDesktop {
 
 export interface DesktopLaunch {
   app: ComputerUseApp;
+  sessionId: string;
   signal: AbortSignal;
   // The driver fences input locally before reporting an intervention.
   onOperatorInput(): void;
@@ -116,7 +117,7 @@ export class ComputerUseSessions {
     };
   }
 
-  async open(owner: DesktopOwner, app: ComputerUseApp): Promise<ComputerUseSession> {
+  async open(owner: DesktopOwner, app: ComputerUseApp, launch = this.launch): Promise<ComputerUseSession> {
     if (this.stopped.has(owner.run)) throw new ComputerUseError(409, "desktop_stopped", "The operator stopped control for this Run.");
     if (!owner.authorized(app) || owner.signal.aborted) throw new ComputerUseError(403, "desktop_restricted", "Desktop access is restricted for this Run.");
     if (this.current) {
@@ -129,8 +130,9 @@ export class ComputerUseSessions {
       return this.dto(session);
     }
     const controller = new AbortController();
+    const sessionId = randomUUID();
     const started = Promise.resolve().then(
-      () => this.launch({ app, signal: controller.signal, onOperatorInput: () => {
+      () => launch({ app, sessionId, signal: controller.signal, onOperatorInput: () => {
         if (this.current !== session || controller.signal.aborted) return;
         session.revision++;
         session.observation = undefined;
@@ -144,7 +146,7 @@ export class ComputerUseSessions {
       throw error;
     });
     const session: Session = {
-      id: randomUUID(), app, owner, started, controller, revision: 1, humanUntil: 0,
+      id: sessionId, app, owner, started, controller, revision: 1, humanUntil: 0,
       humanActions: 0, observedHumanActions: 0,
     };
     this.current = session;
@@ -157,13 +159,14 @@ export class ComputerUseSessions {
       this.assertCurrent(session);
       owner.report?.("opened", app);
       return this.dto(session);
-    } catch {
+    } catch (error) {
       // The driver's launch contract requires reaping partial startups before
       // rejecting. A started desktop still needs confirmed cleanup.
       if (!session.desktop && this.current === session && !session.closing && !session.retryStartupCleanup) {
         controller.abort();
         this.current = undefined;
       } else this.invalidate(session);
+      if (error instanceof ComputerUseError) throw error;
       throw new ComputerUseError(503, "desktop_unavailable", "The desktop could not be started. Check the host and try again.");
     }
   }

@@ -39,6 +39,7 @@ interface ActiveProjectBrowserController {
 
 interface BrowserRoutesContext {
   browserProfiles: BrowserProfileAuthority;
+  onSavedBrowserAccessRevoked?(): void;
   browserSessions: BrowserSessionManager;
   projectBrowserSessions: BrowserSessionManager;
   projectExists(projectId: string): boolean;
@@ -255,6 +256,7 @@ export function registerBrowserRoutes(
     try {
       browserProfiles.setSavedBrowserAccess(namespaceFor(projectId), agentId, request.body.allowed);
       if (!request.body.allowed) {
+        context.onSavedBrowserAccessRevoked?.();
         const scope = projectBrowserScope(SAVED_BROWSER_SCOPE_ID);
         const grant = getProjectBrowserGrant(SAVED_BROWSER_SCOPE_ID);
         const session = projectBrowserSessions.get(scope.agentId);

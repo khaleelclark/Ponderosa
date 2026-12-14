@@ -1,8 +1,12 @@
-import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, type AgentEvent, type ComputerUseApp, type ComputerUseStatus } from "@ponderosa/core";
+import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, SAVED_BROWSER_SCOPE_ID, type AgentEvent, type ComputerUseApp, type ComputerUseStatus } from "@ponderosa/core";
 import { CapabilityPolicyStore, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
-import { ComputerUseError, type ComputerUseSessions } from "../computer-use/session.js";
+import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
+import { validateBrowserUrl } from "../browser-security.js";
+import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
+import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
+import { findBrowserExecutable } from "../chrome-cdp-driver.js";
 
 interface Context {
   store: AgentStore;
@@ -10,12 +14,58 @@ interface Context {
   activeRuns: ReadonlyMap<string, ActiveRun>;
   capabilities: ReadonlyMap<string, AgentMessageCapability>;
   sessions: ComputerUseSessions;
+  browserProfiles: BrowserProfileAuthority;
+  browserProfileRoot: string;
   available(): boolean;
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   liveOwner(projectId: string, agentId: string, conversationId: string): boolean;
   publishWorkspaceSince(cursor: number): void;
   notifyScheduler(): void;
   report(agentId: string, run: ActiveRun, event: Extract<AgentEvent, { type: "computer_use_control" }>): void;
+}
+
+export function macComputerUseBrowserAvailable(): boolean {
+  return process.platform === "darwin" && Boolean(findBrowserExecutable());
+}
+
+async function openSavedBrowser(context: Context, options: DesktopLaunch, profileId: string, allowed: () => boolean, initialUrl: string) {
+  const { browserProfiles, browserProfileRoot } = context;
+  const checkAccess = () => {
+    options.signal.throwIfAborted();
+    if (!allowed()) throw new ComputerUseError(403, "saved_browser_access_required", "This Run needs access to the current saved browser.");
+    browserProfiles.retainedBrowsers.assertClear({ profileId });
+  };
+  checkAccess();
+  const profile = browserProfiles.getProfile(SAVED_BROWSER_SCOPE_ID, profileId);
+  if (!profile) throw new ComputerUseError(503, "saved_browser_unavailable", "The saved browser profile is unavailable.");
+  const lease = await browserProfiles.acquire(options.sessionId, {
+    profileMode: "trusted", profileId, profileName: profile.name,
+  }, AbortSignal.any([options.signal, AbortSignal.timeout(6_000)]), () => {}).catch(error => {
+    if (options.signal.aborted) throw error;
+    throw new ComputerUseError(409, "saved_browser_occupied", "The saved browser is in use. Close it in the Browser panel before opening it here.");
+  });
+  try {
+    checkAccess();
+    const desktop = await startMacBrowserComputerUse({
+      sessionId: options.sessionId, lease, profileRoot: browserProfileRoot, signal: options.signal, initialUrl,
+    });
+    return { ...desktop, close: async () => {
+      await desktop.close();
+      lease.release();
+    } };
+  } catch (error) {
+    if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {
+      const retry = error.retryCleanup as () => Promise<void>;
+      throw Object.assign(new Error("Computer Use browser cleanup is pending."), {
+        retryCleanup: async () => {
+          await retry();
+          lease.release();
+        },
+      });
+    }
+    lease.release();
+    throw error;
+  }
 }
 
 function handleError(error: unknown, reply: FastifyReply) {
@@ -67,7 +117,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown } }>(
+  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown } }>(
     "/api/agent-computer-use", { bodyLimit: 8 * 1024 }, async (request, reply) => {
       const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
       const capability = token ? context.capabilities.get(token) : undefined;
@@ -76,6 +126,10 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
       if (!capability || !run || !agent || !context.ownsRun(capability, run) || run.messageCapability !== token) {
         return reply.code(401).send({ error: "Computer Use requires an authorized active Run." });
       }
+      let savedProfileId: string | undefined;
+      const savedBrowserAllowed = () => Boolean(savedProfileId &&
+        context.browserProfiles.savedBrowser()?.profileId === savedProfileId &&
+        context.browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id));
       const authorized = (target: ComputerUseApp) => {
         if (!enabled() || capability.inputVerificationPending || context.capabilities.get(token!) !== capability ||
             context.activeRuns.get(agent.id) !== run || !context.ownsRun(capability, run) ||
@@ -89,23 +143,32 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           const { restrictedCapabilityIds } = policies.resolveForAgent(agent.id, run.runId);
           return !restrictedCapabilityIds.includes(CAPABILITY_IDS.computerUse) &&
             !restrictedCapabilityIds.includes(CAPABILITY_IDS.filesystemWrite) &&
-            (target !== "browser" || (!restrictedCapabilityIds.includes(CAPABILITY_IDS.browserRead) &&
+            (target !== "browser" || (savedBrowserAllowed() && !restrictedCapabilityIds.includes(CAPABILITY_IDS.browserRead) &&
               !restrictedCapabilityIds.includes(CAPABILITY_IDS.browserInteract)));
         } catch { return false; }
       };
       try {
-        const { operation, app: target, input, revision } = request.body ?? {};
+        const { operation, app: target, input, revision, url } = request.body ?? {};
         if (operation === "open") {
-          if (target === "browser") return reply.code(503).send({ code: "app_unavailable", error: "The desktop browser is unavailable. Use the existing Browser panel or tools." });
-          if (target !== "editor") return reply.code(400).send({ error: "Choose editor." });
+          if (target !== "editor" && target !== "browser") return reply.code(400).send({ error: "Choose editor or browser." });
           if (!context.available()) return reply.code(503).send({ error: "Computer Use is unavailable on this Engine." });
+          let launch: ((options: DesktopLaunch) => ReturnType<typeof openSavedBrowser>) | undefined;
+          if (target === "browser") {
+            if (!macComputerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
+            const profileId = savedProfileId = context.browserProfiles.savedBrowser()?.profileId;
+            if (!profileId || !savedBrowserAllowed()) return reply.code(403).send({ code: "saved_browser_access_required", error: "Ask the operator to grant this Agent access to the saved browser in Browser settings." });
+            let initialUrl: string;
+            try { initialUrl = validateBrowserUrl(typeof url === "string" ? url : ""); }
+            catch { return reply.code(400).send({ code: "invalid_url", error: "Open Browser with a valid HTTP or HTTPS URL." }); }
+            launch = options => openSavedBrowser(context, options, profileId, () => authorized("browser"), initialUrl);
+          }
           return await sessions.open({
             run, agentName: agent.title,
             signal: run.controller.signal, authorized,
             report: (phase, app) => context.report(agent.id, run, {
               type: "computer_use_control", executionId: run.executionId, phase, app,
             }),
-          }, target);
+          }, target, launch);
         }
         const session = sessions.byAgent(run);
         if (operation === "inspect" || operation === "wait_for_operator") {

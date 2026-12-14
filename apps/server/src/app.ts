@@ -49,7 +49,7 @@ import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
 import { ComputerUseSessions } from "./computer-use/session.js";
 import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
-import { registerComputerUseRoutes } from "./routes/computer-use.js";
+import { macComputerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
 import { createCommunicationProjectionReconciler } from "./communication-projection-reconciler.js";
@@ -578,7 +578,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
   const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
-  const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") && linuxComputerUseAvailable();
+  const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
+    (linuxComputerUseAvailable() || macComputerUseBrowserAvailable());
   const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
     await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
   };
@@ -1175,6 +1176,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
   registerComputerUseRoutes(app, {
     store, workspace, activeRuns, capabilities: agentMessageCapabilities, sessions: desktopSessions,
+    browserProfiles, browserProfileRoot: path.join(opts.dataDir, "browser-profiles"),
     available: desktopAvailable, ownsRun: capabilityOwnsAuthoritativeRun,
     report: (agentId, run, event) => {
       void persistRuntimeEvent(agentId, run, event).catch(() => app.log.warn("Computer Use activity could not be recorded"));
@@ -1392,6 +1394,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     contextCursors,
     browserScopeForRun,
     browserProfiles,
+    onSavedBrowserAccessRevoked: () => desktopSessions.invalidateIfRestricted(),
     browserSessions,
     closeRunBrowser: closeRunBrowserAfterRun,
     projectBrowserDto,
