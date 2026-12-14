@@ -530,6 +530,33 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
   },
 };
 
+export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
+  name: "ponderosa_computer_use",
+  description: "Use a permitted app in a separate desktop on the Ponderosa Engine host. Open editor or browser, inspect the screen, then submit one input using the latest observation revision. After human intervention, reconnect, uncertain input or a screen change, inspect before acting. Do not retry uncertain input without confirming the screen. The operator can interact in the viewer, including signing in to the browser. Ask in chat and use wait_for_operator to observe the next intervention in this Run. Confirm the expected result from the screen and ask a focused question if it is ambiguous. The host desktop closes when the Run ends.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["operation"],
+    properties: {
+      operation: { type: "string", enum: ["open", "inspect", "wait_for_operator", "input", "close"] },
+      app: { type: "string", enum: ["browser", "editor"], description: "Required for open." },
+      revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
+      input: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind"],
+        properties: {
+          kind: { type: "string", enum: ["click", "move", "key", "type"] },
+          x: { type: "integer", minimum: 0 },
+          y: { type: "integer", minimum: 0 },
+          key: { type: "string", maxLength: 64 },
+          text: { type: "string", maxLength: 1024 },
+        },
+      },
+    },
+  },
+};
+
 /** One canonical provider-visible tool surface. Engine adapters may rename a
  * tool for their native protocol, but they must derive from this exact list. */
 export const PONDEROSA_RUNTIME_TOOLS: RuntimeDynamicToolSpec[] = [

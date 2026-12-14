@@ -53,3 +53,5 @@ export * from './portable-generated-hooks.js';
 export { normalizeAgentTitle } from "./agent-identity.js";
 
 export * from "./speech-text.js";
+
+export * from "./dto/computer-use.js";

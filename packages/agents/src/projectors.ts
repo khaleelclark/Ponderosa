@@ -361,6 +361,7 @@ export function projectEvent(
       break;
     }
 
+    case "computer_use_control":
     case "browser_session":
     case "browser_action":
     case "browser_console":

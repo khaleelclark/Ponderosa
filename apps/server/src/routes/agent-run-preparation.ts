@@ -60,6 +60,7 @@ import {
   communicationV3SessionPrompt,
   communicationV3Prompt,
   providerDynamicTools,
+  computerUseToolEnabled,
   retainedRuntimeTools,
   settingsHandoffContractHash,
   effectiveConnectedToolApprovals, effectiveProviderToolHash,
@@ -459,10 +460,10 @@ export async function prepareAgentRun(
   const retainedHandoffTools=acceptedHandoffPacket?.sourceManifest.schemaVersion===3?retainedRuntimeTools(acceptedHandoffPacket.sourceManifest.normalRuntimeContract):undefined;
   if(transitionActivation?.kind==='context_rollover_handoff'&&!retainedHandoffTools)throw new Error('The saved handoff tool contract is unavailable; original context remains retained.');
   const availableRuntimeTools: RuntimeDynamicToolSpec[] = retainedHandoffTools??filterRuntimeToolsForCapabilities([
-    ...providerDynamicTools(Boolean(opts.localMemory)),
+    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId)),
     PONDEROSA_HISTORY_TOOL,
   ],capabilityPolicy);
-  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
+  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
   const communicationPrompt = communicationV3SessionPrompt();
   const environmentFacts = await runtimeEnvironmentFacts({ cwd: workingCopy.rootPath, agentId: agent.id, allowedImportRoots: runContext.opts.allowedImportRoots });
   const environmentPrompt = environmentFactsPrompt(environmentFacts);
@@ -830,7 +831,7 @@ export async function prepareAgentRun(
   const assertRetainedContextPolicy=()=>{
     const current=store.getAgent(agent.id),currentProject=current?store.getChatContext(current.conversationId):undefined,preferences=workspace.getPreferences();
     const currentPolicy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id,runId);
-    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory)),PONDEROSA_HISTORY_TOOL],currentPolicy);
+    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId)),PONDEROSA_HISTORY_TOOL],currentPolicy);
     const currentRestrictions=runtimeRestrictions(currentPolicy,runtimeEngineId);
     const saved=store.resumeSessionState(agent.id);
     const updatedNativeSnapshot = saved?.sessionId === resumeSessionState?.sessionId &&

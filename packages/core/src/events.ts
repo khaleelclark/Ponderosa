@@ -121,6 +121,12 @@ export type AgentEvent =
   | { type: "file_change"; path: string; kind: FileChangeKind; diff?: string; callId?: string } // → Artifact
   | { type: "test_result"; passed: boolean; summary: string } // → Artifact
   | {
+      type: "computer_use_control";
+      executionId: string;
+      phase: "opened" | "operator" | "resumed" | "waiting" | "stopped" | "closed";
+      app: import("./dto/computer-use.js").ComputerUseApp;
+    }
+  | {
       type: "browser_session";
       sessionId: string;
       executionId: string;

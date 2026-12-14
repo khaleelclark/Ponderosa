@@ -23,6 +23,7 @@ export function workspaceAgentEventCategory(event: LogEvent): Extract<WorkspaceE
     case "tool_result":
     case "work_item_update":
     case "test_result":
+    case "computer_use_control":
     case "browser_session":
     case "browser_action":
     case "browser_console":

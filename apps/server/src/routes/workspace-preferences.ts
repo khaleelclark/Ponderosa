@@ -174,6 +174,7 @@ export function registerWorkspacePreferenceRoutes(
         });
       })) return reply.code(400).send({ error: `invalid ${key}` });
     }
+    if (Object.hasOwn(patch, "computerUseEnabled")) return reply.code(400).send({ error: "Use Computer Use settings." });
     if (patch.speech !== undefined && !validSpeechPreferences(patch.speech)) {
       return reply.code(400).send({ error: "invalid speech preferences" });
     }

@@ -2,6 +2,20 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/computer-use/engine.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in Linux host desktop driver and built server; controlled provider"
+    },
+    {
+      "path": "tests/computer-use/session.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable driver"
+    },
+    {
       "path": "tests/branches/deployment-effects.test.mjs",
       "feature": "branches",
       "lane": "web",

@@ -1,4 +1,5 @@
 import {
+  PONDEROSA_COMPUTER_USE_TOOL,
   PONDEROSA_COORDINATE_TOOL,
   PONDEROSA_CREATE_MANAGED_AGENT_TOOL,
   PONDEROSA_DECISION_TOOL,
@@ -34,7 +35,8 @@ export function createProviderDynamicToolHandler(
     const isDirectory = call.name === PONDEROSA_TEAM_DIRECTORY_TOOL.name;
     const workspaceOperation=call.name.startsWith('ponderosa_workspace_')?call.name.slice('ponderosa_workspace_'.length):call.name==='ponderosa_assistant_check'?'check':undefined;
     const replyStream = call.name === PONDEROSA_VOICE_REPLY_TOOL.name || call.name === PONDEROSA_REPLY_STREAM_TOOL.name;
-    const url = call.name === PONDEROSA_REPLY_STREAM_TOOL.name ? "/api/agent-reply-stream" : workspaceOperation ? '/api/agent-workspace' : localMemoryOperation ? "/api/agent-local-memory" : call.name === PONDEROSA_VOICE_REPLY_TOOL.name ? "/api/agent-voice-reply" : call.name === PONDEROSA_CREATE_MANAGED_AGENT_TOOL.name
+    const computerUse = call.name === PONDEROSA_COMPUTER_USE_TOOL.name;
+    const url = computerUse ? "/api/agent-computer-use" : call.name === PONDEROSA_REPLY_STREAM_TOOL.name ? "/api/agent-reply-stream" : workspaceOperation ? '/api/agent-workspace' : localMemoryOperation ? "/api/agent-local-memory" : call.name === PONDEROSA_VOICE_REPLY_TOOL.name ? "/api/agent-voice-reply" : call.name === PONDEROSA_CREATE_MANAGED_AGENT_TOOL.name
       ? "/api/agent-spawn"
       : call.name === PONDEROSA_DECISION_TOOL.name
         ? "/api/agent-decisions"
@@ -73,6 +75,13 @@ export function createProviderDynamicToolHandler(
           : call.arguments ?? {}) } : {}),
     });
     const success = response.statusCode >= 200 && response.statusCode < 300;
+    if (success && computerUse && response.headers["content-type"] === "image/png") {
+      return {
+        success,
+        text: response.headers["x-ponderosa-computer-view"] as string,
+        imageUrl: `data:image/png;base64,${response.rawPayload.toString("base64")}`,
+      };
+    }
     let text = response.body;
     if (!success) {
       try {

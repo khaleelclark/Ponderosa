@@ -40,14 +40,14 @@ const ACTIVITY_EVENT_TYPES = new Set([
   "session_reset",
   "native_plan", "native_diff", "native_review",
   "command", "file_change", "test_result", "tool_call", "tool_result", "error",
-  "browser_session", "browser_action", "browser_console", "browser_screenshot",
+  "computer_use_control", "browser_session", "browser_action", "browser_console", "browser_screenshot",
   "context_rollover_triggered", "context_rollover_seed_overflow", "context_rollover_completed",
 ]);
 
 const RUN_OUTPUT_BREAKING_EVENT_TYPES = new Set([
   "native_plan", "native_diff", "native_review",
   "command", "tool_call", "tool_result", "file_change", "test_result", "error",
-  "browser_session", "browser_action", "browser_console", "browser_screenshot",
+  "computer_use_control", "browser_session", "browser_action", "browser_console", "browser_screenshot",
   "context_rollover_triggered", "context_rollover_seed_overflow", "context_rollover_completed",
 ]);
 

@@ -72,6 +72,8 @@ interface ThreadResponse { thread: { id: string }; model?: string }
 interface TurnResponse { turn: { id: string } }
 interface SteerResponse { turnId: string }
 interface DynamicToolCallParams {
+  threadId?: string;
+  turnId?: string;
   callId?: string;
   tool: string;
   namespace?: string | null;
@@ -656,6 +658,10 @@ export class CodexAppServerSession implements RuntimeSession {
         }
         if (session) await session.validateBillingMode();
         const call = params as DynamicToolCallParams;
+        if (call.tool === "ponderosa_computer_use" && (!session || !session.activeTurnId ||
+            call.threadId !== session.engineAgentId || call.turnId !== session.activeTurnId)) {
+          return { success: false, contentItems: [{ type: "inputText", text: "Computer Use requires the current Codex turn." }] };
+        }
         if (/^(?:request_user_input(?:_async)?|AskUserQuestion)$/iu.test(call.tool)) {
           throw new Error("Ponderosa cannot display this provider-native question. Call ponderosa_decision so the user receives it in their Chat.");
         }
@@ -667,7 +673,10 @@ export class CodexAppServerSession implements RuntimeSession {
         });
         return {
           success: result.success,
-          contentItems: [{ type: "inputText", text: result.text }],
+          contentItems: [
+            { type: "inputText", text: result.text },
+            ...(result.imageUrl ? [{ type: "inputImage", imageUrl: result.imageUrl }] : []),
+          ],
         };
       },
     });
@@ -1757,7 +1766,7 @@ export function mapCodexAppServerNotification(
       type: "tool_call",
       id: typeof item.id === "string" ? item.id : "dynamic-tool",
       name: `${namespace}${String(item.tool ?? "tool")}`,
-      input: item.arguments,
+      input: item.tool === "ponderosa_computer_use" ? {} : item.arguments,
     }];
   }
   if (notification.method === "item/completed" && item.type === "dynamicToolCall") {
@@ -1778,7 +1787,9 @@ export function mapCodexAppServerNotification(
     }
     const normalized = normalizedToolResult(
       typeof item.id === "string" ? item.id : "dynamic-tool",
-      JSON.stringify(item.contentItems ?? []), isError,
+      JSON.stringify(Array.isArray(item.contentItems)
+        ? item.contentItems.filter(content => object(content)?.type !== "inputImage")
+        : []), isError,
     );
     return [{ ...normalized, ...(voiceReplyStreamId && normalized.isError !== true ? { voiceReplyStreamId, isError: false } : {}) }];
   }

@@ -96,6 +96,7 @@ export const CAPABILITY_IDS = {
   workspaceStartWork:'workspace.start_work',
   memoryRead:"memory.read",
   memoryWrite:"memory.write",
+  computerUse: "computer.use",
   browserRead: "browser.read",
   browserInteract: "browser.interact",
   managedAgentCreate: "agents.create_managed",
@@ -112,6 +113,14 @@ export const BUILT_IN_CAPABILITIES: CapabilityDescriptor[] = [
  {id:CAPABILITY_IDS.workspaceStartWork,categoryId:'agents',categoryLabel:'Agent actions',label:'Start work across Projects',description:'Create or ask an Agent to work in another registered Chat. Human source and destination restrictions both apply.',runtimeToolNames:['ponderosa_workspace_start_work']},
   {id:CAPABILITY_IDS.memoryRead,categoryId:"files",categoryLabel:"Files",label:"Read memory",description:"Read explicitly published Chat memory and granted installation-global memory.",runtimeToolNames:["ponderosa_local_memory_get","ponderosa_local_memory_search","ponderosa_local_memory_history"]},
   {id:CAPABILITY_IDS.memoryWrite,categoryId:"files",categoryLabel:"Files",label:"Write memory",description:"Publish supplied facts to Chat or installation-global memory, subject to human capability settings.",runtimeToolNames:["ponderosa_local_memory_save","ponderosa_local_memory_update","ponderosa_local_memory_forget"]},
+  {
+    id: CAPABILITY_IDS.computerUse,
+    categoryId: "browser",
+    categoryLabel: "Browser",
+    label: "Use the host desktop",
+    description: "View and control permitted apps in the Engine’s separate desktop while Computer Use is enabled.",
+    runtimeToolNames: ["ponderosa_computer_use"],
+  },
   {
     id: CAPABILITY_IDS.browserRead,
     categoryId: "browser",

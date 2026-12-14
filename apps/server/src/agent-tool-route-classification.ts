@@ -20,6 +20,7 @@ export const AGENT_API_ROUTES = [
   { path: "/api/agent-coordinate", match: "exact", audience: "agent" },
   { path: "/api/agent-request-updates", match: "exact", audience: "agent" },
   { path: "/api/agent-spawn", match: "exact", audience: "agent" },
+  { path: "/api/agent-computer-use", match: "exact", audience: "agent" },
   { path: "/api/agent-browser", match: "exact", audience: "agent" },
   { path: "/api/agent-decisions", match: "exact", audience: "agent" },
   { path: "/api/agent-management", match: "exact", audience: "agent" },

@@ -47,6 +47,9 @@ import {
 } from "./app-contracts.js";
 import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
+import { ComputerUseSessions } from "./computer-use/session.js";
+import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
+import { registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
 import { createCommunicationProjectionReconciler } from "./communication-projection-reconciler.js";
@@ -512,8 +515,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     browserProfiles,
     browserSessions,
     closeAgentBrowsers,
-    closeRunBrowser,
-    closeRunBrowserAfterRun,
+    closeRunBrowser: closeRunBrowserOnly,
+    closeRunBrowserAfterRun: closeRunBrowserOnlyAfterRun,
     projectBrowserDto,
     projectBrowserGrants,
     projectBrowserScope,
@@ -573,6 +576,16 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
+  const desktopSessions = new ComputerUseSessions(opts.dataDir, startLinuxComputerUse,
+    () => app.log.warn("Computer Use desktop cleanup is pending"));
+  const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") && linuxComputerUseAvailable();
+  const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
+  };
+  const closeRunBrowserAfterRun: typeof closeRunBrowserOnlyAfterRun = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnlyAfterRun(agentId, run, reason),
+      desktopSessions.closeForRun(run.runId).catch(() => app.log.warn("Computer Use desktop cleanup is pending"))]);
+  };
   const agentMessageCapabilities = new Map<string, AgentMessageCapability>();
   // An agent can request rollover while its capability is live. The reset is
   // applied only after the turn ends, so it never destroys an in-flight session.
@@ -1071,6 +1084,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
     startDrained: opts.startDrained,
     browserBrokerHold: () => brokerHold,
     browserRecoveryIncomplete: () => browserRecoveryIncomplete,
+    desktopStatus: () => desktopSessions.authorityStatus(),
+    closeDesktop: () => desktopSessions.shutdown(),
     workflowStatus:()=>{
       const scripts=branchScripts?.authorityStatus();
       if(!scripts)return undefined;
@@ -1153,7 +1168,22 @@ app.server.on("upgrade", linkPreviewUpgrade);
     wakeScheduler:()=>coordinationV3Scheduler.notify(),publishPause:publishMessageDeliveryChanged,
     logError:(error,operation)=>app.log.error({err:error,operation},'access revocation notification failed')});
   // Stop new scheduler/resource admissions before the existing memory fence.
-  app.addHook('preClose',async()=>{app.prepareForShutdown();coordinationV3Scheduler.requestStop();});
+  app.addHook("preClose", async () => {
+    app.prepareForShutdown();
+    coordinationV3Scheduler.requestStop();
+    await desktopSessions.shutdown();
+  });
+  registerComputerUseRoutes(app, {
+    store, workspace, activeRuns, capabilities: agentMessageCapabilities, sessions: desktopSessions,
+    available: desktopAvailable, ownsRun: capabilityOwnsAuthoritativeRun,
+    report: (agentId, run, event) => {
+      void persistRuntimeEvent(agentId, run, event).catch(() => app.log.warn("Computer Use activity could not be recorded"));
+    },
+    liveOwner: (projectId, agentId, conversationId) => !closed && !deletingProjectIds.has(projectId) &&
+      !deletingAgentIds.has(agentId) && !deletingConversationIds.has(conversationId),
+    publishWorkspaceSince,
+    notifyScheduler: () => coordinationV3Scheduler.notify(),
+  });
   registerLocalMemory(app,{opts,store,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
@@ -1633,7 +1663,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
       } else resolveOperationalNotification(key);
     },
   });
-  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,policyChange:activeAccessRevocation.policyChange});
+  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,computerUseAvailable: desktopAvailable, policyChange: apply => {
+    const result = activeAccessRevocation.policyChange(apply);
+    desktopSessions.invalidateIfRestricted();
+    return result;
+  }});
   const outputApps=new OutputAgentApps(store,branches,workspace,application.createChat,application.packageEngine,async preferred=>{
     for(const [id,registration] of engines){
       if((preferred&&id!==preferred)||!providerEnabled(id))continue;

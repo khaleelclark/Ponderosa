@@ -235,6 +235,20 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
         executionId: item.executionId,
         entry: { ...base, kind: "error", message: event.message },
       };
+    case "computer_use_control": {
+      const labels = {
+        opened: "Desktop opened",
+        operator: "Operator interacting",
+        resumed: "Agent control resumed",
+        waiting: "Waiting for operator input",
+        stopped: "Computer Use stopped",
+        closed: "Desktop closed",
+      };
+      return {
+        executionId: item.executionId,
+        entry: { ...base, kind: "notice", title: labels[event.phase], detail: event.app === "editor" ? "Text editor" : "Browser" },
+      };
+    }
     case "browser_session":
     case "browser_action":
     case "browser_console":
