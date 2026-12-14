@@ -171,6 +171,19 @@ try {
       status: "pass",
       detail: `${identity.exactVersion} (${identity.bundleVersion}) ${identity.exactCommit}`,
     });
+    const editorApp = path.join(installedApplication, "Contents", "Helpers", "Ponderosa Computer Use Editor.app");
+    assert(capture("plutil", [
+      "-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(editorApp, "Contents", "Info.plist"),
+    ]).trim() === "app.ponderosa.computer-use.editor", "Unexpected Computer Use Editor bundle identity.");
+    verifyMacosApplication(editorApp);
+    const editorExecutable = path.join(editorApp, "Contents", "MacOS", "ponderosa-computer-use-editor");
+    run(editorExecutable, ["--self-test"]);
+    installerChecks.push({
+      id: "macos-computer-use-editor",
+      status: "pass",
+      detail: "Signed nested Editor identity and deterministic input fence passed without opening windows",
+    });
+
   }
 
   const installedSymlinks = auditPortableSymlinkTree(installedRoot, {

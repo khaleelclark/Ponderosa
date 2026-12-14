@@ -24,6 +24,7 @@ import {
 } from "./qualification/symlink-portability.mjs";
 import { expectedMacosBundleIdentity } from "./qualification/macos-bundle-metadata.mjs";
 import { assertBuildVersion } from "./beta-version.mjs";
+import { packageMacosEditor } from "./macos-computer-use/package-editor.mjs";
 import { signMacosApplication } from "./qualification/macos-code-signing.mjs";
 import { debianDependencies } from "./qualification/debian-dependencies.mjs";
 import { pruneOnnxLinuxX64Payloads } from "./bundle-privacy.mjs";
@@ -228,6 +229,7 @@ if (format === "dmg") {
   if (notaryProfile && !signingIdentity) {
     throw new Error("Notarization requires PONDEROSA_MACOS_SIGN_IDENTITY.");
   }
+  packageMacosEditor(app, identity.bundleVersion, signingIdentity);
   signMacosApplication(app, signingIdentity);
   const target = path.join(output, `${artifactBase}.dmg`);
   rmSync(target, { force: true });
