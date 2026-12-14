@@ -1,0 +1,342 @@
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { ComputerUseError, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
+
+type Child = ChildProcessByStdio<Writable, Readable, null>;
+type Packet = Record<string, unknown>;
+type Operation = "frame" | "input" | "close";
+const width = 640;
+const height = 360;
+const maxFrameBytes = 4 * 1024 * 1024;
+const maxLineBytes = Math.ceil(maxFrameBytes / 3) * 4 + 1024;
+const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const pngEnd = Buffer.from("0000000049454e44ae426082", "hex");
+const run = promisify(execFile);
+
+function installedHelper(): string | undefined {
+  if (process.platform !== "darwin" || process.arch !== "arm64") return undefined;
+  try {
+    const directory = realpathSync(path.dirname(fileURLToPath(import.meta.url)));
+    const contents = path.resolve(directory, "../../../../../..");
+    const root = path.join(contents, "Resources", "Ponderosa");
+    if (path.basename(contents) !== "Contents" || !path.dirname(contents).endsWith(".app") ||
+        directory !== path.join(root, "app", "server", "dist", "computer-use") ||
+        realpathSync(process.execPath) !== path.join(root, "runtime", "node")) return undefined;
+    const helper = path.join(contents, "Helpers", "Ponderosa Computer Use Editor.app", "Contents", "MacOS",
+      "ponderosa-computer-use-editor");
+    if (realpathSync(helper) !== helper || !statSync(helper).isFile()) return undefined;
+    accessSync(helper, constants.X_OK);
+    return helper;
+  } catch {
+    return undefined;
+  }
+}
+
+export function macEditorAvailable(): boolean {
+  return installedHelper() !== undefined;
+}
+
+export interface MacEditorDiagnostics {
+  installed: boolean;
+  graphicalSession: boolean;
+  screenRecording: boolean;
+  code: "ready" | "helperUnavailable" | "graphicalSession" | "permission" | "preflightFailed";
+}
+
+export async function macEditorDiagnostics(): Promise<MacEditorDiagnostics> {
+  const helper = installedHelper();
+  const unavailable = { graphicalSession: false, screenRecording: false };
+  if (!helper) return { ...unavailable, installed: false, code: "helperUnavailable" };
+  try {
+    const { stdout } = await run(helper, ["--preflight"], { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
+    const packet = JSON.parse(stdout) as Packet;
+    if (typeof packet.graphicalSession !== "boolean" || typeof packet.screenRecording !== "boolean" ||
+        (!packet.graphicalSession && packet.screenRecording)) throw protocolError();
+    return {
+      installed: true, graphicalSession: packet.graphicalSession, screenRecording: packet.screenRecording,
+      code: !packet.graphicalSession ? "graphicalSession" : packet.screenRecording ? "ready" : "permission",
+    };
+  } catch {
+    return { ...unavailable, installed: true, code: "preflightFailed" };
+  }
+}
+
+export class MacEditorStartupCleanupError extends AggregateError {
+  constructor(startup: unknown, cleanup: unknown, readonly retryCleanup: () => Promise<void>) {
+    super([startup, cleanup], "Mac Editor startup cleanup is pending.");
+  }
+}
+
+function protocolError(): ComputerUseError {
+  return new ComputerUseError(503, "mac_editor_protocol", "The Mac Editor helper returned an invalid response.");
+}
+
+function nativeError(code: unknown): ComputerUseError {
+  switch (code) {
+    case "permission":
+      return new ComputerUseError(503, "mac_editor_permission", "Screen Recording access is required for the Mac Editor.");
+    case "graphicalSession":
+      return new ComputerUseError(503, "mac_editor_graphical_session", "Start the Engine in a signed-in Mac desktop session.");
+    case "humanActive":
+      return new ComputerUseError(409, "operator_active", "The Mac Editor is waiting for the operator to yield control.");
+    case "staleFrame":
+    case "geometryChanged":
+      return new ComputerUseError(409, "fresh_screen_required", "Inspect a fresh Mac Editor frame before acting.");
+    case "unsupportedInput":
+    case "invalidInput":
+      return new ComputerUseError(400, "invalid_input", "Use plain text or a supported editing key in the Mac Editor.");
+    default:
+      return new ComputerUseError(503, "mac_editor_unavailable", "The Mac Editor could not complete the operation.");
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+// The bounded wait keeps the underlying child request alive after the caller cancels.
+function bounded<T>(promise: Promise<T>, timeout: number, signal?: AbortSignal): Promise<T> {
+  let timer: NodeJS.Timeout;
+  let abort: (() => void) | undefined;
+  return new Promise<T>((resolve, reject) => {
+    abort = () => reject(signal?.reason);
+    timer = setTimeout(() => reject(new Error("Mac Editor helper timed out.")), timeout);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    promise.then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timer);
+    if (abort) signal?.removeEventListener("abort", abort);
+  });
+}
+
+function decodeFrame(value: unknown): Buffer {
+  if (typeof value !== "string" || value.length > Math.ceil(maxFrameBytes / 3) * 4) throw protocolError();
+  const png = Buffer.from(value, "base64");
+  if (png.length < 45 || png.length > maxFrameBytes || png.toString("base64") !== value ||
+      !png.subarray(0, 16).equals(pngHeader) || !png.subarray(-12).equals(pngEnd) ||
+      png.readUInt32BE(16) !== width ||
+      png.readUInt32BE(20) !== height) throw protocolError();
+  return png;
+}
+
+interface Timeouts { startup: number; response: number; graceful: number; kill: number }
+
+export function createMacEditorLauncher(
+  spawnHelper: () => Child,
+  times: Timeouts = { startup: 13_000, response: 13_000, graceful: 1100, kill: 1000 },
+): (options: DesktopLaunch) => Promise<ComputerUseDesktop> {
+  return async options => {
+    if (options.app !== "editor") throw nativeError("unsupportedInput");
+    options.signal.throwIfAborted();
+    const child = spawnHelper();
+    const ready = deferred<void>();
+    const exited = deferred<void>();
+    const lost = new AbortController();
+    let didExit = false;
+    let started = false;
+    let healthy = true;
+    let closing: Promise<void> | undefined;
+    let closedForCommands = false;
+    let closeSent = false;
+    let nextId = 0;
+    let revision = 0;
+    let observation: number | undefined;
+    let pending: (ReturnType<typeof deferred<Packet>> & {
+      id: number; op: Operation; revision: number; timer: NodeJS.Timeout;
+    }) | undefined;
+
+    function fail(error: unknown) {
+      healthy = false;
+      observation = undefined;
+      ready.reject(error);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+        pending = undefined;
+      }
+      lost.abort(error);
+    }
+
+    function finishExit() {
+      didExit = true;
+      exited.resolve();
+    }
+
+    child.once("exit", finishExit);
+    child.once("close", () => {
+      if (!child.pid && !didExit) finishExit(); // Spawn failed without owning a process.
+      fail(nativeError("closed"));
+    });
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    child.stdout.on("end", () => {
+      if (!didExit && !closeSent) fail(nativeError("closed"));
+    });
+
+    function notify(packet: Packet) {
+      switch (packet.event) {
+        case "ready":
+          if (started || closedForCommands || packet.revision !== 0 || packet.width !== width || packet.height !== height ||
+              packet.mode !== "foreground") throw protocolError();
+          started = true;
+          ready.resolve();
+          break;
+        case "unavailable":
+          if (started || typeof packet.code !== "string") throw protocolError();
+          fail(nativeError(packet.code));
+          break;
+        case "localInput":
+          if (!started || packet.revision !== revision + 1) throw protocolError();
+          revision++;
+          observation = undefined;
+          if (!closedForCommands && !options.signal.aborted) options.onOperatorInput();
+          break;
+        case "closed":
+          if (!started) throw protocolError();
+          fail(nativeError("closed"));
+          break;
+        default:
+          throw protocolError();
+      }
+    }
+
+    function accept(packet: Packet) {
+      if (typeof packet.event === "string" && packet.id === undefined) { notify(packet); return; }
+      if (!pending || packet.id !== pending.id || typeof packet.ok !== "boolean" ||
+          (!packet.ok && typeof packet.code !== "string")) throw protocolError();
+      if (pending.op === "frame" && packet.ok &&
+          (typeof packet.revision !== "number" || !Number.isSafeInteger(packet.revision) ||
+            packet.revision < pending.revision || packet.revision > revision)) throw protocolError();
+      if (pending.op === "input" && packet.ok) {
+        if (packet.revision !== pending.revision + 1 || pending.revision !== revision) throw protocolError();
+        revision++;
+      }
+      const request = pending;
+      pending = undefined;
+      clearTimeout(request.timer);
+      request.resolve(packet);
+    }
+
+    let fragments: Buffer[] = [];
+    let bytes = 0;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (!healthy) return;
+      try {
+        let start = 0;
+        while (start < chunk.length && healthy) {
+          const newline = chunk.indexOf(10, start);
+          const part = chunk.subarray(start, newline === -1 ? chunk.length : newline);
+          bytes += part.length;
+          if (bytes > maxLineBytes || fragments.length >= 1024) throw protocolError();
+          fragments.push(part);
+          if (newline === -1) break;
+          const packet = JSON.parse(Buffer.concat(fragments, bytes).toString("utf8")) as Packet;
+          fragments = [];
+          bytes = 0;
+          if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw protocolError();
+          accept(packet);
+          start = newline + 1;
+        }
+      } catch {
+        fail(protocolError());
+      }
+    });
+
+    function send(op: Operation, data: Packet = {}): Promise<Packet> {
+      if (!healthy || didExit || pending) return Promise.reject(nativeError("closed"));
+      const id = ++nextId;
+      const line = JSON.stringify({ id, op, ...data }) + "\n";
+      if (Buffer.byteLength(line) > 8192) return Promise.reject(nativeError("invalidInput"));
+      const result = deferred<Packet>();
+      const timer = setTimeout(() => fail(protocolError()), times.response);
+      pending = { ...result, id, op, revision, timer };
+      child.stdin.write(line, error => { if (error) fail(error); });
+      return result.promise;
+    }
+
+    function close(): Promise<void> {
+      if (closing) return closing;
+      observation = undefined;
+      closedForCommands = true;
+      closing = (async () => {
+        if (didExit) return;
+        if (started && healthy && !closeSent) {
+          try {
+            if (pending) await bounded(pending.promise, times.graceful);
+            closeSent = true; // At most one native close, even if its acknowledgment is lost.
+            await bounded(send("close"), times.graceful);
+            await bounded(exited.promise, times.graceful);
+            return;
+          } catch { /* Confirm process exit through the fallback below. */ }
+        }
+        if (didExit) return;
+        child.kill("SIGTERM");
+        try { await bounded(exited.promise, times.kill); }
+        catch {
+          child.kill("SIGKILL");
+          await bounded(exited.promise, times.kill);
+        }
+      })().finally(() => { closing = undefined; });
+      return closing;
+    }
+
+    try {
+      await bounded(ready.promise, times.startup, options.signal);
+      options.signal.throwIfAborted();
+      if (!healthy || didExit) throw nativeError("closed");
+    } catch (error) {
+      try { await close(); }
+      catch (cleanup) { throw new MacEditorStartupCleanupError(error, cleanup, close); }
+      throw error;
+    }
+
+    function assertOperation(signal: AbortSignal) {
+      options.signal.throwIfAborted();
+      signal.throwIfAborted();
+      if (closedForCommands || didExit || !healthy) throw nativeError("closed");
+    }
+
+    return {
+      width, height, lost: lost.signal, close,
+      async frame(signal) {
+        assertOperation(signal);
+        observation = undefined;
+        const before = revision;
+        const response = await bounded(send("frame"), times.response, AbortSignal.any([options.signal, signal]));
+        assertOperation(signal);
+        if (!response.ok) throw nativeError(response.code);
+        if (response.revision !== before || revision !== before) throw nativeError("staleFrame");
+        let png: Buffer;
+        try { png = decodeFrame(response.png); }
+        catch (error) { fail(error); throw error; }
+        observation = revision;
+        return png;
+      },
+      async input(input, signal) {
+        assertOperation(signal);
+        if (observation !== revision) throw nativeError("staleFrame");
+        const frame = observation;
+        observation = undefined;
+        const response = await bounded(send("input", { revision: frame, input }), times.response,
+          AbortSignal.any([options.signal, signal]));
+        assertOperation(signal);
+        if (!response.ok) throw nativeError(response.code);
+      },
+    };
+  };
+}
+
+export function startMacEditor(options: DesktopLaunch): Promise<ComputerUseDesktop> {
+  const helper = installedHelper();
+  if (!helper) return Promise.reject(nativeError("missingHelper"));
+  return createMacEditorLauncher(() => spawn(helper, ["--serve"], { stdio: ["pipe", "pipe", "ignore"] }))(options);
+}
