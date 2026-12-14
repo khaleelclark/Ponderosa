@@ -85,8 +85,7 @@ Enable **Allow Computer Use** in Settings, then ask an authorized Codex
 Agent to work in the editor. Open **Computer Use Viewer** from Settings
 or the Browser panel menu to see the Engine's desktop from any device.
 Click or type there to take priority. The Agent needs a fresh screenshot
-before it can continue. **Close Viewer** leaves the Run active. **Stop
-Computer Use** ends desktop control for the Run. Use the Browser panel
+before it can continue. **Close Viewer** leaves the Run active. **Stop Desktop** ends desktop control for the Run. Use the Browser panel
 for its existing browser workflows.
 
 ## Open Ponderosa
