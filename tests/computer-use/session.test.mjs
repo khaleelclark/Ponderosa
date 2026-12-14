@@ -116,3 +116,25 @@ test("input validation refuses out-of-bounds coordinates and unexpected key or t
     assert.throws(() => parseComputerInput(invalid, 100, 60), { code: "invalid_input" });
   }
 });
+
+test("a failed partial launch holds the seat until the driver confirms cleanup", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ponderosa-desktop-cleanup-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let canClean = false;
+  const sessions = new ComputerUseSessions(dir, async () => {
+    throw Object.assign(new Error("fixture partial launch"), { retryCleanup: async () => {
+      if (!canClean) throw new Error("fixture display remains");
+    } });
+  }, () => {});
+  const owner = {
+    run: {runId:"partial"}, agentId:"agent", agentName:"Fixture", conversationId:"chat",
+    signal: new AbortController().signal, authorized: () => true,
+  };
+  await assert.rejects(sessions.open(owner, "editor"), {code:"desktop_unavailable"});
+  await assert.rejects(sessions.shutdown(), /fixture display remains/);
+  assert.deepEqual(sessions.authorityStatus(), {active:true,closing:true,failed:true});
+  await assert.rejects(sessions.open({ ...owner, run:{runId:"other"} }, "editor"), {code:"desktop_busy"});
+  canClean = true;
+  await sessions.shutdown();
+  assert.deepEqual(sessions.authorityStatus(), {active:false,closing:false,failed:false});
+});
