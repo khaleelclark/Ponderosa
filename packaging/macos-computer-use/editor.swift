@@ -220,7 +220,10 @@ final class EditorDriver: NSObject, NSApplicationDelegate {
         guard graphicalSession() else { throw Refused.graphicalSession }
         guard CGPreflightScreenCaptureAccess() else { throw Refused.permission }
         let app = NSApplication.shared
-        guard app.setActivationPolicy(.regular) else { throw Refused.activationFailed }
+        // AppKit can refuse a redundant transition when the bundle is already regular.
+        guard app.activationPolicy() == .regular || app.setActivationPolicy(.regular) else {
+            throw Refused.activationFailed
+        }
         let bounds = NSRect(x: 0, y: 0, width: 640, height: 360)
         let window = EditorWindow(contentRect: bounds, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         let scroll = NSScrollView(frame: bounds)
