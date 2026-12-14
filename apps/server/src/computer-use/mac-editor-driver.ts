@@ -51,8 +51,8 @@ export interface MacEditorDiagnostics {
 export async function requestMacEditorPermission(): Promise<void> {
   const helper = installedHelper();
   if (!helper) throw nativeError("missingHelper");
-  const bundle = path.resolve(helper, "../../..");
-  await run("/usr/bin/open", ["-n", bundle, "--args", "--request-screen-recording"],
+  // macOS attributes capture permission to the Engine when it spawns the helper.
+  await run(helper, ["--request-screen-recording"],
     { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
 }
 

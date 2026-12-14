@@ -58,7 +58,7 @@ export function ComputerUseSettings() {
       {!macEditor.foregroundAllowed ? <Button disabled={change.isPending}
         onClick={() => change.mutate({ enabled: true, allowMacForeground: true })}>Allow Mac Editor in Foreground</Button> : null}
       {permission.data?.code === "permission" ? <>
-        <Typography variant="body2">Grant Screen Recording to Ponderosa Computer Use Editor on the Mac running the Engine.</Typography>
+        <Typography variant="body2">Grant Screen Recording to Ponderosa Engine on the Mac running it.</Typography>
         <Stack direction="row" spacing={1}>
           <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Open macOS Permission Prompt</Button>
           <Button disabled={permission.isFetching} onClick={() => void permission.refetch()}>Check Permission</Button>

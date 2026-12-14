@@ -11,13 +11,12 @@ rebuild can require the operator to grant Screen Recording again.
 The helper requires a graphical login. In Computer Use settings, enable
 Computer Use and choose **Allow Mac Editor in Foreground**. If Screen Recording
 access is missing, choose **Open macOS Permission Prompt** and grant access
-to Ponderosa Computer Use Editor on the Mac that runs the Engine. Use **Check
-Permission** to verify the change. Agent Runs never prompt.
+to Ponderosa Engine on the Mac that runs it. Use **Check Permission** to verify the change. Agent Runs never prompt.
 
 The Engine runs `--preflight` from its own launch context to check the graphical
 session and capture permission without opening a window. Only the operator's
-permission action opens the exact installed nested app with
-`--request-screen-recording`.
+permission action runs the installed helper with `--request-screen-recording`
+in the same launch context so macOS applies the grant to the Engine.
 
 ## Engine transport
 
@@ -49,7 +48,7 @@ outside this helper. It registers no global event monitor and posts no system
 input. Physical priority is scoped to local events in the owned Editor.
 
 Run the bundled executable with `--self-test` for target and revision checks.
-A packaged GUI acceptance run needs the exact helper's Screen Recording grant.
+A packaged GUI acceptance run needs the installed Engine's Screen Recording grant.
 Use a disposable document and capture verify before and after text input. Have
 an operator click in the Editor, observe the local event, reject the old
 revision and close the process. Also verify missing permission, user closure,
