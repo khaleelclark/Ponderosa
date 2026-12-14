@@ -5,7 +5,7 @@ import ScreenCaptureKit
 enum Refused: String, Error {
     case permission, graphicalSession, activationFailed, windowServerMissing, inventoryMissing, inventoryFailed
     case wrongWindow, windowHidden, geometryChanged, imageFailed
-    case staleFrame, humanActive, unsupportedInput, invalidInput
+    case staleFrame, focusRequired, humanActive, unsupportedInput, invalidInput
 }
 
 struct EditorFence {
@@ -249,6 +249,7 @@ final class EditorDriver: NSObject, NSApplicationDelegate {
         window.title = "Ponderosa Computer Use Editor"
         window.isReleasedWhenClosed = false
         window.center()
+        window.initialFirstResponder = editor
         window.makeFirstResponder(editor)
         window.makeKeyAndOrderFront(nil)
         app.activate()
@@ -311,9 +312,10 @@ final class EditorDriver: NSObject, NSApplicationDelegate {
         guard let editor, editor.window === window, var fence = window.fence,
             let input = request.input, let revision = request.revision else { throw Refused.invalidInput }
         guard window.isVisible, window.isKeyWindow, NSApplication.shared.isActive,
-            window.firstResponder === editor, ContinuousClock.now >= fence.humanUntil else {
-            throw Refused.humanActive
+            window.firstResponder === editor else {
+            throw Refused.focusRequired
         }
+        guard ContinuousClock.now >= fence.humanUntil else { throw Refused.humanActive }
         let pending: NSEvent.EventTypeMask = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown,
             .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
             .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel]

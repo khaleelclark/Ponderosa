@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ComputerUseSessions, parseComputerInput } from "../../apps/server/dist/computer-use/session.js";
+import { ComputerUseInputRefusal, ComputerUseSessions, parseComputerInput } from "../../apps/server/dist/computer-use/session.js";
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const click = { kind: "click", x: 5, y: 8 };
@@ -129,6 +129,28 @@ test("foreground viewer typing refreshes the native observation for every input"
   const next = await sessions.input(session, true, { kind: "type", text: "first" }, view.revision);
   await sessions.input(session, true, { kind: "type", text: "second" }, next.revision);
   assert.deepEqual(actions, ["first", "second"]);
+  await sessions.shutdown();
+});
+
+test("confirmed foreground refusal fences the frame without reporting an operator action", async () => {
+  const { sessions, owner, desktop } = fixture();
+  const a = owner("run");
+  const reports = [];
+  a.report = phase => reports.push(phase);
+  desktop.mode = "foreground";
+  desktop.input = async () => {
+    throw new ComputerUseInputRefusal(409, "mac_editor_focus_required", "Select the Editor.");
+  };
+  const view = await sessions.open(a, "editor");
+  const session = sessions.byOperator(view.id);
+  const { view: frame } = await sessions.frame(session, false);
+  const input = { kind: "type", text: "fixture" };
+  await assert.rejects(sessions.input(session, false, input, frame.revision), { code: "mac_editor_focus_required" });
+  await assert.rejects(sessions.input(session, true, input, frame.revision), { code: "fresh_screen_required" });
+  await assert.rejects(sessions.input(session, true, input, sessions.status().revision), { code: "mac_editor_focus_required" });
+  assert.equal(sessions.status().humanActive, true);
+  await sessions.frame(session, false);
+  assert.deepEqual(reports, ["opened"]);
   await sessions.shutdown();
 });
 

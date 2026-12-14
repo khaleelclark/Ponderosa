@@ -68,6 +68,19 @@ test("a native frame is consumed once and close waits for a confirmed exit", asy
   assert.deepEqual(f.kills, []);
 });
 
+test("a native focus refusal reports that input did not apply", async () => {
+  const f = fixture();
+  const options = editor();
+  const desktop = await f.launch(options);
+  await takeFrame(f, desktop);
+  const input = desktop.input({ kind: "type", text: "fixture" }, options.signal);
+  const id = f.requests.at(-1).id;
+  f.reply({ id, ok: false, code: "focusRequired" });
+  await assert.rejects(input, { code: "mac_editor_focus_required" });
+  assert.equal(desktop.lost.aborted, false);
+  await desktop.close();
+});
+
 test("local input invalidates both an old frame and a newer in-flight capture", async () => {
   let interventions = 0;
   const f = fixture();

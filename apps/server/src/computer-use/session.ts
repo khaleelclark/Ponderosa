@@ -54,6 +54,9 @@ export class ComputerUseError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
+// Only a driver that can prove no input was applied may use this error.
+export class ComputerUseInputRefusal extends ComputerUseError {}
+
 const humanQuietMs = 1800;
 const maxFrameBytes = 4 * 1024 * 1024;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -136,6 +139,7 @@ export class ComputerUseSessions {
         if (this.current !== session || controller.signal.aborted) return;
         session.revision++;
         session.observation = undefined;
+        session.operation?.controller.abort();
         this.recordOperatorInput(session);
       } }),
     ).catch((error: unknown) => {
@@ -252,7 +256,8 @@ export class ComputerUseSessions {
     session.observation = undefined;
     const preceding = session.operation;
     if (human) {
-      this.recordOperatorInput(session);
+      session.humanUntil = Date.now() + humanQuietMs;
+      preceding?.controller.abort();
       if (staleHumanFrame) throw this.refresh();
     }
     const controller = new AbortController();
@@ -280,8 +285,10 @@ export class ComputerUseSessions {
     try {
       await done;
       if (nextRevision !== session.revision) throw this.refresh();
+      if (human) this.recordOperatorInput(session);
       return this.dto(session);
-    } catch {
+    } catch (error) {
+      if (error instanceof ComputerUseInputRefusal) throw error;
       throw new ComputerUseError(409, "input_uncertain", "The input may have taken effect. Inspect the current screen before retrying.");
     } finally {
       if (session.operation === operation) {
@@ -295,7 +302,6 @@ export class ComputerUseSessions {
     if (session.humanActions === session.observedHumanActions) session.owner.report?.("operator", session.app);
     session.humanActions++;
     session.humanUntil = Date.now() + humanQuietMs;
-    session.operation?.controller.abort();
   }
 
   invalidateIfRestricted(): void {

@@ -5,7 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { MacEditorPermission } from "@ponderosa/core";
-import { ComputerUseError, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
+import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 type Packet = Record<string, unknown>;
@@ -90,14 +90,16 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(503, "mac_editor_permission", "Screen Recording access is required for the Mac Editor.");
     case "graphicalSession":
       return new ComputerUseError(503, "mac_editor_graphical_session", "Start the Engine in a signed-in Mac desktop session.");
+    case "focusRequired":
+      return new ComputerUseInputRefusal(409, "mac_editor_focus_required", "Select the native Ponderosa Computer Use Editor text area on the Mac, then inspect a fresh frame.");
     case "humanActive":
-      return new ComputerUseError(409, "operator_active", "The Mac Editor is waiting for the operator to yield control.");
+      return new ComputerUseInputRefusal(409, "operator_active", "The Mac Editor is waiting for the operator to yield control.");
     case "staleFrame":
     case "geometryChanged":
-      return new ComputerUseError(409, "fresh_screen_required", "Inspect a fresh Mac Editor frame before acting.");
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Editor frame before acting.");
     case "unsupportedInput":
     case "invalidInput":
-      return new ComputerUseError(400, "invalid_input", "Use plain text or a supported editing key in the Mac Editor.");
+      return new ComputerUseInputRefusal(400, "invalid_input", "Use plain text or a supported editing key in the Mac Editor.");
     default:
       return new ComputerUseError(503, "mac_editor_unavailable", "The Mac Editor could not complete the operation.");
   }
