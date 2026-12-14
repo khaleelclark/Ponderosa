@@ -778,6 +778,11 @@ export function registerAgentRuntimeToolRoutes(
       return chromeRoute && current?.id === chromeRoute.sessionId && current.localFallbackEligible === true &&
         !current.localActionUncertain && projectBrowserGrants.get(chatOwnerId) === initialChatGrant;
     };
+    if (operation === "act" && request.body.consequence === "submission" &&
+        (request.body.action !== "click" || typeof request.body.selector !== "string" || !request.body.selector.trim())) {
+      return reply.code(409).send({ code: "submission_selector_required",
+        error: "Submission requires a verified selector click on the current page." });
+    }
     const chromeAttempt = chromeRoute && operation === "act" && typeof request.body.attempt_id === "string" &&
       request.body.attempt_id.length > 0 && request.body.attempt_id.length <= 120
       ? request.body.attempt_id : undefined;

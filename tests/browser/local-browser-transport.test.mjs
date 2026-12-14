@@ -782,7 +782,10 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     if (wholeChrome) assert.equal(actions(second).at(-1).outcome, 'uncertain');
     assert.equal((await click(second)).status, 409);
     assert.equal(dispatched, 2);
+    provider.finish();
+    await f.settled(agent.id);
     f.ok(await f.api('POST', path + '/detached', {}, headers));
+    await client;
   } finally {
     await f.dispose();
     await client;
