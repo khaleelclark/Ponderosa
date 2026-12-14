@@ -14,6 +14,8 @@ export interface ComputerUseDesktop {
 export interface DesktopLaunch {
   app: ComputerUseApp;
   signal: AbortSignal;
+  // The driver fences input locally before reporting an intervention.
+  onOperatorInput(): void;
 }
 
 interface DesktopOwner {
@@ -127,7 +129,12 @@ export class ComputerUseSessions {
     }
     const controller = new AbortController();
     const started = Promise.resolve().then(
-      () => this.launch({ app, signal: controller.signal }),
+      () => this.launch({ app, signal: controller.signal, onOperatorInput: () => {
+        if (this.current !== session || controller.signal.aborted) return;
+        session.revision++;
+        session.observation = undefined;
+        this.recordOperatorInput(session);
+      } }),
     ).catch((error: unknown) => {
       if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {
         session.retryStartupCleanup = error.retryCleanup as () => Promise<void>;
@@ -240,10 +247,7 @@ export class ComputerUseSessions {
     session.observation = undefined;
     const preceding = session.operation;
     if (human) {
-      if (session.humanActions === session.observedHumanActions) session.owner.report?.("operator", session.app);
-      session.humanActions++;
-      session.humanUntil = Date.now() + humanQuietMs;
-      preceding?.controller.abort();
+      this.recordOperatorInput(session);
       if (staleHumanFrame) throw this.refresh();
     }
     const controller = new AbortController();
@@ -271,6 +275,13 @@ export class ComputerUseSessions {
         if (human) session.humanUntil = Date.now() + humanQuietMs;
       }
     }
+  }
+
+  private recordOperatorInput(session: Session): void {
+    if (session.humanActions === session.observedHumanActions) session.owner.report?.("operator", session.app);
+    session.humanActions++;
+    session.humanUntil = Date.now() + humanQuietMs;
+    session.operation?.controller.abort();
   }
 
   invalidateIfRestricted(): void {

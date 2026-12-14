@@ -80,6 +80,38 @@ test("human input preempts an outstanding Agent operation and discards the old o
   await sessions.shutdown();
 });
 
+test("local desktop intervention invalidates the frame and cancels Agent input", async () => {
+  const { sessions, owner, desktop, launched, actions } = fixture();
+  const a = owner("run");
+  const reports = [];
+  a.report = phase => reports.push(phase);
+  await sessions.open(a, "editor");
+  const session = sessions.byAgent(a.run);
+  const { view } = await sessions.frame(session, false);
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  const originalInput = desktop.input;
+  desktop.input = async (action, signal) => {
+    started();
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  };
+  const interrupted = assert.rejects(sessions.input(session, false, click, view.revision), { code: "input_uncertain" });
+  await ready;
+  launched[0].onOperatorInput();
+  await interrupted;
+  desktop.input = originalInput;
+  assert.deepEqual(actions, []);
+  assert.equal(sessions.status().humanActive, true);
+  await assert.rejects(sessions.input(session, false, click, view.revision), { code: "fresh_screen_required" });
+  const fresh = await sessions.waitForOperator(session);
+  await sessions.input(session, false, click, fresh.view.revision);
+  assert.deepEqual(actions, [click]);
+  assert.deepEqual(reports, ["opened", "operator", "waiting", "resumed"]);
+  await sessions.shutdown();
+  launched[0].onOperatorInput();
+  assert.deepEqual(reports, ["opened", "operator", "waiting", "resumed", "closed"]);
+});
+
 test("revocation fences a late screenshot and cleanup failure retains the desktop seat", async () => {
   const { sessions, owner, desktop, failures } = fixture();
   const a = owner("run");
