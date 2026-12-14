@@ -1,13 +1,23 @@
 # Linux Computer Use Browser provisioning
 
-The standard Linux package supports the offline Editor. Browser admission stays disabled until an administrator provisions a fixed system broker and the Engine can verify its custody. On the tested Pine host, ordinary Bubblewrap aborts in Chromium's sandbox helper and the systemd user manager returns `226/NAMESPACE` for the required namespace setup. A transient system unit can establish the required isolation and then start normal Chromium as a non-root user.
+The Debian package stages a fixed system broker, socket unit, sandbox root, relay and dedicated service account. The offline Editor remains available through its existing path. Browser is an administrator opt-in and needs a host with systemd private PID and network namespaces, Xvfb and stock Google Chrome at `/opt/google/chrome/chrome`. Ubuntu's unprivileged Bubblewrap and systemd user manager could not establish the required Chromium sandbox on the tested Pine host.
 
-A supported package needs all of the following.
+The administrator provisions these inputs.
 
-- A package-owned broker and system service with a fixed executable, configured service identity and authenticated Engine IPC. The Engine can request a Browser seat and close it by opaque lease ID. It cannot supply a systemd property, command, executable, host path, network rule or environment variable.
-- A package-owned minimal read-only root and audited read-only system mounts, with private device, PID, mount and network namespaces. The only per-seat mounts are the broker-verified leased profile, private desktop surfaces and the exact bound relay socket. The broker owns the entire private Xvfb and Chromium cgroup and confirms exit before releasing the profile lease. The desktop transport implements the existing Engine `ComputerUseDesktop` frame, input, loss and retryable close contract.
-- A broker-owned profile root and a lease record bound to the authorized Engine identity. The broker resolves the opaque ID below that root and verifies the exclusive lease immediately before mounting a profile. Authority loss aborts the relay and desktop. Concurrent or stale claimants cannot select, open or retain a profile.
-- A per-lease relay in a private, mode-0700 Engine directory. The guest's only egress is a dedicated loopback listener bridged to the one admitted Unix socket. The relay accepts HTTPS CONNECT on port 443 for fixed hostname and IPv4 pairs from trusted configuration. It dials the numeric pin, excludes special-use and local addresses, and requires the provisioner to list every external Engine or host IPv4 endpoint, including public ingress. Any shared pin with blocked ingress is unusable. IPv6, plain HTTP, wildcard hosts, dynamic DNS and unrestricted Internet access are outside this contract. Review pin and exclusion changes together before admitting another lease.
-- The Engine passes a current-lease assertion and lifetime abort signal to the relay. It starts the relay before the desktop is allowed to navigate. Lease cancellation closes active tunnels and the listening socket. A missing broker, invalid lease, incomplete destination inventory or teardown failure keeps Browser unavailable.
+- Create root-owned `/etc/ponderosa/linux-browser.json` with the four keys below. The Engine user is one non-root numeric UID. Give that user access through the `ponderosa-browser-client` group. The broker independently checks the connection's kernel peer UID.
+- Approve opaque per-Engine profile IDs. Use 32–64 lowercase ASCII letters and digits. A broker-owned parent under `/var/lib/ponderosa-linux-browser` holds each private profile. The broker mounts only the opened profile and holds the exclusive desktop seat until systemd reports an empty cgroup. Renderer and relay run as the separate `ponderosa-browser` account.
+- Configure exact HTTPS host and IPv4 pairs and include all public Engine and host ingress addresses in `blockedAddresses`. The relay also excludes local interface addresses and special-use IPv4 space. It connects to the numeric pin without DNS fallback. If a host shares a pin with blocked ingress, exclude the pin. Plain HTTP, IPv6 and general Internet access are outside this configuration.
+- Enable `ponderosa-linux-browser.socket` after the above inputs are provisioned. Package installation stages and registers the components. Activation remains an administrator action.
 
-The existing package installs no service with these privileges. Engine-process privilege escalation and generic operator-authorized systemd commands are outside this contract.
+```json
+{
+  "engineUid": 1000,
+  "profiles": ["replacewithapprovedopaqueprofilekey"],
+  "destinations": [{"hostname": "approved.example", "address": "PROVISIONED_PUBLIC_IPV4"}],
+  "blockedAddresses": ["ENGINE_PUBLIC_IPV4"]
+}
+```
+
+The Linux client exports `linuxBrowserBrokerAvailable()` and `startLinuxBrokeredBrowser({ profileId, signal })`. The latter returns the existing `ComputerUseDesktop` contract. Engine integration selects the profile below its own authorization, binds the signal to the exact Run, and awaits `close()` before releasing its ownership. The root-facing protocol accepts an approved profile ID and bounded typed desktop operations. It accepts no supplied executable, filesystem path, network rule, environment variable or systemd property. An Engine restart does not revive its old socket lease. A replacement seat requires confirmed cleanup.
+
+An installation without the required broker, site pins or provisioned profile refuses Browser. The AppImage path continues to support the offline Editor.

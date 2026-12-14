@@ -1,0 +1,10 @@
+[Unit]
+Description=Ponderosa fixed Linux Browser broker
+Requires=ponderosa-linux-browser.socket
+After=ponderosa-linux-browser.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/lib/ponderosa-linux-browser/broker.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+TimeoutStopSec=20

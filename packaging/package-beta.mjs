@@ -26,6 +26,7 @@ import { expectedMacosBundleIdentity } from "./qualification/macos-bundle-metada
 import { assertBuildVersion } from "./beta-version.mjs";
 import { packageMacosEditor } from "./macos-computer-use/package-editor.mjs";
 import { signMacosApplication } from "./qualification/macos-code-signing.mjs";
+import { stageLinuxBrowser } from "./linux-browser/stage.mjs";
 import { debianDependencies } from "./qualification/debian-dependencies.mjs";
 import { pruneOnnxLinuxX64Payloads } from "./bundle-privacy.mjs";
 
@@ -314,6 +315,16 @@ Terminal=false
   if (manifest.target.arch === "x64") {
     pruneOnnxLinuxX64Payloads(path.join(root, "opt", "ponderosa-engine", "resources", "Ponderosa", "app", "server", "node_modules", "onnxruntime-node"));
   }
+  stageLinuxBrowser(root);
+  writeExecutable(path.join(root, "DEBIAN", "postinst"), `#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -x /usr/bin/systemd-sysusers ]; then
+  /usr/bin/systemd-sysusers /usr/lib/sysusers.d/ponderosa-linux-browser.conf
+fi
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+  /usr/bin/systemctl daemon-reload
+fi
+`);
   // dpkg installs this as root; Chromium's setuid sandbox requires mode 4755.
   chmodSync(path.join(root, "opt", "ponderosa-engine", "chrome-sandbox"), 0o4755);
   rmSync(electronOutput, { recursive: true, force: true });
@@ -335,7 +346,7 @@ Terminal=false
     "Maintainer: Ponderosa Private Beta",
     "Section: devel",
     "Priority: optional",
-    `Depends: ${debianDependencies(path.join(root, "opt", "ponderosa-engine"))}, bubblewrap, xvfb, x11-xserver-utils, xdotool, python3, python3-tk`,
+    `Depends: ${debianDependencies(path.join(root, "opt", "ponderosa-engine"))}, bubblewrap, xvfb, x11-xserver-utils, xdotool, python3, python3-tk, xauth`,
     "Description: Self-hosted AI Agent orchestration workbench (private beta)",
     "",
   ].join("\n"));
