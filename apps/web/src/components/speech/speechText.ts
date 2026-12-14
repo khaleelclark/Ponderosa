@@ -49,15 +49,4 @@ export function insertSpeechText(
   };
 }
 
-/** Make common Markdown read naturally without changing the durable message. */
-export function speakableMessageText(value: string): string {
-  return value
-    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
-    .replace(/^\s{0,3}(?:#{1,6}|>|[-+*]|\d+[.)])\s+/gmu, "")
-    .replace(/```(?:[^\n]*)\n?([\s\S]*?)```/gu, "$1")
-    .replace(/`([^`]+)`/gu, "$1")
-    .replace(/[*_~]+/gu, "")
-    .replace(/\s+/gu, " ")
-    .trim();
-}
+export { speakableMessageText } from "@ponderosa/core";

@@ -573,7 +573,11 @@ function ChatPaneComponent({
                     agentTitle={agentId => agentId ? agentNameForId?.(agentId) ?? "Deleted Agent" : "You"}
                   />
                   {message.role === "assistant" || message.authorAgentId ? (
-                    <ReadAloudControls text={readAloudText} />
+                    <ReadAloudControls text={readAloudText} source={message.conversationId ?? conversationId ? {
+                      conversationId: (message.conversationId ?? conversationId)!,
+                      messageId: message.communicationEventId ?? message.id,
+                      agentId: fileOwnerAgentId,
+                    } : undefined} />
                   ) : null}
                 </>
               ),

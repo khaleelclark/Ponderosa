@@ -7,7 +7,7 @@ import NotesRoundedIcon from "@mui/icons-material/NotesRounded";
 import SendRoundedIcon from "@mui/icons-material/SendRounded";
 import MicNoneIcon from "@mui/icons-material/MicNone";
 import { Alert, Box, Button, Dialog, DialogContent, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
-import { DEFAULT_SPEECH_PREFERENCES, type AgentDto, type ConversationDetailDto, type ConversationMessageDto } from "@ponderosa/core";
+import { DEFAULT_SPEECH_PREFERENCES, speechPhrases, type AgentDto, type ConversationDetailDto, type ConversationMessageDto } from "@ponderosa/core";
 import { QueryObserver, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../../api";
@@ -16,7 +16,7 @@ import { useWorkspacePreferences } from "../../hooks/queries";
 import { queryKeys } from "../../queryKeys";
 import { publishConversationMessageReceipt } from "../../conversationMessageReceipt";
 import { androidTrackRecognitionUnqualified, dictationUnavailableReason, speechSynthesisUnavailableReason } from "./browserSpeech";
-import { speechSnapshot, startSpeech, primeSpeechFromUserGesture, startSpeechQueue, stopSpeech, subscribeSpeech, type SpeechQueue } from "./speechCoordinator";
+import { speechSnapshot, startSpeech, startPocketSpeech, resumeSpeech, primeSpeechFromUserGesture, startSpeechQueue, stopSpeech, subscribeSpeech, type SpeechQueue } from "./speechCoordinator";
 import { monitorSpeechSurfaceAccessibility, speechSurfaceIsAccessible } from "./speechSurfaceAccessibility";
 import { isSpokenEcho, speakableMessageText } from "./speechText";
 import { claimPageCapture, ownsPageCapture } from "./captureCoordinator";
@@ -24,6 +24,8 @@ import { useDictation } from "./useDictation";
 import { VoiceReplyBuffers, voiceTimingText, type VoiceTiming } from "./voiceReplyStream";
 import { voiceReplyInWindow } from "./voiceReply";
 import { VOICE_ATTEMPT_TTL, prepareVoiceCallAttempt, restoreVoiceCallAttempt, retainVoiceCallAttempt, settleVoiceCallAttempt, voiceCallAttemptCanRetry, type VoiceCallAttempt, type VoiceRoute } from "./voiceCallAttempt";
+
+import { preparePocketFromGesture, usePocketVoice, warmPocket } from "./pocketPlayer";
 
 type Phase = "ready" | "capture" | "review" | "sending" | "queued" | "waiting" | "loading" | "speaking" | "paused";
 type CallDraft = {text:string;timing:VoiceTiming};
@@ -151,7 +153,13 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
   const playback = useSyncExternalStore(subscribeSpeech, speechSnapshot);
   const preferences = workspace?.speech ?? DEFAULT_SPEECH_PREFERENCES;
   const preferencesRef = useRef(preferences); preferencesRef.current = preferences;
-  const ttsUnavailable = speechSynthesisUnavailableReason();
+  const pocketAvailable = Boolean(workspace?.pocketVoiceAvailable);
+  const [deviceVoice, setDeviceVoice] = useState(false);
+  const pocket = !deviceVoice && usePocketVoice(preferences, pocketAvailable);
+  const pocketRef = useRef(pocket); pocketRef.current = pocket;
+  const deviceUnavailable = speechSynthesisUnavailableReason();
+  const ttsUnavailable = pocket ? undefined : deviceUnavailable;
+  useEffect(() => { if (pocket) warmPocket(); }, [pocket]);
   const live = agents.some(a => a.id === agentId && member(a, projectId, conversationId));
   const liveRef = useRef(live); liveRef.current = live;
   // This observer is read-only and never drives speech or submission.
@@ -244,9 +252,17 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     if (playback.ownerId !== ownerId) { stopAutomatic(); abandon(); changePhase("ready"); return; }
     if (playback.status === "speaking") changePhase("speaking");
     else if (playback.status === "error" || playback.status === "stopped") {
-      stopAutomatic(); abandon(); changePhase("paused"); if (playback.error) setError(`${playback.error} Use Play reply or read the transcript.`);
+      stopAutomatic();
+      if (pocketRef.current && playback.status === "error") {
+        suppressedAudio.current = generation.current;
+        dictationRef.current.abandon();
+        releaseCapture();
+        setExpanded(true);
+      } else abandon();
+      changePhase("paused");
+      if (playback.error) setError(`${playback.error} Use Play reply or read the transcript.`);
     }
-  }, [playback, ownerId, changePhase, stopAutomatic, abandon]);
+  }, [playback, ownerId, changePhase, stopAutomatic, abandon, releaseCapture]);
   const listen = async () => {
     if (sttUnavailable || !live || !checked || mutedRef.current || blocked || deliveryBlocked.current || recovering || !handsFreeRef.current || microphoneOpening.current ||
         ['starting','listening','pausing','stopping'].includes(dictationRef.current.status)) return;
@@ -324,20 +340,29 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     if (!visibleReplyRef.current()) t.firstCommitted = undefined;
     publishTiming();
   };
-  const play = (spoken: string, current = generation.current) => {
+  const play = (spoken: string, current = generation.current, device = false) => {
     if (!alive.current || !liveRef.current || current !== generation.current || tombstoned.current === current || phaseRef.current === "capture") return;
     if (ttsUnavailable) { stopAutomatic(); changePhase("ready"); setNotice("Read the reply in Chat, then start the call deliberately."); return; }
     suppressedAudio.current=undefined;
     changePhase("loading");
-    startSpeech(ownerId, spoken, preferencesRef.current, () => root.current, () => {
+    const onComplete = () => {
       if (alive.current && current === generation.current) {
         changePhase("ready");
         if (handsFreeRef.current) listenRef.current();
       }
-    }, () => {
+    };
+    const onStart = () => {
       spokenSpans.current=[...spokenSpans.current,spoken].slice(-8);
       audioStarted(current);
-    },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined);
+    };
+    const capture = ownsPageCapture(captureOwner.current) ? captureOwner.current : undefined;
+    const exactReply = transcript.find(item => item.id === renderReply?.canonicalId && item.authorAgentId === agentId);
+    if (!device && pocketRef.current && exactReply) {
+      preparePocketFromGesture();
+      startPocketSpeech(ownerId, { kind: "message", conversationId, agentId,
+        messageId: exactReply.communicationEventId ?? exactReply.id }, preferencesRef.current,
+        () => root.current, onComplete, onStart, capture);
+    } else if (!deviceUnavailable) startSpeech(ownerId, spoken, preferencesRef.current, () => root.current, onComplete, onStart, capture);
   };
   const interruptLocalSpeech = () => {
     suppressedAudio.current=generation.current;
@@ -534,9 +559,11 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
           }
           if (!permitted) fail("Memory context could not be validated. Check Chat before continuing.", true);
           return permitted && valid();
-        }, () => { queuedPurposes.shift(); },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined);
+        }, () => { queuedPurposes.shift(); },ownsPageCapture(captureOwner.current)?captureOwner.current:undefined, undefined,
+          pocketRef.current ? text => observedRun.current ? { kind: "call", conversationId, agentId,
+            messageId, runId: observedRun.current, text, purpose: queuedPurposes[0] ?? "answer" } : undefined : undefined);
       }
-      for (const phrase of phrases) {
+      for (const phrase of pocketRef.current ? phrases.flatMap(text => text.length > 240 ? [...speechPhrases(text)] : [text]) : phrases) {
         const queuedAt = performance.now();
         queuedPurposes.push(purpose);
         if (!queue.append(phrase)) { fail(speechSnapshot().error ?? "Browser speech paused. Read the reply in Chat."); break; }
@@ -692,7 +719,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
         if (timing.current) { timing.current.completedAt = answer.createdAt; timing.current.firstReceived ??= performance.now(); publishTiming(); }
         canonicalSeen = true;
         try {
-          const tail = buffer.finish(reply.text);
+          const tail = buffer.finish(reply.text, pocketRef.current);
           append(tail);
           if (cancelled) {
             changePhase("ready");
@@ -799,6 +826,9 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
               draft ? { id: createClientId(), text: draft } : undefined) === false) return;
             end();
           }} sx={{minHeight:44}}>Open Chat</Button>}
+            {playback.ownerId === ownerId && playback.status === "gesture" && <Button onClick={() => { void resumeSpeech(); }}>Play reply audio</Button>}
+          {pocket && playback.ownerId === ownerId && playback.status === "error" && !deviceUnavailable &&
+            <Button onClick={() => { setDeviceVoice(true); if (playText) play(playText, generation.current, true); }}>Use device voice{playText ? " from start" : ""}</Button>}
           {notice && <Alert severity="info">{notice}</Alert>}
           {error && <Alert severity="warning">{permissionError ? <>
             Microphone access denied. Allow access in browser settings, then reconnect.
@@ -819,7 +849,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
             {text.trim()&&!recording&&!inFlight && <Button disabled={Boolean(attempt.current)||blocked} onClick={()=>{captureTiming.current={};textRef.current="";setText("");}}>Clear Draft</Button>}
             {handsFree&&recording&&<Button onClick={()=>{stopAutomatic();dictation.abandon();changePhase("review");}}>Review Before Sending</Button>}
             {(phase==="loading"||phase==="speaking")&&<Button onClick={interruptLocalSpeech}>Stop Speaking</Button>}
-            {playText&&!inFlight&&!recording&&!ttsUnavailable&&<Button onClick={()=>play(playText)}>Play Reply</Button>}
+            {playText&&!inFlight&&!recording&&!ttsUnavailable&&<Button onClick={()=>play(playText)}>{playback.error ? "Retry reply from start" : "Play Reply"}</Button>}
             {replyPending&&observedRun.current&&<Button color="error" onClick={async()=>{const targetRunId=observedRun.current;if(!targetRunId)return;stopAutomatic();abandon();changePhase("paused");try{await api.cancelRun(agentId,{targetRunId,idempotencyKey:createClientId()});setNotice("Reply cancelled. Reconnect when ready.");}catch{setError("Cancellation could not be confirmed. Check Chat; audio is stopped.");}}}>Cancel Reply</Button>}
           </Stack>
           {latency&&<Box component="details"><Box component="summary" sx={{cursor:"pointer",minHeight:44,display:"flex",alignItems:"center",fontSize:12,color:"text.secondary"}}>Call timing</Box><Typography aria-label="Call Timing" variant="caption">{latency}</Typography></Box>}
@@ -833,7 +863,7 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
           <Stack spacing={1} alignItems="center"><Button color="inherit" variant="text" aria-label={muted?"Unmute Microphone":"Mute Microphone"} aria-pressed={muted} disabled={Boolean(sttUnavailable)||(!handsFree&&!recording&&!muted)} onClick={toggleMute} sx={{...roundControl,bgcolor:muted?"text.primary":"action.hover",color:muted?"background.paper":"text.primary","&:hover":{bgcolor:muted?"text.secondary":"action.selected"}}}>{muted?<MicOffIcon/>:<MicNoneIcon/>}</Button><Typography variant="caption" color="text.secondary">{muted?"Unmute":"Mute"}</Typography></Stack>
           {showCallControl && <Stack spacing={1} alignItems="center">
             {phase==="paused"?<Button color="inherit" variant="text" aria-label="Reconnect Call" disabled={recovering||blocked} onClick={()=>{void resume();}} sx={{...roundControl,bgcolor:"primary.main",color:"primary.contrastText","&:hover":{bgcolor:"primary.dark"}}}><PhoneIcon/></Button>
-              :<Button color="inherit" variant="text" aria-label={handsFree?"Listen":"Start Call"} disabled={cannotStart} onClick={() => { primeSpeechFromUserGesture(); startCall(); }} sx={{...roundControl,bgcolor:"primary.main",color:"primary.contrastText","&:hover":{bgcolor:"primary.dark"}}}><PhoneIcon/></Button>}
+              :<Button color="inherit" variant="text" aria-label={handsFree?"Listen":"Start Call"} disabled={cannotStart} onClick={() => { if (pocket) { preparePocketFromGesture(); warmPocket(); } else primeSpeechFromUserGesture(); startCall(); }} sx={{...roundControl,bgcolor:"primary.main",color:"primary.contrastText","&:hover":{bgcolor:"primary.dark"}}}><PhoneIcon/></Button>}
             <Typography variant="caption" color="text.secondary">{phase==="paused"?"Retry microphone":handsFree?"Listen":"Call"}</Typography>
           </Stack>}
           <Stack spacing={1} alignItems="center"><Button color="inherit" variant="text" aria-label="End Call" onClick={end} sx={{...roundControl,bgcolor:"error.main",color:"error.contrastText","&:hover":{bgcolor:"error.dark"}}}><CallEndIcon/></Button><Typography variant="caption" color="text.secondary">End</Typography></Stack>

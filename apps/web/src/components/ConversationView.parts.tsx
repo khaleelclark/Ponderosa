@@ -240,6 +240,7 @@ function ConversationMessageComponent({
             {message.authorAgentId ? (
               <ReadAloudControls
                 text={readAloudText}
+                source={message.conversationId ? { conversationId: message.conversationId, messageId: message.communicationEventId ?? message.id, collaboration: conversation === "collaboration" } : undefined}
               />
             ) : null}
             {conversation === "main" && message.authorAgentId && onMentionAgent ? (

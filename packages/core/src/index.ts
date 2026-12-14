@@ -51,3 +51,5 @@ export { AgentPackageJsonParser } from "./agent-package-json-parser.js";
 export * from './portable-generated-hooks.js';
 
 export { normalizeAgentTitle } from "./agent-identity.js";
+
+export * from "./speech-text.js";

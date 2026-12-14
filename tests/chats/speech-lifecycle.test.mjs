@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
+import * as core from '../../packages/core/dist/index.js';
 const require = createRequire(new URL('../../apps/web/package.json', import.meta.url));
 const ts = require('typescript');
 
@@ -24,7 +25,7 @@ function browser() {
     const exports = {}; modules.set(name, exports);
     vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/speech/' + name + '.ts', import.meta.url), 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    }).outputText, { ...globals, exports, require: key => { if (key in imports) return imports[key]; if (key.startsWith('./')) return load(key.slice(2)); assert.fail(key); } });
+    }).outputText, { ...globals, exports, require: key => { if (key in imports) return imports[key]; if (key === './pocketPlayer') return {}; if (key === '@ponderosa/core') return core; if (key.startsWith('./')) return load(key.slice(2)); assert.fail(key); } });
     return exports;
   }
   const accessibility = load('speechSurfaceAccessibility');

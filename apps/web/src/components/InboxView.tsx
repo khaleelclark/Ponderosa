@@ -1613,6 +1613,8 @@ export function InboxView({
                         recipients={item.collaborationRecipients} receipts={item.deliveryReceipts} requests={item.coordinationRequests} agentTitle={inboxAgentTitle} />
                       {item.author.kind === "agent" ? (
                         <ReadAloudControls
+                          source={item.source.conversationId ? { conversationId: item.source.conversationId, messageId: item.communicationEventId,
+                            collaboration: item.communicationIntent === "collaboration", agentId: item.communicationIntent === "user_dm" ? item.directMessageAgent?.id : undefined } : undefined}
                           text={resolveMessageMentionText(
                             communicationVisibleText({
                               text: item.text,

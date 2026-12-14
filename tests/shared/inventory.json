@@ -1432,6 +1432,14 @@
       "origin": "Private V6 qualification: reproduce staged resource rejection during publication"
     },
     {
+      "path": "tests/speech/pocket-voice.test.mjs",
+      "feature": "speech",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built workspace packages, local inference fixture; optional private Pocket assets",
+      "origin": "Pocket playback access, sequencing and bounded worker admission"
+    },
+    {
       "path": "tests/speech/call-attempt.test.mjs",
       "feature": "speech",
       "lane": "web",

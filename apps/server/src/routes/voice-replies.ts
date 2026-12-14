@@ -1,9 +1,10 @@
+import { registerPocketSpeechRoutes } from "./pocket-speech.js";
 import {localMemoryFor} from "../local-memory.js";
 import {resourceInProduct,requestProduct} from "../product-scope.js";
 import { randomUUID } from "node:crypto";
 import type { CommunicationEvent, VoiceReplyStatus, ReplyStreamArguments } from "@ponderosa/core";
 import type { AgentStore, CoordinationV3Store, StoredLogEvent } from "@ponderosa/agents";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import { VoiceReplyStream } from "../voice-reply-stream.js";
 import { parseReplyStreamArguments, replyStreamSource } from "../reply-stream-publication.js";
@@ -80,9 +81,8 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
     const result = run.voiceReply.authorizationResult();
     return result.authorized ? result : reply.code(409).send(result);
   });
-  for (const presentation of ["voice", "text"] as const) app.get<{ Params: { id: string; messageId: string; agentId: string } }>(
-    presentation === "voice" ? "/api/conversations/:id/voice-replies/:messageId/:agentId" : "/api/conversations/:id/reply-streams/:messageId/:agentId", async (request, reply) => {
-      const { id, messageId, agentId } = request.params;
+  const status = async (request: FastifyRequest, id: string, messageId: string, agentId: string,
+    presentation: "voice" | "text" = "voice"): Promise<VoiceReplyStatus | undefined> => {
       const chat = c.store.getConversation(id); const agent = c.store.getAgent(agentId);
       const runtime = c.coordinationV3.runtimeCommunicationForEvent(messageId,agentId);
       const input = (runtime?.payload as { communication?: CommunicationEvent } | undefined)?.communication;
@@ -94,7 +94,7 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
           (presentation === "voice" && (input?.intent !== "user_dm" || input.sender.kind !== "user" || input.sender.userId !== "local-operator" ||
           input.audience.kind !== "user_agents" || input.audience.userId !== "local-operator" ||
           input.audience.agentIds.length !== 1 || input.audience.agentIds[0] !== agentId))) {
-        return reply.code(404).send({ error: "voice turn not found" });
+        return undefined;
       }
       const timing: Partial<NonNullable<ReturnType<typeof c.coordinationV3.voiceReplyRunTiming>>> =
         (reportSource ? c.coordinationV3.requestReplyRunTiming(messageId,agentId)
@@ -132,5 +132,14 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       return { ...(recoveryState ? { recoveryState } : {}), messageId, acceptedAt: reportSource?.created_at??input!.createdAt, ...t, ...(canonicalReplyEventId ? {canonicalReplyEventId} : {}),
         memoryExposure:await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false}, { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId,sourceKind:reportSource?'request':'communication' }),
         ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
-    });
+  };
+  registerPocketSpeechRoutes(app, c.store, status);
+  for (const presentation of ["voice", "text"] as const) {
+    app.get<{ Params: { id: string; messageId: string; agentId: string } }>(
+      presentation === "voice" ? "/api/conversations/:id/voice-replies/:messageId/:agentId" : "/api/conversations/:id/reply-streams/:messageId/:agentId",
+      async (request, reply) => {
+        const { id, messageId, agentId } = request.params;
+        return (await status(request, id, messageId, agentId, presentation)) ?? reply.code(404).send({ error: "voice turn not found" });
+      });
+  }
 }
