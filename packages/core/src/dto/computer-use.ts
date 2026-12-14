@@ -9,7 +9,7 @@ export interface ComputerUseSession {
   id: string;
   agentName: string;
   app: ComputerUseApp;
-  mode: "separate";
+  mode: "separate" | "foreground";
   width: number;
   height: number;
   revision: number;

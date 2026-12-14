@@ -188,7 +188,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     <DialogContent dividers>
       <Stack spacing={1}>
         <Typography role="status">
-          Separate desktop · {session.app === "editor" ? "Editor" : "Browser"} · {session.agentName}
+          {session.mode === "foreground" ? "Foreground window" : "Separate desktop"} · {session.app === "editor" ? "Editor" : "Browser"} · {session.agentName}
           {session.humanActive ? " · Operator active" : ""}
         </Typography>
         <Box sx={{ display: "grid", justifyItems: "center" }}>

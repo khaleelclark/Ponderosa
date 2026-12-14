@@ -5,6 +5,7 @@ import type { AgentEvent, ComputerUseApp, ComputerUseInput, ComputerUseSession }
 export interface ComputerUseDesktop {
   width: number;
   height: number;
+  mode?: ComputerUseSession["mode"];
   frame(signal: AbortSignal): Promise<Buffer>;
   input(input: ComputerUseInput, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
@@ -107,7 +108,7 @@ export class ComputerUseSessions {
   private dto(session: Session): ComputerUseSession {
     const { id, app, revision, cursor, owner, desktop } = session;
     return {
-      id, app, revision, cursor, mode: "separate",
+      id, app, revision, cursor, mode: desktop!.mode ?? "separate",
       width: desktop!.width, height: desktop!.height,
       agentName: owner.agentName,
       humanActive: Boolean(session.operation?.human || session.humanUntil > Date.now()),

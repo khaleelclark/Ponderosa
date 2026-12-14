@@ -85,7 +85,8 @@ test("local desktop intervention invalidates the frame and cancels Agent input",
   const a = owner("run");
   const reports = [];
   a.report = phase => reports.push(phase);
-  await sessions.open(a, "editor");
+  desktop.mode = "foreground";
+  assert.equal((await sessions.open(a, "editor")).mode, "foreground");
   const session = sessions.byAgent(a.run);
   const { view } = await sessions.frame(session, false);
   let started;
