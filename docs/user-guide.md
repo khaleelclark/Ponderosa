@@ -72,6 +72,18 @@ This release does not include AppImage or Intel Mac packages.
 Testing one OS or architecture does not exclude other platforms from beta scope.
 See the check results for the exact packages and machines exercised.
 
+### Computer Use on Linux
+
+The Debian package declares the host tools for the private desktop as APT
+dependencies. Run Engine as your normal user on a host that permits Bubblewrap
+to create private user, mount and network namespaces. The Editor uses the
+system Python and Tk. The Browser also needs a supported native Chrome or
+Chromium package with its own sandbox enabled. A default browser that can open
+the Engine web app may still be unsuitable for the private desktop.
+
+Computer Use remains unavailable if the required isolation cannot start.
+macOS and Windows do not yet support the private Computer Use desktop.
+
 ## Open Ponderosa
 
 1. Open **Ponderosa Engine** from the installed application entry.

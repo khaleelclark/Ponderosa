@@ -333,7 +333,7 @@ Terminal=false
     "Maintainer: Ponderosa Private Beta",
     "Section: devel",
     "Priority: optional",
-    `Depends: ${debianDependencies(path.join(root, "opt", "ponderosa-engine"))}`,
+    `Depends: ${debianDependencies(path.join(root, "opt", "ponderosa-engine"))}, bubblewrap, xvfb, x11-xserver-utils, xdotool, python3, python3-tk`,
     "Description: Self-hosted AI Agent orchestration workbench (private beta)",
     "",
   ].join("\n"));
