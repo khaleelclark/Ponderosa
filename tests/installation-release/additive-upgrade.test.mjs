@@ -9,7 +9,7 @@ import {AgentStore} from '@ponderosa/agents';
 import {initializePredecessorSchema} from '../../packages/agents/dist/db.js';
 const require=createRequire(new URL('../../packages/agents/package.json',import.meta.url));
 const Database=require('better-sqlite3');
-const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql'];
+const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql'];
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 
 const cases=[...versions.map(version=>({version,shape:'current-prefix'})),
@@ -21,6 +21,11 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
  store.setImportedHistory(agent.id,'Preserved source',[{role:'user',text:'Exact history 😀'}]);
  const eventId=randomUUID();
  store.appendCommunicationEvent({schemaVersion:2,eventId,projectId:project.id,conversationId:chat.id,sender:{kind:'user',userId:'local'},intent:'broadcast',audience:{kind:'organization',organizationId:project.id},text:'Evergreen audit proof',createdAt:'2026-10-24T00:00:00.000Z'});
+ const gmailLease = { agent_id: agent.id, grant_id: 'fixture-grant', binding: 'fixture-mailbox',
+   start_cursor: '100', expires_at: 1900000000000, notified_through: '150' };
+ if (version.startsWith('0059_')) store.sqlite.prepare(`INSERT INTO assistant_gmail_subscriptions
+   (agent_id, grant_id, binding, start_cursor, expires_at, notified_through)
+   VALUES (@agent_id, @grant_id, @binding, @start_cursor, @expires_at, @notified_through)`).run(gmailLease);
  store.close();
  const filename=path.join(data,'ponderosa.db'),marker=readFileSync(path.join(data,'.ponderosa-layout-version'),'utf8'),source=new Database(filename),older=new Database(':memory:');
  try{
@@ -71,6 +76,9 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   assert.ok(store.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_exposure_runs'").get());
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM memory_exposure_runs").get().n,0);
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM chat_archives").get().n,0);
+  if (version.startsWith('0059_')) assert.deepEqual(store.sqlite.prepare(
+   'SELECT * FROM assistant_gmail_subscriptions WHERE agent_id=? AND grant_id=?',
+  ).get(agent.id, gmailLease.grant_id), gmailLease);
   assert.equal(readFileSync(path.join(data,'.ponderosa-layout-version'),'utf8'),marker);
  }finally{store.close();}
  passed=true;
