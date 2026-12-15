@@ -55,12 +55,32 @@ export function useChatScroll(
     }
   }, []);
 
+  const scrollToLatest = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    followLatest.current = true;
+    readingAnchor.current = [];
+    restoreDistance.current = undefined;
+    scrollChatToBottom(element);
+    recordPosition(element);
+    if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:element.scrollTop, followLatest:true}));
+    setShowScrollToLatest(false);
+    follow.onPositionChange?.(element, true);
+  }, [follow.onPositionChange, follow.storageKey]);
+
   const preservePosition = useCallback(() => {
     const region = scrollRef.current;
     if (!region?.clientHeight) return;
     const previous = position.current;
-    if (previous.viewport === region.clientHeight && previous.height === region.scrollHeight &&
-      region.scrollTop !== previous.top) return;
+    const top = region.scrollTop;
+    if (top !== previous.top && previous.viewport === region.clientHeight && previous.height === region.scrollHeight) return;
+    // A scroll can reach the old end before the resize and scroll handlers run.
+    // With native scroll anchoring disabled, resizing alone cannot move top forward.
+    const previousEnd = previous.height - previous.viewport;
+    if (!followLatest.current && top > previous.top && (Math.abs(previousEnd - top) <= 1 || atBottom(region))) {
+      scrollToLatest();
+      return;
+    }
     if (followLatest.current) scrollChatToBottom(region);
     else {
       const bounds = region.getBoundingClientRect();
@@ -75,7 +95,7 @@ export function useChatScroll(
       }
     }
     recordPosition(region);
-  }, [captureAnchor]);
+  }, [captureAnchor, scrollToLatest]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -171,19 +191,6 @@ export function useChatScroll(
       }) : JSON.stringify({top:element.scrollTop, followLatest:followLatest.current}));
     }
   }, [follow.storageKey, follow.readingPosition?.loading, follow.onPositionChange, captureAnchor, preservePosition]);
-
-  const scrollToLatest = useCallback(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    followLatest.current = true;
-    readingAnchor.current = [];
-    restoreDistance.current = undefined;
-    scrollChatToBottom(element);
-    recordPosition(element);
-    if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:element.scrollTop, followLatest:true}));
-    setShowScrollToLatest(false);
-    follow.onPositionChange?.(element, true);
-  }, [follow.onPositionChange, follow.storageKey]);
 
   const preparePrepend = useCallback(() => {
     const element = scrollRef.current;
