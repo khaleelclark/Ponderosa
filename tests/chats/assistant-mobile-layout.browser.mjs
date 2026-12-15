@@ -15,10 +15,10 @@ try {
   f.ok(await f.api('POST',`/api/branches/engine/agents/${assistant.agentId}/messages`,{text:'Start layout fixture',idempotencyKey:'fixture-layout',activeRunDelivery:'steer'}));
   const origin=await f.listen();
   for(const [name,engine] of Object.entries({chromium,webkit})){
-    const browser=await engine.launch(name==='chromium'?{executablePath:'/usr/bin/google-chrome',args:['--no-sandbox']}:{});
+    const browser=await engine.launch(name==='chromium'?{executablePath:'/usr/bin/google-chrome',args:['--no-sandbox']}:{executablePath:process.env.PONDEROSA_WEBKIT_PATH});
     try {
       for(const width of [320,393,1280]){
-        const context=await browser.newContext({viewport:{width,height:780},hasTouch:width<600,timezoneId:'America/New_York',serviceWorkers:'block'});
+        const context=await browser.newContext({viewport:{width,height:780},hasTouch:width<600,timezoneId:width===320?'America/New_York':'Europe/London',serviceWorkers:'block'});
         try {
           const page=await context.newPage();
           const errors=[];page.on('pageerror',error=>errors.push(error.message));
