@@ -8,7 +8,7 @@ enum Refused: String, Error {
     case graphicalSession, screenRecording, accessibility, desktopLocked
     case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
     case actionUncertain, imageFailed, foregroundRequired
-    case focusUnavailable, focusChanged, geometryChanged, targetAmbiguous, targetNotCapturable, activationFailed
+    case focusUnavailable, focusChanged, editableTargetRequired, geometryChanged, targetAmbiguous, targetNotCapturable, activationFailed
     case observationMismatch, localInputSinceObservation, clickHitUnavailable, clickTargetMismatch, clickTargetChanged
 }
 
@@ -225,6 +225,8 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
     private var height = 0
     private var observedBounds: CGRect?
     private var observedFocus: AXUIElement?
+    private var intendedEditable: AXUIElement?
+    private var intendedEditablePoint: CGPoint?
     private var observationStarted: TimeInterval = 0
     private var revision = 0
     private var closing = false
@@ -400,9 +402,10 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         if state == "window" { return true }
         guard state == "control" else { throw Refused.invalidInput }
         guard let element = focusedControl() else { return false }
-        let role: String? = attribute(element, kAXRoleAttribute)
-        let subrole: String? = attribute(element, kAXSubroleAttribute)
-        return (role == kAXTextAreaRole || role == kAXTextFieldRole) && backgroundSafeRole(role, subrole: subrole)
+        guard belongsToWindow(element, window), isEditable(element) else { return false }
+        intendedEditable = element
+        intendedEditablePoint = nil
+        return true
     }
 
     private func assertTarget() throws {
@@ -466,20 +469,6 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         return png
     }
 
-    // Visit only this window's accessible subtree, even when another app overlaps it.
-    private func descendants(_ root: AXUIElement, until match: (AXUIElement) -> Bool) -> AXUIElement? {
-        var todo = [root]
-        let deadline = ContinuousClock.now + .milliseconds(900)
-        var remaining = 280
-        while let node = todo.popLast(), remaining > 0, ContinuousClock.now < deadline {
-            remaining -= 1
-            guard owned(node) else { continue }
-            if match(node) { return node }
-            todo.append(contentsOf: children(node).reversed())
-        }
-        return nil
-    }
-
     private func writable(_ element: AXUIElement, _ name: String) -> Bool {
         var enabled = DarwinBoolean(false)
         return AXUIElementIsAttributeSettable(element, name as CFString, &enabled) == .success && enabled.boolValue
@@ -541,37 +530,68 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func postTargeted(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
-                              point: CGPoint? = nil, expectedHit: AXUIElement? = nil, requireEditable: Bool = false,
-                              assertInputTarget: () throws -> Void) throws {
-        guard let pid = target?.processIdentifier, let application else { throw Refused.targetUnavailable }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-            throw Refused.foregroundRequired
-        }
-        guard CGPreflightPostEventAccess() else { throw Refused.accessibility }
-        guard let focusedWindow: AXUIElement = attribute(application, kAXFocusedWindowAttribute),
-              CFEqual(focusedWindow, window) else { throw Refused.focusChanged }
-        if let point {
-            let hit = try clickHit(point, window: window, foreground: true)
-            guard let expectedHit, CFEqual(hit, expectedHit) else { throw Refused.clickTargetChanged }
-        } else {
-            guard let focused = focusedControl(), let observedFocus else { throw Refused.focusUnavailable }
-            guard CFEqual(focused, observedFocus) else { throw Refused.focusChanged }
-            let role: String? = attribute(focused, kAXRoleAttribute)
-            let subrole: String? = attribute(focused, kAXSubroleAttribute)
-            guard backgroundSafeRole(role, subrole: subrole) else { throw Refused.secureInput }
-            guard !requireEditable || role == kAXTextAreaRole || role == kAXTextFieldRole else {
-                throw Refused.unsupportedAction
-            }
-        }
-        try assertInputTarget()
-        guard hasFocus(window) else { throw Refused.focusChanged }
-        guard bounds(window) == observed else { throw Refused.geometryChanged }
-        // PID-scoped events cannot turn into global clicks or shortcuts if the active app changes.
-        for event in events { event.postToPid(pid) }
+    private func isEditable(_ element: AXUIElement) -> Bool {
+        let role: String? = attribute(element, kAXRoleAttribute)
+        let subrole: String? = attribute(element, kAXSubroleAttribute)
+        let enabled: Bool? = attribute(element, kAXEnabledAttribute)
+        return enabled != false && backgroundSafeRole(role, subrole: subrole) &&
+            (role == kAXTextAreaRole || role == kAXTextFieldRole ||
+                (role == kAXComboBoxRole && writable(element, kAXSelectedTextAttribute)))
     }
 
-    private func apply(_ request: Request, window: AXUIElement) throws -> String? {
+    private func editableAncestor(of hit: AXUIElement, within window: AXUIElement) -> AXUIElement? {
+        var node = hit
+        for _ in 0..<24 {
+            guard belongsToWindow(node, window), !CFEqual(node, window) else { return nil }
+            if isEditable(node) { return node }
+            guard let parent: AXUIElement = attribute(node, kAXParentAttribute), !CFEqual(parent, node)
+            else { return nil }
+            node = parent
+        }
+        return nil
+    }
+
+    private func boundFocus(in window: AXUIElement) throws -> AXUIElement {
+        guard let intendedEditable else { throw Refused.editableTargetRequired }
+        guard let focused = focusedControl(), let observedFocus else { throw Refused.focusUnavailable }
+        guard CFEqual(focused, observedFocus), CFEqual(focused, intendedEditable),
+              belongsToWindow(focused, window), isEditable(focused) else { throw Refused.focusChanged }
+        if let location = intendedEditablePoint,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == target?.processIdentifier {
+            let hit = try clickHit(location, window: window, foreground: true)
+            guard let editable = editableAncestor(of: hit, within: window), CFEqual(editable, focused)
+            else { throw Refused.clickTargetChanged }
+        }
+        return focused
+    }
+
+    private func postForeground(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
+                                point: CGPoint? = nil, expectedHit: AXUIElement? = nil,
+                                assertInputTarget: () throws -> Void) throws {
+        guard let pid = target?.processIdentifier else { throw Refused.targetUnavailable }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw Refused.foregroundRequired }
+        guard CGPreflightPostEventAccess() else { throw Refused.accessibility }
+        for index in stride(from: 0, to: events.count, by: 2) {
+            do {
+                if let point {
+                    let hit = try clickHit(point, window: window, foreground: true)
+                    guard let expectedHit, CFEqual(hit, expectedHit) else { throw Refused.clickTargetChanged }
+                } else {
+                    _ = try boundFocus(in: window)
+                }
+                try assertInputTarget()
+                guard bounds(window) == observed else { throw Refused.geometryChanged }
+                guard hasFocus(window) else { throw Refused.focusChanged }
+            } catch {
+                if index > 0 { throw Refused.actionUncertain }
+                throw error
+            }
+            events[index].post(tap: .cgSessionEventTap)
+            events[index + 1].post(tap: .cgSessionEventTap)
+        }
+    }
+
+    private func apply(_ request: Request, window: AXUIElement) async throws -> String? {
         guard let input = request.input, request.revision == revision,
               let observed = observedBounds else { throw Refused.observationMismatch }
         guard bounds(window) == observed else { throw Refused.geometryChanged }
@@ -599,7 +619,10 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             let location = try point(observed, x: input.x, y: input.y, width: width, height: height)
             let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == target?.processIdentifier
             let hit = try clickHit(location, window: window, foreground: foreground)
-            if let control = pressableAncestor(of: hit, within: window, point: location) {
+            intendedEditable = nil
+            intendedEditablePoint = nil
+            let editableHit = editableAncestor(of: hit, within: window)
+            if !foreground, let control = pressableAncestor(of: hit, within: window, point: location) {
                 try assertInputTarget()
                 guard bounds(window) == observed else { throw Refused.geometryChanged }
                 let currentHit = try clickHit(location, window: window, foreground: foreground)
@@ -613,56 +636,47 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 }
             }
             if dispatch == nil {
-                guard let captureWindowID else { throw Refused.targetUnavailable }
+                guard foreground else { throw Refused.foregroundRequired }
                 let events = try [CGEventType.leftMouseDown, .leftMouseUp].map { type in
                     guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                               mouseCursorPosition: location, mouseButton: .left) else {
                         throw Refused.unsupportedAction
                     }
                     event.setIntegerValueField(.mouseEventClickState, value: 1)
-                    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(captureWindowID))
-                    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
-                                               value: Int64(captureWindowID))
                     return event
                 }
-                try postTargeted(events, window: window, bounds: observed, point: location, expectedHit: hit,
-                                 assertInputTarget: assertInputTarget)
-                dispatch = "process_targeted"
+                try postForeground(events, window: window, bounds: observed, point: location, expectedHit: hit,
+                                   assertInputTarget: assertInputTarget)
+                dispatch = "foreground"
             }
+            intendedEditable = editableHit
+            intendedEditablePoint = editableHit == nil ? nil : location
         case "type":
             guard let text = input.text, !text.isEmpty, text.utf8.count <= 1024 else { throw Refused.invalidInput }
-            let editable = { (element: AXUIElement, requireWritable: Bool) in
-                let role: String? = attribute(element, kAXRoleAttribute)
-                let subrole: String? = attribute(element, kAXSubroleAttribute)
-                return (role == kAXTextAreaRole || role == kAXTextFieldRole) &&
-                    backgroundSafeRole(role, subrole: subrole) &&
-                    (!requireWritable || self.writable(element, kAXSelectedTextAttribute))
-            }
-            let focused = focusedControl()
-            let editableTarget: AXUIElement?
-            if let focused, owned(focused), editable(focused, false),
-               let owningWindow: AXUIElement = attribute(focused, kAXWindowAttribute), CFEqual(owningWindow, window) {
-                editableTarget = editable(focused, true) ? focused : nil
+            let editable = try boundFocus(in: window)
+            let before: String? = attribute(editable, kAXValueAttribute)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target?.processIdentifier {
+                try postForeground(textEvents(text), window: window, bounds: observed,
+                                   assertInputTarget: assertInputTarget)
             } else {
-                var candidates: [AXUIElement] = []
-                _ = descendants(window) { element in
-                    if editable(element, true) { candidates.append(element) }
-                    return candidates.count > 1
-                }
-                editableTarget = candidates.count == 1 ? candidates.first : nil
-            }
-            if let editableTarget {
+                guard writable(editable, kAXSelectedTextAttribute) else { throw Refused.foregroundRequired }
                 try assertInputTarget()
-                guard bounds(window) == observed else { throw Refused.staleFrame }
-                guard AXUIElementSetAttributeValue(editableTarget, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+                guard bounds(window) == observed else { throw Refused.geometryChanged }
+                _ = try boundFocus(in: window)
+                guard AXUIElementSetAttributeValue(editable, kAXSelectedTextAttribute as CFString, text as CFString) == .success
                 else { throw Refused.actionUncertain }
-            } else {
-                try postTargeted(textEvents(text), window: window, bounds: observed, requireEditable: true,
-                                 assertInputTarget: assertInputTarget)
+            }
+            // Read only the bound field. A successful dispatch alone is not proof of editing.
+            let deadline = ContinuousClock.now + .milliseconds(400)
+            while true {
+                guard !closing else { throw Refused.actionUncertain }
+                if let before, let after: String = attribute(editable, kAXValueAttribute), after != before { break }
+                guard ContinuousClock.now < deadline else { throw Refused.actionUncertain }
+                try await Task.sleep(for: .milliseconds(50))
             }
         case "key":
-            try postTargeted(returnEvents(input.key), window: window, bounds: observed,
-                             assertInputTarget: assertInputTarget)
+            try postForeground(returnEvents(input.key), window: window, bounds: observed,
+                               assertInputTarget: assertInputTarget)
         case "menu":
             guard let path = input.path, (2...4).contains(path.count), let application,
                   var element: AXUIElement = attribute(application, kAXMenuBarAttribute) else { throw Refused.invalidInput }
@@ -705,7 +719,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                     try await focus(request, window: window)
                     dispatch = nil
                 } else {
-                    dispatch = try apply(request, window: window)
+                    dispatch = try await apply(request, window: window)
                 }
                 output.send(Reply(id: request.id, ok: true, dispatch: dispatch, revision: revision))
             default:
@@ -714,7 +728,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         } catch let error as Refused {
             output.send(Reply(id: request.id, ok: false, code: error.rawValue))
             switch error {
-            case .graphicalSession, .screenRecording, .accessibility, .desktopLocked, .targetUnavailable, .actionUncertain:
+            case .graphicalSession, .screenRecording, .accessibility, .desktopLocked, .targetUnavailable:
                 end()
             default:
                 break
@@ -804,7 +818,8 @@ struct DesktopHelper {
             }
             let url = args.count == 4 ? URL(string: args[3]) : nil
             if args.count == 4 {
-                guard args[1].lowercased() == "com.google.chrome", args[3].utf8.count <= 2048,
+                guard ["com.google.chrome", "com.apple.safari"].contains(args[1].lowercased()),
+                      args[3].utf8.count <= 2048,
                       let url, ["https", "http"].contains(url.scheme ?? ""), url.host != nil else { exit(1) }
             }
             let driver = BackgroundApp(bundleID: args[1], foreground: args[2] == "foreground",

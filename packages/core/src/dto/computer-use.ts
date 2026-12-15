@@ -8,7 +8,7 @@ export type ComputerUseInput =
   | { kind: "type"; text: string };
 
 export interface ComputerUseClickReceipt {
-  method: "accessibility" | "process_targeted";
+  method: "accessibility" | "process_targeted" | "foreground";
   visualChange?: "changed" | "unchanged";
 }
 

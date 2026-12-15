@@ -241,11 +241,11 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             }
             let browserUrl: string | undefined;
             if (url !== undefined) {
-              if (bundleId.toLowerCase() !== "com.google.chrome" || typeof url !== "string") {
-                return reply.code(400).send({ code: "invalid_url", error: "Native URL open requires the Google Chrome target." });
+              if (!["com.google.chrome", "com.apple.safari"].includes(bundleId.toLowerCase()) || typeof url !== "string") {
+                return reply.code(400).send({ code: "invalid_url", error: "Native URL open requires a Safari or Google Chrome target." });
               }
               try { browserUrl = validateBrowserUrl(url); }
-              catch { return reply.code(400).send({ code: "invalid_url", error: "Open Chrome with an HTTP or HTTPS URL." }); }
+              catch { return reply.code(400).send({ code: "invalid_url", error: "Open the browser with an HTTP or HTTPS URL." }); }
             }
             launch = options => startMacDesktop(options, bundleId, foreground === true, browserUrl, waitFor === "window");
           }

@@ -2120,7 +2120,12 @@ export function Composer({
         }))
       : suggestions.length > 0
         ? suggestions.map(handle => ({ kind: "mention" as const, handle }))
-        : fileSuggestions.map(entry => ({ kind: "file" as const, entry }));
+        : [
+            ...(fileMatch && "computer".startsWith(filePrefix.toLowerCase())
+              ? [{ kind: "computer" as const }]
+              : []),
+            ...fileSuggestions.map(entry => ({ kind: "file" as const, entry })),
+          ];
   const menuOpen = menuSuggestions.length > 0 && !suppressMenu;
   const effectiveHighlighted = clampComposerMenuIndex(
     highlighted,
@@ -2201,6 +2206,16 @@ export function Composer({
     }
     setHighlighted(0);
     const nextCaret = selection.start + (descriptor?.handle ?? handle).length + 2;
+    setCaret(nextCaret);
+  };
+
+  const applyComputer = () => {
+    if (draftMutationLockedRef.current || !fileMatch) return;
+    const start = caret - fileMatch[1]!.length - 1;
+    const insertText = "@Computer ";
+    const nextCaret = start + insertText.length;
+    inputRef.current?.replaceCanonicalRange(start, caret, insertText, { caret: nextCaret });
+    setHighlighted(0);
     setCaret(nextCaret);
   };
 
@@ -3846,7 +3861,7 @@ export function Composer({
             disabled={disabled || draftMutationLocked}
             locked={composerLocked}
             placeholder={assistantMessages || assistantChrome ? "" : placeholder}
-            comboboxEnabled={Boolean(mentionHandles || commands?.length || projectId)}
+            comboboxEnabled={Boolean(fileMatch || mentionHandles || commands?.length || projectId)}
             menuOpen={menuOpen}
             listId={mentionListId}
             highlighted={effectiveHighlighted}
@@ -3925,6 +3940,7 @@ export function Composer({
             onApplySuggestion={selected => {
               if (selected.kind === "mention") applyMention(selected.handle);
               else if (selected.kind === "file") applyFileReference(selected.entry);
+              else if (selected.kind === "computer") applyComputer();
               else applyCommand(selected.command);
             }}
             onClearRequiredRecipient={clearRequiredRecipient}
@@ -3940,6 +3956,7 @@ export function Composer({
             onSelect={selected => {
               if (selected.kind === "mention") applyMention(selected.handle);
               else if (selected.kind === "file") applyFileReference(selected.entry);
+              else if (selected.kind === "computer") applyComputer();
               else applyCommand(selected.command);
             }}
           />

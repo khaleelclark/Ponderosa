@@ -307,11 +307,32 @@ test("click refusals identify the native guard and a dispatch returns only its m
     f.reply({ id: f.requests.at(-1).id, ok: false, code: native });
     await assert.rejects(input, { code });
   }
-  for (const [index, method] of ["accessibility", "process_targeted"].entries()) {
+  for (const [index, method] of ["accessibility", "foreground"].entries()) {
     await takeFrame(f, desktop, index);
     const input = desktop.input(click, options.signal);
     responds(f, "input", { revision: index + 1, dispatch: method });
     assert.deepEqual(await input, { method });
+  }
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("typing refusals distinguish an unbound field from uncertain delivery", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  for (const [native, code] of [
+    ["editableTargetRequired", "mac_editable_target_required"],
+    ["focusChanged", "mac_app_focus_changed"],
+    ["actionUncertain", "input_uncertain"],
+  ]) {
+    await takeFrame(f, desktop);
+    const input = desktop.input({kind: "type", text: "marker"}, options.signal);
+    f.reply({ id: f.requests.at(-1).id, ok: false, code: native });
+    await assert.rejects(input, { code });
+    await assert.rejects(desktop.input({kind: "type", text: "marker"}, options.signal), { code: "fresh_screen_required" });
   }
   const closing = desktop.close();
   responds(f, "close", {});

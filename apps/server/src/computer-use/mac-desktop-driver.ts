@@ -86,7 +86,7 @@ function nativeError(code: unknown): ComputerUseError {
     case "targetUnavailable":
       return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
     case "actionUncertain":
-      return new ComputerUseError(409, "input_uncertain", "The action may have taken effect. Inspect the target before retrying.");
+      return new ComputerUseInputRefusal(409, "input_uncertain", "The action was attempted. Inspect the target to reconcile its effect before considering another input.");
     case "activationFailed":
       return new ComputerUseInputRefusal(409, "mac_app_activation_failed", "macOS could not bring the exact window forward. Select that window and wait for local window focus.");
     case "foregroundRequired":
@@ -103,6 +103,8 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
       return new ComputerUseInputRefusal(409, "operator_active", "Recent local input takes priority. Wait briefly and inspect again. The target app can stay in front.");
+    case "editableTargetRequired":
+      return new ComputerUseInputRefusal(409, "mac_editable_target_required", "Click the intended editable control and verify focus before typing or pressing Return.");
     case "focusUnavailable":
       return new ComputerUseInputRefusal(409, "mac_app_focus_unavailable", "macOS could not identify the focused control. Focus the target control and inspect again.");
     case "focusChanged":
@@ -398,7 +400,7 @@ export function createMacDesktopLauncher(
           if (response.code === "humanActive" || response.code === "localInputSinceObservation") options.onOperatorInput();
           throw nativeError(response.code);
         }
-        if (response.dispatch === "accessibility" || response.dispatch === "process_targeted") {
+        if (response.dispatch === "accessibility" || response.dispatch === "process_targeted" || response.dispatch === "foreground") {
           return { method: response.dispatch };
         }
       },

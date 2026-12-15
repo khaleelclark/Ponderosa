@@ -517,7 +517,8 @@ export function ComposerCapabilityPicker({
 export type ComposerMenuSuggestion =
   | { kind: "command"; command: EngineCommand }
   | { kind: "mention"; handle: string }
-  | { kind: "file"; entry: ArtifactDto };
+  | { kind: "file"; entry: ArtifactDto }
+  | { kind: "computer" };
 
 export function ComposerAutocompleteMenu({
   open,
@@ -563,7 +564,7 @@ export function ComposerAutocompleteMenu({
                 ? "Commands"
                 : hasMentions
                   ? "Agent Tags"
-                  : "Project Files & Results"
+                  : "Tools and Project Files"
             }
             sx={{
               maxHeight: "min(40vh, 360px)",
@@ -583,7 +584,7 @@ export function ComposerAutocompleteMenu({
                       ? suggestion.handle
                       : suggestion.kind === "file"
                         ? suggestion.entry.id
-                        : suggestion.command.name
+                        : suggestion.kind === "computer" ? "computer-use" : suggestion.command.name
                   }
                   id={`${listId}-option-${index}`}
                   role="option"
@@ -599,6 +600,11 @@ export function ComposerAutocompleteMenu({
                 >
                   {suggestion.kind === "mention" ? (
                     `#${suggestion.handle}`
+                  ) : suggestion.kind === "computer" ? (
+                    <Box>
+                      <Typography variant="body2">@Computer</Typography>
+                      <Typography variant="caption" color="text.secondary">Mac Desktop</Typography>
+                    </Box>
                   ) : suggestion.kind === "file" ? (
                     <Box>
                       <Typography variant="body2">
