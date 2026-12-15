@@ -58,6 +58,12 @@ export type ProviderErrorCode =
  * This union is the single contract between engines and everything downstream;
  * changing it requires a SPEC edit (AGENTS.md).
  */
+/** Provider-normalized correlation metadata for a single operation. */
+interface ToolActivityScope {
+  providerTurnId?: string;
+  operationAlias?: string;
+}
+
 export type AgentEvent =
   | { type: "session"; sessionId: string } // persist for resume
   | {
@@ -99,8 +105,8 @@ export type AgentEvent =
       kind: "start" | "delta" | "complete"; text: string } // candidate bytes; no audience or publication authority
   | { type: "text"; delta: string; presentation?: "progress" } // explicit public commentary; still Work log, never Communication
   | { type: "reasoning"; delta: string } // transient reasoning → Work log
-  | { type: "tool_call"; id: string; name: string; input: unknown }
-  | {
+  | ({ type: "tool_call"; id: string; name: string; input: unknown } & ToolActivityScope)
+  | ({
       type: "tool_result";
       id: string;
       output: string;
@@ -116,9 +122,9 @@ export type AgentEvent =
       signal?: string;
       /** Connector-local advice only; never authorizes write replay. */
       retryAfterMs?: number;
-    }
-  | { type: "command"; command: string; cwd: string; callId?: string } // → Run activity / Artifact
-  | { type: "file_change"; path: string; kind: FileChangeKind; diff?: string; callId?: string } // → Artifact
+    } & ToolActivityScope)
+  | ({ type: "command"; command: string; cwd: string; callId?: string } & ToolActivityScope) // → Run activity / Artifact
+  | ({ type: "file_change"; path: string; kind: FileChangeKind; diff?: string; callId?: string } & ToolActivityScope) // → Artifact
   | { type: "test_result"; passed: boolean; summary: string } // → Artifact
   | {
       type: "computer_use_control";

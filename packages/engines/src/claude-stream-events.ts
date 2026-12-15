@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { LONG_TEXT_MAX_UTF8_BYTES, utf8ByteLength, type AgentEvent } from "@ponderosa/core";
 import { mapClaudeEvent } from "./claude-events.js";
 import type { CodexMapContext } from "./events.js";
@@ -12,6 +13,7 @@ function identity(value: unknown): value is string {
 /** Partials remain execution telemetry. Only a matched native result from the
  * explicit host voice tool can arm candidate bytes; the host retains authority. */
 export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapContext) => AgentEvent[] {
+  let activityTurnId = randomUUID();
   let sessionId: string | undefined;
   let messageId: string | undefined;
   let voiceReady = false;
@@ -22,7 +24,7 @@ export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapCont
   const clear = () => { messageId = undefined; blocks.clear(); bytes = 0; paused = false; };
   const candidate = (id: string, index: number, kind: "start" | "delta" | "complete", text: string): AgentEvent[] =>
     voiceReady ? [{ type: "response_text", providerTurnId: id, itemId: String(index), phase: "final_answer", kind, text }] : [];
-  return (raw, context = {}) => {
+  const map = (raw: unknown, context: CodexMapContext): AgentEvent[] => {
     const envelope = object(raw);
     if (!envelope) return mapClaudeEvent(raw, context);
     if (envelope.type === "system" && envelope.subtype === "init" && identity(envelope.session_id)) {
@@ -114,5 +116,23 @@ export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapCont
     }
     clear();
     return mapped;
+  };
+  return (raw, context = {}) => {
+    const events = map(raw, context);
+    const envelope = object(raw);
+    const parentId = envelope?.parent_tool_use_id;
+    const providerTurnId = identity(parentId) ? `${activityTurnId}:${parentId}` : activityTurnId;
+    if (events.some(event => event.type === "turn_done")) activityTurnId = randomUUID();
+    return events.map(event => {
+      switch (event.type) {
+        case "tool_call":
+        case "tool_result":
+        case "command":
+        case "file_change":
+          return { ...event, providerTurnId };
+        default:
+          return event;
+      }
+    });
   };
 }

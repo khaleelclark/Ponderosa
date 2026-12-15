@@ -264,6 +264,18 @@ function exact(value: unknown, keys: readonly string[], budget: Budget): DataRec
   return record(value, ["type", ...keys], budget, 1);
 }
 
+const TOOL_SCOPE_KEYS = ["providerTurnId", "operationAlias"] as const;
+
+function toolActivityScope(row: ReturnType<typeof exact>, budget: Budget) {
+  const providerTurnId = optionalIdentifier(row, "providerTurnId", budget, 2);
+  const operationAlias = optionalIdentifier(row, "operationAlias", budget, 2);
+  if (operationAlias !== undefined && providerTurnId === undefined) reject();
+  return {
+    ...(providerTurnId === undefined ? {} : { providerTurnId }),
+    ...(operationAlias === undefined ? {} : { operationAlias }),
+  };
+}
+
 /**
  * Build one accessor-free, closed AgentEvent immediately after an adapter
  * iterator yields. No provider-owned property may be inspected before this
@@ -278,7 +290,7 @@ export function projectAgentEvent(value: unknown): AgentEvent {
     "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "command", "cwd", "callId", "path", "kind", "diff", "passed", "summary", "status",
     "controlOwner", "controlEpoch", "url", "title", "reason", "actor", "action", "level", "text", "artifactId",
     "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "message", "code",
-    "explanation", "steps", "providerTurnId", "itemId", "phase", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
+    "explanation", "steps", "providerTurnId", "operationAlias", "itemId", "phase", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
   ])], budget, 0);
   const type = enumeration(envelope, "type", [
     "native_plan", "native_diff", "native_review", "work_start", "response_text", "session", "context_usage", "context_rollover_seed_overflow", "context_rollover_completed", "text", "reasoning",
@@ -378,11 +390,11 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       return { type, delta: string(row, "delta", budget, 2) };
     }
     case "tool_call": {
-      const row = exact(value, ["id", "name", "input"], budget);
-      return { type, id: identifier(row, "id", budget, 2), name: identifier(row, "name", budget, 2), input: jsonValue(row.get("input"), budget, 2) };
+      const row = exact(value, ["id", "name", "input", ...TOOL_SCOPE_KEYS], budget);
+      return { type, ...toolActivityScope(row, budget), id: identifier(row, "id", budget, 2), name: identifier(row, "name", budget, 2), input: jsonValue(row.get("input"), budget, 2) };
     }
     case "tool_result": {
-      const row = exact(value, ["id", "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "exitCode", "signal", "retryAfterMs"], budget);
+      const row = exact(value, ["id", "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "exitCode", "signal", "retryAfterMs", ...TOOL_SCOPE_KEYS], budget);
       const isError = optionalBoolean(row, "isError", budget, 2);
       const voiceReplyStreamId = optionalIdentifier(row, "voiceReplyStreamId", budget, 2);
       const voiceReplyOperationId = optionalIdentifier(row, "voiceReplyOperationId", budget, 2);
@@ -404,6 +416,7 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       if (retryAfterMs !== undefined && (retryAfterMs > 300_000 || failureCategory !== "connector_rate_limit")) reject();
       return {
         type,
+        ...toolActivityScope(row, budget),
         id: identifier(row, "id", budget, 2),
         output: string(row, "output", budget, 2),
         ...(voiceReplyStreamId === undefined ? {} : { voiceReplyStreamId }),
@@ -416,15 +429,15 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       };
     }
     case "command": {
-      const row = exact(value, ["command", "cwd", "callId"], budget);
+      const row = exact(value, ["command", "cwd", "callId", ...TOOL_SCOPE_KEYS], budget);
       const callId = optionalIdentifier(row, "callId", budget, 2);
-      return { type, command: string(row, "command", budget, 2), cwd: string(row, "cwd", budget, 2, MAX_BYTES, false), ...(callId === undefined ? {} : { callId }) };
+      return { type, ...toolActivityScope(row, budget), command: string(row, "command", budget, 2), cwd: string(row, "cwd", budget, 2, MAX_BYTES, false), ...(callId === undefined ? {} : { callId }) };
     }
     case "file_change": {
-      const row = exact(value, ["path", "kind", "diff", "callId"], budget);
+      const row = exact(value, ["path", "kind", "diff", "callId", ...TOOL_SCOPE_KEYS], budget);
       const diff = optionalString(row, "diff", budget, 2);
       const callId = optionalIdentifier(row, "callId", budget, 2);
-      return { type, path: string(row, "path", budget, 2, MAX_BYTES, false), kind: enumeration(row, "kind", ["create", "edit", "delete"] as const, budget, 2), ...(diff === undefined ? {} : { diff }), ...(callId === undefined ? {} : { callId }) };
+      return { type, ...toolActivityScope(row, budget), path: string(row, "path", budget, 2, MAX_BYTES, false), kind: enumeration(row, "kind", ["create", "edit", "delete"] as const, budget, 2), ...(diff === undefined ? {} : { diff }), ...(callId === undefined ? {} : { callId }) };
     }
     case "test_result": {
       const row = exact(value, ["passed", "summary"], budget);

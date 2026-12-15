@@ -312,8 +312,12 @@ test('Claude native partial text streams once, reconciles completion and preserv
   assert.deepEqual(map({ ...wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'foreign' } }), session_id: 'foreign' }), []);
   assert.deepEqual(map({ ...wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'child' } }), parent_tool_use_id: 'child-tool' }), []);
   const complete = content => ({ type: 'assistant', session_id: 'session', parent_tool_use_id: null, message: { id: 'message-1', content } });
-  assert.deepEqual(map(complete([{ type: 'text', text: 'Hello world' }, { type: 'tool_use', id: 'native-call', name: 'Bash', input: { command: 'echo fixture' } }])),
-    [{ type: 'text', delta: 'world' }, { type: 'command', command: 'echo fixture', cwd: '', callId: 'native-call' }]);
+  const [text, command] = map(complete([{ type: 'text', text: 'Hello world' }, { type: 'tool_use', id: 'native-call', name: 'Bash', input: { command: 'echo fixture' } }]));
+  assert.ok(command.providerTurnId);
+  assert.deepEqual([text, command], [
+    { type: 'text', delta: 'world' },
+    { type: 'command', command: 'echo fixture', cwd: '', callId: 'native-call', providerTurnId: command.providerTurnId },
+  ]);
   map(wrap({ type: 'message_start', message: { id: 'message-1' } }));
   map(wrap({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Provisional' } }));
   assert.deepEqual(map(complete([{ type: 'text', text: 'Corrected' }])),

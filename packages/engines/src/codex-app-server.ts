@@ -1719,12 +1719,17 @@ export function mapCodexAppServerNotification(
   if (notification.method !== "item/started" && notification.method !== "item/completed") return [];
   const item = object(params?.item);
   if (!item || typeof item.type !== "string") return [{ type: "work_start", kind: "native_tool" }];
+  const providerTurnId = typeof params?.turnId === "string" && params.turnId ? params.turnId : undefined;
+  const operationAlias = typeof item.callId === "string" && item.callId && item.callId !== item.id
+    ? item.callId : undefined;
+  const scope = providerTurnId ? { providerTurnId, ...(operationAlias ? { operationAlias } : {}) } : {};
   if (notification.method === "item/started" && (item.type === "commandExecution" || item.type === "fileChange")) {
     const boundary: AgentEvent = { type: "work_start", kind: item.type === "commandExecution" ? "command" : "file_change",
       ...(typeof item.id === "string" ? { callId: item.id } : {}) };
     if (item.type === "fileChange" || typeof item.command !== "string") return [boundary];
     return [boundary, {
       type: "command",
+      ...scope,
       command: item.command,
       cwd: typeof item.cwd === "string" ? item.cwd : cwd,
       ...(typeof item.id === "string" ? { callId: item.id } : {}),
@@ -1733,6 +1738,7 @@ export function mapCodexAppServerNotification(
   if (notification.method === "item/completed" && item.type === "commandExecution") {
     return [{
       type: "tool_result",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "command",
       output: typeof item.aggregatedOutput === "string" ? sanitizeTerminalOutput(item.aggregatedOutput) : "",
       ...commandOutcome(item.exitCode, item.signal),
@@ -1755,6 +1761,7 @@ export function mapCodexAppServerNotification(
       const value = change as { path?: unknown; kind?: unknown; diff?: unknown };
       return typeof value.path === "string" ? [{
         type: "file_change" as const,
+        ...scope,
         path: value.path,
         kind: mapFileChangeKind(typeof value.kind === "string" ? value.kind : undefined),
         ...(typeof value.diff === "string" ? { diff: value.diff } : {}),
@@ -1766,6 +1773,7 @@ export function mapCodexAppServerNotification(
     if (item.arguments === undefined) return [{ type: "work_start", kind: "native_tool" }];
     return [{
       type: "tool_call",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "mcp",
       name: `${String(item.server ?? "mcp")}.${String(item.tool ?? "tool")}`,
       input: item.arguments,
@@ -1773,17 +1781,18 @@ export function mapCodexAppServerNotification(
   }
   if (notification.method === "item/completed" && item.type === "mcpToolCall") {
     const isError = Boolean(item.error);
-    return [normalizedToolResult(
+    return [{ ...normalizedToolResult(
       typeof item.id === "string" ? item.id : "mcp",
       JSON.stringify(item.result ?? item.error ?? ""),
       isError,
-    )];
+    ), ...scope }];
   }
   if (notification.method === "item/started" && item.type === "dynamicToolCall") {
     if (item.arguments === undefined) return [{ type: "work_start", kind: "native_tool" }];
     const namespace = typeof item.namespace === "string" && item.namespace ? `${item.namespace}.` : "";
     return [{
       type: "tool_call",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "dynamic-tool",
       name: `${namespace}${String(item.tool ?? "tool")}`,
       input: item.tool === "ponderosa_computer_use" ? {} : item.arguments,
@@ -1811,7 +1820,7 @@ export function mapCodexAppServerNotification(
         ? item.contentItems.filter(content => object(content)?.type !== "inputImage")
         : []), isError,
     );
-    return [{ ...normalized, ...(voiceReplyStreamId && normalized.isError !== true ? { voiceReplyStreamId, isError: false } : {}) }];
+    return [{ ...normalized, ...scope, ...(voiceReplyStreamId && normalized.isError !== true ? { voiceReplyStreamId, isError: false } : {}) }];
   }
   // A small passive/answer allowlist, rather than a finite tool denylist. Native
   // searches/images/collaboration/review/tool outputs, future and malformed types
