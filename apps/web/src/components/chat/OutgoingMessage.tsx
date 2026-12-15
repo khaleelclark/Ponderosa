@@ -1,3 +1,4 @@
+import { AssistantIntakeCheck } from "../MessageDeliveryStatus";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import {CopyMessageButton} from "../CopyMessageButton";
 import {reconcileAcceptedCapture} from "./capturedDraftSubmissions";
@@ -164,7 +165,7 @@ function OutgoingRow({message}:{message:OutgoingMessage}) {
     id:message.id,ariaLabel:message.captured?"Captured Message":message.accepted?"Accepted Message":"Sending Message",author:{kind:"operator",profile:outgoing.profile},createdAt:message.createdAt,
     body:<Box sx={{overflowWrap:"anywhere"}}><ChatMessageBody text={message.text} compactMarkdown agentMentionForHandle={handle=>agent&&handle.toLocaleLowerCase()==="new-agent"?{agentId:agent.id,label:agent.handle}:undefined} onOpenAgent={agent&&outgoing.onOpenAgent?id=>outgoing.onOpenAgent?.(id,agent.projectId):undefined}/>{message.captured?<CapturedAttachments message={message}/>:message.fileNames.length?<Box sx={{mt:0.5}}>{message.fileNames.map((name,index)=><Typography key={index} component="div" variant="caption">{name}</Typography>)}</Box>:null}</Box>,
     actions:<CopyMessageButton text={message.text}/>,
-    status:message.captured?<CapturedRecovery item={message.captured}/>:<Typography role="status" variant="caption" color="text.secondary">{message.accepted?"Accepted":"Sending"}</Typography>,
+    status:assistantMessages&&message.accepted?<AssistantIntakeCheck/>:message.captured?<CapturedRecovery item={message.captured}/>:<Typography role="status" variant="caption" color="text.secondary">{message.accepted?"Accepted":"Sending"}</Typography>,
   }}/></Box>;
 }
 

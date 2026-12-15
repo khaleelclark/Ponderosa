@@ -541,7 +541,7 @@ function ChatPaneComponent({
               belowBody: <>{assistantMessages&&focusId?workReceipt:null}{!assistantMessages && message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{item.feedback?.length?<ReplyReadFeedback entry={item.feedback} agentTitle={id=>agentNameForId?.(id)??agentName}/>:null}</>,
               attachmentDensity: "compact",
               status:
-                (message.role === "user" || message.communicationIntent === "collaboration") && message.deliveryReceipts?.length ? (
+                (message.role === "user" || message.communicationIntent === "collaboration") && (assistantMessages || message.deliveryReceipts?.length) ? (
                   <MessageDeliveryStatus
                     projectId={projectId ?? previewScope?.projectId}
                     receipts={message.deliveryReceipts}

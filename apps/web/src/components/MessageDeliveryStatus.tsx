@@ -140,6 +140,12 @@ function severity(receipt: MessageDeliveryReceiptDto): "success" | "info" | "war
   return "info";
 }
 
+export function AssistantIntakeCheck(): JSX.Element {
+  return <Box component="span" role="status" aria-label="Saved in chat" sx={{display:"inline-flex",color:"text.secondary"}}>
+    <CheckIcon sx={{fontSize:14}}/>
+  </Box>;
+}
+
 export function MessageDeliveryStatus({
   projectId,
   receipts,
@@ -174,12 +180,8 @@ export function MessageDeliveryStatus({
   const [reviewContinuation, setReviewContinuation] = useState<MessageDeliveryReceiptDto>();
   const [error, setError] = useState<string>();
   receipts=receipts?.filter(receipt=>!receipt.contextRecoveryRequired && !receipt.queueDeliveryCancelled);
-  if (!receipts?.length) return null;
-  const delivered = assistantTranscript && receipts.every(receipt => receipt.providerAcknowledged ||
-    receipt.state === "delivered" || receipt.state === "processed" || receipt.state === "recovered");
-  const deliveryCheck = delivered ? <Box component="span" role="status" aria-label="Delivered" sx={{display:"inline-flex",color:"text.secondary"}}>
-    <CheckIcon sx={{fontSize:14}}/>
-  </Box> : null;
+  const deliveryCheck = assistantTranscript ? <AssistantIntakeCheck/> : null;
+  if (!receipts?.length) return deliveryCheck;
   if (assistantTranscript) {
     receipts = receipts.filter(receipt => {
       const tone = severity(receipt);
