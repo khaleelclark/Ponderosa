@@ -24,6 +24,7 @@ import {realApi,requestJson} from '../api/real';
 import type {BranchRoute} from '../branchesRouting';
 import {ponderosaSurfaceVariables,createPonderosaTheme,type ColorMode} from '../theme';
 import {BranchChats} from './branches/BranchChats';
+import {AssistantTasks} from './AssistantTasks';
 import {WorkspaceConnectionNotice} from './WorkspaceConnectionNotice';
 import {WorkspaceRefreshProvider} from './WorkspaceRefreshContext';
 import {WorkspaceConnectionProvider} from './WorkspaceConnectionContext';
@@ -161,7 +162,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  };
  const descriptorRead=workspaceRead(assistant?"assistant":`output:${id}`,assistant?displayName:"Conversation",assistant?status:output,Boolean(app));
  return <ThemeProvider theme={assistantTheme}><ConversationChromeContext.Provider value={{assistantAgentId:assistant?app?.agentId:undefined,statusHost,callActionsHost}}><WorkspaceConnectionProvider value={connection}><WorkspaceRefreshProvider connection={connection}><Box component={embedded?'section':'main'} data-assistant-conversation data-assistant-layout={assistant||undefined} sx={{...ponderosaSurfaceVariables(colorMode),"--assistant-outgoing":assistantTheme.palette.primary.main,"--assistant-on-outgoing":assistantTheme.palette.primary.contrastText,containerType:assistant?"inline-size":undefined,bgcolor:"background.default",height:embedded?'100%':'var(--ponderosa-app-viewport-block-size, 100dvh)',flex:1,display:'flex',flexDirection:'column',minHeight:0,minWidth:0,pb:'env(safe-area-inset-bottom)'}}>
-  <Stack component="header" direction="row" alignItems="center" spacing={assistant?0:1} sx={{px:{xs:1,sm:2.5},minHeight:{xs:76,sm:64},pt:embedded?0:'env(safe-area-inset-top)',borderBottom:1,borderColor:'divider',flexShrink:0,...(assistant?{display:'grid',gridTemplateColumns:'repeat(3, minmax(0, 1fr))'}:{})}}>
+  <Stack component="header" direction="row" alignItems="center" spacing={assistant?0:1} sx={{px:{xs:1,sm:2.5},minHeight:{xs:76,sm:64},pt:embedded?0:'env(safe-area-inset-top)',borderBottom:1,borderColor:'divider',flexShrink:0,...(assistant?{display:'grid',gridTemplateColumns:'repeat(3, minmax(0, 1fr))','@container (max-width: 435px)':{gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr) auto'}}:{})}}>
    <Box sx={{display:'flex',alignItems:'center',minWidth:0}}>
     {embedded?<><MobileNavigationButton/>{returnTo&&<Tooltip title="Back To Your Chat"><IconButton href={returnTo} aria-label="Back To Your Chat" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}} sx={{width:44,height:44}}><ArrowBackIosNewIcon sx={{fontSize:20}}/></IconButton></Tooltip>}</>:<Button variant="text" href="/home" color="inherit" sx={{minHeight:44}}>Ponderosa</Button>}
     {assistant&&<WorkspaceConnectionNotice connection={connection} hasSavedData={Boolean(app)}/>}
@@ -173,6 +174,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
     {!assistant&&<WorkspaceConnectionNotice connection={connection} hasSavedData={Boolean(app)}/>}
     <Box ref={setCallActionsHost} sx={{display:'flex',alignItems:'center',flexShrink:0,'&:empty':{display:'none'}}}/>
     <Box sx={{display:{xs:'none',sm:'flex'},...(assistant?{"@container (max-width: 700px)":{display:"none"}}:{})}}><PrimaryHeaderActionsOutlet/></Box>
+    {assistant&&app&&<AssistantTasks key={ownerKey} agentId={app.agentId}/>}
     <Tooltip title={`${displayName} Settings`}><IconButton aria-label="Settings" onClick={()=>{setError('');setSaved('');setSettings(true);}} sx={{width:44,height:44}}><SettingsOutlinedIcon sx={{fontSize:21}}/></IconButton></Tooltip>
    </Box>
   </Stack>

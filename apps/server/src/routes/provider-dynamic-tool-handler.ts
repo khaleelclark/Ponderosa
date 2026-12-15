@@ -1,5 +1,7 @@
 import {
   PONDEROSA_COMPUTER_USE_TOOL,
+  PONDEROSA_BRANCHES_TOOL,
+  PONDEROSA_ASSISTANT_TASK_TOOL,
   PONDEROSA_COORDINATE_TOOL,
   PONDEROSA_CREATE_MANAGED_AGENT_TOOL,
   PONDEROSA_DECISION_TOOL,
@@ -36,7 +38,8 @@ export function createProviderDynamicToolHandler(
     const workspaceOperation=call.name.startsWith('ponderosa_workspace_')?call.name.slice('ponderosa_workspace_'.length):call.name==='ponderosa_assistant_check'?'check':undefined;
     const replyStream = call.name === PONDEROSA_VOICE_REPLY_TOOL.name || call.name === PONDEROSA_REPLY_STREAM_TOOL.name;
     const computerUse = call.name === PONDEROSA_COMPUTER_USE_TOOL.name;
-    const url = computerUse ? "/api/agent-computer-use" : call.name === PONDEROSA_REPLY_STREAM_TOOL.name ? "/api/agent-reply-stream" : workspaceOperation ? '/api/agent-workspace' : localMemoryOperation ? "/api/agent-local-memory" : call.name === PONDEROSA_VOICE_REPLY_TOOL.name ? "/api/agent-voice-reply" : call.name === PONDEROSA_CREATE_MANAGED_AGENT_TOOL.name
+    const url = call.name === PONDEROSA_ASSISTANT_TASK_TOOL.name ? "/api/agent-assistant-task"
+      : call.name === PONDEROSA_BRANCHES_TOOL.name ? "/api/agent-branches" : computerUse ? "/api/agent-computer-use" : call.name === PONDEROSA_REPLY_STREAM_TOOL.name ? "/api/agent-reply-stream" : workspaceOperation ? '/api/agent-workspace' : localMemoryOperation ? "/api/agent-local-memory" : call.name === PONDEROSA_VOICE_REPLY_TOOL.name ? "/api/agent-voice-reply" : call.name === PONDEROSA_CREATE_MANAGED_AGENT_TOOL.name
       ? "/api/agent-spawn"
       : call.name === PONDEROSA_DECISION_TOOL.name
         ? "/api/agent-decisions"

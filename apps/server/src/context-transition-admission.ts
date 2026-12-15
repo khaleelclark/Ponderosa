@@ -12,7 +12,7 @@ import { localMemoryFor } from './local-memory.js';
 import { runtimeManagedRules, runtimeSystemPrompt } from './prompts.js';
 import { runtimeEnvironmentFacts, environmentFactsPrompt } from './runtime-environment-facts.js';
 import { evaluateContextRolloverPressure } from './context-rollover-pressure.js';
-import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
+import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
 
 type TransitionDispatch={engine?:unknown;model?:unknown;effort?:unknown;speed?:unknown;voiceReply?:unknown};
 export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapter:Adapter,
@@ -104,9 +104,9 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
 }
 
 // These tool definitions and prompt contract are fixed for this process.
-const transitionToolContracts = [false, true].map(memory => [false, true].map(computerUse =>
- providerToolContractHash([...providerDynamicTools(memory, computerUse),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
-));
+const transitionToolContracts = [false, true].map(memory => [false, true].map(computerUse => [false, true].map(assistant =>
+ providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
+)));
 
 export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
@@ -119,7 +119,7 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
   contractEvidence=packet&&[packet.executionId,packet.promptHash,packet.systemPromptHash,typeof packet.exactSystemPrompt==='string'?createHash('sha256').update(packet.exactSystemPrompt).digest('hex'):null,packet.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:null];
  }catch{contractEvidence='saved_contract_unavailable';}
  const prefs=workspace.getPreferences();
- const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]!;
+ const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v1':row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.title,agent.handle,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
@@ -446,7 +446,7 @@ export async function requestSettingsTransition(input: {
    const grantExpansion=Boolean(restrictions&&isGrantOnlyRestrictionsChange(prior,restrictions));
    const savedTools=retainedRuntimeTools(contract);
    const comparisonPolicy=grantExpansion&&policy?{...policy,restrictedCapabilityIds:prior!.restrictedCapabilityIds}:policy;
-   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), agent?.activeEngine)),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
+   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), agent?.activeEngine), assistantToolsEnabled(workspace.getPreferences(), agent?.id)),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
    const toolsChanged=Boolean(contract&&(!savedTools||JSON.stringify(savedTools)!==JSON.stringify(currentTools)));
    shouldHold ||= grantExpansion||toolsChanged;
    if(agent&&coordinationV3.activeContextRollover(agent.id))return true;

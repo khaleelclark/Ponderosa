@@ -2,6 +2,8 @@ import {localMemoryTools} from "./local-memory-catalog.js";
 import { createHash } from "node:crypto";
 import {
   PONDEROSA_RUNTIME_TOOLS,
+  PONDEROSA_BRANCHES_TOOL,
+  PONDEROSA_ASSISTANT_TASK_TOOL,
   PONDEROSA_COMPUTER_USE_TOOL,
   type WorkspacePreferencesDto,
   PONDEROSA_HISTORY_TOOL,
@@ -22,9 +24,14 @@ export function computerUseToolEnabled(preferences: Pick<WorkspacePreferencesDto
   return (process.platform === "linux" || process.platform === "darwin") && preferences.computerUseEnabled === true && engine === "codex";
 }
 
-export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false): RuntimeDynamicToolSpec[] {
+export function assistantToolsEnabled(preferences: Pick<WorkspacePreferencesDto, "outputApps">, agentId?: string): boolean {
+  return Boolean(agentId && preferences.outputApps?.speakerAgentId === agentId);
+}
+
+export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false, assistantEnabled=false): RuntimeDynamicToolSpec[] {
   return [...PONDEROSA_RUNTIME_TOOLS, ...(localMemoryEnabled ? localMemoryTools : []),
-    ...(computerUseEnabled ? [PONDEROSA_COMPUTER_USE_TOOL] : [])];
+    ...(computerUseEnabled ? [PONDEROSA_COMPUTER_USE_TOOL] : []),
+    ...(assistantEnabled ? [PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL] : [])];
 }
 
 export function effectiveConnectedToolApprovals(engineId: string, rules: readonly ConnectedToolApproval[] | undefined,
@@ -47,7 +54,7 @@ export function retainedRuntimeTools(contract: RetainedNormalRuntimeContract | u
     new Set(tools.map(tool=>tool.name)).size!==tools.length)return undefined;
   // Manifests use stableJson, while native contract hashes preserve JSON key order.
   // Reconstruct order only; the admission/preparation full digest remains the proof.
-  const templates=new Map([...providerDynamicTools(true, true),PONDEROSA_HISTORY_TOOL].map(tool=>[tool.name,tool]));
+  const templates=new Map([...providerDynamicTools(true, true, true),PONDEROSA_HISTORY_TOOL].map(tool=>[tool.name,tool]));
   const order=(value:unknown,template:unknown):unknown=>{
     if(Array.isArray(value))return value.map((item,index)=>order(item,Array.isArray(template)?template[index]:undefined));
     if(!value||typeof value!=="object")return value;

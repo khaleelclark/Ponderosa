@@ -1,0 +1,331 @@
+import { randomUUID } from "node:crypto";
+import {
+  BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES,
+  type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
+  type AssistantTaskState, type AssistantTaskWatch, type AssistantTaskWatchEvidence,
+  type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CoordinationRequestState,
+} from "@ponderosa/core";
+import { stableJson } from "./coordination-v3-canonical-json.js";
+import { activeAgentOwnerSql, activeChatProductSql } from "./product-scope-sql.js";
+import type { AgentStore } from "./store.js";
+import type { WorkspaceStore } from "./workspace-store.js";
+import type { CoordinationV3Store } from "./coordination-v3-store.js";
+
+type TaskRow = AssistantTaskOwner & {
+  id: string; communicationEventId: string; revision: number; state: AssistantTaskState;
+  authored: string; details: string; activationId: string | null; sequence: number;
+  createdAt: string; updatedAt: string;
+};
+type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "feedbackEventIds" | "links">;
+type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string };
+type Observation = { key: string; state: string; referenceId: string };
+type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" }>;
+type WakeOwner = (owner: AssistantTaskOwner) => boolean;
+type Access = {
+  isAssistant: WakeOwner;
+  canFollowTask?: WakeOwner;
+  canReadBranch?(owner: AssistantTaskOwner, branchId: string): boolean;
+  canReadExecution?(owner: AssistantTaskOwner, target: Extract<NativeTarget, {kind:"execution"}>): boolean;
+  canReadDelegation?(owner: AssistantTaskOwner, target: { projectId: string; conversationId: string; agentId: string }): boolean;
+  canCheckExternal?(owner: AssistantTaskOwner, target: Extract<AssistantTaskWatchTarget, {kind:"external"}>): boolean;
+};
+const taskColumns = `id,project_id projectId,conversation_id conversationId,agent_id agentId,
+  communication_id communicationEventId,state,revision,authored_json authored,details_json details,
+  wake_activation_id activationId,wake_sequence sequence,created_at createdAt,updated_at updatedAt`;
+const watchColumns = "id,task_id taskId,input_json input,next_check_at nextCheckAt,created_at createdAt";
+const active = (status: AssistantTaskState) => status === "open" || status === "waiting";
+const executionTerminal = new Set<string>(BRANCH_FINISHED_STATES);
+const allowedStates = new Set(["open", "waiting", "paused", "cancelled", "completed"]);
+const id = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,255}$/.test(value);
+function note(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 4096) throw Error(`Invalid Assistant task ${label}`);
+  return value.trim();
+}
+function notes(value: unknown, label: string, required = false): string[] {
+  if (!Array.isArray(value) || value.length > 16 || (required && !value.length)) throw Error(`Invalid Assistant task ${label}`);
+  return value.map(item => note(item, label));
+}
+function watchInput(input: AssistantTaskWatchInput): AssistantTaskWatchInput {
+  const target = input?.target;
+  if (!target || !id(target.id) || !["notify", "follow_through", "needs_user"].includes(input.commitment)) {
+    throw Error("Invalid Assistant watch");
+  }
+  const { kind } = target;
+  if (kind === "external") {
+    if (input.event !== "poll" || !Number.isSafeInteger(target.cadenceMs) || target.cadenceMs < 60_000 ||
+        target.cadenceMs > 30 * 86_400_000 || !Number.isFinite(Date.parse(target.nextCheckAt))) throw Error("Invalid external watch schedule");
+    return { target: { kind, id:target.id, cadenceMs:target.cadenceMs, nextCheckAt:new Date(target.nextCheckAt).toISOString() },
+      event: input.event, commitment: input.commitment };
+  }
+  if (!["terminal", "attention"].includes(input.event)) throw Error("Invalid native watch event");
+  if (kind === "execution") {
+    if (!id(target.versionId) || !id(target.branchId)) throw Error("Exact Branch and execution version required");
+    return { target: { kind, id: target.id, branchId: target.branchId, versionId: target.versionId }, event: input.event, commitment: input.commitment };
+  }
+  if (kind !== "request" && kind !== "decision") throw Error("Unknown Assistant watch target");
+  return { target: { kind, id: target.id }, event: input.event, commitment: input.commitment };
+}
+
+export class AssistantTaskStore {
+  constructor(
+    private readonly store: AgentStore, private readonly coordination: CoordinationV3Store,
+    private readonly workspace: Pick<WorkspaceStore, "getDecision">, private readonly access: Access,
+  ) {}
+
+  private get db() { return this.store.sqlite; }
+
+  private ownerIsCurrent(owner: AssistantTaskOwner): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM agents a JOIN conversations c ON c.id=a.conversation_id
+      WHERE a.id=? AND c.id=? AND c.project_id=? AND a.project_id=c.project_id
+      AND c.branch_execution_id IS NULL AND ${activeAgentOwnerSql("a")} AND ${activeChatProductSql("c", "branches")}`)
+      .get(owner.agentId, owner.conversationId, owner.projectId)) && this.access.isAssistant(owner);
+  }
+  private requireOwner(owner: AssistantTaskOwner): void {
+    if (!this.ownerIsCurrent(owner)) throw Error("Assistant task owner unavailable");
+  }
+  private requireHumanSource(owner: AssistantTaskOwner, eventId: string): void {
+    if (!id(eventId)) throw Error("Exact original human communication required");
+    const source = this.store.getCommunicationEvent(owner.projectId, eventId);
+    if (!source || source.sender.kind !== "user" || source.conversationId !== owner.conversationId ||
+        !this.coordination.communicationRecipientAgentIds(owner.projectId, eventId).includes(owner.agentId)) {
+      throw Error("Exact Assistant human communication unavailable");
+    }
+  }
+  private row(owner: AssistantTaskOwner, taskId: string): TaskRow | undefined {
+    return this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE id=? AND agent_id=? AND conversation_id=? AND project_id=?`)
+      .get(taskId, owner.agentId, owner.conversationId, owner.projectId) as TaskRow | undefined;
+  }
+  private project(row: TaskRow): AssistantTask {
+    const { authored:_authored, details, activationId:_activation, sequence:_sequence, ...task } = row;
+    const watches = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? ORDER BY created_at,id`).all(row.id) as WatchRow[];
+    const visible = watches.filter(watch => this.observe(row, JSON.parse(watch.input) as AssistantTaskWatchInput) !== undefined);
+    const evidence = this.db.prepare(`SELECT e.id,watch_id watchId,e.state,reference_id referenceId,recorded_at recordedAt
+      FROM assistant_task_watch_evidence e JOIN assistant_task_watches w ON w.id=e.watch_id
+      WHERE w.task_id=? AND w.id IN (SELECT value FROM json_each(?)) ORDER BY e.recorded_at DESC,e.rowid DESC LIMIT 100`)
+      .all(row.id, JSON.stringify(visible.map(watch => watch.id))) as AssistantTaskWatchEvidence[];
+    const saved: Details = JSON.parse(details);
+    return { ...task, ...saved, links:saved.links.filter(link=>this.linkReadable(row,link)), watches:visible.map(watch=>this.projectWatch(watch)), evidence };
+  }
+  private projectWatch(row: WatchRow): AssistantTaskWatch {
+    const input: AssistantTaskWatchInput = JSON.parse(row.input);
+    if (input.target.kind === "external" && row.nextCheckAt) input.target.nextCheckAt = row.nextCheckAt;
+    return { ...input, id:row.id, createdAt:row.createdAt };
+  }
+  get(owner: AssistantTaskOwner, taskId: string): AssistantTask | undefined {
+    this.requireOwner(owner);
+    const row=this.row(owner, taskId);
+    return row ? this.project(row) : undefined;
+  }
+  list(owner: AssistantTaskOwner): AssistantTask[] {
+    this.requireOwner(owner);
+    return (this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND project_id=?
+      ORDER BY updated_at DESC,id LIMIT 100`).all(owner.agentId, owner.conversationId, owner.projectId) as TaskRow[]).map(row=>this.project(row));
+  }
+  create(owner: AssistantTaskOwner, input: AssistantTaskCreate, now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      this.requireOwner(owner);
+      this.requireHumanSource(owner, input.communicationEventId);
+      const details: Details = { outcome:note(input.outcome,"outcome"), acceptanceCriteria:notes(input.acceptanceCriteria,"criteria",true),
+        constraints:notes(input.constraints ?? [],"constraints"), feedbackEventIds:[], links:[],
+        ...(input.nextAction !== undefined ? {nextAction:note(input.nextAction,"next action")} : {}) };
+      const authored = stableJson(details);
+      const old = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND communication_id=?`)
+        .get(owner.agentId, owner.conversationId, input.communicationEventId) as TaskRow | undefined;
+      if (old) {
+        if (old.projectId !== owner.projectId || old.authored !== authored) throw Error("Assistant task source already has a different assignment");
+        return this.project(old);
+      }
+      const taskId = randomUUID();
+      this.db.prepare(`INSERT INTO assistant_tasks (id,project_id,conversation_id,agent_id,communication_id,authored_json,details_json,state,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,'open',?,?)`).run(taskId,owner.projectId,owner.conversationId,owner.agentId,input.communicationEventId,authored,authored,now,now);
+      return this.project(this.row(owner,taskId)!);
+    }).immediate();
+  }
+
+  private linkReadable(owner: AssistantTaskOwner, link: AssistantTaskLink): boolean {
+    if (link.kind === "branch_version") {
+      return Boolean(this.access.canReadBranch?.(owner,link.branchId) && this.db.prepare(`SELECT 1 FROM branch_versions v
+        JOIN branches b ON b.id=v.branch_id AND b.deleting=0 WHERE v.id=? AND v.branch_id=?`).get(link.versionId,link.branchId));
+    }
+    return link.kind === "artifact" && link.projectId === owner.projectId &&
+      this.store.agentCanReadProjectArtifact(link.projectId,link.id,owner.agentId);
+  }
+
+  update(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, patch: AssistantTaskPatch, now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      this.requireOwner(owner);
+      const row = this.row(owner, taskId);
+      if (!row || row.revision !== expectedRevision || ["cancelled", "completed"].includes(row.state)) throw Error("Assistant task changed or unavailable");
+      const state = patch.state ?? row.state;
+      if (!allowedStates.has(state)) throw Error("Invalid Assistant task state");
+      const details: Details = JSON.parse(row.details);
+      for (const key of ["outcome", "nextAction", "progress", "waitingOn", "result"] as const) {
+        if ((key === "waitingOn" || key === "nextAction") && patch[key] === null) delete details[key];
+        else if (patch[key] !== undefined) details[key] = note(patch[key], key);
+      }
+      if (patch.constraints !== undefined) details.constraints = notes(patch.constraints,"constraints");
+      if (patch.acceptanceCriteria !== undefined) details.acceptanceCriteria = notes(patch.acceptanceCriteria,"criteria",true);
+      if (patch.feedbackEventId !== undefined && !details.feedbackEventIds.includes(patch.feedbackEventId)) {
+        this.requireHumanSource(owner, patch.feedbackEventId);
+        if (details.feedbackEventIds.length >= 100) throw Error("Assistant task feedback limit reached");
+        details.feedbackEventIds.push(patch.feedbackEventId);
+      }
+      if (patch.links !== undefined) {
+        if (!Array.isArray(patch.links) || patch.links.length > 30) throw Error("Invalid Assistant task links");
+        const links = new Map(details.links.map(link=>[stableJson(link),link]));
+        for (const input of patch.links) {
+          const link: AssistantTaskLink | undefined = input?.kind === "branch_version" && id(input.branchId) && id(input.versionId)
+            ? {kind:"branch_version",branchId:input.branchId,versionId:input.versionId}
+            : input?.kind === "artifact" && id(input.id) && id(input.projectId)
+              ? {kind:"artifact",id:input.id,projectId:input.projectId} : undefined;
+          if (!link || !this.linkReadable(owner,link)) throw Error("Exact Assistant task link unavailable");
+          links.set(stableJson(link),link);
+        }
+        if (links.size > 100) throw Error("Assistant task link limit reached");
+        details.links = [...links.values()];
+      }
+      if (state === "completed" && !details.result) throw Error("Assistant task completion requires a result");
+      this.db.prepare("UPDATE assistant_tasks SET state=?,details_json=?,revision=revision+1,updated_at=? WHERE id=?")
+        .run(state,stableJson(details),now,row.id);
+      if (!active(state) && row.activationId) {
+        const pending = this.db.prepare("SELECT state FROM agent_activations WHERE id=?").get(row.activationId) as {state:string}|undefined;
+        if (pending && ["pending","retry_pending"].includes(pending.state)) {
+          const cancelled = this.coordination.cancelPendingActivation({activationId:row.activationId,projectId:row.projectId,idempotencyKey:`assistant-task-pause:${row.id}:${row.sequence}`,now});
+          if (cancelled.cancelled) {
+            this.db.prepare("UPDATE assistant_task_watch_evidence SET activation_id=NULL WHERE activation_id=?").run(row.activationId);
+            this.db.prepare("UPDATE assistant_tasks SET wake_activation_id=NULL WHERE id=?").run(row.id);
+          }
+        }
+      }
+      if (!active(row.state) && active(state)) this.reconcileTask(this.row(owner,taskId)!, now, true);
+      return this.project(this.row(owner,taskId)!);
+    }).immediate();
+  }
+
+  watch(owner: AssistantTaskOwner, taskId: string, requested: AssistantTaskWatchInput, now = new Date().toISOString()): AssistantTaskWatch {
+    return this.db.transaction(() => {
+      this.requireOwner(owner);
+      const task = this.row(owner,taskId);
+      if (!task || !active(task.state) || this.access.canFollowTask?.(task) === false) throw Error("Assistant task is not actionable");
+      const input = watchInput(requested);
+      const observation = this.observe(owner,input);
+      if (observation === undefined) throw Error("Exact Assistant watch target unavailable");
+      const key = stableJson(input);
+      const old = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND input_json=?`).get(taskId,key) as WatchRow|undefined;
+      let row = old;
+      if (!row) {
+        const count = this.db.prepare("SELECT COUNT(*) count FROM assistant_task_watches WHERE task_id=?").get(taskId) as {count:number};
+        if (count.count >= 100) throw Error("Assistant task watch limit reached");
+        row = {id:randomUUID(),taskId,input:key,createdAt:now,nextCheckAt:input.target.kind==="external"?input.target.nextCheckAt:null};
+        this.db.prepare("INSERT INTO assistant_task_watches VALUES (?,?,?,?,?,?,?)")
+          .run(row.id,taskId,input.target.kind,input.target.id,key,row.nextCheckAt,now);
+      }
+      this.record(row,observation,now);
+      this.queue(task, now);
+      return this.projectWatch(row);
+    }).immediate();
+  }
+
+  /** Native changes supply a locator. Every observation is read from its current canonical owner. */
+  reconcile(input: { target?: Pick<NativeTarget,"kind"|"id">; owner?: AssistantTaskOwner; includeDue?: boolean; now?: string } = {}): number {
+    const now = input.now ?? new Date().toISOString();
+    const rows = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE state IN ('open','waiting')
+      AND (? IS NULL OR agent_id=? AND conversation_id=? AND project_id=?)
+      AND (id IN (SELECT task_id FROM assistant_task_watches WHERE ? IS NULL OR (target_kind=? AND target_id=?))
+        OR (?=1 AND state='open' AND json_extract(details_json,'$.nextAction') IS NOT NULL))`)
+      .all(input.owner?.agentId ?? null,input.owner?.agentId ?? null,input.owner?.conversationId ?? null,input.owner?.projectId ?? null,
+        input.target?.id ?? null,input.target?.kind ?? null,input.target?.id ?? null, input.includeDue && !input.target ? 1 : 0) as TaskRow[];
+    let queued = 0;
+    for (const row of rows) {
+      if (!this.ownerIsCurrent(row)) continue;
+      queued += this.db.transaction(() => this.reconcileTask(row,now,Boolean(input.includeDue))).immediate() ? 1 : 0;
+    }
+    return queued;
+  }
+
+  private reconcileTask(task: TaskRow, now: string, includeDue: boolean): boolean {
+    if (this.access.canFollowTask?.(task) === false) return false;
+    const watches = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=?`).all(task.id) as WatchRow[];
+    for (const watch of watches) {
+      const input = JSON.parse(watch.input) as AssistantTaskWatchInput;
+      const observation = this.observe(task,input);
+      if (observation === undefined) continue;
+      this.record(watch,observation,now);
+      if (input.target.kind === "external" && includeDue && watch.nextCheckAt && watch.nextCheckAt <= now) {
+        this.record(watch,[{key:watch.nextCheckAt,state:"check_due",referenceId:input.target.id}],now);
+        const next = new Date(Date.parse(now)+input.target.cadenceMs).toISOString();
+        this.db.prepare("UPDATE assistant_task_watches SET next_check_at=? WHERE id=?").run(next,watch.id);
+      }
+    }
+    return this.queue(task, now, includeDue);
+  }
+  private record(watch: WatchRow, observations: Observation[], now: string): void {
+    for (const item of observations) this.db.prepare(`INSERT INTO assistant_task_watch_evidence
+      (id,watch_id,transition_key,state,reference_id,recorded_at) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(watch_id,transition_key) DO NOTHING`).run(randomUUID(),watch.id,item.key,item.state,item.referenceId,now);
+  }
+
+  private queue(task: TaskRow, now: string, includeDue = false): boolean {
+    if (!active(task.state)) return false;
+    const pending = (this.db.prepare(`SELECT e.id,w.input_json input FROM assistant_task_watch_evidence e
+      JOIN assistant_task_watches w ON w.id=e.watch_id WHERE w.task_id=? AND e.activation_id IS NULL`)
+      .all(task.id) as Array<{id:string;input:string}>).filter(row=>this.observe(task,JSON.parse(row.input)) !== undefined);
+    const details: Details = JSON.parse(task.details);
+    const scheduled = includeDue && task.state === "open" && Boolean(details.nextAction) && !details.waitingOn;
+    if (!pending.length && !scheduled) return false;
+    // During a Run, keep new evidence available for a later wake. The current Run may already have read the task.
+    const busy = this.db.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(task.agentId);
+    if (busy) return false;
+    const prior = task.activationId ? this.db.prepare("SELECT state,json_extract(payload_json,'$.taskRevision') revision FROM agent_activations WHERE id=?")
+      .get(task.activationId) as {state:string;revision:number|null}|undefined : undefined;
+    if (prior?.state === "attached") return false;
+    if (!pending.length && prior?.revision === task.revision) return false;
+    const coalesce = prior && ["pending","retry_pending"].includes(prior.state);
+    const selected = coalesce ? task.activationId! : this.coordination.enqueueAssistantTaskWake({
+      ...task, taskId: task.id, taskRevision: task.revision, sequence: task.sequence+1, now,
+    });
+    this.db.prepare("UPDATE assistant_task_watch_evidence SET activation_id=? WHERE id IN (SELECT value FROM json_each(?))")
+      .run(selected,JSON.stringify(pending.map(row=>row.id)));
+    if (!coalesce) this.db.prepare("UPDATE assistant_tasks SET wake_activation_id=?,wake_sequence=wake_sequence+1 WHERE id=?").run(selected,task.id);
+    return !coalesce;
+  }
+
+  private observe(owner: AssistantTaskOwner, input: AssistantTaskWatchInput): Observation[] | undefined {
+    const target = input.target;
+    if (target.kind === "external") return this.access.canCheckExternal?.(owner,target) ? [] : undefined;
+    if (target.kind === "request") {
+      const row = this.db.prepare(`SELECT state,open_question_update_id question,requester_agent_id requester,
+        recipient_agent_id agentId,conversation_id conversationId,project_id projectId FROM coordination_requests WHERE id=?`)
+        .get(target.id) as ({state:CoordinationRequestState;question:string|null;requester:string|null} & AssistantTaskOwner)|undefined;
+      if (!row) return;
+      const own = row.requester === owner.agentId && row.conversationId === owner.conversationId && row.projectId === owner.projectId;
+      if (!own) {
+        // Cross-workspace delegation belongs to the Assistant only through its committed host relay receipt.
+        const action = this.db.prepare(`SELECT 1 FROM workspace_agent_actions WHERE id=? AND source_agent_id=? AND operation='start_work'
+          AND json_extract(result_json,'$.requestId')=? AND json_extract(result_json,'$.chatId')=?
+          AND json_extract(result_json,'$.projectId')=? AND json_extract(result_json,'$.agentId')=?`)
+          .get(target.id,owner.agentId,target.id,row.conversationId,row.projectId,row.agentId);
+        if (!action || !this.access.canReadDelegation?.(owner,row)) return;
+      }
+      const matches = input.event === "terminal" ? TERMINAL_REQUEST_STATES.has(row.state) :
+        row.state === "awaiting_answer" || row.state === "blocked" || row.state === "outcome_unknown";
+      return matches ? [{key:row.question ?? row.state,state:row.state,referenceId:row.question ?? target.id}] : [];
+    }
+    if (target.kind === "decision") {
+      const row = this.workspace.getDecision(target.id);
+      if (!row || row.agentId !== owner.agentId || row.projectId !== owner.projectId ||
+          (row.conversationId && row.conversationId !== owner.conversationId)) return;
+      const matches = input.event === "terminal" ? row.status !== "pending" : row.status === "pending";
+      return matches ? [{key:row.status,state:row.status,referenceId:target.id}] : [];
+    }
+    if (!this.access.canReadExecution?.(owner,target)) return;
+    const execution = this.db.prepare(`SELECT e.state FROM branch_executions e JOIN branches b ON b.id=e.branch_id AND b.deleting=0
+      WHERE e.id=? AND e.branch_id=? AND e.version_id=?`).get(target.id,target.branchId,target.versionId) as {state:string}|undefined;
+    if (!execution) return;
+    if (input.event === "terminal") return executionTerminal.has(execution.state)
+      ? [{key:execution.state,state:execution.state,referenceId:target.id}] : [];
+    return (this.db.prepare(`SELECT g.id,g.revision FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id
+      WHERE s.execution_id=? AND g.state='waiting' ORDER BY g.id`).all(target.id) as Array<{id:string;revision:number}>)
+      .map(gate=>({key:`${gate.id}:${gate.revision}`,state:"waiting_for_decision",referenceId:gate.id}));
+  }
+}

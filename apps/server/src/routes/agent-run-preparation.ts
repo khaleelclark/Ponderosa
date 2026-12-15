@@ -60,6 +60,7 @@ import {
   communicationV3SessionPrompt,
   communicationV3Prompt,
   providerDynamicTools,
+  assistantToolsEnabled,
   computerUseToolEnabled,
   retainedRuntimeTools,
   settingsHandoffContractHash,
@@ -460,10 +461,10 @@ export async function prepareAgentRun(
   const retainedHandoffTools=acceptedHandoffPacket?.sourceManifest.schemaVersion===3?retainedRuntimeTools(acceptedHandoffPacket.sourceManifest.normalRuntimeContract):undefined;
   if(transitionActivation?.kind==='context_rollover_handoff'&&!retainedHandoffTools)throw new Error('The saved handoff tool contract is unavailable; original context remains retained.');
   const availableRuntimeTools: RuntimeDynamicToolSpec[] = retainedHandoffTools??filterRuntimeToolsForCapabilities([
-    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId)),
+    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id)),
     PONDEROSA_HISTORY_TOOL,
   ],capabilityPolicy);
-  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
+  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
   const communicationPrompt = communicationV3SessionPrompt();
   const environmentFacts = await runtimeEnvironmentFacts({ cwd: workingCopy.rootPath, agentId: agent.id, allowedImportRoots: runContext.opts.allowedImportRoots });
   const environmentPrompt = environmentFactsPrompt(environmentFacts);
@@ -831,7 +832,7 @@ export async function prepareAgentRun(
   const assertRetainedContextPolicy=()=>{
     const current=store.getAgent(agent.id),currentProject=current?store.getChatContext(current.conversationId):undefined,preferences=workspace.getPreferences();
     const currentPolicy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id,runId);
-    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId)),PONDEROSA_HISTORY_TOOL],currentPolicy);
+    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId), assistantToolsEnabled(preferences, agent.id)),PONDEROSA_HISTORY_TOOL],currentPolicy);
     const currentRestrictions=runtimeRestrictions(currentPolicy,runtimeEngineId);
     const saved=store.resumeSessionState(agent.id);
     const updatedNativeSnapshot = saved?.sessionId === resumeSessionState?.sessionId &&
@@ -1403,6 +1404,22 @@ export async function prepareAgentRun(
       AND r.completion_reason='replacement_verified' AND r.replacement_session_id=?
       AND member.value IN (SELECT value FROM json_each(?)) LIMIT 1
   `).get(agent.id,project.id,schedulerRunScopeKey,resumeSessionId,JSON.stringify(manifestActivationIds));
+  const assistantTaskContext = availableRuntimeToolNames.includes('ponderosa_assistant_task') ? (() => {
+    const sourceIds = manifestActivationPayloads.flatMap(({payload}) => {
+      const communication = (payload as {communication?: CommunicationEvent} | undefined)?.communication;
+      return communication?.sender.kind === 'user' ? [communication.eventId] : [];
+    });
+    const taskIds = manifestActivationPayloads.flatMap(({kind, payload}) => {
+      const taskId = (payload as {taskId?: unknown} | undefined)?.taskId;
+      return kind === 'assistant_task_watch' && typeof taskId === 'string' ? [taskId] : [];
+    });
+    return [
+      sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +
+        '. For work that needs follow-through, create one durable task or update the existing task if the user is providing feedback. Use an inline reply for a quick question.' : '',
+      taskIds.length ? 'Assistant watch wakes for task IDs: ' + JSON.stringify(taskIds) +
+        '. Use the Assistant task tool to load each task and its exact evidence before acting. Follow through only while the task is active and the current permissions allow it.' : '',
+    ].filter(Boolean).join('\n');
+  })() : '';
   const compilePrompt = async (fresh: boolean, omitted: boolean) => {
     const broadcast = fresh ? freshBroadcastContext : initialBroadcastContext;
     const room = fresh ? freshRoomMessages : roomMessages;
@@ -1416,7 +1433,7 @@ export async function prepareAgentRun(
       nativePause ? "The human resumed the previous interrupted Run. Use the retained native context and only current Run authority. Verify uncertain effects before any retry." : "",
       providerSwitch?.resumesNative ? "This is independent new work. Earlier work may have had uncertain effects and must not be resumed or replayed." : "",
       broadcast.length ? sharedBroadcastContextPrompt(broadcast, conversation?.agents ?? []) : "",
-      communicationV4NextRunDeliveryContext,
+      communicationV4NextRunDeliveryContext, assistantTaskContext,
       `${turnGuidance}\n\n${basePrompt(fresh)}${attachmentContext}${sharedAttachments}${coalescedActivationContext}`,
     ].filter(Boolean).join("\n\n");
     return appendReadableArtifactReferences({ prompt: promptText, artifactIds: deliveredArtifactIds,

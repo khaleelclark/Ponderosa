@@ -111,7 +111,11 @@ async function handle(request: RpcRequest): Promise<void> {
       ? params.arguments as { agentId?: unknown }
       : {};
     const workspaceOperation=params.name.startsWith('workspace_')?params.name.slice('workspace_'.length):params.name==='assistant_check'?'check':undefined;
-    const targetUrl = workspaceOperation ? messageUrl?.replace(/\/api\/agent-messages$/, '/api/agent-workspace') : localMemoryOperation ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-local-memory") : params?.name === "reply_stream" ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-reply-stream") : params?.name === "voice_reply" ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-voice-reply") : params?.name === "create_managed_agent"
+    const targetUrl = params.name === "assistant_task"
+      ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-assistant-task")
+      : params.name === "branches"
+      ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-branches")
+      : workspaceOperation ? messageUrl?.replace(/\/api\/agent-messages$/, '/api/agent-workspace') : localMemoryOperation ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-local-memory") : params?.name === "reply_stream" ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-reply-stream") : params?.name === "voice_reply" ? messageUrl?.replace(/\/api\/agent-messages$/, "/api/agent-voice-reply") : params?.name === "create_managed_agent"
       ? spawnUrl
       : params?.name === "coordinate"
         ? coordinateUrl

@@ -654,11 +654,11 @@ export class BranchStore {
       return result;
     })();
   }
-  accept(branchId: string, occurrenceKey: string, value: string, now = new Date().toISOString(), expectedVersionId?: string): BranchExecutionDto {
+  accept(branchId: string, occurrenceKey: string, value: string, now = new Date().toISOString(), expectedVersionId?: string, assistant?: { agentId: string; runId: string }): BranchExecutionDto {
     branchKey(occurrenceKey);
     if(expectedVersionId!==undefined)branchKey(expectedVersionId);
     const input = branchText(value), hash = payloadHash({ input, source: "manual" });
-    return this.acceptInput(branchId, occurrenceKey, input, hash, { source: "manual", operator: "local-operator" }, now, "manual", undefined, expectedVersionId);
+    return this.acceptInput(branchId, occurrenceKey, input, hash, { source: "manual", ...(assistant ? { assistant } : { operator: "local-operator" }) }, now, "manual", undefined, expectedVersionId);
   }
   /** Recreate private data owners without an acceptance, budget debit or dispatchable frontier. */
   importRuntimeTree(planId:string,data:import('@ponderosa/core').BranchPortableExecutionTree,plan:import('@ponderosa/core').BranchRuntimeTreePlan,branchMap:Record<string,string>,chatMap:Record<string,string>,agentMap:Record<string,string>,now=new Date().toISOString()) {

@@ -1321,6 +1321,14 @@
       "origin": "Host-scoped Branch admission, global resume and durable queue preservation"
     },
     {
+      "path": "tests/branches/assistant-task-storage.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; no provider account",
+      "origin": "Assistant task and watch persistence, wake recovery and authority"
+    },
+    {
       "path": "tests/branches/home.test.mjs",
       "feature": "branches",
       "lane": "server",
@@ -1949,6 +1957,14 @@
       "lane": "server",
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, built DEV workspaces; owned inert provider, no provider account"
+    },
+    {
+      "path": "tests/branches/assistant-branches.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, current built native workspaces; no provider account",
+      "origin": "Assistant-managed Branches authorization and durable authoring/execution receipts"
     },
     {
       "path": "tests/branches/assistant-workspace.test.mjs",
