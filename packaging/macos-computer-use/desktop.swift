@@ -235,6 +235,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         target = app
         application = ax
         let deadline = ContinuousClock.now + .seconds(5)
+        var attemptedRestore = false
         repeat {
             try assertTarget()
             if let (window, _, frame) = try await selectedWindow() {
@@ -243,6 +244,18 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 height = max(1, Int(frame.height * scale))
                 self.window = window
                 return
+            }
+            if !attemptedRestore {
+                let windows: [AXUIElement] = attribute(ax, kAXWindowsAttribute) ?? []
+                if let candidate = backgroundWindow(tracked: nil, listed: windows.filter(owned),
+                                                    same: { CFEqual($0, $1) }),
+                   attribute(candidate, kAXMinimizedAttribute) == true,
+                   writable(candidate, kAXMinimizedAttribute) {
+                    // Restore only on explicit open. If the user minimizes it later, leave it alone.
+                    try assertTarget()
+                    attemptedRestore = true
+                    _ = AXUIElementSetAttributeValue(candidate, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
             }
             try await Task.sleep(for: .milliseconds(150))
         } while ContinuousClock.now < deadline
