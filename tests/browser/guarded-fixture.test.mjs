@@ -22,10 +22,11 @@ import { nativeFixturePolicy, submitNativeGuardedFixture } from "../../apps/serv
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
-for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : 'host'} fixture fails closed and consumes before dispatch`, {
+for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenario} fixture fences employer dispatch`, {
   skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_BROWSER_CGROUP !== '1',
   timeout: 90_000,
 }, async t => {
+  const native = scenario !== 'host';
   const root = await mkdtemp(path.join(tmpdir(), 'guarded-fixture-'));
   const socket = path.join(root, 'broker.sock');
   const dataDir = path.join(root, "data");
@@ -100,7 +101,9 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
     res.writeHead(200, { 'content-type': 'text/html' }).end(native
       ? `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="${nativeFixturePolicy(destination)}"></head>
         <form enctype="multipart/form-data" method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
-        <input name="answer"><input name="artifact" type="file"><button type="submit">Send</button></form>`
+        <input name="answer" required oninput="this.form.requestSubmit()">
+        <input name="artifact" type="file" required onchange="this.form.requestSubmit()">
+        <button type="submit">Send</button></form>`
       : `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
         <input name="answer" value="${value}"></form>
         <button id="replace" onclick="document.forms[0].replaceWith(document.forms[0].cloneNode(true))">Replace form</button>
@@ -115,6 +118,8 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
   const oldOrigin = process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
   const oldContainment = process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
   process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = '1';
+  const oldHeaded = process.env.PONDEROSA_BROWSER_HOSTED_HEADED;
+  process.env.PONDEROSA_BROWSER_HOSTED_HEADED = '0';
   const oldHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
   process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = origin;
   process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = sha(token);
@@ -126,6 +131,8 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
       await broker?.close();
       profiles?.close();
     } finally {
+      if (oldHeaded === undefined) delete process.env.PONDEROSA_BROWSER_HOSTED_HEADED;
+      else process.env.PONDEROSA_BROWSER_HOSTED_HEADED = oldHeaded;
       if (oldContainment === undefined) delete process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT;
       else process.env.PONDEROSA_BROWSER_CGROUP_CONTAINMENT = oldContainment;
       if (oldTransport === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT;
@@ -196,6 +203,30 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
 
   let binding = await bind();
   assert.match(binding.id, /^[a-f0-9-]{36}$/u);
+  if (scenario === 'preparation') {
+    const draft = packet(binding);
+    const prepare = { ...draft, kind: 'prepare' };
+    assert.deepEqual(await request({ ...prepare, packetSha256: '0'.repeat(64) }), { status: 'blocked' });
+    assert.deepEqual(await request({ ...prepare, runId: randomUUID() }), { status: 'blocked' });
+    assert.deepEqual(await request(prepare), { status: 'prepared' });
+    assert.equal(rawPosts, 0);
+    assert.equal(denied, 0);
+    assert.doesNotMatch(await manager.inspect(scope), /Send|synthetic-/);
+    await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', draft.attemptId)), { code: 'ENOENT' });
+    assert.deepEqual(await request(draft), { status: 'blocked' });
+    // Rebuild from the unchanged answers and artifact on the current posting;
+    // the old document binding cannot authorize a click.
+    await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
+    const rebuilt = packet(await bind(), { attemptId: draft.attemptId });
+    const result = await request(rebuilt);
+    assert.equal(result.status, 'observed');
+    assert.equal(rawPosts, 1);
+    assert.deepEqual(actions[0].fields, fields);
+    assert.equal(sha(Buffer.from(actions[0].artifact.base64, 'base64')), artifactSha256);
+    assert.deepEqual(await request(rebuilt), { status: 'uncertain' });
+    assert.equal(rawPosts, 1);
+    return;
+  }
   assert.deepEqual(await request({ ...packet(binding), packetSha256: '0'.repeat(64) }), { status: 'blocked' });
   cancelOnRead = true;
   const canceled = packet(binding);
@@ -373,7 +404,7 @@ for (const native of [false, true]) test(`guarded ${native ? 'native Chrome' : '
 test('native fixture interception denies transmission during fill and attachment', async () => {
   const bytes = Buffer.from('inert test artifact');
   const destination = 'http://127.0.0.1:9900/postings/fixture/submit';
-  for (const operation of ['Input.insertText', 'DOM.setFileInputFiles']) {
+  for (const [operation, requestMethod] of [['Input.insertText', 'POST'], ['DOM.setFileInputFiles', 'GET']]) {
     const calls = [];
     let listener;
     const connection = {
@@ -383,16 +414,18 @@ test('native fixture interception denies transmission during fill and attachment
         if (method === operation) listener({
           method: 'Fetch.requestPaused', sessionId: 'fixture-session',
           params: { requestId: 'paused', frameId: 'fixture-frame', resourceType: 'Document',
-            request: { url: destination, method: 'POST' } },
+            request: { url: destination, method: requestMethod } },
         });
         if (method === 'Runtime.evaluate') return { result: { objectId: 'inert-control', value: true } };
         if (method === 'Target.getTargets') return { targetInfos: [] };
-        if (method === 'Page.getFrameTree') return { frameTree: { frame: { url: 'about:blank' } } };
+        if (method === 'Page.navigate') return { loaderId: 'blank-loader' };
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { url: 'about:blank', loaderId: 'blank-loader' } } };
+        if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ url: 'about:blank' }] };
         return {};
       },
     };
     const result = await submitNativeGuardedFixture(connection, 'fixture-session', 'fixture-frame', 1, {
-      transport: 'native', binding: { id: randomUUID(), pageId: randomUUID() }, postingId: 'fixture',
+      transport: 'native', prepareOnly: true, binding: { id: randomUUID(), pageId: randomUUID() }, postingId: 'fixture',
       postingUrl: destination.replace('/submit', ''), destination, attemptId: sha('attempt'), packetSha256: sha('packet'),
       fields: { answer: 'inert value' }, artifact: { sha256: sha(bytes), base64: bytes.toString('base64') },
     }, () => {});
@@ -400,4 +433,37 @@ test('native fixture interception denies transmission during fill and attachment
     assert.ok(calls.some(([method, params]) => method === 'Fetch.failRequest' && params.requestId === 'paused'));
     assert.ok(!calls.some(([method]) => method === 'Fetch.continueRequest'));
   }
+});
+
+test('native preparation retains the deny rule when retiring the populated document is unproved', async () => {
+  const calls = [];
+  let disposed = false;
+  const connection = {
+    onEvent() { return () => { disposed = true; }; },
+    async send(method, params) {
+      calls.push(method);
+      if (method === 'Runtime.evaluate') {
+        assert.doesNotMatch(params.expression, /requestSubmit/);
+        return { result: { objectId: 'inert-control', value: true } };
+      }
+      if (method === 'Target.getTargets') return { targetInfos: [] };
+      if (method === 'Page.navigate') return { loaderId: 'new-loader' };
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { url: 'about:blank', loaderId: 'stale-loader' } } };
+      }
+      return {};
+    },
+  };
+  const bytes = Buffer.from('fixture file');
+  const postingUrl = 'http://127.0.0.1:9900/postings/fixture';
+  const result = await submitNativeGuardedFixture(connection, 'fixture-session', 'fixture-frame', 1, {
+    transport: 'native', prepareOnly: true, binding: { id: randomUUID(), pageId: randomUUID() }, postingId: 'fixture',
+    postingUrl, destination: postingUrl + '/submit', attemptId: sha('attempt'), packetSha256: sha('packet'),
+    fields: { answer: 'fixture value' }, artifact: { sha256: sha(bytes), base64: bytes.toString('base64') },
+  }, () => {});
+  assert.deepEqual(result, { status: 'blocked' });
+  assert.ok(calls.includes('DOM.setFileInputFiles'));
+  assert.ok(!calls.includes('Fetch.continueRequest'));
+  assert.ok(!calls.includes('Fetch.disable'));
+  assert.equal(disposed, false);
 });

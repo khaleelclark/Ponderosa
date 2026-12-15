@@ -32,10 +32,11 @@ export interface GuardedFixtureDispatch extends GuardedFixtureTarget {
   packetSha256: string;
   fields: Record<string, string>;
   artifact: { sha256: string; base64: string };
+  prepareOnly?: true;
 }
 
 export type GuardedFixtureResult =
-  | { status: "blocked" | "uncertain" }
+  | { status: "blocked" | "uncertain" | "prepared" }
   | { status: "observed"; evidenceId: string; fixtureReceiptId: string; attemptId: string; packetSha256: string; postingId: string };
 
 export function readGuardedFixtureAttempt(dataDir: string, attemptId: string, directoryName = "guarded-browser-attempts"): string | undefined {
@@ -107,7 +108,7 @@ export function registerGuardedFixtureRoute(
     },
   }, async (request, reply) => {
     const body = request.body as Record<string, unknown> | null;
-    if (!body || !["bind", "submit"].includes(String(body.kind)) ||
+    if (!body || (body.kind !== "bind" && body.kind !== "prepare" && body.kind !== "submit") ||
         ![body.agentId, body.runId, body.conversationId, body.postingId].every(value => typeof value === "string" && id.test(value)) ||
         typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
         !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
@@ -124,6 +125,8 @@ export function registerGuardedFixtureRoute(
         return reply.code(409).send({ status: "blocked" });
       }
       if (body.kind === "bind") return await manager.bindGuardedFixture(scope, owner, target) ?? reply.code(409).send({ status: "blocked" });
+      const prepareOnly = body.kind === "prepare";
+      if (prepareOnly && target.transport !== "native") return reply.code(409).send({ status: "blocked" });
       const binding = body.binding as Partial<GuardedFixtureBinding> | undefined;
       const fields = body.fields;
       if (!binding || typeof binding.id !== "string" || !uuid.test(binding.id) ||
@@ -155,6 +158,7 @@ export function registerGuardedFixtureRoute(
       const result = await manager.submitGuardedFixture(scope, owner, {
         ...target, binding: { id: binding.id, pageId: binding.pageId }, attemptId,
         packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
+        ...(prepareOnly && { prepareOnly: true as const }),
       }, () => { claimedHere = consume(attemptId, packetSha256); return claimedHere; });
       if (result.status === "blocked" && !claimedHere && readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256) return { status: "uncertain" };
       if (result.status === "observed") {

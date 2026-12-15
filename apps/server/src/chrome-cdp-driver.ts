@@ -1540,7 +1540,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   async submitGuardedFixture(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult> {
-    if (!this.guardedTarget(input)) return { status: "blocked" };
+    if (!this.guardedTarget(input) || (input.prepareOnly && input.transport !== "native")) return { status: "blocked" };
     await this.eventQueue;
     const binding = this.fixtureBinding;
     if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||

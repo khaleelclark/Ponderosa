@@ -28,7 +28,7 @@ export async function submitNativeGuardedFixture(
   if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== input.artifact.sha256) return { status: "blocked" };
   const directory = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-native-fixture-"));
   const file = path.join(directory, "fixture-artifact.bin");
-  let enabled = false, bypassed = false, touched = false, permitSubmission = false, blocked = false;
+  let enabled = false, bypassed = false, touched = false, cleared = false, permitSubmission = false, blocked = false;
   let sent: string | undefined;
   let finish!: (result: GuardedFixtureResult) => void;
   const receipt = new Promise<GuardedFixtureResult>(resolve => { finish = resolve; });
@@ -49,7 +49,7 @@ export async function submitNativeGuardedFixture(
       try {
         const exact = eventParams.frameId === frameId && eventParams.resourceType === "Document" &&
           request.url === input.destination && request.method === "POST";
-        if (exact && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
+        if (exact && !input.prepareOnly && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
           check();
           sent = requestId;
           await command("Fetch.continueRequest", { requestId, interceptResponse: true });
@@ -117,6 +117,22 @@ export async function submitNativeGuardedFixture(
     if (!validate()) return false;
     ${body}
   })()`;
+  const retireDocument = async () => {
+    try {
+      const navigation = await command("Page.navigate", { url: "about:blank" });
+      const { frameTree } = await command("Page.getFrameTree") as {
+        frameTree?: { frame?: { url?: string; loaderId?: string } };
+      };
+      if (navigation.errorText || typeof navigation.loaderId !== "string" ||
+          frameTree?.frame?.url !== "about:blank" || frameTree.frame.loaderId !== navigation.loaderId) return false;
+      if (input.prepareOnly) {
+        await command("Page.resetNavigationHistory");
+        const history = await command("Page.getNavigationHistory") as { currentIndex?: number; entries?: { url?: string }[] };
+        return history.currentIndex === 0 && history.entries?.length === 1 && history.entries[0]?.url === "about:blank";
+      }
+      return true;
+    } catch { return false; }
+  };
   try {
     await fs.writeFile(file, bytes, { mode: 0o600, flag: "wx" });
     check();
@@ -151,14 +167,26 @@ export async function submitNativeGuardedFixture(
     check();
     await command("DOM.setFileInputFiles", { files: [file], objectId: artifact.objectId });
     if (blocked) return { status: "blocked" };
+    const matchesPreparedForm = `validate() && artifact.files?.length === 1 &&
+      !form.matches(":invalid") && entries.every(([, value], index) => fields[index][0].value === value)`;
+    const prepared = await evaluate(program(`
+      const file = artifact.files?.[0];
+      if (!file || !(${matchesPreparedForm})) return false;
+      const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      if (!(${matchesPreparedForm}) || artifact.files[0] !== file ||
+          [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("") !== expected.sha256) return false;
+      bound.verifiedFile = file;
+      return true;
+    `));
+    if (prepared.value !== true || blocked) return { status: "blocked" };
+    if (input.prepareOnly) {
+      cleared = await retireDocument();
+      check();
+      return cleared && !blocked ? { status: "prepared" } : { status: "blocked" };
+    }
     permitSubmission = true;
     const submitted = await evaluate(program(`
-      const file = artifact.files?.[0];
-      if (artifact.files?.length !== 1 || !file) return false;
-      const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-      if (!validate() || artifact.files[0] !== file ||
-          [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("") !== expected.sha256 ||
-          entries.some(([, value], index) => fields[index][0].value !== value)) return false;
+      if (!(${matchesPreparedForm}) || artifact.files[0] !== bound.verifiedFile) return false;
       for (const name of ["attemptId", "packetSha256", "postingId"]) {
         const field = document.createElement("input");
         field.type = "hidden";
@@ -177,14 +205,7 @@ export async function submitNativeGuardedFixture(
     clearTimeout(timer);
     permitSubmission = false;
     // Leave the deny rule installed until the populated document is gone.
-    let cleared = !touched;
-    if (touched) {
-      try {
-        await command("Page.navigate", { url: "about:blank" });
-        const frame = await command("Page.getFrameTree") as { frameTree?: { frame?: { url?: string } } };
-        cleared = frame.frameTree?.frame?.url === "about:blank";
-      } catch {}
-    }
+    if (!cleared) cleared = !touched || await retireDocument();
     if (cleared) {
       if (enabled) await command("Fetch.disable").catch(() => undefined);
       if (bypassed) await command("Network.setBypassServiceWorker", { bypass: false }).catch(() => undefined);

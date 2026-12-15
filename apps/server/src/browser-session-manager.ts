@@ -1907,8 +1907,10 @@ export class BrowserSessionManager {
             this.assertControl(session, "agent", authority.controlEpoch);
           };
           check();
-          if (!consume()) return { status: "uncertain" };
-          consumed = true;
+          if (!dispatch.prepareOnly) {
+            if (!consume()) return { status: "uncertain" };
+            consumed = true;
+          }
           session.guardedFixtureBinding = undefined;
           return await driver.submitGuardedFixture(prepared, check);
         } finally {

@@ -331,9 +331,11 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
                 };
                 const args = guarded ? [body.args[0], () => {
                   const submission = body.args[0];
+                  const preparation = body.method === "submitGuardedFixture" &&
+                    submission?.transport === "native" && submission.prepareOnly === true;
                   if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
                       !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
-                      readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256) {
+                      (!preparation && readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256)) {
                     throw new Error("Stale guarded browser action discarded.");
                   }
                   checkAuthority();
