@@ -13,6 +13,8 @@ import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
 const methods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
 const automationMethods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const stagedFixtureMethods = new Set(["pages", "pageInfo", "inspect", "capture", "preview", "consoleQuery", "networkQuery",
+  "cancelPendingFileChooser", "stopNetworkObservation", "submitGuardedFixture"]);
 const OWNER_PROTOCOL = 3;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
@@ -277,11 +279,13 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
           entry.openingToken = undefined;
           entry.launchAbort = undefined;
           if (body.operation === "promote_owner") {
+            if (driver.fixturePreparationSealed?.()) throw new Error("A held preparation cannot change browser ownership.");
             if (entry.owner.kind !== "chat" || body.destination?.version !== 1 || body.destination.kind !== "saved" ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Saved browser custody cannot be replaced.");
             await entry.queue;
             if (lease !== admittedLease) throw new Error("Browser application lease expired.");
             if (entries.get(body.id) !== entry || browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                driver.fixturePreparationSealed?.() ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Browser custody changed before promotion.");
             entry.owner = { version: 1, kind: "saved" };
             result = {};
@@ -310,6 +314,9 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
                 return {};
               }
               if (body.operation !== "call" || !methods.has(body.method) || !Array.isArray(body.args)) throw new Error("Unsupported browser operation.");
+              if (driver.fixturePreparationSealed?.() && !stagedFixtureMethods.has(body.method)) {
+                throw new BrowserSessionError("Close or finish this prepared fixture before other browser input.", 409, "browser_preparation_pending");
+              }
               // Manual takeover may happen after admission but before a queued
               // action runs. Recheck at execution, not only at request arrival.
               if (automationMethods.has(body.method) && driver.manualState && driver.manualState() !== "automation") {

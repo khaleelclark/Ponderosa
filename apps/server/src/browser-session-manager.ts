@@ -1,3 +1,4 @@
+import { NATIVE_PREPARATION_WINDOW_MS } from "./native-guarded-fixture.js";
 import {networkCursorPattern, noNetworkEvidence, type BrowserNetworkResult} from "@ponderosa/core";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
 import { FIXTURE_ARTIFACT_LIMIT, guardedAttemptConsumer, readGuardedFixtureAttempt, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
@@ -210,7 +211,10 @@ interface ManagedSession {
   preflightGrant?: { agentId: string; runId: string; epoch: number; effectPossible: boolean };
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
-  guardedFixtureBinding?: { id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined };
+  guardedFixtureBinding?: {
+    id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined;
+    preparedPacket?: { sha256: string; expiresAt: number };
+  };
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
   cleanupSource?: RetainedBrowserScope;
   observedTermination?: boolean;
@@ -783,6 +787,7 @@ export class BrowserSessionManager {
     affectsRestartReadiness?: boolean,
     onUncertain?: () => void,
     finalGrant?: ManagedSession["finalSubmission"],
+    fixtureGrant?: ManagedSession["guardedFixtureBinding"],
   ): Promise<U>;
   private async pageAction<T, U>(
     scope: BrowserScope,
@@ -794,6 +799,7 @@ export class BrowserSessionManager {
     affectsRestartReadiness = true,
     onUncertain?: () => void,
     finalGrant?: ManagedSession["finalSubmission"],
+    fixtureGrant?: ManagedSession["guardedFixtureBinding"],
   ): Promise<T | U> {
     if (this.ready(scope) !== session) {
       throw new BrowserSessionError("browser session changed before the action could start", 409);
@@ -810,6 +816,9 @@ export class BrowserSessionManager {
       if (owner) this.assertControl(session, owner, controlEpoch);
       if (owner === "agent" && affectsRestartReadiness && session.finalSubmission && session.finalSubmission !== finalGrant) {
         throw new BrowserSessionError("This browser grant permits observation and its approved final selector click.", 409, "hosted_submission_final_only");
+      }
+      if (affectsRestartReadiness && session.guardedFixtureBinding?.preparedPacket && session.guardedFixtureBinding !== fixtureGrant) {
+        throw new BrowserSessionError("Finish or close this prepared fixture browser before sending other browser input.", 409, "browser_preparation_pending");
       }
       driver.setActionActor?.(owner);
       if (owner === "agent" && affectsRestartReadiness && session.preflightGrant?.epoch === controlEpoch) {
@@ -1182,7 +1191,8 @@ export class BrowserSessionManager {
   /** Internal transport capability: never serialize this path into a DTO. */
   manualDesktopSocket(scope: BrowserScope, sessionId: string, expectedEpoch: number): string {
     const session = this.ready(scope);
-    if (session.dto.id !== sessionId || session.dto.controlEpoch !== expectedEpoch || !session.driver.manualSocket) throw new BrowserSessionError("Manual browser access changed. Reconnect the view.", 409);
+    if (session.guardedFixtureBinding?.preparedPacket || session.dto.id !== sessionId ||
+        session.dto.controlEpoch !== expectedEpoch || !session.driver.manualSocket) throw new BrowserSessionError("Manual browser access changed. Reconnect the view.", 409);
     if (session.dto.capabilities.nativeDisplay) return session.driver.manualSocket(session.dto.controlOwner !== "operator");
     if (session.dto.controlOwner !== "operator") throw new BrowserSessionError("Take control before using the manual browser.", 409);
     const state = session.driver.manualState?.();
@@ -1204,7 +1214,7 @@ export class BrowserSessionManager {
 
   async pauseHostedAutomation(scope: BrowserScope, expectedEpoch: number): Promise<BrowserSessionDto> {
     const session = this.ready(scope);
-    if (session.dto.controlEpoch !== expectedEpoch || !session.driver.pauseAutomation) throw new BrowserSessionError("Browser control changed or native manual control is unavailable.", 409);
+    if (session.guardedFixtureBinding?.preparedPacket || session.dto.controlEpoch !== expectedEpoch || !session.driver.pauseAutomation) throw new BrowserSessionError("Browser control changed or native manual control is unavailable.", 409);
     const driver = session.driver, lifecycleEpoch = session.lifecycleEpoch;
     // Disconnect immediately, ahead of the action queue: pending input must not
     // complete after the user starts entering credentials in the native view.
@@ -1350,6 +1360,7 @@ export class BrowserSessionManager {
    * command cannot continue into the operator's private session. */
   async revokeAgentControl(scope: BrowserScope): Promise<BrowserSessionDto> {
     const session = this.ready(scope);
+    if (session.guardedFixtureBinding?.preparedPacket) return this.close(scope, "guarded_fixture_revoked");
     session.recording = undefined;
     this.markActivity(session);
     if (session.dto.controlOwner === "agent") {
@@ -1887,11 +1898,16 @@ export class BrowserSessionManager {
       const session = this.ready(scope);
       if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
           session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return { status: "blocked" };
-      return await this.pageAction(scope, session, "agent", authority.controlEpoch, async driver => {
+      const fixtureGrant = session.guardedFixtureBinding;
+      return await this.pageAction(scope, session, "agent", authority.controlEpoch, async (driver): Promise<GuardedFixtureResult> => {
         const binding = session.guardedFixtureBinding;
         if (!driver.submitGuardedFixture || !this.resolveUploadArtifact || binding?.id !== input.binding.id ||
             binding.controlEpoch !== authority.controlEpoch || binding.lifecycleEpoch !== session.lifecycleEpoch ||
-            binding.actorRunId !== scope.actorRunId) return { status: "blocked" };
+            binding.actorRunId !== scope.actorRunId || binding !== fixtureGrant) return { status: "blocked" };
+        const staged = binding.preparedPacket;
+        if (staged && (input.prepareOnly || staged.sha256 !== input.packetSha256 || Date.now() >= staged.expiresAt)) {
+          return { status: "blocked" };
+        }
         const { artifactId, artifactSha256, ...dispatch } = input;
         const resolved = await this.resolveUploadArtifact(scope, "agent", artifactId);
         if (!resolved) return { status: "blocked" };
@@ -1907,16 +1923,21 @@ export class BrowserSessionManager {
             this.assertControl(session, "agent", authority.controlEpoch);
           };
           check();
-          if (!dispatch.prepareOnly) {
-            if (!consume()) return { status: "uncertain" };
-            consumed = true;
+          if (dispatch.prepareOnly) {
+            if (session.dto.capabilities.nativeDisplay || session.nextRun) return { status: "blocked" };
+            binding.preparedPacket = { sha256: dispatch.packetSha256, expiresAt: Date.now() + NATIVE_PREPARATION_WINDOW_MS };
+            return await driver.submitGuardedFixture(prepared, check);
           }
-          session.guardedFixtureBinding = undefined;
+          if (staged && Date.now() >= staged.expiresAt) return { status: "blocked" };
+          if (!consume()) return { status: "uncertain" };
+          consumed = true;
+          // A staged browser stays disposable even when renderer cleanup is unconfirmed.
+          if (!staged) session.guardedFixtureBinding = undefined;
           return await driver.submitGuardedFixture(prepared, check);
         } finally {
           await resolved.content.close();
         }
-      });
+      }, result => result, true, undefined, undefined, fixtureGrant);
     } catch {
       return { status: consumed ? "uncertain" : "blocked" };
     }
@@ -2531,6 +2552,10 @@ export class BrowserSessionManager {
     const retaining = reason === "server_shutdown" || reason === "deployment_drain";
     const results = await Promise.allSettled([...this.sessions.values()].map(async session => {
       if (session.detaching) return session.detaching;
+      if (retaining && session.dto.status === "ready" && session.guardedFixtureBinding?.preparedPacket) {
+        await this.close(session.dto, "guarded_fixture_restart");
+        return;
+      }
       if (retaining && session.dto.status === "ready" && session.controlRevocationPending) await this.revokeAgentControl(session.dto);
       if (this.retainShared && retaining && session.driver?.suspend && session.dto.status === "ready" && !session.cleanupError) {
         const driver = session.driver;

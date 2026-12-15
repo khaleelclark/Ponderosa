@@ -52,7 +52,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   const sinkUrl = `http://127.0.0.1:${sink.address().port}/deny`;
   let redirect = false;
   let cancelOnRead = false;
-  let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles;
+  let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles, brokerDriver;
   const server = createServer(async (req, res) => {
     if (req.method === 'POST') rawPosts++;
     const posting = /^\/postings\/([ab])(?:\/submit)?$/u.exec(req.url)?.[1];
@@ -152,7 +152,10 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
     broker = await startBrowserService(socket, dataDir, chromeBrowserDriverFactory(dataDir, undefined, true));
     const client = new BrowserServiceClient(socket);
     await client.claim();
-    const factory = (id, _console, spawned, events, launch) => client.driver(id, events, launch, false, spawned);
+    const factory = async (id, _console, spawned, events, launch) => {
+      brokerDriver = await client.driver(id, events, launch, false, spawned);
+      return brokerDriver;
+    };
     manager = new BrowserSessionManager(dataDir, factory, () => {}, async (_scope, actor, requested) => {
       if (actor !== 'agent' || requested !== artifactId) return undefined;
       return {
@@ -174,7 +177,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   };
   await startApp();
   const postingUrl = `${origin}/postings/a`;
-  const session = await manager.open(scope, postingUrl);
+  let session = await manager.open(scope, postingUrl);
   let controlEpoch = session.controlEpoch;
   const request = async (body, authorization = `Bearer ${token}`) => {
     const response = await fetch(`http://127.0.0.1:${app.server.address().port}/internal/guarded-browser-fixture`, {
@@ -211,20 +214,48 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
     assert.deepEqual(await request(prepare), { status: 'prepared' });
     assert.equal(rawPosts, 0);
     assert.equal(denied, 0);
-    assert.doesNotMatch(await manager.inspect(scope), /Send|synthetic-/);
+    assert.match(await manager.inspect(scope), /Send/);
     await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', draft.attemptId)), { code: 'ENOENT' });
-    assert.deepEqual(await request(draft), { status: 'blocked' });
-    // Rebuild from the unchanged answers and artifact on the current posting;
-    // the old document binding cannot authorize a click.
-    await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
-    const rebuilt = packet(await bind(), { attemptId: draft.attemptId });
-    const result = await request(rebuilt);
-    assert.equal(result.status, 'observed');
+    for (const action of [
+      { action: 'click', selector: 'button' },
+      { action: 'key', key: 'Enter' },
+      { action: 'fill', selector: '[name=answer]', text: 'changed' },
+    ]) await assert.rejects(manager.act(scope, action), { code: 'browser_preparation_pending' });
+    await assert.rejects(brokerDriver.click('button'), /prepared fixture before other browser input/);
+    await assert.rejects(brokerDriver.navigate(postingUrl), /prepared fixture before other browser input/);
+    await assert.rejects(manager.navigate(scope, postingUrl, 'agent', controlEpoch), { code: 'browser_preparation_pending' });
+    await assert.rejects(manager.setControl(scope, 'operator', controlEpoch), { code: 'browser_preparation_pending' });
+    assert.deepEqual(await request(packet(binding, { attemptId: draft.attemptId, fields: { answer: 'changed approval' } })), { status: 'blocked' });
+    await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', draft.attemptId)), { code: 'ENOENT' });
+    assert.equal(rawPosts, 0);
+    const results = await Promise.all([request(draft), request(draft)]);
+    assert.deepEqual(results.map(result => result.status).sort(), ['observed', 'uncertain']);
     assert.equal(rawPosts, 1);
     assert.deepEqual(actions[0].fields, fields);
     assert.equal(sha(Buffer.from(actions[0].artifact.base64, 'base64')), artifactSha256);
-    assert.deepEqual(await request(rebuilt), { status: 'uncertain' });
+    assert.deepEqual(await request(draft), { status: 'uncertain' });
     assert.equal(rawPosts, 1);
+
+    await assert.rejects(brokerDriver.navigate(postingUrl), /prepared fixture before other browser input/);
+    await assert.rejects(manager.navigate(scope, postingUrl, 'agent', controlEpoch), { code: 'browser_preparation_pending' });
+    await manager.close(scope);
+    session = await manager.open(scope, postingUrl);
+    controlEpoch = session.controlEpoch;
+    const abandoned = packet(await bind());
+    assert.deepEqual(await request({ ...abandoned, kind: 'prepare' }), { status: 'prepared' });
+    assert.equal((await manager.revokeAgentControl(scope)).status, 'closed');
+    assert.deepEqual(await request(abandoned), { status: 'blocked' });
+    assert.equal(rawPosts, 1);
+    await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', abandoned.attemptId)), { code: 'ENOENT' });
+
+    session = await manager.open(scope, postingUrl);
+    controlEpoch = session.controlEpoch;
+    const recovered = packet(await bind(), { attemptId: abandoned.attemptId });
+    assert.deepEqual(await request({ ...recovered, kind: 'prepare' }), { status: 'prepared' });
+    assert.equal(rawPosts, 1);
+    assert.equal((await request(recovered)).status, 'observed');
+    assert.equal(rawPosts, 2);
+    t.diagnostic('Same prepared document dispatched once; revoked preparation dispatched zero; reopened form reused the attempt and dispatched once.');
     return;
   }
   assert.deepEqual(await request({ ...packet(binding), packetSha256: '0'.repeat(64) }), { status: 'blocked' });

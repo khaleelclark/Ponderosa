@@ -9,6 +9,8 @@ export function nativeFixturePolicy(destination: string): string {
   return `default-src 'none'; base-uri 'none'; form-action ${destination}`;
 }
 
+export const NATIVE_PREPARATION_WINDOW_MS = 10_000;
+
 export async function submitNativeGuardedFixture(
   connection: BrowserProtocolConnection,
   sessionId: string,
@@ -16,6 +18,7 @@ export async function submitNativeGuardedFixture(
   contextId: number,
   input: GuardedFixtureDispatch,
   check: () => void,
+  stage?: { ready(): void; authorization: Promise<(() => void) | undefined> },
 ): Promise<GuardedFixtureResult> {
   const command = (method: string, params: Record<string, unknown> = {}) => connection.send(method, params, sessionId);
   const evaluate = async (expression: string, returnByValue = true) => {
@@ -29,6 +32,7 @@ export async function submitNativeGuardedFixture(
   const directory = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-native-fixture-"));
   const file = path.join(directory, "fixture-artifact.bin");
   let enabled = false, bypassed = false, touched = false, cleared = false, permitSubmission = false, blocked = false;
+  let dispatchAuthorized = !input.prepareOnly;
   let sent: string | undefined;
   let finish!: (result: GuardedFixtureResult) => void;
   const receipt = new Promise<GuardedFixtureResult>(resolve => { finish = resolve; });
@@ -36,7 +40,7 @@ export async function submitNativeGuardedFixture(
     blocked = true;
     permitSubmission = false;
     finish({ status: sent ? "uncertain" : "blocked" });
-  }, 10_000);
+  }, NATIVE_PREPARATION_WINDOW_MS);
   const dispose = connection.onEvent(event => {
     if (event.method !== "Fetch.requestPaused" || event.sessionId !== sessionId) return;
     const eventParams = event.params as {
@@ -49,7 +53,7 @@ export async function submitNativeGuardedFixture(
       try {
         const exact = eventParams.frameId === frameId && eventParams.resourceType === "Document" &&
           request.url === input.destination && request.method === "POST";
-        if (exact && !input.prepareOnly && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
+        if (exact && dispatchAuthorized && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
           check();
           sent = requestId;
           await command("Fetch.continueRequest", { requestId, interceptResponse: true });
@@ -180,9 +184,19 @@ export async function submitNativeGuardedFixture(
     `));
     if (prepared.value !== true || blocked) return { status: "blocked" };
     if (input.prepareOnly) {
-      cleared = await retireDocument();
+      if (!stage) {
+        cleared = await retireDocument();
+        check();
+        return cleared && !blocked ? { status: "prepared" } : { status: "blocked" };
+      }
       check();
-      return cleared && !blocked ? { status: "prepared" } : { status: "blocked" };
+      stage.ready();
+      const authorize = await Promise.race([stage.authorization, receipt.then(() => undefined)]);
+      if (!authorize || blocked) return { status: "blocked" };
+      check();
+      authorize();
+      check = authorize;
+      dispatchAuthorized = true;
     }
     permitSubmission = true;
     const submitted = await evaluate(program(`

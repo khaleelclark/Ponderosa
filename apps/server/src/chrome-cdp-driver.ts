@@ -140,6 +140,7 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   bindGuardedHostedSubmit?(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined>;
   submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
   bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
+  fixturePreparationSealed?(): boolean;
   submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
   networkQuery?(query: BrowserNetworkQuery): Promise<BrowserNetworkResult>;
   stopNetworkObservation?(): Promise<void>;
@@ -437,6 +438,13 @@ interface BrowserPreviewStream {
 export class ChromeCdpDriver implements BrowserDriver {
   private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
+  private fixtureSealed = false;
+  private stagedFixture?: {
+    bindingId: string;
+    packetSha256: string;
+    authorize(check: (() => void) | undefined): void;
+    result: Promise<GuardedFixtureResult>;
+  };
   private networkObservation?: {
     pageId: string; sessionId: string; buffer: BrowserNetworkBuffer;
     unsubscribe: () => void; timer: ReturnType<typeof setTimeout>; listening: boolean;
@@ -1501,8 +1509,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       target.postingUrl === `${origin}/postings/${target.postingId}` && target.destination === `${target.postingUrl}/submit`);
   }
 
+  fixturePreparationSealed(): boolean { return this.fixtureSealed; }
+
   async bindGuardedFixture(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined> {
-    if (!this.guardedTarget(target)) return undefined;
+    if (this.fixtureSealed || !this.guardedTarget(target)) return undefined;
     await this.eventQueue;
     const page = this.currentPage();
     const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
@@ -1545,11 +1555,35 @@ export class ChromeCdpDriver implements BrowserDriver {
     const binding = this.fixtureBinding;
     if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
         binding.page !== this.currentPage() || binding.target.postingUrl !== input.postingUrl) return { status: "blocked" };
-    this.fixtureBinding = undefined;
     const verify = () => {
       check?.();
-      if (this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
+      if (this.closing || this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
     };
+    const staged = this.stagedFixture;
+    if (staged) {
+      if (input.prepareOnly || staged.bindingId !== binding.id || staged.packetSha256 !== input.packetSha256) {
+        return { status: "blocked" };
+      }
+      verify();
+      staged.authorize(verify);
+      return staged.result;
+    }
+    if (input.prepareOnly) {
+      this.fixtureSealed = true;
+      let signalReady!: (result: GuardedFixtureResult) => void;
+      let authorize!: (check: (() => void) | undefined) => void;
+      const ready = new Promise<GuardedFixtureResult>(resolve => { signalReady = resolve; });
+      const authorization = new Promise<(() => void) | undefined>(resolve => { authorize = resolve; });
+      const result = submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+        binding.frameId, binding.contextId, input, verify, { authorization, ready: () => signalReady({ status: "prepared" }) })
+        .finally(() => {
+          this.stagedFixture = undefined;
+          if (this.fixtureBinding === binding) this.fixtureBinding = undefined;
+        });
+      this.stagedFixture = { bindingId: binding.id, packetSha256: input.packetSha256, authorize, result };
+      return Promise.race([ready, result]);
+    }
+    this.fixtureBinding = undefined;
     if (input.transport === "native") return submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
       binding.frameId, binding.contextId, input, verify);
     check?.();
@@ -2374,6 +2408,11 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.stopNetworkObservation();
     await this.recordingDiscard();
     this.closing = true; this.lifecycleGeneration += 1; this.clearPendingChooser("session_closed");
+    const staged = this.stagedFixture;
+    if (staged) {
+      staged.authorize(undefined);
+      await staged.result.catch(() => undefined);
+    }
     await Promise.all([...this.previewStreams.keys()].map(pageId => this.stopPreview(pageId)));
     this.playwright?.close();
     let closeTimer: NodeJS.Timeout | undefined;
