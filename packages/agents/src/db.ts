@@ -97,6 +97,7 @@ const schemaExtensions = [
   "0057_assistant_worker_retirements.sql",
   "0058_assistant_arrival_checkpoints.sql",
   "0059_assistant_gmail_subscriptions.sql",
+  "0060_prompt_injection_membership.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

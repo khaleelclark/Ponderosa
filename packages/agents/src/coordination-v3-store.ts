@@ -1,3 +1,4 @@
+import { backfillPromptInjectionMembership } from "./prompt-injection-membership.js";
 import { assertCanonicalRefreshDispatch } from "./coordination-v3-canonical-refresh.js";
 import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js";
 import type { RuntimeInputFile } from "@ponderosa/core";
@@ -1208,6 +1209,7 @@ export class CoordinationV3Store {
 
   /** Settle queued ownership and Decision repair before testing for a candidate. */
   maintainRunAdmission(now = new Date().toISOString()): void {
+    backfillPromptInjectionMembership(this.sqlite);
     this.repairRunAdmissionDecisions(now);
     this.sqlite.transaction(() => this.activationLifecycle.settleUnauthorizedPendingActivations(now))();
   }

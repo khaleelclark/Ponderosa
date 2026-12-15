@@ -1,6 +1,6 @@
 import { freshFailureDiagnostic } from "./working-copy-diagnostic.js";
 import { pauseOwnedNativeGoal } from "./native-goal-stop.js";
-import { reconcileSettingsTransitionReservations, requestSettingsTransition, settingsTransitionTarget } from "./context-transition-admission.js";
+import { pollSettingsTransitionReservations, requestSettingsTransition, settingsTransitionTarget } from "./context-transition-admission.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import type { EngineAuthStatusCache } from "./engine-auth-cache.js";
 import { SteeringAuthorityChangedError } from "@ponderosa/engines";
@@ -336,10 +336,6 @@ export function createCoordinationScheduler(
   // Stop retires runtime authority, not the persistent Agent's accepted context.
   // Later independent input must pass the existing measurable-context recovery gate.
 
-  const transitionChanges = store.sqlite.prepare("SELECT total_changes() AS changes").pluck();
-  let lastTransitionChanges: unknown;
-  let lastTransitionCursor: number | undefined;
-  let nextTransitionCheck = 0;
   return new CoordinationV3Scheduler(
   coordinationV3,
   async (lease, prompt) => {
@@ -756,15 +752,7 @@ export function createCoordinationScheduler(
     blockedAgentIds: async () => {
       const notices = {app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,
         createOperationalNotification:context.createOperationalNotification,resolveOperationalNotification:context.resolveOperationalNotification};
-      // Parked reservations need a new proof after relevant writes. Also
-      // revisit host-side evidence periodically, since it can change outside SQLite.
-      if (performance.now() >= nextTransitionCheck || transitionChanges.get() !== lastTransitionChanges ||
-          workspace.cursor() !== lastTransitionCursor) {
-        reconcileSettingsTransitionReservations(notices);
-        lastTransitionChanges = transitionChanges.get();
-        lastTransitionCursor = workspace.cursor();
-        nextTransitionCheck = performance.now() + 5_000;
-      }
+      pollSettingsTransitionReservations(notices);
       const atHostCapacity = () => context.resourceAdmission &&
         coordinationV3.activeRunCount() >= context.resourceAdmission.capacity();
       if (atHostCapacity()) {

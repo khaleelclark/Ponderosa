@@ -264,6 +264,7 @@ type ServerLifecycleContext =
       allowQuarantinedAgentIds?: ReadonlySet<string>;
     }, options?: {
       yieldEvery?: number;
+      onProgress?(phase: "passive_requests" | "runtime_delivery", scanned: number, repaired: number): void;
       shouldContinue?(): boolean;
     }): Promise<number>;
     clearRunLeaseTimer(run: ActiveRun): void;
@@ -377,20 +378,34 @@ export function registerServerLifecycle(
       if (isClosed()) return;
       startupProjectionRecovery = Promise.resolve(app.ready()).then(async () => {
         if (isClosed()) return;
+        const startedAt = performance.now();
+        let nextLog = startedAt, lastPhase: string | undefined;
+        let scanned = 0, verifiedProjects = 0;
+        const progress = (phase: string, repaired: number, totalProjects?: number) => {
+          const now = performance.now();
+          if (phase === lastPhase && now < nextLog) return;
+          lastPhase = phase;
+          nextLog = now + 5_000;
+          app.log.info({phase, scanned, repaired, verifiedProjects, totalProjects,
+            elapsedMs: Math.round(now - startedAt)}, "runtime communication projection startup progress");
+        };
         const repaired = await reconcileRuntimeCommunicationProjections(undefined, {
           yieldEvery: 1,
           shouldContinue: () => !isClosed(),
+          onProgress: (phase, count, repaired) => { scanned = count; progress(phase, repaired); },
         });
-        let verifiedProjects = 0;
-        for (const project of store.listProjects()) {
+        const projects = store.listProjects();
+        progress("verify_projects", repaired, projects.length);
+        for (const project of projects) {
           if (isClosed()) break;
           refreshCommunicationReconciliation(project.id);
           verifiedProjects += 1;
+          progress("verify_projects", repaired, projects.length);
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (!isClosed()) {
           app.log.info(
-            { repaired, verifiedProjects },
+            { repaired, scanned, verifiedProjects, elapsedMs: Math.round(performance.now() - startedAt) },
             "runtime communication projection startup recovery completed",
           );
         }

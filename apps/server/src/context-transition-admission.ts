@@ -1,3 +1,4 @@
+import { ContextTransitionWake } from "./context-transition-wake.js";
 import { branchAdmissionHoldActivationSql, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
 import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
 import type { AssetStore } from "./assets.js";
@@ -244,20 +245,37 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
  })();
 }
 
+const transitionWakes = new WeakMap<AgentStore, ContextTransitionWake>();
+export function pollSettingsTransitionReservations(ctx: TransitionContext): void {
+ let wake = transitionWakes.get(ctx.store);
+ if (!wake) {
+  wake = new ContextTransitionWake(ctx.store.sqlite);
+  transitionWakes.set(ctx.store, wake);
+ }
+ const pass = wake.take(ctx.workspace.getPreferences(), performance.now());
+ if (pass) reconcileSettingsTransitionReservations(ctx, pass);
+}
+
 /** Fingerprints release only an admission recheck, never a notification. */
-export function reconcileSettingsTransitionReservations(ctx:TransitionContext){
- releaseIncompatibleHandoffs(ctx.store);
- const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state FROM activation_sources held
-  JOIN agent_activations a ON a.id=held.activation_id WHERE held.source_kind='settings_transition_reservation_wait'
+export function reconcileSettingsTransitionReservations(ctx:TransitionContext, pass?: NonNullable<ReturnType<ContextTransitionWake['take']>>){
+ if (!pass || pass.maintenance) releaseIncompatibleHandoffs(ctx.store);
+ const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state,
+    owner.conversation_id AS chat_id, chat.branch_id
+  FROM activation_sources held JOIN agent_activations a ON a.id=held.activation_id
+  LEFT JOIN agents owner ON owner.id=a.agent_id AND owner.project_id=a.project_id
+  LEFT JOIN conversations chat ON chat.id=owner.conversation_id AND chat.project_id=a.project_id
+  WHERE held.source_kind='settings_transition_reservation_wait'
     AND a.state IN ('pending','retry_pending','attached','outcome_unknown','cancelled')
-    AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}`).all() as Array<{id:string;project_id:string;agent_id:string;state:string}>;
- for(const row of rows)try{
+    AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}
+  ORDER BY a.id`).all() as Array<{id:string;project_id:string;agent_id:string;state:string;chat_id:string|null;branch_id:string|null}>;
+ for(const row of pass ? pass.select(rows) : rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);
   if(old&&old.status!=='resolved'&&!old.workContext?.activationIds)transitionNotice(ctx,row.project_id,row.agent_id,row.id,old.body);
   // The notification pass still settles cancelled work. Its reservation has nothing to recheck.
   if(row.state==='cancelled')continue;
   ctx.coordinationV3.settingsTransitionReservationHeld({projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id)});
  }catch{/* A failed recheck never clears the existing hold. */}
+ if (pass && !pass.maintenance) return;
  const terminal=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM context_rollovers r
   JOIN activation_sources src ON src.source_kind='context_rollover' AND src.source_id=r.id
   JOIN agent_activations handoff ON handoff.id=src.activation_id AND handoff.kind='context_rollover_handoff'

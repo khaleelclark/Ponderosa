@@ -44,6 +44,7 @@ interface CommunicationProjectionReconcilerContext {
 interface CommunicationProjectionReconciliationOptions {
   yieldEvery?: number;
   shouldContinue?(): boolean;
+  onProgress?(phase: 'passive_requests' | 'runtime_delivery', scanned: number, repaired: number): void;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -159,9 +160,11 @@ export function createCommunicationProjectionReconciler(
       }
     }
     const rebuiltProjects = new Set<string>();
+    options.onProgress?.('passive_requests', scanned, repaired);
     for (const event of passiveRequestUpdates()) {
       if (options.shouldContinue && !options.shouldContinue()) break;
       scanned += 1;
+      options.onProgress?.('passive_requests', scanned, repaired);
       if (options.yieldEvery && scanned > 1 && (scanned - 1) % options.yieldEvery === 0) {
         await yieldToEventLoop();
         if (options.shouldContinue && !options.shouldContinue()) break;
@@ -194,11 +197,13 @@ export function createCommunicationProjectionReconciler(
       }
     }
     if (options.shouldContinue && !options.shouldContinue()) return repaired;
+    options.onProgress?.('runtime_delivery', scanned, repaired);
     const sources = readSources();
     for (const row of sources) {
       if (filter?.projectId && row.projectId !== filter.projectId) continue;
       if (options.shouldContinue && !options.shouldContinue()) break;
       scanned += 1;
+      options.onProgress?.('runtime_delivery', scanned, repaired);
       if (options.yieldEvery && scanned > 1 && (scanned - 1) % options.yieldEvery === 0) {
         await yieldToEventLoop();
         if (options.shouldContinue && !options.shouldContinue()) break;
