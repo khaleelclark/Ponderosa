@@ -239,11 +239,18 @@ export function useAgentPresets(projectId: string | undefined) {
 export function useAgent(
   agentId: string | undefined,
   limit = AGENT_DETAIL_PAGE_SIZE,
+  reconcileTranscript = false,
 ) {
   return useQuery({
     queryKey: queryKeys.agents.detail(agentId, limit),
     queryFn: () => api.getAgent(agentId ?? "", limit),
     enabled: Boolean(agentId),
+    // An open SSE connection can still miss the event that invalidates the transcript.
+    refetchInterval: query => {
+      if (!reconcileTranscript) return false;
+      const newest = query.state.data?.messages.at(-1);
+      return newest && Date.now() - Date.parse(newest.createdAt) < 120_000 ? 5_000 : 15_000;
+    },
   });
 }
 

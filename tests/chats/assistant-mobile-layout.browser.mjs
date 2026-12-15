@@ -53,6 +53,23 @@ try {
             if(pathname.endsWith('/frame-stream')||pathname.endsWith('/frame'))return route.fulfill({status:503});
             return route.fulfill({json:browserSession});
           });
+          // Keep the transport open and its heartbeats intact, while dropping
+          // projection events for the send to exercise a silent delivery gap.
+          const loseEvents=process.env.PONDEROSA_TEST_SSE_LOSS==='1';
+          if(loseEvents) await page.addInitScript(()=>{
+            const listen=EventSource.prototype.addEventListener;
+            window.__droppedEvents=0;
+            EventSource.prototype.addEventListener=function(type,handler,options){
+              if(type!=='message') return listen.call(this,type,handler,options);
+              return listen.call(this,type,event=>{
+                if(window.__dropEvents && new URL(this.url).pathname.startsWith('/api/branches/engine/')){
+                  window.__droppedEvents++;
+                  return;
+                }
+                handler.call(this,event);
+              },options);
+            };
+          });
           await page.goto(origin+'/assistant');
           const editor=page.getByLabel('Message',{exact:true});
           const shell=page.locator('[data-composer-input-shell]');
@@ -141,22 +158,28 @@ try {
               const time=()=>performance.timeOrigin+performance.now();
               const region=document.querySelector('.chat-scroll-region');
               window.__sendTimes={tap:time()};
-              const observer=new MutationObserver(()=>{
+              const sample=()=>{
                 for(const row of region.querySelectorAll('.chat-message-frame')){
                   if(!window.__sendTimes.pending && row.textContent.includes(text)) window.__sendTimes.pending=time();
                   if(!row.textContent.includes('Reply for '+text+'.')) continue;
-                  const visibility=new IntersectionObserver(([entry])=>{
-                    if(!entry.isIntersecting)return;
+                  window.__sendTimes.replyMounted??=time();
+                  const bounds=row.getBoundingClientRect(),viewport=region.getBoundingClientRect();
+                  if(bounds.height>0 && bounds.bottom>viewport.top && bounds.top<viewport.bottom){
                     window.__sendTimes.reply=time();
-                    visibility.disconnect();
-                  },{root:region});
-                  visibility.observe(row);
-                  observer.disconnect();
+                    return;
+                  }
                 }
-              });
-              observer.observe(region,{childList:true,subtree:true,characterData:true});
+                if(time()-window.__sendTimes.tap<8000) requestAnimationFrame(sample);
+              };
+              requestAnimationFrame(sample);
             },{capture:true,once:true});
           },marker);
+          const detailPath='/api/branches/engine/agents/'+assistant.agentId;
+          let detailReads=0;
+          page.on('response',response=>{
+            if(response.ok()&&new URL(response.url()).pathname===detailPath) detailReads++;
+          });
+          if(loseEvents) await page.evaluate(()=>{window.__dropEvents=true;});
           const responsePromise=page.waitForResponse(response=>response.request().method()==='POST' &&
             /\/agents\/[^/]+\/messages$/.test(new URL(response.url()).pathname) && response.request().postDataJSON().text===marker);
           try {
@@ -166,11 +189,16 @@ try {
           } finally { release(); }
           const receipt=await (await responsePromise).json();
           await page.waitForFunction(()=>Boolean(window.__sendTimes?.reply),undefined,{timeout:8000}).catch(async error=>{
-            console.error(JSON.stringify({receipt,times:await page.evaluate(()=>window.__sendTimes),
+            console.error(JSON.stringify({receipt,detailReads,dropped:await page.evaluate(()=>window.__droppedEvents),times:await page.evaluate(()=>window.__sendTimes),
               newest:(await f.detail(assistant.agentId,'/api/branches/engine')).messages.slice(-4).map(message=>message.text),
               browserText:(await region.innerText()).slice(-900)}));
             throw error;
           });
+          if(loseEvents){
+            assert(await page.evaluate(()=>window.__droppedEvents)>0,'projection event loss was exercised');
+            assert(detailReads>0,'canonical detail was refetched');
+          }
+          assert.equal(await region.getByText('Reply for '+marker+'.',{exact:true}).count(),1);
           const times=await page.evaluate(()=>window.__sendTimes);
           const sample=store.sqlite.prepare(`SELECT a.created_at committed,r.created_at leased,i.submitted_at submitted
             FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id

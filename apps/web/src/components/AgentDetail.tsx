@@ -157,7 +157,7 @@ export function AgentDetail({
   const chrome=useContext(ConversationChromeContext);
   const assistantMessages=chrome?.assistantAgentId===agentId;
   const queryClient = useQueryClient();
-  const agentQuery = useAgent(agentId);
+  const agentQuery = useAgent(agentId, undefined, assistantMessages);
   const browserChatId = agentQuery.data?.agent.conversationId;
   const activeBrowsersQuery = useQuery({
     queryKey: queryKeys.agentBrowsers.agent(browserChatId ? chatBrowserOwnerId(browserChatId) : projectId, agentId),
