@@ -175,6 +175,7 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   inspect(selector?: string): Promise<string>;
   click(selector: string): Promise<BrowserPageInfo>;
   submissionClick?(selector: string, pageId: string): Promise<BrowserPageInfo>;
+  clickBoundSubmission?(selector: string, target: { pageId: string; url: string }, checkAuthority?: () => void): Promise<BrowserPageInfo>;
   fill(selector: string, text: string): Promise<BrowserPageInfo>;
   key(key: string): Promise<BrowserPageInfo>;
   pointer(x: number, y: number): Promise<BrowserPageInfo>;
@@ -2005,6 +2006,38 @@ export class ChromeCdpDriver implements BrowserDriver {
   async click(selector: string): Promise<BrowserPageInfo> {
     try { return await this.playwright.run(check => this.clickPage(selector, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("click_unconfirmed"); }
+  }
+
+  async clickBoundSubmission(
+    selector: string, target: { pageId: string; url: string }, checkAuthority?: () => void,
+  ): Promise<BrowserPageInfo> {
+    return this.playwright.run(async deadline => {
+      const page = this.currentPage();
+      if (page.pageId !== target.pageId || page.url !== target.url) throw new BrowserDriverActionError("page_not_found");
+      const current = await this.playwright.page(page.targetId);
+      const check = () => {
+        deadline();
+        checkAuthority?.();
+        if (this.currentPage() !== page || current.url() !== target.url) throw new BrowserDriverActionError("page_not_found");
+      };
+      check();
+      const inspected = selector.startsWith("inspected:");
+      const element = inspected ? await this.inspectedButton(selector, page, check) :
+        await (await this.uniqueActionLocator(selector, check)).elementHandle({ timeout: 5_000 });
+      try {
+        check();
+        if (await element.ownerFrame() !== current.mainFrame() || !await element.isEnabled() || !await element.isVisible()) {
+          throw new BrowserDriverActionError("selector_not_interactable");
+        }
+        check();
+        this.markInteraction();
+        await element.click({ timeout: 10_000 });
+        deadline();
+        return this.pageInfo(deadline);
+      } finally {
+        if (!inspected) void element.dispose().catch(() => {});
+      }
+    }, 30_000);
   }
 
   private async clickPage(selector: string, check?: () => void): Promise<BrowserPageInfo> {

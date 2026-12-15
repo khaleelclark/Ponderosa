@@ -4,6 +4,8 @@ import { activeChatOwnerSql, openManagedArtifactContent, AgentStore, type LogEve
 import {
   BrowserSessionError,
   BrowserSessionManager,
+  hostedSubmissionDirectory,
+  hostedSubmissionKey,
   type BrowserScope,
   type BrowserOperatorRecordingAuthority,
 } from "./browser-session-manager.js";
@@ -15,6 +17,7 @@ import { BrowserProfileAuthority } from "./browser-profile-authority.js";
 import type {AssetStore} from "./assets.js";
 import { BrowserServiceClient } from "./browser-service.js";
 import { recoverBrowserResidue } from "./browser-session-residue.js";
+import { readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 
 interface BrowserAuthorityContext {
   dataDir: string;
@@ -198,10 +201,10 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     dataDir,
     sharedFactory,
     (scope, event) => {
-      const localSubmission = event.type === "browser_action" && event.consequence === "submission" && event.pageId !== undefined;
+      const sharedSubmission = event.type === "browser_action" && event.consequence === "submission" && event.pageId !== undefined;
       const grant = scope.owner ? projectBrowserGrants.get(browserOwnerId(scope.owner)) : undefined;
       if (!grant || scope.actorAgentId !== grant.agentId || scope.actorRunId !== grant.runId) {
-        if (localSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (sharedSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
@@ -209,12 +212,12 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       const run = activeRuns.get(grant.agentId);
       if (!run || run.runId !== grant.runId || store.getAgent(grant.agentId)?.conversationId !== run.conversationId ||
           (scope.owner?.kind === "chat" && run.conversationId !== scope.owner.conversationId)) {
-        if (localSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (sharedSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
       }
-      if (localSubmission) {
+      if (sharedSubmission) {
         const persist = async () => {
           const stored = await persistRuntimeEvent(grant.agentId, run, { ...event, executionId: grant.runId });
           if (!stored) throw new BrowserSessionError("Submission lost its Run authority. Inspect the result without clicking again.", 409);
@@ -225,6 +228,11 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
         reservingSubmissions.add(key);
         return (async () => {
           try {
+            const current = projectBrowserSessions.get(scope.agentId);
+            if (current?.location === "local" && run.conversationId && event.attemptId &&
+                readGuardedFixtureAttempt(dataDir, hostedSubmissionKey(run.conversationId, event.attemptId), hostedSubmissionDirectory) !== undefined) {
+              throw new BrowserSessionError("Submission attempt was already used. Inspect the result without clicking again.", 409, "submission_attempt_consumed");
+            }
             const agents = store.listAgents(scope.projectId).filter(agent => agent.conversationId === run.conversationId);
             if (agents.some(agent => store.readEvents(agent.id).some(({ event: prior }) =>
               prior.type === "browser_action" && prior.consequence === "submission" &&

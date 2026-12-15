@@ -168,7 +168,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     };
     return new Proxy(own as BrowserDriver, { get(target, key) {
       if (key in target) return Reflect.get(target, key);
-      if (typeof key !== "string" || key === "then" || key === "paused") return undefined;
+      if (typeof key !== "string" || typeof Reflect.get(ChromeCdpDriver.prototype, key) !== "function") return undefined;
       if (["activity", "resizeViewport", "newPage"].includes(key) && (!driver || typeof Reflect.get(driver, key) !== "function")) return undefined;
       return (...args: unknown[]) => {
         if (closed || state !== "automation" || !driver) throw new Error("Browser is in manual mode. Resume agent control explicitly before agent actions.");

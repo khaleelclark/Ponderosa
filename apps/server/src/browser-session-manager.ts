@@ -1,6 +1,6 @@
 import {networkCursorPattern, noNetworkEvidence, type BrowserNetworkResult} from "@ponderosa/core";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
-import { FIXTURE_ARTIFACT_LIMIT, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
+import { FIXTURE_ARTIFACT_LIMIT, guardedAttemptConsumer, readGuardedFixtureAttempt, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingArtifact, BrowserOperatorObservationContext, BrowserOperatorRecordingState, BrowserRecordingDestination} from "@ponderosa/core";
 import type {LogEvent} from "@ponderosa/agents";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
@@ -12,6 +12,7 @@ import type {
   ArtifactDto,
   BrowserControlOwner,
   ChromeBrowserGrantMode,
+  HostedBrowserSubmissionGrant,
   BrowserOperatorInputRequest,
   BrowserUploadResponseDto,
   BrowserSessionDto,
@@ -191,7 +192,20 @@ export function validBrowserActionSelector(selector: unknown): selector is strin
   return typeof selector === "string" && selector.length <= MAX_SELECTOR_TEXT && Boolean(selector.trim());
 }
 
+export const hostedSubmissionDirectory = "hosted-browser-submission-attempts";
+
+export function hostedSubmissionKey(chatId: string, attemptId: string): string {
+  return createHash("sha256").update(JSON.stringify([chatId, attemptId])).digest("hex");
+}
+
+function submissionAttemptConsumed(): BrowserSessionError {
+  return new BrowserSessionError(
+    "Submission attempt was already used. Inspect the result without clicking again.", 409, "submission_attempt_consumed",
+  );
+}
+
 interface ManagedSession {
+  hostedSubmission?: HostedBrowserSubmissionGrant & { epoch: number; agentId: string; consumed?: true };
   preflightGrant?: { agentId: string; runId: string; epoch: number; effectPossible: boolean };
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
@@ -1233,7 +1247,8 @@ export class BrowserSessionManager {
   async setControl(
     scope: BrowserScope, owner: BrowserControlOwner, expectedEpoch?: number,
     preflight?: { sessionId: string; pageId: string; agentId: string; runId: string },
-  ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean }> {
+    hostedSubmission?: HostedBrowserSubmissionGrant,
+  ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean; hostedSubmissionAttemptId?: string }> {
     const session = this.ready(scope);
     const controlEpoch = expectedEpoch ?? session.dto.controlEpoch;
     if (controlEpoch !== session.dto.controlEpoch) {
@@ -1255,6 +1270,21 @@ export class BrowserSessionManager {
     return this.pageAction(scope, session, undefined, undefined, async driver => {
       if (controlEpoch !== session.dto.controlEpoch) {
         throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
+      }
+      if (hostedSubmission) {
+        if (process.platform === "win32" || owner !== "agent" || session.dto.controlOwner !== "operator" || scope.owner?.kind !== "chat" ||
+            !scope.actorAgentId || hostedSubmission.runId !== scope.actorRunId || session.nextRun ||
+            session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn ||
+            session.dto.id !== hostedSubmission.sessionId || !driver.clickBoundSubmission) {
+          throw new BrowserSessionError("A current disposable hosted Chat browser is required for this submission grant.", 409);
+        }
+        const key = hostedSubmissionKey(scope.owner.conversationId, hostedSubmission.attemptId);
+        if (readGuardedFixtureAttempt(this.dataDir, key, hostedSubmissionDirectory) !== undefined) throw submissionAttemptConsumed();
+        const pages = await driver.pages();
+        if (pages.activePageId !== hostedSubmission.pageId ||
+            pages.pages.find(page => page.pageId === pages.activePageId)?.url !== hostedSubmission.url) {
+          throw new BrowserSessionError("The approved hosted submission tab changed.", 409);
+        }
       }
       let preflightNonDispatch: boolean | undefined;
       if (preflight) {
@@ -1290,13 +1320,20 @@ export class BrowserSessionManager {
         session.preflightGrant = owner === "agent" && scope.actorAgentId && scope.actorRunId
           ? { agentId: scope.actorAgentId, runId: scope.actorRunId, epoch: session.dto.controlEpoch, effectPossible: false }
           : undefined;
+        session.hostedSubmission = hostedSubmission && {
+          ...hostedSubmission, agentId: scope.actorAgentId!, epoch: session.dto.controlEpoch,
+        };
         this.emit(scope, {
           type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
           actor: owner, action: "control", summary: `${owner} took browser control`, url: session.dto.url,
         });
         this.lifecycle(session, "control_changed");
       }
-      return { ...publicDto(session), ...(preflightNonDispatch !== undefined && { preflightNonDispatch }) };
+      return {
+        ...publicDto(session),
+        ...(preflightNonDispatch !== undefined && { preflightNonDispatch }),
+        ...(hostedSubmission && { hostedSubmissionAttemptId: hostedSubmission.attemptId }),
+      };
     });
   }
 
@@ -1318,6 +1355,7 @@ export class BrowserSessionManager {
       };
       session.nextRun = undefined;
       session.preflightGrant = undefined;
+      session.hostedSubmission = undefined;
       session.lastFrame = undefined;
       session.agentActivity = undefined;
       session.controlRevocationPending = true;
@@ -1920,7 +1958,23 @@ export class BrowserSessionManager {
       throw new BrowserSessionError("Submission requires a verified selector click on the current page.", 409);
     }
     const localSubmission = session.dto.location === "local" && consequence === "submission";
+    const hostedChat = process.platform !== "win32" && session.dto.location === "hosted" && scope.owner?.kind === "chat" &&
+      scope.actorAgentId && scope.actorRunId ? scope.owner.conversationId : undefined;
+    const hostedSubmission = hostedChat !== undefined && consequence === "submission";
+    const boundGrant = session.hostedSubmission;
+    if (boundGrant && attemptId === boundGrant.attemptId && !hostedSubmission) {
+      throw new BrowserSessionError("The approved hosted attempt requires a declared submission.", 409, "submission_grant_mismatch");
+    }
     const pageId = session.dto.activePageId;
+    if (hostedSubmission && (!pageId || input.page_id !== undefined && input.page_id !== pageId ||
+        (boundGrant && (input.page_id !== boundGrant.pageId || pageId !== boundGrant.pageId ||
+          boundGrant.sessionId !== session.dto.id || boundGrant.epoch !== session.dto.controlEpoch ||
+          attemptId !== boundGrant.attemptId || boundGrant.runId !== scope.actorRunId ||
+          boundGrant.agentId !== scope.actorAgentId || !session.driver.clickBoundSubmission)))) {
+      throw new BrowserSessionError("This final click does not match the approved hosted browser grant.", 409, "submission_grant_mismatch");
+    }
+    const hostedKey = hostedSubmission ? hostedSubmissionKey(hostedChat, attemptId!) : undefined;
+    const sharedSubmission = localSubmission || hostedSubmission;
     if (localSubmission && (action !== "click" || !pageId || input.page_id !== pageId || !session.driver.submissionClick)) {
       throw new BrowserSessionError("Local submission requires a selector click on the inspected tab and an updated extension.", 409);
     }
@@ -1928,10 +1982,27 @@ export class BrowserSessionManager {
     let summary: string;
     if (action === "click" && typeof input.selector === "string" && input.selector.length > 0 && input.selector.length <= MAX_SELECTOR_TEXT) {
       const selector = input.selector;
-      work = localSubmission ? async driver => {
+      work = sharedSubmission ? async driver => {
         const { lifecycleEpoch, dto: { controlEpoch } } = session;
         const revision = driver.controlRevision?.();
-        if ((await driver.pages()).activePageId !== pageId) throw new BrowserSessionError("Inspect the active application tab before submitting.", 409);
+        if (hostedKey && readGuardedFixtureAttempt(this.dataDir, hostedKey, hostedSubmissionDirectory) !== undefined) {
+          throw submissionAttemptConsumed();
+        }
+        const pages = await driver.pages();
+        if (pages.activePageId !== pageId || (boundGrant &&
+            pages.pages.find(page => page.pageId === pageId)?.url !== boundGrant.url)) {
+          throw new BrowserSessionError("Inspect the active application tab before submitting.", 409, "submission_grant_mismatch");
+        }
+        this.assertLifecycle(scope, session, driver, lifecycleEpoch);
+        this.assertControl(session, "agent", controlEpoch);
+        if (hostedKey) {
+          const digest = createHash("sha256").update(JSON.stringify(boundGrant ?? {
+            sessionId: session.dto.id, pageId, agentId: scope.actorAgentId, runId: scope.actorRunId, controlEpoch,
+          })).digest("hex");
+          const consume = guardedAttemptConsumer(this.dataDir, hostedSubmissionDirectory);
+          if (!consume(hostedKey, digest)) throw submissionAttemptConsumed();
+          if (boundGrant) boundGrant.consumed = true;
+        }
         await this.emit(scope, {
           type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
           actor: "agent", action: "submission_dispatch", summary: `reserved click on ${selector}`,
@@ -1941,10 +2012,16 @@ export class BrowserSessionManager {
         this.assertLifecycle(scope, session, driver, lifecycleEpoch);
         this.assertControl(session, "agent", controlEpoch);
         if (driver.controlRevision?.() !== revision) throw new BrowserSessionError("Local browser control changed. Inspect the result without clicking again.", 409);
-        try { return await driver.submissionClick!(selector, pageId!); }
-        catch {
-          if (driver.localActionUncertain?.()) recordUncertain();
-          throw new BrowserSessionError("Local submission click was not acknowledged. Inspect the result without clicking again.", 409, "submission_outcome_unknown");
+        try {
+          if (localSubmission) return await driver.submissionClick!(selector, pageId!);
+          if (boundGrant) return await driver.clickBoundSubmission!(selector, { pageId: boundGrant.pageId, url: boundGrant.url }, () => {
+            this.assertLifecycle(scope, session, driver, lifecycleEpoch);
+            this.assertControl(session, "agent", controlEpoch);
+          });
+          return await driver.click(selector);
+        } catch {
+          if (hostedSubmission || driver.localActionUncertain?.()) recordUncertain();
+          throw new BrowserSessionError("Submission click was not acknowledged. Inspect the result without clicking again.", 409, "submission_outcome_unknown");
         }
       } : driver => driver.click(selector);
       summary = `clicked ${input.selector}`;
@@ -1984,6 +2061,7 @@ export class BrowserSessionManager {
       });
     };
     const contextualWork = async (driver: BrowserDriver): Promise<BrowserPageInfo> => {
+      if (boundGrant?.consumed) throw submissionAttemptConsumed();
       try {
         return await work(driver);
       } catch (error) {
@@ -2011,9 +2089,9 @@ export class BrowserSessionManager {
         type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
         actor: "agent", action: auditAction, summary, url: session.dto.url,
         ...(consequence ? { consequence, attemptId } : {}),
-        ...(localSubmission ? { pageId } : {}),
+        ...(sharedSubmission ? { pageId } : {}),
       });
-      if (localSubmission) await audit;
+      if (sharedSubmission) await audit;
       return publicDto(session);
     }, true, recordUncertain);
   }

@@ -30,7 +30,9 @@ import { createHostedDesktopAccess } from "../hosted-desktop-access.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { SAVED_BROWSER_SCOPE_ID } from "@ponderosa/core";
 
-export type ProjectBrowserGrant = { agentId: string; runId: string; browser?: ChromeBrowserGrantMode };
+export type ProjectBrowserGrant = {
+  agentId: string; runId: string; browser?: ChromeBrowserGrantMode; hostedSubmissionAttemptId?: string;
+};
 
 interface ActiveProjectBrowserController {
   grant: ProjectBrowserGrant;
@@ -514,6 +516,15 @@ export function registerBrowserRoutes(
         )) return reply.code(400).send({ error: "Select a supported mode when granting this Chat's Chrome browser to an Agent." });
         const previousGrant = getProjectBrowserGrant(projectId);
         const preflight = request.body.preflight;
+        const submission = request.body.hostedSubmission;
+        if (submission !== undefined && (
+          !submission || request.body.owner !== "agent" || request.body.nextRun || request.body.currentOrNext ||
+          !request.body.agentId || preflight !== undefined || previousGrant || projectId === SAVED_BROWSER_SCOPE_ID ||
+          ![submission.attemptId, submission.approvalId, submission.sessionId, submission.pageId, submission.runId]
+            .every(value => typeof value === "string" && value.length > 0 && value.length <= 120) ||
+          typeof submission.packetSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
+          typeof submission.url !== "string" || validateBrowserUrl(submission.url) !== submission.url
+        )) return reply.code(400).send({ error: "An exact current hosted submission grant is required." });
         if (preflight !== undefined) {
           if (request.body.owner !== "operator" || request.body.nextRun || projectId === SAVED_BROWSER_SCOPE_ID ||
               !preflight || ![preflight.sessionId, preflight.pageId, preflight.agentId, preflight.runId]
@@ -575,15 +586,27 @@ export function registerBrowserRoutes(
         if (!controller) {
           return reply.code(409).send({ error: "agent control requires an active Run in this Project" });
         }
+        if (submission && submission.runId !== controller.grant.runId) {
+          return reply.code(409).send({ error: "The approved Application Run changed." });
+        }
         const previousMode = previousGrant?.runId === controller.grant.runId ? previousGrant.browser : undefined;
         const modeDuringHandoff = previousMode ?? (browser !== undefined ? "chrome" : undefined);
-        const grant = modeDuringHandoff ? { ...controller.grant, browser: modeDuringHandoff } : controller.grant;
+        const grant = {
+          ...controller.grant,
+          ...(modeDuringHandoff && { browser: modeDuringHandoff }),
+          ...(submission && { hostedSubmissionAttemptId: submission.attemptId }),
+        };
         setProjectBrowserGrant(projectId, grant);
         try {
           const session = await projectBrowserSessions.setControl(
             projectBrowserScope(projectId, grant),
             "agent",
             request.body.expectedControlEpoch,
+            undefined,
+            submission && {
+              attemptId: submission.attemptId, approvalId: submission.approvalId, packetSha256: submission.packetSha256,
+              sessionId: submission.sessionId, pageId: submission.pageId, runId: submission.runId, url: submission.url,
+            },
           );
           const privateScope = controller.privateScope();
           if (privateScope) {
@@ -591,7 +614,10 @@ export function registerBrowserRoutes(
           }
           if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);
           if (browser !== undefined && browser !== modeDuringHandoff) setProjectBrowserGrant(projectId, { ...grant, browser });
-          return projectBrowserDto(projectId, session);
+          return {
+            ...projectBrowserDto(projectId, session),
+            ...(session.hostedSubmissionAttemptId && { hostedSubmissionAttemptId: session.hostedSubmissionAttemptId }),
+          };
         } catch (error) {
           if (getProjectBrowserGrant(projectId) === grant) {
             if (previousGrant) setProjectBrowserGrant(projectId, previousGrant);

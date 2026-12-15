@@ -950,6 +950,11 @@ export function registerAgentRuntimeToolRoutes(
     const ownerProjectId = requestedBrowser !== "temporary" && savedGrant?.agentId === agent.id && savedGrant.runId === active.runId ? "saved-browser" : chatOwnerId;
     const projectGrant = projectBrowserGrants.get(ownerProjectId);
     const borrowingProjectBrowser = requestedBrowser !== "temporary" && projectGrant?.agentId === agent.id && projectGrant.runId === active.runId;
+    if (initialChatGrant?.hostedSubmissionAttemptId && initialChatGrant.agentId === agent.id &&
+        initialChatGrant.runId === active.runId && (!borrowingProjectBrowser || ownerProjectId !== chatOwnerId)) {
+      return reply.code(409).send({ code: "submission_grant_mismatch",
+        error: "This Run is assigned to the approved hosted Chat browser." });
+    }
     const sessionManager = borrowingProjectBrowser ? projectBrowserSessions : browserSessions;
     const scope: BrowserScope = borrowingProjectBrowser
       ? projectBrowserScope(ownerProjectId, projectGrant)
@@ -1044,7 +1049,7 @@ export function registerAgentRuntimeToolRoutes(
         case "act": {
           if (!chromeRoute || chromeRoute.pine) {
             const session = await sessionManager.act(scope, request.body);
-            if (session.location === "local" && request.body.consequence === "submission") {
+            if (request.body.consequence === "submission" && (session.location === "local" || projectGrant?.hostedSubmissionAttemptId)) {
               return { session, note: "Click acknowledged. Inspect the resulting page separately. Do not repeat the click." };
             }
             return { session, snapshot: await sessionManager.inspect(scope) };

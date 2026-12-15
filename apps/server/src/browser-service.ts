@@ -11,8 +11,8 @@ import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
-const methods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
-const automationMethods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const methods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
+const automationMethods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
 const OWNER_PROTOCOL = 3;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
@@ -21,7 +21,7 @@ const driverActionReasons = new Set([
   "no_pending_file_chooser", "stale_file_chooser", "unsupported_file_chooser",
   "stale_upload_context", "upload_verification_failed",
 ]);
-type Snapshot = { alive: boolean; manual?: "manual" | "connecting" | "automation"; revision?: number; socket?: string; viewSocket?: string; nativeDisplay?: boolean; activity?: BrowserActivityDto; viewport: { width: number; height: number } };
+type Snapshot = { alive: boolean; manual?: "manual" | "connecting" | "automation"; revision?: number; socket?: string; viewSocket?: string; nativeDisplay?: boolean; boundSubmission?: true; activity?: BrowserActivityDto; viewport: { width: number; height: number } };
 /** Protocol-2 host evidence for an exact, fully observed opening teardown. */
 interface OpeningCleanupReceipt {
   ownerProtocol: typeof OWNER_PROTOCOL;
@@ -157,6 +157,7 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
   const snapshot = (entry: Entry): Snapshot => {
     if (!entry.driver) throw new Error("Existing browser is unavailable. It was not replaced.");
     return { alive: entry.driver.isAlive(), manual: entry.driver.manualState?.(), revision: entry.driver.controlRevision?.(),
+      ...(entry.driver.clickBoundSubmission && { boundSubmission: true as const }),
       ...(entry.driver.resizeDesktop ? { nativeDisplay: true, socket: entry.driver.manualSocket?.(), viewSocket: entry.driver.manualSocket?.(true), activity: entry.driver.activity?.() } : entry.driver.manualState?.() !== "automation" ? { socket: entry.driver.manualSocket?.() } : { activity: entry.driver.activity?.() }), viewport: entry.driver.viewport?.() ?? { width: 1280, height: 720 } };
   };
   const server = createServer(async (req, res) => {
@@ -321,17 +322,22 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
               let value: unknown;
               try {
                 const guarded = body.method === "submitGuardedFixture" || body.method === "submitGuardedHosted";
-                const controlRevision = guarded ? driver.controlRevision?.() : undefined;
+                const controlRevision = driver.controlRevision?.();
+                const checkAuthority = () => {
+                  if (lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
+                      browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                      driver.controlRevision?.() !== controlRevision ||
+                      (driver.manualState && driver.manualState() !== "automation")) throw new Error("Stale guarded browser action discarded.");
+                };
                 const args = guarded ? [body.args[0], () => {
                   const submission = body.args[0];
                   if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
                       !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
-                      readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256 ||
-                      lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
-                      browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
-                      driver.controlRevision?.() !== controlRevision ||
-                      (driver.manualState && driver.manualState() !== "automation")) throw new Error("Stale guarded browser action discarded.");
-                }] : body.args;
+                      readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256) {
+                    throw new Error("Stale guarded browser action discarded.");
+                  }
+                  checkAuthority();
+                }] : body.method === "clickBoundSubmission" ? [body.args[0], body.args[1], checkAuthority] : body.args;
                 value = await method.apply(driver, args);
               } finally {
                 if (navigation && entry.navigatingDriver === driver) entry.navigatingDriver = undefined;
@@ -481,6 +487,10 @@ export class BrowserServiceClient {
       return result.value?.bytes ? Buffer.from(result.value.bytes, "base64") : result.value;
     };
     const own = {
+      clickBoundSubmission: async (...[selector, target, check]: Parameters<NonNullable<BrowserDriver["clickBoundSubmission"]>>) => {
+        check?.();
+        return call("clickBoundSubmission", [selector, target]);
+      },
       submitGuardedHosted: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedHosted"]>>[0], check?: () => void) => {
         check?.();
         return call("submitGuardedHosted", [input]);
@@ -515,6 +525,7 @@ export class BrowserServiceClient {
       },
     };
     return new Proxy(own as unknown as BrowserDriver, { get(target, key) {
+      if (key === "clickBoundSubmission" && !state.boundSubmission) return undefined;
       if (key in target) return Reflect.get(target, key);
       if (key === "resizeDesktop" && !state.nativeDisplay) return undefined;
       if (typeof key !== "string" || !methods.has(key)) return undefined;

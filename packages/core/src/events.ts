@@ -143,7 +143,7 @@ export type AgentEvent =
       consequence?: "submission" | "purchase" | "message" | "account_change" | "other";
       /** Caller-generated retry identity; repeated attempts stay distinguishable. */
       attemptId?: string;
-      /** Local submission tab, bound to the session above. */
+      /** Submission tab, bound to the session above. */
       pageId?: string;
       outcome?: "uncertain";
     }

@@ -38,9 +38,9 @@ export type GuardedFixtureResult =
   | { status: "blocked" | "uncertain" }
   | { status: "observed"; evidenceId: string; fixtureReceiptId: string; attemptId: string; packetSha256: string; postingId: string };
 
-export function readGuardedFixtureAttempt(dataDir: string, attemptId: string): string | undefined {
+export function readGuardedFixtureAttempt(dataDir: string, attemptId: string, directoryName = "guarded-browser-attempts"): string | undefined {
   if (!hex.test(attemptId)) return undefined;
-  const attempts = path.join(dataDir, "guarded-browser-attempts");
+  const attempts = path.join(dataDir, directoryName);
   const directory = lstatSync(attempts, { throwIfNoEntry: false });
   if (!directory) return undefined;
   if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077)) {
@@ -56,8 +56,8 @@ export function readGuardedFixtureAttempt(dataDir: string, attemptId: string): s
   } finally { closeSync(fd); }
 }
 
-export function guardedAttemptConsumer(dataDir: string): (attemptId: string, packetSha256: string) => boolean {
-  const attempts = path.join(dataDir, "guarded-browser-attempts");
+export function guardedAttemptConsumer(dataDir: string, directoryName = "guarded-browser-attempts"): (attemptId: string, packetSha256: string) => boolean {
+  const attempts = path.join(dataDir, directoryName);
   const ensureAttempts = () => {
     mkdirSync(attempts, { mode: 0o700, recursive: true });
     const stat = lstatSync(attempts);

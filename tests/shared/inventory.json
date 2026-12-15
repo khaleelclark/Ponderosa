@@ -2,6 +2,30 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/browser-preflight-fence.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server; controlled browser action queue",
+      "origin": "Exact browser grant handoff fences queued input"
+    },
+    {
+      "path": "tests/browser/inspected-application-button.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, hosted Chrome and loopback form",
+      "origin": "Hosted inspection binds the exact visible application control"
+    },
+    {
+      "path": "tests/browser/hosted-submission-fence.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, hosted Chrome for the synthetic loopback integration",
+      "origin": "One durable hosted final click through concurrent calls, lost acknowledgement and restart"
+    },
+    {
       "path": "tests/browser/guarded-hosted-response.test.mjs",
       "feature": "browser",
       "lane": "server",
