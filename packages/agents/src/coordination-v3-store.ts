@@ -264,7 +264,7 @@ export class CoordinationV3Store {
 
   constructor(
     sqlite: Database.Database,
-    options: CoordinationV3StoreOptions = {},
+    private readonly options: CoordinationV3StoreOptions = {},
   ) {
     requireAdmittedDatabase(sqlite);
     this.sqlite = sqlite;
@@ -1157,7 +1157,9 @@ export class CoordinationV3Store {
   /** Fence expired live leases before the daemon applies its concurrency
    * budget. This is transactional and does not lease replacement work. */
   recoverExpiredRuns(now = new Date().toISOString()): { retried: number; outcomeUnknown: number } {
-    return this.schedulerLeaseAuthority.recoverExpiredRuns(now);
+    const result = this.schedulerLeaseAuthority.recoverExpiredRuns(now);
+    if (result.retried || result.outcomeUnknown) this.notifyRunSettlement();
+    return result;
   }
 
   cancelJoin(joinId: string, ownerAgentId: string, now = new Date().toISOString()): boolean {
@@ -1467,6 +1469,17 @@ export class CoordinationV3Store {
 
   completeRun(runId: string, fence: number, now = new Date().toISOString()): void {
     this.runLifecycleAuthority.completeRun(runId, fence, now);
+    this.notifyRunSettlement(runId);
+  }
+
+  private notifyRunSettlement(runId?: string): void {
+    const notify = this.options.onRunSettled;
+    if (!notify) return;
+    const owner = runId ? this.sqlite.prepare("SELECT agent_id FROM scheduler_runs WHERE id=? AND status NOT IN ('leased','running')")
+      .get(runId) as {agent_id: string} | undefined : undefined;
+    if (runId && !owner) return;
+    // Callers can enclose a settlement in a larger synchronous transaction.
+    queueMicrotask(() => notify(owner?.agent_id));
   }
 
   requiredReplyObligationForRun(runId: string): RequiredReplyObligation | undefined {
@@ -1495,6 +1508,7 @@ export class CoordinationV3Store {
     now?: string;
   }): void {
     this.runLifecycleAuthority.failRunForActivationCompilation(input);
+    this.notifyRunSettlement(input.runId);
   }
 
   fenceRunSideEffects(runId: string, fencingToken: number, workerId: string): void {
@@ -1531,7 +1545,9 @@ export class CoordinationV3Store {
       message?: string;
     };
   }): "retry" | "terminal" | "resume_same_run" | "outcome_unknown" {
-    return this.runLifecycleAuthority.failRun(input);
+    const result = this.runLifecycleAuthority.failRun(input);
+    if (result !== "resume_same_run") this.notifyRunSettlement(input.runId);
+    return result;
   }
 
   resumeProviderBlockedAgent(
@@ -1565,6 +1581,7 @@ export class CoordinationV3Store {
   cancelAgentRun(input: { agentId: string; idempotencyKey: string; expectedRunId?: string; now?: string }): CancellationResult {
     const result = this.runLifecycleAuthority.cancelAgentRun(input);
     this.contextRolloverAuthority.reconcileRetainedContinuity(input.now ?? new Date().toISOString());
+    if (result.cancelled && !result.replayed) this.notifyRunSettlement(result.runId);
     return result;
   }
 

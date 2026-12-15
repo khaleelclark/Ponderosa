@@ -628,15 +628,19 @@ test("a scheduled watch retains its zone and wake after restart and edits in pla
 test("ordinary Assistant sends create independent tasks during a live Branch execution", async t => {
   const {withFixture, until}=await import('../shared/fixture.mjs');
   const taskByText = new Map();
-  let assistantId, releaseFirst, firstStarted;
+  let assistantId, releaseFirst, firstStarted, releaseSecond, secondActive, store;
   await withFixture(t,async f=>{
     const assistant=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     assistantId=assistant.agentId;
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${assistantId}/schedule`,{
+      expectedVersionId:assistant.versionId,expectedSettingsRevision:assistant.settingsRevision,automatic:false,
+    }));
     const path='/api/branches/engine/agents/'+assistantId;
     const send=(text,key)=>f.api('POST',path+'/messages',{text,idempotencyKey:key,activeRunDelivery:'steer'}).then(f.ok);
     firstStarted=new Promise(resolve=>{
       releaseFirst=resolve;
     });
+    secondActive=new Promise(resolve=>{releaseSecond=resolve;});
     try {
       const first=await send('Verify the workflow','ordinary-workflow');
       await until(()=>taskByText.get('Verify the workflow'),'first Branch saved');
@@ -658,12 +662,25 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
         f.ok(await f.api('POST','/api/branch-gates/'+gate.id+'/resolve',
           {commandKey:'approve-'+entry.taskId,expectedRevision:gate.revision,decision:'approve'}));
       }
+      const deferred = store.sqlite.prepare(`SELECT e.id,e.activation_id FROM assistant_task_watch_evidence e
+        JOIN assistant_task_watches w ON w.id=e.watch_id WHERE w.task_id=? AND e.state='completed'`);
+      await until(()=>deferred.get(firstTask.taskId)&&deferred.get(secondTask.taskId),'both completions saved while Josh is busy');
+      assert.equal(deferred.get(firstTask.taskId).activation_id,null);
+      assert.equal(deferred.get(secondTask.taskId).activation_id,null);
+      const busyRun = store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running'").get(assistantId);
+      assert(busyRun);
+      releaseSecond();
       const replies=await until(async()=>{
         const detail=await f.detail(assistantId,'/api/branches/engine');
         const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
         return updates.length===2 && detail.messages;
       },'two verified result notices');
+      const settled = store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?').get(busyRun.id).terminal_at;
       for(const [text,entry] of taskByText){
+        const wake = store.sqlite.prepare('SELECT created_at FROM agent_activations WHERE id=?')
+          .get(deferred.get(entry.taskId).activation_id);
+        const latency = Date.parse(wake.created_at)-Date.parse(settled);
+        assert(latency>=0 && latency<=5000,'wake is enqueued after settlement within five seconds');
         assert.equal(replies.filter(message=>message.text===text).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Saved: '+text)).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Verified: '+text)).length,1);
@@ -672,8 +689,8 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
         assert.equal(wakes.length,1);
       }
       assert.equal(f.steers.length,0);
-    } finally { releaseFirst?.(); }
-  },{providerRunPlan:({agentId,input})=>{
+    } finally { releaseFirst?.(); releaseSecond?.(); }
+  },{storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId,input})=>{
     if(agentId!==assistantId) return;
     return {run:async session=>{
       const call=async (name,args)=>{
@@ -711,6 +728,7 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
       await call('ponderosa_message',{text:'Saved: '+outcome});
       taskByText.set(outcome,{taskId:task.id,executionId,communicationEventId});
       if(outcome==='Verify the workflow') await firstStarted;
+      else await secondActive;
     }};
   }});
 });

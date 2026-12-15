@@ -464,6 +464,8 @@ export interface EnqueueMessageActivationInput {
 }
 
 export interface CoordinationV3StoreOptions {
+  /** Server notification after Run settlement. Undefined owner means a batch of expired leases. */
+  onRunSettled?: (agentId?: string) => void;
   /** Trusted canonical WorkspaceStore index, never provider-supplied input. */
   canonicalTaskDecisions?: (runIds: ReadonlySet<string>) => readonly DecisionDto[];
   /** Backpressure only applies to new external/model-authored intake. Internal

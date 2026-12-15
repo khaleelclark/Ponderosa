@@ -179,7 +179,9 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   startupDisposers.push(() => workspace.close());
   store.configureCommunicationAttachmentMetadataAuthority((projectId, artifact) =>
     assets.managedProjectArtifactMetadataIsAuthoritative(projectId, artifact));
+  let dispatchSettledAssistantEvidence = (_agentId?: string): void => {};
   const coordinationV3 = new CoordinationV3Store(store.sqlite, {
+    onRunSettled: agentId => dispatchSettledAssistantEvidence(agentId),
     canonicalTaskDecisions: runIds => workspace.decisionsForRuns(runIds),
     attachmentAuthority: {
       resolve: (projectId, agentId, attachmentId) =>
@@ -1779,6 +1781,18 @@ app.server.on("upgrade", linkPreviewUpgrade);
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
   let dispatchAssistantAssignment: (() => boolean) | undefined;
+  dispatchSettledAssistantEvidence = agentId => {
+    if (closed) return;
+    try {
+      const speaker = outputApps.status().app;
+      if (!speaker || (agentId && agentId !== speaker.agentId)) return;
+      if (assistantTasks?.dispatchPendingEvidence({
+        agentId: speaker.agentId, projectId: speaker.projectId, conversationId: speaker.chatId,
+      })) coordinationV3Scheduler.notify();
+    } catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Deferred Assistant evidence could not be dispatched"));
+    }
+  };
   let nextAssistantReconciliation = 0;
   reconcileAssistantTasks = (event,includeDue=false) => {
     const now = Date.now();

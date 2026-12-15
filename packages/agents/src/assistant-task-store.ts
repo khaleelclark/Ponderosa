@@ -384,6 +384,23 @@ export class AssistantTaskStore {
     }
     return this.queue(this.row(task,task.id)!, now, includeDue);
   }
+
+  dispatchPendingEvidence(owner: AssistantTaskOwner, now = new Date().toISOString()): number {
+    if (!this.ownerIsCurrent(owner) || this.access.canFollowTask?.(owner) === false) return 0;
+    const tasks = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
+      WHERE agent_id=? AND project_id=? AND conversation_id=? AND state IN ('open','waiting')
+        AND EXISTS (SELECT 1 FROM assistant_task_watches w JOIN assistant_task_watch_evidence e ON e.watch_id=w.id
+          WHERE w.task_id=assistant_tasks.id AND e.activation_id IS NULL)
+      ORDER BY updated_at,id`).all(owner.agentId,owner.projectId,owner.conversationId) as TaskRow[];
+    let queued = 0;
+    for (const task of tasks) {
+      if (this.db.transaction(() => {
+        this.holdRevokedArrivals(task, now);
+        return this.queue(this.row(owner, task.id)!, now);
+      }).immediate()) queued++;
+    }
+    return queued;
+  }
   private holdRevokedArrivals(task: TaskRow, now: string): void {
     if (!task.activationId) return;
     const attached = this.db.prepare(`SELECT w.input_json input FROM assistant_task_watch_evidence e
