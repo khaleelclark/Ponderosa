@@ -350,3 +350,34 @@ test('cancelled Run and replaced session cannot use their old message capability
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
   providerCommandResult:({sessionId})=>({outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}})});
 });
+
+test('interrupted required-reply recovery yields to a separately authored turn', providerOptions, async t => {
+ let store;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Interrupted follow-through');
+  const agent=await f.createIdleAgent(chat,'Controlled Agent');
+  const session=await f.hold(agent.id);
+  const original=(await f.detail(agent.id)).runs.find(run=>run.status==='running');
+  const packet=JSON.stringify(store.getProviderInput(original.id,true));
+  await session.exitWithDetail({reason:'Controlled root exit after acknowledgement'});
+  const oldRun=()=>store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(original.id);
+  await until(()=>oldRun()?.status==='outcome_unknown','interrupted Run recorded');
+  const originalRecovery=()=>store.sqlite.prepare(`SELECT a.id,a.state FROM agent_activations a
+    WHERE a.kind='required_reply_recovery' AND a.agent_id=?
+      AND json_extract(a.payload_json,'$.requiredReplyRecovery.sourceRunId')=?`).get(agent.id,original.id);
+  const recovery=await until(originalRecovery,'recoverable reply receipt');
+  const before=f.turns.length;
+  const next=await f.send(agent.id,'Independent synthetic request after disconnect',{activeRunDelivery:'queue'});
+  await until(()=>f.turns.length>before,'independent turn reaches the provider');
+  assert.equal(f.turns.length,before+1);
+  assert(f.turns.at(-1).input.prompt.includes('Independent synthetic request after disconnect'));
+  assert.notEqual(f.sessions.get(agent.id),session);
+  assert.equal(originalRecovery()?.id,recovery.id);
+  assert.equal(originalRecovery()?.state,'pending');
+  assert.equal(oldRun().status,'outcome_unknown');
+  assert.equal(JSON.stringify(store.getProviderInput(original.id,true)),packet);
+  assert.equal(store.sqlite.prepare(`SELECT COUNT(*) n FROM scheduler_run_activations attached JOIN agent_activations a
+    ON a.id=attached.activation_id WHERE json_extract(a.payload_json,'$.communication.eventId')=?`).get(next.communicationEventId).n,1);
+ },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
+});

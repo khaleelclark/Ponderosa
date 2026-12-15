@@ -377,9 +377,16 @@ export async function requestSettingsTransition(input: {
  const selectedAdapter=candidateAgent && engines.get(candidateAgent.activeEngine)?.adapter;
  const nativeAdapter=selectedAdapter && [CodexAdapter.prototype,ClaudeAdapter.prototype].includes(Object.getPrototypeOf(selectedAdapter)) &&
   !Object.hasOwn(selectedAdapter,'openSession');
- const providerSwitch=interrupted?.resumesNative && !nativeAdapter ? undefined : interrupted;
+ const interruptedOutcome=interrupted && store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE id=?")
+  .get(interrupted.sourceRunId) as {status:string}|undefined;
+ // An acknowledged but interrupted Run can use the existing fresh-generation
+ // path even when its adapter cannot prove native continuity. Keep measured
+ // Stop maintenance for cancelled Runs.
+ const providerSwitch=interrupted?.resumesNative && !nativeAdapter && interruptedOutcome?.status!=='outcome_unknown'
+  ? undefined : interrupted;
  const historicalSources=new Set(coordinationV3.interruptedProviderSwitchSourceIds(pending.agentId,pending.projectId,candidate.scopeKey));
- if (providerSwitch?.resumesNative) historicalSources.add(providerSwitch.sourceRunId);
+ const uncertain=candidateAgent && store.uncertainProviderContextRecoveryBoundary(candidateAgent.id);
+ if(uncertain?.scopeKey===candidate.scopeKey && uncertain.projectId===pending.projectId) historicalSources.add(uncertain.sourceRunId);
  const historicalWork=coordinationV3.wakesInterruptedProviderWork(pending.id,historicalSources);
  // Other same-Chat work can open a Run, but only a model change sends it through settings admission.
  const checkQueuedModel=Boolean(nativeAdapter&&candidateAgent&&store.resumeSessionState(pending.agentId)&&
