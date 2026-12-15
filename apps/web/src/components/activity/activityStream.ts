@@ -309,7 +309,7 @@ function withResult(entry: ActivityStreamEntry, result: ActivityStreamResult): A
   return { ...entry, result };
 }
 
-function pairResults(activity: AgentActivityDto[], candidates: Candidate[]): Candidate[] {
+function pairResults(activity: AgentActivityDto[], candidates: Candidate[], activeExecutionId?: string): Candidate[] {
   const results = activity
     .filter((item): item is AgentActivityDto & {
       event: Extract<AgentEvent, { type: "tool_result" }>;
@@ -353,6 +353,8 @@ function pairResults(activity: AgentActivityDto[], candidates: Candidate[]): Can
       if (!pairedByCandidate.has(candidate)) pairedByCandidate.set(candidate, paired);
       continue;
     }
+    // A later provider event can still supply the call while the Run is active.
+    if (activeExecutionId && result.executionId === activeExecutionId) continue;
     unmatched.push({
       executionId: result.executionId,
       entry: {
@@ -384,7 +386,7 @@ export function buildActivityStream(input: ActivityStreamInput): ActivityStreamE
     return candidate ? [candidate] : [];
   });
   const candidates: Candidate[] = [
-    ...pairResults(activity, activityCandidates),
+    ...pairResults(activity, activityCandidates, input.activeExecutionId),
     ...input.runOutput.map((segment): Candidate => ({
       executionId: segment.executionId,
       entry: {

@@ -14,7 +14,7 @@ const row = (seq, executionId, event) => ({
   seq, id: `activity-${seq}`, executionId, agentId: 'test-agent', createdAt: '2026-12-15T00:00:00Z',
   event: projectAgentEvent(event),
 });
-const build = activity => buildActivityStream({ activity, runOutput: [], runs: [] });
+const build = (activity, activeExecutionId) => buildActivityStream({ activity, runOutput: [], runs: [], activeExecutionId });
 const tools = entries => entries.filter(entry => entry.kind === 'tool');
 const notices = entries => entries.filter(entry => entry.kind === 'notice');
 
@@ -22,7 +22,8 @@ test('delayed native call reconciles a trusted alias and replay yields one resul
   const first = row(1, 'run-a', result('turn', 'rpc-operation', 'first'));
   const start = row(4, 'run-a', call('turn', 'provider-item', 'rpc-operation'));
   const replay = row(5, 'run-a', result('turn', 'provider-item', 'first'));
-  assert.equal(notices(build([first])).length, 1);
+  assert.equal(notices(build([first], "run-a")).length, 0, "An active run can still deliver the call");
+  assert.equal(notices(build([first])).length, 1, "A settled trace retains its diagnostic");
 
   const page = [replay, start, first, first];
   for (const items of [page, JSON.parse(JSON.stringify(page)).reverse()]) {
