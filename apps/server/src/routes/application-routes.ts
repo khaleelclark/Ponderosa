@@ -1098,10 +1098,11 @@ registerBrowserRoutes(app, {
     const agent = agentId ? store.getAgent(agentId) : undefined;
     const run = agent ? activeRuns.get(agent.id) : undefined;
     if (!agent || agent.projectId !== projectId || agent.conversationId !== scope.conversationId || deletingProjectIds.has(projectId) ||
-        deletingConversationIds.has(agent.conversationId) || deletingAgentIds.has(agent.id) || !run || run.conversationId !== agent.conversationId || !ownsActiveRun(agent.id, run)) return undefined;
+        deletingConversationIds.has(agent.conversationId) || deletingAgentIds.has(agent.id) || !run || run.hostedSubmissionGrant || run.conversationId !== agent.conversationId || !ownsActiveRun(agent.id, run)) return undefined;
     return {
       grant: { agentId: agent.id, runId: run.runId },
       privateScope: () => browserScopeForRun(agent.id, run),
+      sealBrowserGrant: grant => { run.hostedSubmissionGrant = grant; },
     };
   },
 });

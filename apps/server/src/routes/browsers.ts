@@ -37,6 +37,7 @@ export type ProjectBrowserGrant = {
 interface ActiveProjectBrowserController {
   grant: ProjectBrowserGrant;
   privateScope(): BrowserScope | undefined;
+  sealBrowserGrant?(grant: ProjectBrowserGrant): void;
 }
 
 interface BrowserRoutesContext {
@@ -586,7 +587,7 @@ export function registerBrowserRoutes(
         if (!controller) {
           return reply.code(409).send({ error: "agent control requires an active Run in this Project" });
         }
-        if (submission && submission.runId !== controller.grant.runId) {
+        if (submission && (!controller.sealBrowserGrant || submission.runId !== controller.grant.runId)) {
           return reply.code(409).send({ error: "The approved Application Run changed." });
         }
         const previousMode = previousGrant?.runId === controller.grant.runId ? previousGrant.browser : undefined;
@@ -598,6 +599,13 @@ export function registerBrowserRoutes(
         };
         setProjectBrowserGrant(projectId, grant);
         try {
+          const privateScope = controller.privateScope();
+          if (submission) {
+            // Fence alternate browser work before draining its already admitted actions.
+            controller.sealBrowserGrant!(grant);
+            if (privateScope) await browserSessions.closeRun(privateScope, "project_browser_granted");
+            if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);
+          }
           const session = await projectBrowserSessions.setControl(
             projectBrowserScope(projectId, grant),
             "agent",
@@ -608,8 +616,7 @@ export function registerBrowserRoutes(
               sessionId: submission.sessionId, pageId: submission.pageId, runId: submission.runId, url: submission.url,
             },
           );
-          const privateScope = controller.privateScope();
-          if (privateScope) {
+          if (!submission && privateScope) {
             await browserSessions.closeRun(privateScope, "project_browser_granted");
           }
           if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);

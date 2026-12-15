@@ -781,6 +781,7 @@ export class BrowserSessionManager {
     commit: (result: T) => U,
     affectsRestartReadiness?: boolean,
     onUncertain?: () => void,
+    finalGrant?: ManagedSession["hostedSubmission"],
   ): Promise<U>;
   private async pageAction<T, U>(
     scope: BrowserScope,
@@ -791,6 +792,7 @@ export class BrowserSessionManager {
     commit?: (result: T) => U,
     affectsRestartReadiness = true,
     onUncertain?: () => void,
+    finalGrant?: ManagedSession["hostedSubmission"],
   ): Promise<T | U> {
     if (this.ready(scope) !== session) {
       throw new BrowserSessionError("browser session changed before the action could start", 409);
@@ -805,6 +807,9 @@ export class BrowserSessionManager {
       if (driver.controlRevision?.() !== driverRevision || (owner && driver.paused?.())) throw new BrowserSessionError("Local browser control paused or changed. This action was discarded.", 409);
       this.assertLifecycle(scope, session, driver, lifecycleEpoch);
       if (owner) this.assertControl(session, owner, controlEpoch);
+      if (owner === "agent" && affectsRestartReadiness && session.hostedSubmission && session.hostedSubmission !== finalGrant) {
+        throw new BrowserSessionError("This hosted browser grant permits observation and its approved final selector click.", 409, "hosted_submission_final_only");
+      }
       driver.setActionActor?.(owner);
       if (owner === "agent" && affectsRestartReadiness && session.preflightGrant?.epoch === controlEpoch) {
         // Record before calling a driver. A missed acknowledgment cannot clear this flag.
@@ -2093,7 +2098,7 @@ export class BrowserSessionManager {
       });
       if (sharedSubmission) await audit;
       return publicDto(session);
-    }, true, recordUncertain);
+    }, true, recordUncertain, hostedSubmission ? boundGrant : undefined);
   }
 
   async operatorInput(scope: BrowserScope, input: BrowserOperatorInputRequest): Promise<BrowserSessionDto> {

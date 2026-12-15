@@ -550,10 +550,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       if (!actorChat || actorChat.deletedAt || actorChat.projectId !== actor.projectId || deletingConversationIds.has(actorChat.id)) return false;
       if (scope.owner.kind === "chat" && actor.conversationId !== scope.owner.conversationId) return false;
       if (scope.owner.kind === "saved" && !browserProfiles.hasSavedBrowserAccess(actor.projectId, actor.id)) return false;
-      if (shared) {
-        const grant = projectBrowserGrants.get(browserOwnerId(scope.owner));
-        if (!grant || grant.agentId !== actorId || grant.runId !== run.runId) return false;
-      }
+      if (!shared) return !run.hostedSubmissionGrant;
+      const grant = projectBrowserGrants.get(browserOwnerId(scope.owner));
+      if (!grant || grant.agentId !== actorId || grant.runId !== run.runId ||
+          (run.hostedSubmissionGrant && grant !== run.hostedSubmissionGrant)) return false;
       return true;
     },
   });

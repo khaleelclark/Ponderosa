@@ -131,6 +131,8 @@ export interface CreateServerOptions {
 }
 
 export interface ActiveRun {
+  /** Final-only browser authority stays scoped to this grant for the lifetime of the Run. */
+  hostedSubmissionGrant?: import("./routes/browsers.js").ProjectBrowserGrant;
   /** Exact built-in Codex Run currently owning a native goal campaign. */
   nativeGoalActive?: boolean;
   nativeGoalPauseOperation?: Promise<void>;

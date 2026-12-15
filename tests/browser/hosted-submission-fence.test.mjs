@@ -37,6 +37,62 @@ test('hosted browser dispatches at most one observed gesture for the same declar
     reservations: events.filter(event => event.action === 'submission_dispatch').length }, { calls: 1, accepted: 1, reservations: 1 });
 });
 
+test('the manager blocks direct mutating calls before transport on a hosted final grant', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'hosted-final-only-'));
+  const page = { pageId: 'form', title: 'Fixture', url: 'https://fixture.invalid/form' };
+  const deniedTransport = () => assert.fail('Ordinary input reached browser transport');
+  const calls = [];
+  let alive = true;
+  const manager = new BrowserSessionManager(dataDir, async () => ({
+    isAlive: () => alive,
+    pages: async () => ({ activePageId: page.pageId, pages: [page] }),
+    pageInfo: async () => page,
+    inspect: async () => 'Synthetic form',
+    navigate: async url => {
+      if (url !== page.url) deniedTransport();
+      return page;
+    },
+    click: deniedTransport,
+    fill: deniedTransport,
+    key: deniedTransport,
+    pointer: deniedTransport,
+    newPage: deniedTransport,
+    submitGuardedHosted: deniedTransport,
+    cancelPendingFileChooser: async () => {},
+    close: async () => { alive = false; },
+    clickBoundSubmission: async selector => { calls.push(selector); return page; },
+  }), () => {});
+  t.after(async () => { await manager.closeAll('fixture_shutdown'); await rm(dataDir, { recursive: true }); });
+  const scope = { agentId: 'browser', runId: 'browser', conversationId: 'chat', projectId: 'project',
+    owner: { version: 1, kind: 'chat', conversationId: 'chat' }, actorAgentId: 'agent', actorRunId: 'run' };
+  const session = await manager.open(scope, page.url, 'operator');
+  const hostedSubmission = {
+    sessionId: session.id, runId: 'run', pageId: page.pageId, url: page.url,
+    attemptId: 'attempt', approvalId: 'approval', packetSha256: 'a'.repeat(64),
+  };
+  await assert.rejects(manager.setControl(scope, 'agent', session.controlEpoch, undefined,
+    { ...hostedSubmission, url: 'https://fixture.invalid/alternate' }), { statusCode: 409 });
+  const grant = await manager.setControl(scope, 'agent', session.controlEpoch, undefined, hostedSubmission);
+  for (const input of [
+    { action: 'click', selector: '#submit' },
+    { action: 'key', key: 'Enter' },
+    { action: 'pointer', page_id: page.pageId, x: 4, y: 4 },
+    { action: 'fill', selector: '#answer', text: 'synthetic' },
+  ]) await assert.rejects(manager.act(scope, input), { code: 'hosted_submission_final_only' });
+  await assert.rejects(manager.navigate(scope, 'https://fixture.invalid/alternate', 'agent'), { code: 'hosted_submission_final_only' });
+  await assert.rejects(manager.newPage(scope, grant.controlEpoch, 'agent'), { code: 'hosted_submission_final_only' });
+  assert.deepEqual(await manager.submitGuardedHosted(scope, { sessionId: session.id, controlEpoch: grant.controlEpoch },
+    {}, deniedTransport), { status: 'blocked' });
+  assert.equal(await manager.inspect(scope), 'Synthetic form');
+  const action = { action: 'click', selector: '#submit', page_id: page.pageId, consequence: 'submission', attempt_id: 'attempt' };
+  await manager.act(scope, action);
+  await assert.rejects(manager.act(scope, action), { code: 'submission_attempt_consumed' });
+  assert.deepEqual(calls, ['#submit']);
+  assert.equal(await manager.inspect(scope), 'Synthetic form');
+});
+
 for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) test(
   `approved hosted final click stays consumed after app restart (brokered: ${brokered}, lost acknowledgement: ${loseAck})`, {
   skip: process.platform === 'win32' || !findBrowserExecutable(), timeout: 60_000,
@@ -97,10 +153,9 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
     const session = f.ok(await f.api('POST', path, { url, rememberSignIns: false }));
     const runtime = await f.hold(agent.id);
     const scope = { owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch };
+    const activeRun = () => store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agent.id).id;
     const hostedSubmission = {
-      attemptId, approvalId, packetSha256, sessionId: session.id, pageId: session.activePageId,
-      runId: store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agent.id).id,
-      url,
+      attemptId, approvalId, packetSha256, sessionId: session.id, pageId: session.activePageId, runId: activeRun(), url,
     };
     // A caller cannot put an approval on another page or Run.
     assert.equal((await f.api('PUT', path + '/control', {
@@ -109,27 +164,38 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
     if (restarting) {
       const prior = await f.api('PUT', path + '/control', { ...scope, hostedSubmission });
       assert.equal(prior.body.code, 'submission_attempt_consumed');
+      assert.equal((await f.api('PUT', path + '/control', scope)).status, 409);
       return { runtime, session, runId: hostedSubmission.runId };
     }
-    const wrongDestination = await f.api('PUT', path + '/control', {
-      ...scope, hostedSubmission: { ...hostedSubmission, url: origin + '/different' },
-    });
-    assert.equal(wrongDestination.status, 409, JSON.stringify(wrongDestination.body));
     const grant = f.ok(await f.api('PUT', path + '/control', { ...scope, hostedSubmission }));
     assert.equal(grant.hostedSubmissionAttemptId, attemptId);
     assert.equal(grant.controllerRunId, hostedSubmission.runId);
     assert.equal(grant.controlEpoch, session.controlEpoch + 1);
     const action = { action: 'click', selector: '#submit', page_id: grant.activePageId, consequence: 'submission', attempt_id: attemptId };
     const act = args => f.tool(runtime, 'ponderosa_browser_act', { ...action, ...args });
-    assert.equal((await act({ attempt_id: randomUUID() })).body.code, 'submission_grant_mismatch');
+    assert.equal((await act({ attempt_id: randomUUID() })).body.code, 'hosted_submission_final_only');
     assert.equal((await act({ page_id: 'wrong' })).body.code, 'submission_grant_mismatch');
-    const alternate = await f.tool(runtime, 'ponderosa_browser_open', { browser: 'temporary' });
-    assert.equal(alternate.status, 409);
-    const navigate = url => f.tool(runtime, 'ponderosa_browser_navigate', { url });
-    f.ok(await navigate(origin + '/different'));
-    assert.equal((await act()).body.code, 'submission_grant_mismatch');
+    const blocked = [
+      ['act', { action: 'click', selector: '#submit' }],
+      ['act', { action: 'pointer', page_id: grant.activePageId, x: 20, y: 20 }],
+      ['act', { action: 'key', key: 'Enter' }],
+      ['act', { action: 'fill', selector: '#anything', text: 'synthetic' }],
+      ['navigate', { url: origin + '/different' }],
+      ['open', { url: origin + '/different' }],
+      ['open', { browser: 'temporary' }],
+      ['open', { browser: 'saved' }],
+      ['upload', { artifact_id: randomUUID() }],
+      ['new_page', {}],
+      ['switch_page', { page_id: grant.activePageId }],
+      ['close_page', { page_id: grant.activePageId }],
+      ['take_control', {}],
+    ];
+    for (const [operation, input] of blocked) {
+      const result = await f.tool(runtime, 'ponderosa_browser_' + operation, input);
+      assert.equal(result.body.code, 'hosted_submission_final_only', operation + ': ' + JSON.stringify(result.body));
+    }
+    assert.match(f.ok(await f.tool(runtime, 'ponderosa_browser_inspect', {})).snapshot, /Submit/);
     assert.equal(employerPosts, 0);
-    f.ok(await navigate(url));
     return { runtime, act, grant };
   };
 
@@ -148,7 +214,17 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
     assert.equal(click.executionId, first.grant.controllerRunId);
   }
   assert.equal(employerPosts, 1);
-  assert.equal((await first.act({ attempt_id: undefined, consequence: undefined })).body.code, 'submission_attempt_consumed');
+  assert.equal((await first.act({ attempt_id: undefined, consequence: undefined })).body.code, 'hosted_submission_final_only');
+  f.ok(await f.tool(first.runtime, 'ponderosa_browser_inspect', {}));
+  f.ok(await f.tool(first.runtime, 'ponderosa_browser_close', {}));
+  const released = f.ok(await f.api('GET', path));
+  assert.equal(released.id, first.grant.id);
+  assert.equal(released.controlOwner, 'operator');
+  assert.equal((await f.api('PUT', path + '/control', {
+    owner: 'agent', agentId: agent.id, expectedControlEpoch: released.controlEpoch,
+  })).status, 409);
+  assert.equal((await f.tool(first.runtime, 'ponderosa_browser_open', { browser: 'temporary' })).body.code,
+    'hosted_submission_final_only');
   first.runtime.finish();
   await f.settled(agent.id);
   await f.shutdownProduct();
@@ -157,13 +233,8 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
   const restarted = await prepare(true);
   if (!brokered) assert.notEqual(restarted.session.id, first.grant.id);
   assert.notEqual(restarted.runId, first.grant.controllerRunId);
-  const fallback = f.ok(await f.api('PUT', path + '/control', {
-    owner: 'agent', agentId: agent.id, expectedControlEpoch: restarted.session.controlEpoch,
-  }));
-  const replay = await f.tool(restarted.runtime, 'ponderosa_browser_act', {
-    action: 'click', selector: '#submit', page_id: fallback.activePageId, consequence: 'submission', attempt_id: attemptId,
-  });
-  assert.equal(replay.body.code, 'submission_attempt_consumed');
+  assert.equal((await f.tool(restarted.runtime, 'ponderosa_browser_open', {})).body.code,
+    'hosted_submission_final_only');
   assert.equal(employerPosts, 1);
   assert.equal(rows().filter(event => event.action === 'submission_dispatch').length, 1);
   restarted.runtime.finish();
