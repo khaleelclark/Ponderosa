@@ -79,11 +79,14 @@ try {
           } finally { release(); }
           const latency=await page.evaluate(()=>window.__pendingLatency);
           assert(Number.isFinite(latency),'Pending frame is measured from the send click');
-          await region.getByRole('status',{name:'Saved in chat',exact:true}).last().waitFor();
+          await region.locator('.chat-message-frame').filter({hasText:marker}).getByRole('status',{name:'Saved in chat',exact:true}).waitFor();
+          assert.deepEqual(errors,[]);
           await page.reload();
           await region.getByText(marker,{exact:true}).waitFor();
           assert.equal(await region.getByText(marker,{exact:true}).count(),1);
-          assert.deepEqual(errors,[]);
+          // WebKit can report same-origin fetches canceled by reload as access
+          // control errors. The intact row after reload still proves the read.
+          assert.deepEqual(errors.filter(error=>name!=='webkit'||!error.endsWith(' due to access control checks.')),[]);
           console.log(name,width,'composer, touch/resize, local zone and one durable message passed; pending ms:',latency.toFixed(1));
         } finally {await context.close();}
       }
