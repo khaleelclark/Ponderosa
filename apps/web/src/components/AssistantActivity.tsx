@@ -59,7 +59,7 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
 }) {
   const titleId = useId();
   const tasks = useAssistantTasks(agentId, true);
-  const assignments = tasks.data?.tasks.filter(task => task.workerAgentId) ?? [];
+  const assignments = tasks.data?.tasks ?? [];
   const active = assignments.filter(task => task.state === "open" || task.state === "waiting");
   const recent = assignments.filter(task => !active.includes(task)).slice(0, 4);
   const orderedRuns = [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
@@ -84,8 +84,13 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
               <LiveAgentProgress key={message.id} receipts={message.deliveryReceipts?.filter(receipt => receipt.executionId === run.id)}
                 onOpenAgent={onOpenAgent} />)}
         </Box>)}
-        {[...active, ...recent].map(task => <AssignmentActivity key={task.id} task={task} agentId={task.workerAgentId!}
-          projectId={projectId} conversationId={conversationId}/>)}
+        {[...active, ...recent].map(task => task.workerAgentId
+          ? <AssignmentActivity key={task.id} task={task} agentId={task.workerAgentId}
+            projectId={projectId} conversationId={conversationId}/>
+          : <Box component="section" key={task.id}>
+            <Typography component="h3" variant="subtitle2">{assistantTaskTitle(task.outcome)}</Typography>
+            <Typography variant="body2">{task.waitingOn ?? task.progress ?? task.result ?? task.state}</Typography>
+          </Box>)}
       </Stack>
     </DialogContent>
   </Dialog>;

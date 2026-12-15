@@ -702,6 +702,7 @@ registerAttachmentRoutes(app, {
 
 registerAgentMessageRunRoute(app, {
   opts, store, workspace, coordinationV3, assets, drafts, engines, engineAvailability, engineAuthStatuses,
+  isAssistantChatAgent: context.isAssistantChatAgent,
   contextCursors, activeRuns, agentMessageCapabilities, runtimeAuthorities,
   organizationEnvelopeStates, scheduledSessionRollovers, contextRolloverPending,
   engineModelCatalogCache, deletingProjectIds, deletingAgentIds,

@@ -5,6 +5,7 @@ export interface AssistantTaskOwner {
 }
 export type AssistantTaskState = "open" | "waiting" | "paused" | "cancelled" | "completed";
 export type AssistantTaskWatchTarget =
+  | { kind: "gmail_arrival"; id: string; mailboxId: string; query: string }
   | { kind: "request"; id: string }
   | { kind: "decision"; id: string }
   | { kind: "execution"; id: string; branchId: string; versionId: string }
@@ -38,12 +39,14 @@ export interface AssistantTaskPatch {
 }
 export interface AssistantTaskWatchInput {
   target: AssistantTaskWatchTarget;
-  event: "terminal" | "attention" | "poll";
+  event: "terminal" | "attention" | "poll" | "arrival";
   commitment: "notify" | "follow_through" | "needs_user";
 }
 export interface AssistantTaskWatch extends AssistantTaskWatchInput {
   id: string;
   createdAt: string;
+  lastCheckedAt?: string;
+  needsConnection?: boolean;
 }
 export interface AssistantTaskWatchEvidence {
   id: string;

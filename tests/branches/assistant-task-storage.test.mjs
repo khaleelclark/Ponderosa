@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trig
 import { createServer } from "../../apps/server/dist/app.js";
 import { AgentStore, AssistantTaskStore, BranchStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
-function fixture(t) {
+function fixture(t, gmailArrival) {
   const root = mkdtempSync(join(tmpdir(),"assistant-task-storage-"));
   let store, coordination, workspace, branches, tasks, owner;
   let allowExecution = true;
@@ -18,6 +18,7 @@ function fixture(t) {
     workspace = new WorkspaceStore(root);
     branches = new BranchStore(store.sqlite,coordination);
     tasks = new AssistantTaskStore(store,coordination,workspace,{
+      gmailArrival,
       isAssistant: candidate => candidate.agentId === owner?.agentId,
       canReadBranch: () => allowExecution,
       canReadExecution: () => allowExecution,
@@ -155,15 +156,23 @@ test("Exact Assistant predecessors upgrade without discarding task ownership",t=
   const f=fixture(t);
   const input=f.draft();
   f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
-    DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
-  f.reopen();
+    DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql','0058_assistant_arrival_checkpoints.sql')`);
+  try { f.reopen() } catch (error) { throw Error("Predecessor fixture 1 did not reopen",{cause:error}); }
   const task = f.tasks.create(f.owner,input);
   assert.equal(task.communicationEventId,input.communicationEventId);
-  f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
-  f.reopen();
+  const watchSchema=readFileSync(new URL('../../packages/agents/src/schema/0055_assistant_tasks.sql',import.meta.url),'utf8')
+    .split('CREATE TABLE assistant_task_watches')[1];
+  const removeArrivalSchema=`DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches;
+    CREATE TABLE assistant_task_watches${watchSchema}
+    DELETE FROM _schema_version WHERE name='0058_assistant_arrival_checkpoints.sql';`;
+  f.store.sqlite.exec(`${removeArrivalSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
+  try { f.reopen() } catch (error) { throw Error("Predecessor fixture 2 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
-  f.store.sqlite.exec("DROP TABLE assistant_worker_retirements; DELETE FROM _schema_version WHERE name='0057_assistant_worker_retirements.sql'");
-  f.reopen();
+  f.store.sqlite.exec(removeArrivalSchema+"DROP TABLE assistant_worker_retirements; DELETE FROM _schema_version WHERE name='0057_assistant_worker_retirements.sql'");
+  try { f.reopen() } catch (error) { throw Error("Predecessor fixture 3 did not reopen",{cause:error}); }
+  assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  f.store.sqlite.exec(removeArrivalSchema);
+  try { f.reopen() } catch (error) { throw Error("Predecessor fixture 4 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
 });
 
@@ -599,4 +608,226 @@ test("a scheduled watch retains its zone and wake after restart and edits in pla
   const updated=f.tasks.watch(f.owner,task.id,{...input,target:{...target,recurrence:{...target.recurrence,expression:"0 10 * * *"}}},"2026-10-31T15:00:00.000Z");
   assert.equal(updated.id,watch.id);
   assert.equal(updated.target.nextCheckAt,"2026-11-01T15:00:00.000Z");
+});
+
+test("ordinary Assistant sends create independent tasks during a live Branch execution", async t => {
+  const {withFixture, until}=await import('../shared/fixture.mjs');
+  const taskByText = new Map();
+  let assistantId, releaseFirst, firstStarted;
+  await withFixture(t,async f=>{
+    const assistant=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    assistantId=assistant.agentId;
+    const path='/api/branches/engine/agents/'+assistantId;
+    const send=(text,key)=>f.api('POST',path+'/messages',{text,idempotencyKey:key,activeRunDelivery:'steer'}).then(f.ok);
+    firstStarted=new Promise(resolve=>{
+      releaseFirst=resolve;
+    });
+    try {
+      const first=await send('Verify the workflow','ordinary-workflow');
+      await until(()=>taskByText.get('Verify the workflow'),'first Branch saved');
+      const firstTask=taskByText.get('Verify the workflow');
+      const second=await send('Also research flights','ordinary-flights');
+      assert.notEqual(second.communicationEventId,first.communicationEventId);
+      assert.equal((await send('Also research flights','ordinary-flights')).deliveryId,second.deliveryId);
+      assert.equal(f.steers.length,0);
+      releaseFirst();
+      await until(()=>taskByText.get('Also research flights'),'second independent assignment saved');
+      const secondTask=taskByText.get('Also research flights');
+      assert.notEqual(firstTask.taskId,secondTask.taskId);
+      assert.equal(secondTask.communicationEventId,second.communicationEventId);
+      for(const [text,entry] of taskByText){
+        const gate=await until(async()=>{
+          const status=f.ok(await f.api('GET','/api/branch-executions/'+entry.executionId));
+          return status.gates.find(gate=>gate.state==='waiting');
+        },'exact independent gate '+text);
+        f.ok(await f.api('POST','/api/branch-gates/'+gate.id+'/resolve',
+          {commandKey:'approve-'+entry.taskId,expectedRevision:gate.revision,decision:'approve'}));
+      }
+      const replies=await until(async()=>{
+        const detail=await f.detail(assistantId,'/api/branches/engine');
+        const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
+        return updates.length===2 && detail.messages;
+      },'two verified result notices');
+      for(const [text,entry] of taskByText){
+        assert.equal(replies.filter(message=>message.text===text).length,1);
+        assert.equal(replies.filter(message=>message.text.startsWith('Saved: '+text)).length,1);
+        assert.equal(replies.filter(message=>message.text.startsWith('Verified: '+text)).length,1);
+        const wakes=f.turns.filter(turn=>turn.agentId===assistantId &&
+          (turn.input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./)?.[1] ?? '').includes(entry.taskId));
+        assert.equal(wakes.length,1);
+      }
+      assert.equal(f.steers.length,0);
+    } finally { releaseFirst?.(); }
+  },{providerRunPlan:({agentId,input})=>{
+    if(agentId!==assistantId) return;
+    return {run:async session=>{
+      const call=async (name,args)=>{
+        const result=await session.tool(name,args);
+        assert(result.success,result.text);
+        return JSON.parse(result.text);
+      };
+      const taskTool=args=>call('ponderosa_assistant_task',args);
+      const branch=args=>call('ponderosa_branches',args);
+      const wakes=input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
+      if(wakes){
+        for(const taskId of JSON.parse(wakes[1])){
+          const {task}=await taskTool({operation:'get',taskId});
+          const {target}=task.watches.find(watch=>watch.target.kind==='execution');
+          const {execution}=await branch({operation:'execution',branchId:target.branchId,executionId:target.id});
+          assert.equal(execution.state,'completed');
+          const evidence=task.evidence.find(item=>item.referenceId===execution.id);
+          assert(evidence);
+          const result='Verified: '+task.outcome;
+          await taskTool({operation:'update',taskId,revision:task.revision,patch:{state:'completed',result}});
+          await taskTool({operation:'notify',taskId,evidenceId:evidence.id,text:result});
+        }
+        return;
+      }
+      const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const outcome=input.prompt.includes('Also research flights')?'Also research flights':'Verify the workflow';
+      const {task}=await taskTool({operation:'create',assignment:{communicationEventId,outcome,acceptanceCriteria:['Review the completed gate']}});
+      const {branchId}=await branch({operation:'create',name:outcome,idempotencyKey:task.id+'-create'});
+      const saved=await branch({operation:'save',branchId,versionId:'',idempotencyKey:task.id+'-save',
+        definition:{schema:'ponderosa.branch.v1',name:outcome,entry:'review',trigger:{kind:'manual'},
+          steps:[{id:'review',kind:'human_gate',prompt:'Review the fixture',editable:false}],controls:[],edges:[],
+          policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
+      const {executionId}=await branch({operation:'start',branchId,versionId:saved.versionId,bindingRevisionId:saved.bindingRevisionId,
+        input:outcome,idempotencyKey:task.id+'-start',taskId:task.id});
+      await call('ponderosa_message',{text:'Saved: '+outcome});
+      taskByText.set(outcome,{taskId:task.id,executionId,communicationEventId});
+      if(outcome==='Verify the workflow') await firstStarted;
+    }};
+  }});
+});
+
+test("Gmail reconciliation deduplicates, catches up after restart, and fences pause and revocation",t=>{
+  let grant=true, page;
+  const f=fixture(t,{
+    subscription:(owner,id)=>grant && owner.agentId===f.owner.agentId && id==='fixture-grant'
+      ? {mailboxId:'fixture-mailbox',startCursor:'100',expiresAt:'2099-01-01T00:00:00Z'} : undefined,
+    history:(owner,target,after)=>{
+      assert.equal(owner.conversationId,f.owner.conversationId);
+      if(!page)return;
+      const {messages,...checkpoint}=page;
+      if(checkpoint.coverage==='incremental' && checkpoint.from!==after)return;
+      return {...checkpoint,matchingInboxMessageIds:messages.filter(message=>message.inbox && message.subject.includes(target.query)).map(message=>message.id)};
+    },
+  });
+  let task=f.tasks.create(f.owner,f.draft());
+  const target={kind:'gmail_arrival',id:'fixture-grant',mailboxId:'fixture-mailbox',query:'Interview'};
+  const watchInput={target,event:'arrival',commitment:'notify'};
+  assert.throws(()=>f.tasks.watch(f.owner,task.id,{...watchInput,target:{...target,mailboxId:'other-mailbox'}}),/authorized Gmail/);
+  const watch=f.tasks.watch(f.owner,task.id,watchInput);
+  assert.equal(f.tasks.watch(f.owner,task.id,watchInput).id,watch.id);
+  const checkpoint=()=>f.store.sqlite.prepare('SELECT source_cursor FROM assistant_task_watches WHERE id=?').get(watch.id).source_cursor;
+  const sweep=()=>f.tasks.reconcile({includeArrivals:true});
+  const matching={id:'match-1',inbox:true,subject:'Interview request'};
+  page={from:'100',through:'110',coverage:'incremental',messages:[matching,matching,{id:'unrelated',inbox:true,subject:'Newsletter'}]};
+  f.store.sqlite.exec(`CREATE TEMP TRIGGER rollback_arrival BEFORE UPDATE OF source_cursor ON assistant_task_watches
+    BEGIN SELECT RAISE(ABORT,'controlled cursor write failure'); END`);
+  assert.throws(sweep,/controlled cursor/);
+  assert.equal(checkpoint(),'100');
+  assert.deepEqual(f.tasks.get(f.owner,task.id).evidence,[]);
+  f.reopen();
+  assert.equal(sweep(),1);
+  assert.equal(sweep(),0);
+  assert.equal(checkpoint(),'110');
+  page={...page,from:'110',through:'105'};
+  assert.equal(sweep(),0);
+  assert.equal(checkpoint(),'110');
+  task=f.tasks.update(f.owner,task.id,task.revision,{state:'paused'});
+  assert.equal(f.wakeRows()[0].state,'cancelled');
+  const missed={...matching,id:'match-after-outage'};
+  page={from:'100',through:'140',coverage:'from_start',messages:[matching,missed,{...matching,id:'archive-only',inbox:false}]};
+  f.reopen();
+  assert.equal(sweep(),0);
+  assert.equal(checkpoint(),'110');
+  task=f.tasks.update(f.owner,task.id,task.revision,{state:'open'});
+  assert.equal(checkpoint(),'140');
+  assert.deepEqual(task.evidence.map(item=>item.referenceId),[missed.id,matching.id]);
+  assert.equal(f.wakeRows().filter(wake=>wake.state==='pending').length,1);
+  grant=false;
+  assert.equal(sweep(),0);
+  assert.equal(f.wakeRows().filter(wake=>wake.state==='pending').length,0);
+  assert.deepEqual(f.tasks.get(f.owner,task.id).evidence,[]);
+  assert.equal(f.tasks.get(f.owner,task.id).watches[0].needsConnection,true);
+  f.reopen();
+  assert.equal(sweep(),0);
+  assert.equal(checkpoint(),'140');
+  assert.equal(f.coordination.leaseNextRun({workerId:'fixture'}),undefined);
+});
+
+test("Gmail fixture sends one private evidence update and holds a revoked in-flight notice", async t=>{
+  const {withFixture,until}=await import('../shared/fixture.mjs');
+  let assistant, taskId, revoke=false, secondReady=false, release;
+  const held=new Promise(resolve=>{release=resolve;});
+  let through='10', matches=[];
+  const target={kind:'gmail_arrival',id:'disposable-subscription',mailboxId:'disposable-mailbox',query:'Interview'};
+  const source={
+    subscription:(owner,id)=>!revoke && assistant?.agentId===owner.agentId && assistant.chatId===owner.conversationId && id===target.id
+      ? {mailboxId:target.mailboxId,startCursor:'10',expiresAt:'2099-01-01T00:00:00Z'} : undefined,
+    history:(_owner,observed,after)=>{
+      assert.deepEqual(observed,target);
+      return {from:after,through,coverage:'incremental',matchingInboxMessageIds:matches};
+    },
+  };
+  await withFixture(t,async f=>{
+    assistant=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    try {
+      through='11'; // Nonmatching arrival.
+      f.ok(await f.api('POST','/api/branches/engine/agents/'+assistant.agentId+'/messages',
+        {text:'Watch the disposable mailbox',idempotencyKey:'fixture-email-watch'}));
+      await until(()=>taskId,'mailbox watch saved');
+      const details=()=>f.detail(assistant.agentId,'/api/branches/engine');
+      await f.settled(assistant.agentId,[], '/api/branches/engine');
+      assert.equal((await details()).messages.filter(m=>m.communicationEventId?.startsWith('assistant-watch-update:')).length,0);
+      through='15'; matches=['match-a','match-a'];
+      const receipt=await until(async()=>{
+        const {messages}=await details();
+        return messages.find(m=>m.text==='Fixture interview arrived.');
+      },'private matching update',15000);
+      assert(receipt.communicationEventId.startsWith('assistant-watch-update:'));
+      await f.settled(assistant.agentId,[], '/api/branches/engine');
+      await f.reopen();
+      through='22'; matches=['match-a','match-while-active'];
+      await until(()=>secondReady,'second arrival attached',15000);
+      revoke=true;
+      release();
+      await f.settled(assistant.agentId,[], '/api/branches/engine');
+      const detail=await details();
+      assert.equal(detail.messages.filter(m=>m.communicationEventId?.startsWith('assistant-watch-update:')).length,1);
+    } finally { release(); }
+  },{assistantGmailArrival:source,providerRunPlan:({agentId,input})=>{
+    if(agentId!==assistant?.agentId)return;
+    return {run:async session=>{
+      const call=async args=>{
+        const response=await session.tool('ponderosa_assistant_task',args);
+        assert(response.success,response.text);
+        return JSON.parse(response.text);
+      };
+      if(!input.prompt.includes('Assistant watch wakes for task IDs:')){
+        const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+        const {task}=await call({operation:'create',assignment:{communicationEventId,
+          outcome:'Check the disposable mailbox',acceptanceCriteria:['Only notify on matching Inbox arrivals']}});
+        await call({operation:'watch',taskId:task.id,watch:{target,event:'arrival',commitment:'notify'}});
+        taskId=task.id;
+        const reply=await session.tool('ponderosa_message',{text:'The fixture watch is saved.'});
+        assert(reply.success,reply.text);
+        return;
+      }
+      const {task}=await call({operation:'get',taskId});
+      const newest=task.evidence[0];
+      const args={operation:'notify',taskId,evidenceId:newest.id,text:'Fixture interview arrived.'};
+      if(newest.referenceId==='match-while-active'){
+        secondReady=true;
+        await held;
+        const refused=await session.tool('ponderosa_assistant_task',args);
+        assert.equal(refused.success,false,refused.text);
+      }else{
+        assert.equal(newest.referenceId,'match-a');
+        assert.equal((await call(args)).replayed,false);
+        assert.equal((await call(args)).replayed,true);
+      }
+    }};
+  }});
 });

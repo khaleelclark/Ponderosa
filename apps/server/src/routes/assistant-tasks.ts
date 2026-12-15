@@ -159,6 +159,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       scheduledWatches: task.watches.flatMap(watch => watch.target.kind === 'external'
         ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
         : []),
+      watchDetails: task.watches.map(watch => {
+        const label = watch.needsConnection ? 'Needs connection' : task.state === 'paused' ? 'Paused'
+          : watch.target.kind === 'gmail_arrival' ? 'On arrival · Gmail'
+          : watch.target.kind === 'external' ? 'Scheduled'
+          : watchLink(watch.target, task.agentId)?.label ?? 'Task change';
+        const lastNotificationAt = task.evidence.filter(evidence => evidence.watchId === watch.id)
+          .flatMap(evidence => coordination.runtimeCommunication(`assistant-watch-update:${evidence.id}`)?.createdAt ?? [])
+          .sort().at(-1);
+        return {id:watch.id,label,lastCheckedAt:watch.lastCheckedAt,lastNotificationAt};
+      }),
       evidenceLinks: [...links].map(([href, label]) => ({href, label}))};
   }
 
@@ -404,7 +414,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         if (task.state === 'paused' || task.state === 'cancelled') throw failure('The task is held.', 409);
         const evidence = task.evidence.find(item => item.id === body.evidenceId);
         const watch = evidence && task.watches.find(item => item.id === evidence.watchId);
-        if (!evidence || !watch) throw failure('Exact current watch evidence is required.', 404);
+        if (!evidence || !watch || watch.needsConnection) throw failure('Exact current watch evidence is required.', 404);
         if (typeof body.text !== 'string' || !body.text.trim() || Buffer.byteLength(body.text) > 4096) {
           throw failure('A bounded watch update is required.', 400);
         }
@@ -435,9 +445,6 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (operation === 'watch') {
         const watch = validatedObject(body.watch, 'Watch');
         const target = validatedObject(watch.target, 'Watch target');
-        if (target.kind === 'gmail_arrival') {
-          throw failure('On-arrival Gmail watches require an authorized Gmail push subscription and mailbox history source. Ask the operator before choosing a scheduled watch.', 409);
-        }
         if (target.kind === 'external' && target.recurrence !== undefined) {
           const recurrence = validatedObject(target.recurrence, 'Watch recurrence');
           exactObjectFields(recurrence,['expression','timezone'],'Watch recurrence');

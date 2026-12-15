@@ -1393,6 +1393,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
 
   const application=registerApplicationRoutes(app, {
+    isAssistantChatAgent:(agentId, conversationId)=>{
+      const assistant = outputApps.status().app;
+      return assistant?.agentId === agentId && assistant.chatId === conversationId;
+    },
     custodyOwner:()=>branches.custodyLifecycle,
     // Conservative live-host barrier also covers opening/closing native sessions without SQL rows.
     destinationRuntimeIdle:()=>activeRuns.size===0&&providerProcessAuthority.count()===0&&[...runtimeAuthorities.values()].every(authority=>pendingRuntimeAuthorityCount(authority)===0&&!authority.retryTimer&&!authority.retryInProgress&&authority.retryAttempt===0),
@@ -1748,6 +1752,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   store.setAssistantWorkerManagement(ownerId => outputApps.status().app?.agentId === ownerId &&
     !assistantCheckPolicies.resolveForAgent(ownerId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate));
   assistantTasks = new AssistantTaskStore(store,coordinationV3,workspace,{
+    gmailArrival: opts.assistantGmailArrival,
     isAssistant: owner => {
       const speaker = outputApps.status().app;
       return speaker?.agentId === owner.agentId && speaker.projectId === owner.projectId &&
@@ -1780,7 +1785,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
     try {
       if (!event) dispatchAssistantAssignment?.();
-      if (assistantTasks?.reconcile({target,includeDue})) coordinationV3Scheduler.notify();
+      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event})) coordinationV3Scheduler.notify();
     } catch (error) {
       app.log.warn(freshFailureDiagnostic(error,"Assistant task watches could not be reconciled"));
     }

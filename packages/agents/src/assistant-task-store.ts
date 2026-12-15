@@ -18,12 +18,24 @@ type TaskRow = AssistantTaskOwner & {
   createdAt: string; updatedAt: string;
 };
 type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "feedbackEventIds" | "links">;
-type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string };
+type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string; cursor: string | null; lastCheckedAt: string | null };
 type Observation = { key: string; state: string; referenceId: string };
-type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" }>;
+type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" | "gmail_arrival" }>;
 type WakeOwner = (owner: AssistantTaskOwner) => boolean;
+type GmailTarget = Extract<AssistantTaskWatchTarget, {kind:"gmail_arrival"}>;
+/** Trusted connector boundary. An id denotes one subscription grant generation.
+ * Transport fetches asynchronously and exposes only fully reconciled history pages.
+ * A from-start page must cover the original watch start, even after cursor expiry. */
+export interface AssistantGmailArrivalSource {
+  subscription(owner: AssistantTaskOwner, id: string): {mailboxId: string; startCursor: string; expiresAt: string} | undefined;
+  history(owner: AssistantTaskOwner, target: GmailTarget, after: string): {
+    from: string; through: string; coverage: "incremental" | "from_start";
+    matchingInboxMessageIds: readonly string[];
+  } | undefined;
+}
 type Access = {
   isAssistant: WakeOwner;
+  gmailArrival?: AssistantGmailArrivalSource;
   canFollowTask?: WakeOwner;
   canReadBranch?(owner: AssistantTaskOwner, branchId: string): boolean;
   canReadExecution?(owner: AssistantTaskOwner, target: Extract<NativeTarget, {kind:"execution"}>): boolean;
@@ -34,8 +46,11 @@ type Access = {
 const taskColumns = `id,project_id projectId,conversation_id conversationId,agent_id agentId,
   communication_id communicationEventId,state,revision,authored_json authored,details_json details,
   wake_activation_id activationId,wake_sequence sequence,created_at createdAt,updated_at updatedAt`;
-const watchColumns = "id,task_id taskId,input_json input,next_check_at nextCheckAt,created_at createdAt";
+const watchColumns = "id,task_id taskId,input_json input,next_check_at nextCheckAt,created_at createdAt,source_cursor cursor,last_checked_at lastCheckedAt";
+const maxWakeEvidence = 100;
 const active = (status: AssistantTaskState) => status === "open" || status === "waiting";
+const missingGmailSource = "On-arrival Gmail watches require an authorized Gmail push subscription and mailbox history source. Ask the operator before choosing a scheduled watch.";
+const historyId = (value: string): boolean => /^[0-9]{1,40}$/.test(value);
 const executionTerminal = new Set<string>(BRANCH_FINISHED_STATES);
 const allowedStates = new Set(["open", "waiting", "paused", "cancelled", "completed"]);
 const id = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,255}$/.test(value);
@@ -53,6 +68,11 @@ function watchInput(input: AssistantTaskWatchInput): AssistantTaskWatchInput {
     throw Error("Invalid Assistant watch");
   }
   const { kind } = target;
+  if (kind === "gmail_arrival") {
+    if (input.event !== "arrival" || !id(target.mailboxId)) throw Error("Invalid Gmail arrival watch");
+    return {target:{kind,id:target.id,mailboxId:target.mailboxId,query:note(target.query,"Gmail query")},
+      event:input.event,commitment:input.commitment};
+  }
   if (kind === "external") {
     if (input.event !== "poll" || !Number.isFinite(Date.parse(target.nextCheckAt))) throw Error("Invalid external watch schedule");
     const nextCheckAt = new Date(target.nextCheckAt).toISOString();
@@ -115,15 +135,21 @@ export class AssistantTaskStore {
     const visible = watches.filter(watch => this.observe(row, JSON.parse(watch.input) as AssistantTaskWatchInput) !== undefined);
     const evidence = this.db.prepare(`SELECT e.id,watch_id watchId,e.state,reference_id referenceId,recorded_at recordedAt
       FROM assistant_task_watch_evidence e JOIN assistant_task_watches w ON w.id=e.watch_id
-      WHERE w.task_id=? AND w.id IN (SELECT value FROM json_each(?)) ORDER BY e.recorded_at DESC,e.rowid DESC LIMIT 100`)
-      .all(row.id, JSON.stringify(visible.map(watch => watch.id))) as AssistantTaskWatchEvidence[];
+      WHERE w.task_id=? AND w.id IN (SELECT value FROM json_each(?))
+      ORDER BY COALESCE(e.activation_id=?,0) DESC,e.recorded_at DESC,e.rowid DESC LIMIT ?`)
+      .all(row.id, JSON.stringify(visible.map(watch => watch.id)),row.activationId,maxWakeEvidence) as AssistantTaskWatchEvidence[];
     const saved: Details = JSON.parse(details);
-    return { ...task, ...saved, links:saved.links.filter(link=>this.linkReadable(row,link)), watches:visible.map(watch=>this.projectWatch(watch)), evidence };
+    return { ...task, ...saved, links:saved.links.filter(link=>this.linkReadable(row,link)), watches:watches.flatMap(watch=>{
+      const projected = this.projectWatch(watch);
+      const readable = visible.includes(watch);
+      if (readable) return [projected];
+      return projected.target.kind === "gmail_arrival" ? [{...projected,needsConnection:true}] : [];
+    }), evidence };
   }
   private projectWatch(row: WatchRow): AssistantTaskWatch {
     const input: AssistantTaskWatchInput = JSON.parse(row.input);
     if (input.target.kind === "external" && row.nextCheckAt) input.target.nextCheckAt = row.nextCheckAt;
-    return { ...input, id:row.id, createdAt:row.createdAt };
+    return { ...input, id:row.id, createdAt:row.createdAt, ...(row.lastCheckedAt ? {lastCheckedAt:row.lastCheckedAt} : {}) };
   }
   get(owner: AssistantTaskOwner, taskId: string): AssistantTask | undefined {
     this.requireOwner(owner);
@@ -245,6 +271,7 @@ export class AssistantTaskStore {
       this.requireOwner(owner);
       const task = this.row(owner,taskId);
       if (!task || !active(task.state) || this.access.canFollowTask?.(task) === false) throw Error("Assistant task is not actionable");
+      if (requested.target?.kind === "gmail_arrival" && !this.access.gmailArrival) throw Error(missingGmailSource);
       const input = watchInput(requested);
       const observation = this.observe(owner,input);
       if (input.target.kind === "external" && input.target.recurrence) {
@@ -252,7 +279,11 @@ export class AssistantTaskStore {
         if (!next) throw Error("External recurrence has no future occurrence");
         input.target.nextCheckAt = next;
       }
-      if (observation === undefined) throw Error("Exact Assistant watch target unavailable");
+      const subscription = input.target.kind === "gmail_arrival" ? this.gmailSubscription(owner,input.target,now) : undefined;
+      if (observation === undefined) {
+        if (input.target.kind === "gmail_arrival") throw Error(missingGmailSource);
+        throw Error("Exact Assistant watch target unavailable");
+      }
       const key = stableJson(input);
       const existingSchedule = input.target.kind === "external" && input.target.recurrence ? this.db.prepare(
         `SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND target_kind='external' AND target_id=?
@@ -266,14 +297,20 @@ export class AssistantTaskStore {
           .run(key,input.target.nextCheckAt,existingSchedule.id);
         return this.projectWatch({...existingSchedule,input:key,nextCheckAt:input.target.nextCheckAt});
       }
+      if (input.target.kind === "gmail_arrival" && this.db.prepare(`SELECT 1 FROM assistant_task_watches
+        WHERE task_id=? AND target_id=? AND json_extract(input_json,'$.target.kind')='gmail_arrival' AND input_json<>?`)
+        .get(taskId,input.target.id,key)) throw Error("Changing Gmail arrival criteria requires a new subscription grant");
       const old = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND input_json=?`).get(taskId,key) as WatchRow|undefined;
       let row = old;
       if (!row) {
         const count = this.db.prepare("SELECT COUNT(*) count FROM assistant_task_watches WHERE task_id=?").get(taskId) as {count:number};
         if (count.count >= 100) throw Error("Assistant task watch limit reached");
-        row = {id:randomUUID(),taskId,input:key,createdAt:now,nextCheckAt:input.target.kind==="external"?input.target.nextCheckAt:null};
-        this.db.prepare("INSERT INTO assistant_task_watches VALUES (?,?,?,?,?,?,?)")
-          .run(row.id,taskId,input.target.kind,input.target.id,key,row.nextCheckAt,now);
+        row = {id:randomUUID(),taskId,input:key,createdAt:now,nextCheckAt:input.target.kind==="external"?input.target.nextCheckAt:null,
+          cursor:subscription?.startCursor ?? null,lastCheckedAt:null};
+        // The indexed external family includes scheduled and arrival sources.
+        this.db.prepare(`INSERT INTO assistant_task_watches
+          (id,task_id,target_kind,target_id,input_json,next_check_at,created_at,source_cursor) VALUES (?,?,?,?,?,?,?,?)`)
+          .run(row.id,taskId,input.target.kind==="gmail_arrival"?"external":input.target.kind,input.target.id,key,row.nextCheckAt,now,row.cursor);
       }
       this.record(row,observation,now);
       this.queue(task, now);
@@ -282,7 +319,7 @@ export class AssistantTaskStore {
   }
 
   /** Native changes supply a locator. Every observation is read from its current canonical owner. */
-  reconcile(input: { target?: Pick<NativeTarget,"kind"|"id">; owner?: AssistantTaskOwner; includeDue?: boolean; now?: string } = {}): number {
+  reconcile(input: { target?: Pick<NativeTarget,"kind"|"id">; owner?: AssistantTaskOwner; includeDue?: boolean; includeArrivals?: boolean; now?: string } = {}): number {
     const now = input.now ?? new Date().toISOString();
     const rows = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE state IN ('open','waiting')
       AND (? IS NULL OR agent_id=? AND conversation_id=? AND project_id=?)
@@ -293,18 +330,23 @@ export class AssistantTaskStore {
     let queued = 0;
     for (const row of rows) {
       if (!this.ownerIsCurrent(row)) continue;
-      queued += this.db.transaction(() => this.reconcileTask(row,now,Boolean(input.includeDue))).immediate() ? 1 : 0;
+      queued += this.db.transaction(() => this.reconcileTask(row,now,Boolean(input.includeDue),Boolean(input.includeArrivals))).immediate() ? 1 : 0;
     }
     return queued;
   }
 
-  private reconcileTask(task: TaskRow, now: string, includeDue: boolean): boolean {
+  private reconcileTask(task: TaskRow, now: string, includeDue: boolean, includeArrivals = includeDue): boolean {
+    this.holdRevokedArrivals(task, now);
     if (this.access.canFollowTask?.(task) === false) return false;
     const watches = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=?`).all(task.id) as WatchRow[];
     for (const watch of watches) {
       const input = JSON.parse(watch.input) as AssistantTaskWatchInput;
       const observation = this.observe(task,input);
       if (observation === undefined) continue;
+      if (input.target.kind === "gmail_arrival") {
+        if (includeArrivals) this.reconcileGmail(task,watch,input.target,now);
+        continue;
+      }
       this.record(watch,observation,now);
       if (input.target.kind === "external" && includeDue && watch.nextCheckAt && watch.nextCheckAt <= now) {
         this.record(watch,[{key:watch.nextCheckAt,state:"check_due",referenceId:input.target.id}],now);
@@ -314,8 +356,48 @@ export class AssistantTaskStore {
         this.db.prepare("UPDATE assistant_task_watches SET next_check_at=? WHERE id=?").run(next,watch.id);
       }
     }
-    return this.queue(task, now, includeDue);
+    return this.queue(this.row(task,task.id)!, now, includeDue);
   }
+  private holdRevokedArrivals(task: TaskRow, now: string): void {
+    if (!task.activationId) return;
+    const attached = this.db.prepare(`SELECT w.input_json input FROM assistant_task_watch_evidence e
+      JOIN assistant_task_watches w ON w.id=e.watch_id WHERE e.activation_id=? AND w.task_id=?`)
+      .all(task.activationId,task.id) as Array<{input:string}>;
+    if (!attached.length || attached.some(row=>{
+      const {target} = JSON.parse(row.input) as AssistantTaskWatchInput;
+      return target.kind !== "gmail_arrival" || this.gmailSubscription(task,target,now);
+    })) return;
+    const receipt = this.coordination.cancelPendingActivation({activationId:task.activationId,projectId:task.projectId,
+      idempotencyKey:`assistant-arrival-held:${task.id}:${task.sequence}`,now});
+    if (receipt.cancelled) {
+      this.db.prepare("UPDATE assistant_task_watch_evidence SET activation_id=NULL WHERE activation_id=?").run(task.activationId);
+      this.db.prepare("UPDATE assistant_tasks SET wake_activation_id=NULL WHERE id=?").run(task.id);
+    }
+  }
+
+  private gmailSubscription(owner: AssistantTaskOwner, target: GmailTarget, now: string) {
+    if (this.access.canFollowTask?.(owner) === false) return;
+    const subscription = this.access.gmailArrival?.subscription(owner,target.id);
+    if (subscription?.mailboxId === target.mailboxId && historyId(subscription.startCursor) &&
+      Date.parse(subscription.expiresAt) > Date.parse(now)) return subscription;
+  }
+
+  private reconcileGmail(owner: AssistantTaskOwner, watch: WatchRow, target: GmailTarget, now: string): void {
+    const subscription = this.gmailSubscription(owner,target,now);
+    if (!subscription || !watch.cursor) return;
+    const page = this.access.gmailArrival?.history(owner,target,watch.cursor);
+    if (!page || !historyId(page.through) || BigInt(page.through) < BigInt(watch.cursor) ||
+      (BigInt(page.through) === BigInt(watch.cursor) && page.matchingInboxMessageIds.length > 0) ||
+      (page.coverage === "incremental" ? page.from !== watch.cursor : page.from !== subscription.startCursor) ||
+      page.matchingInboxMessageIds.length > 1000 || page.matchingInboxMessageIds.some(messageId => !id(messageId)) ||
+      !this.gmailSubscription(owner,target,now)) return;
+    this.record(watch,page.matchingInboxMessageIds.map(messageId=>({
+      key:messageId,state:"gmail_arrived",referenceId:messageId,
+    })),now);
+    this.db.prepare("UPDATE assistant_task_watches SET source_cursor=?,last_checked_at=? WHERE id=?")
+      .run(page.through,now,watch.id);
+  }
+
   private record(watch: WatchRow, observations: Observation[], now: string): void {
     for (const item of observations) this.db.prepare(`INSERT INTO assistant_task_watch_evidence
       (id,watch_id,transition_key,state,reference_id,recorded_at) VALUES (?,?,?,?,?,?)
@@ -325,7 +407,8 @@ export class AssistantTaskStore {
   private queue(task: TaskRow, now: string, includeDue = false): boolean {
     if (!active(task.state)) return false;
     const pending = (this.db.prepare(`SELECT e.id,w.input_json input FROM assistant_task_watch_evidence e
-      JOIN assistant_task_watches w ON w.id=e.watch_id WHERE w.task_id=? AND e.activation_id IS NULL`)
+      JOIN assistant_task_watches w ON w.id=e.watch_id WHERE w.task_id=? AND e.activation_id IS NULL
+      ORDER BY e.recorded_at,e.rowid`)
       .all(task.id) as Array<{id:string;input:string}>).filter(row=>this.observe(task,JSON.parse(row.input)) !== undefined);
     const details: Details = JSON.parse(task.details);
     const scheduled = includeDue && task.state === "open" && Boolean(details.nextAction) && !details.waitingOn;
@@ -341,14 +424,17 @@ export class AssistantTaskStore {
     const selected = coalesce ? task.activationId! : this.coordination.enqueueAssistantTaskWake({
       ...task, taskId: task.id, taskRevision: task.revision, sequence: task.sequence+1, now,
     });
+    const attached = coalesce ? (this.db.prepare("SELECT COUNT(*) n FROM assistant_task_watch_evidence WHERE activation_id=?")
+      .get(selected) as {n:number}).n : 0;
     this.db.prepare("UPDATE assistant_task_watch_evidence SET activation_id=? WHERE id IN (SELECT value FROM json_each(?))")
-      .run(selected,JSON.stringify(pending.map(row=>row.id)));
+      .run(selected,JSON.stringify(pending.slice(0,Math.max(0,maxWakeEvidence-attached)).map(row=>row.id)));
     if (!coalesce) this.db.prepare("UPDATE assistant_tasks SET wake_activation_id=?,wake_sequence=wake_sequence+1 WHERE id=?").run(selected,task.id);
     return !coalesce;
   }
 
   private observe(owner: AssistantTaskOwner, input: AssistantTaskWatchInput): Observation[] | undefined {
     const target = input.target;
+    if (target.kind === "gmail_arrival") return this.gmailSubscription(owner,target,new Date().toISOString()) ? [] : undefined;
     if (target.kind === "external") return this.access.canCheckExternal?.(owner,target) ? [] : undefined;
     if (target.kind === "request") {
       const row = this.db.prepare(`SELECT state,open_question_update_id question,requester_agent_id requester,

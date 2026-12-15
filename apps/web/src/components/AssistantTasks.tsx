@@ -17,7 +17,6 @@ const endpoint = '/api/branches/assistant/tasks';
 const stateLabels: Record<TaskState, string> = {
   open: 'Open', waiting: 'Waiting', paused: 'Paused', cancelled: 'Cancelled', completed: 'Completed',
 };
-const actionLabels: Record<TaskAction, string> = {pause: 'Pause', resume: 'Resume', cancel: 'Cancel'};
 
 function evidenceHref(href: string): string | undefined {
   try {
@@ -52,6 +51,9 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
     ['Result', task.result],
   ] as const;
   const transition = task.state === 'paused' ? 'resume' : 'pause';
+  const transitionLabel = task.watchDetails?.length
+    ? transition === 'pause' ? 'Pause watch' : 'Resume watch'
+    : transition === 'pause' ? 'Pause task' : 'Resume task';
   const open = task.state === 'open' || task.state === 'waiting' || task.state === 'paused';
   const links = expanded ? (task.evidenceLinks ?? []).flatMap(link => {
     const href = evidenceHref(link.href);
@@ -78,6 +80,18 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           <Typography component="h4" variant="subtitle2">Outcome</Typography>
           <Typography variant="body2" sx={{whiteSpace: 'pre-wrap'}}>{task.outcome}</Typography>
         </Box>
+        {Boolean(task.watchDetails?.length) && <Box>
+          <Typography component="h4" variant="subtitle2">What wakes this task</Typography>
+          {task.watchDetails?.map(watch => <Box key={watch.id}>
+            <Typography variant="body2">{watch.label}</Typography>
+            {watch.lastCheckedAt && <Typography variant="caption" display="block">
+              Last check {new Date(watch.lastCheckedAt).toLocaleString()}
+            </Typography>}
+            {watch.lastNotificationAt && <Typography variant="caption" display="block">
+              Last update {new Date(watch.lastNotificationAt).toLocaleString()}
+            </Typography>}
+          </Box>)}
+        </Box>}
         {task.scheduledWatches?.map(watch => <Box key={watch.id}>
           <Typography component="h4" variant="subtitle2">Scheduled watch</Typography>
           <Typography variant="body2">Next check {new Intl.DateTimeFormat(undefined,{
@@ -113,7 +127,7 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
         </Box>}
         {open && <Stack direction="row" spacing={1} flexWrap="wrap">
           {task.state !== 'paused' && <Button size="small" disabled={disabled} onClick={onCorrect} sx={{minHeight:44}}>Add correction</Button>}
-          <Button size="small" disabled={disabled} onClick={() => onAction(transition)} sx={{minHeight: 44}}>{actionLabels[transition]}</Button>
+          <Button size="small" disabled={disabled} onClick={() => onAction(transition)} sx={{minHeight: 44}}>{transitionLabel}</Button>
           <Button size="small" color="error" disabled={disabled} onClick={() => onAction('cancel')} sx={{minHeight: 44}}>Cancel task</Button>
         </Stack>}
       </Stack>}

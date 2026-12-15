@@ -259,4 +259,4 @@ export { safeWorkingCopyFailure, safeWorkingCopyFailureCode, safeStoredWorkingCo
 export { chatArchiveBlocksAgent, chatArchiveBlocksChat, chatArchiveActivationSql } from "./chat-archive.js";
 
 export { configureBranchAdmissionHold, branchAdmissionHeld, branchAdmissionHoldsAgent, branchAdmissionHoldActivationSql, branchAdmissionHoldsRun } from "./branch-admission-hold.js";
-export { AssistantTaskStore } from "./assistant-task-store.js";
+export { AssistantTaskStore, type AssistantGmailArrivalSource } from "./assistant-task-store.js";

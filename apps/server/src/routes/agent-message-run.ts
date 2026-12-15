@@ -159,6 +159,7 @@ export type AgentMessageRunContext =
     "createOperationalNotification" | "resolveOperationalNotification"> & {
     engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication">;
     opts: CreateServerOptions;
+    isAssistantChatAgent(agentId: string, conversationId: string | undefined): boolean;
     store: AgentStore;
     workspace: WorkspaceStore;
     coordinationV3: CoordinationV3Store;
@@ -504,6 +505,10 @@ export function registerAgentMessageRunRoute(
       if (assetReconciliationInProgress(agent.id)) {
         return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
       }
+      const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
+        secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
+      const independentAssistantInput = !internalV3Dispatch && !request.body.sourceChannel &&
+        runContext.isAssistantChatAgent(agent.id, agent.conversationId);
       const requestedAttachmentIds = request.body?.attachmentIds ?? [];
       if (!Array.isArray(requestedAttachmentIds) ||
           requestedAttachmentIds.some((attachmentId) => typeof attachmentId !== "string" || !attachmentId) ||
@@ -528,13 +533,11 @@ export function registerAgentMessageRunRoute(
       // Saved Agent runtime settings are next-Run defaults. A message delivered
       // into an already-running Run must keep that Run's captured provider and
       // runtime selection, even if Settings changed while it was working.
-      const activeRunSnapshot = latestRun?.status === "running" ? latestRun : undefined;
+      const activeRunSnapshot = !independentAssistantInput && latestRun?.status === "running" ? latestRun : undefined;
       const requestedEngineId = request.body.engine?.trim();
       const runtimeEngineId = activeRunSnapshot?.engine ?? requestedEngineId ?? agent.activeEngine;
       const engine = engines.get(runtimeEngineId);
       if (!engine) return reply.code(400).send({ error: "unknown engine" });
-      const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
-        secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
       const v3SchedulerRunId = request.body.v3SchedulerRunId;
       const v3FencingToken = request.body.v3FencingToken;
       const v3InjectionId = request.body.v3InjectionId;
@@ -622,6 +625,9 @@ export function registerAgentMessageRunRoute(
       if (activeRunDelivery !== "steer" && activeRunDelivery !== "queue") {
         return reply.code(400).send({ error: "activeRunDelivery must be steer or queue" });
       }
+      // Ordinary Assistant messages can create new work. Only an exact
+      // Decision or task correction should continue the existing work.
+      if (independentAssistantInput) activeRunDelivery = "queue";
       const projectModelOptions = cachedModelOptions(engine.adapter, project.id);
       const recovered = concreteRuntimeSelection(engine.adapter, [
         activeRunSnapshot
@@ -839,7 +845,7 @@ export function registerAgentMessageRunRoute(
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
             },
-            now: proposedCommunication.createdAt,
+            now: independentAssistantInput ? new Date().toISOString() : proposedCommunication.createdAt,
           });
         } catch (error) {
           return reply.code(409).send({ error: error instanceof Error ? error.message : "message intake failed" });

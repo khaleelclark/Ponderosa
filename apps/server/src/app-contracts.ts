@@ -42,6 +42,7 @@ export type LinkPreviewRegistration = {
 export type { EngineRegistration } from "@ponderosa/core";
 
 export interface CreateServerOptions {
+  assistantGmailArrival?: import("@ponderosa/agents").AssistantGmailArrivalSource;
   dataDir: string;
   localMemory?:{chromaUrl:string;collectionPrefix:string;modelDir:string;stateDirectory:string;provision?:boolean};
   /** Display-only original path; mutable components use the admitted physical root. */
