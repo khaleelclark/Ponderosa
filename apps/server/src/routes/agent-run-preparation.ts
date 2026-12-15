@@ -2,6 +2,7 @@ import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
 import {prepareWorkingCopyTransition} from "../working-copy-context-transition.js";
 import { hasKnownRetainedMemory, independentProviderSwitchInput, interruptedProviderSwitch, ownsPendingWorkflowRequest, settingsTransitionTarget } from "../context-transition-admission.js";
 import { activationInputAttachmentSource, currentArtifactInputFiles, runtimeInputAttachment, runtimeInputFilesContext } from "../runtime-input-files.js";
+import { verifyDirectMessageRecovery } from "../direct-message-recovery.js";
 import type { RuntimeAttachmentCopy } from "../runtime-attachments.js";
 import {canonicalDefaultReplyRoute} from "../required-reply-route.js";
 import {memorySessionResetSeq} from "../voice-memory-exposure.js";
@@ -29,7 +30,7 @@ import {
   parseNativeTurnCommand,
   unicodeCodePointLength,
 } from "@ponderosa/core";
-import { CapabilityPolicyStore, directMessageSource, renderUnfinishedHumanTaskContext } from "@ponderosa/agents";
+import { CapabilityPolicyStore, directMessageSource, renderUnfinishedHumanTaskContext, stableJson, type SettingsTransition } from "@ponderosa/agents";
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES, boundedFrozenSeedHistory, communicationSeedProvenance, renderSeedHistoryMessage } from "@ponderosa/core/seed-history";
 import type { CommunicationV4NextRunDelivery } from "@ponderosa/agents";
 import { ClaudeAdapter, CodexAdapter, renderSeedPrompt } from "@ponderosa/engines";
@@ -412,10 +413,8 @@ export async function prepareAgentRun(
     item.payload && typeof item.payload === 'object' &&
     (item.payload as {rolloverId?:unknown}).rolloverId === preflightActiveRollover?.id &&
     Boolean((item.payload as {settingsTransition?:unknown}).settingsTransition));
-  type SettingsTransitionMarker = {activationId:string;sourceRunId:string;sourceFence:number;oldSessionId:string;oldContractHash:string;engineId:string;
-    reason?:string;targetSystemPromptHash?:string;targetRestrictionsHash?:string;targetToolApprovalsHash?:string;targetModel:string;targetEffort?:string;targetSpeed?:string;authorizationSignatureHash?:string;authorizationOriginRunId?:string};
-  let settingsTransition:SettingsTransitionMarker|undefined = transitionActivation?.payload && typeof transitionActivation.payload === 'object'
-    ? (transitionActivation.payload as {settingsTransition:SettingsTransitionMarker}).settingsTransition : undefined;
+  let settingsTransition:SettingsTransition|undefined = transitionActivation?.payload && typeof transitionActivation.payload === 'object'
+    ? (transitionActivation.payload as {settingsTransition:SettingsTransition}).settingsTransition : undefined;
   const preflightAttachedActivationIds = v3SchedulerRunId
     ? coordinationV3.activationIdsAttachedToRun(v3SchedulerRunId, agent.id)
     : [];
@@ -609,17 +608,22 @@ export async function prepareAgentRun(
     : undefined;
   const controller = new AbortController();
   let managedTransitionReplacementSession:string|undefined;
+  let completedDocumentTransition: SettingsTransition | undefined;
   if(manifestActivationIds.length===1 && !settingsTransition){
     const completed=store.sqlite.prepare(`SELECT handoff.payload_json,rollover.replacement_session_id
       FROM context_rollovers rollover JOIN agent_activations handoff ON handoff.kind='context_rollover_handoff'
         AND json_extract(handoff.payload_json,'$.rolloverId')=rollover.id
       WHERE rollover.agent_id=? AND rollover.project_id=? AND rollover.state='completed'
         AND rollover.completion_reason='replacement_verified' AND rollover.replacement_session_id=?
-        AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')=?
-      ORDER BY rollover.updated_at DESC LIMIT 1`).get(agent.id,project.id,preflightResumeSessionState?.sessionId,manifestActivationIds[0]) as {payload_json:string;replacement_session_id:string}|undefined;
+        AND rollover.scope_key=? AND (json_extract(handoff.payload_json,'$.settingsTransition.activationId')=? OR (
+          json_extract(handoff.payload_json,'$.settingsTransition.diagnostics.derivedDirectMessage.document.artifactId') IS NOT NULL
+          AND EXISTS(SELECT 1 FROM json_each(handoff.payload_json,'$.settingsTransition.diagnostics.recoveredDirectActivationIds') WHERE value=?)))
+      ORDER BY rollover.updated_at DESC LIMIT 1`).get(agent.id,project.id,preflightResumeSessionState?.sessionId,
+        schedulerRunScopeKey,manifestActivationIds[0],manifestActivationIds[0]) as {payload_json:string;replacement_session_id:string}|undefined;
     if(completed){
-      const marker=(JSON.parse(completed.payload_json) as {settingsTransition?:SettingsTransitionMarker}).settingsTransition;
-      if(marker){settingsTransition=marker;managedTransitionReplacementSession=completed.replacement_session_id;}
+      const marker=(JSON.parse(completed.payload_json) as {settingsTransition?:SettingsTransition}).settingsTransition;
+      if(marker?.activationId===manifestActivationIds[0]){settingsTransition=marker;managedTransitionReplacementSession=completed.replacement_session_id;}
+      if(marker?.diagnostics?.derivedDirectMessage?.document) completedDocumentTransition=marker;
     }
   }
   // A queued task may recover the completed transition marker only here.
@@ -918,8 +922,27 @@ export async function prepareAgentRun(
   } : undefined;
   assertSettingsTransitionPolicy?.();
   if (retainedVerifiedContext || voiceInput && resumeSessionState) assertRetainedContextPolicy();
-  const validateSettingsTransitionSources = settingsTransition || folderTransition ? async () => {
+  const documentTransition = completedDocumentTransition ?? settingsTransition ??
+    (preflightRecoveryRollover ? coordinationV3.contextRolloverSettingsTransition(preflightRecoveryRollover.id) : undefined);
+  const documentProof = documentTransition?.diagnostics?.derivedDirectMessage;
+  const verifyDocumentTransition = documentTransition && documentProof?.document ? () => {
+    const current = store.getAgent(agent.id);
+    if (!current) throw new Error("The application document recipient is unavailable.");
+    const restrictions = runtimeRestrictions(new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id), current.activeEngine);
+    const approvals = effectiveConnectedToolApprovals(current.activeEngine, workspace.getPreferences().connectedToolApprovals, restrictions);
+    if (createHash("sha256").update(JSON.stringify(restrictions)).digest("hex") !== documentTransition.targetRestrictionsHash ||
+        createHash("sha256").update(JSON.stringify(approvals)).digest("hex") !== documentTransition.targetToolApprovalsHash)
+      throw new Error("Access changed during application context recovery. The original work remains queued.");
+    const { result, file } = verifyDirectMessageRecovery({ store, coordinationV3, assets }, current,
+      documentTransition.sourceRunId, documentTransition.oldSessionId);
+    if (!file || !("proof" in result) || stableJson(result.proof) !== stableJson(documentProof))
+      throw new Error("The application document no longer matches the verified handoff. The original work remains queued.");
+    return file;
+  } : undefined;
+  const recoveredDocument = verifyDocumentTransition?.();
+  const validateSettingsTransitionSources = settingsTransition || folderTransition || verifyDocumentTransition ? async () => {
     await folderTransition?.validateSources();
+    verifyDocumentTransition?.();
     if(!settingsTransition)return;
     if(opts.localMemory && (!memory||!settingsTransition.authorizationSignatureHash||!settingsTransition.authorizationOriginRunId||
        !await memory.validateTransitionReads(agent.id,agent.conversationId,settingsTransition.authorizationOriginRunId,settingsTransition.sourceRunId,runId,settingsTransition.authorizationSignatureHash)))
@@ -1260,6 +1283,7 @@ export async function prepareAgentRun(
     }),
   ].map(event => [event.eventId, event] as const)).values()];
   const inputFiles = [
+    ...(replacementCandidateRollover && recoveredDocument ? [recoveredDocument] : []),
     ...currentRuntimeAttachments.map(({ item, ...copy }) => {
       const event = currentCommunications.find(event => event.attachments?.some(file => file.id === item.id));
       const source = event ? { kind: "communication" as const, id: event.eventId }
@@ -1561,7 +1585,8 @@ export async function prepareAgentRun(
     ? directMessageSource(store, agent, runId) : undefined;
   // The sole restored dispatch is rendered verbatim as the current request in
   // both packets. Native commands replace that packet and do not use this path.
-  const exactDirectSource = scopedDirectSource?.text === text && !parseNativeTurnCommand(text) ? scopedDirectSource : undefined;
+  const exactDirectSource = scopedDirectSource?.text === text && !scopedDirectSource.communication.document &&
+    !parseNativeTurnCommand(text) ? scopedDirectSource : undefined;
   const submitsCoalescedActivations = internalV3Dispatch && !ownsFrozenHandoff &&
     manifestActivationPayloads.length > 1 && text === v3ActivationPrompt;
   const buildProviderInputManifest = (input: {
@@ -1786,6 +1811,9 @@ export async function prepareAgentRun(
   const recoveryManifest = recoveryProviderInput?.sourceManifest.schemaVersion === 3
     ? recoveryProviderInput.sourceManifest
     : undefined;
+  if (recoveryManifest && recoveredDocument && stableJson(recoveryManifest.inputFiles ?? []) !== stableJson([recoveredDocument])) {
+    throw new Error("The application document changed since the exact replacement packet was committed.");
+  }
   const recoveryPolicyHash = recoveryManifest?.sources.find((source) => source.kind === "policy")?.hash;
   if (recoveryProviderInput && (recoveryProviderInput.exactSystemPrompt !== systemPrompt ||
       recoveryPolicyHash !== policySnapshotHash)) {

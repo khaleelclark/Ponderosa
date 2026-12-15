@@ -1697,6 +1697,10 @@ export class CoordinationV3Store {
     return this.contextRolloverAuthority.recoveryForRun(runId, agentId);
   }
 
+  contextRolloverSettingsTransition(id: string) {
+    return this.contextRolloverAuthority.settingsTransition(id);
+  }
+
   contextRolloverRecoveryForRequest(requestId: string): ContextRolloverV3 | undefined {
     return this.contextRolloverAuthority.recoveryForRequest(requestId);
   }

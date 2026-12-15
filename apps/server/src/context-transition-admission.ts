@@ -1,4 +1,6 @@
-import { branchAdmissionHoldActivationSql, retainedDirectMessageHistory } from "@ponderosa/agents";
+import { branchAdmissionHoldActivationSql, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
+import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
+import type { AssetStore } from "./assets.js";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
@@ -121,7 +123,7 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  const prefs=workspace.getPreferences();
  const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
- const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v1':row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
+ const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.title,agent.handle,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
@@ -287,6 +289,7 @@ export function ownsPendingWorkflowRequest(store: AgentStore, activationId: stri
  * behavior. requestContextRollover rechecks the source and queue transactionally. */
 export async function requestSettingsTransition(input: {
   app:PonderosaServer; opts:CreateServerOptions; store:AgentStore; coordinationV3:CoordinationV3Store;
+  assets:AssetStore;
   workspace:WorkspaceStore; engines:ReadonlyMap<string,EngineRegistration>; engineAuthStatuses:EngineAuthStatusCache;
   cachedModelOptions:(adapter:Adapter,projectId?:string)=>ModelOption[]|undefined;
   excludedAgentIds:readonly string[];
@@ -486,6 +489,12 @@ export async function requestSettingsTransition(input: {
        SELECT 1 FROM json_each(h.payload_json,'$.settingsTransition.diagnostics.recoveredDirectActivationIds') WHERE value=?))
     ORDER BY r.updated_at DESC LIMIT 1`).get(agent.id,pending.projectId,row.scope_key,accepted.sessionId,boundary.executionId,pending.id,pending.id) as {payload_json:string}|undefined;
    const completedMarker=completedTransition?JSON.parse(completedTransition.payload_json)?.settingsTransition:undefined;
+   const completedProof = completedMarker?.diagnostics?.derivedDirectMessage as DirectMessageHistoryProof | undefined;
+   if (completedProof?.document) {
+    const { result } = verifyDirectMessageRecovery(input, agent, completedMarker.sourceRunId, completedMarker.oldSessionId);
+    if (!('proof' in result) || stableJson(result.proof) !== stableJson(completedProof))
+     return hold('The application document no longer matches the verified handoff. The original work remains queued for review.');
+   }
    if(completedMarker?.targetRestrictionsHash){
     const current=runtimeRestrictions(new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id),agent.activeEngine);
     if(createHash('sha256').update(JSON.stringify(current)).digest('hex')!==completedMarker.targetRestrictionsHash)
@@ -552,7 +561,7 @@ export async function requestSettingsTransition(input: {
    const contractChanges = [toolsChanged && 'dynamic_tools', promptChanged && 'system_prompt', modelChanged && 'model',
     targetEffort!==contract.effort && 'effort', targetSpeed!==(contract.speed??'standard') && 'speed', grantExpansion && 'permissions'].filter((code):code is string=>Boolean(code));
    const acceptedTail=store.acceptedProviderSessionCommunicationEventIds(agent.id);if(!acceptedTail)return hold('The prior context boundary is unavailable. The original work remains queued; review the Agent’s context before retrying.');
-   const direct=toolsChanged&&pending.kind==='human_message' ? retainedDirectMessageHistory(store,agent,boundary.executionId,accepted.sessionId) : {code:'not_applicable' as const};
+   const direct=toolsChanged&&pending.kind==='human_message' ? verifyDirectMessageRecovery(input,agent,boundary.executionId,accepted.sessionId).result : {code:'not_applicable' as const};
    if (direct.code !== 'not_applicable' && !('proof' in direct)) {
     app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,historyProof:direct.code},'Direct-message context proof held');
     return hold('The earlier direct message could not be verified against its accepted provider input. The original work remains queued for review.');
@@ -584,15 +593,15 @@ export async function requestSettingsTransition(input: {
      SELECT a.id FROM agent_activations a WHERE a.agent_id=? AND a.project_id=? AND a.scope_key=?
        AND a.kind='human_message' AND json_extract(a.payload_json,'$.communication.intent')='user_dm'
        AND ${transitionUnsubmittedActivationSql('a')}
-       AND (a.id=? OR EXISTS(SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id
+       AND (? OR a.id=? OR EXISTS(SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id
          AND held.source_kind IN ('settings_transition_reservation_wait','settings_transition_retry_pending')))
-     ORDER BY a.created_at,a.rowid LIMIT 64`).all(agent.id,agent.projectId,row.scope_key,pending.id) as {id:string}[]).map(item=>item.id) : [];
+     ORDER BY a.created_at,a.rowid LIMIT 64`).all(agent.id,agent.projectId,row.scope_key,direct.proof.document?1:0,pending.id) as {id:string}[]).map(item=>item.id) : [];
    coordinationV3.requestContextRollover({projectId:agent.projectId,agentId:agent.id,oldProviderSessionId:accepted.sessionId,providerSessionGeneration:accepted.sessionId,
     ...(measured?{detectedOccupancy:measured.usedTokens,...(measured.aggregateTokens===undefined?{}:{aggregateTokens:measured.aggregateTokens}),...(measured.windowTokens===undefined?{}:{contextWindow:measured.windowTokens})}:{}),
     threshold:pressure.threshold,lowWaterMark:pressure.lowWaterMark,sourceRunId:boundary.executionId,sourceActivationIds:coordinationV3.activationIdsAttachedToRun(boundary.executionId,agent.id),scopeKey:row.scope_key,conversationId:agent.conversationId,
     compactionCutoffOrdinal:frozen.canonicalOrdinal,compactionCutoffEventId:frozen.communicationEventId,recentTail:frozen.recentTail,
     settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptHash,targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),targetToolApprovalsHash,activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{}),
-      diagnostics:{contractChanges,historyProof:'proof' in direct?direct.code:'existing_tail',...(direct.code==='legacy_recovered'&&'proof' in direct?{derivedDirectMessage:direct.proof}:{}),
+      diagnostics:{contractChanges,historyProof:'proof' in direct?direct.code:'existing_tail',...('proof' in direct&&(direct.code==='legacy_recovered'||direct.proof.document)?{derivedDirectMessage:direct.proof}:{}),
         ...(recoveredDirectActivationIds.length?{recoveredDirectActivationIds}:{})}},
    });
    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending'").run(pending.id);

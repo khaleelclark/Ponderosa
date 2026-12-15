@@ -8,6 +8,7 @@ import {
   TERMINAL_REQUEST_STATES,
   type CoordinationReplyAuthority,
   type CoordinationRequestState,
+  type RuntimeInputFile,
 } from "@ponderosa/core";
 import type Database from "better-sqlite3";
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@ponderosa/core/seed-history";
@@ -96,7 +97,7 @@ export class CoordinationV3ContextRolloverAuthority {
 
   /** The original handoff Activation is retained as durable transition
    * evidence even after consumption; retries must carry the identical marker. */
-  private settingsTransition(id:string):SettingsTransition|undefined {
+  settingsTransition(id:string):SettingsTransition|undefined {
     const rows=this.sqlite.prepare(`SELECT activation.payload_json FROM agent_activations activation
       JOIN activation_sources source ON source.activation_id=activation.id
       WHERE source.source_kind='context_rollover' AND source.source_id=? AND activation.kind='context_rollover_handoff'
@@ -1450,6 +1451,7 @@ export class CoordinationV3ContextRolloverAuthority {
         activationIds?: unknown;
         communicationEventIds?: unknown;
         artifactIds?: unknown;
+        inputFiles?: RuntimeInputFile[];
         providerSessionDisposition?: unknown;
         conversationId?: unknown;
         environmentFacts?: unknown;
@@ -1460,6 +1462,18 @@ export class CoordinationV3ContextRolloverAuthority {
           !Array.isArray(manifest.communicationEventIds) || !Array.isArray(manifest.artifactIds) ||
           manifest.artifactIds.length !== 0 || !Array.isArray(manifest.sources)) {
         throw new Error("context rollover replacement manifest is not an exact fresh V3 packet");
+      }
+      const direct = this.settingsTransition(row.id)?.diagnostics?.derivedDirectMessage;
+      const document = direct?.document;
+      if (document) {
+        const file = manifest.inputFiles?.[0];
+        if (manifest.inputFiles?.length !== 1 || file?.kind !== "artifact" || file.id !== document.artifactId ||
+            file.source.kind !== "communication" || file.source.id !== direct.eventId ||
+            file.attachmentOwnerId !== undefined || file.image !== undefined ||
+            file.original.mediaType !== "text/markdown" || file.original.sha256 !== document.sha256 ||
+            file.original.byteLength !== document.byteLength) {
+          throw new Error("context rollover replacement document does not match its frozen direct-message proof");
+        }
       }
       const attachedActivationIds = (this.sqlite.prepare(`
         SELECT activation_id FROM scheduler_run_activations WHERE run_id = ? ORDER BY activation_id
