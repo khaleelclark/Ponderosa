@@ -353,14 +353,22 @@ function workerFixture() {
           });
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'owned-frame', loaderId: 'owned-document', url: tab.url } } };
+        if (method === 'Page.createIsolatedWorld') {
+          listeners.debuggerEvent(target, 'Runtime.executionContextCreated', {
+            context: { id: 2, name: params.worldName, uniqueId: 'submission-context', auxData: { frameId: 'owned-frame' } },
+          });
+          return { executionContextId: 2 };
+        }
+        if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
         if (method === 'Runtime.evaluate') {
           const held = await wait('cdp');
           const expression = params?.expression ?? '';
           if (expression.includes(')("submissionPoint",')) return { result: { value: { x: 10, y: 10 } } };
-          if (expression.includes(')("info",')) {
-            await wait('submission viewport');
-            return { result: { value: { width: 1280, height: 720 } } };
+          if (params?.uniqueContextId === 'submission-context') {
+            await wait('submission target');
+            return { result: { objectId: 'owned-control' } };
           }
+          if (expression.includes(')("info",')) return { result: { value: { width: 1280, height: 720 } } };
           return { result: { value: { blocked: Boolean(held && blockedHeldResponse) } } };
         }
         return {};
@@ -395,16 +403,17 @@ function workerFixture() {
 test('bound local submission blocks a same-tab URL change before CDP input', async () => {
   const f = workerFixture(); await f.initialized;
   const input = f.command('submissionClick', { pageId: '1', expectedUrl: 'https://fixture.invalid/', selector: '#submit' });
-  const hold = f.hold('submission viewport');
+  const hold = f.hold('submission target');
   const rejected = assert.rejects(f.execute(f.connection, input), /approved application/);
   await hold.entered;
   f.changeUrl('https://fixture.invalid/changed');
   hold.release();
   await rejected;
-  assert.equal(f.calls.filter(([method]) => method === 'Input.dispatchMouseEvent').length, 0);
+  assert.equal(f.calls.filter(([method]) => method === 'Runtime.callFunctionOn').length, 0);
   f.changeUrl('https://fixture.invalid/');
   assert.equal(await f.execute(f.connection, input), true);
-  assert.equal(f.calls.filter(([method]) => method === 'Input.dispatchMouseEvent').length, 2);
+  assert.equal(f.calls.filter(([method]) => method === 'Runtime.callFunctionOn').length, 1);
+  assert.equal(f.calls.filter(([method]) => method === 'Input.dispatchMouseEvent').length, 0);
   await f.stop();
 });
 for (const [action, hold] of [['navigate', 'get'], ['newPage', 'window'], ['activatePage', 'get'], ['closePage', 'get'], ['pointer', 'cdp'], ['fill', 'cdp'], ['scroll', 'cdp'], ['key', 'cdp'], ['capture', 'cdp']]) {
@@ -725,7 +734,7 @@ for (const [wholeChrome, final] of [[false, false], [true, false], [true, true]]
     const offer = f.ok(await f.api('POST', root + '/local-browser/pair', wholeChrome ? { mode: 'chrome' } : { tabUrl: url }));
     const headers = { origin: extensionOrigin };
     const grant = f.ok(await f.api('POST', '/api/local-browser/claim', {
-      protocolVersion: 5, paused: wholeChrome, submissionClick: true, ...(final && { boundSubmissionClick: true }), url, title: 'Fixture', code: offer.code,
+      protocolVersion: 5, paused: wholeChrome, submissionClick: true, ...(wholeChrome && { boundSubmissionClick: true }), ...(final && { exactSubmissionTarget: true }), url, title: 'Fixture', code: offer.code,
       ...(wholeChrome ? { instanceId: randomUUID() } : { singleTab: true }),
     }, headers));
     headers['x-ponderosa-local-browser-token'] = grant.token;

@@ -82,7 +82,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(scope.agentId, connectionId));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; boundSubmissionClick?: unknown; networkObservation?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; boundSubmissionClick?: unknown; exactSubmissionTarget?: unknown; networkObservation?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
     const body = request.body;
     if (body?.protocolVersion !== 5 || typeof body.paused !== "boolean") throw new BrowserSessionError("Use the isolated-profile Ponderosa browser extension.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
@@ -93,7 +93,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
       }
       const grant = hub.claim(body.code, { url: body.url, title: body.title, paused: body.paused, instanceId: body.instanceId },
         projectId => context.projectExists(projectId) && !context.projectDeletionInProgress(projectId),
-        undefined, false, body.submissionClick === true, false, body.boundSubmissionClick === true);
+        undefined, false, body.submissionClick === true, false, body.boundSubmissionClick === true && body.exactSubmissionTarget === true);
       return { token: grant.token, connection: { id: grant.connection.id } };
     }
     if (body.singleTab === true) {

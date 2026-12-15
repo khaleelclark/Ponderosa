@@ -9,7 +9,9 @@ Chrome Sharing pairs a Chrome profile with a Ponderosa instance. After pairing, 
 3. Open the extension and enter the Ponderosa HTTPS address and pairing code. Choose **Pair with Ponderosa**, then approve access to the server address.
 4. Check the instance address shown in the extension and turn on **Share all Chrome windows**. Return to Pine Browser to open the shared Chrome tabs.
 
-To update an unpacked preview, extract the new files into the existing extension folder and select **Reload** in `chrome://extensions`. Pair again with a fresh code so Pine can detect URL-bound application submission support.
+To update an unpacked preview, extract the new files into the existing extension folder and select **Reload** in `chrome://extensions`. Pair again with a fresh code so Pine can detect target-bound application submission support.
+
+Final grants require Chrome Sharing 0.7.2 or later. The extension activates the verified DOM control directly, so the click is untrusted and has no pointer press or release. Sites requiring trusted input or user activation need manual handoff.
 
 ## Control access
 

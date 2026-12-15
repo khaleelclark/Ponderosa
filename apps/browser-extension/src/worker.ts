@@ -11,7 +11,7 @@ type Connection = Pairing & {
   offline: boolean;
   error?: string;
 };
-type Access = { readonly epoch: number; readonly deadline: number; readonly tabId?: number; readonly windowId?: number; readonly expectedUrl?: string; document?: string; uniqueContextId?: string };
+type Access = { readonly epoch: number; readonly deadline: number; readonly tabId?: number; readonly windowId?: number; readonly expectedUrl?: string; document?: string; frameId?: string; uniqueContextId?: string };
 let connection: Connection | undefined;
 let transition: Promise<void> | undefined;
 let connecting = false;
@@ -19,6 +19,7 @@ let polling: Connection | undefined;
 const attaching = new Map<number, Promise<void>>();
 const blankTabs = new Set<number>();
 const contexts = new Map<number, Map<string, string>>();
+const submissionWorld = "Ponderosa Final Submission";
 const detaching = new Map<number, Promise<void>>();
 class CaptureUnavailable extends Error {}
 class TargetMoved extends Error {}
@@ -119,6 +120,7 @@ async function assertDocument(current: Connection, access: Access, tabId: number
   const document = `${frame.id}:${frame.loaderId}`;
   if (access.document !== undefined && access.document !== document) throw new Error("The tab document changed.");
   access.document = document;
+  access.frameId = frame.id;
   const uniqueContextId = contexts.get(tabId)?.get(frame.id);
   if (!uniqueContextId || (access.uniqueContextId && access.uniqueContextId !== uniqueContextId)) {
     throw new Error("The tab execution context changed.");
@@ -133,7 +135,7 @@ const cdp = async (current: Connection, access: Access, method: string, params?:
   await attach(current, access, tabId);
   const loaderId = await assertDocument(current, access, tabId);
   check(current, access);
-  if (method === "Runtime.evaluate") params = { ...params, uniqueContextId: access.uniqueContextId };
+  if (method === "Runtime.evaluate") params = { uniqueContextId: access.uniqueContextId, ...params };
   if (method === "Page.reload") params = { ...params, loaderId };
   const result = await chrome.debugger.sendCommand({ tabId }, method, params);
   check(current, access);
@@ -266,6 +268,59 @@ async function evaluate(current: Connection, access: Access, action: string, arg
   if (result && typeof result === "object" && "blocked" in result && result.blocked === true) throw new AuthenticationRequired("Authentication requires manual control.");
   return result;
 }
+function prepareBoundSubmission(selector: string, expectedUrl: string) {
+  const sensitive = 'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete="current-password"],input[autocomplete="new-password"]';
+  const find = () => {
+    if (location.href !== expectedUrl || document.querySelector(sensitive)) return null;
+    const matches = document.querySelectorAll(selector);
+    return matches.length === 1 && matches[0] instanceof HTMLElement ? matches[0] : null;
+  };
+  const target = find();
+  if (!target) return null;
+  target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const bounds = target.getBoundingClientRect();
+  const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+  const hit = document.elementFromPoint(x, y);
+  const enabled = () => !target.closest(":disabled,[inert],[aria-disabled=true]");
+  if (!bounds.width || !bounds.height || !hit || !target.contains(hit) || !enabled()) return null;
+  return () => {
+    if (find() !== target || !enabled()) return false;
+    const current = target.getBoundingClientRect();
+    if (current.left !== bounds.left || current.top !== bounds.top ||
+        current.width !== bounds.width || current.height !== bounds.height ||
+        document.elementFromPoint(x, y) !== hit || !target.contains(hit)) return false;
+    HTMLElement.prototype.click.call(target);
+    return true;
+  };
+}
+async function clickBoundSubmission(current: Connection, access: Access, selector: unknown): Promise<true> {
+  if (typeof selector !== "string" || !selector || selector.length > 500 || access.tabId === undefined || !access.frameId || !access.expectedUrl) {
+    throw new Error("Choose one exact submission control.");
+  }
+  const { executionContextId } = await cdp(current, access, "Page.createIsolatedWorld", {
+    frameId: access.frameId, worldName: submissionWorld,
+  });
+  const uniqueContextId = contexts.get(access.tabId)?.get(`submission:${access.frameId}:${executionContextId}`);
+  if (!uniqueContextId) throw new Error("The isolated submission context is unavailable.");
+  const target = await cdp(current, access, "Runtime.evaluate", {
+    expression: `(${prepareBoundSubmission.toString()})(${JSON.stringify(selector)},${JSON.stringify(access.expectedUrl)})`,
+    uniqueContextId,
+  });
+  const objectId = (target.result as { objectId?: string } | undefined)?.objectId;
+  if (target.exceptionDetails || !objectId) throw new Error("The exact submission control is unavailable.");
+  try {
+    // The renderer checks and activates the retained element in one synchronous call.
+    const result = await cdp(current, access, "Runtime.callFunctionOn", {
+      objectId, functionDeclaration: "function(){return this();}", returnByValue: true,
+    });
+    if (result.exceptionDetails || (result.result as { value?: unknown } | undefined)?.value !== true) {
+      throw new Error("The exact submission control changed.");
+    }
+    return true;
+  } finally {
+    await cdp(current, access, "Runtime.releaseObject", { objectId }).catch(() => {});
+  }
+}
 async function guard(current: Connection, access: Access): Promise<void> {
   check(current, access);
   const result = await evaluate(current, access, "guard") as { blocked?: boolean } | undefined;
@@ -374,6 +429,9 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     const result = await cdp(current, access, "Page.navigate", { url: args.url });
     if (result.errorText) throw new Error("Chrome could not navigate.");
     return null;
+  }
+  if (command.action === "submissionClick" && access.expectedUrl !== undefined) {
+    return clickBoundSubmission(current, access, args.selector);
   }
   if (command.action === "click" || command.action === "submissionClick" || command.action === "pointer") {
     const submitting = command.action === "submissionClick";
@@ -513,7 +571,7 @@ async function connect(server: string, code: string): Promise<void> {
     await chrome.storage.local.set({ instanceId });
     const response = await fetch(`${origin}/api/local-browser/claim`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, protocolVersion: 5, instanceId, submissionClick: true, boundSubmissionClick: true, paused: true, url: "about:blank", title: "Chrome" }),
+      body: JSON.stringify({ code, protocolVersion: 5, instanceId, submissionClick: true, boundSubmissionClick: true, exactSubmissionTarget: true, paused: true, url: "about:blank", title: "Chrome" }),
       credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");
@@ -585,10 +643,14 @@ chrome.debugger.onEvent.addListener((target, method, params) => {
     for (const [frame, context] of frames ?? []) if (context === params?.executionContextUniqueId) frames?.delete(frame);
   }
   if (method !== "Runtime.executionContextCreated") return;
-  const context = params?.context as { uniqueId?: string; auxData?: { isDefault?: boolean; frameId?: string } } | undefined;
-  if (!context?.uniqueId || !context.auxData?.isDefault || !context.auxData.frameId) return;
+  const context = params?.context as { id?: number; name?: string; uniqueId?: string; auxData?: { isDefault?: boolean; frameId?: string } } | undefined;
+  if (!context?.uniqueId || !context.auxData?.frameId) return;
+  const frameId = context.auxData.frameId;
+  const key = context.auxData.isDefault ? frameId :
+    context.name === submissionWorld && Number.isInteger(context.id) ? `submission:${frameId}:${context.id}` : undefined;
+  if (!key) return;
   const frames = contexts.get(tabId) ?? new Map<string, string>();
-  frames.set(context.auxData.frameId, context.uniqueId);
+  frames.set(key, context.uniqueId);
   contexts.set(tabId, frames);
 });
 chrome.debugger.onDetach.addListener((target, reason) => {

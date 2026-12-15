@@ -19,6 +19,7 @@ const changes = [];
 const results = new Map();
 const releases = [];
 let claim;
+let submissions = 0;
 let pending;
 let poll;
 let holdResult = false;
@@ -31,6 +32,11 @@ try {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
     "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert], { stdio: "ignore" });
   server = createServer({ key: await readFile(key), cert: await readFile(cert) }, async (req, res) => {
+    if (req.method === "POST" && req.url === "/fixture-accept") {
+      submissions++;
+      res.writeHead(204).end();
+      return;
+    }
     if (!req.url.startsWith("/api/")) {
       res.setHeader("Content-Type", "text/html");
       res.end(req.url === "/login" ? '<input type="password">' :
@@ -125,7 +131,7 @@ try {
   await openWindow("chrome://settings");
   await openWindow(origin + "/login");
   assert.equal((await send({ action: "connect", server: origin, code })).sharing, false);
-  assert.deepEqual(claim, { code, protocolVersion: 5, instanceId: claim.instanceId, submissionClick: true, boundSubmissionClick: true, paused: true, url: "about:blank", title: "Chrome" });
+  assert.deepEqual(claim, { code, protocolVersion: 5, instanceId: claim.instanceId, submissionClick: true, boundSubmissionClick: true, exactSubmissionTarget: true, paused: true, url: "about:blank", title: "Chrome" });
   assert.equal(changes.length, 0);
   assert.equal((await send({ action: "share", enabled: true })).sharing, true);
   const firstId = String(first.id);
@@ -166,6 +172,70 @@ try {
   assert.match(await command("capture", target), /^iVBOR/);
   assert.equal(await command("submissionClick", { ...target, selector: "#target" }), true);
   assert.equal(await firstPage.locator("#target").getAttribute("data-clicked"), "2");
+  const final = { ...target, selector: "#final", expectedUrl: firstPage.url() };
+  await firstPage.evaluate(() => {
+    const fixture = document.createElement("div");
+    fixture.innerHTML = '<iframe name="confirmation" hidden></iframe>' +
+      '<form method="post" action="/fixture-accept" target="confirmation"><button id="final">Submit fixture</button></form>';
+    document.body.append(fixture);
+    fixture.addEventListener("click", event => {
+      fixture.dataset.clickTrust = String(event.isTrusted);
+      fixture.dataset.clicks = String(Number(fixture.dataset.clicks || 0) + 1);
+    });
+    fixture.id = "final-fixture";
+  });
+  function changeFixture(change) {
+    const control = document.querySelector("#final");
+    if (change === "moved") control.style.transform = "translateX(180px)";
+    if (change === "covered") {
+      const cover = document.createElement("button");
+      cover.id = "cover";
+      cover.type = "button";
+      const box = control.getBoundingClientRect();
+      Object.assign(cover.style, { position: "fixed", left: box.left + "px", top: box.top + "px",
+        width: box.width + "px", height: box.height + "px", zIndex: "1000" });
+      control.after(cover);
+    }
+    if (change === "replaced") control.replaceWith(control.cloneNode(true));
+    if (change === "disabled") control.disabled = true;
+  }
+  // Change the fixture after the worker has finished all asynchronous checks.
+  await worker.evaluate(() => {
+    const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+    chrome.debugger.sendCommand = async (tab, method, params) => {
+      if (globalThis.finalFixtureChange && method === "Runtime.callFunctionOn" &&
+          params.functionDeclaration === "function(){return this();}") {
+        const expression = globalThis.finalFixtureChange;
+        delete globalThis.finalFixtureChange;
+        const result = await send(tab, "Runtime.evaluate", { expression });
+        if (result.exceptionDetails) throw new Error("Fixture control change failed.");
+      }
+      return send(tab, method, params);
+    };
+  });
+  for (const change of ["moved", "covered", "replaced", "disabled"]) {
+    await worker.evaluate(expression => { globalThis.finalFixtureChange = expression; },
+      `(${changeFixture.toString()})(${JSON.stringify(change)})`);
+    const attempt = enqueue("submissionClick", final);
+    assert.equal((await until(() => results.get(attempt))).failed, true, change);
+    assert.equal(await worker.evaluate(() => typeof globalThis.finalFixtureChange), "undefined", change);
+    assert.equal(await firstPage.locator("#final-fixture").getAttribute("data-clicks"), null, change);
+    assert.equal(submissions, 0, change);
+    await until(() => changes.at(-1)?.shareAllWindows === false);
+    assert.equal((await send({ action: "share", enabled: true })).sharing, true);
+    await command("activatePage", target);
+    await firstPage.evaluate(() => {
+      document.querySelector("#cover")?.remove();
+      const control = document.querySelector("#final");
+      control.style.transform = "";
+      control.disabled = false;
+    });
+  }
+  assert.equal(await command("submissionClick", final), true);
+  await until(() => submissions === 1);
+  assert.equal(await firstPage.locator("#final-fixture").getAttribute("data-clicks"), "1");
+  assert.equal(await firstPage.locator("#final-fixture").getAttribute("data-click-trust"), "false");
+
   const secondPage = context.pages().find(page => page.url().startsWith(origin + "/second"));
   assert.equal(await secondPage.locator("#target").getAttribute("data-clicked"), null);
 
