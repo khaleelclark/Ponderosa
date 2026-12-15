@@ -81,6 +81,9 @@ export function parseComputerInput(value: unknown, width: number, height: number
       obj.path.every(item => typeof item === "string" && item.length > 0 && item.length <= 100)) {
     return { kind: "menu", path: obj.path };
   }
+  if (app === "desktop" && obj?.kind === "key" && typeof obj.key === "string" && /^(?:Shift\+)?(?:Enter|Return)$/u.test(obj.key)) {
+    return { kind: "key", key: obj.key };
+  }
   if (app !== "desktop" && obj?.kind === "key" && typeof obj.key === "string" && /^(?:(?:Control|Ctrl|Alt|Shift|Super|control|ctrl|alt|shift|super)\+){0,3}[A-Za-z0-9_]{1,24}$/u.test(obj.key)) {
     return { kind: "key", key: obj.key };
   }

@@ -7,7 +7,7 @@ import Security
 enum Refused: String, Error {
     case graphicalSession, screenRecording, accessibility, desktopLocked
     case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
-    case actionUncertain, imageFailed
+    case actionUncertain, imageFailed, foregroundRequired
 }
 
 func permissionFailure() -> Refused? {
@@ -57,6 +57,42 @@ func foregroundInputRefusal(idle: TimeInterval, frameAge: TimeInterval, held: Bo
     return idle < frameAge ? .staleFrame : nil
 }
 
+func returnEvents(_ key: String?) throws -> [CGEvent] {
+    guard let key, ["Enter", "Return", "Shift+Enter", "Shift+Return"].contains(key) else {
+        throw Refused.invalidInput
+    }
+    return try [true, false].map { down in
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Return), keyDown: down) else {
+            throw Refused.unsupportedAction
+        }
+        event.flags = key.hasPrefix("Shift+") ? .maskShift : []
+        return event
+    }
+}
+
+func textEvents(_ text: String) throws -> [CGEvent] {
+    // Keep editing separate from Return and Tab, which can submit or change focus.
+    guard !text.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+        throw Refused.invalidInput
+    }
+    return try text.flatMap { character -> [CGEvent] in
+        let units = Array(String(character).utf16)
+        return try [true, false].map { down in
+            // Use an unmapped keycode so a client that ignores Unicode does not type a different letter.
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0xFF, keyDown: down) else {
+                throw Refused.unsupportedAction
+            }
+            event.flags = []
+            if down {
+                units.withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                }
+            }
+            return event
+        }
+    }
+}
+
 func point(_ frame: CGRect, x: Int?, y: Int?, width: Int, height: Int) throws -> CGPoint {
     guard let x, let y, x >= 0, y >= 0, x < width, y < height else { throw Refused.invalidInput }
     return CGPoint(x: frame.minX + (CGFloat(x) + 0.5) * frame.width / CGFloat(width),
@@ -69,6 +105,7 @@ func backgroundSafeRole(_ role: String?, subrole: String?) -> Bool {
 
 struct Input: Decodable, Sendable {
     let kind: String
+    let key: String?
     let text: String?
     let path: [String]?
     let x: Int?
@@ -174,6 +211,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
     private var width = 0
     private var height = 0
     private var observedBounds: CGRect?
+    private var observedFocus: AXUIElement?
     private var observationStarted: TimeInterval = 0
     private var revision = 0
     private var closing = false
@@ -312,6 +350,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
               png.count <= 4 * 1024 * 1024 else { throw Refused.imageFailed }
         self.window = window
+        observedFocus = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
         observedBounds = before
         observationStarted = started
         return png
@@ -341,6 +380,43 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         let result = AXUIElementPerformAction(element, action as CFString)
         if result == .actionUnsupported || result == .notImplemented { throw Refused.unsupportedAction }
         guard result == .success else { throw Refused.actionUncertain }
+    }
+
+    private func postTargeted(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
+                              point: CGPoint? = nil, requireEditable: Bool = false,
+                              assertInputTarget: () throws -> Void) throws {
+        guard let pid = target?.processIdentifier, let application else { throw Refused.targetUnavailable }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw Refused.foregroundRequired
+        }
+        guard CGPreflightPostEventAccess() else { throw Refused.accessibility }
+        guard let focusedWindow: AXUIElement = attribute(application, kAXFocusedWindowAttribute),
+              CFEqual(focusedWindow, window) else { throw Refused.staleFrame }
+        if let point {
+            var hit: AXUIElement?
+            let system = AXUIElementCreateSystemWide()
+            _ = AXUIElementSetMessagingTimeout(system, 0.15)
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+                  let hit, owned(hit),
+                  CFEqual(hit, window) || (attribute(hit, kAXWindowAttribute) as AXUIElement?).map({
+                      CFEqual($0, window)
+                  }) == true else { throw Refused.staleFrame }
+        } else {
+            guard let focused: AXUIElement = attribute(application, kAXFocusedUIElementAttribute),
+                  let observedFocus, CFEqual(focused, observedFocus),
+                  owned(focused) else { throw Refused.staleFrame }
+            let role: String? = attribute(focused, kAXRoleAttribute)
+            let subrole: String? = attribute(focused, kAXSubroleAttribute)
+            guard backgroundSafeRole(role, subrole: subrole) else { throw Refused.secureInput }
+            guard !requireEditable || role == kAXTextAreaRole || role == kAXTextFieldRole else {
+                throw Refused.unsupportedAction
+            }
+        }
+        try assertInputTarget()
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              bounds(window) == observed else { throw Refused.staleFrame }
+        // PID-scoped events cannot turn into global clicks or shortcuts if the active app changes.
+        for event in events { event.postToPid(pid) }
     }
 
     private func apply(_ request: Request, window: AXUIElement) throws {
@@ -373,36 +449,56 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 return AXUIElementCopyActionNames(element, &names) == .success &&
                     (names as? [String])?.contains(kAXPressAction) == true
             }
-            guard let control else { throw Refused.unsupportedAction }
-            try assertInputTarget()
-            guard bounds(window) == observed else { throw Refused.staleFrame }
-            try perform(control, action: kAXPressAction)
+            if let control {
+                try assertInputTarget()
+                guard bounds(window) == observed else { throw Refused.staleFrame }
+                try perform(control, action: kAXPressAction)
+            } else {
+                let events = try [CGEventType.leftMouseDown, .leftMouseUp].map { type in
+                    guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                              mouseCursorPosition: location, mouseButton: .left) else {
+                        throw Refused.unsupportedAction
+                    }
+                    event.setIntegerValueField(.mouseEventClickState, value: 1)
+                    return event
+                }
+                try postTargeted(events, window: window, bounds: observed, point: location,
+                                 assertInputTarget: assertInputTarget)
+            }
         case "type":
             guard let text = input.text, !text.isEmpty, text.utf8.count <= 1024 else { throw Refused.invalidInput }
-            let editable = { (element: AXUIElement) in
+            let editable = { (element: AXUIElement, requireWritable: Bool) in
                 let role: String? = attribute(element, kAXRoleAttribute)
                 let subrole: String? = attribute(element, kAXSubroleAttribute)
                 return (role == kAXTextAreaRole || role == kAXTextFieldRole) &&
-                    backgroundSafeRole(role, subrole: subrole) && self.writable(element, kAXSelectedTextAttribute)
+                    backgroundSafeRole(role, subrole: subrole) &&
+                    (!requireWritable || self.writable(element, kAXSelectedTextAttribute))
             }
             let focused: AXUIElement? = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
             let editableTarget: AXUIElement?
-            if let focused, owned(focused), editable(focused),
+            if let focused, owned(focused), editable(focused, false),
                let owningWindow: AXUIElement = attribute(focused, kAXWindowAttribute), CFEqual(owningWindow, window) {
-                editableTarget = focused
+                editableTarget = editable(focused, true) ? focused : nil
             } else {
                 var candidates: [AXUIElement] = []
                 _ = descendants(window) { element in
-                    if editable(element) { candidates.append(element) }
+                    if editable(element, true) { candidates.append(element) }
                     return candidates.count > 1
                 }
                 editableTarget = candidates.count == 1 ? candidates.first : nil
             }
-            guard let editableTarget else { throw Refused.unsupportedAction }
-            try assertInputTarget()
-            guard bounds(window) == observed else { throw Refused.staleFrame }
-            guard AXUIElementSetAttributeValue(editableTarget, kAXSelectedTextAttribute as CFString, text as CFString) == .success
-            else { throw Refused.actionUncertain }
+            if let editableTarget {
+                try assertInputTarget()
+                guard bounds(window) == observed else { throw Refused.staleFrame }
+                guard AXUIElementSetAttributeValue(editableTarget, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+                else { throw Refused.actionUncertain }
+            } else {
+                try postTargeted(textEvents(text), window: window, bounds: observed, requireEditable: true,
+                                 assertInputTarget: assertInputTarget)
+            }
+        case "key":
+            try postTargeted(returnEvents(input.key), window: window, bounds: observed,
+                             assertInputTarget: assertInputTarget)
         case "menu":
             guard let path = input.path, (2...4).contains(path.count), let application,
                   var element: AXUIElement = attribute(application, kAXMenuBarAttribute) else { throw Refused.invalidInput }
@@ -487,6 +583,17 @@ struct DesktopHelper {
             do {
                 _ = try point(frame, x: 100, y: 0, width: 100, height: 50)
                 preconditionFailure("out-of-window click was accepted")
+            } catch Refused.invalidInput {}
+            let enter = try returnEvents("Enter")
+            precondition(enter.map(\.type) == [.keyDown, .keyUp] && enter[0].flags.isEmpty)
+            let lineBreak = try returnEvents("Shift+Return")
+            precondition(lineBreak.allSatisfy { $0.flags == .maskShift })
+            let emoji = try textEvents("😀")
+            precondition(emoji.map(\.type) == [.keyDown, .keyUp])
+            precondition(NSEvent(cgEvent: emoji[0])?.characters == "😀")
+            do {
+                _ = try textEvents("text\n")
+                preconditionFailure("text action accepted an implicit Return")
             } catch Refused.invalidInput {}
             let pipe = Pipe()
             let data = Data("{\"id\":1,\"op\":\"frame\"}\n".utf8)

@@ -257,7 +257,11 @@ function DesktopView({ session, stopping, onStop, onClose }: {
               onKeyDown={event => {
                 if (!interactive || event.key === "Tab" || event.key === "Escape") return;
                 const input = desktopInput(event);
-                if (input && (session.app !== "desktop" || input.kind === "type")) { event.preventDefault(); send(input); }
+                if (input && (session.app !== "desktop" || input.kind === "type" ||
+                    (input.kind === "key" && /^(?:Shift\+)?Enter$/u.test(input.key)))) {
+                  event.preventDefault();
+                  send(input);
+                }
               }} />
             {cursor && ready ? <Box aria-label="Desktop cursor" sx={{
               position: "absolute", pointerEvents: "none", top: `${cursor.y / height * 100}%`, left: `${cursor.x / width * 100}%`,
@@ -274,7 +278,9 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     </DialogContent>
     <DialogActions>
       <Box onKeyDown={event => { if (event.key === "Escape" && event.target instanceof HTMLTextAreaElement) event.stopPropagation(); }}>
-      <BrowserKeyboard label="Desktop keyboard" disabled={!interactive} onKey={key => { if (session.app !== "desktop") send({ kind: "key", key: desktopKeys[key] ?? key }); }}
+      <BrowserKeyboard label="Desktop keyboard" disabled={!interactive} onKey={key => {
+          if (session.app !== "desktop" || key === "Enter") send({ kind: "key", key: desktopKeys[key] ?? key });
+        }}
         onText={value => {
           if (new TextEncoder().encode(value).length > 1024 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(value)) {
             setInputError("Enter at most 1,024 bytes of plain text at a time.");

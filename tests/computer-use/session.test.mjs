@@ -221,3 +221,12 @@ test("a second Mac target requires a new seat even for the same Run", async () =
   await assert.rejects(sessions.open(run, "desktop", undefined, "com.apple.TextEdit"), { code: "desktop_busy" });
   await sessions.shutdown();
 });
+
+test("Mac Desktop accepts Return and Shift+Return without enabling global shortcuts", () => {
+  for (const key of ["Return", "Enter", "Shift+Return", "Shift+Enter"]) {
+    assert.deepEqual(parseComputerInput({ kind: "key", key }, 100, 60, "desktop"), { kind: "key", key });
+  }
+  for (const key of ["Tab", "Super+Return", "Control+A", "Return\n"]) {
+    assert.throws(() => parseComputerInput({ kind: "key", key }, 100, 60, "desktop"), { code: "invalid_input" });
+  }
+});

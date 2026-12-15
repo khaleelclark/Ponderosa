@@ -89,6 +89,8 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(403, "mac_desktop_accessibility", "Grant Accessibility in Computer Use settings.");
     case "targetUnavailable":
       return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
+    case "foregroundRequired":
+      return new ComputerUseInputRefusal(409, "mac_app_foreground_required", "Bring the target Mac app to the foreground and inspect a fresh frame before retrying.");
     case "unsupportedAction":
       return new ComputerUseInputRefusal(400, "mac_app_action_unsupported", "This control does not support background interaction. Inspect the app and choose another supported action.");
     case "graphicalSession":
