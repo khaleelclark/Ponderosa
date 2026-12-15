@@ -51,6 +51,11 @@ export async function decisionPanelDraftAndDismissalMountedRegression():Promise<
   assert(!f.host.textContent?.includes('Full canonical question question-b'),'Foreign Chat never intrudes');assert(!document.querySelector('[role=dialog]'),'No response modal opens');
   button(panel,'Answer');await until(()=>Boolean(panel.querySelector<HTMLTextAreaElement>('textarea')&&!panel.querySelector<HTMLTextAreaElement>('textarea')!.disabled),'Existing durable answer draft loads');
   const input=panel.querySelector<HTMLTextAreaElement>('textarea')!;assert(document.activeElement===input,'Answer focuses the visible real editor after the draft loads');
+  const press = (element: HTMLElement, init: KeyboardEventInit = {}) =>
+    element.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true, ...init}));
+  assert(!press(input) && f.calls.respond.length===0,'Empty answer consumes Enter without sending');
+  assert(press(input,{shiftKey:true}) && document.activeElement===input,'Shift+Enter retains native multiline editing and focus');
+  assert(press(input,{isComposing:true}) && f.calls.respond.length===0,'IME Enter retains its native action');
   edit(input,'Retained multiline answer λ😀\nsecond line');await until(()=>[...f.drafts.values()].some(value=>value.text.includes('Retained multiline')),'Same existing draft authority saves typed text');
   f.holdUpload();chooseFile(panel,new File(['Exact answer bytes'],'retained-answer.txt',{type:'text/plain'}));await until(()=>f.calls.upload.length===1,'Existing uploader accepts one original File');
   const send=[...panel.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Send Response');assert(send?.disabled,'Submission waits for durable attachment identity');
@@ -61,7 +66,9 @@ export async function decisionPanelDraftAndDismissalMountedRegression():Promise<
   assert(f.calls.reads.length===1&&f.calls.upload.length===1,'Reopen neither reloads nor duplicates the answer upload');
   const idle=[...f.timers.values()];assert(idle.length===1,'One owner-scoped idle timer');idle[0]();await until(()=>!panel.open,'Approved idle interval collapses presentation');assert(f.calls.respond.length===0,'Elapsed time cannot answer, skip or approve');
   panel.querySelector('summary')!.click();await until(()=>panel.open,'Question remains reachable');await until(()=>{const b=[...panel.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Send Response');return Boolean(b&&!b.disabled);},'Durable uploaded answer can submit');
-  button(panel,'Send Response');await until(()=>f.calls.respond.length===1,'Existing response callback invoked once');assert(f.calls.respond[0][1].text==='Retained multiline answer λ😀\nsecond line','Exact text submitted');assert(f.calls.respond[0][1].attachmentIds[0]==='answer-asset','Exact durable file reference submitted');f.render();await settle();
+  const reopened=panel.querySelector<HTMLTextAreaElement>('textarea')!;
+  assert(!press(reopened) && !press(reopened),'Enter uses the response action and consumes a competing key press');
+  await until(()=>f.calls.respond.length===1,'Existing response callback invoked once');assert(f.calls.respond[0][1].text==='Retained multiline answer λ😀\nsecond line','Exact text submitted');assert(f.calls.respond[0][1].attachmentIds[0]==='answer-asset','Exact durable file reference submitted');f.render();await settle();
  }finally{await f.close();}
 }
 

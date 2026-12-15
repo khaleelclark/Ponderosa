@@ -586,7 +586,7 @@ export function useConversationMessagingController({
       }
       return title;
     };
-    if (prepared.newAgentRequested) {
+    if (prepared.newAgentRequested && submittedBroadcastText === undefined) {
       const titleKey = "new-agent:0";
       const title = await durableAgentTitle(titleKey);
       createdTitles.push(title);

@@ -946,7 +946,7 @@ export function Composer({
       )
     : normalizedDestinationDraft.text;
   const composedText = composerSubmissionText(visibleSubmissionText, pastedText);
-  const renderedDefaultDestination = newAgentSelected
+  const renderedDefaultDestination = newAgentSelected || hasBroadcastMention(visibleSubmissionText)
     ? undefined
     : destinationMode === "target-required"
       ? defaultDestination
@@ -2508,7 +2508,7 @@ export function Composer({
       safeVisibleText,
       pastedTextRef.current,
     );
-    const safeDefaultDestination = safeNewAgentSelected
+    const safeDefaultDestination = safeNewAgentSelected || hasBroadcastMention(safeVisibleText)
       ? undefined
       : destinationMode === "target-required"
         ? defaultDestination
