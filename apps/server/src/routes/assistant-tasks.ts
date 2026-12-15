@@ -435,6 +435,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (operation === 'watch') {
         const watch = validatedObject(body.watch, 'Watch');
         const target = validatedObject(watch.target, 'Watch target');
+        if (target.kind === 'gmail_arrival') {
+          throw failure('On-arrival Gmail watches require an authorized Gmail push subscription and mailbox history source. Ask the operator before choosing a scheduled watch.', 409);
+        }
         if (target.kind === 'external' && target.recurrence !== undefined) {
           const recurrence = validatedObject(target.recurrence, 'Watch recurrence');
           exactObjectFields(recurrence,['expression','timezone'],'Watch recurrence');
