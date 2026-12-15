@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_TOOLS,type CommunicationEvent} from '@ponderosa/core';
+import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_TOOLS,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
@@ -15,6 +15,7 @@ interface Context {
  recordCommunication(event:CommunicationEvent):CommunicationEvent;
  reconcile(filter:{projectId:string;communicationEventId:string}):Promise<unknown>;
  notify():void;providerEnabled(id:string):boolean;
+ agentHealth(scope:AgentHealthProjectionDto['scope'],agents:AgentDto[]):AgentHealthProjectionDto;
 }
 const failure=(message:string,statusCode=403)=>Object.assign(new Error(message),{statusCode});
 const hash=(value:unknown)=>createHash('sha256').update(stableJson(value)).digest('hex');
@@ -86,6 +87,51 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
      return {...row,agents:agents.slice(0,50).map(a=>({id:a.id,title:a.title,state:a.state})),hasMoreAgents:agents.length>50,...(agents.length>50?{afterAgentId:agents[49]!.id}:{})};
     });
     return {items,hasMore:rows.length>50,...(rows.length>50?{afterId:rows[49]!.id}:{})};
+   }
+   if(operation==='chat_status'){
+    exactObjectFields(body,['operation','chatId','title'],'Chat status');
+    if ((body.chatId===undefined)===(body.title===undefined)) throw failure('Choose one exact Chat ID or title',400);
+    const choices=(body.chatId!==undefined
+      ? [store.getConversation(required(body,'chatId'))].flatMap(chat=>chat?[chat]:[])
+      : (store.sqlite.prepare('SELECT id FROM conversations WHERE title=? COLLATE NOCASE ORDER BY id LIMIT 51')
+        .all(required(body,'title',240)) as Array<{id:string}>).flatMap(row=>{
+          const chat=store.getConversation(row.id);return chat?[chat]:[];
+        }));
+    const visible=choices.filter(chat=>chatAllowed(chat.id,CAPABILITY_IDS.workspaceRead));
+    const locator=(chat:typeof visible[number])=>{
+      const target='/projects/'+encodeURIComponent(chat.projectId)+'?chat='+encodeURIComponent(chat.id);
+      const href=chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id}):target;
+      return {id:chat.id,title:chat.title,projectId:chat.projectId,href};
+    };
+    if(visible.length!==1 || choices.length===51){
+      if(!visible.length) throw failure('Chat is unavailable or restricted');
+      return {needsSelection:true,choices:visible.slice(0,50).map(locator),partial:choices.length===51};
+    }
+    const chat=visible[0]!;
+    const chatAgents=store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id);
+    const authorized=chatAgents.filter(agent=>activeChatResourceOwner(store,'agent',agent.id)&&
+      !denied(policies.resolveForAgent(agent.id).restrictedCapabilityIds,CAPABILITY_IDS.workspaceRead));
+    const projected=authorized.slice(0,100);
+    const health=context.agentHealth({type:'conversation',id:chat.id},projected);
+    const ids=new Set(projected.map(agent=>agent.id));
+    const counts:Record<string,number>={};
+    for(const item of health.agents) counts[item.status]=(counts[item.status]??0)+1;
+    const decisions=context.workspace.listDecisions({projectId:chat.projectId,conversationId:chat.id,status:'pending'})
+      .filter(decision=>ids.has(decision.agentId));
+    return {chat:locator(chat),asOf:health.generatedAt,counts,
+      partial:chatAgents.length!==projected.length||decisions.length>50,
+      agents:health.agents.map(item=>({
+        id:item.agentId,title:projected.find(agent=>agent.id===item.agentId)?.title,
+        status:item.status,reason:item.reason,runId:item.schedulerRunId,latestOutcome:item.assignedWorkOutcome,
+        blocker:item.admissionBlocker,
+      })),
+      decisions:decisions.slice(0,50).map(decision=>{
+        const focus=`/projects/${encodeURIComponent(chat.projectId)}/agents/${encodeURIComponent(decision.agentId)}?`+
+          new URLSearchParams({view:'technical',focus:'decision:'+decision.id});
+        return {id:decision.id,agentId:decision.agentId,mode:decision.mode,question:decision.question,
+          options:decision.options,updatedAt:decision.updatedAt,
+          href:chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id,workspace:focus}):focus};
+      })};
    }
    if(operation==='check'){
     exactObjectFields(body,['operation','steeringInjectionId'],'Assistant check');

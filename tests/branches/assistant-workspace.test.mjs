@@ -19,6 +19,34 @@ async function run(f,store,agent,work){
 async function restrict(f,path,ids){const current=f.ok(await f.api('GET',path));return f.ok(await f.api('PUT',path,{revision:current.policy.revision,restrictedCapabilityIds:ids}));}
 const options={timeout:60000};
 
+test('Assistant Chat status uses native health and returns only scoped pending Decisions',options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Photo Culler fixture');
+  const worker=await f.createIdleAgent(chat,'Export worker');
+  const running=await f.createIdleAgent(chat,'Review worker');
+  const session=await f.hold(worker.id);
+  const decision=f.ok(await f.tool(session,'ponderosa_decision',{question:'Which export format?',mode:'choice',
+    options:[{id:'jpeg',label:'JPEG'},{id:'original',label:'Original'}]}));
+  await f.hold(running.id);
+  await run(f,store,app,async assistantRun=>{
+   const report=f.ok(await f.tool(assistantRun,'ponderosa_workspace_chat_status',{title:'Photo Culler fixture'}));
+   const health=f.ok(await f.api('GET',`/api/conversations/${chat.id}/agent-health`));
+   assert.equal(report.chat.id,chat.id);
+   assert.equal(report.partial,false);
+   assert.deepEqual(report.agents.map(item=>[item.id,item.status]).sort(),health.agents.map(item=>[item.agentId,item.status]).sort());
+   assert.equal(report.decisions.length,1);
+   assert.equal(report.decisions[0].question,'Which export format?');
+   assert.match(report.decisions[0].href,/decision/);
+   if(decision.decisionId) assert.equal(report.decisions[0].id,decision.decisionId);
+  });
+  await restrict(f,`/api/conversations/${chat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  await run(f,store,app,async assistantRun=>{
+   assert.equal((await f.tool(assistantRun,'ponderosa_workspace_chat_status',{chatId:chat.id})).status,403);
+  });
+ },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
 test('Assistant waits for provider setup and provisions once when the provider becomes usable',options,async t=>{
  let installed=false;
  await withFixture(t,async f=>{
