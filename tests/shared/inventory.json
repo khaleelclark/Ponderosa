@@ -49,6 +49,14 @@
       "origin": "Guarded form identity, durable attempt and sanitized evidence"
     },
     {
+      "path": "tests/context-recovery/prompt-injection-membership.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; isolated SQLite state",
+      "origin": "Retained prompt membership backfill, refusal proof parity, and scoped transition wakes"
+    },
+    {
       "path": "tests/context-recovery/settings-transition-scheduler.test.mjs",
       "feature": "context-recovery",
       "lane": "server",
