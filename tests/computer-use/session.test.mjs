@@ -320,3 +320,29 @@ for (const interrupt of ["Stop", "operator input"]) {
     await sessions.shutdown();
   });
 }
+
+test("native local focus resumes the same Run and grants a fresh observation", async () => {
+  const { sessions, owner, desktop, actions } = fixture();
+  const a = owner("native-handoff");
+  const reports = [];
+  a.report = phase => reports.push(phase);
+  const view = await sessions.open(a, "desktop");
+  const session = sessions.byAgent(a.run);
+  const first = await sessions.frame(session, false);
+  const probe = Promise.withResolvers();
+  desktop.localReady = async target => {
+    assert.equal(target, "control");
+    return probe.promise;
+  };
+  const waiting = sessions.waitForOperator(session, "control");
+  assert.equal((await sessions.frame(session, true)).view.id, view.id);
+  await assert.rejects(sessions.input(session, false, click, first.view.revision), { code: "fresh_screen_required" });
+  probe.resolve(true);
+  const next = await waiting;
+  assert.equal(next.view.id, view.id);
+  assert.notEqual(next.view.revision, first.view.revision);
+  await sessions.input(session, false, { kind: "focus" }, next.view.revision);
+  assert.deepEqual(actions, [{ kind: "focus" }]);
+  assert.deepEqual(reports, ["opened", "waiting", "operator", "resumed"]);
+  await sessions.shutdown();
+});

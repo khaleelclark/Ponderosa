@@ -269,3 +269,22 @@ test("Mac preview uses a distinct command and cannot grant or consume the native
   f.finish();
   await close;
 });
+
+test("local handoff reports readiness without granting input authority", async () => {
+  const f = fixture();
+  const { signal } = desktopOptions();
+  const desktop = await f.launch(desktopOptions());
+  const handoff = desktop.localReady("control", signal);
+  assert.equal(responds(f, "handoff", { ready: true }).target, "control");
+  assert.equal(await handoff, true);
+  await assert.rejects(desktop.input({ kind: "focus" }, signal), { code: "fresh_screen_required" });
+  await takeFrame(f, desktop);
+  const focus = desktop.input({ kind: "focus" }, signal);
+  assert.equal(responds(f, "input", { revision: 1 }).input.kind, "focus");
+  await focus;
+  await assert.rejects(desktop.input({ kind: "type", text: "after focus" }, signal), { code: "fresh_screen_required" });
+  const close = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await close;
+});

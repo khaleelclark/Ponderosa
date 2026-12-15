@@ -8,7 +8,7 @@ enum Refused: String, Error {
     case graphicalSession, screenRecording, accessibility, desktopLocked
     case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
     case actionUncertain, imageFailed, foregroundRequired
-    case focusUnavailable, focusChanged, geometryChanged, targetAmbiguous, targetNotCapturable
+    case focusUnavailable, focusChanged, geometryChanged, targetAmbiguous, targetNotCapturable, activationFailed
 }
 
 func permissionFailure() -> Refused? {
@@ -116,6 +116,7 @@ struct Input: Decodable, Sendable {
 struct Request: Decodable, Sendable {
     let id: Int
     let op: String
+    let target: String?
     let revision: Int?
     let input: Input?
 }
@@ -124,6 +125,7 @@ struct Reply: Encodable, Sendable {
     var id: Int? = nil
     var event: String? = nil
     var ok: Bool? = nil
+    var ready: Bool? = nil
     var code: String? = nil
     var revision: Int? = nil
     var width: Int? = nil
@@ -206,6 +208,9 @@ func privateChannel(_ descriptor: Int32) -> Bool {
 final class BackgroundApp: NSObject, NSApplicationDelegate {
     private let output = Output()
     private let bundleID: String
+    private let foreground: Bool
+    private let waitForWindow: Bool
+    private let initialURL: URL?
     private var target: NSRunningApplication?
     private var application: AXUIElement?
     private var window: AXUIElement?
@@ -218,7 +223,12 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
     private var revision = 0
     private var closing = false
 
-    init(bundleID: String) { self.bundleID = bundleID }
+    init(bundleID: String, foreground: Bool, waitForWindow: Bool, initialURL: URL?) {
+        self.bundleID = bundleID
+        self.foreground = foreground
+        self.waitForWindow = waitForWindow
+        self.initialURL = initialURL
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { @MainActor [self] in
@@ -254,19 +264,27 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         let candidates = NSWorkspace.shared.runningApplications.filter {
             $0.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame && !$0.isTerminated
         }
-        guard candidates.count <= 1 else { throw Refused.targetUnavailable }
+        guard candidates.count <= 1 else { throw Refused.targetAmbiguous }
         let app: NSRunningApplication
-        if let running = candidates.first {
+        if let running = candidates.first, initialURL == nil {
             app = running
         } else {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+            guard let url = candidates.first?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
                   Bundle(url: url)?.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame else {
                 throw Refused.targetUnavailable
             }
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
+            config.activates = foreground
             config.addsToRecentItems = false
-            app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+            if foreground { try assertLocalIdle() }
+            if let initialURL {
+                app = try await NSWorkspace.shared.open([initialURL], withApplicationAt: url, configuration: config)
+                if let running = candidates.first, app.processIdentifier != running.processIdentifier {
+                    throw Refused.actionUncertain
+                }
+            } else {
+                app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+            }
         }
         guard app.activationPolicy == .regular,
               app.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame else { throw Refused.targetUnavailable }
@@ -274,12 +292,23 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard AXUIElementSetMessagingTimeout(ax, 0.15) == .success else { throw Refused.targetUnavailable }
         target = app
         application = ax
-        let deadline = ContinuousClock.now + .seconds(5)
+        var intended: AXUIElement?
+        if foreground && NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            intended = try initialWindow(ax)
+            try assertLocalIdle()
+            _ = app.activate(options: [])
+            if let intended { _ = AXUIElementPerformAction(intended, kAXRaiseAction as CFString) }
+        }
+        let deadline = ContinuousClock.now + .seconds(waitForWindow ? 10 : 5)
         var attemptedRestore = false
         var foundWindow = false
         repeat {
             try assertTarget()
-            if let (window, captureWindow, frame) = try await selectedWindow() {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+            if (!foreground && !waitForWindow) || front,
+               let (window, captureWindow, frame) = try await selectedWindow(),
+               intended.map({ CFEqual($0, window) }) ?? true,
+               (!foreground && !waitForWindow) || hasFocus(window) {
                 let scale = min(1, 1600 / max(frame.width, frame.height), sqrt(900_000 / (frame.width * frame.height)))
                 width = max(1, Int(frame.width * scale))
                 height = max(1, Int(frame.height * scale))
@@ -303,8 +332,71 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             }
             try await Task.sleep(for: .milliseconds(150))
         } while ContinuousClock.now < deadline
+        if initialURL != nil { throw Refused.actionUncertain }
+        if foreground && NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            throw Refused.activationFailed
+        }
         if foundWindow { throw Refused.targetNotCapturable }
         throw Refused.targetUnavailable
+    }
+
+    private func initialWindow(_ app: AXUIElement) throws -> AXUIElement? {
+        if let window = currentWindow() { return window }
+        let windows: [AXUIElement] = attribute(app, kAXWindowsAttribute) ?? []
+        let matches = windows.filter(owned)
+        guard matches.count <= 1 else { throw Refused.targetAmbiguous }
+        return matches.first
+    }
+
+    private func assertLocalIdle() throws {
+        guard !IsSecureEventInputEnabled() else { throw Refused.secureInput }
+        let state = CGEventSourceStateID.hidSystemState
+        let held = [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(state, button: $0) } ||
+            !CGEventSource.flagsState(state).intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
+        guard let any = CGEventType(rawValue: UInt32.max),
+              foregroundInputRefusal(idle: CGEventSource.secondsSinceLastEventType(state, eventType: any),
+                                     frameAge: 0, held: held) == nil else { throw Refused.humanActive }
+    }
+
+    private func hasFocus(_ window: AXUIElement) -> Bool {
+        guard let application, let target,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
+              let focused: AXUIElement = attribute(application, kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(focused, window)
+    }
+
+    private func focus(_ request: Request, window: AXUIElement) async throws {
+        guard request.revision == revision, let observed = observedBounds,
+              let current = currentWindow(), CFEqual(window, current),
+              bounds(window) == observed, let target else { throw Refused.staleFrame }
+        observedBounds = nil
+        if !hasFocus(window) {
+            try assertLocalIdle()
+            try assertTarget()
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
+                _ = target.activate(options: [])
+            }
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !hasFocus(window) {
+                try assertTarget()
+                guard ContinuousClock.now < deadline else { throw Refused.activationFailed }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        guard try await selectedWindow() != nil else { throw Refused.targetNotCapturable }
+        revision += 1
+    }
+
+    private func localReady(_ state: String?) throws -> Bool {
+        guard let window, currentWindow() != nil else { throw Refused.targetUnavailable }
+        guard hasFocus(window) else { return false }
+        if state == "window" { return true }
+        guard state == "control" else { throw Refused.invalidInput }
+        guard let element = focusedControl() else { return false }
+        let role: String? = attribute(element, kAXRoleAttribute)
+        let subrole: String? = attribute(element, kAXSubroleAttribute)
+        return (role == kAXTextAreaRole || role == kAXTextFieldRole) && backgroundSafeRole(role, subrole: subrole)
     }
 
     private func assertTarget() throws {
@@ -405,6 +497,18 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         return current.flatMap { owned($0) ? $0 : nil }
     }
 
+    private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
+        var node = element
+        for _ in 0..<24 {
+            guard owned(node) else { return false }
+            if CFEqual(node, window) { return true }
+            if let owner: AXUIElement = attribute(node, kAXWindowAttribute) { return CFEqual(owner, window) }
+            guard let parent: AXUIElement = attribute(node, kAXParentAttribute), !CFEqual(parent, node) else { return false }
+            node = parent
+        }
+        return false
+    }
+
     private func postTargeted(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
                               point: CGPoint? = nil, requireEditable: Bool = false,
                               assertInputTarget: () throws -> Void) throws {
@@ -421,9 +525,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             _ = AXUIElementSetMessagingTimeout(system, 0.15)
             guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
                   let hit, owned(hit),
-                  CFEqual(hit, window) || (attribute(hit, kAXWindowAttribute) as AXUIElement?).map({
-                      CFEqual($0, window)
-                  }) == true else { throw Refused.staleFrame }
+                  belongsToWindow(hit, window) else { throw Refused.staleFrame }
         } else {
             guard let focused = focusedControl(), let observedFocus else { throw Refused.focusUnavailable }
             guard CFEqual(focused, observedFocus) else { throw Refused.focusChanged }
@@ -553,9 +655,12 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             case "frame", "preview":
                 let png = try await frame(passive: request.op == "preview")
                 output.send(Reply(id: request.id, ok: true, revision: revision, png: png))
+            case "handoff":
+                output.send(Reply(id: request.id, ok: true, ready: try localReady(request.target)))
             case "input":
                 guard let window else { throw Refused.targetUnavailable }
-                try apply(request, window: window)
+                if request.input?.kind == "focus" { try await focus(request, window: window) }
+                else { try apply(request, window: window) }
                 output.send(Reply(id: request.id, ok: true, revision: revision))
             default:
                 throw Refused.invalidInput
@@ -639,13 +744,20 @@ struct DesktopHelper {
             }
         default:
             let args = Array(CommandLine.arguments.dropFirst())
-            guard args.count == 2, args[0] == "--serve", args[1].utf8.count <= 160,
+            guard (3...4).contains(args.count), args[0] == "--serve", args[1].utf8.count <= 160,
+                  ["foreground", "background", "wait"].contains(args[2]),
                   privateChannel(STDIN_FILENO), privateChannel(STDOUT_FILENO), getppid() > 1 else { exit(1) }
             if let failure = permissionFailure() {
                 print("{\"event\":\"unavailable\",\"code\":\"\(failure.rawValue)\"}")
                 return
             }
-            let driver = BackgroundApp(bundleID: args[1])
+            let url = args.count == 4 ? URL(string: args[3]) : nil
+            if args.count == 4 {
+                guard args[1].lowercased() == "com.google.chrome", args[3].utf8.count <= 2048,
+                      let url, ["https", "http"].contains(url.scheme ?? ""), url.host != nil else { exit(1) }
+            }
+            let driver = BackgroundApp(bundleID: args[1], foreground: args[2] == "foreground",
+                                       waitForWindow: args[2] == "wait", initialURL: url)
             let app = NSApplication.shared
             app.delegate = driver
             withExtendedLifetime(driver) { app.run() }

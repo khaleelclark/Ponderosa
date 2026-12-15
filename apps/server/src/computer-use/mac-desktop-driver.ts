@@ -9,7 +9,7 @@ import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, typ
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 type Packet = Record<string, unknown>;
-type Operation = "frame" | "preview" | "input" | "close";
+type Operation = "frame" | "preview" | "handoff" | "input" | "close";
 const maxDimension = 1920;
 const maxPixels = 950_000;
 const maxFrameBytes = 4 * 1024 * 1024;
@@ -93,6 +93,10 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(409, "mac_app_window_not_capturable", "Bring the target window into the current stage or Space, then inspect again.");
     case "targetUnavailable":
       return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
+    case "actionUncertain":
+      return new ComputerUseError(409, "input_uncertain", "The action may have taken effect. Inspect the target before retrying.");
+    case "activationFailed":
+      return new ComputerUseInputRefusal(409, "mac_app_activation_failed", "macOS could not bring the exact window forward. Select that window and wait for local window focus.");
     case "foregroundRequired":
       return new ComputerUseInputRefusal(409, "mac_app_foreground_required", "Bring the target Mac app to the foreground and inspect a fresh frame before retrying.");
     case "unsupportedAction":
@@ -372,6 +376,14 @@ export function createMacDesktopLauncher(
         if (!passive) observation = revision;
         return png;
       },
+      async localReady(target, signal) {
+        assertOperation(signal);
+        const reply = await bounded(send("handoff", { target }), times.response, signal);
+        assertOperation(signal);
+        if (!reply.ok) throw nativeError(reply.code);
+        if (typeof reply.ready !== "boolean") throw protocolError();
+        return reply.ready;
+      },
       async input(input, signal) {
         assertOperation(signal);
         if (observation !== revision) throw nativeError("staleFrame");
@@ -389,8 +401,8 @@ export function createMacDesktopLauncher(
   };
 }
 
-export function startMacDesktop(options: DesktopLaunch, bundleId: string): Promise<ComputerUseDesktop> {
+export function startMacDesktop(options: DesktopLaunch, bundleId: string, foreground = false, url?: string, waitForWindow = false): Promise<ComputerUseDesktop> {
   const helper = installedHelper();
   if (!helper) return Promise.reject(nativeError("missingHelper"));
-  return createMacDesktopLauncher(() => spawn(helper, ["--serve", bundleId], { stdio: ["pipe", "pipe", "ignore"] }))(options);
+  return createMacDesktopLauncher(() => spawn(helper, ["--serve", bundleId, foreground ? "foreground" : waitForWindow ? "wait" : "background", ...(url ? [url] : [])], { stdio: ["pipe", "pipe", "ignore"] }))(options);
 }

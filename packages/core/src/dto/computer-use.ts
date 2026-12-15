@@ -1,6 +1,7 @@
 export type ComputerUseApp = "editor" | "browser" | "desktop";
 
 export type ComputerUseInput =
+  | { kind: "focus" }
   | { kind: "click" | "move"; x: number; y: number }
   | { kind: "menu"; path: string[] }
   | { kind: "key"; key: string }

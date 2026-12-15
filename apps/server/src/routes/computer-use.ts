@@ -164,7 +164,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown; observe?: unknown } }>(
+  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown; observe?: unknown; foreground?: unknown; waitFor?: unknown } }>(
     "/api/agent-computer-use", { bodyLimit: 8 * 1024 }, async (request, reply) => {
       const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
       const capability = token ? context.capabilities.get(token) : undefined;
@@ -201,7 +201,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         return reply.type("image/png").header("x-ponderosa-computer-view", JSON.stringify(metadata)).send(png);
       };
       try {
-        const { operation, app: target, input, revision, url, bundleId, observe } = request.body ?? {};
+        const { operation, app: target, input, revision, url, bundleId, observe, foreground, waitFor } = request.body ?? {};
         const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>) => {
           if (observe !== true) return view;
           try {
@@ -230,7 +230,15 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
                 !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu.test(bundleId)) {
               return reply.code(400).send({ code: "mac_app_required", error: "Open Mac Desktop with the target app’s bundle ID." });
             }
-            launch = options => startMacDesktop(options, bundleId);
+            let browserUrl: string | undefined;
+            if (url !== undefined) {
+              if (bundleId.toLowerCase() !== "com.google.chrome" || typeof url !== "string") {
+                return reply.code(400).send({ code: "invalid_url", error: "Native URL open requires the Google Chrome target." });
+              }
+              try { browserUrl = validateBrowserUrl(url); }
+              catch { return reply.code(400).send({ code: "invalid_url", error: "Open Chrome with an HTTP or HTTPS URL." }); }
+            }
+            launch = options => startMacDesktop(options, bundleId, foreground === true, browserUrl, waitFor === "window");
           }
           if (target === "browser") {
             if (!computerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
@@ -257,7 +265,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         if (operation === "inspect" || operation === "wait_for_operator") {
           return sendObservation(await measure(request, {
             stage: operation, runId: run.runId, sessionId: session.id, revision: session.revision,
-          }, () => operation === "inspect" ? sessions.frame(session, false) : sessions.waitForOperator(session)));
+          }, () => operation === "inspect" ? sessions.frame(session, false) : sessions.waitForOperator(session, waitFor === "window" || waitFor === "control" ? waitFor : undefined)));
         }
         if (operation === "input") return await observeCompleted(await measure(request, {
           stage: "agent_input", runId: run.runId, sessionId: session.id,
