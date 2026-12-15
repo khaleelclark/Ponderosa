@@ -348,6 +348,10 @@ test("Assistant host actions use live named grants and preserve exact task recei
     await writeFile(config, JSON.stringify(grants), {mode: 0o600});
     const agentPath = '/api/branches/engine/agents/' + assistant.agentId;
     const listPath = '/api/branches/assistant/tasks';
+    const zonePath = '/api/branches/assistant/time-zone';
+    assert.equal(f.ok(await f.api('PUT',zonePath,{timeZone:'America/New_York',initialize:true})).timeZone,'America/New_York');
+    assert.equal(f.ok(await f.api('PUT',zonePath,{timeZone:'Europe/London',initialize:true})).timeZone,'America/New_York');
+    assert.equal((await f.api('PUT',zonePath,{timeZone:'+05:00'})).status,400);
     const run = async handler => {
       f.plans.set(assistant.agentId, [{run: handler}]);
       const requests = (await f.detail(assistant.agentId, '/api/branches/engine')).runs.map(run => run.id);
@@ -367,6 +371,9 @@ test("Assistant host actions use live named grants and preserve exact task recei
       const {task} = await call(session, {operation:'create',
         assignment:{communicationEventId, outcome:'Verify an additional sample', acceptanceCriteria:['Check exact file bytes']}});
       taskId = task.id;
+      assert.match(input.prompt,/"operatorTimeZone":"America\/New_York"/);
+      assert.match(await call(session,{operation:'watch',taskId,watch:{target:{kind:'gmail_arrival'},event:'poll',commitment:'notify'}},false),/authorized Gmail push subscription/);
+      assert.deepEqual((await call(session,{operation:'get',taskId})).task.watches,[]);
       assert.deepEqual((await host(session, {action:'grants'})).external, grants.external);
       assert.equal((await host(session, {action:'read', target:'samples', path:'sample.txt'})).text, 'verified sample');
       assert.match(await host(session, {action:'read', target:'samples', path:'../outside.txt'}, false), /relative/);
@@ -384,6 +391,7 @@ test("Assistant host actions use live named grants and preserve exact task recei
     });
     assert.equal(await readFile(join(root, 'verified.txt'), 'utf8'), 'verified sample');
     await f.reopen();
+    assert.equal(f.ok(await f.api('GET','/api/branches/assistant')).timeZone,'America/New_York');
     const [task] = f.ok(await f.api('GET', listPath, undefined, {'x-ponderosa-assistant':assistant.agentId})).tasks;
     const evidence = task.evidenceLinks.find(link => link.label.startsWith('File creation'));
     assert.equal(f.ok(await f.api('GET', evidence.href)).result.created, true);
