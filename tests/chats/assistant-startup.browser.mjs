@@ -159,21 +159,27 @@ try {
 
       if(baseline){
         const upgrade=await context.newPage();
-        let version=baseline;
+        const oldOrigin=sites.get('baseline').origin;
+        await upgrade.goto(oldOrigin+'/assistant',{waitUntil:'commit'});
+        await ready(upgrade);
+        // The old tab keeps its origin and Chat. Switch the served Assistant
+        // assets to the next release before revisiting or reloading it.
         await upgrade.route('**/assistant-assets/**',async route=>{
           const path=new URL(route.request().url()).pathname;
-          const file=await readFile(join(version,path));
-          return route.fulfill({body:file,contentType:path.endsWith('.json')?'application/json':'text/javascript'});
+          try {
+            const file=await readFile(join(candidate,path));
+            return await route.fulfill({body:file,contentType:path.endsWith('.json')?'application/json':'text/javascript'});
+          } catch (error) {
+            if(error.code!=='ENOENT')throw error;
+            return route.fulfill({status:404});
+          }
         });
-        await upgrade.goto(origin+'/assistant');
-        await ready(upgrade);
-        version=candidate;
         await home(upgrade).click();
         await composer(upgrade).waitFor({state:'detached'});
         await assistantLink(upgrade).click();
         await ready(upgrade);
         assert.equal(await composer(upgrade).count(),1,'older tab retains its initialized runtime across asset upgrade');
-        await upgrade.reload();
+        await upgrade.reload({waitUntil:'commit'});
         await ready(upgrade);
       }
       console.log(JSON.stringify({browser:browserName,retry:true,rapidNavigation:true,olderTabUpgrade:Boolean(baseline)}));
