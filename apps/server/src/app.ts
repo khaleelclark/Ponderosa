@@ -82,6 +82,7 @@ import { ProviderUsageCache } from "./provider-usage-cache.js";
 import { providerUnavailableNotificationBody } from "./provider-availability-detail.js";
 import { restrictedProviderExceptionLogDetail } from "./provider-exception-properties.js";
 import { ProviderProcessAuthority } from "./provider-process-authority.js";
+import { PocketVoice } from "./pocket-voice.js";
 import { registerAgentSurface } from "./routes/agent-surface.js";
 import { registerApplicationRoutes } from "./routes/application-routes.js";
 import { DraftService } from "./routes/drafts.js";
@@ -1319,6 +1320,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     providerProcessAuthority,
   });
 
+  const pocketVoice = new PocketVoice();
   const {
     notifyManagerOfChildFailure,
     projectBroadcastToAgentAudits,
@@ -1329,6 +1331,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     authoritativeCommunicationDocument,
     managedProjectArtifactAgreesWithRuntime,
   } = registerAgentSurface(app, {
+    pocketVoice,
     providerEnabled,
     opts,
     store,
@@ -1397,6 +1400,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
 
   const application=registerApplicationRoutes(app, {
+    pocketVoice,
     isAssistantChatAgent:(agentId, conversationId)=>{
       const assistant = outputApps.status().app;
       return assistant?.agentId === agentId && assistant.chatId === conversationId;

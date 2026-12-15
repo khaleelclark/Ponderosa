@@ -14,6 +14,7 @@ import type { VoiceExposurePorts } from "../voice-memory-exposure.js";
 import {activeChatResourceOwner} from "../branch-resource-owner.js";
 
 interface Context {
+  pocketVoice: import("../pocket-voice.js").PocketVoice;
   memoryPorts: VoiceExposurePorts;
   store: AgentStore; coordinationV3: CoordinationV3Store;
   activeRuns: ReadonlyMap<string, ActiveRun>;
@@ -133,7 +134,7 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
         memoryExposure:await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false}, { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId,sourceKind:reportSource?'request':'communication' }),
         ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
   };
-  registerPocketSpeechRoutes(app, c.store, status);
+  registerPocketSpeechRoutes(app, c.store, status, c.pocketVoice);
   for (const presentation of ["voice", "text"] as const) {
     app.get<{ Params: { id: string; messageId: string; agentId: string } }>(
       presentation === "voice" ? "/api/conversations/:id/voice-replies/:messageId/:agentId" : "/api/conversations/:id/reply-streams/:messageId/:agentId",

@@ -11,8 +11,8 @@ type CallSource = { kind: "call"; conversationId: string; messageId: string; age
 type SpeechSource = ({ kind: "preview" } | ReadSource | CallSource) & { playbackId?: string; sequence?: number };
 
 export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentStore,
-  callStatus: (request: FastifyRequest, conversationId: string, messageId: string, agentId: string) => Promise<VoiceReplyStatus | undefined>): void {
-  const voice = new PocketVoice();
+  callStatus: (request: FastifyRequest, conversationId: string, messageId: string, agentId: string) => Promise<VoiceReplyStatus | undefined>,
+  voice = new PocketVoice()): void {
   let streams = 0;
   type CallPlayback = { scope: string; next: number; expires: number; open: boolean; cursor: number; purpose?: CallSource["purpose"] };
   const calls = new Map<string, CallPlayback>();
@@ -22,10 +22,11 @@ export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentSto
     await voice.close();
   });
   app.get("/api/speech/pocket", async (_request, reply) => {
-    return reply.header("Cache-Control", "no-store").send({ available: voice.available });
+    const status = voice.status;
+    return reply.header("Cache-Control", "no-store").send({ available: status.state === "ready", status });
   });
   app.post("/api/speech/pocket/warm", async (_request, reply) => {
-    try { await voice.warm(); return reply.code(204).send(); }
+    try { await voice.verify(); await voice.warm(); return reply.code(204).send(); }
     catch { return reply.code(503).send({ error: "Pocket voice is unavailable." }); }
   });
 
@@ -137,6 +138,7 @@ export function registerPocketSpeechRoutes(app: FastifyInstance, store: AgentSto
     const first = phrases.next();
     try {
       if (first.done) { release(); return reply.code(416).send(); }
+      await voice.verify();
       const initial = await voice.synthesize(first.value, controller.signal);
       if (await visible() !== text || controller.signal.aborted) {
         release();

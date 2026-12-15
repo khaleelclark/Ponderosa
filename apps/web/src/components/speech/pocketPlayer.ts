@@ -21,7 +21,7 @@ export function warmPocket(): void {
 }
 
 export function usePocketVoice(preferences: SpeechPreferencesDto, available: boolean): boolean {
-  return preferences.voice === "pocket-bria" || (preferences.voice === undefined && available);
+  return available && preferences.voice !== "device";
 }
 
 export class PocketPlayer {

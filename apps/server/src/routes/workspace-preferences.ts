@@ -1,4 +1,4 @@
-import { pocketAssetsAvailable } from "../pocket-voice.js";
+import type { PocketVoice } from "../pocket-voice.js";
 import {requestProduct,resourceInProduct,mergeProductPreferencePatch} from '../product-scope.js';
 import type {
   MarkWorkspaceResourceUsedRequest,
@@ -29,6 +29,7 @@ import { runtimeSelectionError } from "../runtime-selection.js";
 import { registerOperatorProfileImageRoutes } from "./operator-profile-images.js";
 
 interface WorkspacePreferenceRoutesContext {
+  pocketVoice: PocketVoice;
   opts: CreateServerOptions;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -98,7 +99,11 @@ export function registerWorkspacePreferenceRoutes(
     return preferences;
   });
 
-  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...(pocketAssetsAvailable() ? { pocketVoiceAvailable: true } : {}) }));
+  const voiceCapability = () => {
+    const pocketVoiceStatus = context.pocketVoice.status;
+    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready" };
+  };
+  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...voiceCapability() }));
 
   app.get<{ Querystring: { limit?: string } }>(
     "/api/workspace/recent-resources",
@@ -303,6 +308,6 @@ export function registerWorkspacePreferenceRoutes(
       // Keep the accepted context: scheduler admission bridges changed prompt
       // guidance through the verified settings handoff before the next input.
     }
-    return { ...preferences, ...(pocketAssetsAvailable() ? { pocketVoiceAvailable: true } : {}) };
+    return { ...preferences, ...voiceCapability() };
   });
 }

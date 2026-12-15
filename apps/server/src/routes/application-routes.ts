@@ -151,6 +151,7 @@ type ApplicationRoutesContext =
     notifyScheduler(): void;
     runtimeElicitations: RuntimeElicitationBroker;
     setMaxConcurrentRuns: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["setMaxConcurrentRuns"];
+    pocketVoice: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["pocketVoice"];
   };
 
 export function registerApplicationRoutes(
@@ -737,6 +738,7 @@ registerAgentMessageRunRoute(app, {
 });
 
 registerWorkspacePreferenceRoutes(app, {
+  pocketVoice: context.pocketVoice,
   opts, store, coordinationV3, workspace, engines, activeRuns, scheduledSessionRollovers,
   organizationEnvelopeStates, engineModelCatalogCache, cachedModelOptions,
   applyOperatorModelOptions, publishWorkspaceSince,

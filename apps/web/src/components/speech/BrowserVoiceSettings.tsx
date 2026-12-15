@@ -17,6 +17,11 @@ export function BrowserVoiceSettings({ preferences, onPreferences }: {
   const available = Boolean(preferences.pocketVoiceAvailable);
   const speech = preferences.speech ?? DEFAULT_SPEECH_PREFERENCES;
   const pocket = usePocketVoice(speech, available);
+  const status = preferences.pocketVoiceStatus;
+  const voiceStatus = status?.state === "checking" ? "Checking Bria…"
+    : available ? "Bria is ready."
+    : status?.state === "unavailable" && status.reason === "worker_failed" ? "The Engine could not start Bria."
+    : "Bria isn’t installed on this Ponderosa Engine.";
   useEffect(() => () => releaseSpeechSurface(ownerId), [ownerId]);
   const saved = preferences.speech?.speed ?? DEFAULT_SPEECH_PREFERENCES.speed;
   const [speed, setSpeed] = useState(saved);
@@ -24,11 +29,11 @@ export function BrowserVoiceSettings({ preferences, onPreferences }: {
   return <Stack spacing={1} ref={surface}>
     <FormControl size="small" sx={{ maxWidth: 360 }}>
       <InputLabel id={`${ownerId}-voice`}>Voice</InputLabel>
-      <Select labelId={`${ownerId}-voice`} label="Voice" value={pocket ? "pocket-bria" : "device"} onChange={event => {
+      <Select labelId={`${ownerId}-voice`} label="Voice" value={speech.voice ?? (pocket ? "pocket-bria" : "device")} onChange={event => {
         stopSpeech(ownerId);
         onPreferences({ speech: { ...speech, voice: event.target.value as "pocket-bria" | "device" } });
       }}>
-        <MenuItem value="pocket-bria" disabled={!available && !pocket}>Pocket TTS · Bria</MenuItem>
+        <MenuItem value="pocket-bria" disabled={!available}>Pocket TTS · Bria</MenuItem>
         <MenuItem value="device">Device voice</MenuItem>
       </Select>
     </FormControl>
@@ -41,6 +46,9 @@ export function BrowserVoiceSettings({ preferences, onPreferences }: {
       } else startSpeech(ownerId, "Hello. This is your device voice for calls and messages.", speech, () => surface.current);
     }}>{current?.status === "gesture" ? "Play voice preview" :
       current?.status === "speaking" || current?.status === "loading" ? "Stop preview" : "Preview"}</Button></Box>
+    <Typography variant="body2" color="text.secondary">{voiceStatus}
+      {speech.voice === "pocket-bria" && !available && !speechSynthesisUnavailableReason() ? " Using Device voice." : ""}
+    </Typography>
     {current?.error && <Typography role="status" color="error">{current.error}</Typography>}
     <Box sx={{maxWidth:360,px:1}}>
       <Typography id="browser-speech-speed">Speaking speed</Typography>

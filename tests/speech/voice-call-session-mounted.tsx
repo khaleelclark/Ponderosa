@@ -4,7 +4,7 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {ThemeProvider} from '@mui/material/styles';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
-import {DEFAULT_SPEECH_PREFERENCES, type AgentEvent} from '@ponderosa/core';
+import {DEFAULT_SPEECH_PREFERENCES, type AgentEvent, type PocketVoiceStatus} from '@ponderosa/core';
 import {api} from '../../apps/web/src/api';
 import {queryKeys} from '../../apps/web/src/queryKeys';
 import {VoiceConversation} from '../../apps/web/src/components/speech/VoiceConversation';
@@ -572,6 +572,22 @@ export async function pocketReadAndPreviewMountedRegression(): Promise<void> {
     if (nativeClick) await nativeClick("Preview"); else preview.click();
     await until(() => posted.length === 2 ? true : undefined, "Voice Preview did not open Pocket speech");
     assert(posted[1]?.kind === "preview" && !("text" in posted[1]), "Preview must use the fixed server sentence");
+    const updates: unknown[] = [];
+    const renderStatus = (pocketVoiceStatus: PocketVoiceStatus) => root.render(
+      <ThemeProvider theme={createPonderosaTheme("light")}><QueryClientProvider client={client}>
+        <BrowserVoiceSettings preferences={{
+          ...preferences, pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready",
+        } as never} onPreferences={patch => updates.push(patch)}/>
+      </QueryClientProvider></ThemeProvider>);
+    renderStatus({ state: "unavailable", reason: "worker_failed" });
+    await until(() => host.textContent?.includes("The Engine could not start Bria.") ? true : undefined, "Worker failure was not shown");
+    assert(host.querySelector('[role="combobox"]')?.textContent?.includes("Bria"), "A worker failure replaced the saved voice choice");
+    renderStatus({ state: "checking" });
+    await until(() => host.textContent?.includes("Checking Bria…") ? true : undefined, "Voice probe was not shown");
+    renderStatus({ state: "ready" });
+    await until(() => host.textContent?.includes("Bria is ready.") ? true : undefined, "Available voice was not restored");
+    assert(updates.length === 0, "Engine capability changed the saved voice");
+
   } finally {
     root.unmount(); client.clear(); host.remove(); window.fetch = native;
     Object.assign(api, { getWorkspacePreferences: originalPreferences });

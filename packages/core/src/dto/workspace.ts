@@ -48,6 +48,10 @@ export interface BranchFolderDto {
   starred?:boolean;
 }
 
+export type PocketVoiceStatus =
+  | { state: "checking" | "ready" }
+  | { state: "unavailable"; reason: "missing_assets" | "worker_failed" };
+
 export interface WorkspacePreferencesDto {
   assistantTimeZone?: string;
   /** Operator opt-in for Computer Use on this Engine host. */
@@ -67,6 +71,7 @@ export interface WorkspacePreferencesDto {
   branchSort?:ProjectSort;
   /** Current Engine asset availability, projected independently of the account choice. */
   pocketVoiceAvailable?: boolean;
+  pocketVoiceStatus?: PocketVoiceStatus;
   /** Absent voice choice follows the current Engine default. */
   speech?: SpeechPreferencesDto;
   /** Output designations are local installation roles, never imported Agent authority. */
@@ -259,7 +264,7 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;

@@ -1,3 +1,4 @@
+import type { PocketVoiceStatus } from "@ponderosa/core";
 import { fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -18,12 +19,39 @@ export class PocketVoice {
   private waiting = 0;
   private tail: Promise<unknown> = Promise.resolve();
   private closed = false;
+  private verified = false;
+  private probe?: Promise<void>;
+  private retryAt = 0;
 
   constructor(private readonly assets = assetDirectory()) {}
 
   get available(): boolean {
     return !this.closed && pocketAssetsAvailable(this.assets);
   }
+  get status(): PocketVoiceStatus {
+    if (!this.available) return { state: "unavailable", reason: "missing_assets" };
+    if (this.verified) return { state: "ready" };
+    if (Date.now() < this.retryAt) return { state: "unavailable", reason: "worker_failed" };
+    void this.verify().catch(() => {});
+    return { state: "checking" };
+  }
+
+  async verify(): Promise<void> {
+    if (!this.available || Date.now() < this.retryAt) throw new PocketUnavailable();
+    if (this.verified) return;
+    this.probe ??= this.synthesize("Voice ready.", new AbortController().signal)
+      .then(audio => {
+        if (!audio.some(byte => byte !== 0)) throw new PocketUnavailable();
+        this.verified = true;
+      })
+      .catch(error => {
+        this.retryAt = Date.now() + 30_000;
+        throw error;
+      })
+      .finally(() => { this.probe = undefined; });
+    await this.probe;
+  }
+
   private retire(child = this.child): void {
     if (!child || child !== this.child) return;
     // Keep the slot until the OS reports exit.
@@ -92,7 +120,13 @@ export class PocketVoice {
       return audio;
     });
     this.tail = job.catch(() => {});
-    return job.finally(() => { this.waiting--; this.armIdle(); });
+    return job.catch((error: unknown) => {
+      if (!signal.aborted && error instanceof PocketUnavailable) {
+        this.verified = false;
+        this.retryAt = Date.now() + 30_000;
+      }
+      throw error;
+    }).finally(() => { this.waiting--; this.armIdle(); });
   }
   async close(): Promise<void> {
     this.closed = true;

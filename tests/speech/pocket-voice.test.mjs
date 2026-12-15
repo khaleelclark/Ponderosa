@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
+import { PocketVoice, PocketUnavailable } from "../../apps/server/dist/pocket-voice.js";
 import { registerPocketSpeechRoutes } from "../../apps/server/dist/routes/pocket-speech.js";
 import { speechPhrases, normalizeSpeechPreferences, validSpeechPreferences } from "../../packages/core/dist/index.js";
 
@@ -86,10 +87,11 @@ test("Pocket streams authorized sources only, preserves phrase order, and return
   const read = { kind: "message", conversationId: "chat", messageId: "reply" };
   const call = { kind: "call", conversationId: "chat", messageId: "question", agentId: "agent",
     runId: "run", purpose: "answer", playbackId: randomUUID(), sequence: 0, text: "Here is the first sentence." };
-  assert.deepEqual((await app.inject("/api/speech/pocket")).json(), { available: true });
+  assert.deepEqual((await app.inject("/api/speech/pocket")).json(), { available: false, status: { state: "checking" } });
   const start = performance.now();
   assert.equal((await app.inject({ method: "POST", url: "/api/speech/pocket/warm" })).statusCode, 204);
-  if (real) t.diagnostic(`Linux Pocket worker warmed in ${Math.round(performance.now() - start)} ms`);
+  if (real) t.diagnostic(`Linux Pocket worker verified synthesis in ${Math.round(performance.now() - start)} ms`);
+  assert.deepEqual((await app.inject("/api/speech/pocket")).json(), { available: true, status: { state: "ready" } });
   assert.equal((await play({ ...read, conversationId: "other" })).statusCode, 404);
   assert.equal((await play({ ...call, runId: "another" })).statusCode, 404);
   assert.equal((await play({ ...call, text: "Unpublished secret." })).statusCode, 404);
@@ -109,4 +111,19 @@ test("Pocket streams authorized sources only, preserves phrase order, and return
   visible = false;
   assert.equal((await play(read)).statusCode, 404);
   assert.ok(frames(await play({ kind: "preview", text: "client text is ignored" })).audio > 0);
+});
+
+test("Pocket reports absent assets separately from a broken native worker", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pocket-voice-broken-"));
+  const voice = new PocketVoice(root);
+  t.after(async () => {
+    await voice.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  assert.deepEqual(voice.status, { state: "unavailable", reason: "missing_assets" });
+  await mkdir(join(root, "model", "test_wavs"), { recursive: true });
+  await writeFile(join(root, "model", "test_wavs", "bria.wav"), "fixture");
+  assert.deepEqual(voice.status, { state: "checking" });
+  await assert.rejects(voice.verify(), PocketUnavailable);
+  assert.deepEqual(voice.status, { state: "unavailable", reason: "worker_failed" });
 });

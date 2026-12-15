@@ -38,6 +38,7 @@ export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter) {
   if (writer) workspacePreferenceWriters.set(queryClient, writer);
   return useQuery({
     queryKey: queryKeys.workspacePreferences.all,
+    refetchInterval: query => query.state.data?.pocketVoiceStatus?.state === "checking" ? 1_500 : false,
     queryFn: () => {
       const activeWriter = workspacePreferenceWriters.get(queryClient);
       return activeWriter
