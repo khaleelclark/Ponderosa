@@ -132,6 +132,7 @@ function ChatPaneComponent({
   runOutput = [],
   runs = [],
   activeExecutionId,
+  replyPreparationRunId,
   pausedRunId,
   projectRoot,
   onOpenFile,
@@ -165,6 +166,7 @@ function ChatPaneComponent({
   runOutput?: RunOutputDto[];
   runs?: AgentRunDto[];
   activeExecutionId?: string;
+  replyPreparationRunId?: string;
   pausedRunId?: string;
   projectRoot?: string;
   onOpenFile?(file: ResponseFileActivityDto): void;
@@ -182,6 +184,12 @@ function ChatPaneComponent({
   );
   const chatMessages = agentChat.messages;
   const replyRows=useTextReplyProjection(chatMessages,projectId??'',JSON.stringify([projectId,fileOwnerAgentId,scrollStorageKey]),{active:active!==false&&Boolean(projectId),agentId:fileOwnerAgentId});
+  const showReplyPreparation = assistantMessages && active && replyPreparationRunId &&
+    !pendingDecisions.length &&
+    !runs.some(run=>run.id===replyPreparationRunId && run.status!=="running") &&
+    !replyRows.some(row=>row.message.role==="assistant" && row.message.executionId===replyPreparationRunId) &&
+    !activity.some(item=>item.executionId===replyPreparationRunId &&
+      ["tool_call","tool_result","command"].includes(item.event.type));
   const visibleRunIds = useMemo(
     () => new Set(agentChat.runs.map(run => run.id)),
     [agentChat.runs],
@@ -341,6 +349,7 @@ function ChatPaneComponent({
     latestTimelineItem?.id ?? "none",
     latestActivity?.id ?? "none",
     latestRunOutputSeq,
+    showReplyPreparation ? "reply-preparing" : "",
   ].join(":");
 
   return (
@@ -580,6 +589,11 @@ function ChatPaneComponent({
           </Fragment>
         );
       }}))}/>
+      {showReplyPreparation && <Box component="div" role="status" aria-label="Preparing reply"
+        data-chat-scroll-row id={`reply-preparing:${replyPreparationRunId}`}
+        sx={{alignSelf:"flex-start",mx:2,my:1,px:1.25,py:0.25,borderRadius:2,bgcolor:"action.hover",color:"text.secondary"}}>
+        <span aria-hidden="true">•••</span>
+      </Box>}
     </ChatSurface>
   );
 }

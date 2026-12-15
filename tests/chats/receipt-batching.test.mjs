@@ -6,6 +6,38 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admission.js';
+import '../shared/web-typescript-loader.mjs';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
+
+test('a receipt invalidation burst leaves one exact batch in flight and cools down after failure', async t=>{
+ const {invalidateForBrowserPage}=await import('../../apps/web/src/queryVisibility.ts');
+ const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+ const key=['active-delivery-receipts','chat','message',''];
+ const began=Promise.withResolvers(), failure=Promise.withResolvers();
+ let reads=0, aborted=0;
+ const observer=new QueryObserver(client,{
+  queryKey:key,initialData:{items:[]},staleTime:Infinity,
+  async queryFn({signal}) {
+   reads++;
+   signal.addEventListener('abort',()=>aborted++,{once:true});
+   began.resolve();
+   await failure.promise;
+   throw Error('Controlled receipt failure');
+  },
+ });
+ const off=observer.subscribe(()=>{});
+ t.after(()=>{off();client.clear();});
+ invalidateForBrowserPage(client,['active-delivery-receipts'],true);
+ await began.promise;
+ for(let i=0;i<5;i++) invalidateForBrowserPage(client,['active-delivery-receipts','chat'],true);
+ assert.equal(reads,1);
+ assert.equal(aborted,0);
+ failure.resolve();
+ await client.refetchQueries({queryKey:key},{cancelRefetch:false});
+ assert.equal(client.getQueryState(key).status,'error');
+ for(let i=0;i<5;i++) invalidateForBrowserPage(client,['active-delivery-receipts'],true);
+ assert.equal(reads,1);
+});
 
 test('queue deletion proof survives restart and outbox pruning, preserving races and other recipients', t => {
  const dir=mkdtempSync(path.join(tmpdir(),'queue-delete-'));

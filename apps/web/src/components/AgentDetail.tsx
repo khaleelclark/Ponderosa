@@ -1075,6 +1075,11 @@ export function AgentDetail({
         olderTelemetryError={olderTelemetryError}
         hasOlderTelemetry={hasOlderTelemetry}
         activeExecutionId={runtimeActivity?.executionId}
+        replyPreparationRunId={assistantMessages && status === "running" && !pause && !stopping &&
+          !projectedHealth?.phase && workspaceConnection.status === "live" &&
+          projectedHealth?.latestRun?.runId === runtimeActivity?.executionId &&
+          (projectedHealth?.latestRun?.wakeCause === "direct_message" || projectedHealth?.latestRun?.wakeCause === "project_request")
+          ? runtimeActivity?.executionId : undefined}
         focusTelemetry={focusTelemetry}
         projectRoot={project?.hostPath}
         delegatedAgentCount={relationships.delegatedAgentCount}

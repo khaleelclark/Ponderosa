@@ -37,6 +37,27 @@ try {
         try {
           const page=await context.newPage();
           const errors=[];page.on('pageerror',error=>errors.push(error.message));
+          const failReceipts=process.env.PONDEROSA_TEST_RECEIPT_FAILURE==='1';
+          const receiptAttempts=new Map();
+          const concurrentReceipts=new Map();
+          let receiptOverlap=false,receiptFailures=0;
+          if(failReceipts) await page.route('**/message-delivery-receipts',async route=>{
+            const key=new URL(route.request().url()).pathname+route.request().postData();
+            const attempts=receiptAttempts.get(key)??[];
+            attempts.push(Date.now());
+            receiptAttempts.set(key,attempts);
+            concurrentReceipts.set(key,(concurrentReceipts.get(key)??0)+1);
+            receiptOverlap ||= concurrentReceipts.get(key)>1;
+            try {
+              if(attempts.length<=2) {
+                receiptFailures++;
+                await new Promise(resolve=>setTimeout(resolve,200));
+                await route.fulfill({status:503,json:{error:'Controlled receipt refresh failure'}});
+              } else await route.fulfill({response:await route.fetch()});
+            } finally {
+              concurrentReceipts.set(key,concurrentReceipts.get(key)-1);
+            }
+          });
           const browserSession={id:'fixture-browser',status:'ready',profileMode:'disposable',controlOwner:'agent',
             controlEpoch:1,agentId:assistant.agentId,runId:'fixture-browser-run',activePageId:'fixture-tab',
             pages:[{id:'fixture-tab',title:'Fixture tab',url:'https://fixture.invalid/',closable:true}],
@@ -144,7 +165,9 @@ try {
           await latest.click();
 
           const marker = `Intake fixture ${name} ${width}`;
+          const replyGate=Promise.withResolvers();
           f.plans.set(assistant.agentId,[{run:async session=>{
+            if(!loseEvents) await replyGate.promise;
             const response=await session.tool('ponderosa_message',{text:'Reply for '+marker+'.'});
             assert(response.success,response.text);
           }}]);
@@ -191,6 +214,18 @@ try {
             assert.equal(await region.getByText(marker,{exact:true}).count(),1);
           } finally { release(); }
           const receipt=await (await responsePromise).json();
+          if(!loseEvents) {
+            try {
+              const preparing=region.getByRole('status',{name:'Preparing reply',exact:true});
+              await preparing.waitFor({timeout:4000}).catch(async error=>{
+                const health=f.ok(await f.api('GET',`/api/branches/engine/conversations/${assistant.chatId}/agent-health`));
+                const detail=await f.detail(assistant.agentId,'/api/branches/engine');
+                console.error(JSON.stringify({health,run:detail.runs.at(0),status:await page.getByRole('status').allTextContents()}));
+                throw error;
+              });
+              assert.equal(await preparing.count(),1);
+            } finally { replyGate.resolve(); }
+          }
           await page.waitForFunction(()=>Boolean(window.__sendTimes?.reply),undefined,{timeout:8000}).catch(async error=>{
             console.error(JSON.stringify({receipt,detailReads,dropped:await page.evaluate(()=>window.__droppedEvents),times:await page.evaluate(()=>window.__sendTimes),
               newest:(await f.detail(assistant.agentId,'/api/branches/engine')).messages.slice(-4).map(message=>message.text),
@@ -202,6 +237,7 @@ try {
             assert(detailReads>0,'canonical detail was refetched');
           }
           assert.equal(await region.getByText('Reply for '+marker+'.',{exact:true}).count(),1);
+          await region.getByRole('status',{name:'Preparing reply',exact:true}).waitFor({state:'hidden'});
           const times=await page.evaluate(()=>window.__sendTimes);
           const sample=store.sqlite.prepare(`SELECT a.created_at committed,r.created_at leased,i.submitted_at submitted
             FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id
@@ -218,6 +254,13 @@ try {
           await page.reload();
           await region.getByText(marker,{exact:true}).waitFor();
           assert.equal(await region.getByText(marker,{exact:true}).count(),1);
+          if(failReceipts){
+            assert(receiptFailures>0,'the exact receipt endpoint returned controlled failures');
+            assert.equal(receiptOverlap,false,'one in-flight receipt per exact owner and batch');
+            for(const attempts of receiptAttempts.values()){
+              assert(attempts.every((at,index)=>index<3||at-attempts[index-3]>=1000),'bounded receipt refresh attempts');
+            }
+          }
           // WebKit can report same-origin fetches canceled by reload as access
           // control errors. The intact row after reload still proves the read.
           assert.deepEqual(errors.filter(error=>name!=='webkit'||!error.endsWith(' due to access control checks.')),[]);

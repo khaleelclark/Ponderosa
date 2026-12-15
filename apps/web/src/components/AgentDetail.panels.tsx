@@ -42,6 +42,7 @@ interface AgentDetailPanelsProps {
   olderTelemetryError?: string;
   hasOlderTelemetry: boolean;
   activeExecutionId?: string;
+  replyPreparationRunId?: string;
   focusTelemetry?: AgentTelemetryFocus;
   projectRoot?: string;
   delegatedAgentCount: number;
@@ -81,6 +82,7 @@ export function AgentDetailPanels({
   olderTelemetryError,
   hasOlderTelemetry,
   activeExecutionId,
+  replyPreparationRunId,
   focusTelemetry,
   projectRoot,
   delegatedAgentCount,
@@ -139,6 +141,7 @@ export function AgentDetailPanels({
           runs={detail.runs}
           pausedRunId={detail.coordinationV3?.pause?.runId}
           activeExecutionId={activeExecutionId}
+          replyPreparationRunId={replyPreparationRunId}
           projectRoot={projectRoot}
           onOpenFile={onOpenFile}
           focusId={
