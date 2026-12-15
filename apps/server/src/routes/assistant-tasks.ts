@@ -5,6 +5,7 @@ import { CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, type AssistantTask, type
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CommunicationEvent } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
 import type { ActiveRun, AgentMessageCapability } from '../app-contracts.js';
+import { createAssistantHostAccess } from '../assistant-host-access.js';
 import { exactObjectFields, validatedObject } from '../object-validation.js';
 import { artifactInProduct } from '../product-scope.js';
 import type { OutputAgentApps } from '../output-agent-apps.js';
@@ -28,6 +29,7 @@ const encode = encodeURIComponent;
 export function registerAssistantTaskRoutes(app: FastifyInstance, context: Context): void {
   const {store, tasks, coordination} = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
+  const host = createAssistantHostAccess(store);
   const humanSourceAttached = store.sqlite.prepare(`
     SELECT 1 FROM scheduler_run_activations a
     JOIN activation_sources s ON s.activation_id=a.activation_id
@@ -82,6 +84,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       const link = watchLink(target, task.agentId);
       if (link) links.set(link.href, link.label);
     }
+    for (const action of host.evidence(id)) {
+      links.set(path + '/' + encode(id) + '/host/' + encode(action.key),
+        (action.operation === 'ssh' ? 'SSH' : 'File creation') + ' · ' + action.target + ' · ' + action.state.replaceAll('_', ' '));
+    }
     return {id, revision, state, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
       evidenceLinks: [...links].map(([href, label]) => ({href, label}))};
   }
@@ -96,6 +102,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       tasks: tasks.list(current).map(summary),
       environment: {host: hostname(), workingDirectory: store.getAgent(current.agentId)?.workingCopy.rootPath},
     } satisfies AssistantTaskListDto;
+  });
+
+  app.get<{Params: {id: string; key: string}}>(path + '/:id/host/:key', async (request, reply) => {
+    const task = tasks.get(owner(), request.params.id);
+    const evidence = task && host.operatorEvidence(task.id, request.params.key);
+    if (!evidence) throw failure('Assistant host evidence unavailable.', 404);
+    return reply.header('cache-control', 'no-store').send(evidence);
   });
 
   app.patch<{Params: {id: string}}>(path + '/:id', {bodyLimit: 4096}, async (request, reply) => {
@@ -127,8 +140,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       const token = request.headers.authorization?.replace(/^Bearer\s+/i, '');
       const capability = token ? context.capabilities.get(token) : undefined;
       const run = capability && context.activeRuns.get(capability.agentId);
-      if (!capability || capability.inputVerificationPending ||
-          !context.ownsRun(capability, run) || run?.messageCapability !== token) {
+      if (!capability || !run || capability.inputVerificationPending ||
+          !context.ownsRun(capability, run) || run.messageCapability !== token) {
         throw failure('Invalid or expired Assistant Run capability.', 401);
       }
       const current = owner();
@@ -139,7 +152,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text']};
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], host: ['taskId', 'host']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
       if (steeringInjectionId !== undefined && typeof steeringInjectionId !== 'string') throw failure('Invalid steering reference.', 400);
@@ -164,6 +177,31 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       const task = tasks.get(current, taskId);
       if (!task) throw failure('Assistant task unavailable.', 404);
       if (operation === 'get') return {task};
+      if (operation === 'host') {
+        const action = validatedObject(body.host, 'Host action');
+        const restrictions = () => policies.resolveForAgent(capability.agentId, capability.runId).restrictedCapabilityIds;
+        const denied = restrictions();
+        const canWrite = !denied.includes(CAPABILITY_IDS.filesystemWrite);
+        const canSsh = canWrite && !denied.includes(CAPABILITY_IDS.scripts);
+        const activeTask = () => {
+          const latest = tasks.get(current, taskId);
+          return latest?.state === 'open' || latest?.state === 'waiting';
+        };
+        const needsActive = action.action !== 'receipt' && action.action !== 'grants';
+        return await host.run({taskId, agentId: current.agentId, runId: capability.runId,
+          signal: run.controller.signal, canWrite, canSsh, stillAuthorized: () => {
+            if (!context.ownsRun(capability, context.activeRuns.get(current.agentId)) ||
+                run.controller.signal.aborted || owner().agentId !== current.agentId || (needsActive && !activeTask())) return false;
+            const live = restrictions();
+            if (live.includes(CAPABILITY_IDS.workspaceRead) ||
+                (['ssh', 'create'].includes(String(action.action)) && live.includes(CAPABILITY_IDS.filesystemWrite)) ||
+                (action.action === 'ssh' && live.includes(CAPABILITY_IDS.scripts))) return false;
+            try {
+              coordination.requireCurrentPromptInjection(runAuthorization, steeringInjectionId ?? null);
+              return true;
+            } catch { return false; }
+          }}, action);
+      }
       if (operation === 'notify') {
         if (task.state === 'paused' || task.state === 'cancelled') throw failure('The task is held.', 409);
         const evidence = task.evidence.find(item => item.id === body.evidenceId);

@@ -152,10 +152,14 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact 0054 predecessor upgrades without discarding existing ownership, and accepts a new task",t=>{
   const f=fixture(t);
   const input=f.draft();
-  f.store.sqlite.exec(`DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
-    DELETE FROM _schema_version WHERE name='0055_assistant_tasks.sql'`);
+  f.store.sqlite.exec(`DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
+    DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql')`);
   f.reopen();
-  assert.equal(f.tasks.create(f.owner,input).communicationEventId,input.communicationEventId);
+  const task = f.tasks.create(f.owner,input);
+  assert.equal(task.communicationEventId,input.communicationEventId);
+  f.store.sqlite.exec(`DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name='0056_assistant_host_actions.sql'`);
+  f.reopen();
+  assert.deepEqual(f.tasks.get(f.owner,task.id),task);
 });
 
 test("A native Request failure wakes its owner and cannot satisfy another Agent's watch",t=>{
@@ -309,4 +313,75 @@ test("Scheduled sweep wakes an actionable revision once and leaves quiet and wai
   assert.equal(f.tasks.reconcile({includeDue:true}), 0, 'The same planned revision is not dispatched twice');
   f.tasks.update(f.owner, active.id, planned.revision, {nextAction:'Check the corrected sample'});
   assert.equal(f.tasks.reconcile({includeDue:true}), 1);
+});
+
+test("Assistant host actions use live named grants and preserve exact task receipts across restart", async t => {
+  const {withFixture} = await import('../shared/fixture.mjs');
+  const {mkdir, readFile, symlink, writeFile} = await import('node:fs/promises');
+  await withFixture(t, async f => {
+    const assistant = f.ok(await f.api('POST', '/api/branches/assistant', {initialize: true})).app;
+    const root = join(f.root, 'additional-files');
+    const config = join(f.root, 'host-grants.json');
+    await mkdir(root);
+    await writeFile(join(f.root, 'outside.txt'), 'outside grant');
+    await writeFile(join(root, 'sample.txt'), 'verified sample');
+    if (process.platform !== 'win32') await symlink(join(f.root, 'outside.txt'), join(root, 'link'));
+    const savedConfig = process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;
+    process.env.PONDEROSA_ASSISTANT_HOST_CONFIG = config;
+    t.after(() => {
+      if (savedConfig === undefined) delete process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;
+      else process.env.PONDEROSA_ASSISTANT_HOST_CONFIG = savedConfig;
+    });
+    const grants = {agentId: assistant.agentId, files: {samples: {root, create: true}}, external: {review: 'Approved test queue'}};
+    await writeFile(config, JSON.stringify(grants), {mode: 0o600});
+    const agentPath = '/api/branches/engine/agents/' + assistant.agentId;
+    const listPath = '/api/branches/assistant/tasks';
+    const run = async handler => {
+      f.plans.set(assistant.agentId, [{run: handler}]);
+      const requests = (await f.detail(assistant.agentId, '/api/branches/engine')).runs.map(run => run.id);
+      f.ok(await f.api('POST', agentPath + '/messages', {text: 'Verify the additional sample', idempotencyKey: randomUUID()}));
+      await f.settled(assistant.agentId, requests, '/api/branches/engine');
+    };
+    const call = async (session, args, allowed = true) => {
+      const result = await session.tool('ponderosa_assistant_task', args);
+      assert.equal(result.success, allowed, result.text);
+      return allowed ? JSON.parse(result.text) : result.text;
+    };
+    let taskId;
+    const host = (session, host, allowed = true) => call(session, {operation: 'host', taskId, host}, allowed);
+    const create = {action: 'create', target: 'samples', path: 'verified.txt', text: 'verified sample', key: 'write-sample'};
+    await run(async (session, input) => {
+      const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const {task} = await call(session, {operation:'create',
+        assignment:{communicationEventId, outcome:'Verify an additional sample', acceptanceCriteria:['Check exact file bytes']}});
+      taskId = task.id;
+      assert.deepEqual((await host(session, {action:'grants'})).external, grants.external);
+      assert.equal((await host(session, {action:'read', target:'samples', path:'sample.txt'})).text, 'verified sample');
+      assert.match(await host(session, {action:'read', target:'samples', path:'../outside.txt'}, false), /relative/);
+      if (process.platform !== 'win32') {
+        assert.match(await host(session, {action:'read', target:'samples', path:'link'}, false), /unavailable/);
+      }
+      assert.match(await host(session, {action:'ssh', target:'other', key:'ssh-sample', argv:['pwd']}, false), /grant/);
+      assert.equal((await host(session, create)).state, 'succeeded');
+      assert.equal((await host(session, create)).replayed, true);
+      assert.match(await host(session, {...create, text:'changed'}, false), /already refers/);
+      const watch = id => ({operation:'watch', taskId, watch:{target:{kind:'external', id, cadenceMs:600000,
+        nextCheckAt:'2030-01-01T00:00:00.000Z'}, event:'poll', commitment:'follow_through'}});
+      assert.match(await call(session, watch('other'), false), /unavailable/);
+      assert.ok((await call(session, watch('review'))).watch.id);
+    });
+    assert.equal(await readFile(join(root, 'verified.txt'), 'utf8'), 'verified sample');
+    await f.reopen();
+    const [task] = f.ok(await f.api('GET', listPath, undefined, {'x-ponderosa-assistant':assistant.agentId})).tasks;
+    const evidence = task.evidenceLinks.find(link => link.label.startsWith('File creation'));
+    assert.equal(f.ok(await f.api('GET', evidence.href)).result.created, true);
+
+    await run(async session => {
+      assert.equal((await host(session, {action:'receipt', key:create.key})).state, 'succeeded');
+      await writeFile(config, JSON.stringify({...grants, files:{}, external:{}}));
+      assert.match(await host(session, {action:'receipt', key:create.key}, false), /revoked/);
+      assert.match(await host(session, {action:'read', target:'samples', path:'sample.txt'}, false), /revoked/);
+      assert.deepEqual((await call(session, {operation:'get', taskId})).task.watches, []);
+    });
+  });
 });

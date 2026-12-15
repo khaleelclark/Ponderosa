@@ -10,6 +10,7 @@ import {BranchTriggerSourceService} from "./branch-trigger-service.js";
 import {freshFailureDiagnostic} from "./working-copy-diagnostic.js";
 import {registerCapabilityRoutes} from './routes/capabilities.js';
 import {OutputAgentApps} from './output-agent-apps.js';
+import {assistantExternalTargetGranted} from './assistant-host-access.js';
 import {registerAssistantTaskRoutes} from './routes/assistant-tasks.js';
 import {registerAgentBranchesActions} from './routes/agent-branches.js';
 import {registerBranchRoutes} from './routes/branches.js';
@@ -1714,7 +1715,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     },
     canReadBranch: assistantMayReadBranch,
     canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
-    canCheckExternal: owner => assistantWorkspaceRead(owner.agentId),
+    canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
   let nextAssistantReconciliation = 0;
   reconcileAssistantTasks = (event,includeDue=false) => {
