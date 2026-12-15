@@ -402,6 +402,9 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
   await withFixture(t, async f => {
     const root = f.ok(await f.api('POST', '/api/branches/assistant', {initialize:true})).app;
     rootId = root.agentId;
+    f.ok(await f.api('PUT','/api/branches/output-apps/'+rootId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,everyMs:600000,
+    }));
     const agentPath = '/api/branches/engine/agents/' + rootId;
     const path = '/api/branches/assistant/tasks';
     const headers = {'x-ponderosa-assistant':rootId};
@@ -428,7 +431,7 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
           bindingRevisionId:saved.bindingRevisionId,input:'Review this workflow',idempotencyKey:'parallel-start',taskId:task.id});
         workflowExecutionId = execution.executionId;
         await new Promise(resume => { releaseRoot = resume; resolve(); });
-        await call('ponderosa_message',{text:'The workflow is waiting for review.'});
+        await call('ponderosa_message',{intent:'direct_to_user',text:'The workflow is waiting for review.'});
       }}]);
     });
     try {
@@ -464,7 +467,13 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
       assert.ok(f.turns.some(turn=>turn.agentId!==rootId && turn.input.prompt.includes('Look at overnight trains')));
       releaseRoot();
       await until(async () => (await tasks()).filter(task=>[first.id,second.id].includes(task.id))
-        .filter(task=>task.state==='completed').length===2,'Assistant reviewed both results',18000);
+        .filter(task=>task.state==='completed').length===2,'Assistant reviewed both results',18000).catch(async error => {
+          const detail = await f.detail(rootId,'/api/branches/engine');
+          t.diagnostic(JSON.stringify({tasks:await tasks(),runs:detail.runs.map(run=>({status:run.status,error:run.error})),
+            wakes:f.turns.filter(turn=>turn.agentId===rootId).map(turn=>turn.input.prompt.match(/Assistant watch wakes[^\n]+/)?.[0])}));
+          try { await f.settled(rootId,[], '/api/branches/engine'); } catch (failure) { t.diagnostic(failure.message); }
+          throw error;
+        });
       const updates = await until(async () => {
         const detail = await f.detail(rootId, '/api/branches/engine');
         const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
@@ -499,7 +508,7 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         retired = await call('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:firstId});
         assert.ok(retired.retiredAt);
         assert.equal((await call('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:firstId})).replayed,true);
-        await call('ponderosa_message',{text:'The flight worker is retired and its result is retained.'});
+        await call('ponderosa_message',{intent:'direct_to_user',text:'The flight worker is retired and its result is retained.'});
       }}]);
       f.ok(await f.api('POST',agentPath+'/messages',{text:'Reorganize and retire the flight worker',idempotencyKey:randomUUID()}));
       await f.settled(rootId,previous,'/api/branches/engine');
@@ -523,7 +532,7 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
     }};
     if (agentId !== rootId) return undefined;
     const matches = input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
-    if (!matches) return undefined;
+    if (!matches) return {run:async ()=>{}};
     return {run:async session => {
       const call = async args => {
         const result = await session.tool('ponderosa_assistant_task',args);
