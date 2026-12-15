@@ -1,7 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper, Stack, Switch, Typography, useMediaQuery } from "@mui/material";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacDesktopPermission } from "@ponderosa/core";
+import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacDesktopPermission, MacDesktopPermissionStatus } from "@ponderosa/core";
 import { productApiPath } from "../api/productScope";
 import { requestJson } from "../api/real";
 import { createBrowserInputQueue } from "../browserInputQueue";
@@ -11,6 +11,10 @@ import { BrowserKeyboard } from "./browser/BrowserKeyboard";
 const endpoint = "/api/computer-use";
 const statusKey = ["computer-use"] as const;
 const macPermissionKey = ["mac-desktop-permission"] as const;
+const macPermissions = [
+  { permission: "screenRecording", label: "Screen Recording", purpose: "Lets agents see supported app windows." },
+  { permission: "accessibility", label: "Accessibility", purpose: "Lets agents click and type in supported apps." },
+] as const;
 
 function useComputerUseStatus() {
   return useQuery({
@@ -40,16 +44,22 @@ export function ComputerUseSettings() {
   const checkMacPermission = enabled && macDesktop?.allowed === true;
   const permissionPath = `${endpoint}/mac-desktop/permission`;
   const requestPermission = useMutation({
-    mutationFn: () => requestJson<{ code: MacDesktopPermission }>(permissionPath, { method: "POST" }),
+    mutationFn: (permission: MacDesktopPermission) => requestJson<MacDesktopPermissionStatus>(permissionPath, {
+      method: "POST", body: JSON.stringify({ permission }),
+    }),
     onSettled: () => client.invalidateQueries({ queryKey: macPermissionKey }),
   });
   const permission = useQuery({
     queryKey: macPermissionKey,
-    queryFn: ({ signal }) => requestJson<{ code: MacDesktopPermission }>(permissionPath, { signal, cache: "no-store" }),
+    queryFn: ({ signal }) => requestJson<MacDesktopPermissionStatus>(permissionPath, { signal, cache: "no-store" }),
     enabled: checkMacPermission,
     refetchOnMount: "always",
     refetchOnWindowFocus: "always",
-    refetchInterval: query => !requestPermission.isPending && query.state.data?.code !== "ready" ? 3_000 : false,
+    refetchInterval: query => {
+      const current = query.state.data;
+      return requestPermission.isPending || (current?.code === "available" && current.screenRecording && current.accessibility)
+        ? false : 3_000;
+    },
     retry: false,
   });
   useEffect(() => {
@@ -59,7 +69,8 @@ export function ComputerUseSettings() {
     window.addEventListener("focus", refreshPermission);
     return () => window.removeEventListener("focus", refreshPermission);
   }, [checkMacPermission, client]);
-  const permissionCode = macDesktop?.allowed && !permission.isError ? permission.data?.code : undefined;
+  const permissionStatus = checkMacPermission && !permission.isError ? permission.data : undefined;
+  const ready = permissionStatus?.code === "available" && permissionStatus.screenRecording && permissionStatus.accessibility;
   return <Paper component="section" variant="outlined" sx={{ p: 2.5 }}>
     <Typography variant="h6" component="h2">Computer Use</Typography>
     <FormControlLabel label="Allow Computer Use" control={<Switch checked={enabled}
@@ -71,19 +82,19 @@ export function ComputerUseSettings() {
       <FormControlLabel label="Allow Mac Desktop Control" control={<Switch checked={macDesktop.allowed}
         disabled={change.isPending} onChange={(_, checked) => change.mutate({ enabled: true, allowMacDesktop: checked })} />} />
       {macDesktop.allowed && permission.isPending ? <Typography variant="body2" role="status">Checking macOS permissions…</Typography> : null}
-      {permissionCode === "screenRecording" || permissionCode === "accessibility" ? <>
-        <Typography variant="body2" role="status">
-          {permissionCode === "screenRecording" ? "macOS hasn’t granted Screen Recording to this Ponderosa build." :
-            "macOS hasn’t granted Accessibility to this Ponderosa build."}
-          {" If no prompt appears, check the installed app in System Settings → Privacy & Security. Ponderosa refreshes this status automatically."}
-        </Typography>
-        <Button disabled={requestPermission.isPending} onClick={() => requestPermission.mutate()}>Request macOS Permission</Button>
+      {permissionStatus?.code === "available" ? <>
+        {macPermissions.map(({ permission, label, purpose }) => <Stack key={permission} spacing={0.5} alignItems="start">
+          <Button disabled={permissionStatus[permission] || requestPermission.isPending}
+            onClick={() => requestPermission.mutate(permission)}>Request {label}</Button>
+          <Typography variant="body2" color="text.secondary">{purpose} {permissionStatus[permission] ? "Granted." : "Required."}</Typography>
+        </Stack>)}
+        {ready ? <Typography variant="body2" role="status">Mac Desktop is ready.</Typography> :
+          <Typography variant="body2">If no macOS prompt appears, grant the permission for this Ponderosa app in System Settings → Privacy &amp; Security.</Typography>}
       </> : null}
-      {permissionCode === "graphicalSession" ? <Typography variant="body2" role="status">Sign in to the Mac desktop to use Computer Use.</Typography> : null}
-      {permissionCode === "ready" ? <Typography variant="body2" role="status">Mac Desktop is ready. Screen Recording and Accessibility are enabled.</Typography> : null}
-      {macDesktop.allowed && (permission.isError || permissionCode === "preflightFailed" || permissionCode === "helperUnavailable") ?
+      {permissionStatus?.code === "graphicalSession" ? <Typography variant="body2" role="status">Sign in to the Mac desktop to use Computer Use.</Typography> : null}
+      {macDesktop.allowed && (permission.isError || permissionStatus?.code === "preflightFailed" || permissionStatus?.code === "helperUnavailable") ?
         <Alert severity="warning">Mac permission status is unavailable. Ponderosa will check again automatically.</Alert> : null}
-      {macDesktop.allowed && permissionCode !== "ready" && requestPermission.error ? <Alert severity="error">{requestPermission.error.message}</Alert> : null}
+      {macDesktop.allowed && !ready && requestPermission.error ? <Alert severity="error">{requestPermission.error.message}</Alert> : null}
     </Stack> : null}
     {status.data && !status.data.available ? <Alert severity="info">This Engine has no supported desktop driver.</Alert> : null}
     {status.isError ? <Alert severity="error">Computer Use status is unavailable. {status.error.message}</Alert> : null}

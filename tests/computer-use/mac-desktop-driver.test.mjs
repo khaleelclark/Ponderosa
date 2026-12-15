@@ -194,7 +194,7 @@ test("permission status from a real child survives native exit and cannot enable
     { stdio: ["pipe", "pipe", "ignore"] }), limits);
   await assert.rejects(launch(desktopOptions()), { code: "mac_desktop_screen_recording" });
   assert.equal(macDesktopAvailable(), false);
-  assert.equal(await macDesktopDiagnostics(), "helperUnavailable");
+  assert.deepEqual(await macDesktopDiagnostics(), { code: "helperUnavailable" });
   await assert.rejects(startMacDesktop(desktopOptions(), "com.apple.TextEdit"), /could not complete/);
   let children = 0;
   await assert.rejects(createMacDesktopLauncher(() => { children++; throw Error("unexpected spawn"); })(

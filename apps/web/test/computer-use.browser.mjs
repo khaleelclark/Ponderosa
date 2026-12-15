@@ -55,7 +55,9 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
     const session = { id: "desk", app: "editor", mode: "separate", agentName: "Fixture Agent",
       width: 640, height: 360, revision: 7, humanActive: false, stopped: false, cursor: { x: 32, y: 36 } };
     let enabled = false, stops = 0, frames = 0, rejectInput = false;
-    let macAllowed = false, permissionCode = "screenRecording", requests = 0;
+    let macAllowed = false;
+    const permissions = { code: "available", screenRecording: false, accessibility: false };
+    const requests = [];
     const inputs = [];
     await page.route("**/api/computer-use**", async route => {
       const request = route.request();
@@ -64,8 +66,12 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
         macDesktop: mobile ? undefined : { allowed: macAllowed } });
       if (url.pathname.endsWith("/mac-desktop/permission")) {
         assert.equal(macAllowed, true);
-        if (request.method() === "POST") requests++;
-        return route.fulfill({ json: { code: permissionCode } });
+        if (request.method() === "POST") {
+          const { permission } = request.postDataJSON();
+          requests.push(permission);
+          permissions[permission] = true;
+        }
+        return route.fulfill({ json: permissions });
       }
       if (url.pathname.endsWith("/frame")) {
         frames++;
@@ -98,20 +104,22 @@ test("Computer Use setting and desktop controls on desktop and phone", { timeout
     await hit(page.getByRole("checkbox", { name: "Allow Computer Use" }));
     if (!mobile) {
       await hit(page.getByRole("checkbox", { name: "Allow Mac Desktop Control" }));
-      await page.getByText(/macOS hasn’t granted Screen Recording/).waitFor();
-      assert.equal(await page.getByRole("button", { name: "Check Permission", exact: true }).count(), 0);
-      const refreshed = page.waitForResponse(response => response.url().endsWith("/mac-desktop/permission") &&
-        response.request().method() === "GET");
-      await hit(page.getByRole("button", { name: "Request macOS Permission" }));
-      await refreshed;
-      assert.equal(requests, 1);
-      permissionCode = "accessibility";
-      await page.getByText(/macOS hasn’t granted Accessibility/).waitFor();
-      permissionCode = "ready";
+      const screenRecording = page.getByRole("button", { name: "Request Screen Recording", exact: true });
+      const accessibility = page.getByRole("button", { name: "Request Accessibility", exact: true });
+      await accessibility.waitFor();
+      assert.equal(await screenRecording.isEnabled(), true);
+      await hit(accessibility);
+      await page.getByText("Lets agents click and type in supported apps. Granted.").waitFor();
+      await hit(screenRecording);
       await page.getByText(/Mac Desktop is ready/).waitFor();
-      permissionCode = "screenRecording";
+      assert.deepEqual(requests, ["accessibility", "screenRecording"]);
+      assert.equal(await screenRecording.isDisabled(), true);
+      assert.equal(await accessibility.isDisabled(), true);
+      permissions.screenRecording = false;
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      await page.getByText(/macOS hasn’t granted Screen Recording/).waitFor();
+      await page.getByText("Lets agents see supported app windows. Required.").waitFor();
+      assert.equal(await screenRecording.isEnabled(), true);
+      assert.equal(await accessibility.isDisabled(), true);
     }
     const open = page.getByRole("button", { name: "Open Computer Use Viewer" });
     await hit(open);

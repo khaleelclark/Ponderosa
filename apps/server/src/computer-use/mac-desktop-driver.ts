@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { MacDesktopPermission } from "@ponderosa/core";
+import type { MacDesktopPermission, MacDesktopPermissionStatus } from "@ponderosa/core";
 import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, type DesktopLaunch } from "./session.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
@@ -41,9 +41,7 @@ export function macDesktopAvailable(): boolean {
   return installedHelper() !== undefined;
 }
 
-type RequestablePermission = Extract<MacDesktopPermission, "screenRecording" | "accessibility">;
-
-export async function requestMacDesktopPermission(permission: RequestablePermission): Promise<void> {
+export async function requestMacDesktopPermission(permission: MacDesktopPermission): Promise<void> {
   const helper = installedHelper();
   if (!helper) throw nativeError("missingHelper");
   // Request in the same installed Engine launch context that uses the permission.
@@ -51,24 +49,18 @@ export async function requestMacDesktopPermission(permission: RequestablePermiss
     { timeout: 5000, killSignal: "SIGKILL", maxBuffer: 2048 });
 }
 
-export async function macDesktopDiagnostics(): Promise<MacDesktopPermission> {
+export async function macDesktopDiagnostics(): Promise<MacDesktopPermissionStatus> {
   const helper = installedHelper();
-  if (!helper) return "helperUnavailable";
+  if (!helper) return { code: "helperUnavailable" };
   try {
     const { stdout } = await run(helper, ["--preflight"], { timeout: 3000, killSignal: "SIGKILL", maxBuffer: 2048 });
-    const code = stdout.trim();
-    switch (code) {
-      case "ready":
-      case "graphicalSession":
-      case "screenRecording":
-      case "accessibility":
-        return code;
-      default:
-        return "preflightFailed";
+    const status = JSON.parse(stdout);
+    if (status?.code === "graphicalSession") return { code: "graphicalSession" };
+    if (status?.code === "available" && typeof status.screenRecording === "boolean" && typeof status.accessibility === "boolean") {
+      return { code: "available", screenRecording: status.screenRecording, accessibility: status.accessibility };
     }
-  } catch {
-    return "preflightFailed";
-  }
+  } catch { /* A failed preflight cannot confirm either permission. */ }
+  return { code: "preflightFailed" };
 }
 
 export class MacDesktopStartupCleanupError extends AggregateError {

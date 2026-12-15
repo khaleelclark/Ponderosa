@@ -33,4 +33,8 @@ export interface ComputerUseStatus {
   session?: ComputerUseSession;
 }
 
-export type MacDesktopPermission = "ready" | "helperUnavailable" | "graphicalSession" | "screenRecording" | "accessibility" | "preflightFailed";
+export type MacDesktopPermission = "screenRecording" | "accessibility";
+
+export type MacDesktopPermissionStatus =
+  | { code: "available"; screenRecording: boolean; accessibility: boolean }
+  | { code: "helperUnavailable" | "graphicalSession" | "preflightFailed" };

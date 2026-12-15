@@ -12,10 +12,14 @@ enum Refused: String, Error {
     case observationMismatch, localInputSinceObservation, clickHitUnavailable, clickTargetMismatch, clickTargetChanged
 }
 
-func permissionFailure() -> Refused? {
+func hasGraphicalSession() -> Bool {
     var attributes = SessionAttributeBits()
-    guard SessionGetInfo(callerSecuritySession, nil, &attributes) == errAuthorizationSuccess,
-          attributes.contains(.sessionHasGraphicAccess) else { return .graphicalSession }
+    return SessionGetInfo(callerSecuritySession, nil, &attributes) == errAuthorizationSuccess
+        && attributes.contains(.sessionHasGraphicAccess)
+}
+
+func permissionFailure() -> Refused? {
+    guard hasGraphicalSession() else { return .graphicalSession }
     guard CGPreflightScreenCaptureAccess() else { return .screenRecording }
     guard AXIsProcessTrusted() else { return .accessibility }
     return nil
@@ -776,11 +780,15 @@ struct DesktopHelper {
             precondition(count == data.count && Data(bytes.prefix(count)) == data)
             print("PASS app window coordinates, protected text exclusion and short requests on an open pipe")
         case ["--preflight"]:
-            print(permissionFailure()?.rawValue ?? "ready")
+            guard hasGraphicalSession() else {
+                print(#"{"code":"graphicalSession"}"#)
+                return
+            }
+            print(#"{"code":"available","screenRecording":\#(CGPreflightScreenCaptureAccess()),"accessibility":\#(AXIsProcessTrusted())}"#)
         case ["--request-permission", "screenRecording"]:
-            if permissionFailure() == .screenRecording { _ = CGRequestScreenCaptureAccess() }
+            if hasGraphicalSession() && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
         case ["--request-permission", "accessibility"]:
-            if permissionFailure() == .accessibility {
+            if hasGraphicalSession() && !AXIsProcessTrusted() {
                 // Use the documented key without importing the legacy mutable C global.
                 let key = "AXTrustedCheckOptionPrompt"
                 _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)

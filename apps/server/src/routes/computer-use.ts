@@ -105,17 +105,18 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   });
 
   app.get("/api/computer-use", async () => status());
-  app.get("/api/computer-use/mac-desktop/permission", async () => ({ code: await macDesktopDiagnostics() }));
-  app.post("/api/computer-use/mac-desktop/permission", async (_request, reply) => {
+  app.get("/api/computer-use/mac-desktop/permission", async () => macDesktopDiagnostics());
+  app.post<{ Body: { permission?: unknown } }>("/api/computer-use/mac-desktop/permission", async (request, reply) => {
     if (!enabled() || !macDesktopAllowed()) {
       return reply.code(409).send({ error: "Allow Mac Desktop control in Computer Use settings first." });
     }
+    const permission = request.body?.permission;
+    if (permission !== "screenRecording" && permission !== "accessibility") {
+      return reply.code(400).send({ error: "Choose Screen Recording or Accessibility." });
+    }
     try {
-      const code = await macDesktopDiagnostics();
-      if ((code === "screenRecording" || code === "accessibility") && enabled() && macDesktopAllowed()) {
-        await requestMacDesktopPermission(code);
-      }
-      return { code: await macDesktopDiagnostics() };
+      await requestMacDesktopPermission(permission);
+      return macDesktopDiagnostics();
     } catch (error) { return handleError(error, reply); }
   });
   app.patch<{ Body: { enabled?: unknown; allowMacDesktop?: unknown } }>("/api/computer-use", async (request, reply) => {
