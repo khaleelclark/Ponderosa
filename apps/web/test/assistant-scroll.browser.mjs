@@ -9,7 +9,7 @@ const {chromium, webkit} = createRequire(new URL('../../server/package.json', im
 const engine = process.env.PONDEROSA_MOUNTED_BROWSER || 'chromium';
 const prefix = '/api/branches/engine';
 
-test(`Assistant follows the bottom reached during a resize in ${engine}`, {timeout:60_000}, async t => {
+test(`Assistant follows the bottom through resize and elastic scroll in ${engine}`, {timeout:60_000}, async t => {
   const {fixture, until} = await import('../../../tests/shared/fixture.mjs');
   const server = await fixture({webDist:fileURLToPath(new URL('../dist', import.meta.url))});
   let browser;
@@ -102,4 +102,41 @@ test(`Assistant follows the bottom reached during a resize in ${engine}`, {timeo
     assert(await latest.isVisible());
     await latest.click();
   }
+
+  // Replay Safari's out-of-range scrollTop samples independently of the OS gesture driver.
+  const elasticFrame = offset => region.evaluate(async (el,offset) => {
+    const native = Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+    Object.defineProperty(el,'scrollTop',{
+      configurable:true,
+      get:() => el.scrollHeight-el.clientHeight+offset,
+      set:value => native.set.call(el,value),
+    });
+    try {
+      el.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    } finally {
+      delete el.scrollTop;
+    }
+  },offset);
+
+  for (const input of ['wheel','shortcut']) {
+    await region.evaluate(el => { el.scrollTop -= 440; });
+    await latest.waitFor();
+    if (input === 'wheel') {
+      await region.hover();
+      await page.mouse.wheel(0,600);
+    } else {
+      await latest.click();
+    }
+    await latest.waitFor({state:'hidden'});
+    for (const offset of [22,19,0]) {
+      await elasticFrame(offset);
+      assert(await latest.isHidden(), `${input} lost follow mode during the elastic return at +${offset}px`);
+    }
+    assert(await distance() <= 1);
+    await region.evaluate(el => { el.scrollTop -= 12; });
+    await latest.waitFor();
+    await latest.click();
+  }
+
 });

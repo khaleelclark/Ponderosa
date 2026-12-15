@@ -6,7 +6,10 @@ import type { ChatFollowLatest } from "./contracts";
 
 const anchorSelector = ".chat-message-frame[id], [data-chat-scroll-row][id]";
 const anchorElement = (row: HTMLElement) => row.querySelector<HTMLElement>(".chat-message-body") ?? row;
-const atBottom = (element: HTMLElement) => element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
+const scrollEnd = (element: HTMLElement) => Math.max(0, element.scrollHeight - element.clientHeight);
+const atBottom = (element: HTMLElement) => scrollEnd(element) - element.scrollTop <= 1;
+// Safari reports positions outside the scrollable range during rubber-band scrolling.
+const scrollPosition = (element: HTMLElement) => Math.min(scrollEnd(element), Math.max(0, element.scrollTop));
 
 export interface ChatScrollController {
   scrollRef: RefObject<HTMLDivElement>;
@@ -33,7 +36,7 @@ export function useChatScroll(
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
 
   const recordPosition = (region: HTMLElement) => {
-    position.current = { top: region.scrollTop, height: region.scrollHeight, viewport: region.clientHeight };
+    position.current = { top: scrollPosition(region), height: region.scrollHeight, viewport: region.clientHeight };
   };
 
   const captureAnchor = useCallback(() => {
@@ -63,7 +66,7 @@ export function useChatScroll(
     restoreDistance.current = undefined;
     scrollChatToBottom(element);
     recordPosition(element);
-    if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:element.scrollTop, followLatest:true}));
+    if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:position.current.top, followLatest:true}));
     setShowScrollToLatest(false);
     follow.onPositionChange?.(element, true);
   }, [follow.onPositionChange, follow.storageKey]);
@@ -72,7 +75,7 @@ export function useChatScroll(
     const region = scrollRef.current;
     if (!region?.clientHeight) return;
     const previous = position.current;
-    const top = region.scrollTop;
+    const top = scrollPosition(region);
     if (top !== previous.top && previous.viewport === region.clientHeight && previous.height === region.scrollHeight) return;
     // A scroll can reach the old end before the resize and scroll handlers run.
     // With native scroll anchoring disabled, resizing alone cannot move top forward.
@@ -81,8 +84,9 @@ export function useChatScroll(
       scrollToLatest();
       return;
     }
-    if (followLatest.current) scrollChatToBottom(region);
-    else {
+    if (followLatest.current) {
+      if (!atBottom(region)) scrollChatToBottom(region);
+    } else {
       const bounds = region.getBoundingClientRect();
       for (const anchor of readingAnchor.current) {
         const node = region.querySelector<HTMLElement>(anchor.key
@@ -176,8 +180,9 @@ export function useChatScroll(
       preservePosition();
       return;
     }
-    if (element.scrollTop === previous.top) return;
-    followLatest.current = element.scrollTop > previous.top && atBottom(element);
+    const top = scrollPosition(element);
+    if (top === previous.top) return;
+    followLatest.current = top > previous.top && atBottom(element);
     recordPosition(element);
     setShowScrollToLatest(!followLatest.current);
     if (followLatest.current) readingAnchor.current = [];
@@ -186,9 +191,9 @@ export function useChatScroll(
     if (follow.storageKey) {
       const reading = readingAnchor.current[0];
       writeChatState(follow.storageKey, reading ? JSON.stringify({
-        top: element.scrollTop,
+        top,
         anchor: { messageId: reading.id, orderKey: reading.orderKey ?? "", offset: reading.offset },
-      }) : JSON.stringify({top:element.scrollTop, followLatest:followLatest.current}));
+      }) : JSON.stringify({top, followLatest:followLatest.current}));
     }
   }, [follow.storageKey, follow.readingPosition?.loading, follow.onPositionChange, captureAnchor, preservePosition]);
 
