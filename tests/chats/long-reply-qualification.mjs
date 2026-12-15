@@ -39,7 +39,7 @@ try {
     text: text.replace('Readable reply opening','Intentional document opening'),
     document: {title:'Intentional report',content:text.replace('Readable reply opening','Intentional document opening')},
   });
-  const streamedText = '## Streamed reply opening\n\n' + '**Streamed paragraph.**\n\n'.repeat(300) + 'Streamed final marker';
+  const streamedText = '## Streamed reply opening\n\n' + '**Streamed paragraph.**\n\n'.repeat(900) + 'Streamed final marker';
   const beforeStream = await f.detail(agentId,'/api/branches/engine');
   f.plans.set(agentId,[{run:async (session, _input, {turnId}) => {
     const id = randomUUID(), name = 'ponderosa_reply_stream';
@@ -56,7 +56,9 @@ try {
   const afterStream = await f.settled(agentId,beforeStream.runs.map(run => run.id),'/api/branches/engine');
   const [streamed] = afterStream.messages.filter(message => message.role === 'assistant' && message.replyStream);
   assert.ok(streamed);
-  assert.equal(streamed.text,streamedText);
+  assert.ok(streamedText.length > 20_191);
+  assert.equal(streamed.document.presentation,'inline');
+  assert.equal(f.ok(await f.api('GET',streamed.document.previewUrl)).content,streamedText);
   assert.equal(afterStream.messages.filter(message => message.communicationEventId === streamed.communicationEventId).length,1);
   const read = async eventId => {
     const messages = (await f.detail(agentId,'/api/branches/engine')).messages.filter(message => message.communicationEventId === eventId);
@@ -100,6 +102,7 @@ try {
     await assertExcerpt();
     assert.equal((await read(direct)).id,reply.id);
     const streamedRow = page.locator('.chat-message-frame').filter({has:page.getByRole('heading',{name:'Streamed reply opening'})});
+    await streamedRow.getByRole('heading',{name:'Streamed reply opening'}).waitFor();
     assert.equal(await streamedRow.count(),1);
     assert.equal(await streamedRow.getByText('Streamed final marker').count(),0);
     await streamedRow.getByRole('button',{name:'See more'}).click();
@@ -110,7 +113,7 @@ try {
     await report.getByRole('button',{name:'Preview',exact:true}).click();
     await page.getByRole('dialog').getByRole('heading',{name:'Intentional document opening'}).waitFor();
     await page.screenshot({path:path.join(evidence,width+'-attachment.png')});
-    console.log(width,'historical-role read, direct and streamed excerpts, reload and explicit document passed');
+    console.log(width,'stored direct and streamed excerpts, reload and explicit document passed');
     await context.close();
   }
 } finally {
