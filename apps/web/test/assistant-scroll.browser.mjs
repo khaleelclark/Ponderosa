@@ -50,11 +50,15 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
   const lastMessage = region.getByText('Latest message',{exact:true});
   await lastMessage.waitFor();
   const distance = () => region.evaluate(el => el.scrollHeight-el.clientHeight-el.scrollTop);
+  const wheelUp = async pixels => {
+    await region.hover();
+    await page.mouse.wheel(0,-pixels);
+  };
 
   for (const input of ['wheel','End']) {
     await until(async () => await distance() <= 1, 'initial bottom');
     await region.focus();
-    await region.evaluate(el => { el.scrollTop -= 440; });
+    await wheelUp(440);
     await latest.waitFor();
     await region.evaluate(el => {
       const row = el.querySelector('.chat-message-frame:last-of-type');
@@ -83,7 +87,7 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
       const rect = node.getBoundingClientRect();
       return rect.bottom > viewport.top && rect.top < viewport.bottom;
     }));
-    await region.evaluate(el => { el.scrollTop -= 440; });
+    await wheelUp(440);
     await latest.waitFor();
     const anchor = await region.evaluate(el => {
       el.querySelector('[data-resized-during-scroll]').removeAttribute('data-resized-during-scroll');
@@ -120,7 +124,7 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
   },offset);
 
   for (const input of ['wheel','shortcut']) {
-    await region.evaluate(el => { el.scrollTop -= 440; });
+    await wheelUp(440);
     await latest.waitFor();
     if (input === 'wheel') {
       await region.hover();
@@ -134,8 +138,19 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
       assert(await latest.isHidden(), `${input} lost follow mode during the elastic return at +${offset}px`);
     }
     assert(await distance() <= 1);
-    await region.evaluate(el => { el.scrollTop -= 12; });
+
+    // Replay the in-bounds move observed in the idle Safari Assistant.
+    await region.evaluate(el => { el.scrollTop -= 218; });
+    await until(async () => await distance() <= 1, 'unrequested browser scroll is corrected');
+    assert(await latest.isHidden());
+
+    await wheelUp(12);
     await latest.waitFor();
+    const readingDistance = await distance();
+    await page.waitForTimeout(800);
+    await region.evaluate(el => { el.scrollTop -= 218; });
+    await until(async () => Math.abs(await distance()-readingDistance) <= 1, 'late browser scroll preserves the reading anchor');
+    assert(await latest.isVisible());
     await latest.click();
   }
 

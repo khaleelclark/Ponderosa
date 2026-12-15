@@ -127,7 +127,8 @@ for (const width of [1280,390]) test(`Assistant preserves reading intent through
     };
 
     await until(async () => await distance() <= 1, 'initial follow');
-    await region.evaluate(element => {element.scrollTop -= 24;});
+    await region.hover();
+    await page.mouse.wheel(0,-24);
     await latest.waitFor();
     let anchor = await readAnchor();
     let offset = await readOffset(anchor);
@@ -138,7 +139,8 @@ for (const width of [1280,390]) test(`Assistant preserves reading intent through
     assert(editorBox.width >= shellBox.width - 32);
     const sendBox = await page.getByRole('button',{name:'Send Message',exact:true}).boundingBox();
     assert(sendBox.y >= editorBox.y+editorBox.height-1);
-    await region.evaluate(element => {element.scrollTop -= element.clientHeight;});
+    await region.hover();
+    await page.mouse.wheel(0,-await region.evaluate(element => element.clientHeight));
     await settleLayout(page);
     anchor = await readAnchor();
     offset = await readOffset(anchor);
