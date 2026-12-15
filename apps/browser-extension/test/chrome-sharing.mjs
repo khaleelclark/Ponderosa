@@ -125,7 +125,7 @@ try {
   await openWindow("chrome://settings");
   await openWindow(origin + "/login");
   assert.equal((await send({ action: "connect", server: origin, code })).sharing, false);
-  assert.deepEqual(claim, { code, protocolVersion: 5, instanceId: claim.instanceId, submissionClick: true, paused: true, url: "about:blank", title: "Chrome" });
+  assert.deepEqual(claim, { code, protocolVersion: 5, instanceId: claim.instanceId, submissionClick: true, boundSubmissionClick: true, paused: true, url: "about:blank", title: "Chrome" });
   assert.equal(changes.length, 0);
   assert.equal((await send({ action: "share", enabled: true })).sharing, true);
   const firstId = String(first.id);

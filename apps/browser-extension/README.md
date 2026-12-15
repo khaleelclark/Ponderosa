@@ -9,6 +9,8 @@ Chrome Sharing pairs a Chrome profile with a Ponderosa instance. After pairing, 
 3. Open the extension and enter the Ponderosa HTTPS address and pairing code. Choose **Pair with Ponderosa**, then approve access to the server address.
 4. Check the instance address shown in the extension and turn on **Share all Chrome windows**. Return to Pine Browser to open the shared Chrome tabs.
 
+To update an unpacked preview, extract the new files into the existing extension folder and select **Reload** in `chrome://extensions`. Pair again with a fresh code so Pine can detect URL-bound application submission support.
+
 ## Control access
 
 - Normal windows in the paired Chrome profile are in scope, with up to 50 eligible tabs. Incognito, other profiles, Chrome settings and other internal pages are excluded. Blank tabs opened by Ponderosa can be used to navigate to an HTTPS site.
