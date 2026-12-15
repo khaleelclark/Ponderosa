@@ -28,6 +28,7 @@ type Access = {
   canReadBranch?(owner: AssistantTaskOwner, branchId: string): boolean;
   canReadExecution?(owner: AssistantTaskOwner, target: Extract<NativeTarget, {kind:"execution"}>): boolean;
   canReadDelegation?(owner: AssistantTaskOwner, target: { projectId: string; conversationId: string; agentId: string }): boolean;
+  nextExternalCron?(recurrence: {expression:string;timezone:string}, after: string): string | undefined;
   canCheckExternal?(owner: AssistantTaskOwner, target: Extract<AssistantTaskWatchTarget, {kind:"external"}>): boolean;
 };
 const taskColumns = `id,project_id projectId,conversation_id conversationId,agent_id agentId,
@@ -53,10 +54,17 @@ function watchInput(input: AssistantTaskWatchInput): AssistantTaskWatchInput {
   }
   const { kind } = target;
   if (kind === "external") {
-    if (input.event !== "poll" || !Number.isSafeInteger(target.cadenceMs) || target.cadenceMs < 60_000 ||
-        target.cadenceMs > 30 * 86_400_000 || !Number.isFinite(Date.parse(target.nextCheckAt))) throw Error("Invalid external watch schedule");
-    return { target: { kind, id:target.id, cadenceMs:target.cadenceMs, nextCheckAt:new Date(target.nextCheckAt).toISOString() },
-      event: input.event, commitment: input.commitment };
+    if (input.event !== "poll" || !Number.isFinite(Date.parse(target.nextCheckAt))) throw Error("Invalid external watch schedule");
+    const nextCheckAt = new Date(target.nextCheckAt).toISOString();
+    if (target.recurrence) {
+      const {expression,timezone} = target.recurrence;
+      if (target.cadenceMs !== undefined || typeof expression !== "string" || expression.length > 120 ||
+          typeof timezone !== "string" || timezone.length > 100) throw Error("Invalid external recurrence");
+      return {target:{kind,id:target.id,nextCheckAt,recurrence:{expression,timezone}},event:input.event,commitment:input.commitment};
+    }
+    if (!Number.isSafeInteger(target.cadenceMs) || target.cadenceMs < 60_000 ||
+        target.cadenceMs > 30 * 86_400_000) throw Error("Invalid external watch cadence");
+    return {target:{kind,id:target.id,cadenceMs:target.cadenceMs,nextCheckAt},event:input.event,commitment:input.commitment};
   }
   if (!["terminal", "attention"].includes(input.event)) throw Error("Invalid native watch event");
   if (kind === "execution") {
@@ -239,8 +247,25 @@ export class AssistantTaskStore {
       if (!task || !active(task.state) || this.access.canFollowTask?.(task) === false) throw Error("Assistant task is not actionable");
       const input = watchInput(requested);
       const observation = this.observe(owner,input);
+      if (input.target.kind === "external" && input.target.recurrence) {
+        const next = this.access.nextExternalCron?.(input.target.recurrence, now);
+        if (!next) throw Error("External recurrence has no future occurrence");
+        input.target.nextCheckAt = next;
+      }
       if (observation === undefined) throw Error("Exact Assistant watch target unavailable");
       const key = stableJson(input);
+      const existingSchedule = input.target.kind === "external" && input.target.recurrence ? this.db.prepare(
+        `SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND target_kind='external' AND target_id=?
+          AND json_extract(input_json,'$.target.recurrence') IS NOT NULL`,
+      ).get(taskId,input.target.id) as WatchRow|undefined : undefined;
+      if (existingSchedule && input.target.kind === "external") {
+        const previous = JSON.parse(existingSchedule.input) as AssistantTaskWatchInput;
+        if (previous.target.kind === "external" && stableJson(previous.target.recurrence) === stableJson(input.target.recurrence)
+            && previous.commitment === input.commitment) return this.projectWatch(existingSchedule);
+        this.db.prepare("UPDATE assistant_task_watches SET input_json=?,next_check_at=? WHERE id=?")
+          .run(key,input.target.nextCheckAt,existingSchedule.id);
+        return this.projectWatch({...existingSchedule,input:key,nextCheckAt:input.target.nextCheckAt});
+      }
       const old = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND input_json=?`).get(taskId,key) as WatchRow|undefined;
       let row = old;
       if (!row) {
@@ -283,7 +308,9 @@ export class AssistantTaskStore {
       this.record(watch,observation,now);
       if (input.target.kind === "external" && includeDue && watch.nextCheckAt && watch.nextCheckAt <= now) {
         this.record(watch,[{key:watch.nextCheckAt,state:"check_due",referenceId:input.target.id}],now);
-        const next = new Date(Date.parse(now)+input.target.cadenceMs).toISOString();
+        const next = input.target.recurrence
+          ? this.access.nextExternalCron?.(input.target.recurrence,now) ?? null
+          : new Date(Date.parse(now)+input.target.cadenceMs).toISOString();
         this.db.prepare("UPDATE assistant_task_watches SET next_check_at=? WHERE id=?").run(next,watch.id);
       }
     }

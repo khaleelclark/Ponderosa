@@ -7,6 +7,7 @@ export type AssistantTaskSummary = Pick<AssistantTask,
 > & {
   dispatch?: 'queued' | 'working';
   workerAgentId?: string;
+  scheduledWatches?: Array<{id:string;nextCheckAt:string;timezone?:string}>;
   evidenceLinks: Array<{label: string; href: string}>;
 };
 
@@ -29,7 +30,7 @@ export const PONDEROSA_ASSISTANT_TASK_TOOL: RuntimeDynamicToolSpec = {
       revision: {type: 'integer', minimum: 0},
       assignment: {type: 'object', description: 'communicationEventId, outcome, acceptanceCriteria, optional constraints and nextAction.'},
       patch: {type: 'object', description: 'outcome, acceptanceCriteria, constraints, progress, waitingOn, nextAction, result, feedbackEventId, links, or state open/waiting/completed. Use null to clear waitingOn or nextAction. Links are exact branch_version (branchId, versionId) or artifact (projectId, id) references.'},
-      watch: {type: 'object', description: 'target (kind request or decision with id, execution with id, branchId and versionId, or external with an authorized target id, cadenceMs and nextCheckAt). Use terminal or attention for a native target and poll for external. Set commitment to notify, follow_through or needs_user.'},
+      watch: {type: 'object', description: 'target (kind request or decision with id, execution with id, branchId and versionId, or external with an authorized target id and either cadenceMs and nextCheckAt or recurrence {expression, timezone?} with a five-field cron expression. If timezone is omitted the saved operator zone is used). Use terminal or attention for a native target and poll for external. Set commitment to notify, follow_through or needs_user.'},
       host: {type: 'object', description: 'Use action grants to discover access. list uses target and optional relative path. read uses target and relative path for text. create uses target, relative path, text and a stable key to create a new file. ssh uses target, argv array and a stable key. receipt uses the original key to reconcile a prior attempt.'},
       evidenceId: {type: 'string', description: 'Exact evidence ID from the task for a promised notification.'},
       text: {type: 'string', description: 'The user-facing watch update, with a link to the result or blocker.'},

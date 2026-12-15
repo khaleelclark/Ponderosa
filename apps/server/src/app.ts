@@ -8,7 +8,7 @@ import {registerAgentWorkspaceActions,scanAssistantReport} from './routes/agent-
 import {registerLocalMemory,localMemoryFor} from "./local-memory.js";
 import {isMemoryCleanupHold} from "./local-memory-authority.js";
 import {BranchScriptService} from "./branch-script-service.js";
-import {BranchTriggerSourceService} from "./branch-trigger-service.js";
+import {BranchTriggerSourceService,normalizeTriggerSourceConfig} from "./branch-trigger-service.js";
 import {freshFailureDiagnostic} from "./working-copy-diagnostic.js";
 import {registerCapabilityRoutes} from './routes/capabilities.js';
 import {OutputAgentApps} from './output-agent-apps.js';
@@ -1763,6 +1763,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     },
     canReadBranch: assistantMayReadBranch,
     canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
+    nextExternalCron: (recurrence,after) => normalizeTriggerSourceConfig("schedule",{scheduleKind:"cron",...recurrence},new Date(after)).nextFireAt,
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
   let dispatchAssistantAssignment: (() => boolean) | undefined;

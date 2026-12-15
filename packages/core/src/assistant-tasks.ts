@@ -8,7 +8,10 @@ export type AssistantTaskWatchTarget =
   | { kind: "request"; id: string }
   | { kind: "decision"; id: string }
   | { kind: "execution"; id: string; branchId: string; versionId: string }
-  | { kind: "external"; id: string; cadenceMs: number; nextCheckAt: string };
+  | { kind: "external"; id: string; nextCheckAt: string } & (
+    { cadenceMs: number; recurrence?: never } |
+    { cadenceMs?: never; recurrence: { expression: string; timezone: string } }
+  );
 
 export interface AssistantTaskCreate {
   communicationEventId: string;

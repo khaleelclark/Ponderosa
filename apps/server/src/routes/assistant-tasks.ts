@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
-import { CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, TERMINAL_REQUEST_STATES, type AssistantTask, type AssistantTaskCreate,
+import { normalizeAssistantTimeZone, CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, TERMINAL_REQUEST_STATES, type AssistantTask, type AssistantTaskCreate,
   type AssistantTaskListDto, type AssistantTaskOwner, type AssistantTaskPatch, type AssistantTaskState, type AssistantTaskSummary,
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CommunicationEvent } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
@@ -156,6 +156,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       ? delivery === 'attached_to_run' || delivery === 'delivered_to_run' ? 'working' as const : 'queued' as const
       : undefined;
     return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
+      scheduledWatches: task.watches.flatMap(watch => watch.target.kind === 'external'
+        ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
+        : []),
       evidenceLinks: [...links].map(([href, label]) => ({href, label}))};
   }
 
@@ -431,6 +434,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (task.state !== 'open' && task.state !== 'waiting') throw failure('The task is no longer active.', 409);
       if (operation === 'watch') {
         const watch = validatedObject(body.watch, 'Watch');
+        const target = validatedObject(watch.target, 'Watch target');
+        if (target.kind === 'external' && target.recurrence !== undefined) {
+          const recurrence = validatedObject(target.recurrence, 'Watch recurrence');
+          exactObjectFields(recurrence,['expression','timezone'],'Watch recurrence');
+          const timezone = normalizeAssistantTimeZone(recurrence.timezone ?? context.outputApps.status().timeZone);
+          if (!timezone) throw failure('A usable time zone is required for this watch.',400);
+          target.recurrence = {...recurrence,timezone};
+          target.nextCheckAt = new Date().toISOString();
+          watch.target = target;
+        }
         const receipt = tasks.watch(current, taskId, watch as unknown as AssistantTaskWatchInput);
         context.notify();
         return {watch: receipt};

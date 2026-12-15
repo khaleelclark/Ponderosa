@@ -78,6 +78,12 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           <Typography component="h4" variant="subtitle2">Outcome</Typography>
           <Typography variant="body2" sx={{whiteSpace: 'pre-wrap'}}>{task.outcome}</Typography>
         </Box>
+        {task.scheduledWatches?.map(watch => <Box key={watch.id}>
+          <Typography component="h4" variant="subtitle2">Scheduled watch</Typography>
+          <Typography variant="body2">Next check {new Intl.DateTimeFormat(undefined,{
+            dateStyle:'medium',timeStyle:'short',timeZone:watch.timezone,
+          }).format(new Date(watch.nextCheckAt))}{watch.timezone ? ` · ${watch.timezone}` : ''}</Typography>
+        </Box>)}
         {task.acceptanceCriteria.length > 0 && <Box>
           <Typography component="h4" variant="subtitle2">Acceptance criteria</Typography>
           <Box component="ul" sx={{my: 0, pl: 2.5}}>

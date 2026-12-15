@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
 import { AgentStore, AssistantTaskStore, BranchStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
@@ -20,6 +21,7 @@ function fixture(t) {
       isAssistant: candidate => candidate.agentId === owner?.agentId,
       canReadBranch: () => allowExecution,
       canReadExecution: () => allowExecution,
+      nextExternalCron: (recurrence,after) => normalizeTriggerSourceConfig("schedule",{scheduleKind:"cron",...recurrence},new Date(after)).nextFireAt,
       canCheckExternal: (_owner,target) => target.id === "approved-target",
     });
   };
@@ -572,4 +574,21 @@ test("saved Assistant assignment starts once after the Engine restarts", async t
     assert.equal(listing.tasks.filter(item=>item.id===saved.id).length,1);
     assert.equal(f.turns.filter(turn=>turn.agentId!==root.agentId && turn.input.prompt.includes(input.text)).length,1);
   });
+});
+
+test("a scheduled watch retains its zone and wake after restart and edits in place",t=>{
+  const f=fixture(t), task=f.tasks.create(f.owner,f.draft());
+  const at="2026-03-07T15:00:00.000Z";
+  const target={kind:"external",id:"approved-target",nextCheckAt:at,recurrence:{expression:"0 9 * * *",timezone:"America/New_York"}};
+  const input={target,event:"poll",commitment:"follow_through"};
+  const watch=f.tasks.watch(f.owner,task.id,input,at);
+  assert.equal(watch.target.nextCheckAt,"2026-03-08T13:00:00.000Z");
+  f.reopen();
+  assert.equal(f.tasks.get(f.owner,task.id).watches[0].id,watch.id);
+  f.tasks.reconcile({owner:f.owner,includeDue:true,now:watch.target.nextCheckAt});
+  f.tasks.reconcile({owner:f.owner,includeDue:true,now:watch.target.nextCheckAt});
+  assert.equal(f.tasks.get(f.owner,task.id).evidence.filter(item=>item.state==="check_due").length,1);
+  const updated=f.tasks.watch(f.owner,task.id,{...input,target:{...target,recurrence:{...target.recurrence,expression:"0 10 * * *"}}},"2026-10-31T15:00:00.000Z");
+  assert.equal(updated.id,watch.id);
+  assert.equal(updated.target.nextCheckAt,"2026-11-01T15:00:00.000Z");
 });
