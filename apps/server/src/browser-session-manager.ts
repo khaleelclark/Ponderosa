@@ -2420,13 +2420,13 @@ export class BrowserSessionManager {
     }, value => value, false);
   }
 
-  async captureArtifact(scope: BrowserScope): Promise<{
+  async captureArtifact(scope: BrowserScope): Promise<{artifact: {
     artifactId: string;
     artifactRef: string;
     path: string;
     width: number;
     height: number;
-  }> {
+  }; frame: Buffer}> {
     const session = this.ready(scope);
     this.assertControl(session, "agent");
     const { body, size } = await this.pageAction(scope, session, "agent", undefined, async (driver) => ({ captured: await driver.capture(), size: driver.viewport?.() ?? VIEWPORT }), ({ captured, size }) => {
@@ -2450,12 +2450,12 @@ export class BrowserSessionManager {
       artifactId, path: relative, width: size.width, height: size.height,
       size: published.size, sha256: published.sha256,
     });
-    return {
+    return { artifact: {
       artifactId,
       artifactRef: `ponderosa://artifact/${artifactId}`,
       path: relative,
       ...size,
-    };
+    }, frame: body };
   }
 
   async close(scope: BrowserScope, reason = "explicit_close"): Promise<BrowserSessionDto> {

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromeBrowserDriverFactory, findBrowserExecutable } from '../../apps/server/dist/chrome-cdp-driver.js';
+import { boundBrowserSnapshot } from '../../apps/server/dist/browser-security.js';
 
 const executable = findBrowserExecutable();
 test('a hosted text-only application button retains its inspected node and refuses ambiguity, disabledness and replacement',
@@ -16,6 +17,13 @@ test('a hosted text-only application button retains its inspected node and refus
     const accepted = Promise.withResolvers();
     const site = createServer((req, res) => {
       if (req.url === '/clicked' && req.method === 'POST') { sends++; res.end('accepted'); accepted.resolve(); return; }
+      if (req.url === '/article') {
+        res.setHeader('Content-Type','text/html');
+        res.end('<!doctype html><title>Fixture article</title><main><section style="height:4000px"><h1>Overview</h1></section>'+
+          '<h2 id="deep-heading">Exact heading</h2><p class="same">First</p><p class="same">Second</p>'+
+          '<p id="hidden" hidden>Hidden text</p><div style="height:2000px"></div></main>');
+        return;
+      }
       const label = req.url === '/send' ? 'Send application' : 'Submit Application';
       const button = `<button ${req.url === '/disabled' ? 'disabled' : ''}>${label}</button>`;
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -42,6 +50,21 @@ test('a hosted text-only application button retains its inspected node and refus
       await driver.navigate(origin + path);
       return JSON.parse(await driver.inspect()).controls.filter(control => /^(Submit Application|Send application)$/.test(control.text));
     };
+    await driver.navigate(origin + '/article');
+    const readRegion=async selector=>JSON.parse(boundBrowserSnapshot(await driver.inspect(selector),16000));
+    for (let attempt=0; attempt<2; attempt++) {
+      const heading=await readRegion('#deep-heading');
+      assert.equal(heading.changedRegions[0].text,'Exact heading');
+      assert.equal(heading.viewport.scrollY,0,'an offscreen selector read does not move the page');
+    }
+    assert.equal((await readRegion('.same')).requestedRegion.error,'selector_ambiguous');
+    assert.equal((await readRegion('#hidden')).requestedRegion.error,'selector_not_visible');
+    assert.equal((await readRegion('#missing')).requestedRegion.error,'selector_not_found');
+    await driver.navigate(origin + '/article#deep-heading');
+    const anchored=await readRegion('#deep-heading');
+    assert.equal(anchored.url,origin+'/article');
+    assert.equal(anchored.fragmentTargetPresent,true);
+    assert(anchored.viewport.scrollY>3000,'the actual navigation retains the anchor while URLs keep fragment redaction');
     await driver.navigate(origin + '/scoped');
     const scoped = JSON.parse(await driver.inspect('#review')).controls;
     assert.equal(scoped.length, 1);

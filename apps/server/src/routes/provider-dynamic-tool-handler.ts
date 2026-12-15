@@ -69,6 +69,7 @@ export function createProviderDynamicToolHandler(
       headers: {
         authorization: `Bearer ${messageCapability}`,
         "content-type": "application/json",
+        ...(browserOperation === "screenshot" ? {accept: "image/png"} : {}),
         ...(replyStream ? {"x-ponderosa-voice-operation-id":call.operationId ?? call.id} : {}),
       },
       ...(!isDirectory ? { payload: JSON.stringify(workspaceOperation ? {...(call.arguments&&typeof call.arguments==='object'?call.arguments:{}),operation:workspaceOperation} : localMemoryOperation ? {...(call.arguments&&typeof call.arguments==="object"?call.arguments:{}),operation:localMemoryOperation} : browserOperation
@@ -78,10 +79,10 @@ export function createProviderDynamicToolHandler(
           : call.arguments ?? {}) } : {}),
     });
     const success = response.statusCode >= 200 && response.statusCode < 300;
-    if (success && computerUse && response.headers["content-type"] === "image/png") {
+    if (success && (computerUse || browserOperation === "screenshot") && response.headers["content-type"] === "image/png") {
       return {
         success,
-        text: response.headers["x-ponderosa-computer-view"] as string,
+        text: response.headers[computerUse ? "x-ponderosa-computer-view" : "x-ponderosa-browser-artifact"] as string,
         imageUrl: `data:image/png;base64,${response.rawPayload.toString("base64")}`,
       };
     }

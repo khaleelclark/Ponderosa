@@ -1103,8 +1103,21 @@ export function registerAgentRuntimeToolRoutes(
         case "recording_stop":
           if (typeof request.body.recording_id !== "string") throw new BrowserSessionError("recording_id is required");
           return sessionManager.stopRecording(scope, request.body.recording_id);
-        case "screenshot":
-          return { session: sessionManager.get(scope.agentId), artifact: await sessionManager.captureArtifact(scope) };
+        case "screenshot": {
+          const observed = sessionManager.get(scope.agentId);
+          const { artifact, frame } = await sessionManager.captureArtifact(scope);
+          const session = sessionManager.get(scope.agentId);
+          if (activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active) ||
+              !session || session.id !== observed?.id || session.controlOwner !== "agent" ||
+              session.controlEpoch !== observed.controlEpoch || session.activePageId !== observed.activePageId) {
+            return reply.code(409).send({error:"Browser screenshot authority ended during capture."});
+          }
+          if (request.headers.accept === "image/png") {
+            return reply.header("cache-control", "no-store")
+              .header("x-ponderosa-browser-artifact", JSON.stringify(artifact)).type("image/png").send(frame);
+          }
+          return { session, artifact };
+        }
         case "take_control":
           if (borrowingProjectBrowser) {
             return reply.code(409).send({ code: "shared_browser_operator_handoff_required",

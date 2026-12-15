@@ -1779,14 +1779,15 @@ export class ChromeCdpDriver implements BrowserDriver {
       let requestedRoot = null;
       if (requestedSelector) {
         try {
-          requestedRoot = document.querySelector(requestedSelector);
+          const matches = document.querySelectorAll(requestedSelector);
+          requestedRoot = matches.length === 1 ? matches[0] : null;
           if (requestedRoot && !rendered(requestedRoot)) {
             requestedRoot = null;
             requestedRegionError = 'selector_not_visible';
           } else if (requestedRoot) {
-            regionRoots.push({ root: requestedRoot, kind: 'requested', id: 'requested:' + requestedSelector, label: requestedSelector, visibleOnly: false });
+            regionRoots.unshift({ root: requestedRoot, kind: 'requested', id: 'requested:' + requestedSelector, label: requestedSelector, visibleOnly: false });
           } else {
-            requestedRegionError = 'selector_not_found';
+            requestedRegionError = matches.length ? 'selector_ambiguous' : document.readyState === 'loading' ? 'document_loading' : 'selector_not_found';
           }
         } catch {
           requestedRegionError = 'invalid_selector';
@@ -1819,6 +1820,8 @@ export class ChromeCdpDriver implements BrowserDriver {
       return { elements, snapshot: {
         url: location.href,
         title: document.title || '',
+        documentReadyState: document.readyState,
+        fragmentTargetPresent: Boolean(document.querySelector(':target')),
         viewport,
         regions,
         controls,
@@ -1837,6 +1840,8 @@ export class ChromeCdpDriver implements BrowserDriver {
       const snapshot = await projection.evaluate(result => (result as { snapshot: unknown }).snapshot) as {
         url: string;
         title: string;
+        documentReadyState: string;
+        fragmentTargetPresent: boolean;
         viewport: { width: number; height: number; scrollX: number; scrollY: number };
         regions: Array<{ id: string; kind: string; label: string; text: string; truncated: boolean; originalCharacters: number }>;
         controls: Array<Record<string, string | number | boolean | null>>;
@@ -1876,9 +1881,9 @@ export class ChromeCdpDriver implements BrowserDriver {
         regionCharacters[region.id] = encodedRegions[region.id]!.length;
       }
       const previous = this.inspectionCache.get(page.pageId);
-      const changed = snapshot.regions.filter((region) => previous?.regions[region.id] !== encodedRegions[region.id]);
+      const changed = snapshot.regions.filter((region) => region.kind === "requested" || previous?.regions[region.id] !== encodedRegions[region.id]);
       const unchangedRegionIds = snapshot.regions
-        .filter((region) => previous?.regions[region.id] === encodedRegions[region.id])
+        .filter((region) => region.kind !== "requested" && previous?.regions[region.id] === encodedRegions[region.id])
         .map((region) => region.id);
       const removedRegionIds = previous
         ? Object.keys(previous.regions).filter((id) => !(id in encodedRegions))
@@ -1935,6 +1940,8 @@ export class ChromeCdpDriver implements BrowserDriver {
         frameControls,
         url: snapshot.url,
         title: snapshot.title,
+        documentReadyState: snapshot.documentReadyState,
+        fragmentTargetPresent: snapshot.fragmentTargetPresent,
         viewport: snapshot.viewport,
         mode: previous ? (changed.length || removedRegionIds.length ? "incremental" : "unchanged") : "full",
         changedRegions: changed,

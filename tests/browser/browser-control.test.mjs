@@ -9,6 +9,29 @@ import { BrowserSessionError } from '../../apps/server/dist/browser-security.js'
 import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
 import {BrowserObservationBuffer} from '../../apps/server/dist/browser-observation-buffer.js';
 import {chatBrowserOwnerId} from '../../packages/core/dist/index.js';
+import {createProviderDynamicToolHandler} from '../../apps/server/dist/routes/provider-dynamic-tool-handler.js';
+
+test('browser screenshot forwards the PNG as an image and keeps the artifact receipt in text', async () => {
+  const name='ponderosa_browser_screenshot';
+  const png=Buffer.from('89504e470d0a1a0a','hex');
+  const receipt=JSON.stringify({artifactId:'fixture'});
+  let revoked=false;
+  const handler=createProviderDynamicToolHandler({inject:async request=>{
+    assert.equal(request.url,'/api/agent-browser');
+    assert.equal(request.headers.authorization,'Bearer fixture-run');
+    assert.equal(request.headers.accept,'image/png');
+    assert.equal(JSON.parse(request.payload).operation,'screenshot');
+    return revoked
+      ? {statusCode:403,json:()=>({error:'Browser authority ended'})}
+      : {statusCode:200,headers:{'content-type':'image/png','x-ponderosa-browser-artifact':receipt},rawPayload:png};
+  }},[{name}],'fixture-run');
+  const call={name,id:'fixture-call',arguments:{}};
+  assert.deepEqual(await handler(call),{success:true,text:receipt,imageUrl:'data:image/png;base64,'+png.toString('base64')});
+  revoked=true;
+  const refused=await handler(call);
+  assert.equal(refused.success,false);
+  assert.equal(refused.imageUrl,undefined);
+});
 
 test('check 4: native manual conflicts remain typed across the real broker/client and resume in the same session', { skip: process.platform === 'win32' ? 'Unix socket transport; native Windows transport needs qualification' : false }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pbr-'));
