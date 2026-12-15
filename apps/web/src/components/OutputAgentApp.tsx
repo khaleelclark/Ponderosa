@@ -10,7 +10,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ArrowBackIosNewIcon from '@mui/icons-material/ArrowBackIosNew';
 import {IconButton,Tooltip,CircularProgress} from '@mui/material';
 import {MobileNavigationButton} from './MobileNavigationContext';
-import {normalizeAgentTitle,nextIntervalTime} from "@ponderosa/core";
+import {normalizeAgentTitle,nextIntervalTime,normalizeAssistantTimeZone} from "@ponderosa/core";
 import {confirmUnsavedNavigation,useUnsavedForm} from '../reloadSafety';
 import {ConfirmDialog} from './ConfirmationDialogs';
 import {useAppViewport} from '../hooks/useAppViewport';
@@ -75,6 +75,17 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  };
  const [scheduleBase,setScheduleBase]=useState<OutputAgentAppDto>(),[runtimeBase,setRuntimeBase]=useState<OutputAgentAppDto>();
  const status=useQuery({queryKey:['assistant-status'],enabled:assistant,queryFn:({signal})=>requestJson<AssistantStatusDto>('/api/branches/assistant',{signal}),refetchInterval:15000});
+ const savedTimeZone=status.data?.timeZone;
+ const hasAssistant=Boolean(status.data?.app);
+ useEffect(()=>{
+  if(!assistant||!hasAssistant||savedTimeZone)return;
+  const timeZone=normalizeAssistantTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  if(!timeZone)return;
+  void requestJson<AssistantStatusDto>('/api/branches/assistant/time-zone',{
+   method:'PUT',body:JSON.stringify({timeZone,initialize:true}),
+  }).then(result=>client.setQueryData<AssistantStatusDto>(['assistant-status'],current=>
+   current&&!current.timeZone?{...current,timeZone:result.timeZone}:current)).catch(()=>undefined);
+ },[assistant,hasAssistant,savedTimeZone,client]);
  const output=useQuery({queryKey:['output-app',id],enabled:!assistant&&Boolean(id),retry:false,queryFn:({signal})=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(id!)}`,{signal}),refetchInterval:15000});
  const engines=useQuery({queryKey:['output-app-engines'],queryFn:()=>realApi.listEngines()});
  const app=assistant?status.data?.app:output.data;

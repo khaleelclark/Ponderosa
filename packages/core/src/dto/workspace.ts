@@ -49,6 +49,7 @@ export interface BranchFolderDto {
 }
 
 export interface WorkspacePreferencesDto {
+  assistantTimeZone?: string;
   /** Operator opt-in for Computer Use on this Engine host. */
   computerUseEnabled?: boolean;
   /** Explicit operator consent to capture and control the signed-in Mac desktop. */

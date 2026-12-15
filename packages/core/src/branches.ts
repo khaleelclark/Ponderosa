@@ -385,7 +385,13 @@ export interface OutputAgentAppDto {
   runtimeSettings: import('./dto/agents.js').AgentRuntimeSettingsSnapshot;
   pauseOnSpeakerRemoval?: boolean; automatic: boolean; triggerKind: 'manual' | TriggerSourceKind; schedule?: TriggerScheduleConfig; everyMs?: number;
 }
-export interface AssistantStatusDto { enabled: boolean; initialized: boolean; app?: OutputAgentAppDto; waitingForProvider?:boolean; setupError?:{message:string;at:string} }
+export function normalizeAssistantTimeZone(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value || value.length > 100 || !/^[A-Za-z][A-Za-z0-9_+/-]*$/u.test(value)) return;
+  try { return new Intl.DateTimeFormat("en", { timeZone: value }).resolvedOptions().timeZone; }
+  catch { return undefined; }
+}
+
+export interface AssistantStatusDto { timeZone?: string; enabled: boolean; initialized: boolean; app?: OutputAgentAppDto; waitingForProvider?:boolean; setupError?:{message:string;at:string} }
 
 /** Before-entry checkpoint; saved historical frontiers use the separate continuation contract. */
 export interface BranchInitialCheckpointDto {

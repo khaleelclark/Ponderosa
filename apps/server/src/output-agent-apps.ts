@@ -2,6 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {stableJson} from '@ponderosa/agents';
 import type {PortableOutputRoleDto,OutputRoleImportReviewDto} from '@ponderosa/core';
 import type {AgentStore,BranchStore,WorkspaceStore} from '@ponderosa/agents';
+import {normalizeAssistantTimeZone} from '@ponderosa/core';
 import type {AssistantStatusDto,OutputAgentAppDto,AgentPortablePackageDto} from '@ponderosa/core';
 import type {ChatCreator} from './routes/projects.js';
 import type {BranchPackageEngine} from './routes/agent-packages.js';
@@ -159,10 +160,20 @@ export class OutputAgentApps {
     if(speaker)this.initializeReportScan(id);
     return enabled?this.get(id):undefined;
   }
+  saveTimeZone(value: unknown, initialize: boolean): AssistantStatusDto {
+    const timeZone = normalizeAssistantTimeZone(value);
+    if (!timeZone) throw new Error('Enter a valid IANA time zone.');
+    const current = this.workspace.getPreferences().assistantTimeZone;
+    if (current === timeZone || (initialize && current)) return this.status();
+    const cursor = this.workspace.cursor();
+    this.workspace.updatePreferences({assistantTimeZone: timeZone});
+    try { this.publishSince?.(cursor); } catch {/* The preference is already durable. */}
+    return this.status();
+  }
   status():AssistantStatusDto{
     const roles=this.roles();let app:OutputAgentAppDto|undefined;
     if(roles.speakerAgentId)try{app=this.get(roles.speakerAgentId);}catch(error){if(!(error instanceof OutputAppUnavailableError))throw error;}
-    return {enabled:Boolean(app),initialized:roles.initialized,...(app?{app}:{}),
+    return {enabled:Boolean(app),initialized:roles.initialized,timeZone:this.workspace.getPreferences().assistantTimeZone,...(app?{app}:{}),
       ...(!app&&this.waitingForProvider?{waitingForProvider:true}:roles.setupError?{setupError:roles.setupError}:{})};
   }
   defaultScheduledCheck(branchId:string):OutputAgentAppDto|undefined {

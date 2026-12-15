@@ -1463,7 +1463,10 @@ export async function prepareAgentRun(
       const taskId = (payload as {taskId?: unknown} | undefined)?.taskId;
       return kind === 'assistant_task_watch' && typeof taskId === 'string' ? [taskId] : [];
     });
+    const timeZone = workspace.getPreferences().assistantTimeZone;
     return [
+      timeZone ? 'Assistant scheduling context: ' + JSON.stringify({ operatorTimeZone: timeZone }) +
+        '. Interpret unspecified local times in this zone. Use an explicitly requested zone instead when supplied. Persist the chosen zone with recurring schedules.' : '',
       sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +
         '. For work that needs follow-through, create one durable task or update the existing task if the user is providing feedback. Use an inline reply for a quick question.' : '',
       taskIds.length ? 'Assistant watch wakes for task IDs: ' + JSON.stringify(taskIds) +

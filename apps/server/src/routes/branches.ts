@@ -161,6 +161,14 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     catch(error){app.log.error({err:error},'Assistant setup failed; see Assistant settings');}
   });
   app.get('/api/branches/assistant',async()=>context.outputApps.status());
+  app.put('/api/branches/assistant/time-zone',async(request,reply)=>{
+    try {
+      const body=validatedObject(request.body,'Assistant time zone');
+      exactObjectFields(body,['timeZone','initialize'],'Assistant time zone');
+      if(body.initialize!==undefined&&typeof body.initialize!=='boolean')throw new Error('Invalid initialization flag');
+      return context.outputApps.saveTimeZone(body.timeZone,body.initialize===true);
+    } catch(error){return reply.code(400).send({error:(error as Error).message});}
+  });
   app.post<{Body:{agentId:string;expectedSpeakerId:string|null}}>('/api/branches/assistant/speaker',async(request,reply)=>{
     try{
       const body=validatedObject(request.body,'Ponderosa speaker');exactObjectFields(body,['agentId','expectedSpeakerId'],'Ponderosa speaker');
