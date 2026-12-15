@@ -513,6 +513,25 @@ export function registerBrowserRoutes(
           || projectBrowserSessions.get(projectBrowserScope(projectId).agentId)?.location !== "local"
         )) return reply.code(400).send({ error: "Select a supported mode when granting this Chat's Chrome browser to an Agent." });
         const previousGrant = getProjectBrowserGrant(projectId);
+        const preflight = request.body.preflight;
+        if (preflight !== undefined) {
+          if (request.body.owner !== "operator" || request.body.nextRun || projectId === SAVED_BROWSER_SCOPE_ID ||
+              !preflight || ![preflight.sessionId, preflight.pageId, preflight.agentId, preflight.runId]
+                .every(value => typeof value === "string" && value.length > 0)) {
+            return reply.code(400).send({ error: "An exact current Chat browser grant is required for preflight." });
+          }
+          if (!previousGrant || previousGrant.agentId !== preflight.agentId || previousGrant.runId !== preflight.runId) {
+            return reply.code(409).send({ error: "The preflight browser grant changed." });
+          }
+          const session = await projectBrowserSessions.setControl(
+            projectBrowserScope(projectId, previousGrant), "operator", request.body.expectedControlEpoch, preflight,
+          );
+          if (getProjectBrowserGrant(projectId) !== previousGrant) {
+            return reply.code(409).send({ error: "The preflight browser grant changed during handoff." });
+          }
+          deleteProjectBrowserGrant(projectId);
+          return { ...projectBrowserDto(projectId, session), preflightNonDispatch: session.preflightNonDispatch };
+        }
         const controllerProjectId = projectId === SAVED_BROWSER_SCOPE_ID ? request.body.controllerProjectId : projectId;
         if (request.body.owner === "agent" && (!controllerProjectId || !chatExists(controllerProjectId) || projectDeletionInProgress(controllerProjectId))) return reply.code(404).send({ error: "Select an agent from an available chat." });
         if (request.body.owner === "agent") {

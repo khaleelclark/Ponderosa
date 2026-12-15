@@ -617,7 +617,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   private inspectedApplicationButtons = new Map<string, {
-    pageId: string; url: string; name: string; element: import("playwright-core").ElementHandle;
+    pageId: string; url: string; name: string; regionSelector?: string; element: import("playwright-core").ElementHandle;
   }>();
 
   private readonly frameReferences = new Map<string, { frame: import("playwright-core").Frame; targetId: string; url: string }>();
@@ -1270,10 +1270,6 @@ export class ChromeCdpDriver implements BrowserDriver {
     return remote?.value as T;
   }
 
-  private evaluate<T>(expression: string, check?: () => void): Promise<T> {
-    return this.evaluateOn<T>(this.currentPage(), expression, true, check);
-  }
-
   async bindGuardedHostedSubmit(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined> {
     this.hostedSubmitBinding = undefined;
     await this.eventQueue;
@@ -1671,15 +1667,9 @@ export class ChromeCdpDriver implements BrowserDriver {
         changedRegions: [{ id: regionSelector, kind: "requested", text: redactBrowserText(text.slice(0, 4200)), truncated: text.length > 4200, originalCharacters: text.length }],
         _ponderosa: { scope: "requested_frame_region" } });
     }
-    const snapshot = await this.evaluate<{
-      url: string;
-      title: string;
-      viewport: { width: number; height: number; scrollX: number; scrollY: number };
-      regions: Array<{ id: string; kind: string; label: string; text: string; truncated: boolean; originalCharacters: number }>;
-      controls: Array<Record<string, string | number | boolean | null>>;
-      requestedRegion: { selector: string | null; error: string | null };
-      truncation: { regionCharacters: number; regionLimit: number; controlsReturned: number; controlLimit: number };
-    }>(`(() => {
+    const current = await this.playwright.page(page.targetId);
+    check?.();
+    const projection = await current.mainFrame().evaluateHandle(`(() => {
       const requestedSelector = ${JSON.stringify(regionSelector ?? null)};
       const REGION_LIMIT = 4200;
       const CONTROL_LIMIT = 80;
@@ -1801,10 +1791,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       const regions = regionRoots.map((entry) => ({ id: entry.id, kind: entry.kind, label: entry.label, ...textFrom(entry.root, entry.visibleOnly) }));
       const controlSelector = 'a[href],button,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=checkbox],[role=menuitem],[role=tab],[role=combobox],[role=option],[role=radio],[role=switch],[role=spinbutton],[role=slider],[tabindex]';
       const controlRoot = requestedRoot || document;
-      const controls = [...(requestedRoot?.matches(controlSelector) ? [requestedRoot] : []), ...controlRoot.querySelectorAll(controlSelector)]
+      const elements = [...(requestedRoot?.matches(controlSelector) ? [requestedRoot] : []), ...controlRoot.querySelectorAll(controlSelector)]
         .filter(requestedRoot ? rendered : intersectsViewport)
-        .slice(0, CONTROL_LIMIT)
-        .map((el) => {
+        .slice(0, CONTROL_LIMIT);
+      const controls = elements.map((el) => {
           const identity = stableSelector(el);
           const rect = el.getBoundingClientRect();
           const valueRedacted = el instanceof HTMLInputElement && el.type === 'password';
@@ -1822,7 +1812,7 @@ export class ChromeCdpDriver implements BrowserDriver {
             x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height),
           };
         });
-      return {
+      return { elements, snapshot: {
         url: location.href,
         title: document.title || '',
         viewport,
@@ -1835,120 +1825,136 @@ export class ChromeCdpDriver implements BrowserDriver {
           controlsReturned: controls.length,
           controlLimit: CONTROL_LIMIT,
         },
-      };
-    })()`, check);
-    check?.();
-
-    const encodedRegions: Record<string, string> = {};
-    const regionCharacters: Record<string, number> = {};
-    for (const region of snapshot.regions) {
-      encodedRegions[region.id] = JSON.stringify(region);
-      regionCharacters[region.id] = encodedRegions[region.id]!.length;
-    }
-    const previous = this.inspectionCache.get(page.pageId);
-    const changed = snapshot.regions.filter((region) => previous?.regions[region.id] !== encodedRegions[region.id]);
-    const unchangedRegionIds = snapshot.regions
-      .filter((region) => previous?.regions[region.id] === encodedRegions[region.id])
-      .map((region) => region.id);
-    const removedRegionIds = previous
-      ? Object.keys(previous.regions).filter((id) => !(id in encodedRegions))
-      : [];
-    const uncachedCharacters = changed.reduce((sum, region) => sum + regionCharacters[region.id]!, 0);
-    const cachedCharacters = unchangedRegionIds.reduce((sum, id) => sum + (regionCharacters[id] ?? 0), 0);
-    // Stage inspection state until every awaited read has passed the same fence.
-    const frameReferences = new Map(this.frameReferences);
-
-    const frameControls: Array<Record<string, unknown>> = [];
-    const frames: Array<{ selector: string; url: string }> = [];
-    let frameControlsTimedOut = false;
-    for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
-    const current = await this.playwright.page(page.targetId);
-    check?.();
-    // The top document is already represented by the CDP snapshot. Asking
-    // Playwright to enumerate it again can stall while a new popup settles.
-    // Child-frame enrichment is optional. Several stalled frame commands
-    // must not exhaust the overall inspection deadline after the main page was read.
-    let frameTimer: ReturnType<typeof setTimeout> | undefined;
-    const frameBudget = new Promise<undefined>(resolve => { frameTimer = setTimeout(() => resolve(undefined), 1_000); });
-    try {
-      for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
-        check?.();
-        if (frameControls.length >= 80) break;
-        let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
-        if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
-        frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
-        const controls = await Promise.race([frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
-          index, tag: element.tagName.toLowerCase(), id: element.id,
-          name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
-          type: element.getAttribute('type') ?? '',
-        }))).catch(() => []), frameBudget]);
-        check?.();
-        if (!controls) {
-          frameControlsTimedOut = true;
-          break;
-        }
-        for (const control of controls.slice(0, 80 - frameControls.length)) {
-          const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
-          frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
-        }
-      }
-    } finally {
-      clearTimeout(frameTimer);
-    }
-    check?.();
-    // Text-only native application buttons often have no stable CSS identity.
-    // Keep the exact inspected node so a locator cannot silently retarget a replacement.
+      } };
+    })()`);
     const buttons: typeof this.inspectedApplicationButtons = new Map();
-    for (const control of snapshot.controls) {
-      const name = control.name || control.text;
-      if (control.addressable || control.tag !== "button" || control.disabled ||
-          typeof name !== "string" || !/^(?:submit|send)(?: (?:my|the))? application$/i.test(name)) continue;
-      const locator = current.mainFrame().getByRole("button", { name, exact: true });
-      try {
-        if (await this.playwright.run(() => locator.count(), 500) !== 1) continue;
-        const element = await locator.elementHandle({ timeout: 500 });
-        if (!element) continue;
-        if (!await element.isVisible() || !await element.isEnabled()) {
-          await element.dispose();
+    let published = false;
+    try {
+      const snapshot = await projection.evaluate(result => (result as { snapshot: unknown }).snapshot) as {
+        url: string;
+        title: string;
+        viewport: { width: number; height: number; scrollX: number; scrollY: number };
+        regions: Array<{ id: string; kind: string; label: string; text: string; truncated: boolean; originalCharacters: number }>;
+        controls: Array<Record<string, string | number | boolean | null>>;
+        requestedRegion: { selector: string | null; error: string | null };
+        truncation: { regionCharacters: number; regionLimit: number; controlsReturned: number; controlLimit: number };
+      };
+      check?.();
+      for (const [index, control] of snapshot.controls.entries()) {
+        const name = control.name || control.text;
+        if (snapshot.requestedRegion.error || control.addressable || control.tag !== "button" ||
+            (control.role && control.role !== "button") || control.disabled || typeof name !== "string" ||
+            !/^(?:submit|send)(?: (?:my|the))? application$/i.test(name)) continue;
+        const handle = await projection.evaluateHandle((result, index) => (result as { elements: unknown[] }).elements[index], index);
+        const element = handle.asElement();
+        if (!element) {
+          await handle.dispose();
           continue;
         }
-        check?.();
         const target = "inspected:" + randomUUID();
-        buttons.set(target, { element, name, pageId: page.pageId, url: snapshot.url });
-        Object.assign(control, { controlId: target, selector: target, identityKind: "inspected-button", addressable: true });
-      } catch { check?.(); }
+        try {
+          await this.validateInspectedButton(current.mainFrame(), element, name, snapshot.url, regionSelector);
+          check?.();
+          buttons.set(target, { element, name, pageId: page.pageId, url: snapshot.url, regionSelector });
+          Object.assign(control, { controlId: target, selector: target, identityKind: "inspected-button", addressable: true });
+        } catch (error) {
+          check?.();
+          if (!(error instanceof BrowserDriverActionError)) throw error;
+        } finally {
+          if (!buttons.has(target)) await element.dispose().catch(() => {});
+        }
+      }
+
+      const encodedRegions: Record<string, string> = {};
+      const regionCharacters: Record<string, number> = {};
+      for (const region of snapshot.regions) {
+        encodedRegions[region.id] = JSON.stringify(region);
+        regionCharacters[region.id] = encodedRegions[region.id]!.length;
+      }
+      const previous = this.inspectionCache.get(page.pageId);
+      const changed = snapshot.regions.filter((region) => previous?.regions[region.id] !== encodedRegions[region.id]);
+      const unchangedRegionIds = snapshot.regions
+        .filter((region) => previous?.regions[region.id] === encodedRegions[region.id])
+        .map((region) => region.id);
+      const removedRegionIds = previous
+        ? Object.keys(previous.regions).filter((id) => !(id in encodedRegions))
+        : [];
+      const uncachedCharacters = changed.reduce((sum, region) => sum + regionCharacters[region.id]!, 0);
+      const cachedCharacters = unchangedRegionIds.reduce((sum, id) => sum + (regionCharacters[id] ?? 0), 0);
+      // Stage inspection state until every awaited read has passed the same fence.
+      const frameReferences = new Map(this.frameReferences);
+
+      const frameControls: Array<Record<string, unknown>> = [];
+      const frames: Array<{ selector: string; url: string }> = [];
+      let frameControlsTimedOut = false;
+      for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
+      // The top document is already represented by the snapshot. Asking
+      // Playwright to enumerate it again can stall while a new popup settles.
+      // Child-frame enrichment is optional. Several stalled frame commands
+      // must not exhaust the overall inspection deadline after the main page was read.
+      let frameTimer: ReturnType<typeof setTimeout> | undefined;
+      const frameBudget = new Promise<undefined>(resolve => { frameTimer = setTimeout(() => resolve(undefined), 1_000); });
+      try {
+        for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
+          check?.();
+          if (frameControls.length >= 80) break;
+          let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
+          if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
+          frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
+          const controls = await Promise.race([frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
+            index, tag: element.tagName.toLowerCase(), id: element.id,
+            name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
+            type: element.getAttribute('type') ?? '',
+          }))).catch(() => []), frameBudget]);
+          check?.();
+          if (!controls) {
+            frameControlsTimedOut = true;
+            break;
+          }
+          for (const control of controls.slice(0, 80 - frameControls.length)) {
+            const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
+            frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
+          }
+        }
+      } finally {
+        clearTimeout(frameTimer);
+      }
+      check?.();
+      for (const button of this.inspectedApplicationButtons.values()) void button.element.dispose().catch(() => {});
+      this.inspectedApplicationButtons = buttons;
+      published = true;
+      this.inspectionCache.set(page.pageId, { regions: encodedRegions, characters: regionCharacters });
+      this.frameReferences.clear();
+      for (const [key, value] of frameReferences) this.frameReferences.set(key, value);
+      return JSON.stringify({
+        frames,
+        frameControls,
+        url: snapshot.url,
+        title: snapshot.title,
+        viewport: snapshot.viewport,
+        mode: previous ? (changed.length || removedRegionIds.length ? "incremental" : "unchanged") : "full",
+        changedRegions: changed,
+        unchangedRegionIds,
+        removedRegionIds,
+        controls: snapshot.controls,
+        requestedRegion: snapshot.requestedRegion,
+        truncation: { ...snapshot.truncation, ...(frameControlsTimedOut ? { frameControlsTimedOut } : {}) },
+        contextUsage: {
+          uncachedCharacters,
+          cachedCharacters,
+          returnedCharacters: JSON.stringify(changed).length + JSON.stringify(snapshot.controls).length,
+        },
+        _ponderosa: {
+          scope: regionSelector ? "requested_region" : "visible_viewport",
+          stableControlIdentity: true,
+          offscreenContentOmitted: !regionSelector,
+          unchangedRegionsOmitted: Boolean(previous),
+        },
+      }, null, 2);
+    } finally {
+      void projection.dispose().catch(() => {});
+      if (!published) for (const button of buttons.values()) void button.element.dispose().catch(() => {});
     }
-    check?.();
-    for (const button of this.inspectedApplicationButtons.values()) void button.element.dispose().catch(() => {});
-    this.inspectedApplicationButtons = buttons;
-    this.inspectionCache.set(page.pageId, { regions: encodedRegions, characters: regionCharacters });
-    this.frameReferences.clear();
-    for (const [key, value] of frameReferences) this.frameReferences.set(key, value);
-    return JSON.stringify({
-      frames,
-      frameControls,
-      url: snapshot.url,
-      title: snapshot.title,
-      viewport: snapshot.viewport,
-      mode: previous ? (changed.length || removedRegionIds.length ? "incremental" : "unchanged") : "full",
-      changedRegions: changed,
-      unchangedRegionIds,
-      removedRegionIds,
-      controls: snapshot.controls,
-      requestedRegion: snapshot.requestedRegion,
-      truncation: { ...snapshot.truncation, ...(frameControlsTimedOut ? { frameControlsTimedOut } : {}) },
-      contextUsage: {
-        uncachedCharacters,
-        cachedCharacters,
-        returnedCharacters: JSON.stringify(changed).length + JSON.stringify(snapshot.controls).length,
-      },
-      _ponderosa: {
-        scope: regionSelector ? "requested_region" : "visible_viewport",
-        stableControlIdentity: true,
-        offscreenContentOmitted: !regionSelector,
-        unchangedRegionsOmitted: Boolean(previous),
-      },
-    }, null, 2);
   }
 
   private markInteraction(): void {
@@ -1966,11 +1972,25 @@ export class ChromeCdpDriver implements BrowserDriver {
     }
     const { element, name } = target;
     const current = await this.playwright.page(page.targetId);
-    const locator = current.mainFrame().getByRole("button", { name, exact: true });
+    await this.validateInspectedButton(current.mainFrame(), element, name, target.url, target.regionSelector);
+    check?.();
+    return element;
+  }
+
+  private async validateInspectedButton(
+    frame: import("playwright-core").Frame, element: import("playwright-core").ElementHandle, name: string, url: string, regionSelector?: string,
+  ): Promise<void> {
+    // Role/name checks may reject the retained node but can never select a different one.
+    const locator = frame.getByRole("button", { name, exact: true });
     try {
       const matches = await this.playwright.run(() => locator.count(), 1000);
       if (matches > 1) throw new BrowserDriverActionError("selector_ambiguous");
-      if (!matches || !await locator.evaluate((candidate, inspected) => candidate === inspected, element, { timeout: 1000 })) {
+      if (!matches || !await locator.evaluate((candidate, { element, url, regionSelector }) => {
+        if (candidate !== element || candidate.ownerDocument.URL !== url) return false;
+        if (!regionSelector) return true;
+        const regions = candidate.ownerDocument.querySelectorAll(regionSelector);
+        return regions.length === 1 && regions[0]!.contains(candidate);
+      }, { element, url, regionSelector }, { timeout: 1000 })) {
         throw new BrowserDriverActionError("selector_not_found");
       }
       if (!await element.isEnabled() || !await element.isVisible()) {
@@ -1980,8 +2000,6 @@ export class ChromeCdpDriver implements BrowserDriver {
       if (error instanceof BrowserDriverActionError) throw error;
       throw new BrowserDriverActionError("selector_not_found");
     }
-    check?.();
-    return element;
   }
 
   async click(selector: string): Promise<BrowserPageInfo> {

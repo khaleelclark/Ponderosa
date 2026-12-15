@@ -19,6 +19,11 @@ test('a hosted text-only application button retains its inspected node and refus
       const label = req.url === '/send' ? 'Send application' : 'Submit Application';
       const button = `<button ${req.url === '/disabled' ? 'disabled' : ''}>${label}</button>`;
       res.writeHead(200, { 'content-type': 'text/html' });
+      if (req.url === '/scoped') {
+        res.end('<!doctype html><section id="review"><button type="button" role="link">Submit Application</button></section>' +
+          '<section id="other"><button type="button">Submit Application</button></section>');
+        return;
+      }
       res.end(`<!doctype html><form method="post" action="/clicked">${button}${req.url === '/ambiguous' ? button : ''}</form>
         <button id="replace" type="button" onclick="const b=document.querySelector('form button');b.replaceWith(b.cloneNode(true));">Replace</button>`);
     });
@@ -37,6 +42,13 @@ test('a hosted text-only application button retains its inspected node and refus
       await driver.navigate(origin + path);
       return JSON.parse(await driver.inspect()).controls.filter(control => /^(Submit Application|Send application)$/.test(control.text));
     };
+    await driver.navigate(origin + '/scoped');
+    const scoped = JSON.parse(await driver.inspect('#review')).controls;
+    assert.equal(scoped.length, 1);
+    assert.equal(scoped[0].addressable, false, 'a match outside the requested region cannot become its target');
+    assert.equal(scoped[0].selector, null);
+    const [actual] = JSON.parse(await driver.inspect('#other')).controls;
+    assert.match(actual.selector, /^inspected:/);
     const [submit] = await inspect('/submit');
     assert.equal(submit.addressable, true);
     assert.match(submit.selector, /^inspected:/);

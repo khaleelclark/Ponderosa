@@ -12,6 +12,7 @@ import { PONDEROSA_HISTORY_TOOL, PONDEROSA_IMPORT_FILE_TOOL } from "@ponderosa/c
 import type { FastifyInstance } from "fastify";
 import {
   browserUploadEligibility,
+  validBrowserActionSelector,
   BrowserSessionError,
   type BrowserSessionManager,
   type BrowserScope,
@@ -779,7 +780,7 @@ export function registerAgentRuntimeToolRoutes(
         !current.localActionUncertain && projectBrowserGrants.get(chatOwnerId) === initialChatGrant;
     };
     if (operation === "act" && request.body.consequence === "submission" &&
-        (request.body.action !== "click" || typeof request.body.selector !== "string" || !request.body.selector.trim())) {
+        (request.body.action !== "click" || !validBrowserActionSelector(request.body.selector))) {
       return reply.code(409).send({ code: "submission_selector_required",
         error: "Submission requires a verified selector click on the current page." });
     }

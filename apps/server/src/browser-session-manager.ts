@@ -187,7 +187,12 @@ type BrowserAuditEvent = Extract<AgentEvent, {
   type: "browser_session" | "browser_action" | "browser_console" | "browser_screenshot";
 }> | Extract<LogEvent, {type: "generated_artifact"}>;
 
+export function validBrowserActionSelector(selector: unknown): selector is string {
+  return typeof selector === "string" && selector.length <= MAX_SELECTOR_TEXT && Boolean(selector.trim());
+}
+
 interface ManagedSession {
+  preflightGrant?: { agentId: string; runId: string; epoch: number; effectPossible: boolean };
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
   guardedFixtureBinding?: { id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined };
@@ -787,6 +792,10 @@ export class BrowserSessionManager {
       this.assertLifecycle(scope, session, driver, lifecycleEpoch);
       if (owner) this.assertControl(session, owner, controlEpoch);
       driver.setActionActor?.(owner);
+      if (owner === "agent" && affectsRestartReadiness && session.preflightGrant?.epoch === controlEpoch) {
+        // Record before calling a driver. A missed acknowledgment cannot clear this flag.
+        session.preflightGrant.effectPossible = true;
+      }
       const mutationRevision = driver.localMutationRevision?.();
       const wasUncertain = driver.localActionUncertain?.();
       try {
@@ -1143,7 +1152,7 @@ export class BrowserSessionManager {
     if (!session || !sameScope(session.dto, scope) || !grant || grant.agentId !== agentId || grant.runId !== runId || grant.conversationId !== conversationId) return false;
     if (grant.claim) return grant.claim;
     grant.claim = (async () => {
-      try { await this.setControl(scope, "agent", grant.epoch); return true; }
+      try { await this.setControl({ ...scope, actorAgentId: agentId, actorRunId: runId }, "agent", grant.epoch); return true; }
       finally { if (session.nextRun === grant) { session.nextRun = undefined; session.dto = { ...session.dto, nextRunAgentId: undefined }; } }
     })();
     return grant.claim;
@@ -1221,10 +1230,18 @@ export class BrowserSessionManager {
     } finally { this.syncLocalState(session); }
   }
 
-  async setControl(scope: BrowserScope, owner: BrowserControlOwner, expectedEpoch?: number): Promise<BrowserSessionDto> {
+  async setControl(
+    scope: BrowserScope, owner: BrowserControlOwner, expectedEpoch?: number,
+    preflight?: { sessionId: string; pageId: string; agentId: string; runId: string },
+  ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean }> {
     const session = this.ready(scope);
     if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
       throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
+    }
+    if (preflight && (owner !== "operator" || scope.owner?.kind !== "chat" || session.dto.id !== preflight.sessionId ||
+        session.dto.privateSignIn || session.dto.location === "hosted" && session.dto.profileMode !== "disposable" ||
+        session.controlRevocationPending || session.nextRun)) {
+      throw new BrowserSessionError("The preflight browser grant changed.", 409);
     }
     if (session.controlRevocationPending) {
       if (owner === "agent") throw new BrowserSessionError("Finish the pending operator handoff before granting Agent control.", 409);
@@ -1234,9 +1251,23 @@ export class BrowserSessionManager {
       throw new BrowserSessionError("Resume Chrome sharing before giving Agent control.", 409, "chrome_manual_control");
     }
     if (owner === "agent" && session.driver.manualState?.() && session.driver.manualState() !== "automation") throw new BrowserSessionError("Resume agent control explicitly before giving an agent control.", 409);
-    return this.pageAction(scope, session, undefined, undefined, async () => {
+    return this.pageAction(scope, session, undefined, undefined, async driver => {
       if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
         throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
+      }
+      let preflightNonDispatch: boolean | undefined;
+      if (preflight) {
+        const scopeGrant = session.preflightGrant;
+        if (session.dto.controlOwner !== "agent" || !scopeGrant || scopeGrant.epoch !== expectedEpoch ||
+            scopeGrant.agentId !== preflight.agentId || scopeGrant.runId !== preflight.runId ||
+            session.dto.activePageId !== preflight.pageId || driver.localActionUncertain?.()) {
+          throw new BrowserSessionError("The preflight browser grant changed or is uncertain.", 409);
+        }
+        // Older input has left the queue. Input queued behind this handoff
+        // checks the new epoch before it can reach the driver.
+        const pages = await driver.pages();
+        if (pages.activePageId !== preflight.pageId) throw new BrowserSessionError("The preflight tab changed.", 409);
+        preflightNonDispatch = !scopeGrant.effectPossible;
       }
       if (session.dto.controlOwner !== owner) {
         await this.stopNetworkObservation(session);
@@ -1246,19 +1277,26 @@ export class BrowserSessionManager {
         session.lastFrame = undefined;
         // A control handoff is not navigation or teardown. Keep attached files
         // and their staging alive so taking over cannot destroy an open draft.
-        await session.driver!.cancelPendingFileChooser("control_changed");
+        await driver.cancelPendingFileChooser("control_changed");
+        if (preflight && (session.dto.controlOwner !== "agent" || session.dto.controlEpoch !== expectedEpoch ||
+            session.controlRevocationPending)) {
+          throw new BrowserSessionError("The preflight browser grant changed during handoff.", 409);
+        }
         session.dto = {
           ...session.dto, controlOwner: owner, controlEpoch: session.dto.controlEpoch + 1,
           pendingFileChooser: undefined,
           updatedAt: new Date().toISOString(),
         };
+        session.preflightGrant = owner === "agent" && scope.actorAgentId && scope.actorRunId
+          ? { agentId: scope.actorAgentId, runId: scope.actorRunId, epoch: session.dto.controlEpoch, effectPossible: false }
+          : undefined;
         this.emit(scope, {
           type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
           actor: owner, action: "control", summary: `${owner} took browser control`, url: session.dto.url,
         });
         this.lifecycle(session, "control_changed");
       }
-      return publicDto(session);
+      return { ...publicDto(session), ...(preflightNonDispatch !== undefined && { preflightNonDispatch }) };
     });
   }
 
@@ -1279,6 +1317,7 @@ export class BrowserSessionManager {
         updatedAt: new Date().toISOString(),
       };
       session.nextRun = undefined;
+      session.preflightGrant = undefined;
       session.lastFrame = undefined;
       session.agentActivity = undefined;
       session.controlRevocationPending = true;
@@ -1867,7 +1906,8 @@ export class BrowserSessionManager {
     const session = this.ready(scope);
     this.assertControl(session, "agent");
     const action = input.action;
-    const consequence = ["submission", "purchase", "message", "account_change", "other"].includes(String(input.consequence ?? ""))
+    const consequence = typeof input.consequence === "string" &&
+      ["submission", "purchase", "message", "account_change", "other"].includes(input.consequence)
       ? input.consequence as "submission" | "purchase" | "message" | "account_change" | "other"
       : undefined;
     const attemptId = typeof input.attempt_id === "string" && input.attempt_id.length > 0 && input.attempt_id.length <= 120
@@ -1876,7 +1916,7 @@ export class BrowserSessionManager {
     if ((input.consequence !== undefined && !consequence) || (input.attempt_id !== undefined && !attemptId) || Boolean(consequence) !== Boolean(attemptId)) {
       throw new BrowserSessionError("consequential browser actions require both a valid consequence and attempt_id");
     }
-    if (consequence === "submission" && action !== "click") {
+    if (consequence === "submission" && (action !== "click" || !validBrowserActionSelector(input.selector))) {
       throw new BrowserSessionError("Submission requires a verified selector click on the current page.", 409);
     }
     const localSubmission = session.dto.location === "local" && consequence === "submission";

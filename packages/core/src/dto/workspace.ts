@@ -1039,6 +1039,8 @@ export interface SavedBrowserDto {
 export type ChromeBrowserGrantMode = "chrome" | "chrome_with_pine_fallback";
 
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Return an exact Agent grant to the operator and report whether it issued any browser input. */
+  preflight?: { sessionId: string; pageId: string; agentId: string; runId: string };
   /** Chrome routing policy for the current or next exact Run grant. */
   browser?: ChromeBrowserGrantMode;
   /** Required when granting the instance-wide saved browser to a chat's Agent. */

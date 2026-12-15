@@ -743,6 +743,12 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     }));
     assert.equal(firstGrant.activePageId, pageId);
     assert.match(JSON.stringify(f.ok(await f.tool(preparation, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
+    const fence = f.ok(await f.api('PUT', root + '/browser/control', {
+      owner: 'operator', expectedControlEpoch: firstGrant.controlEpoch,
+      preflight: { sessionId: session.id, pageId, agentId: agent.id, runId: firstGrant.controllerRunId },
+    }));
+    assert.equal(fence.preflightNonDispatch, true);
+    assert.equal(fence.controlOwner, 'operator');
     preparation.finish();
     await f.settled(agent.id);
     const returned = f.ok(await f.api('GET', root + '/browser'));
@@ -768,7 +774,14 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     });
     assert.equal(pointer.status, 409);
     assert.match(JSON.stringify(pointer.body), /verified selector/);
+    const oversized = await f.tool(provider, 'ponderosa_browser_act', {
+      action: 'click', selector: '#' + 'a'.repeat(500), page_id: pageId,
+      consequence: 'submission', attempt_id: first,
+    });
+    assert.equal(oversized.status, 409);
+    assert.equal(oversized.body.code, 'submission_selector_required');
     assert.equal(actions(first).length, 0);
+    assert.equal(dispatched, 0);
     f.ok(await click(first));
     assert.deepEqual(actions(first).map(e => [e.action, e.sessionId, e.executionId, e.pageId]), [
       ['submission_dispatch', session.id, controlled.controllerRunId, pageId],
