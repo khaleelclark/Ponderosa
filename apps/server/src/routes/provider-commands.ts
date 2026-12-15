@@ -660,17 +660,32 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
   if(isClosed())return;
   let candidates:{agent_id:string}[];
   const deferFailedRead=()=>new Promise<void>(resolve=>{const timer=setTimeout(resolve,5000);timer.unref?.();});
-  try { candidates=store.sqlite.prepare(`SELECT DISTINCT agent_id FROM provider_context_recovery_requests WHERE state='unsupported_fenced' LIMIT 1000`).all() as {agent_id:string}[]; }
+  try { candidates=store.sqlite.prepare(`SELECT agent_id FROM provider_context_recovery_requests WHERE state='unsupported_fenced'
+    UNION SELECT a.agent_id FROM agent_activations a
+    JOIN activation_sources held ON held.activation_id=a.id AND held.source_kind='settings_transition_reservation_wait'
+    WHERE a.kind='human_message' AND a.state IN ('pending','retry_pending') LIMIT 1000`).all() as {agent_id:string}[]; }
   catch(error){app.log.error({exception:restrictedInternalExceptionDiagnostic(error)},"Context maintenance read unavailable");await deferFailedRead();return;}
   let failedRead=false;
+  let startedNativeMaintenance=false;
   for(const {agent_id:agentId} of candidates) {
     if(isClosed())return;
     let recovery:ReturnType<typeof coordinationV3.contextRecovery.active>;
     try {
     const agent=store.getAgent(agentId);
     recovery=coordinationV3.contextRecovery.active(agentId);
-    if(!agent||!recovery||chatArchiveBlocksAgent(store.sqlite, agentId)||deletingAgentIds.has(agentId)||deletingProjectIds.has(agent.projectId)||
+    if(!agent||chatArchiveBlocksAgent(store.sqlite, agentId)||deletingAgentIds.has(agentId)||deletingProjectIds.has(agent.projectId)||
         activeContextRecoveries.has(agentId)||recoveryContext.unavailable(agentId,agent.projectId))continue;
+    const stopped=store.stoppedProviderSessionBoundary(agentId);
+    const canStartStoppedMaintenance=stopped?.cleanupConfirmed && !startedNativeMaintenance &&
+      engines.get(agent.activeEngine)?.adapter.contextRecoverySupport?.status==='managed_compaction' &&
+      coordinationV3.activeRunCount()<workspace.getPreferences().maxConcurrentAgentRuns &&
+      !recoveryContext.blocker?.(agentId) && !workspace.listDecisions({projectId:agent.projectId,agentId,status:'pending'}).length;
+    if(!recovery&&canStartStoppedMaintenance&&stopped){
+      const boundary={...stopped,sourceRunId:stopped.executionId,sourceFence:stopped.fencingToken};
+      if(coordinationV3.contextRecovery.hasPendingMaintenanceInput(boundary))
+        recovery=coordinationV3.contextRecovery.requestMaintenance(boundary).request;
+    }
+    if(!recovery||recovery.state!=='unsupported_fenced')continue;
     const progress=recovery.progress;
     if(progress?.nextMaintenanceAt&&Date.parse(progress.nextMaintenanceAt)>Date.now())continue;
     const pendingInput=coordinationV3.contextRecovery.hasPendingMaintenanceInput(recovery);
@@ -683,8 +698,14 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
     if(!pendingInput&&!progress?.automaticMaintenance&&!progress?.reconstructionRolloverId&&providerProcessAuthority.count({agentId})===0)continue;
     if(!pendingInput&&!progress?.nativeInvoked)continue;
     if(recoveryContext.blocker?.(agentId)||workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
-    if(!progress?.nativeInvoked && !progress?.reconstructionRolloverId && progress?.phase!=='context_accepted')continue;
-      if(progress?.nativeInvoked) {
+    const canCompact=pendingInput && canStartStoppedMaintenance && recovery.sourceRunId===stopped?.executionId &&
+      recovery.id===coordinationV3.contextRecovery.byKey(agentId,`maintenance:${recovery.sourceRunId}:${recovery.sourceFence}`)?.id &&
+      (!progress || ['reserved','drained'].includes(progress.phase)) && (progress?.maintenanceAttempts??0)<3;
+    if(!canCompact && !progress?.nativeInvoked && !progress?.reconstructionRolloverId && progress?.phase!=='context_accepted')continue;
+      if(canCompact) {
+        startedNativeMaintenance=true;
+        await recoveryContext.recover?.(recovery,'automatic');
+      } else if(progress?.nativeInvoked) {
         // Prefer exact recorded evidence; missing telemetry never authorizes another compact.
         if(!progress.reconstructionRolloverId&&providerProcessAuthority.count({agentId})>0)await recoveryContext.stopRecovery?.(agentId,recovery.id);
         coordinationV3.contextRecovery.reconcileRecordedCompletion(agentId,recovery.id);
