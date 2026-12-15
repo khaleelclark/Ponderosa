@@ -149,7 +149,7 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
   assert.equal(f.tasks.reconcile({includeDue:true,now:external.nextCheckAt}),0);
 });
 
-test("Exact 0054 predecessor upgrades without discarding existing ownership, and accepts a new task",t=>{
+test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{
   const f=fixture(t);
   const input=f.draft();
   f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
@@ -158,6 +158,9 @@ test("Exact 0054 predecessor upgrades without discarding existing ownership, and
   const task = f.tasks.create(f.owner,input);
   assert.equal(task.communicationEventId,input.communicationEventId);
   f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
+  f.reopen();
+  assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  f.store.sqlite.exec("DROP TABLE assistant_worker_retirements; DELETE FROM _schema_version WHERE name='0057_assistant_worker_retirements.sql'");
   f.reopen();
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
 });
