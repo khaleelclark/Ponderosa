@@ -8,6 +8,7 @@ enum Refused: String, Error {
     case graphicalSession, screenRecording, accessibility, desktopLocked
     case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
     case actionUncertain, imageFailed, foregroundRequired
+    case focusUnavailable, focusChanged, geometryChanged, targetAmbiguous, targetNotCapturable
 }
 
 func permissionFailure() -> Refused? {
@@ -208,6 +209,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
     private var target: NSRunningApplication?
     private var application: AXUIElement?
     private var window: AXUIElement?
+    private var captureWindowID: CGWindowID?
     private var width = 0
     private var height = 0
     private var observedBounds: CGRect?
@@ -274,18 +276,22 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         application = ax
         let deadline = ContinuousClock.now + .seconds(5)
         var attemptedRestore = false
+        var foundWindow = false
         repeat {
             try assertTarget()
-            if let (window, _, frame) = try await selectedWindow() {
+            if let (window, captureWindow, frame) = try await selectedWindow() {
                 let scale = min(1, 1600 / max(frame.width, frame.height), sqrt(900_000 / (frame.width * frame.height)))
                 width = max(1, Int(frame.width * scale))
                 height = max(1, Int(frame.height * scale))
                 self.window = window
+                captureWindowID = captureWindow.windowID
                 return
             }
+            let windows: [AXUIElement] = attribute(ax, kAXWindowsAttribute) ?? []
+            let ownedWindows = windows.filter(owned)
+            foundWindow = foundWindow || !ownedWindows.isEmpty
             if !attemptedRestore {
-                let windows: [AXUIElement] = attribute(ax, kAXWindowsAttribute) ?? []
-                if let candidate = backgroundWindow(tracked: nil, listed: windows.filter(owned),
+                if let candidate = backgroundWindow(tracked: nil, listed: ownedWindows,
                                                     same: { CFEqual($0, $1) }),
                    attribute(candidate, kAXMinimizedAttribute) == true,
                    writable(candidate, kAXMinimizedAttribute) {
@@ -297,6 +303,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             }
             try await Task.sleep(for: .milliseconds(150))
         } while ContinuousClock.now < deadline
+        if foundWindow { throw Refused.targetNotCapturable }
         throw Refused.targetUnavailable
     }
 
@@ -316,11 +323,12 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             let minimized: Bool? = attribute(candidate, kAXMinimizedAttribute)
             return owned(candidate) && minimized != true && bounds(candidate) != nil
         }
+        let listed: [AXUIElement] = attribute(application, kAXWindowsAttribute) ?? []
+        if let window { return backgroundWindow(tracked: window, listed: listed.filter(eligible), same: CFEqual) }
         let focused: AXUIElement? = attribute(application, kAXFocusedWindowAttribute)
         let main: AXUIElement? = attribute(application, kAXMainWindowAttribute)
         if let preferred = [focused, main].compactMap({ $0 }).first(where: eligible) { return preferred }
-        let listed: [AXUIElement] = attribute(application, kAXWindowsAttribute) ?? []
-        return backgroundWindow(tracked: window, listed: listed.filter(eligible), same: { CFEqual($0, $1) })
+        return backgroundWindow(tracked: nil, listed: listed.filter(eligible), same: CFEqual)
     }
 
     private func selectedWindow() async throws -> (AXUIElement, SCWindow, CGRect)? {
@@ -328,16 +336,19 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         let inventory = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         try assertTarget()
         let matches = inventory.windows.filter {
-            $0.owningApplication?.processID == target?.processIdentifier && matchingBounds($0.frame, frame)
+            $0.owningApplication?.processID == target?.processIdentifier && matchingBounds($0.frame, frame) &&
+                (captureWindowID == nil || $0.windowID == captureWindowID)
         }
+        if matches.count > 1 { throw Refused.targetAmbiguous }
         guard matches.count == 1, let match = matches.first else { return nil }
         return (candidate, match, frame)
     }
 
-    private func frame() async throws -> Data {
-        observedBounds = nil
+    private func frame(passive: Bool) async throws -> Data {
+        if !passive { observedBounds = nil }
         let started = ProcessInfo.processInfo.systemUptime
-        guard let (window, match, before) = try await selectedWindow() else { throw Refused.targetUnavailable }
+        guard currentWindow() != nil else { throw Refused.targetUnavailable }
+        guard let (window, match, before) = try await selectedWindow() else { throw Refused.targetNotCapturable }
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -346,13 +357,14 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         let image = try await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(desktopIndependentWindow: match), configuration: config)
         try assertTarget()
-        guard bounds(window) == before else { throw Refused.staleFrame }
+        guard bounds(window) == before else { throw Refused.geometryChanged }
         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
               png.count <= 4 * 1024 * 1024 else { throw Refused.imageFailed }
-        self.window = window
-        observedFocus = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
-        observedBounds = before
-        observationStarted = started
+        if !passive {
+            observedFocus = focusedControl()
+            observedBounds = before
+            observationStarted = started
+        }
         return png
     }
 
@@ -382,6 +394,17 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard result == .success else { throw Refused.actionUncertain }
     }
 
+    private func focusedControl() -> AXUIElement? {
+        guard let target else { return nil }
+        let focused: AXUIElement? = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
+        if let focused, owned(focused) { return focused }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else { return nil }
+        let system = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(system, 0.15)
+        let current: AXUIElement? = attribute(system, kAXFocusedUIElementAttribute)
+        return current.flatMap { owned($0) ? $0 : nil }
+    }
+
     private func postTargeted(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
                               point: CGPoint? = nil, requireEditable: Bool = false,
                               assertInputTarget: () throws -> Void) throws {
@@ -391,7 +414,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         }
         guard CGPreflightPostEventAccess() else { throw Refused.accessibility }
         guard let focusedWindow: AXUIElement = attribute(application, kAXFocusedWindowAttribute),
-              CFEqual(focusedWindow, window) else { throw Refused.staleFrame }
+              CFEqual(focusedWindow, window) else { throw Refused.focusChanged }
         if let point {
             var hit: AXUIElement?
             let system = AXUIElementCreateSystemWide()
@@ -402,9 +425,8 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                       CFEqual($0, window)
                   }) == true else { throw Refused.staleFrame }
         } else {
-            guard let focused: AXUIElement = attribute(application, kAXFocusedUIElementAttribute),
-                  let observedFocus, CFEqual(focused, observedFocus),
-                  owned(focused) else { throw Refused.staleFrame }
+            guard let focused = focusedControl(), let observedFocus else { throw Refused.focusUnavailable }
+            guard CFEqual(focused, observedFocus) else { throw Refused.focusChanged }
             let role: String? = attribute(focused, kAXRoleAttribute)
             let subrole: String? = attribute(focused, kAXSubroleAttribute)
             guard backgroundSafeRole(role, subrole: subrole) else { throw Refused.secureInput }
@@ -474,7 +496,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                     backgroundSafeRole(role, subrole: subrole) &&
                     (!requireWritable || self.writable(element, kAXSelectedTextAttribute))
             }
-            let focused: AXUIElement? = application.flatMap { attribute($0, kAXFocusedUIElementAttribute) }
+            let focused = focusedControl()
             let editableTarget: AXUIElement?
             if let focused, owned(focused), editable(focused, false),
                let owningWindow: AXUIElement = attribute(focused, kAXWindowAttribute), CFEqual(owningWindow, window) {
@@ -528,8 +550,8 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         do {
             try assertTarget()
             switch request.op {
-            case "frame":
-                let png = try await frame()
+            case "frame", "preview":
+                let png = try await frame(passive: request.op == "preview")
                 output.send(Reply(id: request.id, ok: true, revision: revision, png: png))
             case "input":
                 guard let window else { throw Refused.targetUnavailable }

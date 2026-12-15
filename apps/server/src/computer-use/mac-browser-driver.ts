@@ -145,7 +145,7 @@ export async function startMacBrowserComputerUse(options: MacBrowserDesktopOptio
 
     return {
       ...size, lost: lost.signal,
-      async frame(operationSignal) {
+      async frame(operationSignal, passive) {
         if (closed || closing) throw new Error("Browser is closing.");
         const captureRevision = revision;
         const boundary = AbortSignal.any([lifetime, operationSignal]);
@@ -165,7 +165,7 @@ export async function startMacBrowserComputerUse(options: MacBrowserDesktopOptio
             png.readUInt32BE(16) !== size.width || png.readUInt32BE(20) !== size.height) throw new Error("Invalid Browser frame.");
         // A simultaneous capture can paint the viewer but cannot authorize input
         // across a dispatch. ComputerUseSessions owns viewer/Agent authority.
-        if (captureRevision === revision && !inputPending) observed = true;
+        if (!passive && captureRevision === revision && !inputPending) observed = true;
         return png;
       },
       async input(value, operationSignal) {

@@ -9,7 +9,7 @@ import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, typ
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 type Packet = Record<string, unknown>;
-type Operation = "frame" | "input" | "close";
+type Operation = "frame" | "preview" | "input" | "close";
 const maxDimension = 1920;
 const maxPixels = 950_000;
 const maxFrameBytes = 4 * 1024 * 1024;
@@ -87,6 +87,10 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(403, "mac_desktop_screen_recording", "Grant Screen Recording in Computer Use settings.");
     case "accessibility":
       return new ComputerUseError(403, "mac_desktop_accessibility", "Grant Accessibility in Computer Use settings.");
+    case "targetAmbiguous":
+      return new ComputerUseError(409, "mac_app_window_ambiguous", "Choose the intended window in the Mac app and reopen Computer Use.");
+    case "targetNotCapturable":
+      return new ComputerUseError(409, "mac_app_window_not_capturable", "Bring the target window into the current stage or Space, then inspect again.");
     case "targetUnavailable":
       return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
     case "foregroundRequired":
@@ -103,8 +107,13 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
       return new ComputerUseInputRefusal(409, "operator_active", "Recent local input takes priority. Wait briefly and inspect again. The target app can stay in front.");
-    case "staleFrame":
+    case "focusUnavailable":
+      return new ComputerUseInputRefusal(409, "mac_app_focus_unavailable", "macOS could not identify the focused control. Focus the target control and inspect again.");
+    case "focusChanged":
+      return new ComputerUseInputRefusal(409, "mac_app_focus_changed", "The target window or control lost focus. Inspect the app again before entering input.");
     case "geometryChanged":
+      return new ComputerUseInputRefusal(409, "mac_app_geometry_changed", "The target window moved or resized. Inspect a fresh frame.");
+    case "staleFrame":
       return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Desktop frame before acting.");
     case "unsupportedInput":
     case "invalidInput":
@@ -255,7 +264,7 @@ export function createMacDesktopLauncher(
       if (typeof packet.event === "string" && packet.id === undefined) { notify(packet); return; }
       if (!pending || packet.id !== pending.id || typeof packet.ok !== "boolean" ||
           (!packet.ok && typeof packet.code !== "string")) throw protocolError();
-      if (pending.op === "frame" && packet.ok &&
+      if ((pending.op === "frame" || pending.op === "preview") && packet.ok &&
           (typeof packet.revision !== "number" || !Number.isSafeInteger(packet.revision) ||
             packet.revision < pending.revision || packet.revision > revision)) throw protocolError();
       if (pending.op === "input" && packet.ok) {
@@ -349,18 +358,18 @@ export function createMacDesktopLauncher(
 
     return {
       width, height, mode: "separate", lost: lost.signal, close,
-      async frame(signal) {
+      async frame(signal, passive) {
         assertOperation(signal);
-        observation = undefined;
+        if (!passive) observation = undefined;
         const before = revision;
-        const response = await bounded(send("frame"), times.response, AbortSignal.any([options.signal, signal]));
+        const response = await bounded(send(passive ? "preview" : "frame"), times.response, AbortSignal.any([options.signal, signal]));
         assertOperation(signal);
         if (!response.ok) throw nativeError(response.code);
         if (response.revision !== before || revision !== before) throw nativeError("staleFrame");
         let png: Buffer;
         try { png = decodeFrame(response.png, width, height); }
         catch (error) { fail(error); throw error; }
-        observation = revision;
+        if (!passive) observation = revision;
         return png;
       },
       async input(input, signal) {
@@ -371,7 +380,10 @@ export function createMacDesktopLauncher(
         const response = await bounded(send("input", { revision: frame, input }), times.response,
           AbortSignal.any([options.signal, signal]));
         assertOperation(signal);
-        if (!response.ok) throw nativeError(response.code);
+        if (!response.ok) {
+          if (response.code === "humanActive") options.onOperatorInput();
+          throw nativeError(response.code);
+        }
       },
     };
   };

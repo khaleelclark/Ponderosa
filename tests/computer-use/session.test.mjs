@@ -230,3 +230,93 @@ test("Mac Desktop accepts Return and Shift+Return without enabling global shortc
     assert.throws(() => parseComputerInput({ kind: "key", key }, 100, 60, "desktop"), { code: "invalid_input" });
   }
 });
+
+for (const order of ["input before preview finishes", "input after preview finishes", "preview fails", "preview is canceled"]) {
+  test(`passive Mac viewing preserves the Agent observation when ${order}`, async () => {
+    const { sessions, owner, desktop, actions } = fixture();
+    const a = owner("observed-mac");
+    const view = await sessions.open(a, "desktop");
+    const session = sessions.byAgent(a.run);
+    let capturedFocus = 0, previewCount = 0;
+    const preview = Promise.withResolvers();
+    desktop.frame = async (_signal, passive) => {
+      if (passive) {
+        previewCount++;
+        return preview.promise;
+      }
+      capturedFocus++;
+      return png;
+    };
+    desktop.input = async action => {
+      assert.equal(capturedFocus, 1);
+      actions.push(action);
+    };
+    const observed = await sessions.frame(session, false);
+    const polling = sessions.frame(sessions.byOperator(view.id), true);
+    assert.equal(previewCount, 1);
+    const otherViewer = await sessions.frame(sessions.byOperator(view.id), true);
+    assert.equal(otherViewer.view.revision, observed.view.revision);
+    assert.equal(previewCount, 1);
+    let action;
+    if (order === "input before preview finishes") {
+      action = sessions.input(session, false, click, observed.view.revision);
+      await Promise.resolve();
+      assert.equal(actions.length, 0);
+      assert.equal((await sessions.frame(session, true)).view.revision, observed.view.revision);
+      assert.equal(previewCount, 1);
+    }
+    if (order === "preview fails" || order === "preview is canceled") {
+      preview.reject(order === "preview is canceled" ? new DOMException("Canceled", "AbortError") : new Error("capture refused"));
+      await assert.rejects(polling, { code: "frame_unavailable" });
+    } else {
+      preview.resolve(png);
+      assert.equal((await polling).view.revision, observed.view.revision);
+    }
+    await (action ?? sessions.input(session, false, click, observed.view.revision));
+    assert.deepEqual(actions, [click]);
+    await assert.rejects(sessions.input(session, false, click, observed.view.revision), { code: "fresh_screen_required" });
+    await sessions.shutdown();
+  });
+}
+
+test("a second Agent observation supersedes the first under a new revision", async () => {
+  const { sessions, owner, actions } = fixture();
+  const a = owner("run");
+  await sessions.open(a, "desktop");
+  const session = sessions.byAgent(a.run);
+  const first = await sessions.frame(session, false);
+  const second = await sessions.frame(session, false);
+  assert.notEqual(first.view.revision, second.view.revision);
+  await assert.rejects(sessions.input(session, false, click, first.view.revision), { code: "fresh_screen_required" });
+  await sessions.input(session, false, click, second.view.revision);
+  assert.deepEqual(actions, [click]);
+  await sessions.shutdown();
+});
+
+for (const interrupt of ["Stop", "operator input"]) {
+  test(`${interrupt} fences an Agent action waiting for a passive Mac frame`, async () => {
+    const { sessions, owner, desktop, actions } = fixture();
+    const a = owner("run");
+    await sessions.open(a, "desktop");
+    const session = sessions.byAgent(a.run);
+    const preview = Promise.withResolvers();
+    desktop.frame = async (_signal, passive) => passive ? preview.promise : png;
+    const { view } = await sessions.frame(session, false);
+    const polling = sessions.frame(session, true);
+    if (interrupt === "Stop") polling.catch(() => {});
+    const agent = assert.rejects(sessions.input(session, false, click, view.revision), {
+      code: interrupt === "Stop" ? "desktop_lost" : "fresh_screen_required",
+    });
+    const operatorAction = { kind: "type", text: "operator fixture" };
+    const control = interrupt === "Stop"
+      ? sessions.stop(session)
+      : sessions.input(session, true, operatorAction, sessions.status().revision);
+    preview.resolve(png);
+    if (interrupt === "Stop") await assert.rejects(polling, { code: "desktop_lost" });
+    else await polling;
+    await control;
+    await agent;
+    assert.deepEqual(actions, interrupt === "Stop" ? [] : [operatorAction]);
+    await sessions.shutdown();
+  });
+}

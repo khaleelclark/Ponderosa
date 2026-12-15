@@ -243,3 +243,29 @@ test("rejects oversized dimensions before accepting Mac screen frames", async ()
   const f = fixture({ startup: { ...ready, width: 1920, height: 900 } });
   await assert.rejects(f.launch(desktopOptions()), { code: "mac_desktop_protocol" });
 });
+
+test("Mac preview uses a distinct command and cannot grant or consume the native observation", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  const preview = async () => {
+    const frame = desktop.frame(options.signal, true);
+    responds(f, "preview", { revision: 0, png });
+    await frame;
+  };
+  await preview();
+  await assert.rejects(desktop.input({ kind: "key", key: "Enter" }, options.signal), { code: "fresh_screen_required" });
+  await takeFrame(f, desktop);
+  await preview();
+  const failing = desktop.frame(options.signal, true);
+  const previewId = f.requests.at(-1).id;
+  f.reply({ id: previewId, ok: false, code: "imageFailed" });
+  await assert.rejects(failing, { code: "mac_desktop_unavailable" });
+  const input = desktop.input({ kind: "key", key: "Enter" }, options.signal);
+  assert.equal(responds(f, "input", { revision: 1 }).revision, 0);
+  await input;
+  const close = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await close;
+});

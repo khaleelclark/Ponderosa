@@ -6,7 +6,7 @@ export interface ComputerUseDesktop {
   width: number;
   height: number;
   mode?: ComputerUseSession["mode"];
-  frame(signal: AbortSignal): Promise<Buffer>;
+  frame(signal: AbortSignal, passive?: boolean): Promise<Buffer>;
   input(input: ComputerUseInput, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
   lost?: AbortSignal;
@@ -30,6 +30,8 @@ interface DesktopOwner {
   report?(phase: Extract<AgentEvent, { type: "computer_use_control" }>["phase"], app: ComputerUseApp): void;
 }
 
+type Observation = { png: Buffer; view: ComputerUseSession };
+
 interface Session {
   id: string;
   app: ComputerUseApp;
@@ -42,7 +44,9 @@ interface Session {
   closing?: Promise<void>;
   cleanupFailed?: boolean;
   retryStartupCleanup?: () => Promise<void>;
-  capture?: { revision: number; done: Promise<Buffer> };
+  capture?: Promise<Observation>;
+  viewerCapture?: Promise<Observation>;
+  latestFrame?: Observation;
   revision: number;
   observation?: number;
   humanUntil: number;
@@ -222,41 +226,67 @@ export class ComputerUseSessions {
     }
   }
 
-  async frame(session: Session, human: boolean): Promise<{ png: Buffer; view: ComputerUseSession }> {
+  async frame(session: Session, human: boolean): Promise<Observation> {
     this.assertCurrent(session);
-    if (!human) {
-      // Agent snapshots wait briefly for the user to finish. A viewer snapshot
-      // stays live during intervention and never authorizes Agent input.
-      const deadline = Date.now() + 6_000;
-      while (session.operation?.human || session.humanUntil > Date.now()) {
-        if (Date.now() >= deadline) throw new ComputerUseError(409, "operator_active", "The operator is interacting. Wait for a fresh screen before acting.");
-        await delay(200, undefined, { signal: session.controller.signal }).catch(() => { throw lost(); });
-        this.assertCurrent(session);
-      }
+    if (human) return this.viewerFrame(session);
+
+    const deadline = Date.now() + 6_000;
+    while (session.operation?.human || session.humanUntil > Date.now()) {
+      if (Date.now() >= deadline) throw new ComputerUseError(409, "operator_active", "The operator is interacting. Wait for a fresh screen before acting.");
+      await delay(200, undefined, { signal: session.controller.signal }).catch(() => { throw lost(); });
+      this.assertCurrent(session);
     }
+    if (session.operation) throw this.refresh();
+    if (!session.capture) {
+      if (session.observation === session.revision) session.revision++;
+      session.observation = undefined;
+      const revision = session.revision;
+      const done = async () => {
+        if (session.viewerCapture) await session.viewerCapture.catch(() => {});
+        this.assertCurrent(session);
+        if (session.revision !== revision || session.operation) throw this.refresh();
+        const frame = await this.captureFrame(session, false);
+        if (session.operation || session.revision !== revision) throw this.refresh();
+        session.observation = revision;
+        session.latestFrame = frame;
+        if (session.observedHumanActions !== session.humanActions) session.owner.report?.("resumed", session.app);
+        session.observedHumanActions = session.humanActions;
+        return frame;
+      };
+      session.capture = done().finally(() => { session.capture = undefined; });
+    }
+    return session.capture;
+  }
+
+  private viewerFrame(session: Session): Promise<Observation> {
+    if (session.operation || session.capture) {
+      if (session.latestFrame) return Promise.resolve(session.latestFrame);
+      throw new ComputerUseError(409, "capture_busy", "Computer Use is busy. Wait for the next preview.");
+    }
+    if (session.viewerCapture) {
+      return session.latestFrame ? Promise.resolve(session.latestFrame) : session.viewerCapture;
+    }
+    session.viewerCapture = this.captureFrame(session, true)
+      .then(frame => { session.latestFrame = frame; return frame; })
+      .finally(() => { session.viewerCapture = undefined; });
+    return session.viewerCapture;
+  }
+
+  private async captureFrame(session: Session, passive: boolean): Promise<Observation> {
     const revision = session.revision;
-    // Capture is read-only and independent of input. Revalidate after it returns.
-    if ((session.operation && (!human || session.app === "desktop" || session.desktop!.mode === "foreground")) ||
-        (session.capture && session.capture.revision !== revision)) throw this.refresh();
-    session.capture ??= {
-      revision,
-      done: session.desktop!.frame(session.controller.signal).finally(() => { session.capture = undefined; }),
-    };
-    const png = await session.capture.done.catch(error => {
+    let png: Buffer;
+    try {
+      png = await session.desktop!.frame(session.controller.signal, passive);
+    } catch (error) {
+      this.assertCurrent(session);
       if (error instanceof ComputerUseError) throw error;
       throw new ComputerUseError(503, "frame_unavailable", "The current screen could not be captured.");
-    });
+    }
     this.assertCurrent(session);
-    if (revision !== session.revision || (!human && session.operation)) throw this.refresh();
     if (png.length > maxFrameBytes || !png.subarray(0, 8).equals(pngSignature)) {
       throw new ComputerUseError(503, "invalid_frame", "The host returned an invalid screen image.");
     }
-    if (!human) {
-      session.observation = revision;
-      if (session.observedHumanActions !== session.humanActions) session.owner.report?.("resumed", session.app);
-      session.observedHumanActions = session.humanActions;
-    }
-    return { png, view: this.dto(session) };
+    return { png, view: { ...this.dto(session), revision } };
   }
 
   async input(session: Session, human: boolean, value: unknown, revision: unknown): Promise<ComputerUseSession> {
@@ -278,20 +308,22 @@ export class ComputerUseSessions {
       if (staleHumanFrame) throw this.refresh();
     }
     const controller = new AbortController();
+    let dispatched = false;
     const done = Promise.resolve().then(async () => {
       if (preceding) await preceding.done.catch(() => {});
+      if (session.viewerCapture) await session.viewerCapture.catch(() => {});
+      if (human) await session.capture?.catch(() => {});
       this.assertCurrent(session);
       const signal = AbortSignal.any([session.controller.signal, controller.signal]);
       signal.throwIfAborted();
-      if (human && (session.app === "desktop" || session.desktop!.mode === "foreground")) {
+      if (human && (session.app !== "editor" || session.desktop!.mode === "foreground")) {
         // A queued keyboard command needs a fresh native observation. It can
         // never reuse a view consumed by the preceding command.
-        await session.capture?.done.catch(() => {});
-        signal.throwIfAborted();
         await session.desktop!.frame(signal);
         this.assertCurrent(session);
         signal.throwIfAborted();
       }
+      dispatched = true;
       await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();
@@ -306,6 +338,12 @@ export class ComputerUseSessions {
       return this.dto(session);
     } catch (error) {
       if (error instanceof ComputerUseInputRefusal) throw error;
+      if (!dispatched) {
+        if (session.controller.signal.aborted) throw lost();
+        if (controller.signal.aborted) throw this.refresh();
+        if (error instanceof ComputerUseError) throw error;
+        throw new ComputerUseError(503, "frame_unavailable", "The current screen could not be captured before input.");
+      }
       throw new ComputerUseError(409, "input_uncertain", "The input may have taken effect. Inspect the current screen before retrying.");
     } finally {
       if (session.operation === operation) {
@@ -346,7 +384,7 @@ export class ComputerUseSessions {
     session.controller.abort();
     if (!session.closing) {
       session.closing = (async () => {
-        await Promise.allSettled([session.operation?.done, session.capture?.done]);
+        await Promise.allSettled([session.operation?.done, session.capture, session.viewerCapture]);
         const desktop = await session.started.catch(() => undefined);
         if (desktop) await desktop.close();
         else await session.retryStartupCleanup?.();

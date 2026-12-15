@@ -1,6 +1,6 @@
 import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, SAVED_BROWSER_SCOPE_ID, type AgentEvent, type ComputerUseApp, type ComputerUseStatus } from "@ponderosa/core";
 import { CapabilityPolicyStore, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
@@ -77,6 +77,23 @@ function handleError(error: unknown, reply: FastifyReply) {
   return reply.code(503).send({ code: "desktop_unavailable", error: "The Engine desktop is unavailable." });
 }
 
+async function measure<T>(
+  request: FastifyRequest, fields: { stage: string; runId?: string; sessionId?: string; revision?: number },
+  action: () => Promise<T>,
+): Promise<T> {
+  const start = performance.now();
+  let outcome = "ok";
+  try {
+    return await action();
+  } catch (error) {
+    outcome = error instanceof ComputerUseError ? error.code : "desktop_unavailable";
+    throw error;
+  } finally {
+    // This record deliberately omits input, URLs, and frame contents.
+    request.log.info({ ...fields, outcome, durationMs: performance.now() - start }, "Computer Use operation");
+  }
+}
+
 export function registerComputerUseRoutes(app: FastifyInstance, context: Context): void {
   const { store, workspace, sessions } = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
@@ -125,7 +142,9 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
 
   app.get<{ Querystring: { sessionId?: string } }>("/api/computer-use/frame", async (request, reply) => {
     try {
-      const { png, view } = await sessions.frame(sessions.byOperator(request.query.sessionId), true);
+      const session = sessions.byOperator(request.query.sessionId);
+      const { png, view } = await measure(request, { stage: "viewer_preview", sessionId: session.id, revision: session.revision },
+        () => sessions.frame(session, true));
       return reply.type("image/png").header("x-ponderosa-frame-revision", String(view.revision)).send(png);
     } catch (error) { return handleError(error, reply); }
   });
@@ -133,7 +152,8 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown } }>("/api/computer-use/input", { bodyLimit: 8 * 1024 }, async (request, reply) => {
     try {
       const session = sessions.byOperator(request.body?.sessionId);
-      return await sessions.input(session, true, request.body?.input, request.body?.revision);
+      return await measure(request, { stage: "operator_input", sessionId: session.id, revision: session.revision },
+        () => sessions.input(session, true, request.body?.input, request.body?.revision));
     } catch (error) { return handleError(error, reply); }
   });
 
@@ -186,7 +206,9 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           if (observe !== true) return view;
           try {
             const current = sessions.byAgent(run);
-            if (current.id === view.id) return sendObservation(await sessions.frame(current, false));
+            if (current.id === view.id) return sendObservation(await measure(request, {
+              stage: "post_action_observation", runId: run.runId, sessionId: current.id, revision: current.revision,
+            }, () => sessions.frame(current, false)));
           } catch {
             // The open or input succeeded. A failed capture must never invite replay.
           }
@@ -233,10 +255,14 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         }
         const session = sessions.byAgent(run);
         if (operation === "inspect" || operation === "wait_for_operator") {
-          return sendObservation(operation === "inspect"
-            ? await sessions.frame(session, false) : await sessions.waitForOperator(session));
+          return sendObservation(await measure(request, {
+            stage: operation, runId: run.runId, sessionId: session.id, revision: session.revision,
+          }, () => operation === "inspect" ? sessions.frame(session, false) : sessions.waitForOperator(session)));
         }
-        if (operation === "input") return await observeCompleted(await sessions.input(session, false, input, revision));
+        if (operation === "input") return await observeCompleted(await measure(request, {
+          stage: "agent_input", runId: run.runId, sessionId: session.id,
+          revision: typeof revision === "number" && Number.isSafeInteger(revision) ? revision : undefined,
+        }, () => sessions.input(session, false, input, revision)));
         if (operation === "close") {
           await sessions.close(session);
           return { closed: true };
