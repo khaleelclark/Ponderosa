@@ -164,7 +164,8 @@ function ConversationMessageComponent({
         onVisible: !provisional&&onVisible ? reportVisibility : undefined,
         body: (
           <ChatMessageBody
-                  artifactSource={message}
+            artifactSource={message}
+            document={message.document}
             text={visibleText}
             collaborationRecipients={collaborationRecipients}
             agentMentions={message.agentMentions}

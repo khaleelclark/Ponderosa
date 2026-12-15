@@ -1034,6 +1034,8 @@ export interface InboxItemDto {
   createdAt: string;
   attachments?: CommunicationAttachmentDto[];
   artifactIds?: string[];
+  document?: CommunicationDocumentReference;
+  citations?: VerifiedCitationDto[];
   /** Durable per-recipient execution evidence for this authored Communication. */
   deliveryReceipts?: MessageDeliveryReceiptDto[];
   /** Present only when this source item determines one exact active DM target. */

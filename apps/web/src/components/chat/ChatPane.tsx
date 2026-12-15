@@ -514,11 +514,12 @@ function ChatPaneComponent({
               body: (
                 <ChatMessageBody
                   artifactSource={message}
+                  document={message.document}
                   text={visibleText}
                   collaborationRecipients={message.communicationIntent === "collaboration" ? message.collaborationRecipients ?? [] : undefined}
                   agentMentions={message.agentMentions}
                   citations={message.citations}
-                  collapseLongMessage={receivedInput}
+                  collapseLongMessage={receivedInput || message.role === "assistant"}
                   compactMarkdown
                   agentIdForHandle={agentIdForHandle}
                   agentMentionForHandle={handle =>

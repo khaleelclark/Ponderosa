@@ -26,6 +26,37 @@ export function closedPonderosaFence(source: string, node: Node): boolean {
 }
 
 const markdown = unified().use(remarkParse).use(remarkGfm);
+
+/** Return a root-block boundary, keeping the first complete content block. */
+export function messageExcerptBlocks(source: string): number | undefined {
+  const blocks = (markdown.parse(source) as Node).children?.filter(node => node.type !== "definition") ?? [];
+  const firstContent = blocks.findIndex(node => node.type !== "heading");
+  if (firstContent < 0) return undefined;
+  const boundary = blocks.findIndex((node, index) =>
+    index > firstContent && ((node.position?.end.offset ?? 0) > 1400 || (node.position?.end.line ?? 0) > 18));
+  return boundary < 0 ? undefined : boundary;
+}
+
+/** Preserve definitions from the whole message so excerpt links keep their targets. */
+export function remarkMessageExcerpt({ blocks }: { blocks?: number }) {
+  return (root: Node): void => {
+    if (blocks === undefined || !root.children) return;
+    const definitions: Node[] = [];
+    const visit = (node: Node): void => {
+      if (!node.children) return;
+      node.children = node.children.filter(child => {
+        if (child.type === "definition") {
+          definitions.push(child);
+          return false;
+        }
+        visit(child);
+        return true;
+      });
+    };
+    visit(root);
+    root.children = [...root.children.slice(0, blocks), ...definitions];
+  };
+}
 /** The same closed fence and eight-block budget used by the actual renderer. */
 export function messageVisualizationArtifactIds(source: string): string[] {
   if (!source.toLowerCase().includes("ponderosa")) return [];

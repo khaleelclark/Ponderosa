@@ -752,6 +752,9 @@ export function registerAgentCommunicationRoutes(
     const document = primaryArtifact ? {
       id: replayCommunication?.document?.id ?? primaryArtifact.id,
       artifactId: primaryArtifact.id,
+      ...(replayCommunication?.document?.presentation
+        ? { presentation: replayCommunication.document.presentation }
+        : !replay && documentTitle ? { presentation: "attachment" as const } : {}),
       title: primaryArtifact.title,
       mediaType: "text/markdown" as const,
       byteLength: primaryArtifact.byteLength,
