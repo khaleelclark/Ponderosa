@@ -65,6 +65,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const ownerGeneration=useRef(0),mounted=useRef(false);
  const [automatic,setAutomatic]=useState(true),[minutes,setMinutes]=useState('10'),[model,setModel]=useState(''),[engine,setEngine]=useState('');
  const [route,setRoute]=useState<BranchRoute>();
+ const [routeOwnerKey,setRouteOwnerKey]=useState('');
  const [browserRoute,setBrowserRoute]=useState<Extract<NonNullable<BranchRoute['workspace']>,{kind:'browser'}>>();
  const [activityOpen,setActivityOpen]=useState(false);
  const closeActivity=()=>setActivityOpen(false);
@@ -91,7 +92,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const app=assistant?(status.isError?undefined:status.data?.app):output.data;
  const displayName=app?.title??(assistant?'Assistant':'Chat');
  useEffect(()=>{if(assistant)document.title=`${displayName} · Ponderosa`;},[assistant,displayName]);
- const ownerKey=app?`${app.branchId}:${app.chatId}:${app.agentId}`:'';
+ const ownerKey=app?`${app.branchId}:${app.projectId}:${app.chatId}:${app.agentId}`:'';
  // The Core host has its own QueryClient; refresh its GET projection, never its setup POST.
  useEffect(()=>{if(assistant&&app)onIdentityChanged?.();},[assistant,ownerKey,app?.title]);
  // Fence feedback before paint and invalidate late completions, including A → B → A.
@@ -101,6 +102,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   return()=>{mounted.current=false;ownerGeneration.current++;};
  },[ownerKey]);
  useEffect(()=>{
+  setRouteOwnerKey(ownerKey);
   if(!app){setRoute(undefined);return;}
   setStandaloneWorkspaceOwner({branchId:app.branchId,chatId:app.chatId});
   setRoute({branchId:app.branchId,tab:'chats',chatId:app.chatId,workspace:{kind:'agent',projectId:app.projectId,agentId:app.agentId,view:'chat'}});
@@ -216,7 +218,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   {!app&&assistant&&status.data?.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography color="text.secondary">Assistant will be ready after you connect a provider with an available model.</Typography><Button href="/settings/providers">Open Provider Settings</Button></Stack>}
   {!app&&assistant&&status.data?.initialized&&!status.data.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography component="h2" sx={{fontSize:'1.5rem',fontWeight:600}}>Your Assistant Is Paused</Typography><Typography color="text.secondary">Enable Assistant to continue your conversation.</Typography><Button disabled={busy} onClick={()=>void configure(true)}>Enable Assistant</Button></Stack>}
   {!app&&(assistant?status.isPending||busy:output.isPending)&&<Stack role="status" alignItems="center" justifyContent="center" spacing={2} sx={{flex:1,p:3}}><CircularProgress size={24}/><Typography color="text.secondary">Opening your conversation…</Typography></Stack>}
-  {app&&route?.branchId===app.branchId&&route.chatId===app.chatId&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats key={ownerKey} standalone browserOverlayHost={browserOverlayHost} browserOverlay={browserRoute} onCloseBrowserOverlay={closeBrowser} branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
+  {app&&route&&routeOwnerKey===ownerKey&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats key={ownerKey} standalone browserOverlayHost={browserOverlayHost} browserOverlay={browserRoute} onCloseBrowserOverlay={closeBrowser} branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
    if(assistant&&next.workspace?.kind==='browser'){
     browserTrigger.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;
     closeActivity();setBrowserRoute(next.workspace);return true;
