@@ -32,6 +32,12 @@ try {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
     "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert], { stdio: "ignore" });
   server = createServer({ key: await readFile(key), cert: await readFile(cert) }, async (req, res) => {
+    if (req.method === "POST" && req.url === "/fixture-navigate") {
+      submissions++;
+      res.setHeader("Content-Type", "text/html");
+      res.end("<h1>Application received</h1>");
+      return;
+    }
     if (req.method === "POST" && req.url === "/fixture-accept") {
       submissions++;
       res.writeHead(204).end();
@@ -235,6 +241,13 @@ try {
   await until(() => submissions === 1);
   assert.equal(await firstPage.locator("#final-fixture").getAttribute("data-clicks"), "1");
   assert.equal(await firstPage.locator("#final-fixture").getAttribute("data-click-trust"), "false");
+  await firstPage.locator("#final").evaluate(control => {
+    control.form.action = "/fixture-navigate";
+    control.form.removeAttribute("target");
+  });
+  assert.equal(await command("submissionClick", final), true);
+  await firstPage.getByText("Application received").waitFor();
+  assert.equal(submissions, 2);
 
   const secondPage = context.pages().find(page => page.url().startsWith(origin + "/second"));
   assert.equal(await secondPage.locator("#target").getAttribute("data-clicked"), null);

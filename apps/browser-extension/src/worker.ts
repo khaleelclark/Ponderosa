@@ -128,7 +128,7 @@ async function assertDocument(current: Connection, access: Access, tabId: number
   access.uniqueContextId = uniqueContextId;
   return frame.loaderId;
 }
-const cdp = async (current: Connection, access: Access, method: string, params?: Record<string, unknown>) => {
+const cdp = async (current: Connection, access: Access, method: string, params?: Record<string, unknown>, changesDocument = false) => {
   const tabId = access.tabId;
   if (tabId === undefined) throw new Error("Choose a Chrome tab first.");
   await scopedTab(current, tabId, access);
@@ -141,7 +141,7 @@ const cdp = async (current: Connection, access: Access, method: string, params?:
   check(current, access);
   // Navigation intentionally replaces the document. Before returning observations,
   // revalidate the original document so a redirect cannot escape the guard.
-  if (["Runtime.evaluate", "Runtime.callFunctionOn", "Page.captureScreenshot"].includes(method)) await assertDocument(current, access, tabId);
+  if (!changesDocument && ["Runtime.evaluate", "Runtime.callFunctionOn", "Page.captureScreenshot"].includes(method)) await assertDocument(current, access, tabId);
   return result;
 };
 function detach(current: Connection, tabId: number): Promise<void> {
@@ -309,10 +309,10 @@ async function clickBoundSubmission(current: Connection, access: Access, selecto
   const objectId = (target.result as { objectId?: string } | undefined)?.objectId;
   if (target.exceptionDetails || !objectId) throw new Error("The exact submission control is unavailable.");
   try {
-    // The renderer checks and activates the retained element in one synchronous call.
+    // The renderer checks and activates the retained element. A successful activation can replace the document.
     const result = await cdp(current, access, "Runtime.callFunctionOn", {
       objectId, functionDeclaration: "function(){return this();}", returnByValue: true,
-    });
+    }, true);
     if (result.exceptionDetails || (result.result as { value?: unknown } | undefined)?.value !== true) {
       throw new Error("The exact submission control changed.");
     }
