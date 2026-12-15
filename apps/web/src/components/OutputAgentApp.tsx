@@ -6,6 +6,7 @@ import {workspaceRead,availabilityFailure} from "../workspaceAvailability";
 import {ConversationChromeContext} from './ConversationChromeContext';
 import {PrimaryHeaderActionsOutlet} from './PrimaryHeaderActions';
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ArrowBackIosNewIcon from '@mui/icons-material/ArrowBackIosNew';
 import {IconButton,Tooltip,CircularProgress} from '@mui/material';
 import {MobileNavigationButton} from './MobileNavigationContext';
@@ -18,7 +19,7 @@ import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {ThemeProvider} from '@mui/material/styles';
 import {useQuery,useQueryClient} from '@tanstack/react-query';
 import {ApiRequestError} from '../api/types';
-import {Alert,Box,Button,Dialog,DialogActions,DialogContent,DialogTitle,FormControlLabel,Stack,Switch,MenuItem,TextField,Typography} from '@mui/material';
+import {Alert,Box,Button,ButtonBase,Dialog,DialogActions,DialogContent,DialogTitle,FormControlLabel,Stack,Switch,MenuItem,TextField,Typography} from '@mui/material';
 import type {AssistantStatusDto,OutputAgentAppDto} from '@ponderosa/core';
 import {realApi,requestJson} from '../api/real';
 import type {BranchRoute} from '../branchesRouting';
@@ -45,6 +46,8 @@ function ConversationNotice({title,cause,onRetry}:{title:string;cause:string;onR
 export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,returnTo,onIdentityChanged}:{colorMode:ColorMode;onToggleColorMode():void;embedded?:boolean;returnTo?:string;onIdentityChanged?():void}):JSX.Element{
  useAppViewport(!embedded);
  const assistantTheme=useMemo(()=>createPonderosaTheme(colorMode,"assistant"),[colorMode]);
+ const [browserOverlayHost,setBrowserOverlayHost]=useState<HTMLDivElement|null>(null);
+ const [browserActionHost,setBrowserActionHost]=useState<HTMLDivElement|null>(null);
  const [statusHost,setStatusHost]=useState<HTMLDivElement|null>(null);
  const [callActionsHost,setCallActionsHost]=useState<HTMLDivElement|null>(null);
  const assistant=embedded||window.location.pathname==='/assistant';
@@ -62,6 +65,14 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const ownerGeneration=useRef(0),mounted=useRef(false);
  const [automatic,setAutomatic]=useState(true),[minutes,setMinutes]=useState('10'),[model,setModel]=useState(''),[engine,setEngine]=useState('');
  const [route,setRoute]=useState<BranchRoute>();
+ const [browserRoute,setBrowserRoute]=useState<Extract<NonNullable<BranchRoute['workspace']>,{kind:'browser'}>>();
+ const [activityOpen,setActivityOpen]=useState(false);
+ const closeActivity=()=>setActivityOpen(false);
+ const browserTrigger=useRef<HTMLElement>();
+ const closeBrowser=()=>{
+  setBrowserRoute(undefined);
+  requestAnimationFrame(()=>browserTrigger.current?.focus({preventScroll:true}));
+ };
  const [scheduleBase,setScheduleBase]=useState<OutputAgentAppDto>(),[runtimeBase,setRuntimeBase]=useState<OutputAgentAppDto>();
  const status=useQuery({queryKey:['assistant-status'],enabled:assistant,queryFn:({signal})=>requestJson<AssistantStatusDto>('/api/branches/assistant',{signal}),refetchInterval:15000});
  const output=useQuery({queryKey:['output-app',id],enabled:!assistant&&Boolean(id),retry:false,queryFn:({signal})=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(id!)}`,{signal}),refetchInterval:15000});
@@ -74,6 +85,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  useEffect(()=>{if(assistant&&app)onIdentityChanged?.();},[assistant,ownerKey,app?.title]);
  // Fence feedback before paint and invalidate late completions, including A → B → A.
  useLayoutEffect(()=>{
+  setBrowserRoute(undefined);setActivityOpen(false);
   mounted.current=true;ownerGeneration.current++;setSaved('');setError('');setConflict(false);setDisableSettings(false);
   return()=>{mounted.current=false;ownerGeneration.current++;};
  },[ownerKey]);
@@ -161,13 +173,22 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   void act(()=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(app.agentId)}/schedule`,{method:'PUT',body:JSON.stringify({expectedVersionId:scheduleBase.versionId,expectedSettingsRevision:scheduleBase.settingsRevision,automatic,...(intervalChanged||(scheduleBase.triggerKind==='manual'&&automatic)?{everyMs:interval*60000}:{})})}),'Schedule Saved',value=>{setScheduleBase(value);commitApp(value);},'schedule');
  };
  const descriptorRead=workspaceRead(assistant?"assistant":`output:${id}`,assistant?displayName:"Conversation",assistant?status:output,Boolean(app));
- return <ThemeProvider theme={assistantTheme}><ConversationChromeContext.Provider value={{assistantAgentId:assistant?app?.agentId:undefined,statusHost,callActionsHost}}><WorkspaceConnectionProvider value={connection}><WorkspaceRefreshProvider connection={connection}><Box component={embedded?'section':'main'} data-assistant-conversation data-assistant-layout={assistant||undefined} sx={{...ponderosaSurfaceVariables(colorMode),"--assistant-outgoing":assistantTheme.palette.primary.main,"--assistant-on-outgoing":assistantTheme.palette.primary.contrastText,containerType:assistant?"inline-size":undefined,bgcolor:"background.default",height:embedded?'100%':'var(--ponderosa-app-viewport-block-size, 100dvh)',flex:1,display:'flex',flexDirection:'column',minHeight:0,minWidth:0,pb:'env(safe-area-inset-bottom)'}}>
-  <Stack component="header" direction="row" alignItems="center" spacing={assistant?0:1} sx={{px:{xs:1,sm:2.5},minHeight:{xs:76,sm:64},pt:embedded?0:'env(safe-area-inset-top)',borderBottom:1,borderColor:'divider',flexShrink:0,...(assistant?{display:'grid',gridTemplateColumns:'repeat(3, minmax(0, 1fr))','@container (max-width: 435px)':{gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr) auto'}}:{})}}>
+ return <ThemeProvider theme={assistantTheme}><ConversationChromeContext.Provider value={{assistantAgentId:assistant?app?.agentId:undefined,statusHost,callActionsHost,browserActionHost,activityOpen,closeActivity}}><WorkspaceConnectionProvider value={connection}><WorkspaceRefreshProvider connection={connection}><Box component={embedded?'section':'main'} data-assistant-conversation data-assistant-layout={assistant||undefined} sx={{...ponderosaSurfaceVariables(colorMode),"--assistant-outgoing":assistantTheme.palette.primary.main,"--assistant-on-outgoing":assistantTheme.palette.primary.contrastText,position:"relative",containerType:assistant?"inline-size":undefined,bgcolor:"background.default",height:embedded?'100%':'var(--ponderosa-app-viewport-block-size, 100dvh)',flex:1,display:'flex',flexDirection:'column',minHeight:0,minWidth:0,pb:'env(safe-area-inset-bottom)'}}>
+  <Stack component="header" aria-hidden={Boolean(browserRoute)||undefined} direction="row" alignItems="center" spacing={assistant?0:1} sx={{px:{xs:1,sm:2.5},minHeight:{xs:76,sm:64},pt:embedded?0:'env(safe-area-inset-top)',borderBottom:1,borderColor:'divider',flexShrink:0,...(assistant?{display:'grid',gridTemplateColumns:'repeat(3, minmax(0, 1fr))','@container (max-width: 435px)':{gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr) auto'}}:{}),...(browserRoute?{visibility:'hidden'}:{})}}>
    <Box sx={{display:'flex',alignItems:'center',minWidth:0}}>
     {embedded?<><MobileNavigationButton/>{returnTo&&<Tooltip title="Back To Your Chat"><IconButton href={returnTo} aria-label="Back To Your Chat" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}} sx={{width:44,height:44}}><ArrowBackIosNewIcon sx={{fontSize:20}}/></IconButton></Tooltip>}</>:<Button variant="text" href="/home" color="inherit" sx={{minHeight:44}}>Ponderosa</Button>}
+    <Box ref={setBrowserActionHost} sx={{minWidth:0}}/>
     {assistant&&<WorkspaceConnectionNotice connection={connection} hasSavedData={Boolean(app)}/>}
    </Box>
-   <Box data-conversation-contact sx={{flex:1,minWidth:0,textAlign:assistant?'center':undefined}}><Typography component="h1" sx={{fontWeight:650,fontSize:'1rem',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{displayName}</Typography>
+   <Box data-conversation-contact sx={{flex:1,minWidth:0,textAlign:assistant?'center':undefined}}>
+    <Typography component="h1" sx={{fontWeight:650,fontSize:'1rem',minWidth:0}}>
+     {assistant&&app&&route?.workspace?.kind==='agent'&&route.workspace.agentId===app.agentId&&route.workspace.view==='chat' ?
+      <ButtonBase aria-label={`Open ${displayName} Activity`} aria-haspopup="dialog" onClick={()=>setActivityOpen(true)}
+       sx={{maxWidth:'100%',minHeight:32,borderRadius:1,font:'inherit',gap:.25,px:.5,'&.Mui-focusVisible':{outline:'2px solid',outlineColor:'primary.main'}}}>
+       <Box component="span" sx={{minWidth:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{displayName}</Box>
+       <ExpandMoreIcon sx={{fontSize:15,color:'text.secondary'}}/>
+      </ButtonBase> : <Box component="span" sx={{display:'block',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{displayName}</Box>}
+    </Typography>
     <Box ref={setStatusHost} sx={{minWidth:0,maxWidth:assistant?'100%':260,'& .MuiStack-root':{flexWrap:'nowrap'},'& .MuiTypography-root':{overflow:'hidden',textOverflow:'ellipsis'}}}/></Box>
    <Box sx={{display:'flex',alignItems:'center',justifyContent:'flex-end',minWidth:0}}>
     {app&&route&&(route.workspace?.kind!=='agent'||route.workspace.agentId!==app.agentId)&&<Button color="inherit" variant="text" onClick={()=>setRoute({branchId:app.branchId,tab:'chats',chatId:app.chatId,workspace:{kind:'agent',projectId:app.projectId,agentId:app.agentId,view:'chat'}})}>Back To Chat</Button>}
@@ -184,9 +205,15 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   {!app&&assistant&&status.data?.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography color="text.secondary">Assistant will be ready after you connect a provider with an available model.</Typography><Button href="/settings/providers">Open Provider Settings</Button></Stack>}
   {!app&&assistant&&status.data?.initialized&&!status.data.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography component="h2" sx={{fontSize:'1.5rem',fontWeight:600}}>Your Assistant Is Paused</Typography><Typography color="text.secondary">Enable Assistant to continue your conversation.</Typography><Button disabled={busy} onClick={()=>void configure(true)}>Enable Assistant</Button></Stack>}
   {!app&&(assistant?status.isPending||busy:output.isPending)&&<Stack role="status" alignItems="center" justifyContent="center" spacing={2} sx={{flex:1,p:3}}><CircularProgress size={24}/><Typography color="text.secondary">Opening your conversation…</Typography></Stack>}
-  {app&&route&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats standalone branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
+  {app&&route&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats standalone browserOverlayHost={browserOverlayHost} browserOverlay={browserRoute} onCloseBrowserOverlay={closeBrowser} branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
+   if(assistant&&next.workspace?.kind==='browser'){
+    browserTrigger.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;
+    closeActivity();setBrowserRoute(next.workspace);return true;
+   }
    setRoute(next);return true;
   }}/></Box>}
+  {assistant&&<Box ref={setBrowserOverlayHost} sx={{position:'absolute',inset:0,zIndex:3,bgcolor:'background.default',
+   pt:embedded?0:'env(safe-area-inset-top)',pb:'env(safe-area-inset-bottom)',display:browserRoute?'block':'none'}}/>}
   <Dialog open={settings} onClose={closeSettings} aria-labelledby="output-app-settings-title" fullWidth maxWidth="xs">
    <DialogTitle id="output-app-settings-title" sx={{overflowWrap:"anywhere"}}>{assistant?`${displayName} Settings`:"Settings"}</DialogTitle><DialogContent><Stack spacing={2} sx={{pt:1}}>
     {settings&&<WorkspaceQueryError read={descriptorRead}/>}

@@ -3662,6 +3662,7 @@ export function Composer({
         />
         </Box>
   );
+  const fullWidthEditor = assistantMessages && Boolean(text);
   const trailingControls = (
         <Box sx={{
           display: "flex",
@@ -3819,10 +3820,9 @@ export function Composer({
         useFlexGap
         sx={{ alignItems: assistantMessages ? "flex-end" : "center", flexWrap: assistantMessages ? "nowrap" : "wrap" }}
       >
-        {assistantMessages && capabilityPicker}
         <Box data-composer-input-shell sx={assistantMessages ? {
           display:"flex",alignItems:"flex-end",flexWrap:"wrap",gap:.25,flex:1,minWidth:0,
-          border:1,borderColor:"divider",borderRadius:"28px",bgcolor:"background.paper",p:.5,pl:1.5,
+          border:1,borderColor:"divider",borderRadius:fullWidthEditor ? 4 : "28px",bgcolor:"background.paper",p:.5,pl:fullWidthEditor ? 1 : .5,
           "&:focus-within":{borderColor:"primary.main"},
         } : {display:"contents"}}>
         <Box data-composer-toolbar sx={{
@@ -3839,7 +3839,7 @@ export function Composer({
         ) : null}
         {!assistantMessages ? trailingControls : null}
         </Box>
-        <Box ref={anchorRef} sx={{ order: assistantMessages ? 0 : -1, flex: assistantMessages ? "1 1 80px" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined }}>
+        <Box ref={anchorRef} sx={{ order: fullWidthEditor ? -1 : assistantMessages ? 0 : -1, flex: assistantMessages && !fullWidthEditor ? "1 1 80px" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined }}>
           <ComposerTextInput
             text={draftMutationLocked ? "" : text}
             inputRef={inputRef}
@@ -3944,6 +3944,7 @@ export function Composer({
             }}
           />
         </Box>
+        {assistantMessages && <Box sx={{order: fullWidthEditor ? 0 : -1, flexShrink: 0, alignSelf: "center"}}>{capabilityPicker}</Box>}
         {assistantMessages ? trailingControls : sendActions}
         </Box>
       </Stack>

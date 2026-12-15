@@ -146,12 +146,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         (action.operation === 'ssh' ? 'SSH' : 'File creation') + ' · ' + action.target + ' · ' + action.state.replaceAll('_', ' '));
     }
     const parallel = task.communicationEventId.startsWith('assistant-assignment:');
-    const delivery = parallel ? coordination.requestDelivery(parallelRequestId(id))?.deliveryState : undefined;
+    const assignment = parallel ? coordination.requestDelivery(parallelRequestId(id)) : undefined;
+    const delivery = assignment?.deliveryState;
+    const worker = assignment && store.getAgent(assignment.recipientAgentId);
+    const workerAgentId = worker && worker.conversationId === task.conversationId && worker.projectId === task.projectId
+      ? worker.id : undefined;
     const dispatch = state === 'open' && parallel &&
       (!delivery || ['queued_for_next_run', 'queued_behind_active_run', 'attached_to_run', 'delivered_to_run'].includes(delivery))
       ? delivery === 'attached_to_run' || delivery === 'delivered_to_run' ? 'working' as const : 'queued' as const
       : undefined;
-    return {id, revision, state, dispatch, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
+    return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
       evidenceLinks: [...links].map(([href, label]) => ({href, label}))};
   }
 

@@ -1,14 +1,16 @@
 import type {AssistantTaskListDto, AssistantTaskAction as TaskAction, AssistantTaskState as TaskState, AssistantTaskSummary as TaskSummary} from '@ponderosa/core';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ChecklistIcon from '@mui/icons-material/Checklist';
 import {
-  Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle,
+  Alert, Box, Button, ButtonBase, Chip, Dialog, DialogActions, DialogContent, DialogTitle,
   IconButton, Link, Paper, Stack, TextField, Tooltip, Typography,
 } from '@mui/material';
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
-import {useId, useRef, useState} from 'react';
+import {useId, useLayoutEffect, useRef, useState} from 'react';
 import {requestJson} from '../api/real';
 import {createClientId} from '../clientId';
 import {availabilityFailure, errorDetail} from '../workspaceAvailability';
+import {ChatMessageBody} from './chat/ChatMessages';
 import {DestructiveConfirmDialog} from './ConfirmationDialogs';
 
 const endpoint = '/api/branches/assistant/tasks';
@@ -26,9 +28,19 @@ function evidenceHref(href: string): string | undefined {
   }
 }
 
-function TaskCard({task, disabled, onAction, onCorrect}: {
+export function assistantTaskTitle(outcome: string): string {
+  const line = outcome.trim().split(/\r?\n/, 1)[0]!.replace(/^#+\s+/, '');
+  if (line.length <= 72) return line;
+  const boundary = line.lastIndexOf(' ', 72);
+  return line.slice(0, boundary >= 40 ? boundary : 72) + '…';
+}
+
+function TaskCard({task, expanded, environment, disabled, onToggle, onAction, onCorrect}: {
   task: TaskSummary;
+  expanded: boolean;
+  environment?: AssistantTaskListDto['environment'];
   disabled: boolean;
+  onToggle(button: HTMLElement): void;
   onAction(action: TaskAction): void;
   onCorrect(): void;
 }): JSX.Element {
@@ -41,17 +53,31 @@ function TaskCard({task, disabled, onAction, onCorrect}: {
   ] as const;
   const transition = task.state === 'paused' ? 'resume' : 'pause';
   const open = task.state === 'open' || task.state === 'waiting' || task.state === 'paused';
-  const links = (task.evidenceLinks ?? []).flatMap(link => {
+  const links = expanded ? (task.evidenceLinks ?? []).flatMap(link => {
     const href = evidenceHref(link.href);
     return href ? [{...link, href}] : [];
-  });
+  }) : [];
+  const title = assistantTaskTitle(task.outcome);
+  const description = task.outcome.trim().split(/\r?\n/).slice(1).find(line => line.trim());
   return (
-    <Paper component="article" aria-labelledby={outcomeId} variant="outlined" sx={{p: 2, overflowWrap: 'anywhere'}}>
-      <Stack spacing={1.5}>
-        <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>
-          <Typography id={outcomeId} component="h3" variant="subtitle1" sx={{minWidth: 0}}>{task.outcome}</Typography>
-          <Chip size="small" label={task.dispatch === 'queued' ? 'Queued' : task.dispatch === 'working' ? 'Working' : stateLabels[task.state]} sx={{flexShrink: 0}}/>
-        </Stack>
+    <Paper component="article" aria-labelledby={outcomeId} variant="outlined" sx={{overflowWrap: 'anywhere'}}>
+      <ButtonBase id={outcomeId} data-task-disclosure={task.id} aria-expanded={expanded} aria-controls={`${outcomeId}-details`}
+        onClick={event => onToggle(event.currentTarget)}
+        sx={{width: '100%', minHeight: 48, display: 'flex', px: 1.25, py: .5, gap: 1, textAlign: 'left', borderRadius: 1,
+          '&.Mui-focusVisible': {outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2}}}>
+        <Box component="span" sx={{minWidth: 0, flex: 1}}>
+          <Typography component="span" variant="body2" fontWeight={650} noWrap sx={{display: 'block'}}>{title}</Typography>
+          {description && <Typography component="span" variant="caption" color="text.secondary" noWrap sx={{display: 'block'}}>{description.trim()}</Typography>}
+        </Box>
+        <Chip size="small" component="span" label={task.dispatch === 'queued' ? 'Queued' : task.dispatch === 'working' ? 'Working' : stateLabels[task.state]} />
+        <ExpandMoreIcon fontSize="small" sx={{flexShrink: 0, transform: expanded ? 'rotate(180deg)' : undefined}} />
+      </ButtonBase>
+      <Box id={`${outcomeId}-details`} hidden={!expanded}>
+      {expanded && <Stack spacing={1.5} sx={{p: 1.5, borderTop: 1, borderColor: 'divider'}}>
+        <Box>
+          <Typography component="h4" variant="subtitle2">Outcome</Typography>
+          <Typography variant="body2" sx={{whiteSpace: 'pre-wrap'}}>{task.outcome}</Typography>
+        </Box>
         {task.acceptanceCriteria.length > 0 && <Box>
           <Typography component="h4" variant="subtitle2">Acceptance criteria</Typography>
           <Box component="ul" sx={{my: 0, pl: 2.5}}>
@@ -62,7 +88,7 @@ function TaskCard({task, disabled, onAction, onCorrect}: {
         </Box>}
         {fields.map(([label, value]) => value && <Box key={label}>
           <Typography component="h4" variant="subtitle2">{label}</Typography>
-          <Typography variant="body2" sx={{whiteSpace: 'pre-wrap'}}>{value}</Typography>
+          <ChatMessageBody text={value} compactMarkdown collapseLongMessage={false}/>
         </Box>)}
         {links.length > 0 && <Box>
           <Typography component="h4" variant="subtitle2">Evidence</Typography>
@@ -74,30 +100,26 @@ function TaskCard({task, disabled, onAction, onCorrect}: {
             ))}
           </Box>
         </Box>}
+        {environment && <Box>
+          <Typography component="h4" variant="subtitle2">Environment</Typography>
+          <Typography variant="body2">{environment.host}</Typography>
+          {environment.workingDirectory && <Typography component="div" variant="body2"><code>{environment.workingDirectory}</code></Typography>}
+        </Box>}
         {open && <Stack direction="row" spacing={1} flexWrap="wrap">
           {task.state !== 'paused' && <Button size="small" disabled={disabled} onClick={onCorrect} sx={{minHeight:44}}>Add correction</Button>}
           <Button size="small" disabled={disabled} onClick={() => onAction(transition)} sx={{minHeight: 44}}>{actionLabels[transition]}</Button>
           <Button size="small" color="error" disabled={disabled} onClick={() => onAction('cancel')} sx={{minHeight: 44}}>Cancel task</Button>
         </Stack>}
-      </Stack>
+      </Stack>}
+      </Box>
     </Paper>
   );
 }
 
-export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
-  const titleId = useId();
-  const client = useQueryClient();
-  const [open, setOpen] = useState(false);
-  const [cancelId, setCancelId] = useState<string>();
-  const [assignment, setAssignment] = useState('');
-  const [correctionId, setCorrectionId] = useState<string>();
-  const [acknowledgement, setAcknowledgement] = useState('');
-  const assignmentAttempt = useRef<{text: string; idempotencyKey: string; taskId?: string} | null>(null);
-  const savingAssignment = useRef(false);
-  const inFlight = useRef(false);
-  const tasks = useQuery({
+export function useAssistantTasks(agentId: string, enabled: boolean) {
+  return useQuery({
     queryKey: ['assistant-tasks', agentId],
-    enabled: open,
+    enabled,
     staleTime: 0,
     retry: false,
     queryFn: ({signal}) => requestJson<AssistantTaskListDto>(endpoint, {signal, headers: {'x-ponderosa-assistant': agentId}}),
@@ -106,6 +128,41 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
       return query.state.data?.tasks.some(task => task.dispatch) ? 1_500 : 15_000;
     },
   });
+}
+export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
+  const titleId = useId();
+  const client = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [expandedId, setExpandedId] = useState<string>();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const correctionRef = useRef<HTMLDivElement>(null);
+  const anchor = useRef<{id: string; offset: number}>();
+  const rememberRow = (button?: HTMLElement) => {
+    const content = contentRef.current;
+    if (!content) return;
+    const top = content.getBoundingClientRect().top;
+    const row = button ?? [...content.querySelectorAll<HTMLElement>('[data-task-disclosure]')]
+      .find(element => element.getBoundingClientRect().bottom > top || element.parentElement!.getBoundingClientRect().bottom > top);
+    anchor.current = row ? {id: row.dataset.taskDisclosure!, offset: row.getBoundingClientRect().top - top} : undefined;
+  };
+  const [cancelId, setCancelId] = useState<string>();
+  const [assignment, setAssignment] = useState('');
+  const [correctionId, setCorrectionId] = useState<string>();
+  const [acknowledgement, setAcknowledgement] = useState('');
+  const assignmentAttempt = useRef<{text: string; idempotencyKey: string; taskId?: string} | null>(null);
+  const savingAssignment = useRef(false);
+  const inFlight = useRef(false);
+  const tasks = useAssistantTasks(agentId, open);
+  useLayoutEffect(() => {
+    const content = contentRef.current, saved = anchor.current;
+    if (!open || !content || !saved) return;
+    const row = [...content.querySelectorAll<HTMLElement>('[data-task-disclosure]')]
+      .find(element => element.dataset.taskDisclosure === saved.id);
+    if (row) content.scrollTop += row.getBoundingClientRect().top - content.getBoundingClientRect().top - saved.offset;
+  }, [open, tasks.data, expandedId]);
+  useLayoutEffect(() => {
+    if (correctionId) correctionRef.current?.querySelector('textarea')?.focus();
+  }, [correctionId]);
   const submitAssignment = useMutation({
     retry: false,
     mutationFn: ({taskId, ...draft}: {text: string; idempotencyKey: string; taskId?: string}) =>
@@ -154,6 +211,11 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
   };
   const cancelTask = tasks.data?.tasks.find(task => task.id === cancelId);
   const correcting = tasks.data?.tasks.find(task => task.id === correctionId);
+  const list = tasks.data?.tasks ?? [];
+  const completed = list.filter(task => task.state === 'completed');
+  const active = list.filter(task => task.state === 'waiting' || task.state === 'open' && task.dispatch !== 'queued');
+  const queued = list.filter(task => task.state === 'open' && task.dispatch === 'queued');
+  const other = list.filter(task => task.state === 'paused' || task.state === 'cancelled');
   const close = () => {
     if (!inFlight.current) action.reset();
     setOpen(false);
@@ -168,11 +230,11 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
       <Dialog open={open} onClose={close} aria-labelledby={titleId} fullWidth maxWidth="sm" scroll="paper"
         slotProps={{paper: {sx: {m: {xs: 1, sm: 4}, width: {xs: 'calc(100% - 16px)', sm: 'calc(100% - 64px)'}}}}}>
         <DialogTitle id={titleId}>Assistant tasks</DialogTitle>
-        <DialogContent dividers>
-          <Stack spacing={1.5} sx={{overflowWrap: 'anywhere'}}>
-            <Box component="form" onSubmit={event => {event.preventDefault(); addAssignment();}}>
+        <DialogContent ref={contentRef} dividers onScroll={() => rememberRow()} sx={{overflowAnchor: 'none'}}>
+          <Stack spacing={.75} sx={{overflowWrap: 'anywhere'}}>
+            <Box component="form" ref={correctionRef} onSubmit={event => {event.preventDefault(); addAssignment();}}>
               <Stack spacing={1}>
-                {correcting && <Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Correction for {correcting.outcome}</Typography>}
+                {correcting && <Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Correction for {assistantTaskTitle(correcting.outcome)}</Typography>}
                 <TextField label={correctionId ? "Task correction" : "New assignment"} value={assignment} onChange={event => setAssignment(event.target.value)}
                   fullWidth multiline minRows={2} disabled={submitAssignment.isPending}/>
                 <Button type="submit" disabled={submitAssignment.isPending || !assignment.trim() ||
@@ -182,10 +244,6 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
                 {submitAssignment.isError && <Alert severity="error">{errorDetail(submitAssignment.error)}</Alert>}
               </Stack>
             </Box>
-            {tasks.data?.environment && <Typography variant="body2" color="text.secondary">
-              {tasks.data.environment.host}
-              {tasks.data.environment.workingDirectory && <> · {tasks.data.environment.workingDirectory}</>}
-            </Typography>}
             {tasks.isPending && <Typography role="status" color="text.secondary">Loading tasks…</Typography>}
             {tasks.isError && (
               <Alert severity="error" action={<Button color="inherit" disabled={tasks.isFetching} onClick={() => void tasks.refetch()}>Retry</Button>}>
@@ -197,14 +255,17 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
               {availabilityFailure(action.error) ? 'The task update could not be confirmed.' : 'Could not update the task.'} {errorDetail(action.error)}
             </Alert>}
             {tasks.isSuccess && tasks.data.tasks.length === 0 && <Typography color="text.secondary">No Assistant tasks yet.</Typography>}
-            {tasks.data?.tasks.map(task => (
-              <TaskCard key={task.id} task={task} disabled={action.isPending || submitAssignment.isPending || tasks.isError}
+            {[...active, ...queued, ...other, ...completed].flatMap(task => [
+              ...(task === completed[0] ? [<Typography key="completed-heading" component="h3" variant="subtitle2">Completed</Typography>] : []),
+              <TaskCard key={task.id} task={task} expanded={expandedId === task.id} environment={tasks.data?.environment}
+                disabled={action.isPending || submitAssignment.isPending || tasks.isError}
+                onToggle={button => {rememberRow(button); setExpandedId(current => current === task.id ? undefined : task.id);}}
                 onCorrect={() => {setCorrectionId(task.id); setAssignment(''); setAcknowledgement(''); submitAssignment.reset();}}
                 onAction={operation => {
-                if (operation === 'cancel') setCancelId(task.id);
-                else void apply(task, operation);
-              }}/>
-            ))}
+                  if (operation === 'cancel') setCancelId(task.id);
+                  else void apply(task, operation);
+                }}/>,
+            ])}
           </Stack>
         </DialogContent>
         <DialogActions><Button onClick={close}>Close</Button></DialogActions>

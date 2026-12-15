@@ -1,3 +1,5 @@
+import LanguageOutlinedIcon from "@mui/icons-material/LanguageOutlined";
+import { createPortal } from "react-dom";
 import {useMutationNotification} from "./MutationNotifications";
 import {productApiPath} from "../api/productScope";
 import {WorkspaceQueryError} from "./WorkspaceQueryError";
@@ -14,6 +16,8 @@ import {
   Box,
   Button,
   CircularProgress,
+  IconButton,
+  Tooltip,
   Stack,
   Typography,
 } from "@mui/material";
@@ -150,7 +154,8 @@ export function AgentDetail({
 }: AgentDetailProps): JSX.Element {
   const auditOnly=useWorkspaceReadOnly();
   const settingsExtension=useContext(ResourceSettingsContext);
-  const assistantMessages=useContext(ConversationChromeContext)?.assistantAgentId===agentId;
+  const chrome=useContext(ConversationChromeContext);
+  const assistantMessages=chrome?.assistantAgentId===agentId;
   const queryClient = useQueryClient();
   const agentQuery = useAgent(agentId);
   const browserChatId = agentQuery.data?.agent.conversationId;
@@ -954,7 +959,7 @@ export function AgentDetail({
         overflow: "hidden",
         display: "grid",
         gridTemplateColumns: "minmax(0, 1fr)",
-        gridTemplateRows: `auto auto ${activeBrowser ? "auto " : ""}${pause?.reason === "access_restricted" ? "auto " : ""}minmax(0, 1fr) auto`,
+        gridTemplateRows: `auto auto ${activeBrowser && !assistantMessages ? "auto " : ""}${pause?.reason === "access_restricted" ? "auto " : ""}minmax(0, 1fr) auto`,
       }}
     >
       <AgentDetailHeader
@@ -999,7 +1004,12 @@ export function AgentDetail({
       />
 
       <Box><WorkspaceQueryError read={workspaceRead(`agent:${agentId}`,"Agent",agentQuery,detail.agent.id===agentId)}/></Box>
-      {activeBrowser ? (
+      {assistantMessages && activeBrowser && chrome?.browserActionHost && createPortal(
+        <Tooltip title="Open Browser"><IconButton aria-label="Open Browser" onClick={() => onOpenBrowser(activeBrowser.runId)}
+          sx={{width:44,height:44}}><LanguageOutlinedIcon sx={{fontSize:20}}/></IconButton></Tooltip>,
+        chrome.browserActionHost,
+      )}
+      {activeBrowser && !assistantMessages ? (
         <Alert
           severity="info"
           role="region"

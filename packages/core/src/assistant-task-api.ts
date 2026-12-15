@@ -4,7 +4,11 @@ import type { RuntimeDynamicToolSpec } from './adapter.js';
 export type AssistantTaskAction = 'pause' | 'resume' | 'cancel';
 export type AssistantTaskSummary = Pick<AssistantTask,
   'id' | 'revision' | 'state' | 'outcome' | 'acceptanceCriteria' | 'progress' | 'waitingOn' | 'nextAction' | 'result'
-> & { dispatch?: 'queued' | 'working'; evidenceLinks: Array<{label: string; href: string}> };
+> & {
+  dispatch?: 'queued' | 'working';
+  workerAgentId?: string;
+  evidenceLinks: Array<{label: string; href: string}>;
+};
 
 export interface AssistantTaskListDto {
   tasks: AssistantTaskSummary[];

@@ -24,7 +24,7 @@ import { FeatureErrorBoundary } from "./FeatureErrorBoundary";
 import { useBrowserSurfaceFocus } from "./browser/useBrowserSurfaceFocus";
 import type { ProjectBrowserRequest } from "./ProjectBrowserContext";
 
-export function ProjectBrowserDialog({ projectId, conversationId, agent, open, request, onRequestHandled, onClose, onDockWidth, embedded = false, backLabel, workspaceControls, windowOptions, workspaceLabel }: {
+export function ProjectBrowserDialog({ projectId, conversationId, agent, open, request, onRequestHandled, onClose, onDockWidth, embedded = false, assistant = false, backLabel, workspaceControls, windowOptions, workspaceLabel }: {
   projectId?: string;
   conversationId?: string;
   agent?: { id: string; runId: string };
@@ -34,6 +34,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
   onClose(): void;
   onDockWidth?(width: number): void;
   embedded?: boolean;
+  assistant?: boolean;
   backLabel?: string;
   workspaceControls?: React.ReactNode;
   workspaceLabel?: string;
@@ -74,6 +75,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
   }, [open, chatOwnerId, agent?.id, agent?.runId, queryClient]);
   const [address, setAddress] = useState("");
   const [addressError, setAddressError] = useState<string>();
+  const [observationsOpen, setObservationsOpen] = useState(false);
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [fastPreview, setFastPreview] = useState(true);
   const [localSetup, setLocalSetup] = useState(false);
@@ -171,14 +173,15 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
   const content = (windowControls?: React.ReactNode) => <FeatureErrorBoundary feature="Browser">
     <Stack ref={browserSurface.root} tabIndex={-1} sx={{ height: "100%", minHeight: 0, minWidth: 0, overflow: "hidden" }}>
       {!chatOwnerId && !agent && view === "chat" ? <Alert severity="info">Choose a Chat from Browser workspaces to open its browser.</Alert> : null}
-      <Stack data-browser-drag direction="row" alignItems="center" spacing={.25} sx={{ width: "100%", boxSizing: "border-box", px: .5, height: 26, flexShrink: 0, borderBottom: 1, borderColor: "divider", userSelect: "none", "& .MuiIconButton-root": { p: .25 }, "& .MuiSvgIcon-root": { fontSize: 16 }, "& .MuiButton-root": { minWidth: 0, py: 0, px: .75, fontSize: 12, lineHeight: "24px" } }}>
+      <Stack data-browser-drag direction="row" alignItems="center" spacing={.25} sx={{ width: "100%", boxSizing: "border-box", px: .5, height: assistant ? 44 : 26, flexShrink: 0, borderBottom: 1, borderColor: "divider", userSelect: "none", "& .MuiIconButton-root": { p: .25 }, "& .MuiSvgIcon-root": { fontSize: 16 }, "& .MuiButton-root": { minWidth: 0, py: 0, px: .75, fontSize: 12, lineHeight: "24px" } }}>
+        {assistant && <IconButton aria-label={backLabel} onClick={onClose} sx={{width:44,height:44,flexShrink:0}}><ArrowBackIcon/></IconButton>}
         {workspaceControls}
         {!agent ? <Select size="small" value={view} onChange={event => { setLocalSetup(false); setView(event.target.value as "chat" | "saved"); }} inputProps={{ "aria-label": "Browser To View" }} sx={{ minWidth: 70, maxWidth: 130, fontSize: 12, ".MuiSelect-select": { py: 0, pl: .5 }, ".MuiOutlinedInput-notchedOutline": { border: 0 } }}>
           <MenuItem value="chat">{local ? "This Chrome" : workspaceLabel ?? "This Chat"}</MenuItem>
           <MenuItem value="saved" disabled={!saved.data?.browser}>Browser on Pine</MenuItem>
-        </Select> : <Typography id="project-browser-title" sx={{ fontWeight: 600, flex: 1 }}>{browserName}</Typography>}
+        </Select> : <Typography id="project-browser-title" noWrap sx={{ fontWeight: 600, flex: 1,minWidth:0 }}>{browserName}</Typography>}
         {session?.status === "ready" ? (session.localPaused ? <Typography variant="caption">Paused</Typography> :
-          !manual && !operator ? <Button color="inherit" variant="text" size="small" aria-label="Use Myself" disabled={browser.control.isPending} onClick={() => {
+          !manual && !operator ? <Button color="inherit" variant="text" size="small" aria-label={assistant ? "Take Control" : "Use Myself"} disabled={browser.control.isPending} onClick={() => {
             browser.control.mutate({ owner: "operator" }, { onSuccess: next => {
               if (agent && (agentBrowserKind === "chat" || agentBrowserKind === "saved")) {
                 setTakeover({ sessionId: next.id, agentId: agent.id, runId: agent.runId, kind: agentBrowserKind, browser: grantMode });
@@ -194,12 +197,16 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
             disabled={session.manualControl === "connecting" || handoff.isPending} onClick={event => { setChromeChoice(undefined); setAgentMenu(event.currentTarget); }}>Agent</Button> : null) : null}
         <Box ref={setKeyboardTarget} sx={{ display: "flex", alignItems: "center", flexShrink: 0 }} />
         <Tooltip title="Browser Options"><IconButton size="small" aria-label="Browser Options" onClick={event => setMenu(event.currentTarget)}><MoreHorizIcon /></IconButton></Tooltip>
+        {assistant && !operator && session?.status === "ready" && <Button size="small" aria-pressed={browser.followAgent}
+          onClick={() => browser.setFollowAgent(!browser.followAgent)} sx={{lineHeight:1.1,textTransform:"none"}}>
+          {browser.followAgent ? "Stop following" : "Follow agent"}
+        </Button>}
         {windowControls}
         <Box sx={{ flexGrow: 1, minWidth: 0 }} />
-        <Tooltip title={embedded && backLabel ? backLabel : "Close Panel (Keep Browser Running)"}><IconButton size="small"
+        {!assistant && <Tooltip title={embedded && backLabel ? backLabel : "Close Panel (Keep Browser Running)"}><IconButton size="small"
           aria-label={embedded && backLabel ? backLabel : "Close Browser Panel"} onClick={onClose} sx={{ flexShrink: 0 }}>
           {embedded && backLabel ? <ArrowBackIcon /> : <CloseIcon />}
-        </IconButton></Tooltip>
+        </IconButton></Tooltip>}
       </Stack>
       {session && !localSetup ? <Typography role="status" variant="caption" noWrap sx={{ px: 1, py: .25 }}>
         {browserName}{session.status === "ready" && !session.localPaused ? ` · ${session.controlOwner === "operator" ? "You have control" : `${controllingAgent ?? "Agent"} has control`}` : ""}
@@ -209,6 +216,7 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
         <Alert severity="info">This Run moved from Chrome to Pine. Check the Pine tabs before continuing.</Alert> : null}
       {open && desktopOpen ? <ComputerUseViewer onClose={() => setDesktopOpen(false)} /> : null}
       <Menu anchorEl={menu} open={Boolean(menu)} onClose={() => setMenu(null)}>
+        {assistant && <MenuItem onClick={() => {setMenu(null); setObservationsOpen(true);}}>Console &amp; Recording</MenuItem>}
         {!agent && chatOwnerId ? <MenuItem onClick={() => { setMenu(null); setView("chat"); setLocalSetup(true); }}>Connect This Chrome</MenuItem> : null}
         <MenuItem onClick={() => { setMenu(null); setDesktopOpen(true); }}>Computer Use Viewer</MenuItem>
         {session?.manualControl ? <MenuItem disabled={manualControl.isPending || (!manual && !operator)} onClick={() => { setMenu(null); manualControl.mutate("pause"); }}>Browser Controls & Sign-In</MenuItem> : null}
@@ -277,15 +285,15 @@ export function ProjectBrowserDialog({ projectId, conversationId, agent, open, r
       {agent && agentBrowserKind === "none" ? <Alert severity="info" sx={{ m: 2 }}>No browser open · next Run can open a temporary browser · saved browser access requires permission</Alert> : null}
       {agentSharedBrowserChanged ? <Alert severity="info" sx={{ m: 2 }}>Agent no longer controls this browser · locating its current browser…</Alert> : null}
       <Stack sx={{ flex: 1, minHeight: 0, display: (agent && (!agentBrowserKind || agentBrowserKind === "none" || agentSharedBrowserChanged)) || failed || localSetup || session?.localPaused || manual ? "none" : "flex" }}>
-      <Box sx={{ px: 1, pt: .75 }}><BrowserPageStrip pages={manual ? [] : session?.pages ?? []} activePageId={browser.viewedPageId} agentPageId={!operator ? session?.activePageId : undefined} loadingPageId={browser.navigate.isPending ? browser.viewedPageId : undefined} canManage={operator} busy={browser.inputPending || browser.navigate.isPending || browser.activatePage.isPending || browser.closePage.isPending || browser.newPage.isPending} onActivate={browser.viewPage} onClose={id => browser.closePage.mutate(id)} onNew={session?.capabilities?.multiPage ? () => browser.newPage.mutate() : undefined} /></Box>
-      {!operator && session?.status === "ready" ? <Button size="small" aria-pressed={browser.followAgent} onClick={() => browser.setFollowAgent(!browser.followAgent)} sx={{ alignSelf: "flex-start", mx: 1 }}>{browser.followAgent ? "Stop Following" : "Follow Agent"}</Button> : null}
+      <Box sx={{ px: 1, pt: .75 }}><BrowserPageStrip scrollTabs={assistant} pages={manual ? [] : session?.pages ?? []} activePageId={browser.viewedPageId} agentPageId={!operator ? session?.activePageId : undefined} loadingPageId={browser.navigate.isPending ? browser.viewedPageId : undefined} canManage={operator} busy={browser.inputPending || browser.navigate.isPending || browser.activatePage.isPending || browser.closePage.isPending || browser.newPage.isPending} onActivate={browser.viewPage} onClose={id => browser.closePage.mutate(id)} onNew={session?.capabilities?.multiPage ? () => browser.newPage.mutate() : undefined} /></Box>
+      {!assistant && !operator && session?.status === "ready" ? <Button size="small" aria-pressed={browser.followAgent} onClick={() => browser.setFollowAgent(!browser.followAgent)} sx={{ alignSelf: "flex-start", mx: 1 }}>{browser.followAgent ? "Stop Following" : "Follow Agent"}</Button> : null}
       <Stack component="form" direction="row" spacing={.25} sx={{ px: .5, py: .25, alignItems: "center", "& .MuiIconButton-root": { p: .5 }, "& .MuiSvgIcon-root": { fontSize: 16 }, "& input": { py: .5, px: 1, fontSize: 12 } }} onSubmit={event => { event.preventDefault(); navigate(); }}>
         <Tooltip title="Back"><span><IconButton aria-label="Browser Back" disabled={!operator || Boolean(browser.inputError)} onClick={() => browser.sendInput({ kind: "key", key: "BrowserBack" })}><ArrowBackIcon /></IconButton></span></Tooltip>
         <Tooltip title="Forward"><span><IconButton aria-label="Browser Forward" disabled={!operator || Boolean(browser.inputError)} onClick={() => browser.sendInput({ kind: "key", key: "BrowserForward" })}><ArrowForwardIcon /></IconButton></span></Tooltip>
         <Tooltip title="Reload Page"><span><IconButton aria-label="Reload Page" disabled={!operator || Boolean(browser.inputError)} onClick={() => browser.sendInput({ kind: "key", key: "BrowserRefresh" })}><RefreshIcon /></IconButton></span></Tooltip>
         <TextField size="small" fullWidth placeholder="Search or enter a URL" inputProps={{ "aria-label": "Website Address", autoCapitalize: "none", spellCheck: false }} value={manual ? "" : address} onChange={event => setAddress(event.target.value)} onFocus={event => event.target.select()} disabled={manual || session?.controlOwner === "agent"} />
       </Stack>
-      <BrowserObservations adapter={adapter} session={session} pageId={browser.viewedPageId} busy={!open || manual || failed || localSetup || browser.inputPending || browser.navigate.isPending || browser.activatePage.isPending || browser.control.isPending}/>
+      <BrowserObservations adapter={adapter} session={session} pageId={browser.viewedPageId} dialogOpen={assistant ? observationsOpen : undefined} onDialogClose={assistant ? () => setObservationsOpen(false) : undefined} busy={!open || manual || failed || localSetup || browser.inputPending || browser.navigate.isPending || browser.activatePage.isPending || browser.control.isPending}/>
       <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", display: "grid" }}>
         <BrowserViewport adapter={adapter} session={manual || failed ? undefined : session} viewedPageId={browser.viewedPageId} active={open && !failed && !localSetup && !session?.localPaused && !manual} pollingEnabled={browserSurface.focused || (browserSurface.visible && browser.followAgent && session?.controlOwner === "agent")} agentName={controllingAgent} operatorControl={operator && !browser.inputError} sendInput={browser.sendInput} refreshFrame={browser.refreshFrame} preferBinary={fastPreview} accent="divider" keyboardTarget={keyboardTarget} empty={browser.queryError ? <Alert severity="error">Browser could not be loaded. <Button onClick={() => void browser.query.refetch()}>Retry</Button></Alert> : <Stack alignItems="center" spacing={1}><Typography color="text.secondary">{view === "saved" ? "Saved browser profile · previous unsaved tabs are not restored" : "Open a website to get started."}</Typography>{!agent && view === "chat" ? <FormControlLabel control={<Checkbox checked={rememberSignIns ?? preferences.data?.rememberSignIns ?? false} onChange={(_, checked) => setRememberSignIns(checked)} />} label="Remember Sign-Ins In This Chat" /> : null}{!agent && view === "chat" && chatOwnerId ? <Button onClick={() => setLocalSetup(true)}>Connect This Chrome</Button> : null}<Button disabled={!ownerId || openHosted.isPending || (!agent && preferences.isPending)} onClick={() => agent ? browser.open.mutate(undefined) : openHosted.mutate()}>{showingPine ? "Open Browser on Pine" : "Open Chat Browser"}</Button></Stack>} />
       </Box>

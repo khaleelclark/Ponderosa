@@ -1,8 +1,12 @@
 import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
-import { readScrollPosition, writeChatState } from "../../chatState";
+import { readChatScrollPosition, writeChatState } from "../../chatState";
 import { CHAT_MESSAGE_NAVIGATION_EVENT } from "../../messageFocus";
-import { isChatNearBottom, revealChatScrollbar, scrollChatToBottom } from "./scroll";
+import { revealChatScrollbar, scrollChatToBottom } from "./scroll";
 import type { ChatFollowLatest } from "./contracts";
+
+const anchorSelector = ".chat-message-frame[id], [data-chat-scroll-row][id]";
+const anchorElement = (row: HTMLElement) => row.querySelector<HTMLElement>(".chat-message-body") ?? row;
+const atBottom = (element: HTMLElement) => element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
 
 export interface ChatScrollController {
   scrollRef: RefObject<HTMLDivElement>;
@@ -20,30 +24,58 @@ export function useChatScroll(
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
-  const messageNavigationAway = useRef(false);
   const firstLayout = useRef(true);
   const restoredStorageKey = useRef<string>();
   const restoreDistance = useRef<number>();
-  const readingAnchor=useRef<{node:HTMLElement;offset:number}>();
-  const adjustedTop=useRef<number>();
+  const readingAnchor = useRef<{ id: string; key?: string; offset: number; orderKey?: string }[]>([]);
+  // Keep programmatic position changes from being interpreted as reader intent.
+  const position = useRef({ top: 0, height: 0, viewport: 0 });
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
 
-  const captureAnchor=useCallback(()=>{
-    const region=scrollRef.current;
-    if(!region||followLatest.current){readingAnchor.current=undefined;return;}
-    const top=region.getBoundingClientRect().top;
-    const node=[...region.querySelectorAll<HTMLElement>('.chat-message-body')].find(node=>{const rect=node.getBoundingClientRect();return rect.bottom>top&&rect.top<region.getBoundingClientRect().bottom;});
-    readingAnchor.current=node?{node,offset:node.getBoundingClientRect().top-top}:undefined;
-  },[]);
-  const preserveAnchor=useCallback(()=>{
-    const region=scrollRef.current,anchor=readingAnchor.current;
-    if(!region?.clientHeight||followLatest.current)return;
-    if(anchor?.node.isConnected&&region.contains(anchor.node)){
-      const delta=anchor.node.getBoundingClientRect().top-region.getBoundingClientRect().top-anchor.offset;
-      if(Math.abs(delta)>.5){adjustedTop.current=Math.max(0,region.scrollTop+delta);region.scrollTop=adjustedTop.current;adjustedTop.current=region.scrollTop;}
+  const recordPosition = (region: HTMLElement) => {
+    position.current = { top: region.scrollTop, height: region.scrollHeight, viewport: region.clientHeight };
+  };
+
+  const captureAnchor = useCallback(() => {
+    const region = scrollRef.current;
+    if (!region?.clientHeight || followLatest.current) return;
+    const bounds = region.getBoundingClientRect();
+    const rows = [...region.querySelectorAll<HTMLElement>(anchorSelector)].map(node => {
+      const rect = anchorElement(node).getBoundingClientRect();
+      return { id: node.id, key: node.dataset.chatScrollRow, offset: rect.top - bounds.top, bottom: rect.bottom, orderKey: node.dataset.historyOrderKey };
+    });
+    const index = rows.findIndex(row => row.bottom > bounds.top && row.offset < bounds.height);
+    if (index < 0) return;
+    // Store the neighboring offsets as well. A cancelled preview or removed
+    // Decision can disappear before the next layout effect has run.
+    readingAnchor.current = [rows[index]!];
+    for (let distance = 1; distance < rows.length; distance++) {
+      if (rows[index + distance]) readingAnchor.current.push(rows[index + distance]!);
+      if (rows[index - distance]) readingAnchor.current.push(rows[index - distance]!);
     }
-    captureAnchor();
-  },[captureAnchor]);
+  }, []);
+
+  const preservePosition = useCallback(() => {
+    const region = scrollRef.current;
+    if (!region?.clientHeight) return;
+    const previous = position.current;
+    if (previous.viewport === region.clientHeight && previous.height === region.scrollHeight &&
+      region.scrollTop !== previous.top) return;
+    if (followLatest.current) scrollChatToBottom(region);
+    else {
+      const bounds = region.getBoundingClientRect();
+      for (const anchor of readingAnchor.current) {
+        const node = region.querySelector<HTMLElement>(anchor.key
+          ? `[data-chat-scroll-row="${CSS.escape(anchor.key)}"]` : `#${CSS.escape(anchor.id)}`);
+        if (!node) continue;
+        const delta = anchorElement(node).getBoundingClientRect().top - bounds.top - anchor.offset;
+        if (Math.abs(delta) > .5) region.scrollTop += delta;
+        if (anchor !== readingAnchor.current[0]) captureAnchor();
+        break;
+      }
+    }
+    recordPosition(region);
+  }, [captureAnchor]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -51,143 +83,107 @@ export function useChatScroll(
     if (!element?.clientHeight || follow.readingPosition?.loading) return;
     if (follow.storageKey && restoredStorageKey.current !== follow.storageKey) {
       restoredStorageKey.current = follow.storageKey;
-      const saved = readScrollPosition(follow.storageKey);
-      if (saved !== undefined) {
-        const anchor = follow.readingPosition?.anchor;
-        const target = anchor && element.querySelector<HTMLElement>(
-          `#${CSS.escape(anchor.messageId)} .chat-message-body`,
-        );
-        element.scrollTop = anchor && target
-          ? element.scrollTop + target.getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset
-          : saved;
-        followLatest.current = isChatNearBottom(
-          element,
-          follow.bottomThreshold,
-        );
+      const saved = readChatScrollPosition(follow.storageKey);
+      if (saved.top !== undefined) {
+        const anchor = follow.readingPosition?.anchor ?? saved.anchor;
+        const node = anchor && element.querySelector<HTMLElement>(`#${CSS.escape(anchor.messageId)}`);
+        element.scrollTop = anchor && node
+          ? element.scrollTop + anchorElement(node).getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset
+          : saved.top;
+        followLatest.current = saved.followLatest === true || !anchor && atBottom(element);
+        if (followLatest.current) scrollChatToBottom(element);
         setShowScrollToLatest(!followLatest.current);
         follow.onPositionChange?.(element, followLatest.current);
         firstLayout.current = false;
+        recordPosition(element);
         captureAnchor();
         return;
       }
     }
     if (restoreDistance.current !== undefined) {
-      element.scrollTop = element.scrollHeight - restoreDistance.current;
+      if (!readingAnchor.current.length && !followLatest.current) {
+        element.scrollTop = element.scrollHeight - restoreDistance.current;
+        captureAnchor();
+      }
       restoreDistance.current = undefined;
-      return;
     }
-    if (firstLayout.current || followLatest.current) {
+    if (firstLayout.current) {
       scrollChatToBottom(element);
+      recordPosition(element);
       firstLayout.current = false;
+    }
+    preservePosition();
+    if (followLatest.current) {
       setShowScrollToLatest(false);
       follow.onPositionChange?.(element, true);
     }
-  }, [
-    follow.bottomThreshold,
-    follow.storageKey,
-    follow.readingPosition?.anchor,
-    follow.readingPosition?.loading,
-    layoutKey,
-  ]);
-
-  // Apply prepend's distance fallback first, then preserve the mounted reading
-  // anchor. Concurrent growth below must not overwrite that anchor with a new
-  // bottom-distance measurement. Following latest keeps the existing path.
-  useLayoutEffect(()=>{preserveAnchor();});
+  }, [layoutKey, follow.storageKey, follow.readingPosition?.anchor, follow.readingPosition?.loading, preservePosition]);
 
   useLayoutEffect(() => {
-    const element = scrollRef.current;
-    const content = contentRef.current;
-    if (
-      !element ||
-      !content ||
-      follow.followResizes === false ||
-      typeof ResizeObserver === "undefined"
-    )
-      return;
+    if (!follow.readingPosition?.loading && follow.followResizes !== false) preservePosition();
+  });
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current, content = contentRef.current;
+    if (!element || !content || follow.followResizes === false || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (!element.clientHeight || follow.readingPosition?.loading) return;
-      if (followLatest.current) scrollChatToBottom(element);
-      else preserveAnchor();
+      if (!follow.readingPosition?.loading) preservePosition();
     });
     observer.observe(content);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [follow.followResizes, follow.readingPosition?.loading, preserveAnchor]);
+  }, [follow.followResizes, follow.readingPosition?.loading, preservePosition]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
     const navigateToMessage = (event: Event) => {
       const requested = (event as CustomEvent<number>).detail;
-      const top = Math.max(0, Math.min(requested, Math.max(0, element.scrollHeight - element.clientHeight)));
-      const atLatest = isChatNearBottom({ scrollTop: top, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight }, follow.bottomThreshold);
-      messageNavigationAway.current = !atLatest;
-      followLatest.current = atLatest;
-      setShowScrollToLatest(!atLatest);
-    };
-    const userScrollIntent = (event: Event) => {
-      if (event instanceof KeyboardEvent) {
-        const target = event.target;
-        if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key) ||
-          target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest("input, textarea, select")))) return;
-      }
-      messageNavigationAway.current = false;
-      adjustedTop.current=undefined;
-      followLatest.current = isChatNearBottom(element, follow.bottomThreshold);
+      followLatest.current = requested >= element.scrollHeight - element.clientHeight - 1;
+      readingAnchor.current = [];
       setShowScrollToLatest(!followLatest.current);
     };
     element.addEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
-    for (const name of ["wheel", "touchstart", "pointerdown", "keydown"]) element.addEventListener(name, userScrollIntent, { passive: true });
-    return () => {
-      element.removeEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
-      for (const name of ["wheel", "touchstart", "pointerdown", "keydown"]) element.removeEventListener(name, userScrollIntent);
-    };
-  }, [follow.bottomThreshold]);
+    return () => element.removeEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
+  }, []);
 
   const onScroll = useCallback(() => {
     const element = scrollRef.current;
     if (!element?.clientHeight || follow.readingPosition?.loading) return;
     revealChatScrollbar(element);
-    const atLatest = isChatNearBottom(element, follow.bottomThreshold);
-    // A queued event can still report the old bottom before smooth navigation
-    // has moved. Do not let it reclaim following and cancel that navigation.
-    const adjusted=adjustedTop.current!==undefined&&Math.abs(element.scrollTop-adjustedTop.current)<1;
-    adjustedTop.current=undefined;
-    if (!adjusted&&(!messageNavigationAway.current || !atLatest)) {
-      messageNavigationAway.current = false;
-      followLatest.current = atLatest;
+    const previous = position.current;
+    if (previous.viewport !== element.clientHeight || previous.height !== element.scrollHeight) {
+      preservePosition();
+      return;
     }
+    if (element.scrollTop === previous.top) return;
+    followLatest.current = element.scrollTop > previous.top && atBottom(element);
+    recordPosition(element);
     setShowScrollToLatest(!followLatest.current);
-    captureAnchor();
+    if (followLatest.current) readingAnchor.current = [];
+    else captureAnchor();
     follow.onPositionChange?.(element, followLatest.current);
     if (follow.storageKey) {
-      const reading = follow.readingPosition && readingAnchor.current;
-      const row = reading?.node.closest<HTMLElement>("article[id][data-history-order-key]");
-      writeChatState(follow.storageKey, reading && row?.dataset.historyOrderKey ? JSON.stringify({
+      const reading = readingAnchor.current[0];
+      writeChatState(follow.storageKey, reading ? JSON.stringify({
         top: element.scrollTop,
-        anchor: { messageId: row.id, orderKey: row.dataset.historyOrderKey, offset: reading.offset },
-      }) : String(element.scrollTop));
+        anchor: { messageId: reading.id, orderKey: reading.orderKey ?? "", offset: reading.offset },
+      }) : JSON.stringify({top:element.scrollTop, followLatest:followLatest.current}));
     }
-  }, [
-    follow.bottomThreshold,
-    follow.storageKey,
-    follow.readingPosition,
-    follow.onPositionChange,
-    captureAnchor,
-  ]);
+  }, [follow.storageKey, follow.readingPosition?.loading, follow.onPositionChange, captureAnchor, preservePosition]);
 
   const scrollToLatest = useCallback(() => {
     const element = scrollRef.current;
     if (!element) return;
-    messageNavigationAway.current = false;
     followLatest.current = true;
-    readingAnchor.current=undefined;
+    readingAnchor.current = [];
     restoreDistance.current = undefined;
     scrollChatToBottom(element);
+    recordPosition(element);
+    if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:element.scrollTop, followLatest:true}));
     setShowScrollToLatest(false);
     follow.onPositionChange?.(element, true);
-  }, [follow.onPositionChange]);
+  }, [follow.onPositionChange, follow.storageKey]);
 
   const preparePrepend = useCallback(() => {
     const element = scrollRef.current;

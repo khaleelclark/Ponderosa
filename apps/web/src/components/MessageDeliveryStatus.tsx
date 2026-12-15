@@ -1,5 +1,6 @@
 import {useWorkspaceReadOnly} from "./WorkspaceReadOnlyContext";
 import {ReviewedContinuationDialog} from "./ReviewedContinuationDialog";
+import CheckIcon from "@mui/icons-material/Check";
 import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
@@ -147,6 +148,7 @@ export function MessageDeliveryStatus({
   compactSuccess = false,
   compactSuccessTooltip = true,
   hideCancelAction = false,
+  assistantTranscript = false,
 }: {
   projectId?: string;
   receipts?: MessageDeliveryReceiptDto[];
@@ -157,6 +159,7 @@ export function MessageDeliveryStatus({
   compactSuccess?: boolean;
   compactSuccessTooltip?: boolean;
   hideCancelAction?: boolean;
+  assistantTranscript?: boolean;
 }): JSX.Element | null {
   const readOnly=useWorkspaceReadOnly();
   const queryClient = useQueryClient();
@@ -168,10 +171,24 @@ export function MessageDeliveryStatus({
   const [error, setError] = useState<string>();
   receipts=receipts?.filter(receipt=>!receipt.contextRecoveryRequired && !receipt.queueDeliveryCancelled);
   if (!receipts?.length) return null;
+  const delivered = assistantTranscript && receipts.every(receipt => receipt.providerAcknowledged ||
+    receipt.state === "delivered" || receipt.state === "processed" || receipt.state === "recovered");
+  const deliveryCheck = delivered ? <Box component="span" role="status" aria-label="Delivered" sx={{display:"inline-flex",color:"text.secondary"}}>
+    <CheckIcon sx={{fontSize:14}}/>
+  </Box> : null;
+  if (assistantTranscript) {
+    receipts = receipts.filter(receipt => {
+      const tone = severity(receipt);
+      return tone === "warning" && receipt.state !== "retrying" || tone === "error" ||
+        receipt.queueWaitReason === "authentication_required" || receipt.canRetry ||
+        receipt.settingsTransitionHold || receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
+    });
+    if (!receipts.length) return deliveryCheck;
+  }
   const allSuccessful = receipts.every(receipt => severity(receipt) === "success");
   const showSteeringDelivery = receipts.some(receipt => receipt.injectionKind === "steer" &&
     receipt.providerAcknowledged && receipt.state === "delivered");
-  if (compact || (!showSteeringDelivery && compactSuccess && allSuccessful)) {
+  if (!assistantTranscript && (compact || (!showSteeringDelivery && compactSuccess && allSuccessful))) {
     const tones = receipts.map(receipt =>
       receipt.state === "queued"
         ? "warning"
@@ -298,6 +315,7 @@ export function MessageDeliveryStatus({
     }
   };
   return <Stack spacing={0.5} sx={{ alignItems: "flex-end", maxWidth: "100%" }} aria-label="Message Delivery Status">
+    {deliveryCheck}
     <Box component="span" role="status" aria-live="polite" sx={{ position: "absolute", width: "1px", height: "1px", overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" }}>
       {receipts.map(receipt => deliveryLabel(receipt, recipientName(receipt.targetAgentId), pausedRunId)).join(" ")}
     </Box>
@@ -341,7 +359,7 @@ export function MessageDeliveryStatus({
             >
               <Box component="span" data-delivery-status-badge sx={{
                 display: "inline-flex", alignItems: "center", minWidth: 0, maxWidth: "100%",
-                minHeight: 28, px: 0.75, py: 0.25, borderRadius: 999,
+                minHeight: assistantTranscript ? 24 : 28, px: 0.75, py: 0.25, borderRadius: 999,
                 bgcolor: (theme) => alpha(theme.palette[tone].main, theme.palette.mode === "dark" ? 0.08 : 0.06),
               }}>
                 <StatusIcon sx={{ mr: 0.5, fontSize: 16, flex: "0 0 auto" }} />

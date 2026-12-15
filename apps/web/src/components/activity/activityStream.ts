@@ -449,3 +449,16 @@ export function buildActivityStream(input: ActivityStreamInput): ActivityStreamE
   }
   return entries;
 }
+
+export function groupActivityByRun(activity: ActivityStreamEntry[]): Map<string, ActivityStreamEntry[]> {
+  const groups = new Map<string, ActivityStreamEntry[]>();
+  let current: ActivityStreamEntry[] | undefined;
+  for (const entry of activity) {
+    if (entry.kind === "run_header") {
+      const key = entry.executionId ?? "unscoped";
+      current = groups.get(key) ?? [];
+      groups.set(key, current);
+    } else current?.push(entry);
+  }
+  return groups;
+}

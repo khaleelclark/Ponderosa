@@ -14,6 +14,7 @@ export function BrowserPageStrip({
   onNew,
   agentPageId,
   loadingPageId,
+  scrollTabs = false,
 }: {
   pages: BrowserPageDto[];
   activePageId?: string;
@@ -24,6 +25,7 @@ export function BrowserPageStrip({
   onNew?(): void;
   agentPageId?: string;
   loadingPageId?: string;
+  scrollTabs?: boolean;
 }): JSX.Element | null {
   if (pages.length === 0) return null;
   const windows = new Map<string | undefined, BrowserPageDto[]>();
@@ -34,8 +36,8 @@ export function BrowserPageStrip({
   }
   const grouped = pages.some(page => page.windowId !== undefined);
   return (
-    <Stack direction="row" spacing={0.25} sx={{ minWidth: 0, overflow: "hidden", height: grouped ? 40 : 26 }}>
-      <Stack direction="row" spacing={grouped ? 1 : 0} sx={{ flex: 1, minWidth: 0, overflowX: grouped ? "auto" : "hidden", scrollbarWidth: "thin" }}>
+    <Stack direction="row" spacing={0.25} sx={{ minWidth: 0, overflow: "hidden", height: grouped ? 40 : scrollTabs ? 32 : 26, flexShrink: 0 }}>
+      <Stack direction="row" spacing={grouped ? 1 : 0} sx={{ flex: 1, minWidth: 0, overflowX: grouped || scrollTabs ? "auto" : "hidden", scrollbarWidth: "thin" }}>
       {[...windows].map(([windowId, tabs], index) => {
         const label = windowId === undefined ? (grouped ? "Other Tabs" : "Browser Pages") : `Window ${index + 1}`;
         return <Stack key={windowId ?? ""} direction="row" spacing={0.25} alignItems="stretch" sx={{ flex: grouped ? "0 0 auto" : 1, minWidth: 0 }}>
@@ -57,7 +59,7 @@ export function BrowserPageStrip({
                     if (event.key === "Delete" && canManage && page.closable) { event.preventDefault(); onClose(page.id); }
                   }}
                   onClick={() => { if (!active && !busy) onActivate(page.id); }}
-                  sx={{ flex: "1 1 130px", minWidth: grouped ? 100 : active ? 40 : 0, maxWidth: 130, display: "flex", overflow: "hidden", containerType: "inline-size",
+                  sx={{ flex: "1 1 130px", minWidth: grouped ? 100 : scrollTabs ? 64 : active ? 40 : 0, maxWidth: 130, display: "flex", overflow: "hidden", containerType: "inline-size",
                     alignItems: "center", gap: 0.25, px: 0.25, py: 0, borderRadius: 0.75,
                     "& .tab-icon": { flexShrink: 0, "@container (max-width: 55px)": { display: "none" } },
                     "& .tab-close": { flexShrink: 0, "@container (max-width: 70px)": { display: active ? "inline-flex" : "none" } },

@@ -63,7 +63,7 @@ export function conversationScrollKey(conversationId: string, view: "main" | "co
   return chatStateKey("scroll", `conversation.${conversationId}.${view}`);
 }
 
-export function readChatScrollPosition(key: string): { top?: number; anchor?: ChatReadingAnchor } {
+export function readChatScrollPosition(key: string): { top?: number; anchor?: ChatReadingAnchor; followLatest?: boolean } {
   const raw = readChatState(key);
   if (raw === undefined) return {};
   const top = Number(raw);
@@ -74,6 +74,7 @@ export function readChatScrollPosition(key: string): { top?: number; anchor?: Ch
     const anchor = saved.anchor;
     return {
       top: saved.top,
+      followLatest: saved.followLatest === true ? true : undefined,
       anchor: typeof anchor?.messageId === "string" && typeof anchor.orderKey === "string" &&
         Number.isFinite(anchor.offset) ? anchor : undefined,
     };

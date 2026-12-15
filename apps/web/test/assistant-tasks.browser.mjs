@@ -31,6 +31,11 @@ test('Assistant displays canonical task details and submits explicit follow-thro
       {label: 'Unsafe evidence', href: 'javascript:void(0)'},
     ],
   };
+  const others = ['completed','completed','paused','waiting','open'].map((state,index) => ({
+    ...task, id: 'other-'+index, state, outcome: 'Task '+(index+2)+'\nA short description',
+    result: 'A long result with full detail. '.repeat(90), evidenceLinks: [],
+  }));
+  const environment = {host: 'test-host', workingDirectory: '/home/fixture/very/long/sandbox/path'};
   const actions = [];
   const submissions = [];
   let reads = 0;
@@ -40,7 +45,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
     if (request.method() === 'GET') {
       reads++;
       if (reads === 1) return route.fulfill({status: 503, json: {error: 'Task service recovering'}});
-      return route.fulfill({json: {tasks: [task]}});
+      return route.fulfill({json: {tasks: [...others, task], environment}});
     }
     if (request.method() === 'POST') {
       submissions.push([new URL(request.url()).pathname, request.postDataJSON()]);
@@ -65,7 +70,24 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   const dialog = page.getByRole('dialog', {name: 'Assistant tasks'});
   await dialog.getByRole('alert').filter({hasText: 'Task service recovering'}).waitFor();
   await dialog.getByRole('button', {name: 'Retry'}).click();
-  const card = dialog.getByRole('article', {name: task.outcome});
+  const card = dialog.locator('article:has([data-task-disclosure="task/id"])');
+  const disclosure = card.getByRole('button', {name: /Verify the sample render/});
+  await disclosure.waitFor();
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
+  assert.equal(await dialog.getByText('Acceptance criteria', {exact:true}).count(),0);
+  const compactRows = await dialog.locator('[data-task-disclosure]').evaluateAll(rows =>
+    rows.filter(row => row.getBoundingClientRect().top < row.closest('.MuiDialogContent-root').getBoundingClientRect().bottom).length);
+  assert(compactRows >= 4);
+  await disclosure.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'true');
+  const completed = dialog.locator('[data-task-disclosure="other-0"]');
+  await completed.click();
+  assert.equal(await completed.getAttribute('aria-expanded'),'true');
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
+  await disclosure.click();
+  assert.equal(await completed.getAttribute('aria-expanded'),'false');
+  await card.getByText(environment.workingDirectory,{exact:true}).waitFor();
   for (const value of ['Waiting', ...task.acceptanceCriteria, task.progress, task.waitingOn, task.nextAction, task.result]) {
     await card.getByText(value, {exact: true}).waitFor();
   }
@@ -101,12 +123,17 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   await card.getByRole('button', {name: 'Cancel task'}).click();
   await confirmation.getByRole('button', {name: 'Cancel task'}).click();
   await card.getByText('Cancelled', {exact: true}).waitFor();
-  assert.equal(await card.getByRole('button').count(), 0);
+  assert.equal(await card.getByRole('button').count(), 1);
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'true');
   assert.deepEqual(actions, ['pause', 'pause', 'resume', 'cancel']);
 
   await page.reload();
   await opener.click();
   await card.getByText('Cancelled', {exact: true}).waitFor();
+  await page.setViewportSize({width:390,height:800});
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
+  await disclosure.click();
+  await card.getByText(task.result,{exact:true}).waitFor();
   await page.goto(origin + app.url);
   await page.getByLabel('Message', {exact: true}).waitFor();
   assert.equal(await opener.count(), 0, 'Task controls appear only in the Assistant chat');

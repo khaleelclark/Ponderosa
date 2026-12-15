@@ -8,11 +8,11 @@ import {useWorkspaceReadOnly} from '../WorkspaceReadOnlyContext';
 import type {BrowserEndpointAdapter,BrowserSession} from './browserAdapters';
 import {consoleResultValid,recordingArtifactValid,recordingCommandValid,recordingDataValid,recordingStatusValid,recordingDestinationValid,type RecordingCommand} from './browserObservation';
 
-export function BrowserObservations({adapter,session,pageId,busy=false}:{adapter:BrowserEndpointAdapter<BrowserSession>;session?:BrowserSession;pageId?:string;busy?:boolean}) {
+export function BrowserObservations({adapter,session,pageId,busy=false,dialogOpen,onDialogClose}:{dialogOpen?:boolean;onDialogClose?():void;adapter:BrowserEndpointAdapter<BrowserSession>;session?:BrowserSession;pageId?:string;busy?:boolean}) {
  const scope=JSON.stringify([window.location.origin,currentProductScope(),adapter.queryKey,...(adapter.sharedRecording?[adapter.sharedRecording.projectId,adapter.sharedRecording.conversationId??null]:[])]);
- return <ObservationControls key={scope} scope={scope} adapter={adapter} session={session} pageId={pageId} busy={busy}/>;
+ return <ObservationControls key={scope} scope={scope} adapter={adapter} session={session} pageId={pageId} busy={busy} dialogOpen={dialogOpen} onDialogClose={onDialogClose}/>;
 }
-function ObservationControls({scope,adapter,session,pageId,busy}:{scope:string;adapter:BrowserEndpointAdapter<BrowserSession>;session?:BrowserSession;pageId?:string;busy:boolean}) {
+function ObservationControls({scope,adapter,session,pageId,busy,dialogOpen,onDialogClose}:{dialogOpen?:boolean;onDialogClose?():void;scope:string;adapter:BrowserEndpointAdapter<BrowserSession>;session?:BrowserSession;pageId?:string;busy:boolean}) {
  const [storageKey]=useState(()=>{
   const key=`browser-recording:${scope}`;
   if(!adapter.sharedRecording)return key;
@@ -102,9 +102,10 @@ function ObservationControls({scope,adapter,session,pageId,busy}:{scope:string;a
   if(!consoleResultValid(result,selectedPage,after,filter))throw Error('Console evidence unavailable');
   if(consoleScope.current===original&&mounted.current)setConsolePage(result);
  });
- return <Box sx={{flexShrink:0,px:1}}>
-  <Button size="small" onClick={()=>setOpen(true)}>Console & Recording</Button>
-  <Dialog open={open} onClose={()=>setOpen(false)} fullWidth maxWidth="sm">
+ const close=()=>onDialogClose ? onDialogClose() : setOpen(false);
+ return <>
+  {dialogOpen===undefined && <Box sx={{flexShrink:0,px:1}}><Button size="small" onClick={()=>setOpen(true)}>Console & Recording</Button></Box>}
+  <Dialog open={dialogOpen??open} onClose={close} fullWidth maxWidth="sm">
    <DialogTitle>Console & Recording</DialogTitle>
    <DialogContent><Stack spacing={1} sx={{minWidth:0}}>
     <Typography variant="caption" sx={{overflowWrap:'anywhere'}}>Page · {pageId??'unavailable'}</Typography>
@@ -134,13 +135,13 @@ function ObservationControls({scope,adapter,session,pageId,busy}:{scope:string;a
     </>}
     {message?<Alert severity="info" role="status">{message}</Alert>:null}
    </Stack></DialogContent>
-   <DialogActions><Button onClick={()=>setOpen(false)}>Close</Button></DialogActions>
+   <DialogActions><Button onClick={close}>Close</Button></DialogActions>
   </Dialog>
   <Dialog open={!!confirm} onClose={()=>{if(!working)setConfirm(undefined);}} fullWidth maxWidth="xs">
    <DialogTitle>Record This Page?</DialogTitle><DialogContent><Typography variant="body2">Visible sensitive data may be captured</Typography><Typography variant="caption" sx={{overflowWrap:'anywhere'}}>Page · {confirm?.operation==='start'?confirm.pageId:''}</Typography></DialogContent>
    <DialogActions><Button disabled={working} onClick={()=>setConfirm(undefined)}>Cancel</Button><Button disabled={!available} onClick={()=>{if(confirm)send(confirm);}}>Confirm Recording</Button></DialogActions>
   </Dialog>
- </Box>;
+ </>;
 }
 function RecordingPlayback({status,artifact}:{status:BrowserRecordingStatus;artifact:BrowserOperatorRecordingResult}) {
  const [data,setData]=useState<BrowserRecordingData>(),[index,setIndex]=useState(0),[playing,setPlaying]=useState(false),[error,setError]=useState(''),[loading,setLoading]=useState(false);

@@ -20,10 +20,6 @@ export interface ChatFollowLatest {
   kind: "latest";
   storageKey?: string;
   readingPosition?: { anchor?: ChatReadingAnchor; loading: boolean };
-  /** Distance from the bottom that still counts as actively following.
-   * Chat tolerates a small reading offset; dense audit surfaces can require a
-   * nearly exact bottom position to avoid pulling the operator's viewport. */
-  bottomThreshold?: number;
   /** Disable automatic repositioning for surfaces whose rows change height
    * while settling. Explicit layout-key updates still follow the latest item. */
   followResizes?: boolean;
@@ -35,6 +31,7 @@ export interface ChatMessagePresentation {
   author: ChatAuthor;
   createdAt: string;
   historyOrderKey?: string;
+  scrollAnchorKey?: string;
   body: ReactNode;
   /** Context rendered immediately above the author row. */
   beforeHeader?: ReactNode;
