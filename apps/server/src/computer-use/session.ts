@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { AgentEvent, ComputerUseApp, ComputerUseInput, ComputerUseSession } from "@ponderosa/core";
+import type { AgentEvent, ComputerUseApp, ComputerUseClickReceipt, ComputerUseInput, ComputerUseSession } from "@ponderosa/core";
 
 export interface ComputerUseDesktop {
   width: number;
   height: number;
   mode?: ComputerUseSession["mode"];
   frame(signal: AbortSignal, passive?: boolean): Promise<Buffer>;
-  input(input: ComputerUseInput, signal: AbortSignal): Promise<void>;
+  input(input: ComputerUseInput, signal: AbortSignal): Promise<void | ComputerUseClickReceipt>;
   localReady?(target: "window" | "control", signal: AbortSignal): Promise<boolean>;
   close(): Promise<void>;
   lost?: AbortSignal;
@@ -49,6 +49,7 @@ interface Session {
   viewerCapture?: Promise<Observation>;
   handoffProbe?: Promise<void>;
   latestFrame?: Observation;
+  authorizedFrame?: Buffer;
   revision: number;
   observation?: number;
   humanUntil: number;
@@ -270,6 +271,7 @@ export class ComputerUseSessions {
         const frame = await this.captureFrame(session, false);
         if (session.operation || session.revision !== revision) throw this.refresh();
         session.observation = revision;
+        session.authorizedFrame = frame.png;
         session.latestFrame = frame;
         if (session.observedHumanActions !== session.humanActions) session.owner.report?.("resumed", session.app);
         session.observedHumanActions = session.humanActions;
@@ -347,18 +349,19 @@ export class ComputerUseSessions {
         signal.throwIfAborted();
       }
       dispatched = true;
-      await session.desktop!.input(input, signal);
+      const receipt = await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();
       if ("x" in input) session.cursor = { x: input.x, y: input.y };
+      return receipt;
     });
     const operation = { human, controller, done };
     session.operation = operation;
     try {
-      await done;
+      const clickReceipt = await done;
       if (nextRevision !== session.revision) throw this.refresh();
       if (human) this.recordOperatorInput(session);
-      return this.dto(session);
+      return { ...this.dto(session), ...(clickReceipt ? { clickReceipt } : {}) };
     } catch (error) {
       if (error instanceof ComputerUseInputRefusal) throw error;
       if (!dispatched) {

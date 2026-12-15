@@ -7,6 +7,11 @@ export type ComputerUseInput =
   | { kind: "key"; key: string }
   | { kind: "type"; text: string };
 
+export interface ComputerUseClickReceipt {
+  method: "accessibility" | "process_targeted";
+  visualChange?: "changed" | "unchanged";
+}
+
 export interface ComputerUseSession {
   id: string;
   agentName: string;
@@ -17,6 +22,7 @@ export interface ComputerUseSession {
   revision: number;
   humanActive: boolean;
   stopped: boolean;
+  clickReceipt?: ComputerUseClickReceipt;
   cursor?: { x: number; y: number };
 }
 

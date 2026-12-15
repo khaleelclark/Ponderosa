@@ -288,3 +288,33 @@ test("local handoff reports readiness without granting input authority", async (
   f.finish();
   await close;
 });
+
+test("click refusals identify the native guard and a dispatch returns only its method", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  const click = { kind: "click", x: 50, y: 50 };
+  for (const [native, code] of [
+    ["observationMismatch", "mac_observation_mismatch"],
+    ["localInputSinceObservation", "mac_local_input_since_observation"],
+    ["geometryChanged", "mac_app_geometry_changed"],
+    ["clickHitUnavailable", "mac_click_hit_unavailable"],
+    ["clickTargetMismatch", "mac_click_target_mismatch"],
+    ["clickTargetChanged", "mac_click_target_changed"],
+  ]) {
+    await takeFrame(f, desktop);
+    const input = desktop.input(click, options.signal);
+    f.reply({ id: f.requests.at(-1).id, ok: false, code: native });
+    await assert.rejects(input, { code });
+  }
+  for (const [index, method] of ["accessibility", "process_targeted"].entries()) {
+    await takeFrame(f, desktop, index);
+    const input = desktop.input(click, options.signal);
+    responds(f, "input", { revision: index + 1, dispatch: method });
+    assert.deepEqual(await input, { method });
+  }
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});

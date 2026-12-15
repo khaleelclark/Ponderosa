@@ -202,13 +202,21 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
       };
       try {
         const { operation, app: target, input, revision, url, bundleId, observe, foreground, waitFor } = request.body ?? {};
-        const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>) => {
+        const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>, before?: Buffer) => {
           if (observe !== true) return view;
           try {
             const current = sessions.byAgent(run);
-            if (current.id === view.id) return sendObservation(await measure(request, {
-              stage: "post_action_observation", runId: run.runId, sessionId: current.id, revision: current.revision,
-            }, () => sessions.frame(current, false)));
+            if (current.id === view.id) {
+              const frame = await measure(request, {
+                stage: "post_action_observation", runId: run.runId, sessionId: current.id, revision: current.revision,
+              }, () => sessions.frame(current, false));
+              if (view.clickReceipt) {
+                frame.view = { ...frame.view, clickReceipt: {
+                  ...view.clickReceipt, visualChange: before ? (frame.png.equals(before) ? "unchanged" : "changed") : undefined,
+                } };
+              }
+              return sendObservation(frame);
+            }
           } catch {
             // The open or input succeeded. A failed capture must never invite replay.
           }
@@ -267,10 +275,17 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             stage: operation, runId: run.runId, sessionId: session.id, revision: session.revision,
           }, () => operation === "inspect" ? sessions.frame(session, false) : sessions.waitForOperator(session, waitFor === "window" || waitFor === "control" ? waitFor : undefined)));
         }
-        if (operation === "input") return await observeCompleted(await measure(request, {
-          stage: "agent_input", runId: run.runId, sessionId: session.id,
-          revision: typeof revision === "number" && Number.isSafeInteger(revision) ? revision : undefined,
-        }, () => sessions.input(session, false, input, revision)));
+        if (operation === "input") {
+          const before = session.authorizedFrame;
+          const view = await measure(request, {
+            stage: "agent_input", runId: run.runId, sessionId: session.id,
+            revision: typeof revision === "number" && Number.isSafeInteger(revision) ? revision : undefined,
+          }, () => sessions.input(session, false, input, revision));
+          if (view.clickReceipt) request.log.info({
+            runId: run.runId, sessionId: session.id, revision: view.revision, method: view.clickReceipt.method,
+          }, "Computer Use click dispatched");
+          return await observeCompleted(view, before);
+        }
         if (operation === "close") {
           await sessions.close(session);
           return { closed: true };

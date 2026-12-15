@@ -9,6 +9,7 @@ enum Refused: String, Error {
     case targetUnavailable, staleFrame, humanActive, secureInput, invalidInput, unsupportedAction
     case actionUncertain, imageFailed, foregroundRequired
     case focusUnavailable, focusChanged, geometryChanged, targetAmbiguous, targetNotCapturable, activationFailed
+    case observationMismatch, localInputSinceObservation, clickHitUnavailable, clickTargetMismatch, clickTargetChanged
 }
 
 func permissionFailure() -> Refused? {
@@ -55,7 +56,7 @@ func backgroundWindow<Window>(tracked: Window?, listed: [Window], same: (Window,
 
 func foregroundInputRefusal(idle: TimeInterval, frameAge: TimeInterval, held: Bool) -> Refused? {
     guard idle.isFinite, idle >= 0.65, !held else { return .humanActive }
-    return idle < frameAge ? .staleFrame : nil
+    return idle < frameAge ? .localInputSinceObservation : nil
 }
 
 func returnEvents(_ key: String?) throws -> [CGEvent] {
@@ -126,6 +127,7 @@ struct Reply: Encodable, Sendable {
     var event: String? = nil
     var ok: Bool? = nil
     var ready: Bool? = nil
+    var dispatch: String? = nil
     var code: String? = nil
     var revision: Int? = nil
     var width: Int? = nil
@@ -509,8 +511,34 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         return false
     }
 
+    private func clickHit(_ point: CGPoint, window: AXUIElement, foreground: Bool) throws -> AXUIElement {
+        guard let application else { throw Refused.targetUnavailable }
+        let root = foreground ? AXUIElementCreateSystemWide() : application
+        if foreground { _ = AXUIElementSetMessagingTimeout(root, 0.15) }
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { throw Refused.clickHitUnavailable }
+        guard belongsToWindow(hit, window) else { throw Refused.clickTargetMismatch }
+        return hit
+    }
+
+    private func pressableAncestor(of hit: AXUIElement, within window: AXUIElement, point: CGPoint) -> AXUIElement? {
+        var node = hit
+        for _ in 0..<24 {
+            guard owned(node), !CFEqual(node, window) else { return nil }
+            var actions: CFArray?
+            if bounds(node)?.contains(point) == true,
+               AXUIElementCopyActionNames(node, &actions) == .success,
+               (actions as? [String])?.contains(kAXPressAction) == true { return node }
+            guard let parent: AXUIElement = attribute(node, kAXParentAttribute),
+                  !CFEqual(parent, node), belongsToWindow(parent, window) else { return nil }
+            node = parent
+        }
+        return nil
+    }
+
     private func postTargeted(_ events: [CGEvent], window: AXUIElement, bounds observed: CGRect,
-                              point: CGPoint? = nil, requireEditable: Bool = false,
+                              point: CGPoint? = nil, expectedHit: AXUIElement? = nil, requireEditable: Bool = false,
                               assertInputTarget: () throws -> Void) throws {
         guard let pid = target?.processIdentifier, let application else { throw Refused.targetUnavailable }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
@@ -520,12 +548,8 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard let focusedWindow: AXUIElement = attribute(application, kAXFocusedWindowAttribute),
               CFEqual(focusedWindow, window) else { throw Refused.focusChanged }
         if let point {
-            var hit: AXUIElement?
-            let system = AXUIElementCreateSystemWide()
-            _ = AXUIElementSetMessagingTimeout(system, 0.15)
-            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-                  let hit, owned(hit),
-                  belongsToWindow(hit, window) else { throw Refused.staleFrame }
+            let hit = try clickHit(point, window: window, foreground: true)
+            guard let expectedHit, CFEqual(hit, expectedHit) else { throw Refused.clickTargetChanged }
         } else {
             guard let focused = focusedControl(), let observedFocus else { throw Refused.focusUnavailable }
             guard CFEqual(focused, observedFocus) else { throw Refused.focusChanged }
@@ -537,19 +561,21 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             }
         }
         try assertInputTarget()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              bounds(window) == observed else { throw Refused.staleFrame }
+        guard hasFocus(window) else { throw Refused.focusChanged }
+        guard bounds(window) == observed else { throw Refused.geometryChanged }
         // PID-scoped events cannot turn into global clicks or shortcuts if the active app changes.
         for event in events { event.postToPid(pid) }
     }
 
-    private func apply(_ request: Request, window: AXUIElement) throws {
+    private func apply(_ request: Request, window: AXUIElement) throws -> String? {
         guard let input = request.input, request.revision == revision,
-              let observed = observedBounds, bounds(window) == observed else { throw Refused.staleFrame }
+              let observed = observedBounds else { throw Refused.observationMismatch }
+        guard bounds(window) == observed else { throw Refused.geometryChanged }
+        var dispatch: String?
         observedBounds = nil
         let assertInputTarget = {
             try self.assertTarget()
-            guard let current = self.currentWindow(), CFEqual(current, window) else { throw Refused.staleFrame }
+            guard let current = self.currentWindow(), CFEqual(current, window) else { throw Refused.targetUnavailable }
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == self.target?.processIdentifier {
                 guard !IsSecureEventInputEnabled() else { throw Refused.secureInput }
                 let state = CGEventSourceStateID.hidSystemState
@@ -567,27 +593,37 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         switch input.kind {
         case "click":
             let location = try point(observed, x: input.x, y: input.y, width: width, height: height)
-            let control = descendants(window) { element in
-                guard bounds(element)?.contains(location) == true else { return false }
-                var names: CFArray?
-                return AXUIElementCopyActionNames(element, &names) == .success &&
-                    (names as? [String])?.contains(kAXPressAction) == true
-            }
-            if let control {
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == target?.processIdentifier
+            let hit = try clickHit(location, window: window, foreground: foreground)
+            if let control = pressableAncestor(of: hit, within: window, point: location) {
                 try assertInputTarget()
-                guard bounds(window) == observed else { throw Refused.staleFrame }
-                try perform(control, action: kAXPressAction)
-            } else {
+                guard bounds(window) == observed else { throw Refused.geometryChanged }
+                let currentHit = try clickHit(location, window: window, foreground: foreground)
+                guard let currentControl = pressableAncestor(of: currentHit, within: window, point: location),
+                      CFEqual(currentControl, control) else { throw Refused.clickTargetChanged }
+                do {
+                    try perform(control, action: kAXPressAction)
+                    dispatch = "accessibility"
+                } catch Refused.unsupportedAction {
+                    // An explicit no-op may use the verified foreground path.
+                }
+            }
+            if dispatch == nil {
+                guard let captureWindowID else { throw Refused.targetUnavailable }
                 let events = try [CGEventType.leftMouseDown, .leftMouseUp].map { type in
                     guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                               mouseCursorPosition: location, mouseButton: .left) else {
                         throw Refused.unsupportedAction
                     }
                     event.setIntegerValueField(.mouseEventClickState, value: 1)
+                    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(captureWindowID))
+                    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                                               value: Int64(captureWindowID))
                     return event
                 }
-                try postTargeted(events, window: window, bounds: observed, point: location,
+                try postTargeted(events, window: window, bounds: observed, point: location, expectedHit: hit,
                                  assertInputTarget: assertInputTarget)
+                dispatch = "process_targeted"
             }
         case "type":
             guard let text = input.text, !text.isEmpty, text.utf8.count <= 1024 else { throw Refused.invalidInput }
@@ -644,6 +680,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
             throw Refused.unsupportedAction
         }
         revision += 1
+        return dispatch
     }
 
     private func receive(_ request: Request) async {
@@ -659,9 +696,14 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 output.send(Reply(id: request.id, ok: true, ready: try localReady(request.target)))
             case "input":
                 guard let window else { throw Refused.targetUnavailable }
-                if request.input?.kind == "focus" { try await focus(request, window: window) }
-                else { try apply(request, window: window) }
-                output.send(Reply(id: request.id, ok: true, revision: revision))
+                let dispatch: String?
+                if request.input?.kind == "focus" {
+                    try await focus(request, window: window)
+                    dispatch = nil
+                } else {
+                    dispatch = try apply(request, window: window)
+                }
+                output.send(Reply(id: request.id, ok: true, dispatch: dispatch, revision: revision))
             default:
                 throw Refused.invalidInput
             }
@@ -705,8 +747,9 @@ struct DesktopHelper {
             precondition(CGEventType(rawValue: UInt32.max) != nil)
             precondition(foregroundInputRefusal(idle: 0.1, frameAge: 0.05, held: false) == .humanActive)
             precondition(foregroundInputRefusal(idle: 3, frameAge: 1, held: true) == .humanActive)
-            precondition(foregroundInputRefusal(idle: 2, frameAge: 3, held: false) == .staleFrame)
+            precondition(foregroundInputRefusal(idle: 2, frameAge: 3, held: false) == .localInputSinceObservation)
             precondition(foregroundInputRefusal(idle: 3, frameAge: 2, held: false) == nil)
+            precondition(foregroundInputRefusal(idle: 18, frameAge: 15, held: false) == nil)
             do {
                 _ = try point(frame, x: 100, y: 0, width: 100, height: 50)
                 preconditionFailure("out-of-window click was accepted")

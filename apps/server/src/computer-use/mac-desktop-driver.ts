@@ -115,6 +115,16 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseInputRefusal(409, "mac_app_focus_unavailable", "macOS could not identify the focused control. Focus the target control and inspect again.");
     case "focusChanged":
       return new ComputerUseInputRefusal(409, "mac_app_focus_changed", "The target window or control lost focus. Inspect the app again before entering input.");
+    case "observationMismatch":
+      return new ComputerUseInputRefusal(409, "mac_observation_mismatch", "The native observation was missing or already consumed. Inspect the same window again.");
+    case "localInputSinceObservation":
+      return new ComputerUseInputRefusal(409, "mac_local_input_since_observation", "Local input occurred after observation. Wait for it to finish and inspect again.");
+    case "clickHitUnavailable":
+      return new ComputerUseInputRefusal(409, "mac_click_hit_unavailable", "macOS could not resolve a control at this point. Inspect the window and choose another point.");
+    case "clickTargetMismatch":
+      return new ComputerUseInputRefusal(409, "mac_click_target_mismatch", "The point resolves outside the pinned app window. Inspect the same window or bring it forward.");
+    case "clickTargetChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The control at this point changed before dispatch. Inspect again.");
     case "geometryChanged":
       return new ComputerUseInputRefusal(409, "mac_app_geometry_changed", "The target window moved or resized. Inspect a fresh frame.");
     case "staleFrame":
@@ -393,8 +403,11 @@ export function createMacDesktopLauncher(
           AbortSignal.any([options.signal, signal]));
         assertOperation(signal);
         if (!response.ok) {
-          if (response.code === "humanActive") options.onOperatorInput();
+          if (response.code === "humanActive" || response.code === "localInputSinceObservation") options.onOperatorInput();
           throw nativeError(response.code);
+        }
+        if (response.dispatch === "accessibility" || response.dispatch === "process_targeted") {
+          return { method: response.dispatch };
         }
       },
     };
