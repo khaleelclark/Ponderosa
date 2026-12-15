@@ -156,7 +156,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       ? delivery === 'attached_to_run' || delivery === 'delivered_to_run' ? 'working' as const : 'queued' as const
       : undefined;
     return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
-      scheduledWatches: task.watches.flatMap(watch => watch.target.kind === 'external'
+      scheduledWatches: task.watches.flatMap(watch => (state === 'open' || state === 'waiting') && watch.target.kind === 'external'
         ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
         : []),
       watchDetails: task.watches.map(watch => {
@@ -320,7 +320,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
       if (steeringInjectionId !== undefined && typeof steeringInjectionId !== 'string') throw failure('Invalid steering reference.', 400);
@@ -409,6 +409,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
               return true;
             } catch { return false; }
           }}, action);
+      }
+      if (operation === 'checked') {
+        if (typeof body.evidenceId !== 'string') throw failure('An exact scheduled check is required.',400);
+        return tasks.recordSuccessfulCheck(current,taskId,body.evidenceId,capability.v3SchedulerRunId);
       }
       if (operation === 'notify') {
         if (task.state === 'paused' || task.state === 'cancelled') throw failure('The task is held.', 409);

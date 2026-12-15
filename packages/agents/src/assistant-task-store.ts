@@ -135,7 +135,7 @@ export class AssistantTaskStore {
     const visible = watches.filter(watch => this.observe(row, JSON.parse(watch.input) as AssistantTaskWatchInput) !== undefined);
     const evidence = this.db.prepare(`SELECT e.id,watch_id watchId,e.state,reference_id referenceId,recorded_at recordedAt
       FROM assistant_task_watch_evidence e JOIN assistant_task_watches w ON w.id=e.watch_id
-      WHERE w.task_id=? AND w.id IN (SELECT value FROM json_each(?))
+      WHERE w.task_id=? AND w.id IN (SELECT value FROM json_each(?)) AND e.state<>'check_succeeded'
       ORDER BY COALESCE(e.activation_id=?,0) DESC,e.recorded_at DESC,e.rowid DESC LIMIT ?`)
       .all(row.id, JSON.stringify(visible.map(watch => watch.id)),row.activationId,maxWakeEvidence) as AssistantTaskWatchEvidence[];
     const saved: Details = JSON.parse(details);
@@ -315,6 +315,32 @@ export class AssistantTaskStore {
       this.record(row,observation,now);
       this.queue(task, now);
       return this.projectWatch(row);
+    }).immediate();
+  }
+
+  recordSuccessfulCheck(owner: AssistantTaskOwner, taskId: string, evidenceId: string, runId: string, now = new Date().toISOString()) {
+    return this.db.transaction(() => {
+      const task = this.get(owner,taskId);
+      const evidence = this.db.prepare(`SELECT evidence.watch_id watchId FROM assistant_task_watch_evidence evidence
+        JOIN assistant_task_watches watch ON watch.id=evidence.watch_id
+        JOIN scheduler_run_activations attached ON attached.activation_id=evidence.activation_id
+        WHERE evidence.id=? AND watch.task_id=? AND evidence.state='check_due' AND attached.run_id=?`)
+        .get(evidenceId,taskId,runId) as {watchId:string}|undefined;
+      const watch = task?.watches.find(item=>item.id===evidence?.watchId);
+      if (!task || !active(task.state) || watch?.target.kind!=="external" || this.access.canFollowTask?.(owner) === false) {
+        throw Error("An active scheduled check with exact Run evidence is required");
+      }
+      const key = "successful-check:"+evidenceId;
+      const prior = this.db.prepare(`SELECT recorded_at checkedAt FROM assistant_task_watch_evidence
+        WHERE watch_id=? AND transition_key=?`).get(watch.id,key) as {checkedAt:string}|undefined;
+      if (prior) return {...prior,replayed:true};
+      this.db.prepare(`INSERT INTO assistant_task_watch_evidence
+        (id,watch_id,transition_key,state,reference_id,activation_id,recorded_at)
+        SELECT ?,watch_id,?,'check_succeeded',reference_id,activation_id,?
+        FROM assistant_task_watch_evidence WHERE id=?`).run(randomUUID(),key,now,evidenceId);
+      this.db.prepare(`UPDATE assistant_task_watches SET last_checked_at=?
+        WHERE id=? AND (last_checked_at IS NULL OR last_checked_at<?)`).run(now,watch.id,now);
+      return {checkedAt:now,replayed:false};
     }).immediate();
   }
 

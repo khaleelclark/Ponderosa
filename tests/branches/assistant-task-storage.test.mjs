@@ -150,6 +150,16 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
   assert.equal(evidence[0].state,"check_due");
   assert.equal(f.tasks.get(f.owner,task.id).watches[0].target.nextCheckAt,"2026-12-14T12:10:00.000Z");
   assert.equal(f.tasks.reconcile({includeDue:true,now:external.nextCheckAt}),0);
+  const run=f.coordination.leaseNextRun({workerId:'scheduled-check'});
+  const checkedAt='2026-12-14T12:05:01.000Z';
+  assert.throws(()=>f.tasks.recordSuccessfulCheck(f.owner,task.id,evidence[0].id,'wrong-run',checkedAt),/exact Run/);
+  assert.equal(f.tasks.get(f.owner,task.id).watches[0].lastCheckedAt,undefined);
+  assert.deepEqual(f.tasks.recordSuccessfulCheck(f.owner,task.id,evidence[0].id,run.runId,checkedAt),
+    {checkedAt,replayed:false});
+  assert.deepEqual(f.tasks.recordSuccessfulCheck(f.owner,task.id,evidence[0].id,run.runId,'2026-12-14T12:05:02.000Z'),
+    {checkedAt,replayed:true});
+  f.reopen();
+  assert.equal(f.tasks.get(f.owner,task.id).watches[0].lastCheckedAt,checkedAt);
 });
 
 test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{

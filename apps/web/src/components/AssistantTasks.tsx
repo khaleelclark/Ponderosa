@@ -85,7 +85,7 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           {task.watchDetails?.map(watch => <Box key={watch.id}>
             <Typography variant="body2">{watch.label}</Typography>
             {watch.lastCheckedAt && <Typography variant="caption" display="block">
-              Last check {new Date(watch.lastCheckedAt).toLocaleString()}
+              Last successful check {new Date(watch.lastCheckedAt).toLocaleString()}
             </Typography>}
             {watch.lastNotificationAt && <Typography variant="caption" display="block">
               Last update {new Date(watch.lastNotificationAt).toLocaleString()}
