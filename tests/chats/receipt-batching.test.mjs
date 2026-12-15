@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admission.js';
 import '../shared/web-typescript-loader.mjs';
-import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { createRequire } from 'node:module';
+const {QueryClient,QueryObserver}=createRequire(new URL('../../apps/web/package.json',import.meta.url))('@tanstack/react-query');
 
 test('a receipt invalidation burst leaves one exact batch in flight and cools down after failure', async t=>{
  const {invalidateForBrowserPage}=await import('../../apps/web/src/queryVisibility.ts');

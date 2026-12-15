@@ -246,7 +246,7 @@ test('bundled MCP forwards every workspace tool through the dedicated Run-capabi
   const rpc=(id,method,params)=>new Promise(resolve=>{pending.set(id,resolve);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
   const list=await rpc('list','tools/list');assert.deepEqual(list.result.tools.map(t=>t.name),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name.replace('ponderosa_','')));
   for(const tool of PONDEROSA_WORKSPACE_TOOLS){const response=await rpc(tool.name,'tools/call',{name:tool.name.replace('ponderosa_',''),arguments:{fixtureMarker:tool.name}});assert.notEqual(response.result.isError,true);}
-  assert.deepEqual(requests.map(r=>r.body.operation),['projects','create_chat','start_work','check']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name));assert.equal(errors,'');
+  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name));assert.equal(errors,'');
   child.stdin.end();await exited;child=undefined;
  }finally{if(child){child.kill();await exited;}server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
