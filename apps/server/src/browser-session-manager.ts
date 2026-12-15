@@ -12,7 +12,7 @@ import type {
   ArtifactDto,
   BrowserControlOwner,
   ChromeBrowserGrantMode,
-  HostedBrowserSubmissionGrant,
+  FinalBrowserSubmissionGrant,
   BrowserOperatorInputRequest,
   BrowserUploadResponseDto,
   BrowserSessionDto,
@@ -192,9 +192,10 @@ export function validBrowserActionSelector(selector: unknown): selector is strin
   return typeof selector === "string" && selector.length <= MAX_SELECTOR_TEXT && Boolean(selector.trim());
 }
 
-export const hostedSubmissionDirectory = "hosted-browser-submission-attempts";
+// Keep existing reservations usable when the same attempt moves between transports.
+const finalSubmissionDirectory = "hosted-browser-submission-attempts";
 
-export function hostedSubmissionKey(chatId: string, attemptId: string): string {
+function finalSubmissionKey(chatId: string, attemptId: string): string {
   return createHash("sha256").update(JSON.stringify([chatId, attemptId])).digest("hex");
 }
 
@@ -205,7 +206,7 @@ function submissionAttemptConsumed(): BrowserSessionError {
 }
 
 interface ManagedSession {
-  hostedSubmission?: HostedBrowserSubmissionGrant & { epoch: number; agentId: string; consumed?: true };
+  finalSubmission?: FinalBrowserSubmissionGrant & { epoch: number; agentId: string; consumed?: true };
   preflightGrant?: { agentId: string; runId: string; epoch: number; effectPossible: boolean };
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
@@ -781,7 +782,7 @@ export class BrowserSessionManager {
     commit: (result: T) => U,
     affectsRestartReadiness?: boolean,
     onUncertain?: () => void,
-    finalGrant?: ManagedSession["hostedSubmission"],
+    finalGrant?: ManagedSession["finalSubmission"],
   ): Promise<U>;
   private async pageAction<T, U>(
     scope: BrowserScope,
@@ -792,7 +793,7 @@ export class BrowserSessionManager {
     commit?: (result: T) => U,
     affectsRestartReadiness = true,
     onUncertain?: () => void,
-    finalGrant?: ManagedSession["hostedSubmission"],
+    finalGrant?: ManagedSession["finalSubmission"],
   ): Promise<T | U> {
     if (this.ready(scope) !== session) {
       throw new BrowserSessionError("browser session changed before the action could start", 409);
@@ -807,8 +808,8 @@ export class BrowserSessionManager {
       if (driver.controlRevision?.() !== driverRevision || (owner && driver.paused?.())) throw new BrowserSessionError("Local browser control paused or changed. This action was discarded.", 409);
       this.assertLifecycle(scope, session, driver, lifecycleEpoch);
       if (owner) this.assertControl(session, owner, controlEpoch);
-      if (owner === "agent" && affectsRestartReadiness && session.hostedSubmission && session.hostedSubmission !== finalGrant) {
-        throw new BrowserSessionError("This hosted browser grant permits observation and its approved final selector click.", 409, "hosted_submission_final_only");
+      if (owner === "agent" && affectsRestartReadiness && session.finalSubmission && session.finalSubmission !== finalGrant) {
+        throw new BrowserSessionError("This browser grant permits observation and its approved final selector click.", 409, "hosted_submission_final_only");
       }
       driver.setActionActor?.(owner);
       if (owner === "agent" && affectsRestartReadiness && session.preflightGrant?.epoch === controlEpoch) {
@@ -980,6 +981,7 @@ export class BrowserSessionManager {
         session.driver = createdDriver;
         session.dto.capabilities = { ...session.dto.capabilities, retainedAcrossAppRestart: Boolean(createdDriver.suspend), nativeDisplay: Boolean(createdDriver.resizeDesktop) };
         if (createdDriver.submissionClick) session.dto.capabilities.submissionClick = true;
+        if (process.platform !== "win32" && createdDriver.clickBoundSubmission) session.dto.capabilities.boundSubmissionClick = true;
         if (url && !nativeManual) await createdDriver.navigate(validateBrowserUrl(url));
         if (this.sessions.get(scope.agentId) !== session || session.driver !== createdDriver || session.dto.status !== "opening") {
           throw new BrowserSessionError("browser session closed while it was opening", 409);
@@ -1252,8 +1254,8 @@ export class BrowserSessionManager {
   async setControl(
     scope: BrowserScope, owner: BrowserControlOwner, expectedEpoch?: number,
     preflight?: { sessionId: string; pageId: string; agentId: string; runId: string },
-    hostedSubmission?: HostedBrowserSubmissionGrant,
-  ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean; hostedSubmissionAttemptId?: string }> {
+    finalSubmission?: FinalBrowserSubmissionGrant,
+  ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean; finalSubmissionAttemptId?: string }> {
     const session = this.ready(scope);
     const controlEpoch = expectedEpoch ?? session.dto.controlEpoch;
     if (controlEpoch !== session.dto.controlEpoch) {
@@ -1276,19 +1278,20 @@ export class BrowserSessionManager {
       if (controlEpoch !== session.dto.controlEpoch) {
         throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
       }
-      if (hostedSubmission) {
+      if (finalSubmission) {
         if (process.platform === "win32" || owner !== "agent" || session.dto.controlOwner !== "operator" || scope.owner?.kind !== "chat" ||
-            !scope.actorAgentId || hostedSubmission.runId !== scope.actorRunId || session.nextRun ||
-            session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn ||
-            session.dto.id !== hostedSubmission.sessionId || !driver.clickBoundSubmission) {
-          throw new BrowserSessionError("A current disposable hosted Chat browser is required for this submission grant.", 409);
+            !scope.actorAgentId || finalSubmission.runId !== scope.actorRunId || session.nextRun ||
+            session.dto.location !== finalSubmission.location || session.dto.profileMode !== "disposable" || session.dto.privateSignIn ||
+            session.dto.id !== finalSubmission.sessionId || !driver.clickBoundSubmission ||
+            (finalSubmission.location === "local" && (driver.paused?.() || driver.localActionUncertain?.()))) {
+          throw new BrowserSessionError("An exact Chat browser with URL-bound final submission support is required.", 409);
         }
-        const key = hostedSubmissionKey(scope.owner.conversationId, hostedSubmission.attemptId);
-        if (readGuardedFixtureAttempt(this.dataDir, key, hostedSubmissionDirectory) !== undefined) throw submissionAttemptConsumed();
+        const key = finalSubmissionKey(scope.owner.conversationId, finalSubmission.attemptId);
+        if (readGuardedFixtureAttempt(this.dataDir, key, finalSubmissionDirectory) !== undefined) throw submissionAttemptConsumed();
         const pages = await driver.pages();
-        if (pages.activePageId !== hostedSubmission.pageId ||
-            pages.pages.find(page => page.pageId === pages.activePageId)?.url !== hostedSubmission.url) {
-          throw new BrowserSessionError("The approved hosted submission tab changed.", 409);
+        if (pages.activePageId !== finalSubmission.pageId ||
+            pages.pages.find(page => page.pageId === pages.activePageId)?.url !== finalSubmission.url) {
+          throw new BrowserSessionError("The approved submission tab changed.", 409);
         }
       }
       let preflightNonDispatch: boolean | undefined;
@@ -1325,8 +1328,8 @@ export class BrowserSessionManager {
         session.preflightGrant = owner === "agent" && scope.actorAgentId && scope.actorRunId
           ? { agentId: scope.actorAgentId, runId: scope.actorRunId, epoch: session.dto.controlEpoch, effectPossible: false }
           : undefined;
-        session.hostedSubmission = hostedSubmission && {
-          ...hostedSubmission, agentId: scope.actorAgentId!, epoch: session.dto.controlEpoch,
+        session.finalSubmission = finalSubmission && {
+          ...finalSubmission, agentId: scope.actorAgentId!, epoch: session.dto.controlEpoch,
         };
         this.emit(scope, {
           type: "browser_action", sessionId: session.dto.id, executionId: scope.runId,
@@ -1337,7 +1340,7 @@ export class BrowserSessionManager {
       return {
         ...publicDto(session),
         ...(preflightNonDispatch !== undefined && { preflightNonDispatch }),
-        ...(hostedSubmission && { hostedSubmissionAttemptId: hostedSubmission.attemptId }),
+        ...(finalSubmission && { finalSubmissionAttemptId: finalSubmission.attemptId }),
       };
     });
   }
@@ -1360,7 +1363,7 @@ export class BrowserSessionManager {
       };
       session.nextRun = undefined;
       session.preflightGrant = undefined;
-      session.hostedSubmission = undefined;
+      session.finalSubmission = undefined;
       session.lastFrame = undefined;
       session.agentActivity = undefined;
       session.controlRevocationPending = true;
@@ -1963,22 +1966,23 @@ export class BrowserSessionManager {
       throw new BrowserSessionError("Submission requires a verified selector click on the current page.", 409);
     }
     const localSubmission = session.dto.location === "local" && consequence === "submission";
-    const hostedChat = process.platform !== "win32" && session.dto.location === "hosted" && scope.owner?.kind === "chat" &&
-      scope.actorAgentId && scope.actorRunId ? scope.owner.conversationId : undefined;
-    const hostedSubmission = hostedChat !== undefined && consequence === "submission";
-    const boundGrant = session.hostedSubmission;
-    if (boundGrant && attemptId === boundGrant.attemptId && !hostedSubmission) {
-      throw new BrowserSessionError("The approved hosted attempt requires a declared submission.", 409, "submission_grant_mismatch");
+    const chat = scope.owner?.kind === "chat" && scope.actorAgentId && scope.actorRunId ? scope.owner.conversationId : undefined;
+    const finalSubmission = chat !== undefined && consequence === "submission" &&
+      (session.dto.location === "hosted" || session.dto.location === "local");
+    const hostedSubmission = finalSubmission && session.dto.location === "hosted" && process.platform !== "win32";
+    const boundGrant = session.finalSubmission;
+    if (boundGrant && attemptId === boundGrant.attemptId && !finalSubmission) {
+      throw new BrowserSessionError("The approved attempt requires a declared submission.", 409, "submission_grant_mismatch");
     }
     const pageId = session.dto.activePageId;
-    if (hostedSubmission && (!pageId || input.page_id !== undefined && input.page_id !== pageId ||
+    if ((hostedSubmission || boundGrant && finalSubmission) && (!pageId || input.page_id !== undefined && input.page_id !== pageId ||
         (boundGrant && (input.page_id !== boundGrant.pageId || pageId !== boundGrant.pageId ||
           boundGrant.sessionId !== session.dto.id || boundGrant.epoch !== session.dto.controlEpoch ||
           attemptId !== boundGrant.attemptId || boundGrant.runId !== scope.actorRunId ||
           boundGrant.agentId !== scope.actorAgentId || !session.driver.clickBoundSubmission)))) {
-      throw new BrowserSessionError("This final click does not match the approved hosted browser grant.", 409, "submission_grant_mismatch");
+      throw new BrowserSessionError("This final click does not match the approved browser grant.", 409, "submission_grant_mismatch");
     }
-    const hostedKey = hostedSubmission ? hostedSubmissionKey(hostedChat, attemptId!) : undefined;
+    const attemptKey = finalSubmission && process.platform !== "win32" ? finalSubmissionKey(chat!, attemptId!) : undefined;
     const sharedSubmission = localSubmission || hostedSubmission;
     if (localSubmission && (action !== "click" || !pageId || input.page_id !== pageId || !session.driver.submissionClick)) {
       throw new BrowserSessionError("Local submission requires a selector click on the inspected tab and an updated extension.", 409);
@@ -1990,7 +1994,7 @@ export class BrowserSessionManager {
       work = sharedSubmission ? async driver => {
         const { lifecycleEpoch, dto: { controlEpoch } } = session;
         const revision = driver.controlRevision?.();
-        if (hostedKey && readGuardedFixtureAttempt(this.dataDir, hostedKey, hostedSubmissionDirectory) !== undefined) {
+        if (attemptKey && readGuardedFixtureAttempt(this.dataDir, attemptKey, finalSubmissionDirectory) !== undefined) {
           throw submissionAttemptConsumed();
         }
         const pages = await driver.pages();
@@ -2000,12 +2004,12 @@ export class BrowserSessionManager {
         }
         this.assertLifecycle(scope, session, driver, lifecycleEpoch);
         this.assertControl(session, "agent", controlEpoch);
-        if (hostedKey) {
+        if (attemptKey) {
           const digest = createHash("sha256").update(JSON.stringify(boundGrant ?? {
             sessionId: session.dto.id, pageId, agentId: scope.actorAgentId, runId: scope.actorRunId, controlEpoch,
           })).digest("hex");
-          const consume = guardedAttemptConsumer(this.dataDir, hostedSubmissionDirectory);
-          if (!consume(hostedKey, digest)) throw submissionAttemptConsumed();
+          const consume = guardedAttemptConsumer(this.dataDir, finalSubmissionDirectory);
+          if (!consume(attemptKey, digest)) throw submissionAttemptConsumed();
           if (boundGrant) boundGrant.consumed = true;
         }
         await this.emit(scope, {
@@ -2018,14 +2022,15 @@ export class BrowserSessionManager {
         this.assertControl(session, "agent", controlEpoch);
         if (driver.controlRevision?.() !== revision) throw new BrowserSessionError("Local browser control changed. Inspect the result without clicking again.", 409);
         try {
-          if (localSubmission) return await driver.submissionClick!(selector, pageId!);
           if (boundGrant) return await driver.clickBoundSubmission!(selector, { pageId: boundGrant.pageId, url: boundGrant.url }, () => {
             this.assertLifecycle(scope, session, driver, lifecycleEpoch);
             this.assertControl(session, "agent", controlEpoch);
+            if (driver.controlRevision?.() !== revision) throw new BrowserSessionError("Browser control changed before the approved click.", 409);
           });
+          if (localSubmission) return await driver.submissionClick!(selector, pageId!);
           return await driver.click(selector);
         } catch {
-          if (hostedSubmission || driver.localActionUncertain?.()) recordUncertain();
+          if (hostedSubmission || boundGrant || driver.localActionUncertain?.()) recordUncertain();
           throw new BrowserSessionError("Submission click was not acknowledged. Inspect the result without clicking again.", 409, "submission_outcome_unknown");
         }
       } : driver => driver.click(selector);
@@ -2098,7 +2103,7 @@ export class BrowserSessionManager {
       });
       if (sharedSubmission) await audit;
       return publicDto(session);
-    }, true, recordUncertain, hostedSubmission ? boundGrant : undefined);
+    }, true, recordUncertain, finalSubmission ? boundGrant : undefined);
   }
 
   async operatorInput(scope: BrowserScope, input: BrowserOperatorInputRequest): Promise<BrowserSessionDto> {
@@ -2599,6 +2604,7 @@ export class BrowserSessionManager {
       try {
         const launch = await this.acquireLaunch(dto, session, { profileMode: dto.profileMode, profileId: dto.profileId });
         session.driver = await factory(id, () => {}, undefined, event => this.commitPageEvent(session.dto, session, 1, event), { ...launch?.driver, owner: dto.owner, retainedLaunchGeneration });
+        if (process.platform !== "win32" && session.driver.clickBoundSubmission) session.dto.capabilities.boundSubmissionClick = true;
         session.dto.manualControl = session.driver.manualState?.();
         session.dto.capabilities.nativeDisplay = Boolean(session.driver.resizeDesktop);
         session.localRevision = session.driver.controlRevision?.();

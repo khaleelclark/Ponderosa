@@ -11,7 +11,7 @@ type Connection = Pairing & {
   offline: boolean;
   error?: string;
 };
-type Access = { readonly epoch: number; readonly deadline: number; readonly tabId?: number; readonly windowId?: number; document?: string; uniqueContextId?: string };
+type Access = { readonly epoch: number; readonly deadline: number; readonly tabId?: number; readonly windowId?: number; readonly expectedUrl?: string; document?: string; uniqueContextId?: string };
 let connection: Connection | undefined;
 let transition: Promise<void> | undefined;
 let connecting = false;
@@ -92,6 +92,7 @@ async function scopedTab(current: Connection, tabId: number, access: Access): Pr
   if (window.type !== "normal" || window.incognito || !tab.url) throw new Error("Tab is outside a shared Chrome window.");
   tabUrl(tab.url, tabId);
   if (tab.pendingUrl && tab.pendingUrl !== tab.url) throw new Error("Tab navigation is pending.");
+  if (access.expectedUrl && (tab.url !== access.expectedUrl || current.tabId !== tabId)) throw new Error("The approved application tab changed.");
   return tab;
 }
 async function attach(current: Connection, access: Access, tabId: number): Promise<void> {
@@ -111,9 +112,10 @@ async function assertDocument(current: Connection, access: Access, tabId: number
   check(current, access);
   const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
   check(current, access);
-  const frame = (tree.frameTree as { frame?: { id?: string; loaderId?: string; url?: string } } | undefined)?.frame;
+  const frame = (tree.frameTree as { frame?: { id?: string; loaderId?: string; url?: string; urlFragment?: string } } | undefined)?.frame;
   if (!frame?.id || !frame.loaderId || !frame.url) throw new Error("The tab document is unavailable.");
   tabUrl(frame.url, tabId);
+  if (access.expectedUrl && frame.url + (frame.urlFragment ?? "") !== access.expectedUrl) throw new Error("The approved application document changed.");
   const document = `${frame.id}:${frame.loaderId}`;
   if (access.document !== undefined && access.document !== document) throw new Error("The tab document changed.");
   access.document = document;
@@ -235,7 +237,9 @@ function pageOperation(action: string, args: Record<string, unknown>): unknown {
     } finally { markers.forEach(marker => marker.style.removeProperty("display")); }
   }
   if (action === "point" || action === "submissionPoint" || action === "focus" || action === "activePoint") {
-    if (action === "submissionPoint" && (!selector || document.querySelectorAll(selector).length !== 1)) return null;
+    if (action === "submissionPoint" &&
+        (args.expectedUrl !== undefined && location.href !== args.expectedUrl ||
+          !selector || document.querySelectorAll(selector).length !== 1)) return null;
     const element = action === "activePoint" ? document.activeElement : selector ? document.querySelector(selector) : undefined;
     if (!(element instanceof HTMLElement)) throw new Error("Element not found");
     if (action !== "activePoint") element.scrollIntoView({ block: "center", inline: "center" });
@@ -309,7 +313,11 @@ async function execute(current: Connection, command: Command): Promise<unknown> 
     throw new Error("Refresh the Chrome tab list to locate this tab.");
   }
   const tabId = Number(args.pageId);
-  const access: Access = { ...inventory, tabId, windowId: Number(args.windowId) };
+  const expectedUrl = command.action === "submissionClick" ? args.expectedUrl : undefined;
+  if (expectedUrl !== undefined && (typeof expectedUrl !== "string" || tabUrl(expectedUrl, tabId).href !== expectedUrl)) {
+    throw new Error("The approved application URL is invalid.");
+  }
+  const access: Access = { ...inventory, tabId, windowId: Number(args.windowId), expectedUrl };
   try { await scopedTab(current, tabId, access); }
   catch (error) {
     check(current, access);
@@ -505,7 +513,7 @@ async function connect(server: string, code: string): Promise<void> {
     await chrome.storage.local.set({ instanceId });
     const response = await fetch(`${origin}/api/local-browser/claim`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, protocolVersion: 5, instanceId, submissionClick: true, paused: true, url: "about:blank", title: "Chrome" }),
+      body: JSON.stringify({ code, protocolVersion: 5, instanceId, submissionClick: true, boundSubmissionClick: true, paused: true, url: "about:blank", title: "Chrome" }),
       credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error("Pairing failed. Create a fresh code in Ponderosa.");

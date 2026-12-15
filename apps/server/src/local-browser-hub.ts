@@ -11,7 +11,7 @@ const connectionIdleMs = 60_000;
 const commandLifetimeMs = 15_000;
 
 type Pending = { command: LocalBrowserCommand; delivered: boolean; resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
-type Connection = { lastContact: number; generation: number; explicitOffline?: boolean; dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; authenticated?: boolean; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean; submissionClick?: boolean; networkObservation?: boolean; expiredObservation?: string };
+type Connection = { lastContact: number; generation: number; explicitOffline?: boolean; dto: LocalBrowserConnectionDto; epoch: number; tokenHash: string; lastPollAt: number; deliveredUntil: number; authenticated?: boolean; uncertain?: boolean; pending?: Pending; wake?: () => void; viewport: { width: number; height: number }; tabOnly?: boolean; submissionClick?: boolean; boundSubmissionClick?: boolean; networkObservation?: boolean; expiredObservation?: string };
 
 /** Ephemeral capabilities deliberately die on restart; no browser credentials are stored. */
 export class LocalBrowserHub {
@@ -34,7 +34,7 @@ export class LocalBrowserHub {
     const query = new URLSearchParams({ origin: desktopOrigin!, chat: projectId, code, expiresAt });
     return { code, expiresAt, launchId, launchUrl: `ponderosa-local://pair?${query}` };
   }
-  claim(code: string, info: { url: string; title: string; paused?: boolean; instanceId?: string }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string, singleTab = false, submissionClick = false, networkObservation = false): { token: string; connection: LocalBrowserConnectionDto } {
+  claim(code: string, info: { url: string; title: string; paused?: boolean; instanceId?: string }, projectAvailable: (projectId: string) => boolean = () => true, desktopChat?: string, singleTab = false, submissionClick = false, networkObservation = false, boundSubmissionClick = false): { token: string; connection: LocalBrowserConnectionDto } {
     const key = hash(code), pairing = this.codes.get(key);
     if (!pairing || pairing.expires < Date.now() || !projectAvailable(pairing.projectId)) throw new BrowserSessionError("Pairing code is invalid or expired.", 401);
     if (singleTab !== Boolean(pairing.tabUrl) || (pairing.tabUrl ? info.url !== pairing.tabUrl || desktopChat !== undefined :
@@ -60,7 +60,7 @@ export class LocalBrowserHub {
     const token = randomBytes(32).toString("base64url"), id = randomUUID();
     const safe = redactPageInfo(info);
     const dto = { id, projectId: pairing.projectId, url: info.instanceId ? "" : safe.url, title: info.instanceId ? "" : safe.title, connected: true, claimed: false, paused: info.paused === true, ...(info.instanceId && { instanceId: info.instanceId, shareAllWindows: false }), ...(pairing.launchId ? { launchId: pairing.launchId } : {}) };
-    this.connections.set(id, { dto, lastContact: this.now(), generation: 0, epoch: 0, tokenHash: hash(token), lastPollAt: Date.now(), deliveredUntil: 0, tabOnly: singleTab, submissionClick, networkObservation, viewport: { width: 1280, height: 720 } });
+    this.connections.set(id, { dto, lastContact: this.now(), generation: 0, epoch: 0, tokenHash: hash(token), lastPollAt: Date.now(), deliveredUntil: 0, tabOnly: singleTab, submissionClick, boundSubmissionClick: !!info.instanceId && boundSubmissionClick, networkObservation, viewport: { width: 1280, height: 720 } });
     return { token, connection: { ...dto } };
   }
   list(projectId: string): LocalBrowserConnectionDto[] {
@@ -333,6 +333,19 @@ export class LocalBrowserHub {
         discardedMutation = true;
         if (!stopped()) connection.uncertain = true;
       };
+      const submissionClick = async (selector: string, pageId: string, expectedUrl?: string, checkAuthority?: () => void) => {
+        if (pageId !== activePageId) throw new BrowserSessionError("Inspect the active application tab before submitting.", 409);
+        const before = await info(pageId);
+        if (expectedUrl !== undefined && before.url !== expectedUrl) throw new BrowserSessionError("The approved application URL changed.", 409);
+        checkAuthority?.();
+        const receipt = await scopedCall("submissionClick", { selector, ...target(pageId), ...(expectedUrl && { expectedUrl }) });
+        if (receipt !== true) {
+          if (connection.dto.instanceId) markLocalActionUncertain();
+          throw new BrowserSessionError("Local browser did not acknowledge the click. Inspect the result without clicking again.", 409);
+        }
+        // Confirmation observation is independent of the click receipt. The click may navigate.
+        return before;
+      };
       const driver: BrowserDriver = {
         setActionActor: owner => { actor = owner; },
         activity: () => !stopped() && !connection.dto.paused && connection.dto.connected ? activity : undefined,
@@ -399,17 +412,10 @@ export class LocalBrowserHub {
             readLocalNetworkResult(await this.call(connection, "network", {pageId, cursor, limit})),
           stopNetworkObservation: async () => { await this.call(connection, "network", {stop:true}); },
         } : {}),
-        ...(connection.submissionClick ? { submissionClick: async (selector: string, pageId: string) => {
-          if (pageId !== activePageId) throw new BrowserSessionError("Inspect the active application tab before submitting.", 409);
-          const before = await info(pageId);
-          const receipt = await scopedCall("submissionClick", { selector, ...target(pageId) });
-          if (receipt !== true) {
-            if (connection.dto.instanceId) markLocalActionUncertain();
-            throw new BrowserSessionError("Local browser did not acknowledge the click. Inspect the result without clicking again.", 409);
-          }
-          // Confirmation observation is independent of the click receipt. The click may navigate.
-          return before;
-        } } : {}),
+        ...(connection.submissionClick ? { submissionClick } : {}),
+        ...(connection.submissionClick && connection.boundSubmissionClick ? {
+          clickBoundSubmission: (selector, { pageId, url }, checkAuthority) => submissionClick(selector, pageId, url, checkAuthority),
+        } : {}),
         click: selector => action("click", { selector }), fill: (selector, text) => action("fill", { selector, text }),
         key: key => action("key", { key }), pointer: (x, y) => action("pointer", { x, y }),
         type: text => action("type", { text }), scroll: (deltaX, deltaY) => action("scroll", { deltaX, deltaY }),

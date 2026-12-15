@@ -355,6 +355,12 @@ function workerFixture() {
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'owned-frame', loaderId: 'owned-document', url: tab.url } } };
         if (method === 'Runtime.evaluate') {
           const held = await wait('cdp');
+          const expression = params?.expression ?? '';
+          if (expression.includes(')("submissionPoint",')) return { result: { value: { x: 10, y: 10 } } };
+          if (expression.includes(')("info",')) {
+            await wait('submission viewport');
+            return { result: { value: { width: 1280, height: 720 } } };
+          }
           return { result: { value: { blocked: Boolean(held && blockedHeldResponse) } } };
         }
         return {};
@@ -382,9 +388,25 @@ function workerFixture() {
     send: (message) => new Promise(resolve => listeners.message(message, { id: 'owned', url: 'chrome-extension://owned/popup.html' }, resolve)),
     deliver(command) { if (poll) { const wake = poll; poll = undefined; wake(command); } else queued = command; },
     hold(name) { let enter, release; const entered = new Promise(r => enter = r), promise = new Promise(r => release = r); gate = { name, enter, promise }; return { entered, release }; },
+    changeUrl(url) { tab.url = url; },
     expire() { time = 3000; }, moveTab(windowId) { tab.windowId = windowId; }, blockHeldResponse() { blockedHeldResponse = true; }, failDetach(value) { detachFails = value; },
     command(action, args = {}) { return { id: 'owned-command', action, args: { pageId: '2', windowId: '2', ...args }, connectionEpoch: connection.epoch, expiresAt: time + 1000 }; } };
 }
+test('bound local submission blocks a same-tab URL change before CDP input', async () => {
+  const f = workerFixture(); await f.initialized;
+  const input = f.command('submissionClick', { pageId: '1', expectedUrl: 'https://fixture.invalid/', selector: '#submit' });
+  const hold = f.hold('submission viewport');
+  const rejected = assert.rejects(f.execute(f.connection, input), /approved application/);
+  await hold.entered;
+  f.changeUrl('https://fixture.invalid/changed');
+  hold.release();
+  await rejected;
+  assert.equal(f.calls.filter(([method]) => method === 'Input.dispatchMouseEvent').length, 0);
+  f.changeUrl('https://fixture.invalid/');
+  assert.equal(await f.execute(f.connection, input), true);
+  assert.equal(f.calls.filter(([method]) => method === 'Input.dispatchMouseEvent').length, 2);
+  await f.stop();
+});
 for (const [action, hold] of [['navigate', 'get'], ['newPage', 'window'], ['activatePage', 'get'], ['closePage', 'get'], ['pointer', 'cdp'], ['fill', 'cdp'], ['scroll', 'cdp'], ['key', 'cdp'], ['capture', 'cdp']]) {
   test(`F08: ${action} cannot cross Pause/Resume while waiting for ${hold}`, { timeout: 5000 }, async () => {
     const f = workerFixture(); await f.initialized;
@@ -670,7 +692,7 @@ test('Branches can consent to one expected tab without a desktop device key', as
   } finally { await f.dispose(); }
 });
 
-for (const wholeChrome of [false, true]) test(`local submission consumes the attempt before transport and keeps click evidence separate from inspection (whole Chrome: ${wholeChrome})`, { timeout: 30000 }, async t => {
+for (const [wholeChrome, final] of [[false, false], [true, false], [true, true]]) test(`local submission consumes the attempt before transport and keeps click evidence separate from inspection (whole Chrome: ${wholeChrome}, final: ${final})`, { timeout: 30_000, skip: final && process.platform === 'win32' }, async t => {
   const { fixture } = await import('../shared/fixture.mjs');
   const { BrowserSessionManager } = await import('../../apps/server/dist/browser-session-manager.js');
   const { AgentStore } = await import('../../packages/agents/dist/index.js');
@@ -703,7 +725,7 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     const offer = f.ok(await f.api('POST', root + '/local-browser/pair', wholeChrome ? { mode: 'chrome' } : { tabUrl: url }));
     const headers = { origin: extensionOrigin };
     const grant = f.ok(await f.api('POST', '/api/local-browser/claim', {
-      protocolVersion: 5, paused: wholeChrome, submissionClick: true, url, title: 'Fixture', code: offer.code,
+      protocolVersion: 5, paused: wholeChrome, submissionClick: true, ...(final && { boundSubmissionClick: true }), url, title: 'Fixture', code: offer.code,
       ...(wholeChrome ? { instanceId: randomUUID() } : { singleTab: true }),
     }, headers));
     headers['x-ponderosa-local-browser-token'] = grant.token;
@@ -733,7 +755,7 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
         }
         else {
           assert.equal(command.action, 'submissionClick');
-          assert.deepEqual(command.args, { selector: '#submit', ...target });
+          assert.deepEqual(command.args, { selector: '#submit', ...target, ...(final && { expectedUrl: url }) });
           assert.deepEqual(actions(acknowledged ? first : second).map(e => e.action), ['submission_dispatch']);
           dispatched++;
           value = acknowledged;
@@ -747,6 +769,7 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     f.ok(await f.api('POST', root + '/local-browser/' + grant.connection.id + '/connect', {}));
     const session = f.ok(await f.api('GET', root + '/browser'));
     assert.equal(session.capabilities.submissionClick, true);
+    assert.equal(session.capabilities.boundSubmissionClick === true, final);
     const preparation = await f.hold(agent.id);
     const firstGrant = f.ok(await f.api('PUT', root + '/browser/control', {
       owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch,
@@ -792,7 +815,12 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     assert.equal((await f.tool(provider, 'ponderosa_browser_inspect', {})).status, 404);
     const controlled = f.ok(await f.api('PUT', root + '/browser/control', {
       owner: 'agent', agentId: agent.id, expectedControlEpoch: returned.controlEpoch,
+      ...(final && { finalSubmission: { location: 'local', sessionId: session.id, pageId, url,
+        runId: store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agent.id).id,
+        attemptId: first, approvalId: randomUUID(), packetSha256: 'a'.repeat(64),
+      } }),
     }));
+    if (final) assert.equal(controlled.finalSubmissionAttemptId, first);
     assert.equal(controlled.id, session.id);
     assert.equal(controlled.activePageId, pageId);
     assert.notEqual(controlled.controllerRunId, firstGrant.controllerRunId);
@@ -805,7 +833,15 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
       action: 'pointer', page_id: pageId, x: 10, y: 10, consequence: 'submission', attempt_id: first,
     });
     assert.equal(pointer.status, 409);
-    assert.match(JSON.stringify(pointer.body), /verified selector/);
+    if (final) {
+      assert.equal(pointer.body.code, 'hosted_submission_final_only');
+      for (const legacy of [{ action: 'pointer', x: 10, y: 10, page_id: pageId },
+        { action: 'key', key: 'Enter' }, { action: 'click', selector: '#submit' },
+        { action: 'fill', selector: '#answer', text: 'synthetic' }]) {
+        assert.equal((await f.tool(provider, 'ponderosa_browser_act', legacy)).body.code, 'hosted_submission_final_only');
+      }
+      assert.equal((await f.tool(provider, 'ponderosa_browser_navigate', { url })).body.code, 'hosted_submission_final_only');
+    } else assert.match(JSON.stringify(pointer.body), /verified selector/);
     const oversized = await f.tool(provider, 'ponderosa_browser_act', {
       action: 'click', selector: '#' + 'a'.repeat(500), page_id: pageId,
       consequence: 'submission', attempt_id: first,
@@ -821,12 +857,22 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     ]);
     assert.match(JSON.stringify(f.ok(await f.tool(provider, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
     assert.equal((await click(first)).status, 409);
-    acknowledged = false;
-    assert.equal((await click(second)).status, 409);
-    assert.deepEqual(actions(second).map(e => e.action), wholeChrome ? ['submission_dispatch', 'click'] : ['submission_dispatch']);
-    if (wholeChrome) assert.equal(actions(second).at(-1).outcome, 'uncertain');
-    assert.equal((await click(second)).status, 409);
-    assert.equal(dispatched, 2);
+    if (final) {
+      assert.equal((await click(second)).body.code, 'hosted_submission_final_only');
+      f.ok(await f.tool(provider, 'ponderosa_browser_close', {}));
+      const released = f.ok(await f.api('GET', root + '/browser'));
+      assert.equal(released.id, session.id);
+      assert.equal(released.activePageId, pageId);
+      assert.equal(released.controlOwner, 'operator');
+      assert.equal(dispatched, 1);
+    } else {
+      acknowledged = false;
+      assert.equal((await click(second)).status, 409);
+      assert.deepEqual(actions(second).map(e => e.action), wholeChrome ? ['submission_dispatch', 'click'] : ['submission_dispatch']);
+      if (wholeChrome) assert.equal(actions(second).at(-1).outcome, 'uncertain');
+      assert.equal((await click(second)).status, 409);
+      assert.equal(dispatched, 2);
+    }
     provider.finish();
     await f.settled(agent.id);
     f.ok(await f.api('POST', path + '/detached', {}, headers));

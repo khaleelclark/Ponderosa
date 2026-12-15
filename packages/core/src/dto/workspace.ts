@@ -895,6 +895,8 @@ export interface BrowserCapabilitiesDto {
   nativeDisplay?: boolean;
   /** The connected local extension acknowledges a single submission click. */
   submissionClick?: boolean;
+  /** This driver can bind a final selector click to the exact approved tab and URL. */
+  boundSubmissionClick?: boolean;
 }
 
 export type BrowserProfileMode = "disposable" | "trusted";
@@ -1048,7 +1050,13 @@ export interface HostedBrowserSubmissionGrant {
   url: string;
 }
 
+export interface FinalBrowserSubmissionGrant extends HostedBrowserSubmissionGrant {
+  location: "hosted" | "local";
+}
+
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Trusted operator authority for one final action in the specified browser. */
+  finalSubmission?: FinalBrowserSubmissionGrant;
   /** Trusted operator authority for one declared final action on the current hosted tab. */
   hostedSubmission?: HostedBrowserSubmissionGrant;
   /** Return an exact Agent grant to the operator and report whether it issued any browser input. */

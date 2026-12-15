@@ -45,7 +45,7 @@ test('the manager blocks direct mutating calls before transport on a hosted fina
   const deniedTransport = () => assert.fail('Ordinary input reached browser transport');
   const calls = [];
   let alive = true;
-  const manager = new BrowserSessionManager(dataDir, async () => ({
+  const driverFactory = async () => ({
     isAlive: () => alive,
     pages: async () => ({ activePageId: page.pageId, pages: [page] }),
     pageInfo: async () => page,
@@ -63,13 +63,14 @@ test('the manager blocks direct mutating calls before transport on a hosted fina
     cancelPendingFileChooser: async () => {},
     close: async () => { alive = false; },
     clickBoundSubmission: async selector => { calls.push(selector); return page; },
-  }), () => {});
+  });
+  const manager = new BrowserSessionManager(dataDir, driverFactory, () => {});
   t.after(async () => { await manager.closeAll('fixture_shutdown'); await rm(dataDir, { recursive: true }); });
   const scope = { agentId: 'browser', runId: 'browser', conversationId: 'chat', projectId: 'project',
     owner: { version: 1, kind: 'chat', conversationId: 'chat' }, actorAgentId: 'agent', actorRunId: 'run' };
   const session = await manager.open(scope, page.url, 'operator');
   const hostedSubmission = {
-    sessionId: session.id, runId: 'run', pageId: page.pageId, url: page.url,
+    location: 'hosted', sessionId: session.id, runId: 'run', pageId: page.pageId, url: page.url,
     attemptId: 'attempt', approvalId: 'approval', packetSha256: 'a'.repeat(64),
   };
   await assert.rejects(manager.setControl(scope, 'agent', session.controlEpoch, undefined,
@@ -91,6 +92,12 @@ test('the manager blocks direct mutating calls before transport on a hosted fina
   await assert.rejects(manager.act(scope, action), { code: 'submission_attempt_consumed' });
   assert.deepEqual(calls, ['#submit']);
   assert.equal(await manager.inspect(scope), 'Synthetic form');
+  await manager.close(scope);
+  alive = true;
+  const local = await manager.open(scope, undefined, 'operator', driverFactory);
+  await assert.rejects(manager.setControl(scope, 'agent', local.controlEpoch, undefined,
+    { ...hostedSubmission, location: 'local', sessionId: local.id }), { code: 'submission_attempt_consumed' });
+  assert.deepEqual(calls, ['#submit']);
 });
 
 for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) test(

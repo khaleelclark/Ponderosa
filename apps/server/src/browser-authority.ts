@@ -4,8 +4,6 @@ import { activeChatOwnerSql, openManagedArtifactContent, AgentStore, type LogEve
 import {
   BrowserSessionError,
   BrowserSessionManager,
-  hostedSubmissionDirectory,
-  hostedSubmissionKey,
   type BrowserScope,
   type BrowserOperatorRecordingAuthority,
 } from "./browser-session-manager.js";
@@ -17,7 +15,6 @@ import { BrowserProfileAuthority } from "./browser-profile-authority.js";
 import type {AssetStore} from "./assets.js";
 import { BrowserServiceClient } from "./browser-service.js";
 import { recoverBrowserResidue } from "./browser-session-residue.js";
-import { readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 
 interface BrowserAuthorityContext {
   dataDir: string;
@@ -228,11 +225,6 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
         reservingSubmissions.add(key);
         return (async () => {
           try {
-            const current = projectBrowserSessions.get(scope.agentId);
-            if (current?.location === "local" && run.conversationId && event.attemptId &&
-                readGuardedFixtureAttempt(dataDir, hostedSubmissionKey(run.conversationId, event.attemptId), hostedSubmissionDirectory) !== undefined) {
-              throw new BrowserSessionError("Submission attempt was already used. Inspect the result without clicking again.", 409, "submission_attempt_consumed");
-            }
             const agents = store.listAgents(scope.projectId).filter(agent => agent.conversationId === run.conversationId);
             if (agents.some(agent => store.readEvents(agent.id).some(({ event: prior }) =>
               prior.type === "browser_action" && prior.consequence === "submission" &&
