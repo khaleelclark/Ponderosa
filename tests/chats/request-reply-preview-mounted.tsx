@@ -1,7 +1,7 @@
 import {PONDEROSA_REPLY_STREAM_TOOL} from '@ponderosa/core';
 import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
-import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
+import {QueryClient,QueryClientProvider,QueryObserver} from '@tanstack/react-query';
 import {ThemeProvider} from '@mui/material';
 import {MutationNotificationProvider} from '../../apps/web/src/components/MutationNotifications';
 import {ChatPane} from '../../apps/web/src/components/chat/ChatPane';
@@ -40,10 +40,72 @@ export async function directReplyEligibilityRegression():Promise<void>{await fix
  const initialReads=f.counts().reads;await new Promise(resolve=>setTimeout(resolve,550));assert(f.counts().reads===initialReads,'Quiet reply streams do not poll');
  const node=row(f.host)!,avatar=node.querySelector('[aria-label="Real agent Avatar"]'),body=node.querySelector('.chat-message-body');assert(avatar&&body&&node.querySelector('strong'),'Actual avatar, name and incremental Markdown use normal frame/body');
  for(const state of ['queued','started','delivered','processed']){sent={...sent,deliveryReceipts:[receipt(state)]};f.pane([sent],true);f.wake();await settle();assert(row(f.host)===node&&node.querySelector('.chat-message-body')===body,'Receipt '+state+' preserves mounted row/body');}
- status={...status,reply:{...status.reply,sequence:2,text:'First **bold** chunk\n\nSecond paragraph'}};f.statuses.set('input:agent',status);f.wake();await until(()=>node.textContent?.includes('Second paragraph')===true,'Second chunk grows normal body');
+ status={...status,reply:{...status.reply,sequence:2,text:'First **bold** chunk\n\nSecond paragraph'}};f.statuses.set('input:agent',status);await until(()=>node.textContent?.includes('Second paragraph')===true,'Second chunk catches up without an SSE hint');
  status={...status,runStatus:'completed',reply:{...status.reply,state:'completed',sequence:3,canonicalReplyEventId:'final'}};f.statuses.set('input:agent',status);f.wake();await settle();assert(row(f.host)===node&&node.textContent?.includes('Second paragraph'),'Completion keeps text until exact canonical available');
  const unrelated={...canonical(status,'other'),replyStream:undefined,text:'Different result in same Run'};f.pane([sent,unrelated],true);assert(row(f.host)===node,'Same Agent/Run/intent is not reconciliation');
  f.pane([sent,unrelated,canonical(status)],true);await settle();const adopted=f.host.querySelector('#message-final');assert(adopted===node&&node.querySelector('.chat-message-body')===body&&node.querySelector('[aria-label="Real agent Avatar"]')===avatar,'Exact final metadata/actions adopt in the same mounted row');assert(f.host.querySelectorAll('article[aria-label="Real agent Message"]').length===2,'No duplicate provisional reply');assert(f.counts().opened===f.counts().closed,'Exact adoption closes stream reads and subscriptions');
+});}
+
+export async function textReplyCatchUpRegression():Promise<void>{await fixture(async(f:any)=>{
+ const sent=source(),initial=snapshot();
+ f.statuses.set('input:agent',initial);
+ f.pane([sent]);
+ await until(()=>Boolean(row(f.host)),'Initial status supplies preview after opening');
+ const beforeReload=row(f.host)!;
+ f.render(<div/>);
+ f.pane([sent]);
+ await until(()=>Boolean(row(f.host)),'Opening again restores the authorized preview');
+ const node=row(f.host)!;
+ assert(node!==beforeReload,'Preview reopens after the old view is gone');
+ const push=(sequence:number,text:string,extra:Record<string,unknown>={})=>{
+  f.statuses.set('input:agent',{...initial,reply:{...initial.reply,sequence,text,...extra}});
+ };
+ push(2,'Recovered on reconnect');
+ window.dispatchEvent(new CustomEvent('ponderosa:reply-hint'));
+ await until(()=>node.textContent?.includes('Recovered on reconnect')===true,'Reconnect refreshes the exact mounted preview');
+
+ const descriptor=Object.getOwnPropertyDescriptor(document,'visibilityState');
+ try{
+  Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
+  document.dispatchEvent(new Event('visibilitychange'));
+  await settle();
+  const reads=f.counts().reads;
+  push(3,'Recovered on return');
+  for(let i=0;i<12;i++)f.wake();
+  await new Promise(resolve=>setTimeout(resolve,600));
+  assert(f.counts().reads===reads,'Hidden views make no catch-up reads');
+  Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});
+  document.dispatchEvent(new Event('visibilitychange'));
+  await until(()=>node.textContent?.includes('Recovered on return')===true,'Visibility refreshes the mounted preview');
+ }finally{
+  if(descriptor)Object.defineProperty(document,'visibilityState',descriptor);
+  else delete (document as any).visibilityState;
+  document.dispatchEvent(new Event('visibilitychange'));
+ }
+
+ const settled={...initial,runStatus:'completed',reply:{...initial.reply,sequence:4,state:'completed',
+  text:'Recovered on return',canonicalReplyEventId:'exact-final'}};
+ const final={...canonical(settled,'exact-final'),text:'Canonical replacement outside the preview'};
+ let canonicalReads=0;
+ const observer=new QueryObserver(f.client,{
+  queryKey:queryKeys.conversations.detail('chat'),initialData:[sent],staleTime:Infinity,
+  queryFn:async()=>{canonicalReads++;return [sent,final];},
+ });
+ const unsubscribe=observer.subscribe(result=>{if(result.data?.length===2)f.pane(result.data);});
+ try{
+  f.statuses.set('input:agent',settled);
+  await until(()=>node.textContent?.includes(final.text)===true,'The completed status repairs a missed canonical hint');
+  assert(f.host.querySelector('#message-exact-final')===node,'Canonical replacement retains the preview row');
+  const reads=f.counts().reads;
+  assert(canonicalReads===1,'One canonical refetch settles the preview');
+  for(let i=0;i<12;i++)f.wake();
+  await new Promise(resolve=>setTimeout(resolve,1700));
+  assert(f.counts().reads===reads&&canonicalReads===1,'Settled views stop status and canonical reads');
+  f.render(<div/>);
+  f.pane([sent,final]);
+  await settle();
+  assert(f.counts().reads===reads&&f.host.querySelectorAll('article[aria-label="Real agent Message"]').length===1,'Reload after completion never reopens the draft');
+ }finally{unsubscribe();}
 });}
 
 export async function requestReplyPreviewRegression():Promise<void>{await fixture(async(f:any)=>{

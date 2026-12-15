@@ -171,6 +171,7 @@ async function fixture(options={},runCheck){
     yield* mapCodexAppServerNotification({method:'item/completed',params:{item:{type:'dynamicToolCall',id:'voice-authorize',tool:replyTool.name,success:true,contentItems:[{text:authorization.text,type:'inputText'}]}}},dir);
    }
    if(options.overflow)yield candidate('delta','x'.repeat(10001));
+   if(options.workAt==='afterOverflow')yield* work();
    reached=true; await gate;
    // Deliberately yield late bytes even after abort; host must fence them.
    yield* responseEvents('delta','Second phrase.');yield* responseEvents('complete','First stable phrase. Second phrase.');
@@ -785,10 +786,66 @@ test('text streaming selects canonical shared/private/peer routes and refuses co
 }));
 
 
-test('first public Chat opening streams and publishes exactly one canonical shared reply', async () => {
+test('frozen text preview still loses canonical publication on native work invalidation',async()=>fixture({
+ textStream:true,overflow:true,work:{type:'work_start',kind:'command',callId:'native'},workAt:'afterOverflow',
+},async f=>{
+ const early=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();
+ assert.equal(early.reply.state,'failed');
+ assert.equal([...early.reply.text].length,10000);
+ f.release();await f.done;
+ await boundedWait(()=>f.coord.activeAgentRun(f.agent.id)===undefined,'invalidated text Run completed');
+ assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&
+   x.payload.communication.sender.executionId===early.runId).length,0);
+}));
+
+test('text preview freezes at a Unicode-safe cap and publishes only the complete native item', () => {
+ const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
+ stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
+ const send=(kind,text='',patch={})=>stream.accept(candidate(kind,text,patch),'now');
+ assert.equal(send('start','',{phase:'commentary'}),false);
+ assert.equal(send('delta','private progress',{phase:'commentary'}),false);
+ send('start');
+ assert.equal(send('delta','x'.repeat(9999)+'\uD83D'),true);
+ assert.equal(initial.text,'x'.repeat(9999));
+ assert.equal(send('delta','\uDE00'),true);
+ assert.equal(initial.text,'x'.repeat(9999)+'😀');
+ const frozen={...initial};
+ assert.equal(send('delta','ignore'),false);
+ assert.equal(send('complete','different item',{itemId:'other'}),false);
+ const final='😀'.repeat(10102)+' authoritative final.';
+ assert.ok(final.length>20191);
+ assert.equal(send('complete',final),false);
+ assert.deepEqual(initial,frozen);
+ assert.equal(stream.finalText(),final);
+ stream.invalidate('context_changed');
+ assert.equal(stream.finalText(),undefined);
+ assert.equal(initial.state,'failed');
+});
+
+test('small text deltas change snapshots only on emitted sequence and the 255th update freezes the preview',()=>{
+ const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
+ stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
+ stream.accept(candidate('start'),'now');
+ assert.equal(stream.accept(candidate('delta','First.'),'now'),true);
+ assert.equal(stream.accept(candidate('delta',' short'),'now'),false);
+ assert.equal(initial.text,'First.');
+ for(let i=1;i<300;i++)stream.accept(candidate('delta','.'),'now');
+ assert.equal(initial.sequence,255);
+ const frozen={...initial};
+ stream.accept(candidate('complete','Exact canonical replacement.'),'now');
+ assert.deepEqual(initial,frozen);
+ assert.equal(stream.finalText(),'Exact canonical replacement.');
+ stream.complete('settled',{eventId:'canonical-id'});
+ assert.equal(initial.canonicalReplyEventId,'canonical-id');
+ assert.equal(initial.state,'completed');
+ assert.equal(initial.sequence,256);
+});
+
+for(const lostAck of [false,true])test('first public Chat opening streams and publishes exactly one canonical shared reply'+(lostAck?' after lost ACK':''), async () => {
  const root=await realpath(await mkdtemp(path.join(tmpdir(),'first-chat-stream-'))),dataDir=path.join(root,'data');
  const store=new AgentStore(dataDir),coord=new CoordinationV3Store(store.sqlite);
- const answer='A controlled first Chat reply.';let app,authorization,providerError,capability,runId,starts=0,release,completed;
+ const answer=lostAck?'A controlled first Chat '+('😀'.repeat(10101))+' final.':'A controlled first Chat reply.';
+ let publicationAttempts=0,app,authorization,providerError,capability,runId,starts=0,release,completed;
  const gate=new Promise(resolve=>release=resolve),done=new Promise(resolve=>completed=resolve);
  const adapter={id:'codex',displayName:'Controlled opening',trustedSystemPromptChannel:'developer',supportsVoiceReplyStream:true,
   listModels:()=>[{id:'fixture',label:'Fixture'}],listEfforts:()=>[],defaultModel:()=> 'fixture',
@@ -799,13 +856,22 @@ test('first public Chat opening streams and publishes exactly one canonical shar
    assert.equal(authorization.success,true,authorization.text);
    yield* mapCodexAppServerNotification({method:'item/completed',params:{item:{type:'dynamicToolCall',id:'opening-authorize',tool:'ponderosa_reply_stream',success:true,contentItems:[{type:'inputText',text:authorization.text}]}}},root);
    yield candidate('start');yield candidate('delta','A controlled first Chat ');await gate;
-   yield candidate('delta','reply.');yield candidate('complete',answer);yield {type:'turn_done'};
+   yield candidate('delta',lostAck?answer.slice('A controlled first Chat '.length):'reply.');
+   yield candidate('complete',answer);yield {type:'turn_done'};
   }catch(error){providerError=error;throw error;}finally{completed();}},
   async *continue(){throw Error('Opening must not require a second provider turn');}};
  try{
   app=createServer({dataDir,store,logger:false,engines:[{adapter,isInstalled:()=>true,authStatus:async()=>({authenticated:true,billingMode:'subscription',source:'cli_status',detail:'Controlled observation; no provider account'}),availabilityProbe:async()=>({available:true})}],
    resourceAdmissionObservation:{sample:async()=>({availableBytes:8*1024**3,memoryFullPercent:0,ioFullPercent:0,source:'linux_host'})},communicationV3:{pollMs:10}});
   await app.ready();
+  const inject=app.inject.bind(app);
+  app.inject=async(options)=>{
+   if(!options.headers?.['x-ponderosa-text-publication'])return inject(options);
+   publicationAttempts++;
+   const result=await inject(options);
+   if(lostAck)throw Error('Synthetic loss after durable publication');
+   return result;
+  };
   const created=await app.inject({method:'POST',url:'/api/chats',headers:{'idempotency-key':'opening-chat'},payload:{label:'First public Chat',defaultEngine:'codex'}});assert.equal(created.statusCode,200,created.body);const chat=created.json();
   const body={title:'First Agent',engine:'codex',conversationId:chat.id,initialMessage:'Reply in this Chat.',idempotencyKey:'opening-agent'};
   const admitted=await app.inject({method:'POST',url:`/api/projects/${chat.projectId}/agents`,payload:body});assert.equal(admitted.statusCode,200,admitted.body);const agent=admitted.json(),eventId=`agent-opening:${agent.id}`;
@@ -819,7 +885,21 @@ test('first public Chat opening streams and publishes exactly one canonical shar
   assert.equal(coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent').length,0,'no work output substitutes for committed reply');
   release();await done;await boundedWait(()=>coord.activeAgentRun(agent.id)===undefined,'opening Run completed');if(providerError)throw providerError;
   const visible=await app.inject({method:'GET',url:`/api/conversations/${chat.id}`});assert.equal(visible.statusCode,200,visible.body);
-  const messages=visible.json().messages.filter(message=>message.role==='assistant'&&message.authorAgentId===agent.id);assert.equal(messages.length,1);assert.equal(messages[0].text,answer);
+  const messages=visible.json().messages.filter(message=>message.role==='assistant'&&message.authorAgentId===agent.id);
+  assert.equal(messages.length,1);
+  if(!lostAck)assert.equal(messages[0].text,answer);
+  else {
+   const backing=messages[0].document;
+   assert.ok(backing,JSON.stringify(messages[0]).slice(0,500));
+   const artifact=await app.inject({method:'GET',url:'/api/projects/'+chat.projectId+'/artifacts/'+encodeURIComponent(backing.artifactId)+'/download'});
+   assert.equal(artifact.statusCode,200,artifact.body.slice(0,150));
+   assert.equal(artifact.body,answer);
+  }
+  assert.equal(publicationAttempts,1);
+  const settled=(await app.inject({method:'GET',url:statusUrl})).json().reply;
+  assert.equal(settled.state,'completed');
+  assert.equal(settled.canonicalReplyEventId,messages[0].communicationEventId);
+  if(lostAck)assert.equal([...settled.text].length,10000);
   const replies=coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent');assert.equal(replies.length,1);assert.equal(replies[0].payload.communication.conversationId,chat.id);assert.equal(replies[0].payload.communication.sender.executionId,runId);
   const replay=await app.inject({method:'POST',url:`/api/projects/${chat.projectId}/agents`,payload:body});assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().id,agent.id);assert.equal(starts,1);
   const late=await app.inject({method:'POST',url:'/api/agent-reply-stream',headers:{authorization:`Bearer ${capability}`},payload:{}});assert.equal(late.statusCode,401,late.body);assert.equal(coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent').length,1);
