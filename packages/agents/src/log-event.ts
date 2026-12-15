@@ -146,6 +146,8 @@ export interface AgentLifecycleEvent {
   executionId: string;
   /** Structural activation cause, recorded only on the running transition. */
   wakeCause?: AgentRunWakeCause;
+  /** Exact scoped source at admission. Null records a Run without a user message. */
+  sourceCommunication?: { eventId: string; text: string } | null;
   /** Requested runtime identity captured when the run starts. */
   engine?: string;
   model?: string;

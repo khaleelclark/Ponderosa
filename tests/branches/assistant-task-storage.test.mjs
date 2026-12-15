@@ -675,6 +675,9 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
         const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
         return updates.length===2 && detail.messages;
       },'two verified result notices');
+      const runs=(await f.detail(assistantId,'/api/branches/engine')).runs;
+      assert(runs.some(run=>run.communicationEventId===first.communicationEventId && run.title==='Verify the workflow'));
+      assert(runs.some(run=>run.communicationEventId===second.communicationEventId && run.title==='Also research flights'));
       const settled = store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?').get(busyRun.id).terminal_at;
       for(const [text,entry] of taskByText){
         const wake = store.sqlite.prepare('SELECT created_at FROM agent_activations WHERE id=?')

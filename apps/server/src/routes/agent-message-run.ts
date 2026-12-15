@@ -1222,11 +1222,16 @@ export function registerAgentMessageRunRoute(
 
       const startedAt = new Date().toISOString();
       const trackedV3FencingToken = internalV3Dispatch ? v3FencingToken : undefined;
+      const admittedHumanSource = sourceIds.map(id => store.getCommunicationEvent(project.id,id))
+        .find(event => event?.sender.kind === "user" && event.conversationId === routingConversationId);
       let runningLifecycle: ReturnType<typeof store.appendEvent>;
       try {
         runningLifecycle = store.appendEvent(agent.id, {
         type: "agent_lifecycle", status: "running", reason: "active_run", executionId: runId,
         engine: runtimeEngineId,
+        sourceCommunication: admittedHumanSource ? {
+          eventId: admittedHumanSource.eventId, text: admittedHumanSource.text.slice(0,80),
+        } : null,
         wakeCause: activationWakeCause ?? (sharedTaskTurn
           ? "project_request"
           : directUserTaskTurn
