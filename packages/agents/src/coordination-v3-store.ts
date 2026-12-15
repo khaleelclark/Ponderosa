@@ -1704,6 +1704,10 @@ export class CoordinationV3Store {
     return this.contextRolloverAuthority.recoveryForRun(runId, agentId);
   }
 
+  contextRolloverSettingsTransition(id: string) {
+    return this.contextRolloverAuthority.settingsTransition(id);
+  }
+
   contextRolloverRecoveryForRequest(requestId: string): ContextRolloverV3 | undefined {
     return this.contextRolloverAuthority.recoveryForRequest(requestId);
   }
@@ -1793,6 +1797,16 @@ export class CoordinationV3Store {
       now,
       failureSignal,
     );
+  }
+
+  enqueueAssistantTaskWake(input: { projectId: string; agentId: string; conversationId: string; taskId: string; taskRevision: number; sequence: number; now: string }): string {
+    return this.createActivation({
+      projectId: input.projectId, agentId: input.agentId, scopeKey: `conversation:${input.conversationId}`,
+      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: 30,
+      dedupeKey: `assistant-task:${input.taskId}:${input.sequence}`, sourceKind: "assistant_task", sourceId: input.taskId,
+      payload: { taskId: input.taskId, taskRevision: input.taskRevision, instruction: "Read this Assistant task and its native watch evidence using the task tool. Follow through under current permissions only while the task remains open or waiting. Check existing attempts before retrying an effect." },
+      now: input.now, externalIntake: true,
+    });
   }
 
   private createActivation(input: CreateActivationV3Input): string {

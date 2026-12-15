@@ -1,5 +1,4 @@
-import { voicePlainPrefix, voiceSentenceBoundary, type VoiceReplySnapshot } from "@ponderosa/core";
-import { speakableMessageText } from "./speechText.js";
+import { speakableCallText, voicePlainPrefix, voiceSentenceBoundary, type VoiceReplySnapshot } from "@ponderosa/core";
 
 /** Ordered cumulative snapshots make reconnect gaps repairable without token replay. */
 export class VoicePhraseBuffer {
@@ -29,19 +28,19 @@ export class VoicePhraseBuffer {
     return this.phrases(false);
   }
   flush(now = performance.now()): string[] { return this.closed ? [] : this.phrases(false, true, now - this.changedAt >= 300); }
-  finish(canonicalText: string): string[] {
+  finish(canonicalText: string, splitFinal = false): string[] {
     if (!canonicalText.startsWith(this.spokenPrefix)) throw new Error("The canonical reply differs from the spoken response. Read it in Chat.");
     this.text = canonicalText;
-    const phrases = this.phrases(true); this.closed = true; return phrases;
+    const phrases = this.phrases(true, false, false, splitFinal); this.closed = true; return phrases;
   }
-  private phrases(final: boolean, timed = false, stable = false): string[] {
+  private phrases(final: boolean, timed = false, stable = false, splitFinal = false): string[] {
     const out: string[] = [];
     while (this.consumed < this.text.length) {
       const tail = this.text.slice(this.consumed);
       // An unresolved Markdown token cannot retroactively change a completed
       // plain sentence before it. Scan only that safe prefix.
       const plain = voicePlainPrefix(tail);
-      let end = final ? tail.length : 0;
+      let end = final ? (splitFinal && voiceSentenceBoundary(plain, plain.length === tail.length) || tail.length) : 0;
       if (!final) {
         // A trailing punctuation mark needs the existing stability window.
         end = voiceSentenceBoundary(plain, stable && plain.length === tail.length);
@@ -56,9 +55,8 @@ export class VoicePhraseBuffer {
       const raw = tail.slice(0, end);
       this.consumed += end;
       // Avoid reading fenced code and raw URLs; keep their actual content in Chat.
-      const clean = speakableMessageText(raw.replace(/(```|~~~)[\s\S]*?(?:\1|$)/gu, " ").replace(/`[^`]*`/gu, " ")).replace(/https?:\/\/\S+/gu, "").replace(/\s+/gu, " ").trim();
+      const clean = speakableCallText(raw);
       if (clean) { out.push(clean); this.queuedOffsets.push(this.consumed); }
-      if (final) break;
     }
     return out;
   }

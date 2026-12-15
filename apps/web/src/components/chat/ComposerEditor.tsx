@@ -1,3 +1,4 @@
+import { revealChatScrollbar } from "./scroll";
 import CancelIcon from "@mui/icons-material/Cancel";
 import CloseIcon from "@mui/icons-material/Close";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
@@ -1702,6 +1703,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, {
           contentEditable={
             <ContentEditable
               className="composer-editor-input"
+              onScroll={event => revealChatScrollbar(event.currentTarget)}
               tabIndex={disabled || locked ? -1 : 0}
               aria-label="Message"
               role="textbox"

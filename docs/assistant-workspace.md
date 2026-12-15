@@ -98,6 +98,54 @@ no notification/tag; enabling relevant alerts creates the chosen notification.
 Opening/marking the report read clears its unread projection. The tool's returned
 publication receipt must not be echoed through another message tool.
 
+## Tasks and host grants
+
+Open **Tasks** in Assistant chat to see the requested outcome, acceptance criteria,
+progress, next action and evidence. Pause or cancel from the task panel. Native
+Branches, Request and Decision updates wake owned watches even with the Assistant
+schedule paused. The configured interval also checks open tasks and due external
+watches.
+
+For additional file locations, named SSH targets or external watches, set
+`PONDEROSA_ASSISTANT_HOST_CONFIG` in the Engine service environment to the
+absolute path of an operator-managed JSON file. Bind the grants to the current
+Assistant speaker's Agent ID. The Engine account or root must own the file, and
+group and other users must have no write access. For example:
+
+```json
+{
+  "agentId": "assistant-agent-id",
+  "files": {
+    "samples": {"root": "/srv/assistant/samples", "create": true}
+  },
+  "ssh": {
+    "render": {"alias": "render-test", "workingDirectory": "/srv/render"}
+  },
+  "external": {
+    "render-queue": "Read the render queue with the authorized connector"
+  }
+}
+```
+
+The Assistant discovers these grants from its owned task. File grants allow
+listing and reading text under the named root. Set `create` to allow creating
+new text files. File operations refuse symlink escapes. The provider's native
+file and shell permissions still come from its own runtime and OS account.
+Use an OS account or provider sandbox with the boundary you want to enforce.
+
+Set up the SSH alias, trusted host key and identity using OpenSSH under the
+Engine account. An SSH grant may specify an absolute `configFile` for a
+separate operator-managed OpenSSH configuration. The Engine uses noninteractive
+authentication and runs the requested executable and arguments in the configured
+remote directory. The task records the attempted action and its result. An
+interrupted connection can leave an unknown outcome. Inspect that attempt before
+starting another.
+
+An external entry names a source the Assistant may check through a tool it
+already has permission to use. The watch stores the check cadence and the next
+check. Add, change or remove grants by atomically replacing the JSON file. The
+Engine rechecks grants on subsequent managed calls, including in an active Run.
+
 ## Verification and limits
 
 `tests/branches/assistant-workspace.test.mjs` uses inert controlled adapters and the

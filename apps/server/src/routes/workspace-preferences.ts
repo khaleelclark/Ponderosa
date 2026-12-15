@@ -1,3 +1,4 @@
+import { pocketAssetsAvailable } from "../pocket-voice.js";
 import {requestProduct,resourceInProduct,mergeProductPreferencePatch} from '../product-scope.js';
 import type {
   MarkWorkspaceResourceUsedRequest,
@@ -97,7 +98,7 @@ export function registerWorkspacePreferenceRoutes(
     return preferences;
   });
 
-  app.get("/api/workspace/preferences", async () => workspace.getPreferences());
+  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...(pocketAssetsAvailable() ? { pocketVoiceAvailable: true } : {}) }));
 
   app.get<{ Querystring: { limit?: string } }>(
     "/api/workspace/recent-resources",
@@ -173,11 +174,15 @@ export function registerWorkspacePreferenceRoutes(
         });
       })) return reply.code(400).send({ error: `invalid ${key}` });
     }
+    if (Object.hasOwn(patch, "computerUseEnabled") || Object.hasOwn(patch, "computerUseMacDesktopAllowed") ||
+        Object.hasOwn(patch, "computerUseMacForegroundAllowed")) {
+      return reply.code(400).send({ error: "Use Computer Use settings." });
+    }
     if (patch.speech !== undefined && !validSpeechPreferences(patch.speech)) {
       return reply.code(400).send({ error: "invalid speech preferences" });
     }
-    if (Object.hasOwn(patch, "revision") || Object.hasOwn(patch, "updatedAt")) {
-      return reply.code(400).send({ error: "preference revision and timestamp are server-owned" });
+    if (Object.hasOwn(patch, "revision") || Object.hasOwn(patch, "updatedAt") || Object.hasOwn(patch, "pocketVoiceAvailable")) {
+      return reply.code(400).send({ error: "preference metadata is server-owned" });
     }
     if (patch.projectSort && !["last_used", "alphabetical", "custom"].includes(patch.projectSort)) return reply.code(400).send({ error: "invalid project sort" });
     for (const [label, sort] of [["home", patch.homeSort], ["chat", patch.chatSort], ["agent", patch.agentSort],['branch',patch.branchSort]] as const) {
@@ -298,6 +303,6 @@ export function registerWorkspacePreferenceRoutes(
       // Keep the accepted context: scheduler admission bridges changed prompt
       // guidance through the verified settings handoff before the next input.
     }
-    return preferences;
+    return { ...preferences, ...(pocketAssetsAvailable() ? { pocketVoiceAvailable: true } : {}) };
   });
 }

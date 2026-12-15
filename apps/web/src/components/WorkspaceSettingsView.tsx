@@ -1,3 +1,4 @@
+import { ComputerUseSettings } from "./ComputerUse";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import {createClientId} from "../clientId";
 import {LifecyclePanel} from './lifecycle/LifecyclePanel';
@@ -209,6 +210,7 @@ function GeneralSettingsSection({
     rolloverTokensError === undefined && rolloverFractionError === undefined;
   return (
     <Stack spacing={0} className="settings-groups">
+      <ComputerUseSettings />
       <Paper component="section" variant="outlined" className="settings-appearance" sx={{ p: 2.5 }}>
         <Typography variant="h6" component="h2" fontWeight={650} sx={{ mb: 1.5 }}>
           Appearance

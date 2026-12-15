@@ -82,6 +82,12 @@ try{
     page=await context.newPage();checkpoint();page.setDefaultTimeout(timeout);page.on('pageerror',error=>pageErrors.push(describe(error)));
     await page.goto(origin);checkpoint();await page.waitForFunction(()=>Boolean(window.ponderosaMountedRegression));checkpoint();
     assert.deepEqual(await page.evaluate(()=>window.ponderosaMountedRegression.list()),expected,'Browser must expose every inventoried export');checkpoint();
+    if (name === "pocketReadAndPreviewMountedRegression") {
+     await page.exposeFunction("pocketVoiceClick", async label => {
+      checkpoint();
+      await page.getByRole("button", { name: label, exact: true }).click({ timeout: 5000 });
+     });
+    }
     await page.evaluate(name=>window.ponderosaMountedRegression.run(name),name);checkpoint();
     // This flush is inside the same case deadline as setup and fixture actions.
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));checkpoint();

@@ -31,6 +31,12 @@ const heldSteeringRecovery = `NOT EXISTS (
 )`;
 
 /** Recovers abandoned scheduler work and exclusively creates new Runs. */
+const assistantTaskWakeEligible = (alias: string) => `(${alias}.kind <> 'assistant_task_watch' OR EXISTS (
+  SELECT 1 FROM assistant_tasks task WHERE task.id=json_extract(${alias}.payload_json,'$.taskId')
+    AND task.wake_activation_id=${alias}.id AND task.project_id=${alias}.project_id AND task.agent_id=${alias}.agent_id
+    AND ${alias}.scope_key='conversation:'||task.conversation_id AND task.state IN ('open','waiting')
+))`;
+
 export class CoordinationV3SchedulerLeaseAuthority {
   constructor(
     private readonly sqlite: Database.Database,
@@ -183,6 +189,8 @@ export class CoordinationV3SchedulerLeaseAuthority {
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
+          AND ${assistantTaskWakeEligible('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
@@ -240,6 +248,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
               AND target.id<>a.id AND target.state IN ('pending','retry_pending') AND target.available_at<=?
               AND NOT ${settingsTransitionActivationHoldSql('target')}
               AND NOT ${chatArchiveActivationSql('target')}
+              AND ${assistantTaskWakeEligible('target')}
               AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=target.id
                 AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
               AND NOT EXISTS (SELECT 1 FROM activation_outbox audit WHERE audit.activation_id=target.id
@@ -312,6 +321,8 @@ export class CoordinationV3SchedulerLeaseAuthority {
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
+          AND ${assistantTaskWakeEligible('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}

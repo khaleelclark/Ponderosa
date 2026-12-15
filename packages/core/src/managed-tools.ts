@@ -539,6 +539,39 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
   },
 };
 
+export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
+  name: "ponderosa_computer_use",
+  description: "Use this tool for Mac app tasks. For a plain website request prefer Browser when authorized. For the user’s installed Google Chrome, open Desktop with bundleId com.google.Chrome and the requested HTTP(S) url. Open Desktop with the target bundleId; it opens the app directly in the background if needed. For another app, close first, then open with its bundleId. Set observe=true on open and input to get the resulting frame in the same call. If a completed action returns an observationError, inspect before the next action. Mac Desktop captures the app window. Accessible clicks, text edits and exact menu paths such as File → New work in the background. When an authorized action requires foreground input, use input kind focus with the latest revision and observe=true, then inspect and continue. For an explicit open or an unavailable background window, use foreground=true on Desktop open. If macOS refuses activation, ask for one local intervention and use wait_for_operator with waitFor=window or control; no chat reply is needed. After an ambiguous open, use open with waitFor=window while the operator selects the window. Never replay a URL open after an uncertain result. In the foreground, focus the composer with a click, use type for plain text and key with Shift+Return for line breaks or Return to submit when authorized. Inspect the resulting frame after each action to verify the specific expected UI change, such as a picker opening or the selected value updating. A click receipt reports dispatch method and whether the pixels changed; neither alone confirms the intended effect. If unchanged, inspect once more for asynchronous UI updates before deciding what to do. If local input takes priority, wait briefly and inspect again. Open Editor on Linux to edit plain text. Open Browser with a URL and approved access to the saved browser. On Linux, Browser needs a provisioned HTTPS site and profile. Use the latest observation revision for each input. Inspect again after human intervention, reconnect, uncertain input or a screen change. The operator can interact in the viewer. Ask in chat and use wait_for_operator to observe the next intervention. The desktop closes when the Run ends.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["operation"],
+    properties: {
+      operation: { type: "string", enum: ["open", "inspect", "wait_for_operator", "input", "close"] },
+      app: { type: "string", enum: ["editor", "browser", "desktop"], description: "Required for open." },
+      url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
+      bundleId: { type: "string", maxLength: 160, description: "Target for Mac Desktop open (for example com.apple.calculator or com.apple.TextEdit)." },
+      foreground: { type: "boolean", description: "Bring the named Mac app forward as part of Desktop open." },
+      waitFor: { type: "string", enum: ["window", "control"], description: "Observe local window or editable control focus without requiring a chat reply. Desktop open accepts window only." },
+      observe: { type: "boolean", description: "Return a fresh frame after opening or applying input." },
+      revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
+      input: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind"],
+        properties: {
+          kind: { type: "string", enum: ["click", "move", "key", "type", "menu", "focus"] },
+          x: { type: "integer", minimum: 0 },
+          y: { type: "integer", minimum: 0 },
+          path: { type: "array", minItems: 2, maxItems: 4, items: { type: "string", maxLength: 100 }, description: "Exact Mac menu titles in order." },
+          key: { type: "string", maxLength: 64, description: "Mac Desktop supports Enter or Return, optionally with Shift. Browser and Editor support additional keys." },
+          text: { type: "string", maxLength: 1024 },
+        },
+      },
+    },
+  },
+};
+
 /** One canonical provider-visible tool surface. Engine adapters may rename a
  * tool for their native protocol, but they must derive from this exact list. */
 export const PONDEROSA_RUNTIME_TOOLS: RuntimeDynamicToolSpec[] = [

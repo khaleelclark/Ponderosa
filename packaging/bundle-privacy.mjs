@@ -12,7 +12,7 @@ const upstreamBinaryHashes = new Map([
 export function prunePackageManagerMetadata(packageRoot) {
   function visit(directory) {
     if (path.basename(directory) === "node_modules") {
-      rmSync(path.join(directory, ".modules.yaml"), { force: true });
+      for (const file of [".modules.yaml", ".package-map.json"]) rmSync(path.join(directory, file), { force: true });
     }
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const filename = path.join(directory, entry.name);

@@ -1,4 +1,6 @@
-import { branchAdmissionHoldActivationSql } from "@ponderosa/agents";
+import { branchAdmissionHoldActivationSql, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
+import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
+import type { AssetStore } from "./assets.js";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
@@ -12,7 +14,7 @@ import { localMemoryFor } from './local-memory.js';
 import { runtimeManagedRules, runtimeSystemPrompt } from './prompts.js';
 import { runtimeEnvironmentFacts, environmentFactsPrompt } from './runtime-environment-facts.js';
 import { evaluateContextRolloverPressure } from './context-rollover-pressure.js';
-import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
+import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
 
 type TransitionDispatch={engine?:unknown;model?:unknown;effort?:unknown;speed?:unknown;voiceReply?:unknown};
 export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapter:Adapter,
@@ -106,9 +108,9 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
 }
 
 // These tool definitions and prompt contract are fixed for this process.
-const transitionToolContracts = [false, true].map(memory =>
- providerToolContractHash([...providerDynamicTools(memory),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
-);
+const transitionToolContracts = [false, true].map(memory => [false, true].map(computerUse => [false, true].map(assistant =>
+ providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
+)));
 
 export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
@@ -118,15 +120,15 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  let policies:unknown;try{const p=new CapabilityPolicyStore(store.sqlite),resolved=p.resolveForAgent(agentId);policies=resolved.layers.map(layer=>[layer.scopeKind,layer.scopeId,p.get(layer.scopeKind,layer.scopeId)??null]);}catch{policies='unavailable';}
  let contractEvidence:unknown;
  try{const packet=store.acceptedProviderSessionInput(agentId);
-  contractEvidence=packet&&[packet.executionId,packet.systemPromptHash,typeof packet.exactSystemPrompt==='string'?createHash('sha256').update(packet.exactSystemPrompt).digest('hex'):null,packet.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:null];
+  contractEvidence=packet&&[packet.executionId,packet.promptHash,packet.systemPromptHash,typeof packet.exactSystemPrompt==='string'?createHash('sha256').update(packet.exactSystemPrompt).digest('hex'):null,packet.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:null];
  }catch{contractEvidence='saved_contract_unavailable';}
- const currentTools=transitionToolContracts[memory?1:0]!;
- const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const prefs=workspace.getPreferences();
- const fingerprint=[row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
+ const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
+ const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
+ const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v4':'settings-transition.v3',currentTools,contractEvidence,row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.title,agent.handle,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
-  [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions],
+  [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
   row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId)];
  // A newly drained interrupted session changes admission only for independent input.
@@ -353,6 +355,7 @@ export function ownsPendingWorkflowRequest(store: AgentStore, activationId: stri
  * behavior. requestContextRollover rechecks the source and queue transactionally. */
 export async function requestSettingsTransition(input: {
   app:PonderosaServer; opts:CreateServerOptions; store:AgentStore; coordinationV3:CoordinationV3Store;
+  assets:AssetStore;
   workspace:WorkspaceStore; engines:ReadonlyMap<string,EngineRegistration>; engineAuthStatuses:EngineAuthStatusCache;
   cachedModelOptions:(adapter:Adapter,projectId?:string)=>ModelOption[]|undefined;
   excludedAgentIds:readonly string[];
@@ -514,7 +517,7 @@ export async function requestSettingsTransition(input: {
    const grantExpansion=Boolean(restrictions&&isGrantOnlyRestrictionsChange(prior,restrictions));
    const savedTools=retainedRuntimeTools(contract);
    const comparisonPolicy=grantExpansion&&policy?{...policy,restrictedCapabilityIds:prior!.restrictedCapabilityIds}:policy;
-   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory)),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
+   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), agent?.activeEngine), assistantToolsEnabled(workspace.getPreferences(), agent?.id)),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
    const toolsChanged=Boolean(contract&&(!savedTools||JSON.stringify(savedTools)!==JSON.stringify(currentTools)));
    shouldHold ||= grantExpansion||toolsChanged;
    if(agent&&coordinationV3.activeContextRollover(agent.id))return true;
@@ -552,13 +555,24 @@ export async function requestSettingsTransition(input: {
     JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
     LEFT JOIN agent_activations verified ON verified.id=r.continuation_activation_id AND verified.kind='context_rollover_continuation'
     WHERE r.agent_id=? AND r.project_id=? AND r.state='completed' AND r.completion_reason='replacement_verified'
-     AND r.replacement_run_id=? AND r.replacement_session_id=? AND json_extract(h.payload_json,'$.settingsTransition.activationId')=?
-    ORDER BY r.updated_at DESC LIMIT 1`).get(agent.id,pending.projectId,boundary.executionId,accepted.sessionId,pending.id) as {payload_json:string}|undefined;
+     AND r.scope_key=? AND r.replacement_run_id IS NOT NULL AND r.replacement_session_id=?
+     AND ((r.replacement_run_id=? AND json_extract(h.payload_json,'$.settingsTransition.activationId')=?) OR EXISTS (
+       SELECT 1 FROM json_each(h.payload_json,'$.settingsTransition.diagnostics.recoveredDirectActivationIds') WHERE value=?))
+    ORDER BY r.updated_at DESC LIMIT 1`).get(agent.id,pending.projectId,row.scope_key,accepted.sessionId,boundary.executionId,pending.id,pending.id) as {payload_json:string}|undefined;
    const completedMarker=completedTransition?JSON.parse(completedTransition.payload_json)?.settingsTransition:undefined;
+   const completedProof = completedMarker?.diagnostics?.derivedDirectMessage as DirectMessageHistoryProof | undefined;
+   if (completedProof?.document) {
+    const { result } = verifyDirectMessageRecovery(input, agent, completedMarker.sourceRunId, completedMarker.oldSessionId);
+    if (!('proof' in result) || stableJson(result.proof) !== stableJson(completedProof))
+     return hold('The application document no longer matches the verified handoff. The original work remains queued for review.');
+   }
    if(completedMarker?.targetRestrictionsHash){
     const current=runtimeRestrictions(new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id),agent.activeEngine);
     if(createHash('sha256').update(JSON.stringify(current)).digest('hex')!==completedMarker.targetRestrictionsHash)
      return hold('Access changed after the context handoff. The original work remains queued for review.');
+    const approvals=effectiveConnectedToolApprovals(agent.activeEngine,workspace.getPreferences().connectedToolApprovals,current);
+    if(completedMarker.targetToolApprovalsHash&&createHash('sha256').update(JSON.stringify(approvals)).digest('hex')!==completedMarker.targetToolApprovalsHash)
+     return hold('Tool approvals changed after the context handoff. The original work remains queued for review.');
    }
    const engine=engines.get(agent.activeEngine);
    if(!engine||![CodexAdapter.prototype,ClaudeAdapter.prototype].includes(Object.getPrototypeOf(engine.adapter))||Object.hasOwn(engine.adapter,'openSession'))return unchangedOrHold('This provider adapter does not support the verified context handoff.');
@@ -608,13 +622,29 @@ export async function requestSettingsTransition(input: {
    // recorded bytes for the old-session handoff; the replacement receives
    // current guidance after the handoff is verified.
    const systemPrompt=packet.exactSystemPrompt,systemPromptHash=createHash('sha256').update(systemPrompt).digest('hex');
-   const ordinaryToolHash=providerToolContractHash(tools,communicationPrompt),toolHash=handoffPolicy.restrictedCapabilityIds.length?createHash('sha256').update(JSON.stringify({tools:ordinaryToolHash,restrictions:handoffRestrictions})).digest('hex'):ordinaryToolHash;
+   const ordinaryToolHash=providerToolContractHash(tools,communicationPrompt);
+   const handoffApprovals=effectiveConnectedToolApprovals(agent.activeEngine,preferences.connectedToolApprovals,handoffRestrictions);
+   const targetApprovals=effectiveConnectedToolApprovals(agent.activeEngine,preferences.connectedToolApprovals,restrictions);
+   const targetToolApprovalsHash=createHash('sha256').update(JSON.stringify(targetApprovals)).digest('hex');
+   const toolHash=effectiveProviderToolHash(ordinaryToolHash,Boolean(handoffPolicy.restrictedCapabilityIds.length),handoffRestrictions,handoffApprovals);
    const oldHash=settingsHandoffContractHash(contract,toolHash,systemPromptHash,row.scope_key,contract.contractHash);
    if(oldHash!==contract.contractHash)return hold('The saved provider contract cannot yet be verified. Ponderosa retains this message without repeating earlier work.',true);
+   const contractChanges = [toolsChanged && 'dynamic_tools', promptChanged && 'system_prompt', modelChanged && 'model',
+    targetEffort!==contract.effort && 'effort', targetSpeed!==(contract.speed??'standard') && 'speed', grantExpansion && 'permissions'].filter((code):code is string=>Boolean(code));
    const acceptedTail=store.acceptedProviderSessionCommunicationEventIds(agent.id);if(!acceptedTail)return hold('The prior context boundary is unavailable. The original work remains queued; review the Agent’s context before retrying.');
+   const direct=toolsChanged&&pending.kind==='human_message' ? verifyDirectMessageRecovery(input,agent,boundary.executionId,accepted.sessionId).result : {code:'not_applicable' as const};
+   if (direct.code !== 'not_applicable' && !('proof' in direct)) {
+    app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,historyProof:direct.code},'Direct-message context proof held');
+    return hold('The earlier direct message could not be verified against its accepted provider input. The original work remains queued for review.');
+   }
+   if ('proof' in direct && !acceptedTail.includes(direct.proof.eventId)) acceptedTail.push(direct.proof.eventId);
    const measured=store.acceptedProviderSessionContextUsage(agent.id)?.usage;
    const pressure=evaluateContextRolloverPressure(measured?{usedTokens:measured.usedTokens,...(measured.windowTokens===undefined?{}:{windowTokens:measured.windowTokens})}:{usedTokens:0},preferences);
    const freshWorkflow=acceptedTail.length===0 && ownsPendingWorkflowRequest(store,pending.id,agent.conversationId);
+   if (acceptedTail.length===0 && !freshWorkflow) {
+    app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,historyProof:'eligible_tail_empty'},'Context handoff held');
+    return hold('The prior context has no verified history tail. The original work remains queued for review.');
+   }
    const frozen=freshWorkflow?undefined:store.bindContextRolloverBoundary({agentId:agent.id,currentConversationId:agent.conversationId,submittedCommunicationEventIds:acceptedTail,maxUtf8Bytes:Math.min(pressure.lowWaterMark,MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES)});
    const reserved=store.sqlite.transaction(()=>{
    const selected=coordinationV3.peekNextRunnable({excludedAgentIds});
@@ -630,13 +660,23 @@ export async function requestSettingsTransition(input: {
       VALUES(?,'settings_transition_retry_pending','preflight'),(?,'workflow_context_refresh',?)`).run(pending.id,pending.id,accepted.sessionId);
     return true;
    }
+   const recoveredDirectActivationIds = 'proof' in direct ? (store.sqlite.prepare(`
+     SELECT a.id FROM agent_activations a WHERE a.agent_id=? AND a.project_id=? AND a.scope_key=?
+       AND a.kind='human_message' AND json_extract(a.payload_json,'$.communication.intent')='user_dm'
+       AND ${transitionUnsubmittedActivationSql('a')}
+       AND (? OR a.id=? OR EXISTS(SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id
+         AND held.source_kind IN ('settings_transition_reservation_wait','settings_transition_retry_pending')))
+     ORDER BY a.created_at,a.rowid LIMIT 64`).all(agent.id,agent.projectId,row.scope_key,direct.proof.document?1:0,pending.id) as {id:string}[]).map(item=>item.id) : [];
    coordinationV3.requestContextRollover({projectId:agent.projectId,agentId:agent.id,oldProviderSessionId:accepted.sessionId,providerSessionGeneration:accepted.sessionId,
     ...(measured?{detectedOccupancy:measured.usedTokens,...(measured.aggregateTokens===undefined?{}:{aggregateTokens:measured.aggregateTokens}),...(measured.windowTokens===undefined?{}:{contextWindow:measured.windowTokens})}:{}),
     threshold:pressure.threshold,lowWaterMark:pressure.lowWaterMark,sourceRunId:boundary.executionId,sourceActivationIds:coordinationV3.activationIdsAttachedToRun(boundary.executionId,agent.id),scopeKey:row.scope_key,conversationId:agent.conversationId,
     compactionCutoffOrdinal:frozen.canonicalOrdinal,compactionCutoffEventId:frozen.communicationEventId,recentTail:frozen.recentTail,
-    settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptHash,targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{})},
+    settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptHash,targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),targetToolApprovalsHash,activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{}),
+      diagnostics:{contractChanges,historyProof:'proof' in direct?direct.code:'existing_tail',...('proof' in direct&&(direct.code==='legacy_recovered'||direct.proof.document)?{derivedDirectMessage:direct.proof}:{}),
+        ...(recoveredDirectActivationIds.length?{recoveredDirectActivationIds}:{})}},
    });
    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending'").run(pending.id);
+   app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,historyProof:direct.code},'Verified settings transition reserved');
    return true;
    })();
    return reserved;

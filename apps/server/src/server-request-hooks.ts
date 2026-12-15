@@ -19,7 +19,7 @@ import { localBrowserTransportPath } from "./routes/local-browsers.js";
  * reserved admission budget. Read-like POSTs remain standard traffic. */
 export function classifyOperatorRequest(method: string, url: string): "stop" | "critical" | "stream" | "monitor" | "standard" {
   const path = url.split("?", 1)[0] ?? "";
-  if (method === "POST" && /^\/api\/agents\/[^/]+\/cancel$/u.test(path)) return "stop";
+  if (method === "POST" && (path === "/api/computer-use/stop" || /^\/api\/agents\/[^/]+\/cancel$/u.test(path))) return "stop";
   if (method === "GET" && (path === "/api/health" || path === "/api/ready")) return "monitor";
   if (method === "GET" && (
     path === "/api/workspace/stream"

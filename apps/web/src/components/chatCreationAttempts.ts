@@ -1,7 +1,8 @@
-import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, type ConversationDto, type CreateProjectRequest } from "@ponderosa/core";
+import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, type AssetDto, type ConversationDto, type CreateProjectRequest } from "@ponderosa/core";
 import { chatCreationFiles } from "./chatCreationFiles";
 import { conversationHeaderActions, isConversationDetailView, type ConversationDetailView, type ConversationHeaderAction } from "../routing";
 import { api } from "../api";
+import { managerBroadcastText } from "../conversationRouting";
 import { requestJson } from "../api/real";
 import { ApiRequestError } from "../api/types";
 import { durableSubmissionFingerprint } from "./idempotentAttempt";
@@ -35,7 +36,7 @@ export interface ChatCreationAttempt {
     text?: string;
     rawText?: string;
     ownerId: string;
-    files?: { key: string; count: number; ids?: string[] };
+    files?: { key: string; count: number; ids?: string[]; broadcastAttachments?: AssetDto[] };
   };
   opening?: {
     text: string;
@@ -74,13 +75,24 @@ export function withChatCreationReceipt(attempt: ChatCreationAttempt, chat: Conv
   return { ...attempt, chat: { id, projectId }, opening };
 }
 
-/** Replays the first message through the same Agent creation operation. */
+/** Replay the saved opening through its original conversation or Agent route. */
 export async function submitChatOpening(attempt: ChatCreationAttempt, chat: ConversationDto): Promise<void> {
   const opening = attempt.opening;
   if (!opening) return;
   const journal = readDurableChatAttempts();
   if (!mayRecordCreationReceipt(journal, attempt, chat)) {
     throw new Error("Saved opening message changed. The original request is retained.");
+  }
+  const broadcastText = managerBroadcastText(opening.text);
+  if (broadcastText !== undefined) {
+    attempt = await stageCreationFiles(attempt, chat);
+    await api.sendConversationMessage(chat.id, {
+      text: broadcastText,
+      attachments: attempt.draft?.files?.broadcastAttachments,
+      idempotencyKey: opening.idempotencyKey ?? `${attempt.key}:opening`,
+    });
+    settleCreationDraft(attempt, chat);
+    return;
   }
   if (!opening.runtime) throw new Error("The opening message runtime could not be recovered.");
   const { defaultEngine, defaultModel, defaultEffort, defaultSpeed } = opening.runtime;
@@ -119,11 +131,19 @@ async function stageCreationFiles(attempt: ChatCreationAttempt, chat: Pick<Conve
   const files = await chatCreationFiles("read", draft.files.key);
   if (!files || files.length !== draft.files.count)
     throw new Error("The original attachments are unavailable. The opening message has been held.");
+  const broadcast = attempt.opening && managerBroadcastText(attempt.opening.text) !== undefined;
   const ids = [];
+  const broadcastAttachments: AssetDto[] = [];
   for (const file of files) {
-    ids.push((await api.uploadDraftAttachment(chat.id, draft.ownerId, file)).id);
+    if (broadcast) {
+      const asset = await api.uploadConversationAttachment(chat.id, file);
+      broadcastAttachments.push({ ...asset, agentId: chat.id, conversationId: chat.id });
+      ids.push(asset.id);
+    } else {
+      ids.push((await api.uploadDraftAttachment(chat.id, draft.ownerId, file)).id);
+    }
   }
-  const staged = { ...attempt, draft: { ...draft, files: { ...draft.files, ids } } };
+  const staged = { ...attempt, draft: { ...draft, files: { ...draft.files, ids, ...(broadcast ? { broadcastAttachments } : {}) } } };
   if (expired && attempt.opening) {
     staged.opening = {
       ...attempt.opening,
@@ -139,12 +159,13 @@ async function stageCreationFiles(attempt: ChatCreationAttempt, chat: Pick<Conve
 export async function keepChatOpeningAsDraft(attempt: ChatCreationAttempt, chat: Pick<ConversationDto, "id" | "projectId">): Promise<void> {
   const draft = attempt.draft;
   if (!draft) return;
+  const clearStagedIds = attempt.opening && (attempt.opening.attachmentsExpired || managerBroadcastText(attempt.opening.text) !== undefined);
   const next = {
     ...attempt, opening: undefined,
     draft: {
       ...draft,
       text: draft.text ?? attempt.opening?.text,
-      files: attempt.opening?.attachmentsExpired && draft.files ? { ...draft.files, ids: undefined } : draft.files,
+      files: clearStagedIds && draft.files ? { ...draft.files, ids: undefined, broadcastAttachments: undefined } : draft.files,
     },
   };
   replaceCreationReceipt(attempt, next, chat);

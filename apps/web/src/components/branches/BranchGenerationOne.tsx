@@ -4,7 +4,7 @@ import type {BranchGenerationHistoryPreview,BranchIssuedResourceCaptureDto} from
 import {requestJson} from '../../api/real';
 import {createClientId} from '../../clientId';
 import {ConfirmDialog} from '../ConfirmationDialogs';
-import {generationHistoryKindLabel,generationCaptureEvidence,generationCaptureBudgetLabel,generationHistoryPreviewMatches,generationSelectionMatches,generationOneCaptureMatches,type GenerationOneSelection,type GenerationPreviewEvidence} from './branchGenerationOne';
+import {generationHistoryKindLabel,generationCaptureEvidence,generationCaptureBudgetLabel,generationHistoryPreviewMatches,generationSelectionMatches,generationOneCaptureMatches,type GenerationOneSelection,type GenerationPreviewEvidence} from './branchGenerationOneState';
 export function BranchGenerationOne({branchId,executionId,stepId,enabled,onSelect}:{branchId:string;executionId:string;stepId:string;enabled:boolean;onSelect(value:GenerationOneSelection|undefined):void}):JSX.Element {
  const base=`/api/branches/${encodeURIComponent(branchId)}/executions/${encodeURIComponent(executionId)}/resources/${encodeURIComponent(stepId)}`,key=`branch-generation-one:${branchId}:${executionId}:${stepId}`;
  type Saved={preview:GenerationPreviewEvidence;body:{commandKey:string;expectedGeneration:number;expectedReviewHash:string}};

@@ -90,10 +90,16 @@ function DecisionAnswerDialog({
     addFiles: files => draft.addFiles(files, question?.id),
     replaceFile: draft.replaceFile, removeFile: draft.uploads.removeFile,
   });
+  const submitting = useRef(false);
+  const composing = useRef(false);
   const preparing = folderImports.preparing;
+  const submitDisabled = pending || Boolean(readError) || !draft.ready || preparing || !draft.uploadsComplete ||
+    (!decision.questions && !text.trim() && !draft.attachmentIds.length);
+  const hasNextQuestion = Boolean(decision.questions && activeQuestion < decision.questions.length - 1);
   const importFiles = folderImports.importFiles;
 
   const submit = async () => {
+    if (submitDisabled || submitting.current) return;
     setValidationError(undefined);
     const response = validateDecisionResponse(decision, decision.questions ? { answers: draft.answers } : { text, attachmentIds: draft.attachmentIds });
     if (!response) {
@@ -102,7 +108,12 @@ function DecisionAnswerDialog({
       if (missing !== undefined && missing >= 0) setActiveQuestion(missing);
       return;
     }
-    await onRespond(response);
+    submitting.current = true;
+    try {
+      await onRespond(response);
+    } finally {
+      submitting.current = false;
+    }
   };
 
   const Content = inline ? Box : DialogContent;
@@ -125,9 +136,9 @@ function DecisionAnswerDialog({
   const responseActions = <>
     <Button variant="soft" onClick={onClose} disabled={pending}>Cancel</Button>
     {decision.questions && activeQuestion > 0 ? <Button color="inherit" variant="text" disabled={pending} onClick={() => setActiveQuestion(index => index - 1)}>Back</Button> : null}
-    {decision.questions && activeQuestion < decision.questions.length - 1
+    {hasNextQuestion
       ? <Button variant="contained" disabled={pending} onClick={() => setActiveQuestion(index => index + 1)}>Next</Button>
-      : <Button variant="contained" disabled={pending || Boolean(readError) || !draft.ready || preparing || !draft.uploadsComplete || (!decision.questions && !text.trim() && !draft.attachmentIds.length)} onClick={() => void submit()}>
+      : <Button variant="contained" disabled={submitDisabled} onClick={() => void submit()}>
           {pending ? "Sending…" : decision.questions ? "Submit Answers" : "Send Response"}
         </Button>}
   </>;
@@ -173,6 +184,16 @@ function DecisionAnswerDialog({
               size={inline ? "small" : undefined}
               label={prompt.mode === "text" ? "Your Answer" : "Alternative Direction"}
               disabled={!draft.ready || pending || Boolean(readError)}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onKeyDown={event => {
+                if (prompt.mode !== "text" || hasNextQuestion || event.key !== "Enter" || event.shiftKey ||
+                    event.altKey || event.ctrlKey || event.metaKey || composing.current ||
+                    event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) void submit();
+              }}
               onPaste={event => {
                 const files = filesFromClipboard(event.clipboardData.items, event.clipboardData.files);
                 if (!files.length) return;

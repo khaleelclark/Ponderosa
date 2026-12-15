@@ -12,13 +12,16 @@ import {BranchTriggerSourceService} from "./branch-trigger-service.js";
 import {freshFailureDiagnostic} from "./working-copy-diagnostic.js";
 import {registerCapabilityRoutes} from './routes/capabilities.js';
 import {OutputAgentApps} from './output-agent-apps.js';
+import {assistantExternalTargetGranted} from './assistant-host-access.js';
+import {registerAssistantTaskRoutes} from './routes/assistant-tasks.js';
+import {registerAgentBranchesActions} from './routes/agent-branches.js';
 import {registerBranchRoutes} from './routes/branches.js';
-import {registerProductScope,rewriteProductUrl} from './product-scope.js';
+import {activeChatResourceOwner,registerProductScope,rewriteProductUrl} from './product-scope.js';
 import {BranchResourceService} from "./branch-resource-service.js";
 import {BranchInstallationService} from "./branch-installation-service.js";
 import {BranchStore} from "@ponderosa/agents";
 import { CAPABILITY_IDS, chatBrowserOwnerId, browserOwnerId } from "@ponderosa/core";
-import { AgentStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
+import { AgentStore, AssistantTaskStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
 import { windowsJobObjectsSupported } from "@ponderosa/native-host";
 import type {
   BrowserBrokerHoldDto,
@@ -49,6 +52,10 @@ import {
 } from "./app-contracts.js";
 import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
+import { ComputerUseSessions } from "./computer-use/session.js";
+import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
+import { macDesktopAvailable } from "./computer-use/mac-desktop-driver.js";
+import { computerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
 import { createCommunicationProjectionReconciler } from "./communication-projection-reconciler.js";
@@ -261,8 +268,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   }
   const workspaceSubscribers = new Set<(event: WorkspaceEventEnvelope) => void>();
   const liveSseClosures = new Set<() => void>();
+  let assistantTasks: AssistantTaskStore | undefined;
+  let reconcileAssistantTasks: (event?: WorkspaceEventEnvelope["event"], includeDue?: boolean) => void = () => {};
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
+    reconcileAssistantTasks(change);
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
       void scheduleCoordinationAttentionNotifications(change.projectId);
@@ -514,8 +524,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     browserProfiles,
     browserSessions,
     closeAgentBrowsers,
-    closeRunBrowser,
-    closeRunBrowserAfterRun,
+    closeRunBrowser: closeRunBrowserOnly,
+    closeRunBrowserAfterRun: closeRunBrowserOnlyAfterRun,
     projectBrowserDto,
     projectBrowserGrants,
     projectBrowserScope,
@@ -575,6 +585,17 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
+  const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
+    () => app.log.warn("Computer Use desktop cleanup is pending"));
+  const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
+    (linuxComputerUseAvailable() || macDesktopAvailable() || computerUseBrowserAvailable());
+  const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
+  };
+  const closeRunBrowserAfterRun: typeof closeRunBrowserOnlyAfterRun = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnlyAfterRun(agentId, run, reason),
+      desktopSessions.closeForRun(run.runId).catch(() => app.log.warn("Computer Use desktop cleanup is pending"))]);
+  };
   const agentMessageCapabilities = new Map<string, AgentMessageCapability>();
   // An agent can request rollover while its capability is live. The reset is
   // applied only after the turn ends, so it never destroys an in-flight session.
@@ -1060,6 +1081,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
         }
         if(sourceAdmission!==admit){await branchSources?.refresh();sourceAdmission=admit;}
         await branchScripts?.tick(admit);
+        // Already committed native changes, including a settled Run releasing a coalesced task wake.
+        if (admit) reconcileAssistantTasks();
       },
       requestStop:()=>{branchSources?.requestStop();branchScripts?.requestStop();},
       stop:async()=>{
@@ -1117,6 +1140,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
     startDrained: opts.startDrained,
     browserBrokerHold: () => brokerHold,
     browserRecoveryIncomplete: () => browserRecoveryIncomplete,
+    desktopStatus: () => desktopSessions.authorityStatus(),
+    closeDesktop: () => desktopSessions.shutdown(),
     workflowStatus:()=>{
       const scripts=branchScripts?.authorityStatus();
       if(!scripts)return undefined;
@@ -1199,7 +1224,23 @@ app.server.on("upgrade", linkPreviewUpgrade);
     wakeScheduler:()=>coordinationV3Scheduler.notify(),publishPause:publishMessageDeliveryChanged,
     logError:(error,operation)=>app.log.error({err:error,operation},'access revocation notification failed')});
   // Stop new scheduler/resource admissions before the existing memory fence.
-  app.addHook('preClose',async()=>{app.prepareForShutdown();coordinationV3Scheduler.requestStop();});
+  app.addHook("preClose", async () => {
+    app.prepareForShutdown();
+    coordinationV3Scheduler.requestStop();
+    await desktopSessions.shutdown();
+  });
+  registerComputerUseRoutes(app, {
+    store, workspace, activeRuns, capabilities: agentMessageCapabilities, sessions: desktopSessions,
+    browserProfiles, browserProfileRoot: path.join(opts.dataDir, "browser-profiles"),
+    available: desktopAvailable, ownsRun: capabilityOwnsAuthoritativeRun,
+    report: (agentId, run, event) => {
+      void persistRuntimeEvent(agentId, run, event).catch(() => app.log.warn("Computer Use activity could not be recorded"));
+    },
+    liveOwner: (projectId, agentId, conversationId) => !closed && !deletingProjectIds.has(projectId) &&
+      !deletingAgentIds.has(agentId) && !deletingConversationIds.has(conversationId),
+    publishWorkspaceSince,
+    notifyScheduler: () => coordinationV3Scheduler.notify(),
+  });
   registerLocalMemory(app,{opts,store,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
@@ -1408,6 +1449,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     contextCursors,
     browserScopeForRun,
     browserProfiles,
+    onSavedBrowserAccessRevoked: () => desktopSessions.invalidateIfRestricted(),
     browserSessions,
     closeRunBrowser: closeRunBrowserAfterRun,
     projectBrowserDto,
@@ -1620,6 +1662,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     logDiagnosticFailure:()=>app.log.error({code:'branch_source_diagnostic_write_failed'},'Branch source diagnostic could not be persisted'),
     notify:()=>coordinationV3Scheduler.notify(),
     assistantSchedule:trigger=>{
+      if (outputApps.status().app?.branchId === trigger.branchId) reconcileAssistantTasks(undefined,true);
       const assistant=outputApps.defaultScheduledCheck(trigger.branchId);
       if(!assistant)return;
       try{
@@ -1679,7 +1722,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
       } else resolveOperationalNotification(key);
     },
   });
-  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,policyChange:activeAccessRevocation.policyChange});
+  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,computerUseAvailable: desktopAvailable, policyChange: apply => {
+    const result = activeAccessRevocation.policyChange(apply);
+    desktopSessions.invalidateIfRestricted();
+    return result;
+  }});
   const outputApps=new OutputAgentApps(store,branches,workspace,application.createChat,application.packageEngine,async preferred=>{
     for(const [id,registration] of engines){
       if((preferred&&id!==preferred)||!providerEnabled(id))continue;
@@ -1693,9 +1740,62 @@ app.server.on("upgrade", linkPreviewUpgrade);
     }
     return undefined;
   },publishWorkspaceSince);
+  const assistantWorkspaceRead = (agentId: string) =>
+    !assistantCheckPolicies.resolveForAgent(agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
+  const assistantMayReadBranch = (owner: {agentId:string},branchId: string) => Boolean(branches.getBranch(branchId)) &&
+    assistantWorkspaceRead(owner.agentId) &&
+    !assistantCheckPolicies.resolveForBranch(branchId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
+  store.setAssistantWorkerManagement(ownerId => outputApps.status().app?.agentId === ownerId &&
+    !assistantCheckPolicies.resolveForAgent(ownerId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate));
+  assistantTasks = new AssistantTaskStore(store,coordinationV3,workspace,{
+    isAssistant: owner => {
+      const speaker = outputApps.status().app;
+      return speaker?.agentId === owner.agentId && speaker.projectId === owner.projectId &&
+        speaker.chatId === owner.conversationId;
+    },
+    canFollowTask: owner => assistantWorkspaceRead(owner.agentId),
+    canReadDelegation: (_owner,target) => {
+      const agent = store.getAgent(target.agentId);
+      const chat = store.getConversation(target.conversationId);
+      return agent?.projectId === target.projectId && agent.conversationId === target.conversationId &&
+        chat?.projectId === target.projectId && !chat.executionId && Boolean(activeChatResourceOwner(store,"agent",target.agentId)) &&
+        assistantWorkspaceRead(agent.id);
+    },
+    canReadBranch: assistantMayReadBranch,
+    canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
+    canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
+  });
+  let dispatchAssistantAssignment: (() => boolean) | undefined;
+  let nextAssistantReconciliation = 0;
+  reconcileAssistantTasks = (event,includeDue=false) => {
+    const now = Date.now();
+    if (event && event.type !== "branch_checkpoint" && event.type !== "coordination_changed" &&
+        !(event.type === "notification_changed" && event.decisionId)) return;
+    if (!event && !includeDue) {
+      if (now < nextAssistantReconciliation) return;
+      nextAssistantReconciliation = now + 5000;
+    }
+    const target = event?.type === "branch_checkpoint" ? {kind:"execution" as const,id:event.executionId}
+      : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
+    try {
+      if (!event) dispatchAssistantAssignment?.();
+      if (assistantTasks?.reconcile({target,includeDue})) coordinationV3Scheduler.notify();
+    } catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Assistant task watches could not be reconciled"));
+    }
+  };
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
   registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id)});
+  dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
+    availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
+    engineAvailable:id=>engines.has(id)&&providerEnabled(id),
+    reconcile:reconcileRuntimeCommunicationProjections,
+    capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
+    notify:()=>coordinationV3Scheduler.notify()});
+  registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,
+    capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
+    engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
   registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
     deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns(), brokerHold }),
@@ -1703,6 +1803,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
 notify:()=>coordinationV3Scheduler.notify(),
   });
   app.addHook('onReady',async()=>{
+    reconcileAssistantTasks();
     await branchSources!.start();
     wakeAssistantSetup=()=>{
       const status=outputApps.status();

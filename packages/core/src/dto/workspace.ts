@@ -49,6 +49,10 @@ export interface BranchFolderDto {
 }
 
 export interface WorkspacePreferencesDto {
+  /** Operator opt-in for Computer Use on this Engine host. */
+  computerUseEnabled?: boolean;
+  /** Explicit operator consent to capture and control the signed-in Mac desktop. */
+  computerUseMacDesktopAllowed?: boolean;
   /** Installation-wide, operator-set Codex MCP approvals. */
   connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
@@ -60,7 +64,9 @@ export interface WorkspacePreferencesDto {
   branchFolders?:BranchFolderDto[];
   branchOrder?:string[];
   branchSort?:ProjectSort;
-  /** Absent on pre-local-voice workspaces; resolves to browser speech. */
+  /** Current Engine asset availability, projected independently of the account choice. */
+  pocketVoiceAvailable?: boolean;
+  /** Absent voice choice follows the current Engine default. */
   speech?: SpeechPreferencesDto;
   /** Output designations are local installation roles, never imported Agent authority. */
   outputApps?: { agentIds: string[]; speakerAgentId: string | null; initialized: boolean;
@@ -252,7 +258,7 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;

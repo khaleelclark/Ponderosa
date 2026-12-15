@@ -171,6 +171,19 @@ try {
       status: "pass",
       detail: `${identity.exactVersion} (${identity.bundleVersion}) ${identity.exactCommit}`,
     });
+    const desktopApp = path.join(installedApplication, "Contents", "Helpers", "Ponderosa Computer Use Desktop.app");
+    assert(capture("plutil", [
+      "-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(desktopApp, "Contents", "Info.plist"),
+    ]).trim() === "app.ponderosa.computer-use.desktop", "Unexpected Computer Use Desktop bundle identity.");
+    verifyMacosApplication(desktopApp);
+    const desktopExecutable = path.join(desktopApp, "Contents", "MacOS", "ponderosa-computer-use-desktop");
+    run(desktopExecutable, ["--self-test"]);
+    installerChecks.push({
+      id: "macos-computer-use-desktop",
+      status: "pass",
+      detail: "Signed nested Desktop helper and deterministic window coordinate, protected field and transport checks passed without capturing or sending input",
+    });
+
   }
 
   const installedSymlinks = auditPortableSymlinkTree(installedRoot, {

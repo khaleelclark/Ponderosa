@@ -52,3 +52,10 @@ export { AgentPackageJsonParser } from "./agent-package-json-parser.js";
 export * from './portable-generated-hooks.js';
 
 export { normalizeAgentTitle } from "./agent-identity.js";
+
+export * from "./speech-text.js";
+
+export * from "./dto/computer-use.js";
+export * from './assistant-branches.js';
+export * from "./assistant-tasks.js";
+export * from "./assistant-task-api.js";

@@ -249,6 +249,7 @@ export function AgentDetailPanels({
           overflow: "hidden",
           outlineOffset: -2,
           display: tab === "chat" ? "grid" : "none",
+          gridTemplateColumns: "minmax(0, 1fr)",
           gridTemplateRows: "auto minmax(0, 1fr)",
         }}
       >

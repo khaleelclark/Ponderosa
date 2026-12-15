@@ -4,6 +4,7 @@ import { hasKnownRetainedMemory } from "../context-transition-admission.js";
 import { pauseOwnedNativeGoal } from "../native-goal-stop.js";
 import { requireCurrentRuntimeInputAccess } from "../runtime-input-files.js";
 import { NativeHistoryAuthority } from "../native-history-authority.js";
+import { committedTextReply } from "../text-reply-receipt.js";
 import { replyStreamCommit } from "../reply-stream-publication.js";
 import { canonicalProviderFailureEvent, redactKnownProviderValues } from "../provider-failure-event.js";
 import {localMemoryFor} from "../local-memory.js";
@@ -1508,19 +1509,24 @@ export function startProviderRunExecution(
           const commit=publication?replyStreamCommit(publication,answer,fence):{url:"/api/agent-messages",payload:{text:answer,...(fence?{steeringInjectionId:fence}:{})}};
           const correlation=committingStream.snapshot.presentation==='text'?{token:randomUUID(),streamId:committingStream.snapshot.streamId,sourceId:committingStream.snapshot.messageId}:undefined;
           if(correlation)activeRun.textReplyPublication=correlation;
-          let response;
-          try{response=await app.inject({ method: "POST", url:commit.url,
-            headers: { authorization: `Bearer ${messageCapability}`,...(correlation?{'x-ponderosa-text-publication':correlation.token}:{}) },payload:commit.payload });}
-          finally{if(activeRun.textReplyPublication===correlation)activeRun.textReplyPublication=undefined;}
-          const result = response.json() as { eventId?: string; requestId?:string;updateId?:string; committed?: boolean };
-          if (response.statusCode >= 200 && response.statusCode < 300 && (result.eventId || result.requestId)) {
-            const canonical = result.eventId?coordinationV3.runtimeCommunication(result.eventId):undefined;
-            const requestUpdate=publication?.kind==='request_update'&&result.updateId?coordinationV3.requestLifecycleDetails({projectId:project.id,conversationId:agent.conversationId,recordId:publication.requestId})?.updates.find(update=>update.id===result.updateId):undefined;
-            const binding=canonical?(canonical.payload as {communication?:import('@ponderosa/core').CommunicationEvent})?.communication?.replyStream:requestUpdate?.replyStream;
-            const exact= !correlation || binding?.streamId===correlation.streamId&&binding.sourceId===correlation.sourceId&&binding.runId===runId&&binding.fence===committingStream.snapshot.fence&&binding.steeringInjectionId===committingStream.snapshot.steeringInjectionId;
-            if (activeRun.voiceReply===committingStream&&exact&&(canonical || (publication?.kind==="request_update" && result.requestId===publication.requestId && requestUpdate?.kind===publication.updateKind)) && await validateVoiceReplyContext("publication") && activeRun.voiceReply===committingStream)
-              committingStream.complete(canonical?.createdAt??requestUpdate?.createdAt??new Date().toISOString(),correlation?{eventId:result.eventId,updateId:result.updateId}:undefined);
-            else committingStream.invalidate();
+          let result: { eventId?: string } | undefined;
+          try {
+            const response = await app.inject({ method: "POST", url: commit.url,
+              headers: { authorization: 'Bearer ' + messageCapability, ...(correlation ? { 'x-ponderosa-text-publication': correlation.token } : {}) },
+              payload: commit.payload });
+            if (!correlation && response.statusCode >= 200 && response.statusCode < 300) result = response.json();
+          } catch (error) {
+            if (!correlation) throw error;
+          } finally {
+            if (activeRun.textReplyPublication === correlation) activeRun.textReplyPublication = undefined;
+          }
+          const committed = correlation
+            ? committedTextReply(store, coordinationV3, committingStream.snapshot)
+            : result?.eventId ? coordinationV3.runtimeCommunication(result.eventId) : undefined;
+          if (committed && activeRun.voiceReply === committingStream && await validateVoiceReplyContext("publication") &&
+              activeRun.voiceReply === committingStream) {
+            if ("at" in committed) committingStream.complete(committed.at, committed);
+            else committingStream.complete(committed.createdAt);
           } else committingStream.invalidate();
         } else committingStream.invalidate();
         await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...committingStream.snapshot } });

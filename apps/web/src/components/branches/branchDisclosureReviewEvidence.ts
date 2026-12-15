@@ -1,4 +1,4 @@
-import {generationHistorySelectionsMatch} from './branchGenerationOne';
+import {generationHistorySelectionsMatch} from './branchGenerationOneState';
 import type {BranchDisclosureChoice,BranchDisclosureReceipt,BranchDisclosureReviewDto,BranchIssuedDestinationDto} from '@ponderosa/core';
 
 export function disclosureReviewMatches(review:BranchDisclosureReviewDto,target:BranchIssuedDestinationDto,branchId:string,executionId:string):boolean {

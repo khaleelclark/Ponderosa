@@ -7,7 +7,7 @@ import {currentProductScope} from '../../api/productScope';
 import {createClientId} from '../../clientId';
 import {ConfirmDialog} from '../ConfirmationDialogs';
 import {useWorkspaceReadOnly} from '../WorkspaceReadOnlyContext';
-import {memoryPreserveCommandValid,memoryPreserveHoldValid,memoryPreserveReceiptMatches,restoreMemoryPreserveCommand,type MemoryPreserveCommand} from './memoryPreserveUnknown';
+import {memoryPreserveCommandValid,memoryPreserveHoldValid,memoryPreserveReceiptMatches,restoreMemoryPreserveCommand,type MemoryPreserveCommand} from './memoryPreserveUnknownRecovery';
 class PreserveCommandNotSent extends Error {}
 class PreserveReceiptStorageFailed extends Error {}
 const receiptStorageMessage='The preserve decision was confirmed, but your browser could not update its saved record. The original memory outcome is still unknown and the hold remains.';

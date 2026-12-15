@@ -2,7 +2,7 @@
 import '../shared/web-typescript-loader.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {memoryPreserveCommandValid,memoryPreserveHoldValid,memoryPreserveReceiptMatches,restoreMemoryPreserveCommand} from '../../apps/web/src/components/lifecycle/memoryPreserveUnknown.ts';
+import {memoryPreserveCommandValid,memoryPreserveHoldValid,memoryPreserveReceiptMatches,restoreMemoryPreserveCommand} from '../../apps/web/src/components/lifecycle/memoryPreserveUnknownRecovery.ts';
 const command={id:'original',holdSha256:'a'.repeat(64),body:{commandKey:'saved-key',reviewSha256:'b'.repeat(64),reason:'Completion cannot be verified',preserveUnknown:true}};
 const receipt={version:1,id:command.id,holdSha256:command.holdSha256,commandKey:command.body.commandKey,reviewSha256:command.body.reviewSha256,reason:command.body.reason,operatorId:'local-operator',disposition:'preserve_unknown',outcome:'unknown',held:true,replayed:false,backendModified:false};
 const hold={id:command.id,sha256:command.holdSha256,preserveUnknownReviewSha256:command.body.reviewSha256,legacy:true,state:'unsettled'};

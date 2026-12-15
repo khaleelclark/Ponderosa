@@ -65,6 +65,55 @@
       "origin": "Cold cache credit, hard-limit and pressure holds, and automatic queued recovery"
     },
     {
+      "path": "tests/browser/linux-browser-package.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, Python3, disposable Debian staging tree"
+    },
+    {
+      "path": "tests/browser/linux-browser-relay.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, disposable local Unix socket"
+    },
+    {
+      "path": "tests/browser/linux-computer-driver.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux host desktop dependencies when installed; disposable app and profile"
+    },
+    {
+      "path": "tests/computer-use/engine.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in Linux host desktop driver and built server; controlled provider"
+    },
+    {
+      "path": "tests/computer-use/mac-browser-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in macOS host with Chrome; disposable profile and synthetic sign-in"
+    },
+    {
+      "path": "tests/computer-use/mac-desktop-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable native transport and private child pipes"
+    },
+    {
+      "path": "tests/computer-use/session.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable driver"
+    },
+    {
       "path": "tests/branches/deployment-effects.test.mjs",
       "feature": "branches",
       "lane": "web",
@@ -1341,6 +1390,14 @@
       "origin": "Host-scoped Branch admission, global resume and durable queue preservation"
     },
     {
+      "path": "tests/branches/assistant-task-storage.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; no provider account",
+      "origin": "Assistant task and watch persistence, wake recovery and authority"
+    },
+    {
       "path": "tests/branches/home.test.mjs",
       "feature": "branches",
       "lane": "server",
@@ -1499,6 +1556,14 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24; built native server; synthetic package; no provider Run",
       "origin": "Private V6 qualification: reproduce staged resource rejection during publication"
+    },
+    {
+      "path": "tests/speech/pocket-voice.test.mjs",
+      "feature": "speech",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built workspace packages, local inference fixture; optional private Pocket assets",
+      "origin": "Pocket playback access, sequencing and bounded worker admission"
     },
     {
       "path": "tests/speech/call-attempt.test.mjs",
@@ -1717,6 +1782,13 @@
       "lane": "web",
       "moduleBase": "apps/web/package.json",
       "requirements": "Node24; pure canonical draft/layout behavioral checks; no providers or live data"
+    },
+    {
+      "path": "tests/chats/tool-activity-correlation.test.mjs",
+      "feature": "chats",
+      "lane": "web",
+      "moduleBase": "apps/web/package.json",
+      "requirements": "Node24 and built engines; synthetic Activity correlation and provider normalization"
     },
     {
       "path": "tests/chats/transcript-copy-feedback.test.mjs",
@@ -1940,6 +2012,14 @@
       "origin": "Managed settings and voice transitions preserve accepted work and guard live authorization"
     },
     {
+      "path": "tests/context-recovery/direct-message-tool-change.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server and isolated inert Codex",
+      "origin": "Branches direct-message provider evidence and restart-safe tool-contract recovery"
+    },
+    {
       "path": "tests/context-recovery/native-model-context.test.mjs",
       "feature": "context-recovery",
       "lane": "server",
@@ -1961,6 +2041,14 @@
       "lane": "server",
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, built DEV workspaces; owned inert provider, no provider account"
+    },
+    {
+      "path": "tests/branches/assistant-branches.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, current built native workspaces; no provider account",
+      "origin": "Assistant-managed Branches authorization and durable authoring/execution receipts"
     },
     {
       "path": "tests/branches/assistant-workspace.test.mjs",

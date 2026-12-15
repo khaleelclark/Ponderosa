@@ -1,0 +1,65 @@
+export interface AssistantTaskOwner {
+  projectId: string;
+  conversationId: string;
+  agentId: string;
+}
+export type AssistantTaskState = "open" | "waiting" | "paused" | "cancelled" | "completed";
+export type AssistantTaskWatchTarget =
+  | { kind: "request"; id: string }
+  | { kind: "decision"; id: string }
+  | { kind: "execution"; id: string; branchId: string; versionId: string }
+  | { kind: "external"; id: string; cadenceMs: number; nextCheckAt: string };
+
+export interface AssistantTaskCreate {
+  communicationEventId: string;
+  outcome: string;
+  acceptanceCriteria: string[];
+  constraints?: string[];
+  nextAction?: string;
+}
+export type AssistantTaskLink =
+  | { kind: "branch_version"; branchId: string; versionId: string }
+  | { kind: "artifact"; id: string; projectId: string };
+
+export interface AssistantTaskPatch {
+  outcome?: string;
+  acceptanceCriteria?: string[];
+  constraints?: string[];
+  nextAction?: string | null;
+  progress?: string;
+  waitingOn?: string | null;
+  result?: string;
+  state?: AssistantTaskState;
+  feedbackEventId?: string;
+  links?: AssistantTaskLink[];
+}
+export interface AssistantTaskWatchInput {
+  target: AssistantTaskWatchTarget;
+  event: "terminal" | "attention" | "poll";
+  commitment: "notify" | "follow_through" | "needs_user";
+}
+export interface AssistantTaskWatch extends AssistantTaskWatchInput {
+  id: string;
+  createdAt: string;
+}
+export interface AssistantTaskWatchEvidence {
+  id: string;
+  watchId: string;
+  state: string;
+  referenceId: string;
+  recordedAt: string;
+}
+export interface AssistantTask extends AssistantTaskCreate, AssistantTaskOwner {
+  id: string;
+  revision: number;
+  state: AssistantTaskState;
+  progress?: string;
+  waitingOn?: string;
+  result?: string;
+  feedbackEventIds: string[];
+  links: AssistantTaskLink[];
+  watches: AssistantTaskWatch[];
+  evidence: AssistantTaskWatchEvidence[];
+  createdAt: string;
+  updatedAt: string;
+}

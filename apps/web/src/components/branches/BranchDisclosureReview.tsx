@@ -1,5 +1,5 @@
 import {BranchGenerationOne} from './BranchGenerationOne';
-import {generationHistoryKindLabel,generationOneSelectionMatches,generationOneReceiptProjection,type GenerationOneSelection} from './branchGenerationOne';
+import {generationHistoryKindLabel,generationOneSelectionMatches,generationOneReceiptProjection,type GenerationOneSelection} from './branchGenerationOneState';
 import {LifecycleReview} from '../lifecycle/LifecycleReview';
 import {useRef,useState} from 'react';
 import {useInfiniteQuery,useMutation,useQuery} from '@tanstack/react-query';
@@ -9,7 +9,7 @@ import {requestJson} from '../../api/real';
 import {ApiRequestError} from '../../api/types';
 import {createClientId} from '../../clientId';
 import {ConfirmDialog} from '../ConfirmationDialogs';
-import {disclosureCanRevoke,disclosureReceiptMatches,disclosureReviewMatches,historicalFactGeneration} from './branchDisclosureReview';
+import {disclosureCanRevoke,disclosureReceiptMatches,disclosureReviewMatches,historicalFactGeneration} from './branchDisclosureReviewEvidence';
 
 type Command={kind:'prepare';body:BranchIssuedDestinationInput;generationOne?:GenerationOneSelection}|{kind:'choice';admissionId:string;body:BranchDisclosureChoice}|{kind:'admit';admissionId:string;body:{commandKey:string;reviewHash:string}};
 type Action='prepare'|'approve'|'revoke'|'admit';

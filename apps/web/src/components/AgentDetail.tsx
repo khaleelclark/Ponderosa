@@ -1,3 +1,5 @@
+import LanguageOutlinedIcon from "@mui/icons-material/LanguageOutlined";
+import { createPortal } from "react-dom";
 import {useMutationNotification} from "./MutationNotifications";
 import {productApiPath} from "../api/productScope";
 import {WorkspaceQueryError} from "./WorkspaceQueryError";
@@ -14,9 +16,13 @@ import {
   Box,
   Button,
   CircularProgress,
+  IconButton,
+  Tooltip,
   Stack,
+  Typography,
 } from "@mui/material";
 import type {
+  BrowserSessionDto,
   EngineCommand,
   EngineDto,
   MessageDto,
@@ -96,6 +102,20 @@ import { useActiveOperationController } from "./useActiveOperationController";
 import { trackAcceptedAgentMessage } from "./activeOperationTracker";
 import { useReloadBlocker } from "../reloadSafety";
 
+function browserPageLabel({url, title}: Pick<BrowserSessionDto, "url" | "title">): string | undefined {
+  const address = url || title;
+  if (address === "about:blank") return "New page";
+  if (address) {
+    try {
+      const host = new URL(address).host;
+      if (host) return host;
+    } catch {
+      // Keep the page title when there is no parseable address.
+    }
+  }
+  return title === url ? undefined : title;
+}
+
 export function AgentDetail({
   agentId,
   projectId,
@@ -134,7 +154,8 @@ export function AgentDetail({
 }: AgentDetailProps): JSX.Element {
   const auditOnly=useWorkspaceReadOnly();
   const settingsExtension=useContext(ResourceSettingsContext);
-  const assistantMessages=useContext(ConversationChromeContext)?.assistantAgentId===agentId;
+  const chrome=useContext(ConversationChromeContext);
+  const assistantMessages=chrome?.assistantAgentId===agentId;
   const queryClient = useQueryClient();
   const agentQuery = useAgent(agentId);
   const browserChatId = agentQuery.data?.agent.conversationId;
@@ -879,6 +900,7 @@ export function AgentDetail({
     else onOpenReview(file.path, file.executionId);
   };
   const activeBrowser = activeBrowsersQuery.data?.find(session => session.agentId === agentId);
+  const browserLabel = activeBrowser && browserPageLabel(activeBrowser);
   const settingsPane = (<>
     <AgentDetailSettingsController
       agent={detail.agent}
@@ -936,11 +958,14 @@ export function AgentDetail({
         minWidth: 0,
         overflow: "hidden",
         display: "grid",
-        gridTemplateRows: `auto auto ${activeBrowser ? "auto " : ""}${pause?.reason === "access_restricted" ? "auto " : ""}minmax(0, 1fr) auto`,
+        gridTemplateColumns: "minmax(0, 1fr)",
+        gridTemplateRows: `auto auto ${activeBrowser && !assistantMessages ? "auto " : ""}${pause?.reason === "access_restricted" ? "auto " : ""}minmax(0, 1fr) auto`,
       }}
     >
       <AgentDetailHeader
         standalone={standalone}
+        assistantWorkerActive={assistantMessages && agents.some(worker =>
+          worker.managerAgentId === agentId && statusByAgentId.get(worker.id) === "running")}
         agent={detail.agent}
         projectLabel={project?.label}
         chats={headerChats}
@@ -981,31 +1006,48 @@ export function AgentDetail({
       />
 
       <Box><WorkspaceQueryError read={workspaceRead(`agent:${agentId}`,"Agent",agentQuery,detail.agent.id===agentId)}/></Box>
-      {activeBrowser ? (
-        <Stack spacing={1} sx={{ mx: { xs: 1, sm: 2 }, mt: 1 }}>
-          {activeBrowser ? (
-            <Alert
-              severity="info"
-              role="region"
-              aria-label="Agent Browser Status"
-              action={
-                <Button color="inherit" size="small" onClick={() => onOpenBrowser(activeBrowser.runId)}>
-                  View Browser
-                </Button>
-              }
-            >
-              {activeBrowser.status === "opening"
-                ? activeBrowser.queuePosition
-                  ? `Browser queued · position ${activeBrowser.queuePosition}`
-                  : "Browser is opening"
-                : `Browser active${activeBrowser.title ? ` · ${activeBrowser.title}` : ""}`}
-              {activeBrowser.profileMode === "trusted" && activeBrowser.profileName
-                ? ` · Trusted profile: ${activeBrowser.profileName}`
-                : " · Disposable profile"}
-              {activeBrowser.controlOwner === "operator" ? " · Operator has control" : ""}
-            </Alert>
+      {assistantMessages && activeBrowser && chrome?.browserActionHost && createPortal(
+        <Tooltip title="Open Browser"><IconButton aria-label="Open Browser" onClick={() => onOpenBrowser(activeBrowser.runId)}
+          sx={{width:44,height:44}}><LanguageOutlinedIcon sx={{fontSize:20}}/></IconButton></Tooltip>,
+        chrome.browserActionHost,
+      )}
+      {activeBrowser && !assistantMessages ? (
+        <Alert
+          severity="info"
+          role="region"
+          aria-label="Agent Browser Status"
+          sx={{
+            mx: { xs: 1, sm: 2 },
+            mt: 1,
+            minWidth: 0,
+            py: 0,
+            alignItems: "center",
+            "& .MuiAlert-message": { minWidth: 0 },
+            "& .MuiAlert-action": { flexShrink: 0, alignSelf: "center", pt: 0 },
+          }}
+          action={
+            <Button color="inherit" size="small" sx={{ minHeight: 44 }} onClick={() => onOpenBrowser(activeBrowser.runId)}>
+              View Browser
+            </Button>
+          }
+        >
+          <Typography variant="body2" noWrap>
+            {activeBrowser.status === "opening"
+              ? activeBrowser.queuePosition
+                ? `Browser queued · position ${activeBrowser.queuePosition}`
+                : "Browser is opening"
+              : "Browser active"}
+          </Typography>
+          <Typography component="div" variant="caption" noWrap>
+            {activeBrowser.status !== "opening" && browserLabel ? `${browserLabel} · ` : null}
+            {activeBrowser.profileMode === "trusted" && activeBrowser.profileName
+              ? `Trusted profile: ${activeBrowser.profileName}`
+              : "Disposable profile"}
+          </Typography>
+          {activeBrowser.controlOwner === "operator" ? (
+            <Typography component="div" variant="caption" noWrap>Operator has control</Typography>
           ) : null}
-        </Stack>
+        </Alert>
       ) : null}
 
       {pause?.reason === "access_restricted" && <Alert severity="warning" sx={{ mx: { xs: 1, sm: 2 }, mt: 1 }}

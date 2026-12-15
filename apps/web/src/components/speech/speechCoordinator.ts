@@ -1,12 +1,15 @@
+import { PocketPlayer, type PocketSource } from "./pocketPlayer";
 import type { SpeechPreferencesDto } from "@ponderosa/core";
 import { abandonPageCapture, ownsPageCapture } from "./captureCoordinator";
 import { monitorSpeechSurfaceAccessibility } from "./speechSurfaceAccessibility";
 
-export type PlaybackStatus = "idle" | "loading" | "speaking" | "paused" | "stopped" | "error";
-interface Snapshot { ownerId?: string; status: PlaybackStatus; error?: string; lastPhraseEndedAt?: number }
+export type PlaybackStatus = "idle" | "loading" | "speaking" | "paused" | "gesture" | "stopped" | "error";
+interface Snapshot { ownerId?: string; status: PlaybackStatus; error?: string; lastPhraseEndedAt?: number; completedPhrases?: number }
 interface Owner {
   id: string;
   utterance?: SpeechSynthesisUtterance;
+  pocket?: PocketPlayer;
+  pump?: () => Promise<void>;
   cleanup?: () => void;
   startTimer?: ReturnType<typeof setTimeout>;
   started?: boolean;
@@ -30,6 +33,7 @@ function release(owner: Owner): boolean {
   const wasActive = active === owner;
   if (wasActive) active = undefined;
   clearTimeout(owner.startTimer);
+  owner.pocket?.stop();
   if (owner.queue) owner.queue.length = 0;
   try { owner.cleanup?.(); } catch { /* Ownership is already fenced. */ }
   if (owner.utterance) {
@@ -42,7 +46,7 @@ function release(owner: Owner): boolean {
 export function stopSpeech(ownerId?: string): boolean {
   if (!active || (ownerId && active.id !== ownerId)) return true;
   const owner = active;
-  if(owner.started&&owner.utterance)owner.lastPhraseEndedAt=Date.now();
+  if(owner.started&&(owner.utterance || owner.pocket))owner.lastPhraseEndedAt=Date.now();
   const failed = release(owner);
   publish({ ownerId: owner.id, status: "stopped", lastPhraseEndedAt: owner.lastPhraseEndedAt, ...(failed ? { error: "Browser audio cleanup could not be confirmed. Check browser audio controls." } : {}) });
   return !failed;
@@ -55,6 +59,7 @@ export function pauseSpeech(): void {
   if (!owner) return;
   clearTimeout(owner.startTimer);
   try {
+    owner.pocket?.pause();
     if (owner.utterance) window.speechSynthesis.pause();
     if (active === owner) publish({ ...snapshot, status: "paused" });
   } catch { fail(owner); }
@@ -63,10 +68,12 @@ export async function resumeSpeech(): Promise<void> {
   const owner = active;
   if (!owner) return;
   try {
+    owner.pocket?.resume();
     if (owner.utterance) window.speechSynthesis.resume();
     if (active === owner) {
-      if (!owner.started) owner.startTimer = setTimeout(() => fail(owner), 3_000);
+      if (!owner.started && !owner.pocket) owner.startTimer = setTimeout(() => fail(owner), 3_000);
       publish({ ...snapshot, status: owner.started ? "speaking" : "loading" });
+      void owner.pump?.();
     }
   } catch { fail(owner); }
 }
@@ -84,18 +91,23 @@ export function primeSpeechFromUserGesture(): void {
 }
 export interface SpeechQueue { append(text: string): boolean; finish(): void; stop(): void; skipUnstarted?(): void }
 /** One owner across all phrases, including gaps; capture never resumes between them. */
-export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, surface: () => HTMLElement | null, onComplete?: () => void, onStart?: (text: string) => void, beforePhrase?: () => Promise<boolean | "skip">, onSkipped?: () => void, captureOwner?: object, canSkipAudioError?: () => boolean): SpeechQueue {
+export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, surface: () => HTMLElement | null, onComplete?: () => void, onStart?: (text: string) => void, beforePhrase?: () => Promise<boolean | "skip">, onSkipped?: () => void, captureOwner?: object, canSkipAudioError?: () => boolean, pocketSource?: (text: string) => PocketSource | undefined): SpeechQueue {
   if (captureOwner && !ownsPageCapture(captureOwner)) return { append: () => false, finish() {}, stop() {} };
   abandonPageCapture(captureOwner); stopSpeech();
   if (active) return { append: () => false, finish() {}, stop() {} };
   const owner: Owner = { id, queue: [], finished: false, captureOwner };
   active = owner; publish({ ownerId: id, status: "loading" });
   const pump = async () => {
-    if (active !== owner || owner.utterance || owner.checking) return;
+    if (active !== owner || owner.utterance || owner.checking || snapshot.status === "paused" || snapshot.status === "gesture") return;
     if (captureOwner && !ownsPageCapture(captureOwner)) { stopSpeech(id); return; }
     const text = owner.queue!.shift();
     if (!text) {
-      if (owner.finished) { const settled = stopSpeech(id); if (settled) onComplete?.(); }
+      if (owner.finished) {
+        if (owner.pocket) { try { await owner.pocket.drain(); } catch { return; } }
+        if (active !== owner) return;
+        const settled = stopSpeech(id);
+        if (settled) onComplete?.();
+      }
       else publish({ ownerId: id, status: "loading",lastPhraseEndedAt:owner.lastPhraseEndedAt });
       return;
     }
@@ -126,6 +138,37 @@ export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, 
       }
       if (active !== owner) return;
       optional = canSkipAudioError?.() ?? false;
+      if (pocketSource) {
+        const source = pocketSource(text);
+        if (!source) throw new Error("The authorized Pocket speech source is unavailable.");
+        const player = owner.pocket ??= new PocketPlayer();
+        owner.checking = true;
+        try {
+          await player.play(source, preferences.speed, () => {
+            if (active !== owner) return;
+            owner.started = true; onStart?.(text);
+            if (speechSnapshot().status !== "paused") publish({ ownerId: id, status: "speaking" });
+          }, () => {
+            if (active === owner) publish({ ownerId: id, status: "gesture" });
+          });
+        } catch (error) {
+          if (active === owner) {
+            const completedPhrases = player.completedPhrases;
+            release(owner);
+            publish({ ownerId: id, status: "error", completedPhrases,
+              error: error instanceof Error ? error.message : "Pocket audio was interrupted." });
+          }
+          return;
+        } finally { owner.checking = false; }
+        if (active !== owner) return;
+        owner.lastPhraseEndedAt = Date.now();
+        if (source.kind !== "call") {
+          owner.started = false;
+          publish({ ownerId: id, status: "loading", lastPhraseEndedAt: owner.lastPhraseEndedAt });
+        }
+        void pump();
+        return;
+      }
       const utterance = new SpeechSynthesisUtterance(text); owner.utterance = utterance; owner.started = false; owner.audioUsed = true;
       utterance.lang = navigator.language || "en-US"; utterance.rate = preferences.speed;
       const current = () => active === owner && owner.utterance === utterance;
@@ -147,6 +190,7 @@ export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, 
       window.speechSynthesis.speak(utterance);
     } catch { audioFailed(); }
   };
+  owner.pump = pump;
   try { if (active === owner) owner.cleanup = monitorSpeechSurfaceAccessibility(surface, () => stopSpeech(id)); } catch { fail(owner); }
   return {
     append(text) {
@@ -171,4 +215,12 @@ export function startSpeechQueue(id: string, preferences: SpeechPreferencesDto, 
 export function startSpeech(id: string, text: string, preferences: SpeechPreferencesDto, surface: () => HTMLElement | null, onComplete?: () => void, onStart?: () => void, captureOwner?: object): void {
   const queue = startSpeechQueue(id, preferences, surface, onComplete, onStart, undefined, undefined, captureOwner);
   queue.append(text); queue.finish();
+}
+
+export function startPocketSpeech(id: string, source: PocketSource, preferences: SpeechPreferencesDto,
+  surface: () => HTMLElement | null, onComplete?: () => void, onStart?: () => void, captureOwner?: object): void {
+  const queue = startSpeechQueue(id, preferences, surface, onComplete, onStart, undefined, undefined,
+    captureOwner, undefined, () => source);
+  queue.append("Pocket speech");
+  queue.finish();
 }

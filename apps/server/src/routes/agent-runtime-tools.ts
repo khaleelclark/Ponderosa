@@ -768,7 +768,7 @@ export function registerAgentRuntimeToolRoutes(
       chromeRoute = { sessionId: chatBrowser.id, fallback: selection === "chrome_with_pine_fallback", attempts: new Set() };
       chromeRoutes.set(active, chromeRoute);
     } else if (wantsChrome && !chromeRoute) {
-      return reply.code(409).send({ code: "chrome_grant_required", error: "Give this Run control of the paired Chrome browser before continuing." });
+      return reply.code(409).send({ code: "chrome_grant_required", error: "In the Chat Browser, choose Agent, then This Chrome, then Give Control to the Agent on this Run. Continue in the same paired tab." });
     }
     if (chromeRoute && !chromeRoute.pine && ownsChrome && chatBrowser?.id === chromeRoute.sessionId) {
       if (grantedMode) chromeRoute.fallback = grantedMode === "chrome_with_pine_fallback";

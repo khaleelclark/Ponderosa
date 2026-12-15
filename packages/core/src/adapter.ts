@@ -219,6 +219,8 @@ export interface RuntimeDynamicToolResult {
   success: boolean;
   /** Plain text returned to the engine after the host finishes the call. */
   text: string;
+  /** Current Run image returned directly to the provider. Never audit the data URL. */
+  imageUrl?: string;
 }
 
 export type RuntimeDynamicToolHandler = (

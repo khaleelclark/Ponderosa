@@ -1,7 +1,7 @@
 import '../shared/web-typescript-loader.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {historyActionAvailable,historyReviewMatches} from '../../apps/web/src/components/branches/branchHistoryReview.ts';
+import {historyActionAvailable,historyReviewMatches} from '../../apps/web/src/components/branches/branchHistoryReviewEvidence.ts';
 const checkpoint={id:4,branchId:'branch',executionId:'execution',contentHash:'checkpoint-hash'};
 const request={source:{branchId:'branch',executionId:'execution',checkpointId:4,expectedHash:'checkpoint-hash',requestId:'request'},reviewHash:'opaque-review'};
 test('review source must match the selected immutable checkpoint and exact current scope',()=>{

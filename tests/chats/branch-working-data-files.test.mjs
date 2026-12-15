@@ -1,7 +1,7 @@
 import '../shared/web-typescript-loader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {branchWorkingDataDerivedChat,branchWorkingDataFileError} from '../../apps/web/src/components/branches/branchWorkingDataFiles.ts';
+import {branchWorkingDataDerivedChat,branchWorkingDataFileError} from '../../apps/web/src/components/branches/branchWorkingDataFileSelection.ts';
 const key=ref=>JSON.stringify(['chat-'+ref,ref]);
 const pkg={chats:[{ref:'chat-a',agents:[{ref:'a'}]},{ref:'chat-b',agents:[{ref:'b'}]}],workingData:{package:{agents:[{ref:'source-a',workingRootRef:'parent',workingCopyMode:'shared',workingFolder:{}},{ref:'source-b',workingRootRef:'child',workingCopyMode:'shared',workingFolder:{}}],workingRootNesting:[{parentRootRef:'parent',childRootRef:'child',path:'modules/child'}]},owners:{'source-a':{chatRef:'chat-a',agentRef:'a'},'source-b':{chatRef:'chat-b',agentRef:'b'}}}};
 test('carrier UI accepts only exact declared nesting, complete roots and new owners',()=>{

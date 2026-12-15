@@ -1430,6 +1430,7 @@ export class AgentWorkspaceCatalogAuthority {
         beforeProjectionDelete?.(id);
         this.setHistoryConversationVisibility(row.projectId, id, false);
         this.client.prepare("DELETE FROM chat_archives WHERE conversation_id=?").run(id);
+        this.client.prepare("DELETE FROM assistant_tasks WHERE conversation_id=?").run(id);
         tx.delete(conversations).where(eq(conversations.id, id)).run();
         tx.update(conversationDeletionReceipts).set({
           canonicalDeletionCompleted: 1,

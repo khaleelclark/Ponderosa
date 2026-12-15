@@ -808,7 +808,7 @@ export function createCoordinationScheduler(
       const notices={app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,createOperationalNotification:context.createOperationalNotification,
         resolveOperationalNotification:context.resolveOperationalNotification};
       const candidate=coordinationV3.peekNextRunnable({excludedAgentIds});
-      const safe=await requestSettingsTransition({...notices,opts,engines,
+      const safe=await requestSettingsTransition({...notices,opts,engines,assets,
         engineAuthStatuses:context.engineAuthStatuses,cachedModelOptions:context.cachedModelOptions,excludedAgentIds,candidate});
       return safe?(candidate?.activationId??null):null;
     },

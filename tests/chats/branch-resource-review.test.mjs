@@ -1,7 +1,7 @@
 import '../shared/web-typescript-loader.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {resourceInspectionMatches,resourceReleaseInput,resourceReleaseMatches} from '../../apps/web/src/components/branches/branchResourceReview.ts';
+import {resourceInspectionMatches,resourceReleaseInput,resourceReleaseMatches} from '../../apps/web/src/components/branches/branchResourceReviewEvidence.ts';
 const inspection={branchId:'branch',executionId:'run',stepExecutionId:'step',generation:3,custody:{kind:'capture',state:'retained',custodyId:'custody',receiptSha256:'FULL-receipt-hash',packageSha256:'package-hash'}};
 test('resource inspection checks exact owner and actual resource generation',()=>{
  assert.equal(resourceInspectionMatches(inspection,'branch','run','step'),true);

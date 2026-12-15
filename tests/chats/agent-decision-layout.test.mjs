@@ -37,10 +37,11 @@ test('an empty canonical pending set hides the decision notice without a separat
 
 test('canonical question cards share the ordinary ChatSurface timeline, deduplicate pending rows and retain resolved history',()=>{
  const exports={},surfaces=[],cards=[],noop=()=>null;
- const imports={'./messageMarkdown':MessageMarkdown,react:React,'@mui/material':{Box:({children,id,tabIndex})=>React.createElement('article',{id,tabIndex},children)},'../decisions/DecisionCard':{DecisionCard:p=>{cards.push(p.decision);return React.createElement('p',null,p.decision.question);}},'../CopyMessageButton':{},'../MessageDeliveryStatus':{},'../MessageRequestAction':{},'../activity/activityStream':{buildActivityStream:()=>[]},'./AgentWorkReceipt':{},'./receiptActivityEntries':{},'./ChatMessageFrame':{},'./useTextReplyProjection':{useTextReplyProjection:()=>[],ReplyReadFeedback:noop},'./LiveAgentProgress':{},'./ChatSurface':{ChatSurface:p=>{surfaces.push(p);return React.createElement('section',null,p.beforeMessages,p.children);}},'./ChatMessages':{chatMessageLayoutKey:()=>''},'./agentChatProjection':{projectAgentChat:()=>({messages:[],runs:[]})},'../speech/ReadAloudControls':{},'../decisions/DecisionResponseMessage':{DecisionResponseMessage:noop}};
+ const imports={'./messageMarkdown':MessageMarkdown,react:React,'@mui/material':{Box:({children,id,tabIndex})=>React.createElement('article',{id,tabIndex},children)},'../decisions/DecisionCard':{DecisionCard:p=>{cards.push(p.decision);return React.createElement('p',null,p.decision.question);}},'../CopyMessageButton':{},'../MessageDeliveryStatus':{},'../MessageRequestAction':{},'../activity/activityStream':{buildActivityStream:()=>[],groupActivityByRun:()=>new Map()},'./AgentWorkReceipt':{},'./receiptActivityEntries':{},'./ChatMessageFrame':{},'./useTextReplyProjection':{useTextReplyProjection:()=>[],ReplyReadFeedback:noop},'./LiveAgentProgress':{},'./ChatSurface':{ChatSurface:p=>{surfaces.push(p);return React.createElement('section',null,p.beforeMessages,p.children);}},'./ChatMessages':{chatMessageLayoutKey:()=>''},'./agentChatProjection':{projectAgentChat:()=>({messages:[],runs:[]})},'../speech/ReadAloudControls':{},'../decisions/DecisionResponseMessage':{DecisionResponseMessage:noop}};
  imports['./OutgoingMessage']={OutgoingMessageRow:({entries})=>React.createElement(React.Fragment,null,...entries.map(entry=>React.createElement(React.Fragment,{key:entry.id},entry.render(entry.createdAt))))};
  imports['../ConversationChromeContext']=ConversationChrome;
  imports['../AssistantIcon']=AssistantIcon;
+ imports['../AssistantActivity']={AssistantActivity:noop};
  imports['../decisions/ChatDecisionPanel']={ChatDecisionPanel:()=>null};
  vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/chat/ChatPane.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports,require:name=>imports[name]??require(name)});
  const created={...one,createdAt:'2026-10-23T12:00:00Z'},resolved={...created,status:'resolved'},outside={...created,id:'outside-page'};
@@ -139,9 +140,9 @@ test('held peer handoff retries the original assignment with one stable command 
 test('Agent detail reserves each visible status notice before its bounded content row',()=>{
  const source=readFileSync(new URL('../../apps/web/src/components/AgentDetail.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('AgentDetail.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX),matches=[];
  function walk(node){if(ts.isPropertyAssignment(node)&&node.name.getText(ast)==='gridTemplateRows'&&node.initializer.getText(ast).includes('activeBrowser'))matches.push(node.initializer);ts.forEachChild(node,walk)}walk(ast);assert.equal(matches.length,1);
- for(const activeBrowser of [undefined,{status:'opening'}])for(const detailRefreshFailed of [false,true])for(const pause of [undefined,{reason:'user'},{reason:'access_restricted'}]){
-  const rows=vm.runInNewContext(matches[0].getText(ast),{activeBrowser,detailRefreshFailed,pause}),before=rows.split('minmax(0, 1fr)')[0].trim().split(/\s+/);
-  assert.equal(before.length,2+Number(Boolean(activeBrowser))+Number(pause?.reason==='access_restricted'),'Only the content panel may take the flexible row');assert(before.every(row=>row==='auto'));assert.match(rows,/minmax\(0, 1fr\) auto$/);
+ for(const assistantMessages of [false,true])for(const activeBrowser of [undefined,{status:'opening'}])for(const detailRefreshFailed of [false,true])for(const pause of [undefined,{reason:'user'},{reason:'access_restricted'}]){
+  const rows=vm.runInNewContext(matches[0].getText(ast),{activeBrowser,assistantMessages,detailRefreshFailed,pause}),before=rows.split('minmax(0, 1fr)')[0].trim().split(/\s+/);
+  assert.equal(before.length,2+Number(Boolean(activeBrowser)&&!assistantMessages)+Number(pause?.reason==='access_restricted'),'Only the content panel may take the flexible row');assert(before.every(row=>row==='auto'));assert.match(rows,/minmax\(0, 1fr\) auto$/);
  }
 });
 

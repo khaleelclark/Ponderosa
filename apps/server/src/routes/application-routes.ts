@@ -1045,6 +1045,7 @@ registerStreamRoutes(app, {
 });
 
 registerBrowserRoutes(app, {
+  onSavedBrowserAccessRevoked: context.onSavedBrowserAccessRevoked,
   browserOwnerForAgent: (projectId, agentId) => {
     const agent = store.getAgent(agentId);
     if (!agent || agent.projectId !== projectId) throw new BrowserSessionError("Browser Agent owner is unavailable.", 404);

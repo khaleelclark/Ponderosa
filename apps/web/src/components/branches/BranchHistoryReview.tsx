@@ -5,7 +5,7 @@ import type {BranchHistoricalCheckpointDto,BranchHostGraphReviewDto,BranchHostRe
 import {requestJson} from '../../api/real';
 import {ApiRequestError} from '../../api/types';
 import {createClientId} from '../../clientId';
-import {historyActionAvailable,historyReviewMatches} from './branchHistoryReview';
+import {historyActionAvailable,historyReviewMatches} from './branchHistoryReviewEvidence';
 import {ConfirmDialog} from '../ConfirmationDialogs';
 
 const recoveryLimits={

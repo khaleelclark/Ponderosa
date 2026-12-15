@@ -80,7 +80,7 @@ export function ChatSurface({
   // that would incorrectly classify a genuine saved zero as following latest.
   const activeFollow = initialTranscript && savedPosition !== undefined && !rowIds.length && follow
     ? { ...follow, storageKey: undefined } : follow;
-  const scroll = useChatScroll(`${layoutKey}:${pendingId ?? ""}:${firstMountedIndex}`, activeFollow);
+  const scroll = useChatScroll(`${layoutKey}:${pendingId ?? ""}:${firstMountedIndex}`, activeFollow, Boolean(assistantChrome?.assistantAgentId));
   const revealTranscript = () => {
     if (!transcriptLoading) return;
     scroll.preparePrepend();
@@ -216,7 +216,7 @@ export function ChatSurface({
       {overlay}
       <ScrollToLatestButton
         visible={Boolean(latestAction?.historical) || scroll.showScrollToLatest}
-        label={latestAction?.historical ? "Return to Latest" : undefined}
+        label={latestAction?.historical ? "Return to Latest" : assistantChrome?.assistantAgentId ? "Scroll to latest" : undefined}
         onClick={() => {
           latestAction?.onClick();
           scroll.scrollToLatest();
