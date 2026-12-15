@@ -24,7 +24,7 @@ const required=(body:Record<string,unknown>,key:string,max=200)=>{const v=body[k
 
 /** Scheduled admission and the manual tool share the same bounded source scan. */
 export function scanAssistantReport(store:AgentStore,agentId:string,everyMs:number,policies:CapabilityPolicyStore) {
-    const last=store.sqlite.prepare('SELECT MAX(reported_at) at FROM assistant_report_sources WHERE speaker_agent_id=?').get(agentId) as {at:string|null};
+    const last=store.sqlite.prepare("SELECT MAX(reported_at) at FROM assistant_report_sources WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-report:%'").get(agentId) as {at:string|null};
     if(last.at&&Date.now()-Date.parse(last.at)<everyMs)return undefined;
     const cursor=store.sqlite.prepare('SELECT after_sequence sequence FROM assistant_report_scan WHERE speaker_agent_id=?').get(agentId) as {sequence:number}|undefined;
     const rows=store.sqlite.prepare(`SELECT s.sequence,s.source_key sourceKey,s.project_id projectId,s.chat_id chatId,s.agent_id agentId,

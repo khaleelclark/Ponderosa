@@ -422,13 +422,25 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         if (typeof body.text !== 'string' || !body.text.trim() || Buffer.byteLength(body.text) > 4096) {
           throw failure('A bounded watch update is required.', 400);
         }
+        const notificationText = body.text.trim();
         const eventId = `assistant-watch-update:${evidence.id}`;
-        const existing = coordination.runtimeCommunication(eventId);
-        if (!existing) {
+        const notification = store.sqlite.transaction(() => {
+          const existing = coordination.runtimeCommunication(eventId);
+          if (existing) return {communicationEventId:eventId,replayed:true};
+          // A terminal Request has the same source version in the watch and the digest.
+          const source = watch.target.kind === 'request' && watch.event === 'terminal'
+            ? store.sqlite.prepare(`SELECT status.source_key key FROM assistant_task_watch_evidence observation
+                JOIN assistant_status_sources status ON status.source_key=observation.transition_key
+                WHERE observation.id=? AND observation.watch_id=? AND status.kind='request' AND status.source_id=?`)
+              .get(evidence.id,watch.id,watch.target.id) as {key:string}|undefined
+            : undefined;
+          const delivered = source && store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?')
+            .get(current.agentId,source.key) as {id:string}|undefined;
+          if (delivered) return {communicationEventId:delivered.id,replayed:true};
           const link = watchLink(watch.target, current.agentId);
-          const text = link ? `${body.text.trim()}
+          const text = link ? `${notificationText}
 
-[${link.label}](${link.href})` : body.text.trim();
+[${link.label}](${link.href})` : notificationText;
           const communication: CommunicationEvent = {
             eventId, schemaVersion: 2, projectId: current.projectId, conversationId: current.conversationId,
             sender: {kind: 'agent', agentId: current.agentId, executionId: capability.runId},
@@ -441,9 +453,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             payload: {communication, assistantWatch: {taskId, watchId: watch.id, evidenceId: evidence.id}},
             scopeKey: `conversation:${current.conversationId}`, runAuthorization, steeringInjectionId: steeringInjectionId ?? null,
           });
-        }
-        await context.reconcile({projectId: current.projectId, communicationEventId: eventId});
-        return {communicationEventId: eventId, replayed: Boolean(existing)};
+          if (source) store.sqlite.prepare('INSERT INTO assistant_report_sources VALUES(?,?,?,?)')
+            .run(current.agentId,source.key,eventId,communication.createdAt);
+          return {communicationEventId:eventId,replayed:false};
+        }).immediate();
+        await context.reconcile({projectId: current.projectId, communicationEventId: notification.communicationEventId});
+        return notification;
       }
       if (task.state !== 'open' && task.state !== 'waiting') throw failure('The task is no longer active.', 409);
       if (operation === 'watch') {

@@ -19,7 +19,7 @@ type TaskRow = AssistantTaskOwner & {
 };
 type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "feedbackEventIds" | "links">;
 type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string; cursor: string | null; lastCheckedAt: string | null };
-type Observation = { key: string; state: string; referenceId: string };
+type Observation = { key: string; state: string; referenceId: string; legacyRecordedSince?: string };
 type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" | "gmail_arrival" }>;
 type WakeOwner = (owner: AssistantTaskOwner) => boolean;
 type GmailTarget = Extract<AssistantTaskWatchTarget, {kind:"gmail_arrival"}>;
@@ -443,8 +443,13 @@ export class AssistantTaskStore {
 
   private record(watch: WatchRow, observations: Observation[], now: string): void {
     for (const item of observations) this.db.prepare(`INSERT INTO assistant_task_watch_evidence
-      (id,watch_id,transition_key,state,reference_id,recorded_at) VALUES (?,?,?,?,?,?)
-      ON CONFLICT(watch_id,transition_key) DO NOTHING`).run(randomUUID(),watch.id,item.key,item.state,item.referenceId,now);
+      (id,watch_id,transition_key,state,reference_id,recorded_at)
+      SELECT ?,?,?,?,?,? WHERE ? IS NULL OR NOT EXISTS (
+        SELECT 1 FROM assistant_task_watch_evidence old
+        WHERE old.watch_id=? AND old.transition_key=? AND old.recorded_at>=?
+      ) ON CONFLICT(watch_id,transition_key) DO NOTHING`)
+      .run(randomUUID(),watch.id,item.key,item.state,item.referenceId,now,
+        item.legacyRecordedSince??null,watch.id,item.state,item.legacyRecordedSince??null);
   }
 
   private queue(task: TaskRow, now: string, includeDue = false): boolean {
@@ -480,9 +485,9 @@ export class AssistantTaskStore {
     if (target.kind === "gmail_arrival") return this.gmailSubscription(owner,target,new Date().toISOString()) ? [] : undefined;
     if (target.kind === "external") return this.access.canCheckExternal?.(owner,target) ? [] : undefined;
     if (target.kind === "request") {
-      const row = this.db.prepare(`SELECT state,open_question_update_id question,requester_agent_id requester,
+      const row = this.db.prepare(`SELECT state,version,updated_at updatedAt,open_question_update_id question,requester_agent_id requester,
         recipient_agent_id agentId,conversation_id conversationId,project_id projectId FROM coordination_requests WHERE id=?`)
-        .get(target.id) as ({state:CoordinationRequestState;question:string|null;requester:string|null} & AssistantTaskOwner)|undefined;
+        .get(target.id) as ({state:CoordinationRequestState;version:number;updatedAt:string;question:string|null;requester:string|null} & AssistantTaskOwner)|undefined;
       if (!row) return;
       const own = row.requester === owner.agentId && row.conversationId === owner.conversationId && row.projectId === owner.projectId;
       if (!own) {
@@ -495,7 +500,11 @@ export class AssistantTaskStore {
       }
       const matches = input.event === "terminal" ? TERMINAL_REQUEST_STATES.has(row.state) :
         row.state === "awaiting_answer" || row.state === "blocked" || row.state === "outcome_unknown";
-      return matches ? [{key:row.question ?? row.state,state:row.state,referenceId:row.question ?? target.id}] : [];
+      return matches ? [{
+        key: input.event === "terminal" ? `request:${target.id}:${row.version}` : row.question ?? row.state,
+        state:row.state,referenceId:row.question ?? target.id,
+        ...(input.event === "terminal" ? {legacyRecordedSince: row.updatedAt} : {}),
+      }] : [];
     }
     if (target.kind === "decision") {
       const row = this.workspace.getDecision(target.id);

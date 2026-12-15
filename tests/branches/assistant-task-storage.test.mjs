@@ -432,7 +432,7 @@ test("Assistant host actions use live named grants and preserve exact task recei
 
 test("new Assistant assignments acknowledge at capacity and lease independently in the same Chat", async t => {
   const {withFixture, until} = await import('../shared/fixture.mjs');
-  let rootId, firstWorker;
+  let rootId, firstWorker, store;
   const held = new Promise(resolve => { firstWorker = resolve; });
   let release;
   const wait = new Promise(resolve => { release = resolve; });
@@ -519,6 +519,10 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
       }, 'both exact terminal results returned to the Assistant conversation');
       assert.equal(updates.filter(message=>message.text.startsWith('Flight evidence collected.')).length,1);
       assert.equal(updates.filter(message=>message.text.startsWith('Controlled worker result')).length,1);
+      const dispositions=store.sqlite.prepare(`SELECT source_key,communication_id FROM assistant_report_sources
+        WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-watch-update:%'`).all(rootId);
+      assert.equal(dispositions.length,2);
+      assert(dispositions.every(item=>/^request:assistant-assignment:.*:\d+$/.test(item.source_key)));
       const firstId = await held;
       const secondId = f.turns.find(turn=>turn.agentId!==rootId && turn.input.prompt.includes('Compare train options')).agentId;
       for (const id of [rootId,firstId,secondId]) await f.settled(id, [], '/api/branches/engine');
@@ -532,6 +536,8 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         };
         const denied = await session.tool('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:rootId});
         assert.equal(denied.success,false);
+        const digest = await call('ponderosa_assistant_check',{});
+        assert(!(digest.sources??[]).some(source=>dispositions.some(item=>source===item.source_key)));
         const describe = await call('ponderosa_manage',{action:'describe'});
         assert.ok(describe.permissions.autonomous.includes('set_manager'));
         const arrange = async (parent,key) => {
@@ -560,7 +566,7 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
       release();
       releaseRoot?.();
     }
-  }, {providerRunPlan:({agentId,input}) => {
+  }, {storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId,input}) => {
     if (agentId !== rootId && input.prompt.includes('Research flight options')) return {run:async session => {
       firstWorker(agentId);
       await wait;
@@ -680,10 +686,18 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
       assert(runs.some(run=>run.communicationEventId===second.communicationEventId && run.title==='Also research flights'));
       const settled = store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?').get(busyRun.id).terminal_at;
       for(const [text,entry] of taskByText){
+        const activationId=deferred.get(entry.taskId).activation_id;
         const wake = store.sqlite.prepare('SELECT created_at FROM agent_activations WHERE id=?')
-          .get(deferred.get(entry.taskId).activation_id);
+          .get(activationId);
         const latency = Date.parse(wake.created_at)-Date.parse(settled);
         assert(latency>=0 && latency<=5000,'wake is enqueued after settlement within five seconds');
+        const lease=store.sqlite.prepare(`SELECT r.created_at FROM scheduler_run_activations a
+          JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=?`).get(activationId);
+        const result=replies.find(message=>message.text.startsWith('Verified: '+text));
+        assert(result);
+        t.diagnostic(JSON.stringify({settlementToEnqueueMs:latency,
+          enqueueToLeaseMs:Date.parse(lease.created_at)-Date.parse(wake.created_at),
+          leaseToReplyMs:Date.parse(result.createdAt)-Date.parse(lease.created_at)}));
         assert.equal(replies.filter(message=>message.text===text).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Saved: '+text)).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Verified: '+text)).length,1);
