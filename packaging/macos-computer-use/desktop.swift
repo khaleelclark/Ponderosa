@@ -401,8 +401,16 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard hasFocus(window) else { return false }
         if state == "window" { return true }
         guard state == "control" else { throw Refused.invalidInput }
-        guard let element = focusedControl() else { return false }
-        guard belongsToWindow(element, window), isEditable(element) else { return false }
+        guard !IsSecureEventInputEnabled(), let element = focusedControl(),
+              belongsToWindow(element, window), isEditable(element) else { return false }
+        if let intendedEditable {
+            return CFEqual(intendedEditable, element)
+        }
+        // Manual focus may establish a target only after the operator acts on the observed window.
+        guard observationStarted > 0, let any = CGEventType(rawValue: UInt32.max),
+              CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) <
+                ProcessInfo.processInfo.systemUptime - observationStarted,
+              observedFocus.map({ !CFEqual($0, element) }) ?? true else { return false }
         intendedEditable = element
         intendedEditablePoint = nil
         return true
