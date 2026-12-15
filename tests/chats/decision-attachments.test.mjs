@@ -275,3 +275,27 @@ test('Decision and retained Chat audio ranges retain their owner checks after Ag
  await checkRange(retained);
  assert.equal((await f.api('GET',retained.replace(x.agent.id,randomUUID())+'?playback=audio',undefined,{range:'bytes=0-3'})).status,404);
 }));
+
+test('an answered question reaches one follow-up after the original provider root exits and Engine restarts', fixtureTestOptions, t => withFixture(t, async f => {
+  const chat=await f.createChat('Provider root exit before answer');
+  const agent=await f.createIdleAgent(chat,'Question owner');
+  const original=await f.hold(agent.id);
+  const decision=f.ok(await f.tool(original,'ponderosa_decision',{
+    mode:'text',question:'What is the exact fixture answer?',blocking:true,idempotencyKey:randomUUID(),
+  }));
+  const previous=(await f.detail(agent.id)).runs.map(run=>run.id);
+  await original.exitWithDetail({reason:'isolated fixture stopped before the answer'});
+  await until(async()=> (await f.detail(agent.id)).runs.some(run=>previous.includes(run.id)&&run.status==='failed'), 'controlled provider exit is recorded');
+  await f.reopen();
+  const url=`/api/decisions/${decision.id}/respond`;
+  const answer={text:'Exact retained answer after provider exit'};
+  const before=f.turns.length;
+  const receipt=f.ok(await f.api('POST',url,answer));
+  assert.equal(receipt.id,decision.id);
+  assert.equal(receipt.conversationId,chat.id);
+  await until(()=>f.turns.slice(before).some(turn=>turn.agentId===agent.id&&turn.input.prompt.includes(answer.text)), 'saved answer reaches original Agent');
+  await f.settled(agent.id,previous);
+  await f.reopen();
+  assert.deepEqual(f.ok(await f.api('POST',url,answer)),receipt);
+  assert.equal(f.turns.slice(before).filter(turn=>turn.input.prompt.includes(answer.text)).length,1);
+},{diagnosticProvider:true}));
