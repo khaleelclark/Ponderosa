@@ -25,10 +25,10 @@ type WakeOwner = (owner: AssistantTaskOwner) => boolean;
 type GmailTarget = Extract<AssistantTaskWatchTarget, {kind:"gmail_arrival"}>;
 /** Trusted connector boundary. An id denotes one subscription grant generation.
  * Transport fetches asynchronously and exposes only fully reconciled history pages.
- * A from-start page must cover the original watch start, even after cursor expiry. */
+ * Matching arrivals must respect the watch creation time, even after cursor expiry. */
 export interface AssistantGmailArrivalSource {
   subscription(owner: AssistantTaskOwner, id: string): {mailboxId: string; startCursor: string; expiresAt: string} | undefined;
-  history(owner: AssistantTaskOwner, target: GmailTarget, after: string): {
+  history(owner: AssistantTaskOwner, target: GmailTarget, after: string, watchStartedAt: string): {
     from: string; through: string; coverage: "incremental" | "from_start";
     matchingInboxMessageIds: readonly string[];
   } | undefined;
@@ -411,7 +411,7 @@ export class AssistantTaskStore {
   private reconcileGmail(owner: AssistantTaskOwner, watch: WatchRow, target: GmailTarget, now: string): void {
     const subscription = this.gmailSubscription(owner,target,now);
     if (!subscription || !watch.cursor) return;
-    const page = this.access.gmailArrival?.history(owner,target,watch.cursor);
+    const page = this.access.gmailArrival?.history(owner,target,watch.cursor,watch.createdAt);
     if (!page || !historyId(page.through) || BigInt(page.through) < BigInt(watch.cursor) ||
       (BigInt(page.through) === BigInt(watch.cursor) && page.matchingInboxMessageIds.length > 0) ||
       (page.coverage === "incremental" ? page.from !== watch.cursor : page.from !== subscription.startCursor) ||

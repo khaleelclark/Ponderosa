@@ -165,14 +165,15 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{
   const f=fixture(t);
   const input=f.draft();
-  f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
+  const removeGmailSchema="DROP TABLE assistant_gmail_subscriptions; DELETE FROM _schema_version WHERE name='0059_assistant_gmail_subscriptions.sql';";
+  f.store.sqlite.exec(`${removeGmailSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
     DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql','0058_assistant_arrival_checkpoints.sql')`);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 1 did not reopen",{cause:error}); }
   const task = f.tasks.create(f.owner,input);
   assert.equal(task.communicationEventId,input.communicationEventId);
   const watchSchema=readFileSync(new URL('../../packages/agents/src/schema/0055_assistant_tasks.sql',import.meta.url),'utf8')
     .split('CREATE TABLE assistant_task_watches')[1];
-  const removeArrivalSchema=`DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches;
+  const removeArrivalSchema=`${removeGmailSchema} DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches;
     CREATE TABLE assistant_task_watches${watchSchema}
     DELETE FROM _schema_version WHERE name='0058_assistant_arrival_checkpoints.sql';`;
   f.store.sqlite.exec(`${removeArrivalSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
@@ -184,6 +185,10 @@ test("Exact Assistant predecessors upgrade without discarding task ownership",t=
   f.store.sqlite.exec(removeArrivalSchema);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 4 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  f.store.sqlite.exec(removeGmailSchema);
+  f.reopen();
+  assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM assistant_gmail_subscriptions').get().n,0);
 });
 
 test("A native Request failure wakes its owner and cannot satisfy another Agent's watch",t=>{
@@ -840,4 +845,154 @@ test("Gmail fixture sends one private evidence update and holds a revoked in-fli
       }
     }};
   }});
+});
+
+test("production Gmail pull renews the bound lease and reconciles paged and expired history across restart", async t=>{
+  const {createAssistantGmailArrival}=await import('../../apps/server/dist/assistant-gmail-arrival.js');
+  const {writeFileSync}=await import('node:fs');
+  let source;
+  const f=fixture(t,{
+    subscription:(...args)=>source.subscription(...args),
+    history:(...args)=>source.history(...args),
+  });
+  const config=join(f.root,'host.json');
+  const previous=process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;
+  process.env.PONDEROSA_ASSISTANT_HOST_CONFIG=config;
+  t.after(()=>{if(previous===undefined)delete process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;else process.env.PONDEROSA_ASSISTANT_HOST_CONFIG=previous;});
+  const email='fixture@example.invalid';
+  const target={kind:'gmail_arrival',id:'fixture-grant',mailboxId:'fixture-mailbox',query:'subject:Interview'};
+  const grant={id:target.id,mailboxId:target.mailboxId,email,topic:'projects/fixture-project/topics/mailbox',
+    subscription:'projects/fixture-project/subscriptions/private-pull',gmailCredentialFile:join(f.root,'gmail.json'),
+    pubsubCredentialFile:join(f.root,'pubsub.json')};
+  const configure=(gmailArrival=grant)=>writeFileSync(config,JSON.stringify({agentId:f.owner.agentId,gmailArrival}),{mode:0o600});
+  configure();
+  for(const [file,client_id] of [[grant.gmailCredentialFile,'gmail'],[grant.pubsubCredentialFile,'pubsub']]){
+    writeFileSync(file,JSON.stringify({client_id,client_secret:'synthetic-secret',refresh_token:'synthetic-refresh'}),{mode:0o600});
+  }
+  let now=Date.now();
+  // Advance maintenance time without waiting for the Google watch lease.
+  t.mock.method(Date,'now',()=>now);
+  const started=now;
+  const requests=[], warnings=[], unexpected=[];
+  let notices=[], watchCount=0, expired=false, pullFailed=false, reportedEmail=email, pageEnd='150';
+  const notification=(historyId,ackId,emailAddress=email)=>({ackId,message:{data:Buffer.from(JSON.stringify({emailAddress,historyId})).toString('base64')}});
+  t.mock.method(globalThis,'fetch',async (input,init)=>{
+    const url=new URL(input), body=init.body;
+    requests.push([url.pathname,url.search]);
+    const json=(value,status=200)=>Response.json(value,{status});
+    if(url.href==='https://oauth2.googleapis.com/token'){
+      const client=body.get('client_id');
+      assert.equal(body.get('refresh_token'),'synthetic-refresh');
+      assert(['gmail','pubsub'].includes(client));
+      return json({access_token:client,scope:'https://www.googleapis.com/auth/'+(client==='gmail'?'gmail.readonly':'pubsub'),expires_in:3600});
+    }
+    if(url.hostname==='pubsub.googleapis.com'){
+      assert.equal(init.headers.Authorization,'Bearer pubsub');
+      if(url.pathname.endsWith(':pull')){
+        const receivedMessages=notices;
+        notices=[];
+        return json({receivedMessages});
+      }
+      if(url.pathname.endsWith(':acknowledge')){
+        assert.deepEqual(JSON.parse(body).ackIds,['second','duplicate','first']);
+        assert.equal(f.store.sqlite.prepare('SELECT notified_through FROM assistant_gmail_subscriptions').get().notified_through,'150');
+        if(pullFailed)return json({},503);
+        return json({});
+      }
+    }
+    if(url.hostname==='gmail.googleapis.com'){
+      assert.equal(init.headers.Authorization,'Bearer gmail');
+      switch(url.pathname.split('/').at(-1)){
+        case 'profile':return json({emailAddress:reportedEmail,historyId:pageEnd});
+        case 'watch':
+          assert.deepEqual(JSON.parse(body),{topicName:grant.topic,labelIds:['INBOX'],labelFilterBehavior:'include'});
+          return json({historyId:watchCount++?'175':'100',expiration:String(now+7*86400000)});
+        case 'history': {
+          const after=url.searchParams.get('startHistoryId');
+          if(expired)return json({},404);
+          if(after===pageEnd)return json({historyId:pageEnd});
+          assert.equal(after,'100');
+          const next=url.searchParams.get('pageToken');
+          return next
+            ? json({historyId:pageEnd,history:[{messagesAdded:[{message:{id:'match-a'}},{message:{id:'match-b'}}]}]})
+            : json({historyId:pageEnd,nextPageToken:'history-page-2',history:[{messagesAdded:[{message:{id:'match-a'}},{message:{id:'nonmatching'}}]}]});
+        }
+        case 'messages':
+          assert.equal(url.searchParams.get('labelIds'),'INBOX');
+          assert(url.searchParams.get('q').endsWith(target.query));
+          return url.searchParams.has('pageToken') ? json({messages:[{id:'match-b'},...(expired?[{id:'match-recovered'}]:[])]})
+            : json({nextPageToken:'message-page-2',messages:[{id:'match-a'},...(expired?[{id:'too-old'}]:[])]});
+        case 'match-a':
+          assert.equal(url.searchParams.get('format'),'full');
+          assert.equal(url.searchParams.get('fields'),'internalDate,labelIds');
+          return json({internalDate:String(started+9999),labelIds:['INBOX']});
+        case 'match-b':
+        case 'match-recovered':return json({internalDate:String(started+15000),labelIds:['INBOX']});
+        case 'too-old':return json({internalDate:String(started-1000),labelIds:['INBOX']});
+      }
+    }
+    unexpected.push(url.pathname);
+    throw Error('Unexpected synthetic transport request');
+  });
+  const createSource=()=>createAssistantGmailArrival(f.store, owner=>owner.conversationId===f.owner.conversationId,message=>warnings.push(message));
+  const poll=()=>source.tick(f.owner);
+  source=createSource();
+  const task=f.tasks.create(f.owner,f.draft());
+  const input={target,event:'arrival',commitment:'notify'};
+  assert.throws(()=>f.tasks.watch(f.owner,task.id,input),/authorized Gmail push subscription/);
+  await poll();
+  assert.equal(source.subscription({...f.owner,conversationId:randomUUID()},target.id),undefined);
+  assert.equal(f.tasks.watch(f.owner,task.id,input,new Date(started+1000).toISOString()).target.mailboxId,target.mailboxId);
+  const later=f.tasks.create(f.owner,f.draft());
+  f.tasks.watch(f.owner,later.id,input,new Date(started+10_000).toISOString());
+  const evidenceFor=(id)=>f.tasks.get(f.owner,id).evidence.map(item=>item.referenceId).sort();
+  const reconcile=()=>f.tasks.reconcile({includeArrivals:true});
+  const observed=()=>evidenceFor(task.id);
+  notices=[notification('150','second'),notification('150','duplicate'),notification('120','first'),
+    notification('999','foreign','different@example.invalid')];
+  pullFailed=true; // The provider did not acknowledge our ACK. The hint survives.
+  now+=16_000;
+  reconcile();
+  await poll();
+  reconcile();
+  assert.deepEqual(observed(),['match-a','match-b']);
+  assert.deepEqual(evidenceFor(later.id),['match-b'],'a later watch cannot notify on an earlier arrival');
+  const cursor=()=>f.store.sqlite.prepare('SELECT source_cursor FROM assistant_task_watches WHERE task_id=?').get(task.id).source_cursor;
+  assert.equal(cursor(),'150');
+  const lease=()=>f.store.sqlite.prepare('SELECT start_cursor,notified_through FROM assistant_gmail_subscriptions').get();
+  assert.deepEqual(lease(),{start_cursor:'100',notified_through:'150'});
+  await source.stop();
+  f.reopen();
+  assert.deepEqual(lease(),{start_cursor:'100',notified_through:'150'},'rebuilding Agent projections keeps the lease and durable hint');
+  source=createSource();
+  t.after(()=>source.stop());
+  // A renewal can return a newer Gmail baseline. Never skip the task cursor.
+  now+=7*86400000;
+  expired=true;
+  pageEnd='200';
+  await poll();
+  assert.equal(watchCount,2);
+  assert.equal(source.subscription(f.owner,target.id).startCursor,'100');
+  assert.equal(cursor(),'150');
+  reconcile();
+  now+=16_000;
+  await poll();
+  reconcile();
+  assert.deepEqual(observed(),['match-a','match-b','match-recovered']);
+  assert.deepEqual(evidenceFor(later.id),['match-b','match-recovered'],'404 recovery still respects each watch start');
+  assert.equal(cursor(),'200');
+  assert(requests.some(([path,query])=>path.endsWith('/history')&&query.includes('startHistoryId=150')));
+  assert(requests.some(([path,query])=>path.endsWith('/history')&&query.includes('pageToken=history-page-2')));
+  assert.equal(warnings.length,1,'the lost ACK was reported without dropping the durable hint');
+  assert.deepEqual(unexpected,[]);
+  reportedEmail='different@example.invalid';
+  now+=16_000;
+  await poll();
+  assert.equal(f.tasks.get(f.owner,task.id).watches[0].needsConnection,true);
+  const before=requests.length;
+  configure(null);
+  now+=16_000;
+  await poll();
+  assert.equal(requests.length,before);
+  assert.equal(cursor(),'200');
 });

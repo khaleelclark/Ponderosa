@@ -12,6 +12,7 @@ import {BranchTriggerSourceService,normalizeTriggerSourceConfig} from "./branch-
 import {freshFailureDiagnostic} from "./working-copy-diagnostic.js";
 import {registerCapabilityRoutes} from './routes/capabilities.js';
 import {OutputAgentApps} from './output-agent-apps.js';
+import {createAssistantGmailArrival} from './assistant-gmail-arrival.js';
 import {assistantExternalTargetGranted} from './assistant-host-access.js';
 import {registerAssistantTaskRoutes} from './routes/assistant-tasks.js';
 import {registerAgentBranchesActions} from './routes/agent-branches.js';
@@ -269,6 +270,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const workspaceSubscribers = new Set<(event: WorkspaceEventEnvelope) => void>();
   const liveSseClosures = new Set<() => void>();
   let assistantTasks: AssistantTaskStore | undefined;
+  let gmailArrival: ReturnType<typeof createAssistantGmailArrival> | undefined;
   let reconcileAssistantTasks: (event?: WorkspaceEventEnvelope["event"], includeDue?: boolean) => void = () => {};
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
@@ -1084,9 +1086,9 @@ app.server.on("upgrade", linkPreviewUpgrade);
         // Already committed native changes, including a settled Run releasing a coalesced task wake.
         if (admit) reconcileAssistantTasks();
       },
-      requestStop:()=>{branchSources?.requestStop();branchScripts?.requestStop();},
+      requestStop:()=>{branchSources?.requestStop();branchScripts?.requestStop();gmailArrival?.requestStop();},
       stop:async()=>{
-        const results=await Promise.allSettled([branchSources?.stop(),branchScripts?.stop()]);
+        const results=await Promise.allSettled([branchSources?.stop(),branchScripts?.stop(),gmailArrival?.stop()]);
         const failures=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
         if(failures.length)throw new AggregateError(failures,'Branch shutdown remains pending');
       },
@@ -1751,13 +1753,18 @@ app.server.on("upgrade", linkPreviewUpgrade);
     !assistantCheckPolicies.resolveForBranch(branchId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
   store.setAssistantWorkerManagement(ownerId => outputApps.status().app?.agentId === ownerId &&
     !assistantCheckPolicies.resolveForAgent(ownerId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate));
+  const isAssistant = (owner: import("@ponderosa/core").AssistantTaskOwner) => {
+    const speaker = outputApps.status().app;
+    return speaker?.agentId === owner.agentId && speaker.projectId === owner.projectId &&
+      speaker.chatId === owner.conversationId;
+  };
+  if (!opts.assistantGmailArrival && process.env.PONDEROSA_ASSISTANT_HOST_CONFIG) {
+    gmailArrival = createAssistantGmailArrival(store, owner => !closed && isAssistant(owner) && assistantWorkspaceRead(owner.agentId),
+      message => app.log.warn(message));
+  }
   assistantTasks = new AssistantTaskStore(store,coordinationV3,workspace,{
-    gmailArrival: opts.assistantGmailArrival,
-    isAssistant: owner => {
-      const speaker = outputApps.status().app;
-      return speaker?.agentId === owner.agentId && speaker.projectId === owner.projectId &&
-        speaker.chatId === owner.conversationId;
-    },
+    gmailArrival: opts.assistantGmailArrival ?? gmailArrival,
+    isAssistant,
     canFollowTask: owner => assistantWorkspaceRead(owner.agentId),
     canReadDelegation: (_owner,target) => {
       const agent = store.getAgent(target.agentId);
@@ -1785,7 +1792,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
       : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
     try {
       if (!event) dispatchAssistantAssignment?.();
-      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event})) coordinationV3Scheduler.notify();
+      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event && !includeDue})) coordinationV3Scheduler.notify();
+      if (!event && !includeDue && gmailArrival) {
+        const speaker = outputApps.status().app;
+        gmailArrival.tick(speaker && {agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId});
+      }
     } catch (error) {
       app.log.warn(freshFailureDiagnostic(error,"Assistant task watches could not be reconciled"));
     }

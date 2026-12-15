@@ -146,6 +146,50 @@ already has permission to use. The watch stores the check cadence and the next
 check. Add, change or remove grants by atomically replacing the JSON file. The
 Engine rechecks grants on subsequent managed calls, including in an active Run.
 
+### Gmail arrival watches
+
+The Gmail arrival source is opt-in. It needs the Gmail and Pub/Sub APIs, a
+topic in the Gmail OAuth client's Google Cloud project, and a dedicated pull
+subscription to that topic. Give `gmail-api-push@system.gserviceaccount.com`
+permission to publish to the topic. Give the pull identity permission to consume
+from the subscription. The Engine connects outbound and needs no public webhook.
+[Gmail push setup](https://developers.google.com/workspace/gmail/api/guides/push)
+
+Add `gmailArrival` to the Assistant host grant file.
+
+```json
+{
+  "agentId": "assistant-agent-id",
+  "gmailArrival": {
+    "id": "gmail-arrival-v1",
+    "mailboxId": "assistant-mailbox",
+    "email": "operator@example.com",
+    "topic": "projects/example-project/topics/assistant-gmail",
+    "subscription": "projects/example-project/subscriptions/assistant-gmail-pull",
+    "gmailCredentialFile": "/srv/assistant/private/gmail-oauth.json",
+    "pubsubCredentialFile": "/srv/assistant/private/pubsub-oauth.json"
+  }
+}
+```
+
+Each externally managed credential file contains `client_id`, `client_secret`,
+and `refresh_token`. On Unix, keep it at mode `0600` or stricter, owned by the
+Engine account or root. Use separate OAuth grants with exactly
+`https://www.googleapis.com/auth/gmail.readonly` and
+`https://www.googleapis.com/auth/pubsub`. The Gmail account must match
+`email`. Keep credential files outside shared workspaces. Use a new grant ID
+when changing the mailbox or subscription binding.
+
+An available source lets the Assistant start a task watch for a Gmail search
+query. Each watch covers matching inbox arrivals from its own creation time.
+Notification hints and task checkpoints survive restart and lease renewal.
+When Gmail expires a history cursor, the Engine rescans the matching inbox
+from that watch's start and deduplicates against its saved receipts. Recovery
+covers mail still in the inbox. Removing the grant stops Engine reads and
+renewals. The existing Google-side lease expires separately. A disconnected
+watch shows **Needs connection** and keeps its checkpoint.
+[Gmail history recovery](https://developers.google.com/workspace/gmail/api/guides/sync)
+
 ## Verification and limits
 
 `tests/branches/assistant-workspace.test.mjs` uses inert controlled adapters and the

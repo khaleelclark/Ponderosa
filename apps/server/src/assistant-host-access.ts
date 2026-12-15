@@ -10,7 +10,11 @@ import { readWorkspaceArtifactFileAsync } from './project-file-access.js';
 
 type FileGrant = { root: string; create: boolean };
 type SshGrant = { alias: string; workingDirectory: string; configFile?: string };
-type HostGrants = { files: Map<string, FileGrant>; ssh: Map<string, SshGrant>; external: Map<string, string> };
+type GmailArrivalGrant = {
+  id: string; mailboxId: string; email: string; topic: string; subscription: string;
+  gmailCredentialFile: string; pubsubCredentialFile: string;
+};
+type HostGrants = { gmailArrival?: GmailArrivalGrant; files: Map<string, FileGrant>; ssh: Map<string, SshGrant>; external: Map<string, string> };
 type ActionInput = {
   taskId: string;
   agentId: string;
@@ -63,22 +67,19 @@ function entries(value: unknown, label: string): [string, unknown][] {
   return items;
 }
 
-function readGrants(agentId: string): HostGrants {
-  const grants: HostGrants = { files: new Map(), ssh: new Map(), external: new Map() };
-  const filename = process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;
-  if (!filename) return grants;
+export function readAssistantHostFile(filename: string, privateFile = false): Record<string, unknown> | undefined {
   if (!path.isAbsolute(filename)) throw fail('Assistant host configuration must use an absolute path', 503);
   let fd: number;
   try {
     fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return grants;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw fail('Assistant host configuration is unavailable', 503);
   }
   let body: Record<string, unknown>;
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes || (stat.mode & 0o022) ||
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes || (stat.mode & (privateFile ? (process.getuid ? 0o077 : 0) : 0o022)) ||
         (process.getuid && stat.uid !== process.getuid() && stat.uid !== 0)) {
       throw fail('Assistant host configuration must be a trusted regular file', 503);
     }
@@ -96,8 +97,27 @@ function readGrants(agentId: string): HostGrants {
   } finally {
     closeSync(fd);
   }
-  exactObjectFields(body, ['agentId', 'files', 'ssh', 'external'], 'Assistant host configuration');
-  if (body.agentId !== agentId) return grants;
+  return body;
+}
+
+function readGrants(agentId: string): HostGrants {
+  const grants: HostGrants = { files: new Map(), ssh: new Map(), external: new Map() };
+  const filename = process.env.PONDEROSA_ASSISTANT_HOST_CONFIG;
+  const body = filename && readAssistantHostFile(filename);
+  if (!body || body.agentId !== agentId) return grants;
+  exactObjectFields(body, ['agentId', 'files', 'ssh', 'external', 'gmailArrival'], 'Assistant host configuration');
+  if (body.gmailArrival !== undefined) {
+    const grant = validatedObject(body.gmailArrival, 'Gmail arrival grant');
+    exactObjectFields(grant, ['id','mailboxId','email','topic','subscription','gmailCredentialFile','pubsubCredentialFile'], 'Gmail arrival grant');
+    const email = bounded(grant.email, 254, 'Gmail address').toLowerCase();
+    const topic = bounded(grant.topic, 512, 'Gmail topic');
+    const subscription = bounded(grant.subscription, 512, 'Gmail subscription');
+    const project = /^projects\/([a-z][a-z0-9-]+)\/topics\/[A-Za-z][A-Za-z0-9._~+%-]+$/.exec(topic)?.[1];
+    if (!project || !/^projects\/[a-z][a-z0-9-]+\/subscriptions\/[A-Za-z][A-Za-z0-9._~+%-]+$/.test(subscription) ||
+        subscription.split('/')[1] !== project || !/^[^\s@]+@[^\s@]+$/.test(email)) throw fail('Invalid Gmail arrival grant', 503);
+    grants.gmailArrival = {id:key(grant.id,'grant ID'),mailboxId:key(grant.mailboxId,'mailbox ID'),email,topic,subscription,
+      gmailCredentialFile:localRoot(grant.gmailCredentialFile),pubsubCredentialFile:localRoot(grant.pubsubCredentialFile)};
+  }
   for (const [name, value] of entries(body.files, 'file grants')) {
     const grant = validatedObject(value, 'File grant');
     exactObjectFields(grant, ['root', 'create'], 'File grant');
@@ -116,6 +136,11 @@ function readGrants(agentId: string): HostGrants {
     grants.external.set(name, bounded(value, 500, 'external target description'));
   }
   return grants;
+}
+
+export function assistantGmailArrivalGrant(agentId: string): GmailArrivalGrant | undefined {
+  try { return readGrants(agentId).gmailArrival; }
+  catch { return undefined; }
 }
 
 export function assistantExternalTargetGranted(agentId: string, target: string): boolean {
@@ -183,7 +208,8 @@ export function createAssistantHostAccess(store: AgentStore) {
       if (action === 'grants') {
         return { host: hostname(), files: [...grants.files].map(([name, grant]) => ({ name, ...grant, create: grant.create && input.canWrite })),
           ssh: input.canSsh ? [...grants.ssh].map(([name, grant]) => ({ name, workingDirectory: grant.workingDirectory })) : [],
-          external: Object.fromEntries(grants.external) };
+          external: Object.fromEntries(grants.external),
+          ...(grants.gmailArrival ? {gmailArrival:{id:grants.gmailArrival.id,mailboxId:grants.gmailArrival.mailboxId}} : {}) };
       }
       if (action === 'receipt') {
         const row = get(input.taskId, key(body.key, 'operation key'));
