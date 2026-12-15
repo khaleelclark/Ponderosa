@@ -1715,6 +1715,13 @@
       "requirements": "Node24; pure canonical draft/layout behavioral checks; no providers or live data"
     },
     {
+      "path": "tests/chats/tool-activity-correlation.test.mjs",
+      "feature": "chats",
+      "lane": "web",
+      "moduleBase": "apps/web/package.json",
+      "requirements": "Node24 and built engines; synthetic Activity correlation and provider normalization"
+    },
+    {
       "path": "tests/chats/transcript-copy-feedback.test.mjs",
       "feature": "chats",
       "lane": "web",
