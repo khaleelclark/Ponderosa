@@ -21,7 +21,7 @@ export { workspaceRecencyCte, WorkspaceStore } from "./workspace-store.js";
 export type { PushDeliveryRecord } from "./workspace-store.js";
 export { highlightedSearchSnippet, searchProjectedChatMessages } from "./chat-search.js";
 export type { ProjectedChatSearchCandidate, ProjectedChatSearchOptions } from "./chat-search.js";
-export { managedWorkspacePath } from "./managed-workspaces.js";
+export { managedWorkspacePath, managedProjectReceiptPath } from "./managed-workspaces.js";
 export {
   CompactionHistoryQueryError,
   MAX_HISTORY_EXCERPT_UTF8_BYTES,
@@ -172,7 +172,7 @@ export { admitDataDirectory, shareStateAdmission, requireAdmittedDatabase, readC
 
 export { inspectCurrentState } from "./state-admission.js";
 
-export { BranchStore, branchDeletionErrorResourceId } from "./branch-store.js";
+export { BranchStore, branchDeletionErrorResourceId, CHAT_CREATION_MODEL_UNAVAILABLE } from "./branch-store.js";
 export { validateBranchTemplate } from "./branch-template.js";
 export { branchRequirements, exportBranchPackage, importBranchPackage } from "./branch-package.js";
 export * from "./branch-parameters.js";

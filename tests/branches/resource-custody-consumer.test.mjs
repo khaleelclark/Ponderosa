@@ -11,7 +11,7 @@ test('lost capture response recovers the retained receipt without recapture or p
   resourceCaptureJournal:()=>({state:finalized?'retained':'capturing',source}),reserveResourceCapture:()=>source,
   finishResourceCapture:(s,r)=>{assert.deepEqual(s,source);assert.deepEqual(r,receipt);finalized=true;},waitResourceCheckpoint:async()=>assert.equal(finalized,true),
   bindResource:()=>{assert.equal(finalized,true);openings++;},resourceCaptureError:()=>errors++,resourceCleanupCandidates:()=>[],resourceContextCleanupCandidates:()=>[]};
- const service=new BranchResourceService(branches,{},async()=>assert.fail('delete'),async()=>assert.fail('create'),async()=>assert.fail('delete chat'));
+ const service=new BranchResourceService(branches,{sqlite:{prepare:()=>({all:()=>[]})}},async()=>assert.fail('delete'),async()=>assert.fail('create'),async()=>assert.fail('delete chat'));
  service.setImporter(async()=>assert.fail('already imported'));
  service.setPackageEngine({inspectCheckpoint:async s=>{assert.deepEqual(s,source);return retained?{state:'retained',receipt}:{state:'missing'};},captureCheckpoint:async()=>{captures++;retained=true;throw Error('response lost after durable package commit');}});
  await service.tick(true);assert.equal(openings,0);assert.equal(errors,1);assert.equal(captures,1);
@@ -21,7 +21,7 @@ test('lost capture response recovers the retained receipt without recapture or p
 test('cleanup cannot destroy source Agents when required retained package bytes fail verification',async()=>{
  let deleted=0,errors=0,reads=0;
  const branches={issuedResourceCapture:(execution,step,key)=>{assert.equal(execution,'execution');assert.equal(step,'step');assert.equal(key,'final-resource-package:step:0');return undefined;},issuedResourceCapturePending:()=>false,resourceCleanupCandidates:()=>[{executionId:'execution',stepExecutionId:'step',agentIds:['agent']}],resourceContextCleanupCandidates:()=>[],resourceCaptureJournal:()=>({state:'retained',receipt:{custodyId:'retained'}}),resourceCleanupError:(_step,message)=>{assert.match(message,/changed/);errors++;}};
- const store={sqlite:{prepare:sql=>{assert.match(sql,/branch_retirement_errors/);return {get:step=>{assert.equal(step,'step');return undefined;}};}}};
+ const store={sqlite:{prepare:sql=>{if(sql.includes('AS stepId'))return {all:()=>[]};assert.match(sql,/branch_retirement_errors/);return {get:step=>{assert.equal(step,'step');return undefined;}};}}};
  const service=new BranchResourceService(branches,store,async()=>deleted++,async()=>assert.fail('create'),async()=>deleted++);
  service.setPackageEngine({readCheckpoint:async receipt=>{assert.equal(receipt.custodyId,'retained');reads++;throw Error('Checkpoint custody bytes unavailable or changed');}});
  await service.tick(false);assert.equal(reads,1);assert.equal(deleted,0);assert.equal(errors,1);await service.stop();
@@ -32,7 +32,7 @@ test('a changed fresh destination review holds import instead of reusing an old 
  const pkg={agents:[{ref:'original',history:[{role:'user',text:'private original'}]}],rootRef:'original'};
  const branches={resourceProvisions:()=>[{stepExecutionId:'step',chatId:'new-chat',template:{agents:[{}]},engineMapping:{}}],resourceOperation:()=>undefined,
   resourceRestoreJournal:()=>({receipt:{},rootRef:'original',choice:{action:'use_source',reviewSha256:'old-review'}}),resourceRestoreReview:(_step,review)=>{assert.equal(review.reviewSha256,'current-review');reviewed++;},resourceCleanupCandidates:()=>[],resourceContextCleanupCandidates:()=>[]};
- const service=new BranchResourceService(branches,{},async()=>assert.fail('delete'),async()=>assert.fail('new Chat already exists'),async()=>assert.fail('delete'));
+ const service=new BranchResourceService(branches,{sqlite:{prepare:()=>({all:()=>[]})}},async()=>assert.fail('delete'),async()=>assert.fail('new Chat already exists'),async()=>assert.fail('delete'));
  service.setImporter(async()=>imports++);
  service.setPackageEngine({readCheckpoint:async()=>pkg,validateAgent:()=>{},reviewAccess:async(_pkg,chat)=>{assert.equal(chat,'new-chat');return {reviewSha256:'current-review'};}});
  await service.tick(true);assert.equal(imports,0);assert.equal(reviewed,1);await service.stop();

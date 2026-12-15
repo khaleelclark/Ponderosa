@@ -12,6 +12,8 @@ import type {
 import {
   readRepairableJsonl,
   managedWorkspacePath,
+  managedProjectReceiptPath,
+  CHAT_CREATION_MODEL_UNAVAILABLE,
   pathEntryExists,
   ProjectDeletionInProgressError,
   stableJson,
@@ -24,6 +26,7 @@ import type { FastifyInstance } from "fastify";
 import type { ActiveRun, EngineRegistration, PersistentRuntime } from "../app-contracts.js";
 import {
   chatCreationRuntimeSelection,
+  ChatCreationModelUnavailableError,
 } from "../runtime-selection.js";
 import {
   registerProjectFolderRoutes,
@@ -103,10 +106,6 @@ function managedProjectFolderPath(root: string, identity: ManagedProjectCreation
     throw new Error("managed Project creation receipt paths are invalid");
   }
   return path.join(root, name);
-}
-
-function managedProjectReceiptPath(root: string, idempotencyKey: string): string {
-  return path.join(root, `.project-creation-${createHash("sha256").update(idempotencyKey).digest("hex")}.jsonl`);
 }
 
 function readManagedProjectReceipt(
@@ -941,6 +940,7 @@ export function registerProjectRoutes(
       effort: input.defaultEffort,
       speed: input.defaultSpeed,
     }, workspace.getPreferences().engineDefaults?.[defaultEngine], creationModelOptions);
+    if (resolvedCreation.error === CHAT_CREATION_MODEL_UNAVAILABLE) throw new ChatCreationModelUnavailableError();
     if (resolvedCreation.error) throw Object.assign(new Error(resolvedCreation.error), {statusCode:400});
     await fs.mkdir(managedWorkspacesRoot, { recursive: true });
     if (input.hostPath) {

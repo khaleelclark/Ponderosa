@@ -73,6 +73,8 @@ export interface BranchScriptLease {
   attemptId: string; executionId: string; fence: number; workerId: string;
   state?:import('@ponderosa/core').BranchSharedStateDto; input: string; inputBundleId?:string; inputBundleHash?:string; parameters: Record<string,string|number|boolean>; source: string; cwd: string; timeoutMs: number;
 }
+export const CHAT_CREATION_MODEL_UNAVAILABLE = "an advertised model is required for Chat creation";
+
 /** The same SQLite transaction owns a workflow boundary and its Agent Request. */
 export class BranchStore {
   readonly triggers: BranchTriggerStore;
@@ -1877,8 +1879,13 @@ export class BranchStore {
     })();
   }
   resourceProvisions(): BranchResourceProvision[] {
+    const now = new Date().toISOString();
     const rows=this.rows(`SELECT r.rowid position,r.* FROM branch_resources r JOIN branch_executions e ON e.id=r.execution_id JOIN branches b ON b.id=e.branch_id
-      WHERE r.state='reserved' AND e.cancel_requested=0 AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, new Date().toISOString(),this.provisionCursor);
+      WHERE r.state='reserved' AND e.cancel_requested=0
+        AND NOT EXISTS(SELECT 1 FROM branch_commands c WHERE c.execution_id=r.execution_id
+          AND c.command_key='resource-operation:'||r.creation_key||':chat'
+          AND json_extract(c.result_json,'$.retryAt')>?)
+        AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, now, now, this.provisionCursor);
     if(rows.length)this.provisionCursor=rows[0]!.position;
     return rows.filter(r=>!branchAdmissionHoldsExecution(this.sqlite, r.execution_id)).filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceRelease(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
       const execution = this.execution(r.execution_id)!;
@@ -2192,7 +2199,7 @@ export class BranchStore {
     return this.unitTransaction(()=>{
       if(this.resourceRelease(stepExecutionId,creationKey)!=='ready')return;
       const previous=this.resourceOperation(stepExecutionId,phase);
-      if(previous&&previous.state!=='rolled_back')return;
+      if(previous&&(previous.state!=='rolled_back'||previous.retryAt>new Date().toISOString()))return;
       const r=this.row('SELECT * FROM branch_resources WHERE step_execution_id=?',stepExecutionId)!,token=randomUUID();
       this.writeResourceOperation(r,phase,{schema:'branch-resource-operation.v1',phase,token,state:'running',...(phase==='chat'?{releaseRequired:true,generation:r.generation}:{})});return token;
     }).immediate();
@@ -2247,6 +2254,40 @@ export class BranchStore {
         try{this.reserveResourceCapture(stepExecutionId);}catch(error){this.resourceError(stepExecutionId,error instanceof Error?error.message:'Resource capture intent unavailable');}
       }
     })();
+  }
+  /** Settle a host-observed model preflight refusal, including the old ambiguous receipt. */
+  settleResourceChatModelRejection(
+    stepExecutionId: string, token: string, source: 'preflight' | 'legacy',
+    creationAbsent: (creationKey: string) => boolean,
+  ): boolean {
+    return this.unitTransaction(() => {
+      const resource = this.row('SELECT * FROM branch_resources WHERE step_execution_id=?', stepExecutionId);
+      const operation = this.resourceOperation(stepExecutionId, 'chat');
+      if (!resource || resource.state !== 'reserved' || resource.chat_id || resource.root_agent_id ||
+          !operation || operation.token !== token || operation.generation !== resource.generation ||
+          operation.releaseRequired !== true || !this.resourceOperationAuditMatches(resource, 'chat', operation)) return false;
+      if (source === 'legacy' ? operation.state !== 'unknown' ||
+        operation.error !== CHAT_CREATION_MODEL_UNAVAILABLE || resource.error !== operation.error :
+        operation.state !== 'running' || resource.error !== null) return false;
+
+      const release = this.row('SELECT input_hash,result_json FROM branch_commands WHERE execution_id=? AND command_key=?',
+        resource.execution_id, `resource-release:${resource.creation_key}:${token}`);
+      if (release?.input_hash !== payloadHash({creationKey:resource.creation_key,token}) ||
+          release?.result_json !== stableJson({phase:'chat',token,generation:resource.generation}) ||
+          this.resourceOperation(stepExecutionId, 'import') ||
+          this.row('SELECT 1 FROM branch_resource_members WHERE step_execution_id=?', stepExecutionId) ||
+          this.row('SELECT 1 FROM branch_ephemeral_contexts WHERE step_execution_id=?', stepExecutionId) ||
+          !creationAbsent(resource.creation_key)) return false;
+
+      // Keep the original dispatch and outcome in the append-only checkpoints.
+      const { error: _error, ...receipt } = operation;
+      this.writeResourceOperation(resource, 'chat', {
+        ...receipt, state: 'rolled_back', modelRejection: CHAT_CREATION_MODEL_UNAVAILABLE,
+        retryAt: new Date(Date.now() + 30_000).toISOString(),
+      });
+      this.run('UPDATE branch_resources SET error=NULL WHERE step_execution_id=?', stepExecutionId);
+      return true;
+    }).immediate();
   }
   finishResourceOperation(stepExecutionId:string,phase:'chat'|'import',token:string,error?:unknown):void {
     this.unitTransaction(()=>{

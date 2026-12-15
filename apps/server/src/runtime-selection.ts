@@ -1,3 +1,4 @@
+import { CHAT_CREATION_MODEL_UNAVAILABLE } from "@ponderosa/agents";
 import {localMemoryTools} from "./local-memory-catalog.js";
 import { createHash } from "node:crypto";
 import {
@@ -230,6 +231,14 @@ function runtimeSpeedSelectionError(
   }
 }
 
+export class ChatCreationModelUnavailableError extends Error {
+  readonly statusCode = 400;
+
+  constructor() {
+    super(CHAT_CREATION_MODEL_UNAVAILABLE);
+  }
+}
+
 /** Creation validates explicit effort against the inherited concrete model,
  * before any working-folder or canonical state is created. */
 export function chatCreationRuntimeSelection(
@@ -246,7 +255,7 @@ export function chatCreationRuntimeSelection(
   const model = models.find(option => option.id && option.id === selected.model);
   const speed = requested.speed?.trim() || model?.defaultServiceTier || "standard";
   if (modelError) return { speed, error: modelError };
-  if (!model || model.availability === "unavailable") return { speed, error: "an advertised model is required for Chat creation" };
+  if (!model || model.availability === "unavailable") return { speed, error: CHAT_CREATION_MODEL_UNAVAILABLE };
   const selectionError = runtimeSelectionError(adapter, selected.model, requested.effort, additionalModels);
   if (selectionError) return { speed, error: selectionError };
   const efforts = model.efforts ?? (adapter.modelSpecificEfforts ? [] : projectProviderEffortOptions(adapter.listEfforts(selected.model)));
