@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import ScreenCaptureKit
 import Security
 
@@ -49,6 +50,11 @@ func matchingBounds(_ first: CGRect, _ second: CGRect) -> Bool {
 func backgroundWindow<Window>(tracked: Window?, listed: [Window], same: (Window, Window) -> Bool) -> Window? {
     if let tracked { return listed.first { same($0, tracked) } }
     return listed.count == 1 ? listed.first : nil
+}
+
+func foregroundInputRefusal(idle: TimeInterval, frameAge: TimeInterval, held: Bool) -> Refused? {
+    guard idle.isFinite, idle >= 0.65, !held else { return .humanActive }
+    return idle < frameAge ? .staleFrame : nil
 }
 
 func point(_ frame: CGRect, x: Int?, y: Int?, width: Int, height: Int) throws -> CGPoint {
@@ -168,6 +174,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
     private var width = 0
     private var height = 0
     private var observedBounds: CGRect?
+    private var observationStarted: TimeInterval = 0
     private var revision = 0
     private var closing = false
 
@@ -278,6 +285,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
 
     private func frame() async throws -> Data {
         observedBounds = nil
+        let started = ProcessInfo.processInfo.systemUptime
         guard let (window, match, before) = try await selectedWindow() else { throw Refused.targetUnavailable }
         let config = SCStreamConfiguration()
         config.width = width
@@ -292,6 +300,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
               png.count <= 4 * 1024 * 1024 else { throw Refused.imageFailed }
         self.window = window
         observedBounds = before
+        observationStarted = started
         return png
     }
 
@@ -325,13 +334,23 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
         guard let input = request.input, request.revision == revision,
               let observed = observedBounds, bounds(window) == observed else { throw Refused.staleFrame }
         observedBounds = nil
-        let assertBackground = {
+        let assertInputTarget = {
             try self.assertTarget()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != self.target?.processIdentifier
-            else { throw Refused.humanActive }
             guard let current = self.currentWindow(), CFEqual(current, window) else { throw Refused.staleFrame }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == self.target?.processIdentifier {
+                guard !IsSecureEventInputEnabled() else { throw Refused.secureInput }
+                let state = CGEventSourceStateID.hidSystemState
+                let held = [CGMouseButton.left, .right, .center].contains {
+                    CGEventSource.buttonState(state, button: $0)
+                } || !CGEventSource.flagsState(state).intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
+                // Quartz defines the all-events sentinel as UInt32.max.
+                guard let anyInput = CGEventType(rawValue: UInt32.max) else { throw Refused.humanActive }
+                let idle = CGEventSource.secondsSinceLastEventType(state, eventType: anyInput)
+                let age = ProcessInfo.processInfo.systemUptime - self.observationStarted
+                if let refusal = foregroundInputRefusal(idle: idle, frameAge: age, held: held) { throw refusal }
+            }
         }
-        try assertBackground()
+        try assertInputTarget()
         switch input.kind {
         case "click":
             let location = try point(observed, x: input.x, y: input.y, width: width, height: height)
@@ -342,7 +361,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                     (names as? [String])?.contains(kAXPressAction) == true
             }
             guard let control else { throw Refused.unsupportedAction }
-            try assertBackground()
+            try assertInputTarget()
             guard bounds(window) == observed else { throw Refused.staleFrame }
             try perform(control, action: kAXPressAction)
         case "type":
@@ -367,7 +386,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 editableTarget = candidates.count == 1 ? candidates.first : nil
             }
             guard let editableTarget else { throw Refused.unsupportedAction }
-            try assertBackground()
+            try assertInputTarget()
             guard bounds(window) == observed else { throw Refused.staleFrame }
             guard AXUIElementSetAttributeValue(editableTarget, kAXSelectedTextAttribute as CFString, text as CFString) == .success
             else { throw Refused.actionUncertain }
@@ -386,7 +405,7 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
                 guard matches.count == 1, let next = matches.first else { throw Refused.unsupportedAction }
                 element = next
             }
-            try assertBackground()
+            try assertInputTarget()
             try perform(element, action: kAXPressAction)
         default:
             throw Refused.unsupportedAction
@@ -447,6 +466,11 @@ struct DesktopHelper {
             precondition(backgroundWindow(tracked: nil, listed: [1, 2], same: ==) == nil)
             precondition(backgroundWindow(tracked: 2, listed: [1, 2], same: ==) == 2)
             precondition(backgroundWindow(tracked: 2, listed: [1], same: ==) == nil)
+            precondition(CGEventType(rawValue: UInt32.max) != nil)
+            precondition(foregroundInputRefusal(idle: 0.1, frameAge: 0.05, held: false) == .humanActive)
+            precondition(foregroundInputRefusal(idle: 3, frameAge: 1, held: true) == .humanActive)
+            precondition(foregroundInputRefusal(idle: 2, frameAge: 3, held: false) == .staleFrame)
+            precondition(foregroundInputRefusal(idle: 3, frameAge: 2, held: false) == nil)
             do {
                 _ = try point(frame, x: 100, y: 0, width: 100, height: 50)
                 preconditionFailure("out-of-window click was accepted")

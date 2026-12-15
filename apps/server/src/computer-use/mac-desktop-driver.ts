@@ -100,7 +100,7 @@ function nativeError(code: unknown): ComputerUseError {
     case "displayChanged":
       return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
-      return new ComputerUseInputRefusal(409, "operator_active", "The target app is currently in front. Use another app, then inspect the target again.");
+      return new ComputerUseInputRefusal(409, "operator_active", "Recent local input takes priority. Wait briefly and inspect again. The target app can stay in front.");
     case "staleFrame":
     case "geometryChanged":
       return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Desktop frame before acting.");
