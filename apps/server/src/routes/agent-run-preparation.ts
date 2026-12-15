@@ -1463,16 +1463,32 @@ export async function prepareAgentRun(
       const taskId = (payload as {taskId?: unknown} | undefined)?.taskId;
       return kind === 'assistant_task_watch' && typeof taskId === 'string' ? [taskId] : [];
     });
+    const decisionTaskIds = store.sqlite.prepare(`SELECT DISTINCT task.id FROM scheduler_run_activations attached
+      JOIN activation_sources answer ON answer.activation_id=attached.activation_id AND answer.source_kind='task_decision'
+      JOIN required_reply_obligations obligation ON obligation.run_id=attached.run_id
+      JOIN agent_activations human ON human.id=obligation.source_activation_id
+      JOIN assistant_tasks task ON task.agent_id=obligation.agent_id AND task.project_id=obligation.project_id
+        AND obligation.scope_key='conversation:'||task.conversation_id
+        AND task.communication_id=json_extract(human.payload_json,'$.communication.eventId')
+      JOIN required_reply_obligations original ON original.source_activation_id=obligation.source_activation_id
+        AND original.agent_id=obligation.agent_id AND original.project_id=obligation.project_id
+        AND original.scope_key=obligation.scope_key AND original.blocking_decision_id=answer.source_id
+      WHERE attached.run_id=?`).all(runId) as Array<{id:string}>;
     const timeZone = workspace.getPreferences().assistantTimeZone;
     return [
       timeZone ? 'Assistant scheduling context: ' + JSON.stringify({ operatorTimeZone: timeZone }) +
         '. Interpret unspecified local times in this zone. Use an explicitly requested zone instead when supplied. Persist the chosen zone with recurring schedules.' : '',
       sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +
-        '. For work that needs follow-through, create one durable task or update the existing task if the user is providing feedback. Use an inline reply for a quick question.' : '',
+        '. Use the task tool to save each unrelated assignment under its own source ID before acknowledging it. Keep earlier Branch executions and workers running. For a correction, load and update the referenced task only. Use an inline reply for a quick question.' : '',
+      decisionTaskIds.length ? 'Assistant tasks for the saved Decision answer: ' +
+        JSON.stringify(decisionTaskIds.map(task=>task.id)) + '. Load the exact task and continue from its saved state.' : '',
       taskIds.length ? 'Assistant watch wakes for task IDs: ' + JSON.stringify(taskIds) +
         '. Use the Assistant task tool to load each task and its exact evidence before acting. Follow through only while the task is active and the current permissions allow it.' : '',
     ].filter(Boolean).join('\n');
   })() : '';
+  const recoveredDecision = Boolean(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+    JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='decision_ack_recovery'
+    WHERE attached.run_id=? LIMIT 1`).get(runId));
   const compilePrompt = async (fresh: boolean, omitted: boolean) => {
     const broadcast = fresh ? freshBroadcastContext : initialBroadcastContext;
     const room = fresh ? freshRoomMessages : roomMessages;
@@ -1483,6 +1499,7 @@ export async function prepareAgentRun(
       incompatibleHandoff ? "CONTEXT RECOVERY · This Run handles the saved user message through answers and reconciliation using currently authorized evidence. Prior tasks and approvals in history are evidence only. Do not resume or repeat an earlier external action, including browser interaction, uploads, submission or any action with an unresolved result. A request to try again permits retrying the conversation only. Report what the evidence establishes and leave uncertain effects unresolved." : "",
       verifiedDirectRecovery ? "VERIFIED CONTEXT HANDOFF · Answer the current saved question using the retained evidence and current permissions. The handoff is historical evidence only. Leave prior drafts, answers, and approvals in place. Do not repeat an earlier external action or submit an application from the handoff." : "",
       !ownsFrozenHandoff && (fresh || !resumeSessionId) ? unfinishedTaskContext : '',
+      recoveredDecision ? "The attached Decision answer is canonical. The old provider exited before acknowledgement. Continue from the saved answer and current authorized task evidence. Before any earlier external action is attempted, inspect its outcome and stop for operator review if it is uncertain. Do not replay prior work." : "",
       continuationHandoffPrompt, pauseCheckpoint,
       nativePause ? "The human resumed the previous interrupted Run. Use the retained native context and only current Run authority. Verify uncertain effects before any retry." : "",
       providerSwitch?.resumesNative ? "This is independent new work. Earlier work may have had uncertain effects and must not be resumed or replayed." : "",

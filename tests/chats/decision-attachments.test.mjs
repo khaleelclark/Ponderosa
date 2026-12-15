@@ -299,3 +299,65 @@ test('an answered question reaches one follow-up after the original provider roo
   assert.deepEqual(f.ok(await f.api('POST',url,answer)),receipt);
   assert.equal(f.turns.slice(before).filter(turn=>turn.input.prompt.includes(answer.text)).length,1);
 },{diagnosticProvider:true}));
+
+for (const mode of ['text','approval']) test(
+  mode==='text' ? 'provider exit during Decision acknowledgement preserves one effective answer'
+    : 'provider exit during Decision acknowledgement holds an uncertain approval',
+  fixtureTestOptions, t => {
+  let original, store, exitedDuringSubmission = false;
+  return withFixture(t, async f => {
+    const assistant = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    const agentId = assistant.agentId, prefix='/api/branches/engine';
+    let taskId;
+    f.plans.set(agentId,[{hold:true,onStart: async (session,input)=>{
+      const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const {task}=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'create',assignment:{
+        communicationEventId,outcome:'Retain the controlled answer',acceptanceCriteria:['Deliver the saved answer once'],
+      }}));
+      taskId=task.id;
+    }}]);
+    f.ok(await f.api('POST',prefix+'/agents/'+agentId+'/messages',{text:'Retain the controlled answer',idempotencyKey:'fixture-answer-recovery'}));
+    await until(()=>taskId,'owned Assistant task created');
+    original=f.sessions.get(agentId);
+    const previous = (await f.detail(agentId,prefix)).runs.map(run=>run.id);
+    const decision = f.ok(await f.tool(original, 'ponderosa_decision', {
+      mode, question:'What should the test retain?', blocking:true, idempotencyKey:randomUUID(),
+    }));
+    const url = prefix + '/decisions/' + decision.id + '/respond';
+    const answer = mode==='text' ? {text:'Retain this unique answer across acknowledgement loss'} : {optionId:'approve'};
+    const before = f.turns.length;
+    const saved = f.ok(await f.api('POST', url, answer));
+    await until(() => exitedDuringSubmission, 'provider exit with Decision input awaiting acknowledgement');
+    await f.reopen();
+    assert.deepEqual(f.ok(await f.api('POST', url, answer)), saved);
+    if(mode==='approval'){
+      const exact=store.sqlite.prepare('SELECT state FROM agent_activations WHERE dedupe_key=?')
+        .get(`message:decision:${decision.id}:response`);
+      assert.equal(exact.state,'outcome_unknown');
+      assert.equal(f.turns.length,before);
+      return;
+    }
+    await until(() => f.turns.slice(before).some(turn =>
+      turn.agentId === agentId && turn.input.prompt.includes(answer.text)), 'one replacement provider turn with the saved answer');
+    await f.settled(agentId,previous,prefix);
+    const continuation=f.turns.slice(before).find(turn=>turn.input.prompt.includes(answer.text));
+    assert.notEqual(continuation.sessionId,original.engineAgentId);
+    assert.match(continuation.input.prompt,/Do not replay prior work/);
+    assert(continuation.input.prompt.includes('Assistant tasks for the saved Decision answer: '+JSON.stringify([taskId])));
+    assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM agent_activations WHERE dedupe_key=?`)
+      .get(`message:decision:${decision.id}:response`).n,1);
+    await f.reopen();
+    assert.deepEqual(f.ok(await f.api('POST', url, answer)), saved);
+    assert.equal(f.turns.slice(before).filter(turn => turn.input.prompt.includes(answer.text)).length, 1);
+    assert.equal(f.steers.filter(steer => steer.input.prompt.includes(answer.text)).length, 1);
+  }, {
+    storeFactory: dataDir => (store = new AgentStore(dataDir)),
+    steeringResponse: async ({input}) => {
+      const state = store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(input.clientMessageId);
+      assert.equal(state?.state, 'submitted');
+      await original.exitWithDetail({reason:'fixture interruption after submission and before acknowledgement'});
+      exitedDuringSubmission = true;
+      throw Error('Provider exited before acknowledging Decision input');
+    },
+  });
+});

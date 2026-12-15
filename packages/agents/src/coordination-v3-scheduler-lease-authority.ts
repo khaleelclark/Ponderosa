@@ -449,10 +449,13 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const isReviewedSteering = (activation: ActivationRow) => Boolean(this.sqlite.prepare(
         "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'"
       ).get(activation.id));
+      const isRecoveredDecision = (activation: ActivationRow) => Boolean(this.sqlite.prepare(
+        "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='decision_ack_recovery'"
+      ).get(activation.id));
       const candidateIsReviewedSteering = isReviewedSteering(queuedActivations[0]!);
       const historicalSources=new Set(interruptedProviderSwitchSourceIds(this.sqlite,candidate.agentId,candidate.projectId,candidate.scopeKey));
       if(wakesInterruptedProviderWork(this.sqlite,candidate.activationId,historicalSources)) return undefined;
-      const activations = guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
+      const activations = guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || isRecoveredDecision(queuedActivations[0]!) || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
         ? [queuedActivations[0]!]
         : queuedActivations
           .filter((activation) =>
@@ -461,7 +464,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
             !hasIndependentDispatch(activation) &&
             !awaitsSettingsPreflight(activation) &&
             !isContextRolloverCandidate(activation) &&
-            !isReviewedSteering(activation) &&
+            !isReviewedSteering(activation) && !isRecoveredDecision(activation) &&
             !wakesInterruptedProviderWork(this.sqlite,activation.id,historicalSources) &&
             !hasVerifiedTransition(activation) &&
             startsFreshTask(activation) === candidateStartsFreshTask)

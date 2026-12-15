@@ -368,6 +368,11 @@ export async function requestSettingsTransition(input: {
  if(!pending||pending.agentId!==candidate.agentId||!['pending','retry_pending'].includes(pending.state))return true;
  const ordinaryAdmission=pending.kind==='human_message'||pending.kind==='coordination_request';
  const candidateAgent=store.getAgent(pending.agentId);
+ // This exact informational answer was recovered from a drained process.
+ // Dispatch forces a fresh session; the uncertain old session is never resumed.
+ if(candidateAgent && candidate.scopeKey===`conversation:${candidateAgent.conversationId}` &&
+    !coordinationV3.activeContextRollover(pending.agentId) && !coordinationV3.contextRecovery.active(pending.agentId) &&
+    store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='decision_ack_recovery'").get(pending.id)) return true;
  const interrupted=candidateAgent && interruptedProviderSwitch(input,candidateAgent,candidate.scopeKey);
  const selectedAdapter=candidateAgent && engines.get(candidateAgent.activeEngine)?.adapter;
  const nativeAdapter=selectedAdapter && [CodexAdapter.prototype,ClaudeAdapter.prototype].includes(Object.getPrototypeOf(selectedAdapter)) &&

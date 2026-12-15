@@ -1195,6 +1195,7 @@ export class CoordinationV3Store {
 
   private repairRunAdmissionDecisions(now: string): void {
     this.sqlite.transaction(() => {
+      this.requiredReplyAuthority.recoverInterruptedDecisionAnswers(now);
       for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
         const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
           .all(runId) as Array<{ id: string }>;

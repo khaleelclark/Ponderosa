@@ -395,6 +395,9 @@ export function createCoordinationScheduler(
       ? dispatch.sourceConversationId
       : typeof dispatch?.conversationId === "string" ? dispatch.conversationId : leaseConversationId;
     const sourceChannel = dispatch?.sourceChannel === "main" ? "main" : undefined;
+    const recoveredDecision = Boolean(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='decision_ack_recovery'
+      WHERE attached.run_id=? LIMIT 1`).get(lease.runId));
     const response = await app.inject({
       method: "POST",
       url: `/api/agents/${encodeURIComponent(lease.agentId)}/messages`,
@@ -421,7 +424,7 @@ export function createCoordinationScheduler(
         v3InjectionId: lease.injectionId,
         // A human-reviewed continuation starts from canonical history, not
         // the prior provider's opaque session or unconfirmed steering input.
-        v3FreshProviderSession: coordinationV3.isReviewedSteeringRun(lease.runId)
+        v3FreshProviderSession: recoveredDecision || coordinationV3.isReviewedSteeringRun(lease.runId)
           || coordinationV3.runChangesScope(lease.runId, lease.agentId),
         v3ActivationPrompt: prompt,
         ...(communication?.eventId ? { v3CommunicationEventId: communication.eventId } : {}),
