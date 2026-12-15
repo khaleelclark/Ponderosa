@@ -1699,6 +1699,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   const assistantMayReadBranch = (owner: {agentId:string},branchId: string) => Boolean(branches.getBranch(branchId)) &&
     assistantWorkspaceRead(owner.agentId) &&
     !assistantCheckPolicies.resolveForBranch(branchId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
+  store.setAssistantWorkerManagement(ownerId => outputApps.status().app?.agentId === ownerId &&
+    !assistantCheckPolicies.resolveForAgent(ownerId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate));
   assistantTasks = new AssistantTaskStore(store,coordinationV3,workspace,{
     isAssistant: owner => {
       const speaker = outputApps.status().app;
@@ -1717,6 +1719,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
+  let dispatchAssistantAssignment: (() => boolean) | undefined;
   let nextAssistantReconciliation = 0;
   reconcileAssistantTasks = (event,includeDue=false) => {
     const now = Date.now();
@@ -1729,6 +1732,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     const target = event?.type === "branch_checkpoint" ? {kind:"execution" as const,id:event.executionId}
       : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
     try {
+      if (!event) dispatchAssistantAssignment?.();
       if (assistantTasks?.reconcile({target,includeDue})) coordinationV3Scheduler.notify();
     } catch (error) {
       app.log.warn(freshFailureDiagnostic(error,"Assistant task watches could not be reconciled"));
@@ -1737,11 +1741,13 @@ app.server.on("upgrade", linkPreviewUpgrade);
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
   registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id)});
-  registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
+  dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
+    availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
+    engineAvailable:id=>engines.has(id)&&providerEnabled(id),
     reconcile:reconcileRuntimeCommunicationProjections,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     notify:()=>coordinationV3Scheduler.notify()});
-  registerAgentBranchesActions(app,{store,branches,coordinationV3,outputApps,sources:branchSources,
+  registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
   registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,

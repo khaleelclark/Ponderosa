@@ -32,6 +32,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
     ],
   };
   const actions = [];
+  const submissions = [];
   let reads = 0;
   await page.route('**/api/branches/assistant/tasks**', route => {
     const request = route.request();
@@ -40,6 +41,10 @@ test('Assistant displays canonical task details and submits explicit follow-thro
       reads++;
       if (reads === 1) return route.fulfill({status: 503, json: {error: 'Task service recovering'}});
       return route.fulfill({json: {tasks: [task]}});
+    }
+    if (request.method() === 'POST') {
+      submissions.push([new URL(request.url()).pathname, request.postDataJSON()]);
+      return route.fulfill({status:202,json:{task:{...task,dispatch:'queued'},otherWorkActive:true}});
     }
     assert.equal(request.method(), 'PATCH');
     assert.equal(new URL(request.url()).pathname, '/api/branches/assistant/tasks/task%2Fid');
@@ -67,6 +72,18 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   const evidence = card.getByRole('link', {name: 'Sample execution'});
   assert.equal(new URL(await evidence.getAttribute('href')).searchParams.get('execution'), 'sample');
   assert.equal(await card.getByRole('link', {name: 'Unsafe evidence'}).count(), 0);
+
+  await dialog.getByRole('textbox',{name:'New assignment'}).fill('Research flights');
+  await dialog.getByRole('button',{name:'Add assignment'}).click();
+  await dialog.getByRole('status').filter({hasText:'Other work is still running.'}).waitFor();
+  assert.equal(submissions[0][0],'/api/branches/assistant/tasks');
+  assert.equal(submissions[0][1].text,'Research flights');
+  await card.getByRole('button',{name:'Add correction'}).click();
+  await dialog.getByRole('textbox',{name:'Task correction'}).fill('Make the workflow faster');
+  await dialog.getByRole('button',{name:'Save correction'}).click();
+  await dialog.getByRole('status').filter({hasText:'Correction saved to this task.'}).waitFor();
+  assert.equal(submissions[1][0],'/api/branches/assistant/tasks/task%2Fid/feedback');
+  assert.equal(submissions[1][1].text,'Make the workflow faster');
 
   await card.getByRole('button', {name: 'Pause'}).click();
   await dialog.getByRole('alert').filter({hasText: 'The task just changed'}).waitFor();

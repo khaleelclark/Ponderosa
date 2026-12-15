@@ -1,3 +1,4 @@
+import type { CommunicationEvent } from "@ponderosa/core";
 import { randomUUID } from "node:crypto";
 import {
   BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES,
@@ -85,9 +86,14 @@ export class AssistantTaskStore {
   }
   private requireHumanSource(owner: AssistantTaskOwner, eventId: string): void {
     if (!id(eventId)) throw Error("Exact original human communication required");
-    const source = this.store.getCommunicationEvent(owner.projectId, eventId);
+    const queued = eventId.startsWith("assistant-assignment:") ? this.coordination.runtimeCommunication(eventId) : undefined;
+    const assignment = queued?.projectId === owner.projectId
+      ? queued.payload as { assistantAssignment?: string; communication?: CommunicationEvent } | undefined : undefined;
+    const source = assignment?.assistantAssignment === owner.agentId
+      ? assignment.communication : this.store.getCommunicationEvent(owner.projectId, eventId);
     if (!source || source.sender.kind !== "user" || source.conversationId !== owner.conversationId ||
-        !this.coordination.communicationRecipientAgentIds(owner.projectId, eventId).includes(owner.agentId)) {
+        (assignment?.assistantAssignment !== owner.agentId &&
+         !this.coordination.communicationRecipientAgentIds(owner.projectId, eventId).includes(owner.agentId))) {
       throw Error("Exact Assistant human communication unavailable");
     }
   }
@@ -121,6 +127,16 @@ export class AssistantTaskStore {
     return (this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND project_id=?
       ORDER BY updated_at DESC,id LIMIT 100`).all(owner.agentId, owner.conversationId, owner.projectId) as TaskRow[]).map(row=>this.project(row));
   }
+  nextParallelAssignment(owner: AssistantTaskOwner): AssistantTask | undefined {
+    this.requireOwner(owner);
+    const row = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
+      WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
+      AND communication_id LIKE 'assistant-assignment:%'
+      AND NOT EXISTS (SELECT 1 FROM coordination_requests WHERE id='assistant-assignment:' || assistant_tasks.id)
+      ORDER BY created_at,id LIMIT 1`).get(owner.agentId, owner.conversationId, owner.projectId) as TaskRow | undefined;
+    return row && this.project(row);
+  }
+
   create(owner: AssistantTaskOwner, input: AssistantTaskCreate, now = new Date().toISOString()): AssistantTask {
     return this.db.transaction(() => {
       this.requireOwner(owner);
@@ -200,6 +216,20 @@ export class AssistantTaskStore {
       if (!active(row.state) && active(state)) this.reconcileTask(this.row(owner,taskId)!, now, true);
       return this.project(this.row(owner,taskId)!);
     }).immediate();
+  }
+
+  wakeForFeedback(owner: AssistantTaskOwner, taskId: string, now = new Date().toISOString()): void {
+    this.requireOwner(owner);
+    const task = this.row(owner, taskId);
+    if (!task || !active(task.state)) throw Error("Assistant task is not actionable");
+    const prior = task.activationId && this.db.prepare("SELECT state FROM agent_activations WHERE id=?")
+      .get(task.activationId) as { state: string } | undefined;
+    if (prior && ["pending","retry_pending"].includes(prior.state)) return;
+    const wake = this.coordination.enqueueAssistantTaskWake({
+      ...task, taskId, taskRevision:task.revision, sequence:task.sequence+1, now,
+    });
+    this.db.prepare("UPDATE assistant_tasks SET wake_activation_id=?,wake_sequence=wake_sequence+1 WHERE id=?")
+      .run(wake, taskId);
   }
 
   watch(owner: AssistantTaskOwner, taskId: string, requested: AssistantTaskWatchInput, now = new Date().toISOString()): AssistantTaskWatch {

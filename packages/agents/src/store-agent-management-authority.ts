@@ -28,6 +28,17 @@ import { agentHandleReservations, agents } from "./schema.js";
 import { agentJsonPath, agentOrganizationEventsPath } from "./paths.js";
 
 export class AgentManagementAuthority {
+  private assistantWorkerManagement?: (ownerId: string) => boolean;
+
+  setAssistantWorkerManagement(resolve: (ownerId: string) => boolean): void {
+    this.assistantWorkerManagement = resolve;
+  }
+
+  canAutomaticallyReorganize(owner: AgentDto): boolean {
+    return owner.managementPermissions.allowAutomaticDescendantReorganization ||
+      this.assistantWorkerManagement?.(owner.id) === true;
+  }
+
   constructor(
     private readonly dataDir: string,
     private readonly db: Db,
@@ -282,7 +293,7 @@ export class AgentManagementAuthority {
     }
     const permissionEnabled = authorization.permission === "deletion"
       ? owner.managementPermissions.allowAutomaticDescendantDeletion
-      : owner.managementPermissions.allowAutomaticDescendantReorganization;
+      : this.canAutomaticallyReorganize(owner);
     if (!authorization.approvalDecisionId) {
       if (!permissionEnabled) throw new Error(`automatic descendant ${authorization.permission} permission was revoked`);
       return;

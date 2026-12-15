@@ -282,6 +282,7 @@ export class AgentDeletionAuthority {
         for (const agent of current.affectedAgents) beforeProjectionDelete?.(agent.id);
         for (const agent of current.affectedAgents) {
           this.client.prepare("DELETE FROM assistant_tasks WHERE agent_id=?").run(agent.id);
+          this.client.prepare("DELETE FROM assistant_worker_retirements WHERE agent_id=?").run(agent.id);
           tx.delete(agentConversationMemberships).where(eq(agentConversationMemberships.agentId, agent.id)).run();
           tx.update(agents).set({
             conversationId: null,

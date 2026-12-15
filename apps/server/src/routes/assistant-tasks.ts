@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
-import { CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, type AssistantTask, type AssistantTaskCreate,
+import { CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, TERMINAL_REQUEST_STATES, type AssistantTask, type AssistantTaskCreate,
   type AssistantTaskListDto, type AssistantTaskOwner, type AssistantTaskPatch, type AssistantTaskState, type AssistantTaskSummary,
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CommunicationEvent } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
@@ -19,6 +20,8 @@ interface Context {
   activeRuns: ReadonlyMap<string, ActiveRun>;
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   notify(): void;
+  availableCapacity(): boolean;
+  engineAvailable(id: string): boolean;
   reconcile(filter: {projectId: string; communicationEventId: string}): Promise<unknown>;
 }
 
@@ -26,7 +29,7 @@ const path = '/api/branches/assistant/tasks';
 const failure = (message: string, statusCode: number) => Object.assign(new Error(message), {statusCode});
 const encode = encodeURIComponent;
 
-export function registerAssistantTaskRoutes(app: FastifyInstance, context: Context): void {
+export function registerAssistantTaskRoutes(app: FastifyInstance, context: Context): () => boolean {
   const {store, tasks, coordination} = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
   const host = createAssistantHostAccess(store);
@@ -40,6 +43,60 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const current = context.outputApps.status().app;
     if (!current) throw failure('The Assistant is unavailable.', 404);
     return {projectId: current.projectId, conversationId: current.chatId, agentId: current.agentId};
+  }
+
+  const parallelRequestId = (id: string) => 'assistant-assignment:' + id;
+  const assignmentCapabilities = [CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate];
+
+  function taskFeedback(task: AssistantTask) {
+    return task.feedbackEventIds.flatMap(id => {
+      const source = store.getCommunicationEvent(task.projectId,id) ??
+        (coordination.runtimeCommunication(id)?.payload as {communication?:CommunicationEvent} | undefined)?.communication;
+      return source?.sender.kind === 'user' && source.conversationId === task.conversationId ? [{id,text:source.text}] : [];
+    });
+  }
+
+  function dispatch(): boolean {
+    if (!context.availableCapacity() || !context.outputApps.status().app) return false;
+    const current = owner();
+    const root = store.getAgent(current.agentId);
+    if (!root || !context.engineAvailable(root.activeEngine)) return false;
+    const restricted = policies.resolveForAgent(root.id).restrictedCapabilityIds;
+    if (assignmentCapabilities.some(id => restricted.includes(id))) return false;
+    const task = tasks.nextParallelAssignment(current);
+    if (!task) return false;
+    const requestId = parallelRequestId(task.id);
+    const corrections = taskFeedback(task);
+    const assignmentText = task.outcome + (corrections.length
+      ? '\n\nOperator corrections saved before dispatch:\n' + corrections.map(item=>'- '+item.text).join('\n') : '');
+    // A crash before the Request commits can leave an idle worker. Reuse the
+    // exact creation receipt on the next dispatch, without starting it twice.
+    const worker = store.createAgent(current.projectId, {
+      title: 'Assignment ' + task.id.slice(0, 8), conversationId: current.conversationId,
+      engine: root.activeEngine, model: root.model, effort: root.effort,
+      managerAgentId: root.id, idempotencyKey: requestId,
+    });
+    if (worker.managerAgentId !== root.id || worker.conversationId !== current.conversationId) {
+      throw failure('The assigned worker is no longer owned by this Assistant.', 409);
+    }
+    store.sqlite.transaction(() => {
+      const prior = policies.get('agent', worker.id);
+      const limits = [...new Set([...(prior?.restrictedCapabilityIds ?? []), ...restricted])];
+      if (limits.length !== (prior?.restrictedCapabilityIds.length ?? 0)) {
+        policies.put({scopeKind:'agent', scopeId:worker.id, expectedRevision:prior?.revision ?? 0,
+          restrictedCapabilityIds:limits, actor:'system', reason:'Preserve the Assistant assignment restrictions'});
+      }
+      coordination.coordinate({projectId:current.projectId, conversationId:current.conversationId,
+        requesterAgentId:root.id, actorScope:'user:local-operator', idempotencyKey:requestId,
+        requests:[{requestId, recipientAgentId:worker.id, lifetime:{kind:'indefinite'}, payload:{
+          text: 'Complete this separate user assignment, then return the result and evidence on this exact Request. Follow the active permissions.\n\n' + assignmentText,
+          assistantTaskId:task.id,
+        }}],
+      });
+      tasks.watch(current, task.id, {target:{kind:'request', id:requestId}, event:'terminal', commitment:'follow_through'});
+    }).immediate();
+    context.notify();
+    return true;
   }
 
   function workLink(agentId: string, focus: string): string | undefined {
@@ -88,7 +145,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       links.set(path + '/' + encode(id) + '/host/' + encode(action.key),
         (action.operation === 'ssh' ? 'SSH' : 'File creation') + ' · ' + action.target + ' · ' + action.state.replaceAll('_', ' '));
     }
-    return {id, revision, state, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
+    const parallel = task.communicationEventId.startsWith('assistant-assignment:');
+    const delivery = parallel ? coordination.requestDelivery(parallelRequestId(id))?.deliveryState : undefined;
+    const dispatch = state === 'open' && parallel &&
+      (!delivery || ['queued_for_next_run', 'queued_behind_active_run', 'attached_to_run', 'delivered_to_run'].includes(delivery))
+      ? delivery === 'attached_to_run' || delivery === 'delivered_to_run' ? 'working' as const : 'queued' as const
+      : undefined;
+    return {id, revision, state, dispatch, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
       evidenceLinks: [...links].map(([href, label]) => ({href, label}))};
   }
 
@@ -102,6 +165,50 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       tasks: tasks.list(current).map(summary),
       environment: {host: hostname(), workingDirectory: store.getAgent(current.agentId)?.workingCopy.rootPath},
     } satisfies AssistantTaskListDto;
+  });
+
+  app.post(path, {bodyLimit:8192}, async (request, reply) => {
+    const current = owner();
+    if (request.headers['x-ponderosa-assistant'] !== current.agentId) {
+      throw failure('The Assistant changed. Reload the conversation.', 409);
+    }
+    const denied = policies.resolveForAgent(current.agentId).restrictedCapabilityIds;
+    if (assignmentCapabilities.some(id => denied.includes(id))) throw failure('Assistant assignment access is restricted.', 403);
+    const body = validatedObject(request.body, 'Assignment');
+    exactObjectFields(body, ['text', 'idempotencyKey'], 'Assignment');
+    const {text, idempotencyKey} = body;
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 4096 ||
+        typeof idempotencyKey !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(idempotencyKey)) {
+      throw failure('An assignment and a stable submission key are required.', 400);
+    }
+    const eventId = 'assistant-assignment:' + createHash('sha256').update(JSON.stringify([current.agentId, current.conversationId, idempotencyKey])).digest('hex');
+    const communication: CommunicationEvent = {
+      eventId, schemaVersion:2, projectId:current.projectId, conversationId:current.conversationId,
+      sender:{kind:'user', userId:'local-operator'},
+      audience:{kind:'user_agent', userId:'local-operator', agentId:current.agentId},
+      intent:'user_dm', text:text.trim(), createdAt:new Date().toISOString(), idempotencyKey:eventId,
+    };
+    const task = store.sqlite.transaction(() => {
+      const existing = coordination.runtimeCommunication(eventId);
+      if (!existing) coordination.recordRuntimeCommunication({id:eventId, projectId:current.projectId,
+        sender:communication.sender, audience:communication.audience, intent:communication.intent,
+        scopeKey:'conversation:' + current.conversationId, payload:{communication, assistantAssignment:current.agentId}});
+      const previous = (existing?.payload as {communication?: CommunicationEvent} | undefined)?.communication;
+      if (existing && previous?.text !== communication.text) throw failure('Assignment key was already used for different text.', 409);
+      return tasks.create(current, {communicationEventId:eventId, outcome:communication.text,
+        acceptanceCriteria:['Complete the assignment and report the result.']});
+    }).immediate();
+    context.notify();
+    // The canonical outbox can still repair the transcript after a lost response.
+    void context.reconcile({projectId:current.projectId, communicationEventId:eventId}).catch(() => undefined);
+    const otherWorkActive = context.activeRuns.has(current.agentId) ||
+      store.sqlite.prepare(`SELECT 1 FROM assistant_tasks t
+        JOIN assistant_task_watches w ON w.task_id=t.id AND w.target_kind='execution'
+        JOIN branch_executions e ON e.id=w.target_id
+        WHERE t.agent_id=? AND t.conversation_id=? AND t.id<>?
+          AND t.state IN ('open','waiting') AND e.state IN ('accepted','running','waiting') LIMIT 1`)
+        .get(current.agentId,current.conversationId,task.id) !== undefined;
+    return reply.code(202).send({task:summary(task),otherWorkActive});
   });
 
   app.get<{Params: {id: string; key: string}}>(path + '/:id/host/:key', async (request, reply) => {
@@ -135,6 +242,50 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     return {task: summary(updated)};
   });
 
+  app.post<{Params:{id:string}}>(path + '/:id/feedback', {bodyLimit:8192}, async (request, reply) => {
+    const current = owner();
+    if (request.headers['x-ponderosa-assistant'] !== current.agentId) {
+      throw failure('The Assistant changed. Reload the conversation.',409);
+    }
+    const body = validatedObject(request.body,'Task feedback');
+    exactObjectFields(body,['text','idempotencyKey'],'Task feedback');
+    const {text,idempotencyKey} = body;
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text)>4096 ||
+        typeof idempotencyKey !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(idempotencyKey)) {
+      throw failure('Feedback and a stable submission key are required.',400);
+    }
+    const taskId = request.params.id;
+    const eventId = 'assistant-assignment:feedback:' + createHash('sha256')
+      .update(JSON.stringify([current.agentId,current.conversationId,taskId,idempotencyKey])).digest('hex');
+    const communication: CommunicationEvent = {
+      eventId,schemaVersion:2,projectId:current.projectId,conversationId:current.conversationId,
+      sender:{kind:'user',userId:'local-operator'},audience:{kind:'user_agent',userId:'local-operator',agentId:current.agentId},
+      intent:'user_dm',text:text.trim(),createdAt:new Date().toISOString(),idempotencyKey:eventId,
+    };
+    const updated = store.sqlite.transaction(() => {
+      const task = tasks.get(current,taskId);
+      if (!task) throw failure('Assistant task unavailable.',404);
+      const existing = coordination.runtimeCommunication(eventId)?.payload as {communication?:CommunicationEvent} | undefined;
+      if (existing) {
+        if (existing.communication?.text !== communication.text) throw failure('Feedback key was already used for different text.',409);
+        return task;
+      }
+      if (task.state !== 'open' && task.state !== 'waiting') throw failure('This task is no longer active.',409);
+      coordination.recordRuntimeCommunication({id:eventId,projectId:current.projectId,sender:communication.sender,
+        audience:communication.audience,intent:communication.intent,scopeKey:'conversation:'+current.conversationId,
+        payload:{communication,assistantAssignment:current.agentId}});
+      const changed = tasks.update(current,taskId,task.revision,{feedbackEventId:eventId,
+        nextAction:'Review the operator feedback for this task.'});
+      const awaitingDispatch = task.communicationEventId.startsWith('assistant-assignment:') &&
+        !coordination.getRequest(parallelRequestId(taskId));
+      if (!awaitingDispatch) tasks.wakeForFeedback(current,taskId);
+      return changed;
+    }).immediate();
+    context.notify();
+    void context.reconcile({projectId:current.projectId,communicationEventId:eventId}).catch(()=>undefined);
+    return reply.code(202).send({task:summary(updated)});
+  });
+
   app.post('/api/agent-assistant-task', {bodyLimit: 64 * 1024}, async (request, reply) => {
     try {
       const token = request.headers.authorization?.replace(/^Bearer\s+/i, '');
@@ -152,7 +303,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], host: ['taskId', 'host']};
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
       if (steeringInjectionId !== undefined && typeof steeringInjectionId !== 'string') throw failure('Invalid steering reference.', 400);
@@ -166,6 +317,34 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           throw failure('The exact human request must belong to this Run.', 403);
         }
       };
+      if (operation === 'retireWorker') {
+        const workerId = body.workerAgentId;
+        if (typeof workerId !== 'string' ||
+            policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate)) {
+          throw failure('Worker retirement is unavailable for this Run.',403);
+        }
+        return store.sqlite.transaction(() => {
+          coordination.requireCurrentPromptInjection(runAuthorization,steeringInjectionId ?? null);
+          const worker = store.listAgentSubtree(current.agentId).slice(1).find(agent=>agent.id===workerId);
+          if (!worker || worker.conversationId!==current.conversationId || worker.projectId!==current.projectId) {
+            throw failure('An exact Assistant-owned worker is required.',404);
+          }
+          const prior = store.sqlite.prepare('SELECT retired_at retiredAt FROM assistant_worker_retirements WHERE agent_id=?')
+            .get(workerId) as {retiredAt:string} | undefined;
+          if (prior) return {workerAgentId:workerId,...prior,replayed:true};
+          const busy = store.sqlite.prepare(`SELECT 1 FROM agent_activations WHERE agent_id=? AND state IN ('pending','retry_pending','attached')
+            UNION ALL SELECT 1 FROM coordination_requests WHERE (recipient_agent_id=? OR requester_agent_id=?)
+              AND state NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
+            .get(workerId,workerId,workerId,JSON.stringify([...TERMINAL_REQUEST_STATES]));
+          if (busy || coordination.agentSnapshot(workerId).activeRun ||
+              store.listAgentSubtree(workerId).length !== 1) {
+            throw failure('Finish or stop the worker’s outstanding work and reassign its children before retiring it.',409);
+          }
+          const retiredAt = new Date().toISOString();
+          store.sqlite.prepare('INSERT INTO assistant_worker_retirements VALUES (?,?,?,?)').run(workerId,current.projectId,current.agentId,retiredAt);
+          return {workerAgentId:workerId,retiredAt,replayed:false};
+        }).immediate();
+      }
       if (operation === 'list') return {tasks: tasks.list(current)};
       if (operation === 'create') {
         const assignment = validatedObject(body.assignment, 'Assignment');
@@ -176,7 +355,19 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (typeof taskId !== 'string' || taskId.length > 200) throw failure('An exact task ID is required.', 400);
       const task = tasks.get(current, taskId);
       if (!task) throw failure('Assistant task unavailable.', 404);
-      if (operation === 'get') return {task};
+      if (operation === 'get') {
+        const requestResults = task.watches.flatMap(({target}) => {
+          if (target.kind !== 'request') return [];
+          const row = coordination.getRequest(target.id);
+          if (!row) return [];
+          const result = store.sqlite.prepare(`SELECT json_extract(payload_json,'$.text') text
+            FROM coordination_request_updates WHERE request_id=? AND actor_kind='agent' AND actor_id=?
+              AND kind IN ('completed','blocked','failed') ORDER BY resulting_version DESC LIMIT 1`)
+            .get(row.id, row.recipientAgentId) as {text?: string} | undefined;
+          return [{requestId:row.id, state:row.state, ...(result?.text ? {text:result.text} : {})}];
+        });
+        return {task, requestResults, feedback:taskFeedback(task)};
+      }
       if (operation === 'host') {
         const action = validatedObject(body.host, 'Host action');
         const restrictions = () => policies.resolveForAgent(capability.agentId, capability.runId).restrictedCapabilityIds;
@@ -253,4 +444,5 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       return reply.code((error as {statusCode?: number}).statusCode ?? 409).send({error: (error as Error).message});
     }
   });
+  return dispatch;
 }

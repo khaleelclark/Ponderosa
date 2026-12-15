@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AgentStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store } from '@ponderosa/agents';
+import { AgentStore, AssistantTaskStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store } from '@ponderosa/agents';
 import { CAPABILITY_IDS, PONDEROSA_BRANCHES_TOOL } from '@ponderosa/core';
 import { registerAgentBranchesActions } from '../../apps/server/dist/routes/agent-branches.js';
 
@@ -14,7 +14,7 @@ const Fastify = createRequire(new URL('../../apps/server/package.json', import.m
 
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-branches-'));
-  let store, branches, coordination, app, cap, storeAgent, speaker, permissionFailure = false;
+  let store, branches, coordination, tasks, taskId, app, cap, storeAgent, speaker, permissionFailure = false;
   const changed = [], repaired = [];
   const reopen = async () => {
     await app?.close();
@@ -22,13 +22,24 @@ async function fixture(t) {
     store = new AgentStore(dir);
     coordination = new CoordinationV3Store(store.sqlite);
     branches = new BranchStore(store.sqlite, coordination);
+    tasks = new AssistantTaskStore(store,coordination,{getDecision:()=>undefined},{
+      isAssistant: owner => owner.agentId===speaker?.agentId, canReadExecution:()=>true,
+    });
     if (!storeAgent) {
-      const project = store.createProject({ label: 'Assistant test', hostPath: dir, defaultEngine: 'codex' });
-      const chat = store.createConversation(project.id, { title: 'Assistant' });
-      storeAgent = store.createAgent(project.id, { conversationId: chat.id, engine: 'codex', title: 'Assistant' });
-      speaker = { agentId: storeAgent.id, branchId: branches.create('Assistant carrier', 'carrier').id };
-      coordination.enqueueMessageActivation({ projectId: project.id, agentId: storeAgent.id,
-        scopeKey: 'conversation:' + chat.id, messageId: randomUUID(), kind: 'ordinary', payload: { text: 'Test' } });
+      const carrier = branches.create('Assistant carrier','carrier');
+      const project = store.createProject({ label: 'Assistant test', hostPath: dir, defaultEngine: 'codex', chatOwned:true, branchId:carrier.id });
+      const chatId = project.lastConversationId;
+      storeAgent = store.createAgent(project.id, { conversationId: chatId, engine: 'codex', title: 'Assistant' });
+      speaker = { agentId:storeAgent.id, branchId:carrier.id, projectId:project.id, chatId };
+      const communication = {eventId:randomUUID(),schemaVersion:2,projectId:project.id,conversationId:chatId,
+        sender:{kind:'user',userId:'local-operator'},intent:'user_dm',
+        audience:{kind:'user_agent',userId:'local-operator',agentId:storeAgent.id},text:'Test',createdAt:new Date().toISOString()};
+      store.appendCommunicationEvent(communication);
+      coordination.recordRuntimeCommunication({id:communication.eventId,projectId:project.id,scopeKey:'conversation:'+chatId,
+        sender:communication.sender,intent:communication.intent,audience:communication.audience,payload:{communication},
+        activation:{agentId:storeAgent.id,kind:'human_message',promptClass:'human',dispatchPolicy:'next_run',priority:100}});
+      taskId = tasks.create({projectId:project.id,conversationId:chatId,agentId:storeAgent.id},
+        {communicationEventId:communication.eventId,outcome:'Branch test',acceptanceCriteria:['Verify the sample']}).id;
       const lease = coordination.leaseNextRun({ workerId: 'fixture' });
       coordination.markRunStarted(lease.runId, lease.fencingToken);
       cap = { agentId: storeAgent.id, runId: 'provider-run', v3SchedulerRunId: lease.runId,
@@ -36,7 +47,7 @@ async function fixture(t) {
     }
     app = Fastify();
     registerAgentBranchesActions(app, {
-      store, branches, coordinationV3: coordination, outputApps: { status: () => ({ app: speaker }) },
+      store, branches, tasks, coordinationV3: coordination, outputApps: { status: () => ({ app: speaker }) },
       capabilities: new Map([['fixture', cap]]), activeRuns: new Map([[storeAgent.id, { messageCapability: 'fixture' }]]),
       ownsRun: (capability, run) => Boolean(capability === cap && run?.messageCapability === 'fixture'),
       engineAvailable: id => id === 'codex', notify: () => {},
@@ -69,9 +80,10 @@ async function fixture(t) {
       cwdRef: 'root', timeoutMs: 1000 }], controls: [], edges: [],
     policy: { maxConcurrentExecutions: 1, failure: { action: 'stop' } } };
   return {
-    ok, invoke, reopen, definition, speaker, changed, repaired, cap, failTriggerSync() { permissionFailure = true; },
+    ok, invoke, reopen, definition, speaker, changed, repaired, cap, taskId, failTriggerSync() { permissionFailure = true; },
     bindings: { agents: {}, directories: { root: dir } },
     get branches() { return branches; },
+    get task() { return tasks.get({agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId},taskId); },
     get store() { return store; },
     get coordination() { return coordination; },
   };
@@ -94,14 +106,17 @@ test('Assistant authors, validates and starts only an exact revision, with durab
   assert.equal((await f.ok({ operation: 'list', search: 'render' })).items[0].id, draft.branchId);
 
   const start = { operation: 'start', branchId: v1.branchId, versionId: v1.versionId,
-    bindingRevisionId: v1.bindingRevisionId, input: 'sample', idempotencyKey: 'sample-1' };
+    bindingRevisionId: v1.bindingRevisionId, input: 'sample', idempotencyKey: 'sample-1', taskId:f.taskId };
   assert.equal((await f.invoke({ ...start, bindingRevisionId: 'wrong' })).statusCode, 409);
   f.store.sqlite.exec("CREATE TEMP TRIGGER lose_receipt BEFORE INSERT ON workspace_agent_actions WHEN NEW.operation='branches.start' BEGIN SELECT RAISE(ABORT, 'Test rollback'); END");
   assert.equal((await f.invoke(start)).statusCode, 400);
   assert.equal(f.branches.listExecutions(v1.branchId).length, 0);
+  assert.equal(f.task.watches.length, 0);
   f.store.sqlite.exec('DROP TRIGGER lose_receipt');
   const run = await f.ok(start);
   assert.ok(run.executionId);
+  assert.ok(run.watchId);
+  assert.equal(f.task.watches[0].id,run.watchId);
   assert.equal(f.branches.execution(run.executionId).bindingRevisionId, v1.bindingRevisionId);
   assert.deepEqual(JSON.parse(f.store.sqlite.prepare('SELECT provenance_json FROM branch_executions WHERE id=?')
     .pluck().get(run.executionId)).assistant, { agentId: f.cap.agentId, runId: f.cap.runId });

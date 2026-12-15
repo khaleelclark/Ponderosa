@@ -187,6 +187,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
           AND ${assistantTaskWakeEligible('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
@@ -298,6 +299,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
           AND ${assistantTaskWakeEligible('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}

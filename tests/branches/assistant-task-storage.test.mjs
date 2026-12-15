@@ -152,12 +152,12 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact 0054 predecessor upgrades without discarding existing ownership, and accepts a new task",t=>{
   const f=fixture(t);
   const input=f.draft();
-  f.store.sqlite.exec(`DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
-    DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql')`);
+  f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
+    DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
   f.reopen();
   const task = f.tasks.create(f.owner,input);
   assert.equal(task.communicationEventId,input.communicationEventId);
-  f.store.sqlite.exec(`DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name='0056_assistant_host_actions.sql'`);
+  f.store.sqlite.exec(`DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
   f.reopen();
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
 });
@@ -232,13 +232,20 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
           trigger:{kind:'manual'}, steps:[{id:'review', kind:'human_gate', prompt:'Approve the sample', editable:false}],
           edges:[], controls:[], policy:{maxConcurrentExecutions:1, failure:{action:'stop'}}},
         bindings:{agents:{}, directories:{}}});
-      const result = await call(session, 'ponderosa_branches', {operation:'start', branchId, versionId:saved.versionId,
-        bindingRevisionId:saved.bindingRevisionId, input:'review sample', idempotencyKey:'run-sample'});
+      const start = {operation:'start', branchId, versionId:saved.versionId,
+        bindingRevisionId:saved.bindingRevisionId, input:'review sample', idempotencyKey:'run-sample', taskId};
+      const refused = await session.tool('ponderosa_branches', {...start, taskId:randomUUID()});
+      assert.equal(refused.success, false);
+      const result = await call(session, 'ponderosa_branches', start);
       executionId = result.executionId;
+      assert.ok(result.watchId);
+      const replay = await call(session, 'ponderosa_branches', start);
+      assert.equal(replay.executionId, executionId);
+      assert.equal(replay.watchId, result.watchId);
       const {watch} = await call(session, 'ponderosa_assistant_task', {operation:'watch', taskId,
         watch:{target:{kind:'execution', id:executionId, branchId, versionId:saved.versionId},
           event:'terminal', commitment:'follow_through'}});
-      assert.ok(watch.id);
+      assert.equal(watch.id, result.watchId);
       await call(session, 'ponderosa_assistant_task', {operation:'update', taskId, revision:task.revision,
         patch:{state:'waiting', waitingOn:'Sample review', links:[{kind:'branch_version', branchId, versionId:saved.versionId}]}});
       await call(session, 'ponderosa_message', {text:'I saved a watch on the exact sample run.'});
@@ -383,5 +390,174 @@ test("Assistant host actions use live named grants and preserve exact task recei
       assert.match(await host(session, {action:'read', target:'samples', path:'sample.txt'}, false), /revoked/);
       assert.deepEqual((await call(session, {operation:'get', taskId})).task.watches, []);
     });
+  });
+});
+
+test("new Assistant assignments acknowledge at capacity and lease independently in the same Chat", async t => {
+  const {withFixture, until} = await import('../shared/fixture.mjs');
+  let rootId, firstWorker;
+  const held = new Promise(resolve => { firstWorker = resolve; });
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await withFixture(t, async f => {
+    const root = f.ok(await f.api('POST', '/api/branches/assistant', {initialize:true})).app;
+    rootId = root.agentId;
+    const agentPath = '/api/branches/engine/agents/' + rootId;
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':rootId};
+    const intake = (text,key) => f.api('POST', path, {text,idempotencyKey:key}, headers);
+    const tasks = () => f.api('GET', path, undefined, headers).then(f.ok).then(value => value.tasks);
+    f.ok(await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:2}));
+    let releaseRoot, workflowExecutionId;
+    const rootActive = new Promise(resolve => {
+      f.plans.set(rootId,[{run:async (session,input) => {
+        const call = async (name,args) => {
+          const response = await session.tool(name,args);
+          assert.equal(response.success,true,response.text);
+          return JSON.parse(response.text);
+        };
+        const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+        const {task} = await call('ponderosa_assistant_task',{operation:'create',
+          assignment:{communicationEventId,outcome:'Prepare a workflow',acceptanceCriteria:['Review the sample']}});
+        const {branchId} = await call('ponderosa_branches',{operation:'create',name:'Concurrent workflow',idempotencyKey:'parallel-create'});
+        const saved = await call('ponderosa_branches',{operation:'save',branchId,versionId:'',idempotencyKey:'parallel-save',
+          definition:{schema:'ponderosa.branch.v1',name:'Concurrent workflow',entry:'review',trigger:{kind:'manual'},
+            steps:[{id:'review',kind:'human_gate',prompt:'Review the running workflow',editable:false}],controls:[],edges:[],
+            policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
+        const execution = await call('ponderosa_branches',{operation:'start',branchId,versionId:saved.versionId,
+          bindingRevisionId:saved.bindingRevisionId,input:'Review this workflow',idempotencyKey:'parallel-start',taskId:task.id});
+        workflowExecutionId = execution.executionId;
+        await new Promise(resume => { releaseRoot = resume; resolve(); });
+        await call('ponderosa_message',{text:'The workflow is waiting for review.'});
+      }}]);
+    });
+    try {
+      f.ok(await f.api('POST', agentPath+'/messages',{text:'Prepare a workflow',idempotencyKey:randomUUID()}));
+      await until(()=>Boolean(workflowExecutionId),'Assistant workflow started');
+      await rootActive;
+      const saved = f.ok(await intake('Research flight options','flights-once'));
+      const first = saved.task;
+      assert.equal(first.dispatch,'queued');
+      assert.equal(saved.otherWorkActive,true);
+      await until(() => f.turns.some(turn => turn.agentId !== rootId && turn.input.prompt.includes('Research flight options')), 'independent flight turn started');
+      assert.notEqual(await held,rootId);
+      const workflow = f.ok(await f.api('GET','/api/branch-executions/'+workflowExecutionId));
+      assert.ok(workflow.gates.some(gate=>gate.state==='waiting'),'the workflow is active alongside the flight worker');
+      const second = f.ok(await intake('Compare train options','trains-once')).task;
+      assert.equal(second.dispatch,'queued');
+      assert.equal(f.ok(await intake('Compare train options','trains-once')).task.id,second.id);
+      assert.equal((await intake('Replace the train request','trains-once')).status,409);
+      assert.ok((await tasks()).some(task => task.id === first.id && task.dispatch === 'working'));
+      assert.equal(f.turns.length,2,'at capacity the new assignment is saved without starting or steering a turn');
+      assert.equal(f.steers.length,0);
+      const feedbackPath = path + '/' + second.id + '/feedback';
+      const correction = {text:'Look at overnight trains',idempotencyKey:'trains-feedback'};
+      const updated = f.ok(await f.api('POST',feedbackPath,correction,headers)).task;
+      assert.equal(updated.id,second.id);
+      assert.equal(updated.nextAction,'Review the operator feedback for this task.');
+      assert.equal(f.ok(await f.api('POST',feedbackPath,correction,headers)).task.revision,updated.revision);
+      assert.notEqual((await tasks()).find(task=>task.id===first.id).nextAction,updated.nextAction);
+      release();
+      await until(() => f.turns.some(turn => turn.agentId !== rootId && turn.input.prompt.includes('Compare train options')),
+        'second assignment started after the independent worker released capacity');
+      assert.equal(f.turns.filter(turn => turn.agentId === rootId).length,1);
+      assert.ok(f.turns.some(turn=>turn.agentId!==rootId && turn.input.prompt.includes('Look at overnight trains')));
+      releaseRoot();
+      await until(async () => (await tasks()).filter(task=>[first.id,second.id].includes(task.id))
+        .filter(task=>task.state==='completed').length===2,'Assistant reviewed both results',18000);
+      const updates = await until(async () => {
+        const detail = await f.detail(rootId, '/api/branches/engine');
+        const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
+        return saved.some(message=>message.text.startsWith('Flight evidence collected.')) &&
+          saved.some(message=>message.text.startsWith('Controlled worker result')) && saved;
+      }, 'both exact terminal results returned to the Assistant conversation');
+      assert.equal(updates.filter(message=>message.text.startsWith('Flight evidence collected.')).length,1);
+      assert.equal(updates.filter(message=>message.text.startsWith('Controlled worker result')).length,1);
+      const firstId = await held;
+      const secondId = f.turns.find(turn=>turn.agentId!==rootId && turn.input.prompt.includes('Compare train options')).agentId;
+      for (const id of [rootId,firstId,secondId]) await f.settled(id, [], '/api/branches/engine');
+      const previous = (await f.detail(rootId,'/api/branches/engine')).runs.map(run=>run.id);
+      let retired;
+      f.plans.set(rootId,[{run:async session=>{
+        const call = async (name,args) => {
+          const response = await session.tool(name,args);
+          assert.equal(response.success,true,response.text);
+          return JSON.parse(response.text);
+        };
+        const denied = await session.tool('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:rootId});
+        assert.equal(denied.success,false);
+        const describe = await call('ponderosa_manage',{action:'describe'});
+        assert.ok(describe.permissions.autonomous.includes('set_manager'));
+        const arrange = async (parent,key) => {
+          const plan = await call('ponderosa_manage',{action:'plan',idempotencyKey:key,
+            operations:[{kind:'set_manager',targetAgentId:secondId,managerAgentId:parent}]});
+          assert.equal(plan.approvalDecisionId,undefined);
+          await call('ponderosa_manage',{action:'apply',planId:plan.planId});
+        };
+        await arrange(firstId,'assignment-worker-nest');
+        await arrange(rootId,'assignment-worker-restore');
+        retired = await call('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:firstId});
+        assert.ok(retired.retiredAt);
+        assert.equal((await call('ponderosa_assistant_task',{operation:'retireWorker',workerAgentId:firstId})).replayed,true);
+        await call('ponderosa_message',{text:'The flight worker is retired and its result is retained.'});
+      }}]);
+      f.ok(await f.api('POST',agentPath+'/messages',{text:'Reorganize and retire the flight worker',idempotencyKey:randomUUID()}));
+      await f.settled(rootId,previous,'/api/branches/engine');
+      assert.ok(retired);
+      await f.reopen();
+      const retained = await tasks();
+      assert.ok(retained.some(task=>task.id===first.id && task.result?.startsWith('Flight evidence collected.')),JSON.stringify(retained));
+      const refused = await f.api('POST','/api/branches/engine/agents/'+firstId+'/messages',
+        {text:'Start new work after retirement',idempotencyKey:randomUUID()});
+      assert.ok(refused.status>=400);
+    } finally {
+      release();
+      releaseRoot?.();
+    }
+  }, {providerRunPlan:({agentId,input}) => {
+    if (agentId !== rootId && input.prompt.includes('Research flight options')) return {run:async session => {
+      firstWorker(agentId);
+      await wait;
+      const result = await session.tool('ponderosa_update_request',{text:'Flight evidence collected.'});
+      assert.equal(result.success,true,result.text);
+    }};
+    if (agentId !== rootId) return undefined;
+    const matches = input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
+    if (!matches) return undefined;
+    return {run:async session => {
+      const call = async args => {
+        const result = await session.tool('ponderosa_assistant_task',args);
+        assert.equal(result.success,true,result.text);
+        return JSON.parse(result.text);
+      };
+      for (const taskId of JSON.parse(matches[1])) {
+        const {task,requestResults} = await call({operation:'get',taskId});
+        const saved = requestResults.find(item=>item.state==='completed'&&item.text);
+        const evidence = task.evidence.find(item=>item.referenceId===saved?.requestId);
+        if (!evidence || task.state==='completed') continue;
+        await call({operation:'update',taskId,revision:task.revision,patch:{state:'completed',result:saved.text}});
+        await call({operation:'notify',taskId,evidenceId:evidence.id,text:saved.text});
+      }
+    }};
+  }});
+});
+
+test("saved Assistant assignment starts once after the Engine restarts", async t => {
+  const {withFixture, until} = await import('../shared/fixture.mjs');
+  await withFixture(t, async f => {
+    const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':root.agentId};
+    f.ok(await f.api('POST','/api/deployment/drain'));
+    const input = {text:'Collect the saved restart evidence',idempotencyKey:'assignment-before-restart'};
+    const saved = f.ok(await f.api('POST',path,input,headers)).task;
+    assert.equal(saved.dispatch,'queued');
+    assert.equal(f.turns.length,0);
+    await f.reopen();
+    assert.equal(f.ok(await f.api('POST',path,input,headers)).task.id,saved.id);
+    await until(()=>f.turns.some(turn=>turn.agentId!==root.agentId && turn.input.prompt.includes(input.text)),'saved assignment resumed');
+    const listing = f.ok(await f.api('GET',path,undefined,headers));
+    assert.equal(listing.tasks.filter(item=>item.id===saved.id).length,1);
+    assert.equal(f.turns.filter(turn=>turn.agentId!==root.agentId && turn.input.prompt.includes(input.text)).length,1);
   });
 });

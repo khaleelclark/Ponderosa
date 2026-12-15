@@ -1914,6 +1914,14 @@ export class AgentStore extends AgentEventSessionFacade {
     return this.agentManagement.updateAgentOrganization(id, input);
   }
 
+  setAssistantWorkerManagement(resolve: (ownerId: string) => boolean): void {
+    this.agentManagement.setAssistantWorkerManagement(resolve);
+  }
+
+  canAutomaticallyReorganize(owner: AgentDto): boolean {
+    return this.agentManagement.canAutomaticallyReorganize(owner);
+  }
+
   applyAuthorizedAgentReorganization(
     authorization: AgentManagementAuthorization,
     operations: ReadonlyArray<{ targetAgentId: string; managerAgentId: string }>,

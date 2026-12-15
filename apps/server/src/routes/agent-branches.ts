@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, stableJson, validateBranchBindings, validateBranchDefinition,
-  type AgentStore, type BranchStore, type CoordinationV3Store } from '@ponderosa/agents';
+  type AgentStore, type AssistantTaskStore, type BranchStore, type CoordinationV3Store } from '@ponderosa/agents';
 import { BranchValidationError, CAPABILITY_IDS, PONDEROSA_BRANCHES_TOOL, type BranchDto,
   type BranchExecutionDto, type DeployBranchRequest } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
@@ -15,6 +15,7 @@ import { activeChatResourceOwner } from '../branch-resource-owner.js';
 interface Context {
   store: AgentStore;
   branches: BranchStore;
+  tasks: AssistantTaskStore;
   coordinationV3: CoordinationV3Store;
   outputApps: Pick<OutputAgentApps, 'status'>;
   sources: Pick<BranchTriggerSourceService, 'applyDefinitionChange' | 'reconcileBranch'>;
@@ -32,7 +33,7 @@ const fields = {
   create: ['name', 'idempotencyKey'],
   validate: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger'],
   save: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey'],
-  start: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey'],
+  start: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey', 'taskId'],
 } as const;
 type Operation = keyof typeof fields;
 type Receipt = {
@@ -41,6 +42,7 @@ type Receipt = {
   bindingRevisionId: string;
   executionId?: string;
   state?: BranchExecutionDto['state'];
+  watchId?: string;
 };
 const failure = (message: string, statusCode: number) => Object.assign(new Error(message), { statusCode });
 const hash = (value: unknown) => createHash('sha256').update(stableJson(value)).digest('hex');
@@ -256,9 +258,20 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           validateDefinitionAccess({ chatId: '', branchId, expectedVersionId: versionId, idempotencyKey: actionId,
             definition: branches.version(branch!.id, versionId)!.definition,
             bindings: branches.bindingRevision(branch!.id, bindingRevisionId)! });
+          const owner = { agentId: speaker.agentId, projectId: speaker.projectId, conversationId: speaker.chatId };
+          const task = context.tasks.get(owner, text(body, 'taskId'));
+          if (!task || (task.state !== 'open' && task.state !== 'waiting')) {
+            throw failure('An active task owned by this Assistant is required', 409);
+          }
           const execution = branches.accept(branch!.id, actionId, text(body, 'input', 65_536, true),
             undefined, versionId, { agentId: cap.agentId, runId: cap.runId });
-          receipt = { ...branchReceipt(branch!), executionId: execution.id, state: execution.state };
+          const watch = context.tasks.watch(owner, task.id, {
+            target: { kind: 'execution', id: execution.id, branchId: branch!.id, versionId },
+            event: 'terminal',
+            commitment: 'follow_through',
+          });
+          receipt = { ...branchReceipt(branch!), executionId: execution.id, state: execution.state,
+            watchId: watch.id };
         }
         insertReceipt.run(actionId, cap.agentId, cap.runId, action, key, fingerprint, JSON.stringify(receipt), new Date().toISOString());
         return { receipt, replayed: false };
