@@ -52,8 +52,39 @@ try {
             await page.getByRole('button',{name:'Scroll to latest'}).click();
             await page.waitForFunction(()=>{const el=document.querySelector('.chat-scroll-region');return el.scrollHeight-el.clientHeight-el.scrollTop<2;});
           }
+          const marker = `Intake fixture ${name} ${width}`;
+          let release;
+          const held = new Promise(resolve=>{ release=resolve; });
+          await page.route('**/api/**/agents/*/messages',async route=>{
+            if(route.request().method()==='POST'&&route.request().postDataJSON().text===marker) await held;
+            await route.continue();
+          });
+          await editor.fill(marker);
+          const send=page.getByRole('button',{name:'Send Message',exact:true});
+          await send.evaluate((button,text)=>{
+            button.addEventListener('click',()=>{
+              const started=performance.now(),region=document.querySelector('.chat-scroll-region');
+              const observer=new MutationObserver(()=>{
+                if(!region.textContent.includes(text))return;
+                window.__pendingLatency=performance.now()-started;
+                observer.disconnect();
+              });
+              observer.observe(region,{childList:true,subtree:true,characterData:true});
+            },{capture:true,once:true});
+          },marker);
+          try {
+            await send.click();
+            await region.getByText(marker,{exact:true}).waitFor();
+            assert.equal(await region.getByText(marker,{exact:true}).count(),1);
+          } finally { release(); }
+          const latency=await page.evaluate(()=>window.__pendingLatency);
+          assert(Number.isFinite(latency),'Pending frame is measured from the send click');
+          await region.getByRole('status',{name:'Saved in chat',exact:true}).last().waitFor();
+          await page.reload();
+          await region.getByText(marker,{exact:true}).waitFor();
+          assert.equal(await region.getByText(marker,{exact:true}).count(),1);
           assert.deepEqual(errors,[]);
-          console.log(name,width,'one-character and wrapped drafts, mounted Assistant and local zone passed');
+          console.log(name,width,'composer, touch/resize, local zone and one durable message passed; pending ms:',latency.toFixed(1));
         } finally {await context.close();}
       }
     } finally {await browser.close();}
