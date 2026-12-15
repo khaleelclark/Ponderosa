@@ -216,7 +216,7 @@ export function ChatSurface({
       {overlay}
       <ScrollToLatestButton
         visible={Boolean(latestAction?.historical) || scroll.showScrollToLatest}
-        label={latestAction?.historical ? "Return to Latest" : undefined}
+        label={latestAction?.historical ? "Return to Latest" : assistantChrome?.assistantAgentId ? "Scroll to latest" : undefined}
         onClick={() => {
           latestAction?.onClick();
           scroll.scrollToLatest();

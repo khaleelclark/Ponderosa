@@ -74,7 +74,7 @@ export function readChatScrollPosition(key: string): { top?: number; anchor?: Ch
     const anchor = saved.anchor;
     return {
       top: saved.top,
-      followLatest: saved.followLatest === true ? true : undefined,
+      followLatest: typeof saved.followLatest === "boolean" ? saved.followLatest : undefined,
       anchor: typeof anchor?.messageId === "string" && typeof anchor.orderKey === "string" &&
         Number.isFinite(anchor.offset) ? anchor : undefined,
     };

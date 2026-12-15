@@ -964,6 +964,8 @@ export function AgentDetail({
     >
       <AgentDetailHeader
         standalone={standalone}
+        assistantWorkerActive={assistantMessages && agents.some(worker =>
+          worker.managerAgentId === agentId && statusByAgentId.get(worker.id) === "running")}
         agent={detail.agent}
         projectLabel={project?.label}
         chats={headerChats}

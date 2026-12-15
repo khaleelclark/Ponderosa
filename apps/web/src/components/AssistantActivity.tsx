@@ -22,7 +22,7 @@ function AssignmentActivity({ task, agentId, projectId, conversationId }: {
   const query = useQuery({
     queryKey: ["assistant-assignment-activity", projectId, conversationId, agentId],
     queryFn: () => api.getAgent(agentId, 30),
-    refetchInterval: task.state === "open" || task.state === "waiting" ? 2500 : false,
+    refetchInterval: query => task.dispatch === "working" || query.state.data?.runs.some(run => run.status === "running" || run.status === "compacting") ? 2500 : false,
   });
   const detail = query.data?.agent.id === agentId && query.data.agent.projectId === projectId &&
     query.data.agent.conversationId === conversationId ? query.data : undefined;
@@ -32,6 +32,7 @@ function AssignmentActivity({ task, agentId, projectId, conversationId }: {
   })) : undefined, [detail]);
   return <Stack spacing={.5} component="section">
     <Typography component="h3" variant="subtitle2">{assistantTaskTitle(task.outcome)}</Typography>
+    {task.waitingOn && <Typography variant="body2">{task.waitingOn}</Typography>}
     {query.isError && <Alert severity="warning">Assignment activity could not be refreshed.</Alert>}
     {query.isPending && <Typography variant="body2" role="status">Loading assignment activity…</Typography>}
     {runs?.slice().sort((a, b) => b.startedAt.localeCompare(a.startedAt)).map(run => <AgentWorkReceipt key={run.id} run={run} agentName="Assignment worker"

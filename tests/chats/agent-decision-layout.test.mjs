@@ -140,9 +140,9 @@ test('held peer handoff retries the original assignment with one stable command 
 test('Agent detail reserves each visible status notice before its bounded content row',()=>{
  const source=readFileSync(new URL('../../apps/web/src/components/AgentDetail.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('AgentDetail.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX),matches=[];
  function walk(node){if(ts.isPropertyAssignment(node)&&node.name.getText(ast)==='gridTemplateRows'&&node.initializer.getText(ast).includes('activeBrowser'))matches.push(node.initializer);ts.forEachChild(node,walk)}walk(ast);assert.equal(matches.length,1);
- for(const activeBrowser of [undefined,{status:'opening'}])for(const detailRefreshFailed of [false,true])for(const pause of [undefined,{reason:'user'},{reason:'access_restricted'}]){
-  const rows=vm.runInNewContext(matches[0].getText(ast),{activeBrowser,detailRefreshFailed,pause}),before=rows.split('minmax(0, 1fr)')[0].trim().split(/\s+/);
-  assert.equal(before.length,2+Number(Boolean(activeBrowser))+Number(pause?.reason==='access_restricted'),'Only the content panel may take the flexible row');assert(before.every(row=>row==='auto'));assert.match(rows,/minmax\(0, 1fr\) auto$/);
+ for(const assistantMessages of [false,true])for(const activeBrowser of [undefined,{status:'opening'}])for(const detailRefreshFailed of [false,true])for(const pause of [undefined,{reason:'user'},{reason:'access_restricted'}]){
+  const rows=vm.runInNewContext(matches[0].getText(ast),{activeBrowser,assistantMessages,detailRefreshFailed,pause}),before=rows.split('minmax(0, 1fr)')[0].trim().split(/\s+/);
+  assert.equal(before.length,2+Number(Boolean(activeBrowser)&&!assistantMessages)+Number(pause?.reason==='access_restricted'),'Only the content panel may take the flexible row');assert(before.every(row=>row==='auto'));assert.match(rows,/minmax\(0, 1fr\) auto$/);
  }
 });
 

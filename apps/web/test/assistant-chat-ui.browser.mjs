@@ -108,7 +108,7 @@ for (const width of [1280,390]) test(`Assistant preserves reading intent through
       throw new Error(`Preview did not load. ${(await region.innerText()).slice(-600)} ${errors.join(' ')}`, {cause:error});
     }
     const distance = () => region.evaluate(element => element.scrollHeight-element.clientHeight-element.scrollTop);
-    const latest = page.getByRole('button',{name:'Jump To Latest Message'});
+    const latest = page.getByRole('button',{name:'Scroll to latest'});
     const readOffset = (id) => region.evaluate((element,id) => {
       const row = document.getElementById(id);
       return row?.querySelector('.chat-message-body').getBoundingClientRect().top - element.getBoundingClientRect().top;

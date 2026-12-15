@@ -90,7 +90,7 @@ export function useChatScroll(
         element.scrollTop = anchor && node
           ? element.scrollTop + anchorElement(node).getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset
           : saved.top;
-        followLatest.current = saved.followLatest === true || !anchor && atBottom(element);
+        followLatest.current = saved.followLatest ?? (!anchor && atBottom(element));
         if (followLatest.current) scrollChatToBottom(element);
         setShowScrollToLatest(!followLatest.current);
         follow.onPositionChange?.(element, followLatest.current);
