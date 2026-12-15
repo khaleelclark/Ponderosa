@@ -36,6 +36,7 @@ import {
   useEffect,
   useId,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -3677,9 +3678,42 @@ export function Composer({
         />
         </Box>
   );
-  const fullWidthEditor = assistantMessages && Boolean(text);
+  const [draftWraps, setDraftWraps] = useState(false);
+  const trailingRef = useRef<HTMLDivElement>(null);
+  const capabilitySlotRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!assistantMessages) return;
+    const anchor = anchorRef.current;
+    const shell = anchor?.parentElement;
+    const editor = anchor?.querySelector<HTMLElement>('[contenteditable="true"]');
+    const trailing = trailingRef.current;
+    const capability = capabilitySlotRef.current;
+    if (!shell || !editor || !trailing || !capability) return;
+    const context = document.createElement("canvas").getContext("2d");
+    if (!context) return;
+    const measure = () => {
+      if (!shell.clientWidth) return;
+      const shellStyle = getComputedStyle(shell);
+      const editorStyle = getComputedStyle(editor);
+      const horizontalPadding = (style: CSSStyleDeclaration) =>
+        (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      context.font = `${editorStyle.fontWeight} ${editorStyle.fontSize} ${editorStyle.fontFamily}`;
+      const available = shell.clientWidth - horizontalPadding(shellStyle) -
+        trailing.offsetWidth - capability.offsetWidth - 2 * (parseFloat(shellStyle.columnGap) || 0) -
+        horizontalPadding(editorStyle);
+      const chips = [...editor.querySelectorAll<HTMLElement>('[contenteditable="false"]')];
+      const chipAllowance = chips.reduce((width, chip) =>
+        width + Math.max(0, chip.offsetWidth - context.measureText(chip.textContent ?? "").width), 0);
+      setDraftWraps(context.measureText(text).width + chipAllowance > available);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const element of [shell, trailing, capability]) observer.observe(element);
+    return () => observer.disconnect();
+  }, [assistantMessages, text]);
+  const fullWidthEditor = assistantMessages && !!text && (text.includes("\n") || draftWraps);
   const trailingControls = (
-        <Box sx={{
+        <Box ref={trailingRef} sx={{
           display: "flex",
           alignItems: "center",
           flexShrink: 0,
@@ -3837,7 +3871,7 @@ export function Composer({
       >
         <Box data-composer-input-shell sx={assistantMessages ? {
           display:"flex",alignItems:"flex-end",flexWrap:"wrap",gap:.25,flex:1,minWidth:0,
-          border:1,borderColor:"divider",borderRadius:fullWidthEditor ? 4 : "28px",bgcolor:"background.paper",p:.5,pl:fullWidthEditor ? 1 : .5,
+          border:1,borderColor:"divider",borderRadius:fullWidthEditor ? 4 : "28px",bgcolor:"background.paper",p:.5,
           "&:focus-within":{borderColor:"primary.main"},
         } : {display:"contents"}}>
         <Box data-composer-toolbar sx={{
@@ -3854,7 +3888,7 @@ export function Composer({
         ) : null}
         {!assistantMessages ? trailingControls : null}
         </Box>
-        <Box ref={anchorRef} sx={{ order: fullWidthEditor ? -1 : assistantMessages ? 0 : -1, flex: assistantMessages && !fullWidthEditor ? "1 1 80px" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined }}>
+        <Box ref={anchorRef} sx={{ order: fullWidthEditor ? -1 : assistantMessages ? 0 : -1, flex: assistantMessages && !fullWidthEditor ? "1 1 0" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined }}>
           <ComposerTextInput
             text={draftMutationLocked ? "" : text}
             inputRef={inputRef}
@@ -3961,7 +3995,7 @@ export function Composer({
             }}
           />
         </Box>
-        {assistantMessages && <Box sx={{order: fullWidthEditor ? 0 : -1, flexShrink: 0, alignSelf: "center"}}>{capabilityPicker}</Box>}
+        {assistantMessages && <Box ref={capabilitySlotRef} sx={{order: fullWidthEditor ? 0 : -1, flexShrink: 0, alignSelf: "center"}}>{capabilityPicker}</Box>}
         {assistantMessages ? trailingControls : sendActions}
         </Box>
       </Stack>

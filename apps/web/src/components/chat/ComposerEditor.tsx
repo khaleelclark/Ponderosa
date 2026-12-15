@@ -1675,6 +1675,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, {
             minWidth: 0,
             minHeight: "1.375rem",
             maxHeight: 110,
+            scrollbarWidth: "thin",
             overflowY: "auto",
             px: 0.25,
             pt: 0.75,

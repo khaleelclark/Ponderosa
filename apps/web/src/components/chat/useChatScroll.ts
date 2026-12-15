@@ -29,6 +29,8 @@ export function useChatScroll(
   const contentRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const scrollInput = useRef({ until: 0, away: false });
+  const touching = useRef(false);
+  const touchSettling = useRef(false);
   const pendingScroll = useRef<number>();
   const firstLayout = useRef(true);
   const restoredStorageKey = useRef<string>();
@@ -66,6 +68,8 @@ export function useChatScroll(
     if (!element) return;
     followLatest.current = true;
     scrollInput.current.until = 0;
+    touching.current = false;
+    touchSettling.current = false;
     readingAnchor.current = [];
     restoreDistance.current = undefined;
     scrollChatToBottom(element);
@@ -78,6 +82,7 @@ export function useChatScroll(
   const preservePosition = useCallback((restoreAnchor = false) => {
     const region = scrollRef.current;
     if (!region?.clientHeight) return;
+    if (touching.current || touchSettling.current) return;
     const previous = position.current;
     const top = scrollPosition(region);
     const resized = previous.viewport !== region.clientHeight || previous.height !== region.scrollHeight;
@@ -183,6 +188,20 @@ export function useChatScroll(
     if (!element || !protectReadingIntent) return;
     let touchY: number | undefined;
     let draggingScrollbar = false;
+    let settleTimer: number | undefined;
+    const settleTouch = () => {
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        touchSettling.current = false;
+        preservePosition(true);
+      }, 180);
+    };
+    const endTouch = () => {
+      if (!touching.current) return;
+      touching.current = false;
+      touchSettling.current = true;
+      settleTouch();
+    };
     const markInput = (away: boolean) => { scrollInput.current = { until: performance.now() + 300, away }; };
     const wheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.shiftKey || !event.deltaY) return;
@@ -197,7 +216,12 @@ export function useChatScroll(
     };
     const touchmove = (event: TouchEvent) => {
       const y = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
-      if (y !== undefined && touchY !== undefined && y !== touchY) markInput(y > touchY);
+      if (y !== undefined && touchY !== undefined && y !== touchY) {
+        touching.current = true;
+        touchSettling.current = false;
+        window.clearTimeout(settleTimer);
+        markInput(y > touchY);
+      }
       touchY = y;
     };
     const startTouch = (event: TouchEvent) => { touchY = event.touches[0]?.clientY; };
@@ -220,6 +244,10 @@ export function useChatScroll(
     element.addEventListener("keydown", keydown);
     element.addEventListener("touchstart", startTouch, { passive: true });
     element.addEventListener("touchmove", touchmove, { passive: true });
+    element.addEventListener("touchend", endTouch, { passive: true });
+    element.addEventListener("touchcancel", endTouch, { passive: true });
+    element.addEventListener("scroll", settleInertia, { passive: true });
+    function settleInertia() { if (touchSettling.current) settleTouch(); }
     element.addEventListener("pointerdown", startDrag);
     window.addEventListener("pointermove", moveDrag, { passive: true });
     window.addEventListener("pointerup", endDrag);
@@ -229,6 +257,12 @@ export function useChatScroll(
       element.removeEventListener("keydown", keydown);
       element.removeEventListener("touchstart", startTouch);
       element.removeEventListener("touchmove", touchmove);
+      element.removeEventListener("touchend", endTouch);
+      element.removeEventListener("touchcancel", endTouch);
+      element.removeEventListener("scroll", settleInertia);
+      window.clearTimeout(settleTimer);
+      touching.current = false;
+      touchSettling.current = false;
       element.removeEventListener("pointerdown", startDrag);
       window.removeEventListener("pointermove", moveDrag);
       window.removeEventListener("pointerup", endDrag);
@@ -236,7 +270,7 @@ export function useChatScroll(
       if (pendingScroll.current !== undefined) cancelAnimationFrame(pendingScroll.current);
       pendingScroll.current = undefined;
     };
-  }, [protectReadingIntent]);
+  }, [protectReadingIntent, preservePosition]);
 
   const onScroll = useCallback(() => {
     const reconcileScroll = (afterInput: boolean) => {
@@ -244,7 +278,8 @@ export function useChatScroll(
       if (!element?.clientHeight || follow.readingPosition?.loading) return;
       revealChatScrollbar(element);
       const previous = position.current;
-      if (previous.viewport !== element.clientHeight || previous.height !== element.scrollHeight) {
+      const touchActive = touching.current || touchSettling.current;
+      if (!touchActive && (previous.viewport !== element.clientHeight || previous.height !== element.scrollHeight)) {
         preservePosition();
         return;
       }
@@ -252,7 +287,7 @@ export function useChatScroll(
       if (top === previous.top) return;
       const input = scrollInput.current;
       const following = followLatest.current;
-      const hasIntent = performance.now() < input.until && (!following || input.away);
+      const hasIntent = (touchActive || performance.now() < input.until) && (!following || input.away);
       const movedFromAnchor = following ? !atBottom(element) : readingAnchor.current.length > 0;
       if (protectReadingIntent && movedFromAnchor && !hasIntent) {
         // Safari can report a compositor scroll before delivering its input.
