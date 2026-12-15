@@ -3,16 +3,31 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 const {fixture,until}=await import('../shared/fixture.mjs');
+const {AgentStore}=await import('../../packages/agents/dist/index.js');
 
 const {chromium,webkit}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
-const f=await fixture({webDist:fileURLToPath(new URL('../../apps/web/dist/',import.meta.url))});
+let store;
+const f=await fixture({webDist:fileURLToPath(new URL('../../apps/web/dist/',import.meta.url)),
+  storeFactory: directory => (store=new AgentStore(directory)),
+});
+const measured=[];
 try {
   const assistant=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
-  f.plans.set(assistant.agentId,[{onStart:async session=>{
+  f.plans.set(assistant.agentId,[{run:async (session,input)=>{
+    const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+    let result=await session.tool('ponderosa_assistant_task',{operation:'create',assignment:{
+      communicationEventId,outcome:'Layout sample task',acceptanceCriteria:['Inspect the browser panel'],
+    }});
+    assert(result.success,result.text);
+    const {task}=JSON.parse(result.text);
+    result=await session.tool('ponderosa_assistant_task',{operation:'update',taskId:task.id,revision:task.revision,
+      patch:{state:'waiting',waitingOn:'Synthetic review is pending'}});
+    assert(result.success,result.text);
     const response=await session.tool('ponderosa_message',{text:'Layout fixture\n\n'+Array.from({length:35},(_,i)=>'Paragraph '+i).join('\n\n')});
     assert(response.success,response.text);
   }}]);
   f.ok(await f.api('POST',`/api/branches/engine/agents/${assistant.agentId}/messages`,{text:'Start layout fixture',idempotencyKey:'fixture-layout',activeRunDelivery:'steer'}));
+  await f.settled(assistant.agentId,[], '/api/branches/engine');
   const origin=await f.listen();
   for(const [name,engine] of Object.entries({chromium,webkit})){
     const browser=await engine.launch(name==='chromium'?{executablePath:'/usr/bin/google-chrome',args:['--no-sandbox']}:{executablePath:process.env.PONDEROSA_WEBKIT_PATH});
@@ -22,6 +37,22 @@ try {
         try {
           const page=await context.newPage();
           const errors=[];page.on('pageerror',error=>errors.push(error.message));
+          const browserSession={id:'fixture-browser',status:'ready',profileMode:'disposable',controlOwner:'agent',
+            controlEpoch:1,agentId:assistant.agentId,runId:'fixture-browser-run',activePageId:'fixture-tab',
+            pages:[{id:'fixture-tab',title:'Fixture tab',url:'https://fixture.invalid/',closable:true}],
+            startedAt:new Date().toISOString(),capabilities:{multiPage:true}};
+          let takeovers=0;
+          await page.route('**/api/**/browser-sessions?*',route=>route.fulfill({json:[browserSession]}));
+          await page.route('**/runs/fixture-browser-run/browser**',route=>{
+            const pathname=new URL(route.request().url()).pathname;
+            if(pathname.endsWith('/control')){
+              browserSession.controlOwner=route.request().postDataJSON().owner;
+              browserSession.controlEpoch++;
+              takeovers++;
+            }
+            if(pathname.endsWith('/frame-stream')||pathname.endsWith('/frame'))return route.fulfill({status:503});
+            return route.fulfill({json:browserSession});
+          });
           await page.goto(origin+'/assistant');
           const editor=page.getByLabel('Message',{exact:true});
           const shell=page.locator('[data-composer-input-shell]');
@@ -52,7 +83,51 @@ try {
             await page.getByRole('button',{name:'Scroll to latest'}).click();
             await page.waitForFunction(()=>{const el=document.querySelector('.chat-scroll-region');return el.scrollHeight-el.clientHeight-el.scrollTop<2;});
           }
+          const tasksButton=page.getByRole('button',{name:'Assistant tasks',exact:true});
+          await tasksButton.click();
+          const tasks=page.getByRole('dialog',{name:'Assistant tasks'});
+          const taskRow=tasks.getByRole('button',{name:/Layout sample task/});
+          assert.equal(await taskRow.getAttribute('aria-expanded'),'false');
+          await taskRow.click();
+          await tasks.getByText('Inspect the browser panel',{exact:true}).waitFor();
+          await tasks.getByText('Synthetic review is pending',{exact:true}).waitFor();
+          await page.keyboard.press('Escape');
+          await page.getByRole('button',{name:/Open .* Activity/}).click();
+          const activity=page.getByRole('dialog',{name:'Activity'});
+          await activity.getByText('Layout sample task',{exact:true}).waitFor();
+          await activity.getByText('Synthetic review is pending',{exact:true}).waitFor();
+          await activity.getByRole('button',{name:'Close Activity'}).click();
+          await editor.fill('Draft preserved across Browser');
+          await region.evaluate(element=>{
+            element.dispatchEvent(new WheelEvent('wheel',{deltaY:-180}));
+            element.scrollTop-=180;
+            element.dispatchEvent(new Event('scroll'));
+          });
+          await page.waitForTimeout(150);
+          const beforeBrowser=await region.evaluate(element=>element.scrollTop);
+          await page.getByRole('button',{name:'Open Browser',exact:true}).click();
+          const back=page.getByRole('button',{name:'Back to Assistant chat'});
+          await back.waitFor();
+          assert.equal(await back.count(),1);
+          await page.getByRole('tab',{name:'Fixture tab'}).waitFor();
+          await page.getByRole('button',{name:/[Ff]ollow/}).click();
+          assert.equal(takeovers,0,'Follow does not submit a takeover');
+          await page.getByRole('button',{name:'Take Control',exact:true}).click();
+          await page.getByRole('button',{name:'Return control',exact:true}).waitFor();
+          assert.equal(takeovers,1);
+          await page.getByRole('button',{name:'Browser Options'}).click();
+          await page.getByRole('menuitem',{name:'Console & Recording'}).waitFor();
+          await page.keyboard.press('Escape');
+          await back.click();
+          assert.equal(await editor.textContent(),'Draft preserved across Browser');
+          assert(Math.abs(await region.evaluate(element=>element.scrollTop)-beforeBrowser)<=2);
+          await page.getByRole('button',{name:'Scroll to latest'}).click();
+
           const marker = `Intake fixture ${name} ${width}`;
+          f.plans.set(assistant.agentId,[{run:async session=>{
+            const response=await session.tool('ponderosa_message',{text:'Reply for '+marker+'.'});
+            assert(response.success,response.text);
+          }}]);
           let release;
           const held = new Promise(resolve=>{ release=resolve; });
           await page.route('**/api/**/agents/*/messages',async route=>{
@@ -63,22 +138,50 @@ try {
           const send=page.getByRole('button',{name:'Send Message',exact:true});
           await send.evaluate((button,text)=>{
             button.addEventListener('click',()=>{
-              const started=performance.now(),region=document.querySelector('.chat-scroll-region');
+              const time=()=>performance.timeOrigin+performance.now();
+              const region=document.querySelector('.chat-scroll-region');
+              window.__sendTimes={tap:time()};
               const observer=new MutationObserver(()=>{
-                if(!region.textContent.includes(text))return;
-                window.__pendingLatency=performance.now()-started;
-                observer.disconnect();
+                for(const row of region.querySelectorAll('.chat-message-frame')){
+                  if(!window.__sendTimes.pending && row.textContent.includes(text)) window.__sendTimes.pending=time();
+                  if(!row.textContent.includes('Reply for '+text+'.')) continue;
+                  const visibility=new IntersectionObserver(([entry])=>{
+                    if(!entry.isIntersecting)return;
+                    window.__sendTimes.reply=time();
+                    visibility.disconnect();
+                  },{root:region});
+                  visibility.observe(row);
+                  observer.disconnect();
+                }
               });
               observer.observe(region,{childList:true,subtree:true,characterData:true});
             },{capture:true,once:true});
           },marker);
+          const responsePromise=page.waitForResponse(response=>response.request().method()==='POST' &&
+            /\/agents\/[^/]+\/messages$/.test(new URL(response.url()).pathname) && response.request().postDataJSON().text===marker);
           try {
             await send.click();
             await region.getByText(marker,{exact:true}).waitFor();
             assert.equal(await region.getByText(marker,{exact:true}).count(),1);
           } finally { release(); }
-          const latency=await page.evaluate(()=>window.__pendingLatency);
-          assert(Number.isFinite(latency),'Pending frame is measured from the send click');
+          const receipt=await (await responsePromise).json();
+          await page.waitForFunction(()=>Boolean(window.__sendTimes?.reply),undefined,{timeout:8000}).catch(async error=>{
+            console.error(JSON.stringify({receipt,times:await page.evaluate(()=>window.__sendTimes),
+              newest:(await f.detail(assistant.agentId,'/api/branches/engine')).messages.slice(-4).map(message=>message.text),
+              browserText:(await region.innerText()).slice(-900)}));
+            throw error;
+          });
+          const times=await page.evaluate(()=>window.__sendTimes);
+          const sample=store.sqlite.prepare(`SELECT a.created_at committed,r.created_at leased,i.submitted_at submitted
+            FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+            JOIN scheduler_runs r ON r.id=attached.run_id JOIN scheduler_prompt_injections i ON i.run_id=r.id
+            WHERE a.id=? AND i.kind='turn' AND i.submitted_at IS NOT NULL`).get(receipt.deliveryId);
+          const metrics={tapToPending:times.pending-times.tap,tapToCommit:Date.parse(sample.committed)-times.tap,
+            commitToLease:Date.parse(sample.leased)-Date.parse(sample.committed),
+            leaseToSubmit:Date.parse(sample.submitted)-Date.parse(sample.leased),
+            submitToVisible:times.reply-Date.parse(sample.submitted)};
+          for(const duration of Object.values(metrics))assert(Number.isFinite(duration)&&duration>=-1,JSON.stringify(metrics));
+          measured.push({name,width,...metrics});
           await region.locator('.chat-message-frame').filter({hasText:marker}).getByRole('status',{name:'Saved in chat',exact:true}).waitFor();
           assert.deepEqual(errors,[]);
           await page.reload();
@@ -87,9 +190,13 @@ try {
           // WebKit can report same-origin fetches canceled by reload as access
           // control errors. The intact row after reload still proves the read.
           assert.deepEqual(errors.filter(error=>name!=='webkit'||!error.endsWith(' due to access control checks.')),[]);
-          console.log(name,width,'composer, touch/resize, local zone and one durable message passed; pending ms:',latency.toFixed(1));
+          console.log(name,width,'composer, touch/resize, local zone, Tasks, Activity and durable message passed;',JSON.stringify(metrics));
         } finally {await context.close();}
       }
     } finally {await browser.close();}
   }
+  const mobile=measured.filter(sample=>sample.width<600).map(sample=>sample.tapToPending).sort((a,b)=>a-b);
+  const p95=mobile[Math.ceil(mobile.length*.95)-1];
+  console.log('Mobile fixture tap-to-pending p95 (ms)',p95.toFixed(1));
+  assert(p95<100,'mobile fixture pending p95 below 100 ms');
 } finally {await f.dispose();}
