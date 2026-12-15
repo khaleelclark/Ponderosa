@@ -24,15 +24,49 @@ async function assertAutomaticContextRecovery(f,store,agent,source,commandsBefor
  return recovery;
 }
 
-test('checks 14, 15: server drafts use revision fencing, owner isolation and durable recovery', options, t => withFixture(t, async f => {
+test('checks 14, 15: drafts converge identical edits, preserve divergent ones and fence old saves after clear', options, t => withFixture(t, async f => {
   const chat = await f.createChat('Drafts'), ownerId = 'browser-a';
+  const agent = await f.createIdleAgent(chat, 'Draft recipient');
   const url = `/api/conversations/${chat.id}/draft`;
-  const initial = f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`));
-  const saved = f.ok(await f.api('PUT', url, { ownerId, clientId: 'tab-a', text: 'Saved draft', attachmentIds: [], expectedRevision: initial.revision }));
-  assert.equal((await f.api('PUT', url, { ownerId, clientId: 'tab-b', text: 'Conflicting draft', attachmentIds: [], expectedRevision: initial.revision })).status, 409);
-  assert.equal(f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`)).text, saved.text);
+  const get = () => f.api('GET', `${url}?ownerId=${ownerId}`).then(f.ok);
+  const conflicts = () => f.api('GET', `${url}-conflicts?ownerId=${ownerId}`).then(f.ok);
+  const clientId = 'page:a:draft:one';
+  const attachment = f.ok(await f.api('POST', `${url}-attachments?ownerId=${ownerId}`, Buffer.from('synthetic file'), {
+    'content-type': 'application/octet-stream',
+    'x-ponderosa-filename': 'draft.txt',
+    'x-ponderosa-media-type': 'text/plain',
+    'x-ponderosa-draft-owner': ownerId,
+  }));
+  const binding = { agentId: agent.id, projectId: chat.projectId, handle: agent.handle, currentHandle: agent.handle, currentTitle: agent.title };
+  const input = { ownerId, clientId, text: 'Saved draft', attachmentIds: [attachment.id], mentionBindings: [binding] };
+  const put = (fields = {}) => f.api('PUT', url, { ...input, expectedRevision: 0, ...fields });
+  const saved = f.ok(await put());
+  assert.deepEqual(f.ok(await put({ clientId: 'tab-b' })), saved);
+  assert.deepEqual((await conflicts()).conflicts, []);
+  const rejected = await put({ clientId: 'tab-b', text: 'Conflicting draft' });
+  assert.equal(rejected.status, 409);
+  assert.deepEqual(rejected.body.displaced.mentionBindings, [binding]);
+  assert.deepEqual(rejected.body.displaced.attachmentIds, [attachment.id]);
+  assert.deepEqual(await get(), saved);
   assert.notEqual(f.ok(await f.api('GET', `${url}?ownerId=browser-b`)).text, saved.text);
-  await f.reopen(); assert.equal(f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`)).text, saved.text);
+
+  const pending = {
+    idempotencyKey: randomUUID(), fingerprint: 'a'.repeat(64), text: 'Unconfirmed send', captureRevision: 0,
+    request: { conversationId: chat.id, recipientAgentIds: [], runtime: { activeRunDelivery: 'steer' } },
+  };
+  const metadata = f.ok(await put({ captureMetadataOnly: true, expectedRevision: saved.revision, pendingSubmissions: [pending] }));
+  assert.ok(metadata.revision > saved.revision);
+  await f.reopen();
+  assert.deepEqual(await get(), metadata);
+  const next = f.ok(await put({ expectedRevision: saved.revision, text: 'Newer edit' }));
+  assert.equal(next.text, 'Newer edit', 'Only capture metadata advanced the observed revision');
+  assert.deepEqual(next.pendingSubmissions, [pending]);
+  const clear = f.ok(await put({ expectedRevision: next.revision, text: '', attachmentIds: [], mentionBindings: [] }));
+  await f.reopen();
+  assert.equal((await put({ expectedRevision: next.revision, text: 'Newer edit' })).status, 409,
+    'Even the same composer incarnation cannot revive a cleared editor');
+  assert.deepEqual(await get(), clear);
+  assert.deepEqual((await conflicts()).conflicts.map(entry => entry.displaced.text), ['Conflicting draft', 'Newer edit']);
 }));
 
 test('checks 29, 30, 91: settings persist and invalid settings do not overwrite valid values', options, t => withFixture(t, async f => {

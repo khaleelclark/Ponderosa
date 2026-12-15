@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import path from "node:path";
 import {
-  draftRevisionConflicts,
   type AgentStore,
   type WorkspaceStore,
 } from "@ponderosa/agents";
@@ -861,9 +860,12 @@ export function registerDraftRoutes(
             throw error;
           }
         };
+        // Already saved references can remain in an editor that still needs
+        // attachment recovery. Only new editable references need admission.
         const referencedIds = [
-          ...(body.captureMetadataOnly ? current.attachmentIds : body.attachmentIds),
-          ...((body.captureMetadataOnly ? current.pastedTextAttachmentId : body.pastedTextAttachmentId) ? [body.captureMetadataOnly ? current.pastedTextAttachmentId! : body.pastedTextAttachmentId!] : []),
+          ...(body.captureMetadataOnly ? [] : body.attachmentIds.filter(id => !current.attachmentIds.includes(id))),
+          ...(!body.captureMetadataOnly && body.pastedTextAttachmentId && body.pastedTextAttachmentId !== current.pastedTextAttachmentId
+            ? [body.pastedTextAttachmentId] : []),
           ...(body.pendingSubmissions ?? []).filter(pending => !body.retirePendingSubmissionIds?.includes(pending.idempotencyKey) && !draftPendingSubmissionRetired(current, pending)).flatMap(pending => [
             ...(pending.draftAttachmentIds ?? []), ...(pending.editableDraftAttachmentIds ?? []),
             ...[pending.pastedTextAttachmentId, pending.editablePastedTextAttachmentId].filter((id): id is string => Boolean(id)),
@@ -881,7 +883,6 @@ export function registerDraftRoutes(
             unavailableAttachmentIds,
           });
         }
-        if (draftRevisionConflicts(current, body)) return persist();
         const saved = await persist();
         if (reply.sent || reply.statusCode >= 400) return saved;
         service.enqueueReleasedAttachments(request.params.id, ownerId, current, workspace.getDraft(request.params.id, ownerId));

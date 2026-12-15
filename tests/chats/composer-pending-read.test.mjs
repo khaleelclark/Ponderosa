@@ -71,7 +71,7 @@ function sendHydrationFixture(){
   submittedText:'',submittedMentionBindings:[],submittedOwnedDraftRevision:1,retireSubmittedDraftText(){},continuationSeedIntent:{current:undefined},selectionIntent:{current:undefined},draftGeneration:{current:1},draftEditVersion:{current:0},draftAttachmentsLocallyEdited:{current:true},unrestoredDraftAttachmentIds:{current:['sent']},
   setKnownMentionBindings(){},retainedAgentDestination:undefined,setActiveDefaultDestination(){},replacePastedText(){},clearDraftAttachments(){state.files=[];state.clears++;c.invalidateDraftHydration();},
   activeDraftScopeRef:{current:'owned-chat'},draftOwnerId:'owned-agent',withCapturedDraftSubmissions:(_scope,body)=>body,queryClient:{getQueryData(){},setQueryData(){}},queryKeys:{conversationDraft:{detail:()=>[]}},pendingSubmissionRef:{current:undefined},stagedIds:['sent'],submittedSupersededPastedTextAttachmentIds:[],submittedPastedTextAttachmentId:undefined,pastedTextAttachmentId:{current:undefined},setCaret(){},
-  ApiRequestError:class extends Error{},userDraftMutationGeneration:{current:0},submittedUserMutationGeneration:0,activeSubmissionIntentKeyRef:{current:'send'},submissionIntentKey:'send',action:'send',setSendError:e=>state.error=e,submittedPastedText:undefined,
+  ApiRequestError:class extends Error{},ComposerSubmissionReported:class extends Error{},userDraftMutationGeneration:{current:0},submittedUserMutationGeneration:0,activeSubmissionIntentKeyRef:{current:'send'},submissionIntentKey:'send',action:'send',setSendError:e=>state.error=e,submittedPastedText:undefined,
  };
  vm.createContext(c);vm.runInContext(compile(helpers.join('\n')),c);
  const run=s=>vm.runInContext(compile(s),c);
@@ -117,9 +117,10 @@ function capturedRetirementFixture(){
  const state={attachments:{files:[sent]},text:'#Agent ',saved:undefined};
  const ids={current:new Map([[sent,'sent']])},removed={current:new Set(['earlier-capture'])};
  const pending={idempotencyKey:'captured-send',draftAttachmentIds:['sent'],editableDraftAttachmentIds:['sent']};
- const chain={clientId:'owned-client',pendingDeletionIds:new Set(),ownedRevision:2};
+ const chain={clientId:'owned-client',pendingDeletionIds:new Set(),ownedRevision:2,recoveryFence:{},tail:Promise.resolve()};
  const c={File,console,stagedIds:['sent'],continuationSeedIntent:{current:undefined},selectionIntent:{current:undefined},draftGeneration:{current:1},draftEditVersion:{current:0},draftLocallyEdited:{current:true},draftAttachmentsLocallyEdited:{current:true},unrestoredDraftAttachmentIds:{current:[]},pendingSelection:{current:undefined},
   retainedAgentDestination:undefined,safeDefaultDestination:undefined,draftStorageKey:undefined,submittedRecovery:undefined,submittedDraftWriteChain:chain,draftRecoveryCaptureId:()=>undefined,
+  observeDraftTextRecovery(){},discardDraftTextRecovery(){},settledDraftWriteContinuation:(tail,callback)=>tail.then(callback),productApiPath:()=>'/api/conversations',
   draftContentGeneration:{current:1},textRef:{current:state.text},setTextState:text=>state.text=text,replacePastedText(){},pastedTextAttachmentId:{current:undefined},setKnownMentionBindings(){},setActiveDefaultDestination(){},inputRef:{current:{resetDocument(){}}},setCaret(){},setSendError(){},
   draftHydrationGeneration:{current:0},metadata:{current:new Map([['sent',attachment]])},attachmentIds:ids,locallyRemovedIds:removed,locallyRemovedDraftAttachmentIds:removed,locallyRemovedFiles:{current:new WeakSet()},pendingUploads:{current:[]},activeUploads:{current:0},generation:{current:0},setUploadStates(){},setAttachmentVersion(){},
   dispatch:action=>{state.attachments=c.reducer(state.attachments,action);},

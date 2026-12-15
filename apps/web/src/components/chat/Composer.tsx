@@ -42,7 +42,7 @@ import {
   useState,
 } from "react";
 import { api } from "../../api";
-import { ApiRequestError } from "../../api/types";
+import { ApiRequestError, ApiTransportError } from "../../api/types";
 import { droppedAttachmentEntries } from "./folderAttachments";
 import { useFolderImports } from "./useFolderImports";
 import { FolderImportReview } from "./FolderImportReview";
@@ -385,6 +385,7 @@ export function Composer({
   const assetLimits = assetLimitsQuery.data;
   const notify=useMutationNotification();
   const [sendError, writeSendError] = useState<string>();
+  const [draftSaveError, setDraftSaveError] = useState<string>();
   const [submissionError,setSubmissionError]=useState(false);
   const setSendError=(value:string|undefined,submission=false)=>{writeSendError(value);setSubmissionError(submission);};
   const [preparedRetry, setPreparedRetry] = useState<{
@@ -421,6 +422,7 @@ export function Composer({
     ? recipientUploadAuthorityStoragePrefix(draftStorageKey)
     : undefined;
   const draftRevision = useRef(0);
+  const [draftReconcileVersion, reconcileDraft] = useState(0);
   const pendingSubmissionRef = useRef<DraftPendingSubmissionDto>();
   const pendingUploadAuthorityStorageKeys = useRef(new Set<string>());
   const draftReady = useRef(false);
@@ -611,8 +613,6 @@ export function Composer({
     userDraftMutationGeneration.current += 1;
     pendingSubmissionRef.current = undefined;
     draftConflictGeneration.current += 1;
-    setDraftConflict(undefined);
-    setRestoringDraftConflict(false);
     setPreparedRetry(undefined);
     onSubmissionIntentChange?.();
   }, [onSubmissionIntentChange, draftStorageKey]);
@@ -1307,6 +1307,7 @@ export function Composer({
       draftConflictGeneration.current += 1;
       setDraftConflict(undefined);
       setRestoringDraftConflict(false);
+      setDraftSaveError(undefined);
       replacePastedText(undefined);
       draftReady.current = false;
       draftLocallyEdited.current = false;
@@ -1359,7 +1360,7 @@ export function Composer({
       sendingRef.current ||
       !conversationDraftId ||
       !draft ||
-      (draftReady.current && draft.revision <= draftRevision.current)
+      (draftReady.current && (draftLocallyEdited.current || draft.revision <= draftRevision.current))
     )
       return;
     let cancelled = false;
@@ -1422,7 +1423,8 @@ export function Composer({
       if (
         cancelled ||
         hydrationGeneration !== draftHydrationGeneration.current ||
-        draft.revision < draftRevision.current
+        draft.revision < draftRevision.current ||
+        (draftReady.current && draftLocallyEdited.current)
       )
         return;
       if (pendingText && draftRecoveryCaptureId(draftStorageKey) !== pendingText.captureId) {
@@ -1529,7 +1531,9 @@ export function Composer({
       }
       if (
         !cancelled &&
-        hydrationGeneration === draftHydrationGeneration.current
+        hydrationGeneration === draftHydrationGeneration.current &&
+        draft.revision >= draftRevision.current &&
+        !(draftReady.current && draftLocallyEdited.current)
       ) {
         draftRevision.current = draft.revision;
         const adoptDraft = shouldAdoptHydratedDraft(
@@ -1646,6 +1650,7 @@ export function Composer({
   }, [
     conversationDraftId,
     draftQuery.data,
+    draftReconcileVersion,
     draftStorageKey,
     recoveryVersion,
     sending,
@@ -1815,8 +1820,10 @@ export function Composer({
     const fence = draftWriteChain.current.recoveryFence;
     if (hasDraftRecoveryContent(recoverySnapshot)) {
       if (!writeDraftTextRecovery(draftStorageKey, recoverySnapshot, fence))
-        setSendError("The browser draft changed in another tab. Your current text is still here.");
-    } else if (fence.edit) discardDraftTextRecovery(draftStorageKey, recoverySnapshot.clientId, recoverySnapshot.expectedRevision, fence);
+        setDraftSaveError("The browser draft changed in another tab. Your current text is still here.");
+    } else if (fence.edit) discardDraftTextRecovery(
+      draftStorageKey, recoverySnapshot.clientId, recoverySnapshot.expectedRevision, fence, recoverySnapshot,
+    );
     const recoveryCaptureId = draftRecoveryCaptureId(draftStorageKey) ?? "";
     if (!draftReady.current) return;
     const scheduledGeneration = draftGeneration.current;
@@ -1880,9 +1887,9 @@ export function Composer({
           capturedGeneration: generation,
           currentGeneration: draftGeneration.current,
         });
-        if (!stillOwnsWrite()) return;
+        if (!stillOwnsWrite() || !draftLocallyEdited.current || draftEditVersion.current !== editVersion) return;
         try {
-          const draft = await api.putConversationDraft(scope, withCapturedDraftSubmissions(scope, {
+          const input = {
             text,
             attachmentIds,
             ...(submittedPastedTextAttachmentId
@@ -1895,7 +1902,18 @@ export function Composer({
             expectedRevision: writeChain.ownedRevision,
             clientId,
             ownerId: draftOwnerId,
-          }, queryClient.getQueryData<ConversationDraftDto>(queryKeys.conversationDraft.detail(scope, draftOwnerId))));
+          };
+          const draft = await api.putConversationDraft(scope, input).catch(async error => {
+            if (!(error instanceof ApiTransportError) || !stillOwnsWrite()) throw error;
+            // A lost acknowledgement is safe to adopt only if the server
+            // confirms the exact editable snapshot that was sent.
+            const current = await api.getConversationDraft(scope, draftOwnerId).catch(() => undefined);
+            if (!current || current.text !== input.text ||
+                current.pastedTextAttachmentId !== input.pastedTextAttachmentId ||
+                JSON.stringify(current.attachmentIds) !== JSON.stringify(input.attachmentIds) ||
+                JSON.stringify(current.mentionBindings ?? []) !== JSON.stringify(input.mentionBindings)) throw error;
+            return current;
+          });
           writeChain.ownedRevision = draft.revision;
           acknowledgeDraftTextRecovery(draftStorageKey, clientId, { text, mentionBindings: knownMentionBindings, attachmentIds, pastedText, pastedTextAttachmentId: submittedPastedTextAttachmentId, captureId: recoveryCaptureId }, draft.revision);
           acknowledgeRecoveredText(writeChain, { text, mentionBindings: knownMentionBindings }, draft.revision);
@@ -1930,7 +1948,7 @@ export function Composer({
           };
           await cleanupReleased();
           if (!stillOwnsWrite()) return;
-          draftRevision.current = draft.revision;
+          draftRevision.current = Math.max(draftRevision.current, draft.revision);
           pastedTextCleanMutationGeneration.current =
             savedPastedTextCleanMutationGeneration({
               cleanMutationGeneration:
@@ -1948,21 +1966,20 @@ export function Composer({
           ) {
             draftLocallyEdited.current = false;
             draftAttachmentsLocallyEdited.current = false;
+            setDraftSaveError(undefined);
+            if ((queryClient.getQueryData<ConversationDraftDto>(
+              queryKeys.conversationDraft.detail(scope, draftOwnerId),
+            )?.revision ?? 0) > draft.revision) reconcileDraft(value => value + 1);
           }
-          draftConflictGeneration.current += 1;
-          setDraftConflict(undefined);
-          setRestoringDraftConflict(false);
-          queryClient.setQueryData(
-            queryKeys.conversationDraft.detail(
-              scope,
-              draftOwnerId,
-            ),
-            draft,
+          queryClient.setQueryData<ConversationDraftDto>(
+            queryKeys.conversationDraft.detail(scope, draftOwnerId),
+            cached => cached && cached.revision > draft.revision ? cached : draft,
           );
         } catch (error) {
           if (!stillOwnsWrite()) return;
           if (!(error instanceof ApiRequestError) || error.status !== 409) {
-            setSendError(
+            if (draftEditVersion.current !== editVersion) return;
+            setDraftSaveError(
               error instanceof ApiRequestError && error.status === 429
                 ? `Draft not saved yet. Your text and attachments remain here; retry in about ${Math.ceil((error.retryAfterMs ?? 1_000) / 1_000)} seconds.`
                 : error instanceof Error
@@ -1971,54 +1988,30 @@ export function Composer({
             );
             return;
           }
-          let current;
-          try {
-            current = await api.getConversationDraft(scope, draftOwnerId);
-          } catch (recoveryError) {
-            if (stillOwnsWrite()) {
-              setSendError(
-                recoveryError instanceof Error
-                  ? `Draft changed elsewhere, but the current version could not be loaded: ${recoveryError.message}`
-                  : "Draft changed elsewhere, but the current version could not be loaded.",
-              );
-            }
+          const current = (error.body as { current?: ConversationDraftDto } | undefined)?.current;
+          const conflict = current && rejectedDraftConflict(error, current);
+          if (!current || !conflict) {
+            setDraftSaveError(error.message || "Draft could not be saved.");
             return;
           }
-          if (!stillOwnsWrite()) return;
-          draftRevision.current = current.revision;
-          queryClient.setQueryData(
-            queryKeys.conversationDraft.detail(
-              scope,
-              draftOwnerId,
-            ),
-            current,
-          );
-          const conflicts = await api
-            .getConversationDraftConflicts(scope, draftOwnerId)
-            .catch(() => undefined);
-          if (!stillOwnsWrite()) return;
-          const conflict = conflicts?.conflicts
-            .filter(candidate => candidate.displaced.clientId === clientId)
-            .at(-1);
-          if (!conflict) {
-            const rejected = rejectedDraftConflict(error, current);
-            if (rejected) {
-              writeChain.ownedRevision = current.revision;
-              setDraftConflict({
-                conflict: rejected,
-                snapshot,
-                resolutionUnavailable: true,
-              });
-              setSendError(undefined);
-              return;
-            }
-            setSendError(
-              "This draft changed elsewhere. Your text remains in the composer, but its recovery record could not be loaded.",
-            );
-            return;
-          }
-          draftConflictGeneration.current += 1;
           setDraftConflict(recoverableDraftConflict(conflict, snapshot));
+          // Only swap to the saved draft once this exact local version is
+          // recoverable from the server. A newer edit still owns the composer.
+          if (draftEditVersion.current === editVersion && attachmentsResolved) {
+            acknowledgeDraftTextRecovery(draftStorageKey, clientId, { ...snapshot, captureId: recoveryCaptureId }, writeChain.ownedRevision);
+            acknowledgeRecoveredText(writeChain, snapshot, writeChain.ownedRevision);
+            draftLocallyEdited.current = false;
+            draftAttachmentsLocallyEdited.current = false;
+            setDraftSaveError(undefined);
+            draftRevision.current = current.revision - 1;
+            pastedTextCleanMutationGeneration.current = pastedTextMutationGeneration.current;
+            locallyRemovedDraftAttachmentIds.current.clear();
+            reconcileDraft(value => value + 1);
+          }
+          queryClient.setQueryData<ConversationDraftDto>(
+            queryKeys.conversationDraft.detail(scope, draftOwnerId),
+            cached => cached && cached.revision > current.revision ? cached : current,
+          );
         }
       }).catch(error => {
         if (!draftWriteContinuationStillOwned({
@@ -2027,7 +2020,7 @@ export function Composer({
           capturedGeneration: generation,
           currentGeneration: draftGeneration.current,
         })) return;
-        setSendError(
+        setDraftSaveError(
           error instanceof Error ? error.message : "Draft could not be saved.",
         );
       });
@@ -2718,9 +2711,44 @@ export function Composer({
       inputRef.current?.resetDocument(nextDraftText);
       setCaret(nextDraftText.length);
       setSendError(undefined);
-      if (submittedRecovery) retireSubmittedDraftText(draftStorageKey, submittedDraftWriteChain.clientId,
-        submittedRecovery, submittedDraftWriteChain.ownedRevision);
-      submittedDraftWriteChain.recoveryFence = { key: draftStorageKey, observed: draftRecoveryCaptureId(draftStorageKey) };
+      const nextEditable = {
+        text: nextDraftText, attachmentIds: [],
+        mentionBindings: retainedAgentDestination ? [retainedAgentDestination.binding] : [],
+      };
+      const fence = submittedDraftWriteChain.recoveryFence;
+      const observedRecovery = draftRecoveryCaptureId(draftStorageKey);
+      if (observedRecovery === fence.observed) {
+        observeDraftTextRecovery(draftStorageKey, fence);
+        discardDraftTextRecovery(draftStorageKey, item.clientId, submittedDraftWriteChain.ownedRevision, fence, nextEditable);
+      }
+      const clearCaptureId = fence.observed ?? "";
+      const clearEditVersion = draftEditVersion.current;
+      const clearGeneration = draftGeneration.current;
+      // The submitted editor must be retired even if navigation cancels the
+      // debounce. A subsequent edit remains queued behind this exact snapshot.
+      submittedDraftWriteChain.tail = settledDraftWriteContinuation(submittedDraftWriteChain.tail, async () => {
+        if (productApiPath("/api/conversations") !== item.apiNamespace) return;
+        const draft = await api.putConversationDraft(item.scope, withCapturedDraftSubmissions(item.scope, {
+          ...nextEditable, expectedRevision: submittedDraftWriteChain.ownedRevision,
+          clientId: item.clientId, ownerId: item.ownerId,
+        }));
+        submittedDraftWriteChain.ownedRevision = draft.revision;
+        acknowledgeDraftTextRecovery(draftStorageKey, item.clientId, { ...nextEditable, captureId: clearCaptureId }, draft.revision);
+        if (activeDraftScopeRef.current === item.scope && draftGeneration.current === clearGeneration) {
+          draftRevision.current = Math.max(draftRevision.current, draft.revision);
+          if (draftEditVersion.current === clearEditVersion) {
+            draftLocallyEdited.current = false;
+            draftAttachmentsLocallyEdited.current = false;
+          }
+        }
+        queryClient.setQueryData<ConversationDraftDto>(
+          queryKeys.conversationDraft.detail(item.scope, item.ownerId),
+          cached => cached && cached.revision > draft.revision ? cached : draft,
+        );
+      }).catch(() => {
+        // Keep the post-send recovery snapshot. The active composer can retry
+        // through its ordinary autosave, which also reports persistence errors.
+      });
       return;
     }
     sendingRef.current = true;
@@ -3121,6 +3149,447 @@ export function Composer({
       agentResponding: liveQueueActivity || (queueActivity.current.active && acceptancePendingForTarget),
       disabled,
     });
+  const alternativesQuery = useQuery({
+    queryKey: ["draft-alternatives", productApiPath("/api/conversations"), conversationDraftId, draftOwnerId],
+    queryFn: () => api.getConversationDraftConflicts(conversationDraftId!, draftOwnerId),
+    enabled: Boolean(conversationDraftId && capabilityMenuAnchor),
+    staleTime: 0,
+  });
+  const persistedAlternate = alternativesQuery.data?.conflicts.at(-1);
+  const alternateDraft = draftConflict ?? (persistedAlternate
+    ? recoverableDraftConflict<File, AgentMentionBindingDto, FailedDraftContent>(persistedAlternate, {
+        ...persistedAlternate.displaced,
+        files: [],
+        mentionBindings: persistedAlternate.displaced.mentionBindings ?? [],
+        failedContents: [],
+      })
+    : undefined);
+  const restoreAlternateDraft = (recovery: NonNullable<typeof draftConflict>) => {
+  if (draftMutationLockedRef.current || restoringDraftConflict || !conversationDraftId) return;
+  const scope = conversationDraftId;
+  const recoveryWriteChain = draftWriteChain.current;
+  const scopeGeneration = draftGeneration.current;
+  const recoveryGeneration = ++draftConflictGeneration.current;
+  draftMutationLockedRef.current = true;
+  setDraftMutationLocked(true);
+  setRestoringDraftConflict(true);
+  setSendError(undefined);
+  void (async () => {
+    const uploadedIds: string[] = [];
+    let attemptedSnapshot = recovery.snapshot;
+    const discardUploads = () => Promise.all(uploadedIds.map(id =>
+      api.deleteDraftAttachment(scope, draftOwnerId, id).catch(() => undefined)));
+    try {
+      const restoredFiles: Array<{
+        file: File;
+        attachmentId: string;
+        fromId: string;
+      }> = [];
+      const unavailableAttachmentIds = new Set<string>();
+      let restoredPasteId: string | undefined;
+      const replacements = () => [
+        ...restoredFiles.map(({ fromId, attachmentId }) => ({
+          fromId,
+          toId: attachmentId,
+        })),
+        ...(recovery.snapshot.pastedTextAttachmentId && restoredPasteId
+          ? [{
+              fromId: recovery.snapshot.pastedTextAttachmentId,
+              toId: restoredPasteId,
+            }]
+          : []),
+      ];
+      const putSnapshot = async (
+        snapshot: typeof recovery.snapshot,
+      ): Promise<ResolveConversationDraftConflictResponse> => {
+        const draft = await api.putConversationDraft(scope, withCapturedDraftSubmissions(scope, {
+          text: snapshot.text,
+          attachmentIds: snapshot.attachmentIds,
+          ...(snapshot.pastedTextAttachmentId
+            ? { pastedTextAttachmentId: snapshot.pastedTextAttachmentId }
+            : {}),
+          mentionBindings: snapshot.mentionBindings,
+          ...(snapshot.pendingSubmission
+            ? { pendingSubmission: snapshot.pendingSubmission }
+            : {}),
+          expectedRevision: recovery.conflict.current.revision,
+          clientId: recoveryWriteChain.clientId,
+          ownerId: draftOwnerId,
+        }, recovery.conflict.current));
+        return {
+          conflictId: recovery.conflict.id,
+          action: "restored",
+          replayed: false,
+          draft,
+          attachmentReplacements: replacements(),
+          unavailableAttachmentIds: [...unavailableAttachmentIds],
+        };
+      };
+      await recoveryWriteChain.tail.catch(() => undefined);
+      if (scope !== activeDraftScopeRef.current || scopeGeneration !== draftGeneration.current) return;
+      const latest = await api.getConversationDraft(scope, draftOwnerId);
+      if (scope !== activeDraftScopeRef.current || scopeGeneration !== draftGeneration.current) return;
+      recovery = { ...recovery, conflict: { ...recovery.conflict, current: latest } };
+      const resolution = await retryDraftRestoreForMissingAssets(
+        () => recovery.resolutionUnavailable
+          ? putSnapshot(recovery.snapshot)
+          : api.restoreConversationDraftConflict(
+            scope,
+            recovery.conflict.id,
+            {
+              ownerId: draftOwnerId,
+              expectedRevision: recovery.conflict.current.revision,
+              clientId: recoveryWriteChain.clientId,
+            },
+          ),
+        unavailableDraftConflictAttachmentIds,
+        async missingIds => {
+          for (const fromId of missingIds) {
+            const retained = recovery.snapshot.files.find(
+              item => item.attachmentId === fromId,
+            );
+            if (retained) {
+              const uploaded = await api.uploadDraftAttachment(
+                scope,
+                draftOwnerId,
+                retained.file,
+              );
+              uploadedIds.push(uploaded.id);
+              restoredFiles.push({
+                file: retained.file,
+                attachmentId: uploaded.id,
+                fromId,
+              });
+            } else if (
+              recovery.snapshot.pastedTextAttachmentId === fromId &&
+              recovery.snapshot.pastedText !== undefined
+            ) {
+              const uploaded = await api.uploadDraftAttachment(
+                scope,
+                draftOwnerId,
+                new File(
+                  [recovery.snapshot.pastedText],
+                  PASTED_TEXT_DRAFT_NAME,
+                  { type: "text/plain" },
+                ),
+              );
+              uploadedIds.push(uploaded.id);
+              restoredPasteId = uploaded.id;
+            } else {
+              unavailableAttachmentIds.add(fromId);
+            }
+          }
+          attemptedSnapshot = restagedDraftConflictSnapshot(
+            recovery.snapshot,
+            restoredFiles,
+            restoredPasteId,
+            unavailableAttachmentIds,
+          );
+          return recovery.resolutionUnavailable
+            ? putSnapshot(attemptedSnapshot)
+            : api.restoreConversationDraftConflict(
+                scope,
+                recovery.conflict.id,
+                {
+                  ownerId: draftOwnerId,
+                  expectedRevision: recovery.conflict.current.revision,
+                  clientId: recoveryWriteChain.clientId,
+                  attachmentReplacements: replacements(),
+                  unavailableAttachmentIds: [...unavailableAttachmentIds],
+                },
+              );
+        },
+      );
+      const draftQueryKey = queryKeys.conversationDraft.detail(scope, draftOwnerId);
+      const observed = queryClient.getQueryData<ConversationDraftDto>(draftQueryKey);
+      const canonical = resolvedDraftConflictDraft(resolution, observed);
+      if (!canonical) throw new Error("Restored draft state is unavailable.");
+      const applyingNewerCurrent = canonical !== resolution.draft;
+      const canonicalIds = new Set([
+        ...canonical.attachmentIds,
+        ...(canonical.pastedTextAttachmentId
+          ? [canonical.pastedTextAttachmentId]
+          : []),
+      ]);
+      await Promise.all(redundantDraftConflictUploadIds(uploadedIds, canonicalIds)
+        .map(id => api.deleteDraftAttachment(scope, draftOwnerId, id)
+          .catch(() => undefined)));
+      const historicalByCanonicalId = new Map(
+        (resolution.attachmentReplacements ?? []).map(item => [
+          item.toId,
+          item.fromId,
+        ]),
+      );
+      const attachmentById = new Map(
+        (canonical.attachments ?? []).map(attachment => [
+          attachment.id,
+          attachment,
+        ]),
+      );
+      const locallyRestored = canonicalDraftConflictFiles(
+        recovery.snapshot.files,
+        canonical.attachmentIds,
+        resolution.attachmentReplacements,
+      );
+      const locallyRestoredById = new Map(
+        locallyRestored.files.map(item => [item.attachmentId, item.file]),
+      );
+      const restoredResults = await Promise.allSettled(
+        canonical.attachmentIds.map(async attachmentId => {
+          const historicalId = historicalByCanonicalId.get(attachmentId) ??
+            attachmentId;
+          const retained = locallyRestoredById.get(attachmentId);
+          if (retained) {
+            return { file: retained, attachmentId, historicalId };
+          }
+          const attachment = attachmentById.get(attachmentId);
+          if (!attachment) {
+            throw Object.assign(
+              new Error("Draft attachment metadata is unavailable."),
+              { attachmentId, historicalId },
+            );
+          }
+          return {
+            file: await api.downloadDraftAttachment(attachment),
+            attachmentId,
+            historicalId,
+          };
+        }),
+      );
+      const hydratedFiles = restoredResults.flatMap(result =>
+        result.status === "fulfilled" ? [result.value] : []);
+      const failedHydrations = restoredResults.flatMap((result, index) => {
+        if (result.status === "fulfilled") return [];
+        const id = canonical.attachmentIds[index]!;
+        const attachment = attachmentById.get(id);
+        return [{
+          id,
+          name: attachment?.name ?? "Staged attachment",
+          kind: "attachment" as const,
+          ...(attachment ? { attachment } : {}),
+        }];
+      });
+      let restoredPastedText: string | undefined;
+      let failedPaste: FailedDraftContent | undefined;
+      if (canonical.pastedTextAttachmentId) {
+        const historicalId = historicalByCanonicalId.get(
+          canonical.pastedTextAttachmentId,
+        ) ?? canonical.pastedTextAttachmentId;
+        if (
+          recovery.snapshot.pastedTextAttachmentId === historicalId &&
+          recovery.snapshot.pastedText !== undefined
+        ) {
+          restoredPastedText = recovery.snapshot.pastedText;
+        } else {
+          try {
+            if (!canonical.pastedTextAttachment) {
+              throw new Error("Pasted-text metadata is unavailable.");
+            }
+            restoredPastedText = await (
+              await api.downloadDraftAttachment(canonical.pastedTextAttachment)
+            ).text();
+          } catch {
+            failedPaste = {
+              id: canonical.pastedTextAttachmentId,
+              name: "Pasted text",
+              kind: "pasted-text",
+              ...(canonical.pastedTextAttachment
+                ? { attachment: canonical.pastedTextAttachment }
+                : {}),
+            };
+          }
+        }
+      }
+      if (
+        recoveryGeneration !== draftConflictGeneration.current ||
+        scope !== activeDraftScopeRef.current ||
+        scopeGeneration !== draftGeneration.current ||
+        recoveryWriteChain !== draftWriteChain.current
+      ) {
+        return;
+      }
+      const explicitUnavailableFailures = (
+        resolution.unavailableAttachmentIds ?? []
+      ).flatMap(id => attemptedSnapshot.failedContents.some(item => item.id === id)
+        ? []
+        : [{
+            id,
+            name: recovery.snapshot.pastedTextAttachmentId === id
+              ? "Pasted text"
+              : "Staged attachment",
+            kind: recovery.snapshot.pastedTextAttachmentId === id
+              ? "pasted-text" as const
+              : "attachment" as const,
+          }]);
+      const restored = restoreDraftConflictSnapshot(
+        {
+          ...attemptedSnapshot,
+          text: canonical.text,
+          attachmentIds: [...canonical.attachmentIds],
+          files: hydratedFiles.map(({ file, attachmentId }) => ({
+            file,
+            attachmentId,
+          })),
+          ...(restoredPastedText !== undefined
+            ? { pastedText: restoredPastedText }
+            : { pastedText: undefined }),
+          ...(canonical.pastedTextAttachmentId
+            ? { pastedTextAttachmentId: canonical.pastedTextAttachmentId }
+            : { pastedTextAttachmentId: undefined }),
+          mentionBindings: [...(canonical.mentionBindings ?? [])],
+          ...(canonical.pendingSubmission
+            ? { pendingSubmission: canonical.pendingSubmission }
+            : { pendingSubmission: undefined }),
+          failedContents: [
+            ...(applyingNewerCurrent
+              ? []
+              : attemptedSnapshot.failedContents.filter(item => {
+                  const canonicalId = (resolution.attachmentReplacements ?? [])
+                    .find(replacement => replacement.fromId === item.id)?.toId ?? item.id;
+                  return !canonicalIds.has(canonicalId);
+                })),
+            ...(applyingNewerCurrent ? [] : explicitUnavailableFailures),
+            ...failedHydrations,
+            ...(failedPaste ? [failedPaste] : []),
+          ],
+        },
+        draftEditVersion.current,
+      );
+      recoveryWriteChain.ownedRevision = canonical.revision;
+      acknowledgeDraftTextRecovery(draftStorageKey, recoveryWriteChain.clientId, attemptedSnapshot, canonical.revision);
+      acknowledgeRecoveredText(recoveryWriteChain, attemptedSnapshot, canonical.revision);
+      draftRevision.current = canonical.revision;
+      markUserDraftMutation();
+      pendingSubmissionRef.current = restored.pendingSubmission;
+      draftEditVersion.current = restored.editVersion;
+      draftLocallyEdited.current = false;
+      draftAttachmentsLocallyEdited.current = false;
+      replaceText(restored.text);
+      setKnownMentionBindings(restored.mentionBindings);
+      replaceSnapshotDraftAttachments(restored.files);
+      const restoredFileIds = new Set(
+        restored.files.map(item => item.attachmentId),
+      );
+      unrestoredDraftAttachmentIds.current = restored.attachmentIds.filter(
+        id => !restoredFileIds.has(id),
+      );
+      for (const id of restored.attachmentIds) {
+        locallyRemovedDraftAttachmentIds.current.delete(id);
+      }
+      pastedTextMutationGeneration.current += 1;
+      pastedTextUploadGeneration.current += 1;
+      pastedTextAttachmentId.current = restored.pastedTextAttachmentId;
+      pastedTextUploadFailedFor.current = undefined;
+      setPastedTextUploading(false);
+      replacePastedText(restored.pastedText);
+      if (restored.pastedTextAttachmentId) {
+        locallyRemovedDraftAttachmentIds.current.delete(
+          restored.pastedTextAttachmentId,
+        );
+      }
+      updateFailedDraftContents(restored.failedContents);
+      queryClient.setQueryData(draftQueryKey, canonical);
+      setDraftConflict(undefined);
+      void alternativesQuery.refetch();
+      setRestoringDraftConflict(false);
+      setDraftReadyVersion(value => value + 1);
+      // Focus can publish Lexical's previous document before React's
+      // canonical-text layout effect. Install the restored bytes first.
+      inputRef.current?.resetDocument(restored.text);
+      inputRef.current?.focus();
+    } catch (error) {
+      const stillOwnsRecovery = () =>
+        recoveryGeneration === draftConflictGeneration.current &&
+        scope === activeDraftScopeRef.current &&
+        scopeGeneration === draftGeneration.current &&
+        recoveryWriteChain === draftWriteChain.current;
+      if (!stillOwnsRecovery()) {
+        await discardUploads();
+        return;
+      }
+      if (error instanceof ApiRequestError &&
+          (error.status === 409 || error.status === 404)) {
+        try {
+          const [current, conflicts] = await Promise.all([
+            api.getConversationDraft(scope, draftOwnerId),
+            api.getConversationDraftConflicts(scope, draftOwnerId),
+          ]);
+          if (!stillOwnsRecovery()) return;
+          const refreshed = refreshRecoverableDraftConflict(
+            recovery,
+            current,
+            conflicts.conflicts,
+          );
+          const retryConflict = recovery.resolutionUnavailable
+            ? conflicts.conflicts.findLast(candidate =>
+                candidate.displaced.clientId === recoveryWriteChain.clientId)
+            : undefined;
+          queryClient.setQueryData(
+            queryKeys.conversationDraft.detail(scope, draftOwnerId),
+            current,
+          );
+          if (refreshed) {
+            await discardUploads();
+            setRestoringDraftConflict(false);
+            setDraftConflict(refreshed);
+            setSendError(
+              "The saved draft changed again. Review your preserved version, then choose Recover Alternate Draft again.",
+            );
+            return;
+          }
+          if (retryConflict) {
+            recoveryWriteChain.ownedRevision = current.revision;
+            draftRevision.current = current.revision;
+            setDraftConflict(recoverableDraftConflict(
+              { ...retryConflict, current },
+              attemptedSnapshot,
+            ));
+            setRestoringDraftConflict(false);
+            setSendError(
+              "The saved draft changed again. Your preserved version is ready for another recovery attempt.",
+            );
+            return;
+          }
+          await discardUploads();
+          recoveryWriteChain.ownedRevision = current.revision;
+          draftRevision.current = current.revision;
+          draftLocallyEdited.current = true;
+          draftAttachmentsLocallyEdited.current = true;
+          setDraftConflict(unresolvedRecoverableDraftConflict(recovery, current));
+          setRestoringDraftConflict(false);
+          setSendError(
+            "This conflict was resolved elsewhere. Your preserved draft is unchanged; choose Recover Alternate Draft again to save it against the latest revision.",
+          );
+          return;
+        } catch (refreshError) {
+          if (!stillOwnsRecovery()) {
+            await discardUploads();
+            return;
+          }
+          await discardUploads();
+          setRestoringDraftConflict(false);
+          setSendError(
+            refreshError instanceof Error
+              ? `The draft changed again, but its current version could not be loaded: ${refreshError.message}`
+              : "The draft changed again, but its current version could not be loaded.",
+          );
+          return;
+        }
+      }
+      await discardUploads();
+      setRestoringDraftConflict(false);
+      setSendError(
+        error instanceof Error
+          ? `Your preserved draft could not be restored: ${error.message}`
+          : "Your preserved draft could not be restored.",
+      );
+    } finally {
+      draftMutationLockedRef.current = false;
+      setDraftMutationLocked(false);
+      setRestoringDraftConflict(false);
+    }
+  })();
+  };
   const capabilityPicker = (
     <ComposerCapabilityPicker
           fileInput={fileInput}
@@ -3133,7 +3602,14 @@ export function Composer({
           fileCount={files.length}
           assetLimits={assetLimits}
           capabilities={capabilities}
-          menuActions={menuActions}
+          menuActions={[
+            ...(menuActions ?? []),
+            ...(alternateDraft ? [{
+              id: "recover-alternate-draft",
+              label: "Recover Alternate Draft",
+              onSelect: () => restoreAlternateDraft(alternateDraft),
+            }] : []),
+          ]}
           buttonRef={capabilityButtonRef}
           visibleCapabilities={visibleCapabilities}
           onFiles={addFiles}
@@ -3275,12 +3751,10 @@ export function Composer({
       <ComposerNotices
         pastedText={draftMutationLocked ? undefined : pastedText}
         pastedTextBytes={pastedText ? utf8ByteLength(pastedText) : 0}
-        error={attachments.error ?? sendError}
-        compactError={!attachments.error&&submissionError}
+        error={attachments.error ?? draftSaveError ?? sendError}
+        compactError={!attachments.error && !draftSaveError && submissionError}
         attachmentError={Boolean(attachments.error)}
-        draftConflict={draftConflict?.conflict}
         failedDraftContents={failedDraftContents}
-        restoringDraft={restoringDraftConflict}
         mutationLocked={draftMutationLocked}
         onShowPastedText={() => {
           setPastedTextEditorValue(pastedText ?? "");
@@ -3289,491 +3763,13 @@ export function Composer({
         onRemovePastedText={() => {
           updatePastedText(undefined);
         }}
-        onRestoreDraft={() => {
-          if (draftMutationLockedRef.current || !draftConflict || restoringDraftConflict || !conversationDraftId) return;
-          const recovery = draftConflict;
-          const scope = conversationDraftId;
-          const recoveryWriteChain = draftWriteChain.current;
-          const scopeGeneration = draftGeneration.current;
-          const recoveryGeneration = ++draftConflictGeneration.current;
-          draftMutationLockedRef.current = true;
-          setDraftMutationLocked(true);
-          setRestoringDraftConflict(true);
-          setSendError(undefined);
-          void (async () => {
-            const uploadedIds: string[] = [];
-            let attemptedSnapshot = recovery.snapshot;
-            const discardUploads = () => Promise.all(uploadedIds.map(id =>
-              api.deleteDraftAttachment(scope, draftOwnerId, id).catch(() => undefined)));
-            try {
-              const restoredFiles: Array<{
-                file: File;
-                attachmentId: string;
-                fromId: string;
-              }> = [];
-              const unavailableAttachmentIds = new Set<string>();
-              let restoredPasteId: string | undefined;
-              const replacements = () => [
-                ...restoredFiles.map(({ fromId, attachmentId }) => ({
-                  fromId,
-                  toId: attachmentId,
-                })),
-                ...(recovery.snapshot.pastedTextAttachmentId && restoredPasteId
-                  ? [{
-                      fromId: recovery.snapshot.pastedTextAttachmentId,
-                      toId: restoredPasteId,
-                    }]
-                  : []),
-              ];
-              const putSnapshot = async (
-                snapshot: typeof recovery.snapshot,
-              ): Promise<ResolveConversationDraftConflictResponse> => {
-                const draft = await api.putConversationDraft(scope, withCapturedDraftSubmissions(scope, {
-                  text: snapshot.text,
-                  attachmentIds: snapshot.attachmentIds,
-                  ...(snapshot.pastedTextAttachmentId
-                    ? { pastedTextAttachmentId: snapshot.pastedTextAttachmentId }
-                    : {}),
-                  mentionBindings: snapshot.mentionBindings,
-                  ...(snapshot.pendingSubmission
-                    ? { pendingSubmission: snapshot.pendingSubmission }
-                    : {}),
-                  expectedRevision: recovery.conflict.current.revision,
-                  clientId: recoveryWriteChain.clientId,
-                  ownerId: draftOwnerId,
-                }, recovery.conflict.current));
-                return {
-                  conflictId: recovery.conflict.id,
-                  action: "restored",
-                  replayed: false,
-                  draft,
-                  attachmentReplacements: replacements(),
-                  unavailableAttachmentIds: [...unavailableAttachmentIds],
-                };
-              };
-              const resolution = await retryDraftRestoreForMissingAssets(
-                () => recovery.resolutionUnavailable
-                  ? putSnapshot(recovery.snapshot)
-                  : api.restoreConversationDraftConflict(
-                    scope,
-                    recovery.conflict.id,
-                    {
-                      ownerId: draftOwnerId,
-                      expectedRevision: recovery.conflict.current.revision,
-                      clientId: recoveryWriteChain.clientId,
-                    },
-                  ),
-                unavailableDraftConflictAttachmentIds,
-                async missingIds => {
-                  for (const fromId of missingIds) {
-                    const retained = recovery.snapshot.files.find(
-                      item => item.attachmentId === fromId,
-                    );
-                    if (retained) {
-                      const uploaded = await api.uploadDraftAttachment(
-                        scope,
-                        draftOwnerId,
-                        retained.file,
-                      );
-                      uploadedIds.push(uploaded.id);
-                      restoredFiles.push({
-                        file: retained.file,
-                        attachmentId: uploaded.id,
-                        fromId,
-                      });
-                    } else if (
-                      recovery.snapshot.pastedTextAttachmentId === fromId &&
-                      recovery.snapshot.pastedText !== undefined
-                    ) {
-                      const uploaded = await api.uploadDraftAttachment(
-                        scope,
-                        draftOwnerId,
-                        new File(
-                          [recovery.snapshot.pastedText],
-                          PASTED_TEXT_DRAFT_NAME,
-                          { type: "text/plain" },
-                        ),
-                      );
-                      uploadedIds.push(uploaded.id);
-                      restoredPasteId = uploaded.id;
-                    } else {
-                      unavailableAttachmentIds.add(fromId);
-                    }
-                  }
-                  attemptedSnapshot = restagedDraftConflictSnapshot(
-                    recovery.snapshot,
-                    restoredFiles,
-                    restoredPasteId,
-                    unavailableAttachmentIds,
-                  );
-                  return recovery.resolutionUnavailable
-                    ? putSnapshot(attemptedSnapshot)
-                    : api.restoreConversationDraftConflict(
-                        scope,
-                        recovery.conflict.id,
-                        {
-                          ownerId: draftOwnerId,
-                          expectedRevision: recovery.conflict.current.revision,
-                          clientId: recoveryWriteChain.clientId,
-                          attachmentReplacements: replacements(),
-                          unavailableAttachmentIds: [...unavailableAttachmentIds],
-                        },
-                      );
-                },
-              );
-              const draftQueryKey = queryKeys.conversationDraft.detail(scope, draftOwnerId);
-              const observed = queryClient.getQueryData<ConversationDraftDto>(draftQueryKey);
-              const canonical = resolvedDraftConflictDraft(resolution, observed);
-              if (!canonical) throw new Error("Restored draft state is unavailable.");
-              const applyingNewerCurrent = canonical !== resolution.draft;
-              const canonicalIds = new Set([
-                ...canonical.attachmentIds,
-                ...(canonical.pastedTextAttachmentId
-                  ? [canonical.pastedTextAttachmentId]
-                  : []),
-              ]);
-              await Promise.all(redundantDraftConflictUploadIds(uploadedIds, canonicalIds)
-                .map(id => api.deleteDraftAttachment(scope, draftOwnerId, id)
-                  .catch(() => undefined)));
-              const historicalByCanonicalId = new Map(
-                (resolution.attachmentReplacements ?? []).map(item => [
-                  item.toId,
-                  item.fromId,
-                ]),
-              );
-              const attachmentById = new Map(
-                (canonical.attachments ?? []).map(attachment => [
-                  attachment.id,
-                  attachment,
-                ]),
-              );
-              const locallyRestored = canonicalDraftConflictFiles(
-                recovery.snapshot.files,
-                canonical.attachmentIds,
-                resolution.attachmentReplacements,
-              );
-              const locallyRestoredById = new Map(
-                locallyRestored.files.map(item => [item.attachmentId, item.file]),
-              );
-              const restoredResults = await Promise.allSettled(
-                canonical.attachmentIds.map(async attachmentId => {
-                  const historicalId = historicalByCanonicalId.get(attachmentId) ??
-                    attachmentId;
-                  const retained = locallyRestoredById.get(attachmentId);
-                  if (retained) {
-                    return { file: retained, attachmentId, historicalId };
-                  }
-                  const attachment = attachmentById.get(attachmentId);
-                  if (!attachment) {
-                    throw Object.assign(
-                      new Error("Draft attachment metadata is unavailable."),
-                      { attachmentId, historicalId },
-                    );
-                  }
-                  return {
-                    file: await api.downloadDraftAttachment(attachment),
-                    attachmentId,
-                    historicalId,
-                  };
-                }),
-              );
-              const hydratedFiles = restoredResults.flatMap(result =>
-                result.status === "fulfilled" ? [result.value] : []);
-              const failedHydrations = restoredResults.flatMap((result, index) => {
-                if (result.status === "fulfilled") return [];
-                const id = canonical.attachmentIds[index]!;
-                const attachment = attachmentById.get(id);
-                return [{
-                  id,
-                  name: attachment?.name ?? "Staged attachment",
-                  kind: "attachment" as const,
-                  ...(attachment ? { attachment } : {}),
-                }];
-              });
-              let restoredPastedText: string | undefined;
-              let failedPaste: FailedDraftContent | undefined;
-              if (canonical.pastedTextAttachmentId) {
-                const historicalId = historicalByCanonicalId.get(
-                  canonical.pastedTextAttachmentId,
-                ) ?? canonical.pastedTextAttachmentId;
-                if (
-                  recovery.snapshot.pastedTextAttachmentId === historicalId &&
-                  recovery.snapshot.pastedText !== undefined
-                ) {
-                  restoredPastedText = recovery.snapshot.pastedText;
-                } else {
-                  try {
-                    if (!canonical.pastedTextAttachment) {
-                      throw new Error("Pasted-text metadata is unavailable.");
-                    }
-                    restoredPastedText = await (
-                      await api.downloadDraftAttachment(canonical.pastedTextAttachment)
-                    ).text();
-                  } catch {
-                    failedPaste = {
-                      id: canonical.pastedTextAttachmentId,
-                      name: "Pasted text",
-                      kind: "pasted-text",
-                      ...(canonical.pastedTextAttachment
-                        ? { attachment: canonical.pastedTextAttachment }
-                        : {}),
-                    };
-                  }
-                }
-              }
-              if (
-                recoveryGeneration !== draftConflictGeneration.current ||
-                scope !== activeDraftScopeRef.current ||
-                scopeGeneration !== draftGeneration.current ||
-                recoveryWriteChain !== draftWriteChain.current
-              ) {
-                return;
-              }
-              const explicitUnavailableFailures = (
-                resolution.unavailableAttachmentIds ?? []
-              ).flatMap(id => attemptedSnapshot.failedContents.some(item => item.id === id)
-                ? []
-                : [{
-                    id,
-                    name: recovery.snapshot.pastedTextAttachmentId === id
-                      ? "Pasted text"
-                      : "Staged attachment",
-                    kind: recovery.snapshot.pastedTextAttachmentId === id
-                      ? "pasted-text" as const
-                      : "attachment" as const,
-                  }]);
-              const restored = restoreDraftConflictSnapshot(
-                {
-                  ...attemptedSnapshot,
-                  text: canonical.text,
-                  attachmentIds: [...canonical.attachmentIds],
-                  files: hydratedFiles.map(({ file, attachmentId }) => ({
-                    file,
-                    attachmentId,
-                  })),
-                  ...(restoredPastedText !== undefined
-                    ? { pastedText: restoredPastedText }
-                    : { pastedText: undefined }),
-                  ...(canonical.pastedTextAttachmentId
-                    ? { pastedTextAttachmentId: canonical.pastedTextAttachmentId }
-                    : { pastedTextAttachmentId: undefined }),
-                  mentionBindings: [...(canonical.mentionBindings ?? [])],
-                  ...(canonical.pendingSubmission
-                    ? { pendingSubmission: canonical.pendingSubmission }
-                    : { pendingSubmission: undefined }),
-                  failedContents: [
-                    ...(applyingNewerCurrent
-                      ? []
-                      : attemptedSnapshot.failedContents.filter(item => {
-                          const canonicalId = (resolution.attachmentReplacements ?? [])
-                            .find(replacement => replacement.fromId === item.id)?.toId ?? item.id;
-                          return !canonicalIds.has(canonicalId);
-                        })),
-                    ...(applyingNewerCurrent ? [] : explicitUnavailableFailures),
-                    ...failedHydrations,
-                    ...(failedPaste ? [failedPaste] : []),
-                  ],
-                },
-                draftEditVersion.current,
-              );
-              recoveryWriteChain.ownedRevision = canonical.revision;
-              acknowledgeDraftTextRecovery(draftStorageKey, recoveryWriteChain.clientId, attemptedSnapshot, canonical.revision);
-              acknowledgeRecoveredText(recoveryWriteChain, attemptedSnapshot, canonical.revision);
-              draftRevision.current = canonical.revision;
-              markUserDraftMutation();
-              pendingSubmissionRef.current = restored.pendingSubmission;
-              draftEditVersion.current = restored.editVersion;
-              draftLocallyEdited.current = false;
-              draftAttachmentsLocallyEdited.current = false;
-              replaceText(restored.text);
-              setKnownMentionBindings(restored.mentionBindings);
-              replaceSnapshotDraftAttachments(restored.files);
-              const restoredFileIds = new Set(
-                restored.files.map(item => item.attachmentId),
-              );
-              unrestoredDraftAttachmentIds.current = restored.attachmentIds.filter(
-                id => !restoredFileIds.has(id),
-              );
-              for (const id of restored.attachmentIds) {
-                locallyRemovedDraftAttachmentIds.current.delete(id);
-              }
-              pastedTextMutationGeneration.current += 1;
-              pastedTextUploadGeneration.current += 1;
-              pastedTextAttachmentId.current = restored.pastedTextAttachmentId;
-              pastedTextUploadFailedFor.current = undefined;
-              setPastedTextUploading(false);
-              replacePastedText(restored.pastedText);
-              if (restored.pastedTextAttachmentId) {
-                locallyRemovedDraftAttachmentIds.current.delete(
-                  restored.pastedTextAttachmentId,
-                );
-              }
-              updateFailedDraftContents(restored.failedContents);
-              queryClient.setQueryData(draftQueryKey, canonical);
-              setDraftConflict(undefined);
-              setRestoringDraftConflict(false);
-              setDraftReadyVersion(value => value + 1);
-              // Focus can publish Lexical's previous document before React's
-              // canonical-text layout effect. Install the restored bytes first.
-              inputRef.current?.resetDocument(restored.text);
-              inputRef.current?.focus();
-            } catch (error) {
-              const stillOwnsRecovery = () =>
-                recoveryGeneration === draftConflictGeneration.current &&
-                scope === activeDraftScopeRef.current &&
-                scopeGeneration === draftGeneration.current &&
-                recoveryWriteChain === draftWriteChain.current;
-              if (!stillOwnsRecovery()) {
-                await discardUploads();
-                return;
-              }
-              if (error instanceof ApiRequestError &&
-                  (error.status === 409 || error.status === 404)) {
-                try {
-                  const [current, conflicts] = await Promise.all([
-                    api.getConversationDraft(scope, draftOwnerId),
-                    api.getConversationDraftConflicts(scope, draftOwnerId),
-                  ]);
-                  if (!stillOwnsRecovery()) return;
-                  const refreshed = refreshRecoverableDraftConflict(
-                    recovery,
-                    current,
-                    conflicts.conflicts,
-                  );
-                  const retryConflict = recovery.resolutionUnavailable
-                    ? conflicts.conflicts.findLast(candidate =>
-                        candidate.displaced.clientId === recoveryWriteChain.clientId)
-                    : undefined;
-                  queryClient.setQueryData(
-                    queryKeys.conversationDraft.detail(scope, draftOwnerId),
-                    current,
-                  );
-                  if (refreshed) {
-                    await discardUploads();
-                    setRestoringDraftConflict(false);
-                    setDraftConflict(refreshed);
-                    setSendError(
-                      "The saved draft changed again. Review your preserved version, then choose Restore again.",
-                    );
-                    return;
-                  }
-                  if (retryConflict) {
-                    recoveryWriteChain.ownedRevision = current.revision;
-                    draftRevision.current = current.revision;
-                    setDraftConflict(recoverableDraftConflict(
-                      { ...retryConflict, current },
-                      attemptedSnapshot,
-                    ));
-                    setRestoringDraftConflict(false);
-                    setSendError(
-                      "The saved draft changed again. Your preserved version is ready for an explicit Restore retry.",
-                    );
-                    return;
-                  }
-                  await discardUploads();
-                  recoveryWriteChain.ownedRevision = current.revision;
-                  draftRevision.current = current.revision;
-                  draftLocallyEdited.current = true;
-                  draftAttachmentsLocallyEdited.current = true;
-                  setDraftConflict(unresolvedRecoverableDraftConflict(recovery, current));
-                  setRestoringDraftConflict(false);
-                  setSendError(
-                    "This conflict was resolved elsewhere. Your preserved draft is unchanged; choose Restore again to save it against the latest revision.",
-                  );
-                  return;
-                } catch (refreshError) {
-                  if (!stillOwnsRecovery()) {
-                    await discardUploads();
-                    return;
-                  }
-                  await discardUploads();
-                  setRestoringDraftConflict(false);
-                  setSendError(
-                    refreshError instanceof Error
-                      ? `The draft changed again, but its current version could not be loaded: ${refreshError.message}`
-                      : "The draft changed again, but its current version could not be loaded.",
-                  );
-                  return;
-                }
-              }
-              await discardUploads();
-              setRestoringDraftConflict(false);
-              setSendError(
-                error instanceof Error
-                  ? `Your preserved draft could not be restored: ${error.message}`
-                  : "Your preserved draft could not be restored.",
-              );
-            } finally {
-              draftMutationLockedRef.current = false;
-              setDraftMutationLocked(false);
-              setRestoringDraftConflict(false);
-            }
-          })();
-        }}
-        onDiscardDraft={() => {
-          if (draftMutationLockedRef.current || !draftConflict || restoringDraftConflict || !conversationDraftId) return;
-          const conflictId = draftConflict.conflict.id;
-          const scope = conversationDraftId;
-          const recoveryWriteChain = draftWriteChain.current;
-          observeDraftTextRecovery(draftStorageKey, recoveryWriteChain.recoveryFence);
-          const generation = ++draftConflictGeneration.current;
-          const scopeGeneration = draftGeneration.current;
-          draftMutationLockedRef.current = true;
-          setDraftMutationLocked(true);
-          setRestoringDraftConflict(true);
-          setSendError(undefined);
-          void api.discardConversationDraftConflict(scope, draftOwnerId, conflictId)
-            .then(async resolution => {
-              if (generation !== draftConflictGeneration.current ||
-                  scope !== activeDraftScopeRef.current ||
-                  scopeGeneration !== draftGeneration.current ||
-                  recoveryWriteChain !== draftWriteChain.current) return;
-              const current = resolution.currentDraft ??
-                await api.getConversationDraft(scope, draftOwnerId);
-              if (generation !== draftConflictGeneration.current ||
-                  scope !== activeDraftScopeRef.current ||
-                  scopeGeneration !== draftGeneration.current ||
-                  recoveryWriteChain !== draftWriteChain.current) return;
-              recoveryWriteChain.ownedRevision = current.revision;
-              draftRevision.current = current.revision;
-              draftLocallyEdited.current = true;
-              draftAttachmentsLocallyEdited.current = true;
-              writeDraftTextRecovery(draftStorageKey, {
-                text: textRef.current,
-                mentionBindings: knownMentionBindings,
-                expectedRevision: current.revision,
-                clientId: recoveryWriteChain.clientId,
-              }, recoveryWriteChain.recoveryFence);
-              queryClient.setQueryData(
-                queryKeys.conversationDraft.detail(scope, draftOwnerId),
-                current,
-              );
-              setDraftConflict(undefined);
-              setRestoringDraftConflict(false);
-            })
-            .catch(error => {
-              if (generation !== draftConflictGeneration.current ||
-                  scope !== activeDraftScopeRef.current ||
-                  scopeGeneration !== draftGeneration.current) return;
-              setRestoringDraftConflict(false);
-              setSendError(
-                error instanceof Error
-                  ? `Your preserved draft could not be discarded: ${error.message}`
-                  : "Your preserved draft could not be discarded.",
-              );
-            })
-            .finally(() => {
-              draftMutationLockedRef.current = false;
-              setDraftMutationLocked(false);
-              setRestoringDraftConflict(false);
-            });
-        }}
         onRetryDraftContent={id => {
           void retryFailedDraftContent(id);
         }}
         onRemoveDraftContent={removeFailedDraftContent}
         onClearError={() => {
           setSendError(undefined);
+          setDraftSaveError(undefined);
           dispatchAttachments({ type: "clear_error" });
           if (pastedText) {
             pastedTextUploadFailedFor.current = undefined;

@@ -86,8 +86,9 @@ test('UI018 explicit clear invalidates stale background saves and cannot resurre
   assert.equal(readDraftTextRecovery('deliberate-clear'),undefined);assert.equal(window.localStorage.getItem('deliberate-clear'),null);
   assert.equal(writeDraftTextRecovery('deliberate-clear',draft('Unsent'),old),false);
   assert.equal(recoverDraftText('deliberate-clear',{revision:1,text:'Unsent'}).text,'');
-  assert.equal(recoverDraftText('deliberate-clear',{revision:2,text:''}).text,'');
-  assert.equal(recoverDraftText('deliberate-clear',{revision:3,text:'Unobserved late save'}).text,'','Keep the explicit clear pending under its original CAS, rather than resurrect late text');
+  assert.equal(recoverDraftText('deliberate-clear',{revision:2,text:'Unobserved late save'}).expectedRevision,1,'A divergent server snapshot cannot advance a pending clear');
+  assert.equal(recoverDraftText('deliberate-clear',{revision:3,text:''}),undefined,'Exact canonical clear acknowledges the recovery record');
+  assert.equal(recoverDraftText('deliberate-clear',{revision:4,text:'Newer saved draft'}),undefined,'An acknowledged clear cannot shadow newer work');
   assert.equal(readDraftTextRecovery('untouched-chat').text,'Other Chat');
 });
 test('UI018 a late send acknowledgement cannot retire identical newly authored text',t=>{

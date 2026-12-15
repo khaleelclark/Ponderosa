@@ -103,11 +103,18 @@ export function writeDraftTextRecovery(key: string | undefined, value: DraftText
   return true;
 }
 
-export function discardDraftTextRecovery(key: string | undefined, clientId: string, revision: number, fence?: DraftRecoveryFence): void {
+export function discardDraftTextRecovery(
+  key: string | undefined,
+  clientId: string,
+  revision: number,
+  fence?: DraftRecoveryFence,
+  editable: Pick<DraftTextRecovery, "text" | "mentionBindings"> = { text: "", mentionBindings: [] },
+): void {
   if (!key || !owns(key, fence)) return;
   const captureId = fence?.edit ?? createClientId("clear:");
-  persist(key, { text: "", mentionBindings: [], attachmentIds: [], clientId, expectedRevision: revision, captureId, cleared: true });
-  writeChatState(key, "");
+  persist(key, { text: editable.text, mentionBindings: editable.mentionBindings, attachmentIds: [],
+    clientId, expectedRevision: revision, captureId, cleared: true });
+  writeChatState(key, editable.text);
   if (fence) fence.observed = captureId;
 }
 
@@ -126,7 +133,7 @@ export function acknowledgeDraftTextRecovery(key: string | undefined, clientId: 
   if (!key || !pending || pending.clientId !== clientId) return;
   const expectedRevision = Math.max(pending.expectedRevision, revision);
   persist(key, matches(pending, saved)
-    ? { ...pending, text: "", mentionBindings: [], attachmentIds: [], attachments: [], pastedText: undefined, pastedTextAttachmentId: undefined, pastedTextAttachment: undefined, expectedRevision, retired: pending.cleared ? undefined : true }
+    ? { ...pending, text: "", mentionBindings: [], attachmentIds: [], attachments: [], pastedText: undefined, pastedTextAttachmentId: undefined, pastedTextAttachment: undefined, expectedRevision, retired: true }
     : { ...pending, expectedRevision });
 }
 
@@ -144,9 +151,6 @@ export function recoverDraftText(key: string | undefined,
 ): DraftTextRecovery | undefined {
   const pending = key ? current(key) : undefined;
   if (!pending || pending.retired) return undefined;
-  if (pending.cleared) {
-    return { ...pending, expectedRevision: canonical.text.trim() ? pending.expectedRevision : Math.max(pending.expectedRevision, canonical.revision) };
-  }
   if (canonical.revision >= pending.expectedRevision && matches(pending, { text: canonical.text,
     mentionBindings: canonical.mentionBindings ?? [], attachmentIds: canonical.attachmentIds ?? [], pastedTextAttachmentId: canonical.pastedTextAttachmentId })) {
     acknowledgeDraftTextRecovery(key, pending.clientId, pending, canonical.revision);
