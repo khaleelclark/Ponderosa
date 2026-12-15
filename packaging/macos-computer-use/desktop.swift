@@ -46,6 +46,11 @@ func matchingBounds(_ first: CGRect, _ second: CGRect) -> Bool {
         abs(first.width - second.width) <= 2 && abs(first.height - second.height) <= 2
 }
 
+func backgroundWindow<Window>(tracked: Window?, listed: [Window], same: (Window, Window) -> Bool) -> Window? {
+    if let tracked { return listed.first { same($0, tracked) } }
+    return listed.count == 1 ? listed.first : nil
+}
+
 func point(_ frame: CGRect, x: Int?, y: Int?, width: Int, height: Int) throws -> CGPoint {
     guard let x, let y, x >= 0, y >= 0, x < width, y < height else { throw Refused.invalidInput }
     return CGPoint(x: frame.minX + (CGFloat(x) + 0.5) * frame.width / CGFloat(width),
@@ -249,7 +254,15 @@ final class BackgroundApp: NSObject, NSApplicationDelegate {
 
     private func currentWindow() -> AXUIElement? {
         guard let application else { return nil }
-        return attribute(application, kAXFocusedWindowAttribute) ?? attribute(application, kAXMainWindowAttribute)
+        func eligible(_ candidate: AXUIElement) -> Bool {
+            let minimized: Bool? = attribute(candidate, kAXMinimizedAttribute)
+            return owned(candidate) && minimized != true && bounds(candidate) != nil
+        }
+        let focused: AXUIElement? = attribute(application, kAXFocusedWindowAttribute)
+        let main: AXUIElement? = attribute(application, kAXMainWindowAttribute)
+        if let preferred = [focused, main].compactMap({ $0 }).first(where: eligible) { return preferred }
+        let listed: [AXUIElement] = attribute(application, kAXWindowsAttribute) ?? []
+        return backgroundWindow(tracked: window, listed: listed.filter(eligible), same: { CFEqual($0, $1) })
     }
 
     private func selectedWindow() async throws -> (AXUIElement, SCWindow, CGRect)? {
@@ -430,6 +443,10 @@ struct DesktopHelper {
             precondition(matchingBounds(frame, frame.offsetBy(dx: 1, dy: 1)))
             precondition(!matchingBounds(frame, frame.offsetBy(dx: 3, dy: 0)))
             precondition(!backgroundSafeRole(kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole))
+            precondition(backgroundWindow(tracked: nil, listed: [1], same: ==) == 1)
+            precondition(backgroundWindow(tracked: nil, listed: [1, 2], same: ==) == nil)
+            precondition(backgroundWindow(tracked: 2, listed: [1, 2], same: ==) == 2)
+            precondition(backgroundWindow(tracked: 2, listed: [1], same: ==) == nil)
             do {
                 _ = try point(frame, x: 100, y: 0, width: 100, height: 50)
                 preconditionFailure("out-of-window click was accepted")
