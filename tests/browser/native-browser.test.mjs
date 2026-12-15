@@ -65,6 +65,7 @@ test('checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload 
       await assert.rejects(async () => driver.click('#apply'), 'Automation continued while manual control owned the browser');
       await driver.resumeAutomation(); assert.equal(driver.manualState(), 'automation');
       assert.deepEqual(driver.processIdentity, processBefore, 'Resume replaced the browser process');
+      assert.equal((await driver.pages()).activePageId, original, 'Resume replaced the original page identity');
       assert.match(await driver.inspect('#message'), /Harmless typed value/, 'Resume lost the existing page state');
       if (multiPage) {
         const resumed = await driver.pages();
@@ -77,6 +78,7 @@ test('checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload 
         await driver.resumeAutomation();
         const returned = await driver.pages();
         assert.equal(returned.pages.find(page => page.active)?.url, alternate);
+        assert.equal(returned.activePageId, other.pageId, 'Second return lost the selected page identity');
         assert.match(await driver.inspect('#message'), /Alternate tab state/);
       }
     } else t.diagnostic(`${process.platform} uses actual isolated headless Chrome; native manual desktop control is Linux-only. Native UI/manual control remains unqualified.`);

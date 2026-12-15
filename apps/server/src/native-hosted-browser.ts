@@ -32,7 +32,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
   let state: "manual" | "connecting" | "automation" = "manual";
   let connection: ApprovedChromeConnection | undefined, driver: ChromeCdpDriver | undefined;
   let approval: AbortController | undefined;
-  let returnTargetId: string | undefined;
+  let returnPage: ReturnType<ChromeCdpDriver["activePageIdentity"]>;
   let connectionFailure: string | undefined;
   let pages: BrowserPagesInfo = { activePageId: "manual", pages: [{ pageId: "manual", url: "about:blank", title: "Manual browser", active: true, isNew: false, closable: false }] };
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
@@ -40,7 +40,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     revision++; state = "manual";
     const previousApproval = approval; approval = undefined; previousApproval?.abort();
     const previousDriver = driver, previousConnection = connection;
-    returnTargetId = previousDriver?.activeTargetId() ?? returnTargetId;
+    returnPage = previousDriver?.activePageIdentity() ?? returnPage;
     driver = undefined; connection = undefined;
     previousDriver?.detachMechanics(); previousConnection?.disconnect();
   };
@@ -149,11 +149,11 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
           connected = await ApprovedChromeConnection.connect(profileDir, { signal: controller.signal });
           if (closed || controller.signal.aborted) throw new Error("Browser resume cancelled.");
           connection = connected;
-          const attached = await ChromeCdpDriver.attachOwned(chrome, display!, connected, profileDir, onConsole, onPageEvent, authority, returnTargetId);
+          const attached = await ChromeCdpDriver.attachOwned(chrome, display!, connected, profileDir, onConsole, onPageEvent, authority, returnPage);
           if (closed || controller.signal.aborted) { attached.detachMechanics(); throw new Error("Browser resume cancelled."); }
           const nextPages = await attached.pages();
           if (closed || controller.signal.aborted) { attached.detachMechanics(); throw new Error("Browser resume cancelled."); }
-          driver = attached; pages = nextPages; returnTargetId = undefined;
+          driver = attached; pages = nextPages; returnPage = undefined;
           connectionFailure = undefined;
           state = "automation"; revision++;
           connected.onClose(() => { if (connection === connected && !closed) { connectionFailure = connected!.failureReason(); void pause(); } });
