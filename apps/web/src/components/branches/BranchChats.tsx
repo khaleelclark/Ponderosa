@@ -40,9 +40,9 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const searchText=search.trim();
  useEffect(()=>{setPicker(false);setSearch('')},[branchId,executionId]);
  const route=branchRoute.workspace;
- const linkedOwner=diagnostic||Boolean(branchRoute.attentionId);
+ const linkedOwner=standalone||diagnostic||Boolean(branchRoute.attentionId);
  const routeAgentId=route&&'agentId'in route?route.agentId:undefined;
- const routedAgent=useRoutedAgent(routeAgentId);
+ const routedAgent=useRoutedAgent(routeAgentId,standalone);
  const exactAgent=!routedAgent.isError&&routedAgent.data?.agent.id===routeAgentId?routedAgent.data?.agent:undefined;
  const originatingChatId=route?.kind==='agent'&&route.chatReturn?.conversationId===branchRoute.chatId?branchRoute.chatId:undefined;
  const chatId=linkedOwner?branchRoute.chatId??'':(route&&'conversationId'in route?route.conversationId:undefined)??originatingChatId??(routeAgentId?exactAgent?.conversationId:branchRoute.chatId)??'';
@@ -52,7 +52,7 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const [capabilityDirty,setCapabilityDirty]=useState(false);
  useBranchDraftGuard('chat-capabilities',capabilityDirty);
  const client=useQueryClient(),[agentCreate,setAgentCreate]=useState<{projectId:string;conversationId:string;managerAgentId?:string}>(),[agentCreatePending,setAgentCreatePending]=useState(false),[error,setError]=useState('');
- const chatPages=useInfiniteQuery({queryKey:['branch-chats',branchId,executionId,'pages'],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestCollectionPage<BranchContextDto>(`/api/branches/${branchId}/chats?limit=100${executionId?'&executionId='+encodeURIComponent(executionId):''}${pageParam?'&cursor='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,refetchInterval:5000});
+ const chatPages=useInfiniteQuery({queryKey:['branch-chats',branchId,executionId,'pages'],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestCollectionPage<BranchContextDto>(`/api/branches/${branchId}/chats?limit=100${executionId?'&executionId='+encodeURIComponent(executionId):''}${pageParam?'&cursor='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,enabled:!standalone,refetchInterval:standalone?false:5000});
  const searches=useInfiniteQuery({queryKey:['branch-chats',branchId,executionId,'search',searchText],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestCollectionPage<BranchContextDto>(`/api/branches/${branchId}/chats?limit=100&search=${encodeURIComponent(searchText)}${executionId?'&executionId='+encodeURIComponent(executionId):''}${pageParam?'&cursor='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,enabled:picker&&Boolean(searchText),refetchInterval:picker&&searchText?5000:false});
  const chats={...chatPages,data:chatPages.data?uniqueBy(chatPages.data.pages.flatMap(page=>page.items),chat=>chat.id):undefined};
  const choices=searchText?searches:chatPages,choiceRows=uniqueBy(choices.data?.pages.flatMap(page=>page.items)??[],chat=>chat.id);
@@ -66,7 +66,8 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const linkedOwnerMatches=!owner.isError&&ownerMatches&&owner.data?.projectId===route?.projectId&&
   (!routeAgentId||exactAgent?.conversationId===chatId&&exactAgent.projectId===route?.projectId);
  const chat=linkedOwner?(linkedOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
- const project=useQuery({queryKey:['project',chat?.projectId],queryFn:()=>realApi.getProject(chat!.projectId),enabled:Boolean(chat)});
+ const projectId=standalone?route?.projectId:chat?.projectId;
+ const project=useQuery({queryKey:['project',projectId],queryFn:()=>realApi.getProject(projectId!),enabled:Boolean(projectId)});
  const preferences=useWorkspacePreferences(),preferenceWriter=useWorkspacePreferencesWriter();
  useEffect(()=>{if(!branchRoute.creationKey&&!routeAgentId&&!chatId&&chats.data?.length===1){const c=chats.data[0]!;openChat(c.id,c.projectId,true)}},[chatId,chats.data,branchRoute.creationKey,routeAgentId]);
  useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!linkedOwner&&!owner.isError&&!branchRoute.creationKey&&chatId&&context?.id===chatId&&context.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
@@ -131,11 +132,11 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
   <WorkspaceQueryErrors reportOnly={Boolean(missingRead?.error)} reads={[workspaceRead(`agent:${routeAgentId}`,"Agent",routedAgent),workspaceRead(`branch:${branchId}`,"Unread Status",unread),workspaceRead(`branch:${branchId}`,"Chats",chats),workspaceRead(`chat:${chatId}`,"Chat",owner,Boolean(chat)),workspaceRead(`project:${chat?.projectId}`,"Project",project),workspaceRead("workspace","Preferences",preferences)]}/>
   {error&&<Alert severity="error" onClose={()=>setError('')}>{error}</Alert>}
   {missingRead&&Boolean(missingRead.error)&&<WorkspaceQueryError initial read={missingRead}/>}
-  {chats.isPending&&<Typography>Loading Chats…</Typography>}{chatId&&owner.isPending&&!listedChat&&<Typography>Locating Chat…</Typography>}
+  {!standalone&&chats.isPending&&<Typography>Loading Chats…</Typography>}{chatId&&owner.isPending&&!listedChat&&<Typography>Locating Chat…</Typography>}
   {chats.isSuccess&&!chats.data?.length&&<Typography color="text.secondary">{executionId?'No temporary Chats. See Persistent Chats for standing Agents.':'No persistent Chats. Script-only workflows need none.'}</Typography>}
   {chats.isSuccess&&(chats.data?.length??0)>1&&!chatId&&<Typography color="text.secondary">Choose a Chat to inspect or work with its Agents.</Typography>}
   {owner.data?.branchId&&(owner.data.branchId!==branchId||(owner.data.executionId??undefined)!==(executionId??undefined))&&<Typography>Opening the Chat’s owning workflow execution…</Typography>}
-  {chat&&project.data&&preferences.data&&<>
+  {chat&&project.data&&(!standalone||!project.isError)&&preferences.data&&<>
    <Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex',flexDirection:'column',overflow:'hidden'}}><WorkspaceReadOnlyContext.Provider value={Boolean(executionId)||diagnostic}><ProjectBrowserContext.Provider value={{projectId:chat.projectId,open:url=>{setBrowserRequest({url,requestId:++browserRequestSequence.current});setRoute({kind:'browser',projectId:chat.projectId,conversationId:chat.id})},openAgent:(agentId,runId)=>setRoute({kind:'browser',projectId:chat.projectId,agentId,runId})}}><ResourceSettingsContext.Provider value={executionId?{}:{render:(kind,id)=><>{kind==='agent'&&<OutputAgentDesignation agentId={id}/>}<CapabilityPolicyEditor key={`${kind}:${id}`} scopeKind={kind} onDirtyChange={setCapabilityDirty} endpoint={`/api/branches/${branchId}/${kind==='chat'?'chats':'agents'}/${id}/capabilities`}/></>,confirmClose:()=>!capabilityDirty||guard(()=>{})}}><PrimaryHeaderActionsScope><ProjectShell directConversation={standalone} conversationTitleControl={composedChatTitle?<Box sx={{flex:1,minWidth:0,py:.5}}>{chatPicker}</Box>:undefined} projectId={chat.projectId} project={project.data} route={scopedWorkspaceRoute!} browserOverlayHost={browserOverlayHost} browserOverlay={browserOverlay} onCloseBrowserOverlay={onCloseBrowserOverlay} engines={engines} preferences={preferences.data}
     onPreferences={patch=>{void preferenceWriter.enqueueAndWait(patch).catch((e:Error)=>setError(e.message))}}
     decisionReviewAction={<BranchNotifications presentation="button" label="View Decision"/>}

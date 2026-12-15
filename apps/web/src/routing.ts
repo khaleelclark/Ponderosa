@@ -1,3 +1,4 @@
+import { preloadAssistantRuntime } from "./assistantRuntime";
 // Lightweight URL-driven navigation (no router dependency). Durable URLs let a
 // refresh or browser back/forward restore the Chat or Agent selection:
 //
@@ -306,7 +307,11 @@ export function useRoute(): {
   route: Route;
   navigate(route: Route, options?: { replace?: boolean }): boolean;
 } {
-  const [route, setRoute] = useState<Route>(() => initialWorkspaceLocation().route);
+  const [route, setRoute] = useState<Route>(() => {
+    const { route } = initialWorkspaceLocation();
+    if (route.kind === "assistant") preloadAssistantRuntime();
+    return route;
+  });
 
   const currentRoute = useRef(route);
   currentRoute.current = route;
@@ -325,6 +330,7 @@ export function useRoute(): {
       if (next.replacement) {
         window.history.replaceState(null, "", next.replacement);
       }
+      if (next.route.kind === "assistant") preloadAssistantRuntime();
       setRoute(next.route);
     };
     const initial = initialWorkspaceLocation();
@@ -351,6 +357,7 @@ export function useRoute(): {
     }
     const path = routeToPath(next);
     if (path === `${window.location.pathname}${window.location.search}`) {
+      if (next.kind === "assistant") preloadAssistantRuntime();
       setRoute(next);
       return true;
     }
@@ -361,6 +368,7 @@ export function useRoute(): {
     } else {
       window.history.pushState(null, "", path);
     }
+    if (next.kind === "assistant") preloadAssistantRuntime();
     setRoute(next);
     return true;
   }, []);

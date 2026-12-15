@@ -14,16 +14,28 @@ import type {AssistantMountApi,AssistantMountProps,AssistantMountWindow} from '.
 
 setStandaloneProductScope('branches');
 let root:Root|undefined;
-let queryClient:QueryClient|undefined;
+const queryClient = new QueryClient({defaultOptions:{queries:{staleTime:15_000,refetchOnWindowFocus:true}}});
 function render(props:AssistantMountProps){
- if(!root||!queryClient)return;
+ if(!root)return;
  root.render(<StrictMode><QueryClientProvider client={queryClient}><ThemeProvider theme={createPonderosaTheme(props.colorMode,'assistant')}><MutationNotificationProvider notifier={props.notify}><MobileNavigationProvider onOpen={props.onOpenNavigation}><PrimaryHeaderActionsProvider onOpenProviderSettings={props.onOpenProviderSettings}><WorkspaceErrorBoundary title="Assistant could not display its conversation."><OutputAgentApp embedded colorMode={props.colorMode} onToggleColorMode={props.onToggleColorMode} returnTo={props.returnTo} onIdentityChanged={props.onIdentityChanged}/></WorkspaceErrorBoundary></PrimaryHeaderActionsProvider></MobileNavigationProvider></MutationNotificationProvider></ThemeProvider></QueryClientProvider></StrictMode>);
 }
 const api:AssistantMountApi={
  // The separately bundled roots share one document and must generate distinct accessible IDs.
- mount(host,props){if(root)throw Error('Assistant already mounted');queryClient=new QueryClient({defaultOptions:{queries:{staleTime:15_000,refetchOnWindowFocus:true}}});root=createRoot(host,{identifierPrefix:'assistant-'});render(props);},
+ mount(host,props){
+  if(root)throw Error('Assistant already mounted');
+  root=createRoot(host,{identifierPrefix:'assistant-'});
+  try { render(props); }
+  catch (error) { root.unmount();root=undefined;throw error; }
+ },
  update(props){render(props);},
- unmount(){root?.unmount();queryClient?.clear();root=undefined;queryClient=undefined;},
+ unmount(){
+  root?.unmount();
+  root=undefined;
+  // Reauthorize the exact owner on return before displaying cached history.
+  queryClient.removeQueries({predicate:({queryKey})=>queryKey[0]==='assistant-status'||
+   queryKey[0]==='branch-chat-owner'||(queryKey[0]==='agent'&&queryKey[2]===1)});
+  void queryClient.invalidateQueries({refetchType:'none'});
+ },
  canLeave:confirmUnsavedNavigation,
  blockers:reloadBlockers,
  productScope:currentProductScope,

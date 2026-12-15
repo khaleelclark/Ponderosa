@@ -88,7 +88,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  },[assistant,hasAssistant,savedTimeZone,client]);
  const output=useQuery({queryKey:['output-app',id],enabled:!assistant&&Boolean(id),retry:false,queryFn:({signal})=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(id!)}`,{signal}),refetchInterval:15000});
  const engines=useQuery({queryKey:['output-app-engines'],queryFn:()=>realApi.listEngines()});
- const app=assistant?status.data?.app:output.data;
+ const app=assistant?(status.isError?undefined:status.data?.app):output.data;
  const displayName=app?.title??(assistant?'Assistant':'Chat');
  useEffect(()=>{if(assistant)document.title=`${displayName} · Ponderosa`;},[assistant,displayName]);
  const ownerKey=app?`${app.branchId}:${app.chatId}:${app.agentId}`:'';
@@ -216,7 +216,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   {!app&&assistant&&status.data?.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography color="text.secondary">Assistant will be ready after you connect a provider with an available model.</Typography><Button href="/settings/providers">Open Provider Settings</Button></Stack>}
   {!app&&assistant&&status.data?.initialized&&!status.data.waitingForProvider&&<Stack spacing={1.5} alignItems="center" justifyContent="center" sx={{flex:1,p:3,textAlign:'center'}}><Typography component="h2" sx={{fontSize:'1.5rem',fontWeight:600}}>Your Assistant Is Paused</Typography><Typography color="text.secondary">Enable Assistant to continue your conversation.</Typography><Button disabled={busy} onClick={()=>void configure(true)}>Enable Assistant</Button></Stack>}
   {!app&&(assistant?status.isPending||busy:output.isPending)&&<Stack role="status" alignItems="center" justifyContent="center" spacing={2} sx={{flex:1,p:3}}><CircularProgress size={24}/><Typography color="text.secondary">Opening your conversation…</Typography></Stack>}
-  {app&&route&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats standalone browserOverlayHost={browserOverlayHost} browserOverlay={browserRoute} onCloseBrowserOverlay={closeBrowser} branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
+  {app&&route?.branchId===app.branchId&&route.chatId===app.chatId&&<Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex'}}><BranchChats key={ownerKey} standalone browserOverlayHost={browserOverlayHost} browserOverlay={browserRoute} onCloseBrowserOverlay={closeBrowser} branchId={app.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} branchRoute={route} onNavigate={next=>{
    if(assistant&&next.workspace?.kind==='browser'){
     browserTrigger.current=document.activeElement instanceof HTMLElement?document.activeElement:undefined;
     closeActivity();setBrowserRoute(next.workspace);return true;
