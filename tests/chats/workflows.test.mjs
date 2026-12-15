@@ -862,6 +862,10 @@ test('missing draft attachments do not block startup or enter new stale-revision
  const recovered=f.ok(await f.api('GET',`${url}?ownerId=${ownerId}`));
  assert.equal(recovered.text,'Preserved draft text');
  assert.deepEqual(recovered.attachments,[]);
+ const unchanged=f.ok(await f.api('PUT',url,{ownerId,clientId:'other-tab',text:recovered.text,attachmentIds:[missing],expectedRevision:0}));
+ assert.equal(unchanged.revision,recovered.revision);
+ const edited=f.ok(await f.api('PUT',url,{ownerId,clientId,text:'Edited existing draft',attachmentIds:[missing],expectedRevision:recovered.revision}));
+ assert.equal(edited.text,'Edited existing draft');
  const stale=await f.api('PUT',url,{ownerId,clientId:'stale-tab',text:'Stale editor text',attachmentIds:[missing],expectedRevision:0});
  assert.equal(stale.status,400);
  assert.deepEqual(stale.body.unavailableAttachmentIds,[missing]);

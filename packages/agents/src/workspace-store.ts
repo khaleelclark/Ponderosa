@@ -1387,6 +1387,14 @@ export class WorkspaceStore {
     };
   }
 
+  wouldDisplaceDraft(current: ConversationDraftDto, input: PutConversationDraftRequest): boolean {
+    if (input.captureMetadataOnly) return false;
+    const contentRevision = this.draftContentRevisions.get(this.draftKey(current.conversationId, current.ownerId)) ?? 0;
+    // Capture bookkeeping can advance the revision without invalidating an edit.
+    return (input.expectedRevision < contentRevision || input.expectedRevision > current.revision) &&
+      !sameDraftContent(current, { ...input, attachmentIds: [...new Set(input.attachmentIds)] });
+  }
+
   putDraft(conversationId: string, input: PutConversationDraftRequest): ConversationDraftDto {
     const ownerId = input.ownerId ?? "legacy";
     const current = this.getDraft(conversationId, ownerId);
@@ -1413,10 +1421,7 @@ export class WorkspaceStore {
     const attachmentIds = [...new Set(input.attachmentIds)];
     const mentionBindings = input.mentionBindings ?? [];
     const sameContent = sameDraftContent(current, { ...input, attachmentIds, mentionBindings });
-    const contentRevision = this.draftContentRevisions.get(this.draftKey(conversationId, ownerId)) ?? 0;
-    // An intervening capture update may advance the revision without changing
-    // edit authority. An intervening edit or clear invalidates even the same writer.
-    if (!sameContent && (input.expectedRevision < contentRevision || input.expectedRevision > current.revision)) {
+    if (this.wouldDisplaceDraft(current, input)) {
       const displaced: ConversationDraftConflictDto["displaced"] = {
         conversationId,
         text: input.text,

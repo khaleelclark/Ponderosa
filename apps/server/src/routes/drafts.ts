@@ -765,7 +765,7 @@ export function registerDraftRoutes(
     WorkspaceStore,
     "cursor" | "discardDraftConflict" | "draftConflictResolution" |
     "getDraft" | "listDraftConflicts" | "putDraft" |
-    "restoreDraftConflict"
+    "restoreDraftConflict" | "wouldDisplaceDraft"
   >,
   maxAttachmentsPerMessage: number,
   publishWorkspaceSince: (cursor: number) => unknown,
@@ -860,11 +860,13 @@ export function registerDraftRoutes(
             throw error;
           }
         };
-        // Already saved references can remain in an editor that still needs
-        // attachment recovery. Only new editable references need admission.
+        // Keep missing references in their existing editor for recovery. An alternate
+        // draft must validate them again before it can retain its own references.
+        const displacesDraft = workspace.wouldDisplaceDraft(current, body);
         const referencedIds = [
-          ...(body.captureMetadataOnly ? [] : body.attachmentIds.filter(id => !current.attachmentIds.includes(id))),
-          ...(!body.captureMetadataOnly && body.pastedTextAttachmentId && body.pastedTextAttachmentId !== current.pastedTextAttachmentId
+          ...(body.captureMetadataOnly ? [] : body.attachmentIds.filter(id => displacesDraft || !current.attachmentIds.includes(id))),
+          ...(!body.captureMetadataOnly && body.pastedTextAttachmentId &&
+            (displacesDraft || body.pastedTextAttachmentId !== current.pastedTextAttachmentId)
             ? [body.pastedTextAttachmentId] : []),
           ...(body.pendingSubmissions ?? []).filter(pending => !body.retirePendingSubmissionIds?.includes(pending.idempotencyKey) && !draftPendingSubmissionRetired(current, pending)).flatMap(pending => [
             ...(pending.draftAttachmentIds ?? []), ...(pending.editableDraftAttachmentIds ?? []),
