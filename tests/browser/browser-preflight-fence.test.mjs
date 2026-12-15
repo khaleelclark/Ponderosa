@@ -49,6 +49,7 @@ for (const startedInput of [false, true]) {
       returned = true;
       return value;
     });
+    const takeover = assert.rejects(manager.setControl(scope, 'agent'), { statusCode: 409 });
     const afterFence = assert.rejects(manager.act(scope, { action: 'click', selector: '#late' }), { statusCode: 409 });
     await Promise.resolve();
     assert.equal(returned, false);
@@ -56,7 +57,8 @@ for (const startedInput of [false, true]) {
 
     await earlier;
     const handoff = await fence;
-    await afterFence;
+    await Promise.all([takeover, afterFence]);
+    assert.equal(manager.get(scope.agentId).controlOwner, 'operator');
     assert.equal(handoff.preflightNonDispatch, !startedInput);
     assert.equal(handoff.controlOwner, 'operator');
     assert.equal(handoff.controlEpoch, grant.controlEpoch + 1);

@@ -670,8 +670,9 @@ test('Branches can consent to one expected tab without a desktop device key', as
   } finally { await f.dispose(); }
 });
 
-for (const wholeChrome of [false, true]) test(`local submission consumes the attempt before transport and keeps click evidence separate from inspection (whole Chrome: ${wholeChrome})`, { timeout: 30000 }, async () => {
+for (const wholeChrome of [false, true]) test(`local submission consumes the attempt before transport and keeps click evidence separate from inspection (whole Chrome: ${wholeChrome})`, { timeout: 30000 }, async t => {
   const { fixture } = await import('../shared/fixture.mjs');
+  const { BrowserSessionManager } = await import('../../apps/server/dist/browser-session-manager.js');
   const { AgentStore } = await import('../../packages/agents/dist/index.js');
   const { randomUUID } = await import('node:crypto');
   const origin = 'https://ponderosa.example';
@@ -692,6 +693,8 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     }
   }
   let client;
+  const inspecting = Promise.withResolvers(), releaseInspection = Promise.withResolvers();
+  let holdInspection = true;
   try {
     const chat = await f.createChat('Local submission fixture');
     const agent = await f.createIdleAgent(chat, 'Application fixture agent');
@@ -720,7 +723,14 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
         let value;
         if (command.action === 'pages') value = { activePageId: pageId, pages: [{ ...target, url: pageUrl, title: 'Fixture' }] };
         else if (command.action === 'info') value = { url: pageUrl, title: 'Fixture', width: 1280, height: 720 };
-        else if (command.action === 'inspect') value = 'Synthetic confirmation';
+        else if (command.action === 'inspect') {
+          if (holdInspection) {
+            holdInspection = false;
+            inspecting.resolve();
+            await releaseInspection.promise;
+          }
+          value = 'Synthetic confirmation';
+        }
         else {
           assert.equal(command.action, 'submissionClick');
           assert.deepEqual(command.args, { selector: '#submit', ...target });
@@ -742,11 +752,33 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
       owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch,
     }));
     assert.equal(firstGrant.activePageId, pageId);
-    assert.match(JSON.stringify(f.ok(await f.tool(preparation, 'ponderosa_browser_inspect', {}))), /Synthetic confirmation/);
-    const fence = f.ok(await f.api('PUT', root + '/browser/control', {
+    const inspection = f.tool(preparation, 'ponderosa_browser_inspect', {});
+    await inspecting.promise;
+    const fenceQueued = Promise.withResolvers(), takeoverQueued = Promise.withResolvers();
+    const setControl = BrowserSessionManager.prototype.setControl;
+    const control = t.mock.method(BrowserSessionManager.prototype, 'setControl', function (scope, owner, epoch, preflight) {
+      const queued = setControl.call(this, scope, owner, epoch, preflight);
+      if (preflight) fenceQueued.resolve();
+      if (owner === 'agent') takeoverQueued.resolve();
+      return queued;
+    });
+    const pendingFence = f.api('PUT', root + '/browser/control', {
       owner: 'operator', expectedControlEpoch: firstGrant.controlEpoch,
       preflight: { sessionId: session.id, pageId, agentId: agent.id, runId: firstGrant.controllerRunId },
-    }));
+    });
+    await fenceQueued.promise;
+    const takeover = f.tool(preparation, 'ponderosa_browser_take_control', {});
+    await Promise.race([takeover, takeoverQueued.promise]);
+    releaseInspection.resolve();
+    const fence = f.ok(await pendingFence);
+    assert.match(JSON.stringify(f.ok(await inspection)), /Synthetic confirmation/);
+    control.mock.restore();
+    const rejected = await takeover;
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.body.code, 'shared_browser_operator_handoff_required');
+    const afterFence = f.ok(await f.api('GET', root + '/browser'));
+    assert.equal(afterFence.controlOwner, 'operator');
+    assert.equal(afterFence.controlEpoch, firstGrant.controlEpoch + 1);
     assert.equal(fence.preflightNonDispatch, true);
     assert.equal(fence.controlOwner, 'operator');
     preparation.finish();
@@ -800,6 +832,7 @@ for (const wholeChrome of [false, true]) test(`local submission consumes the att
     f.ok(await f.api('POST', path + '/detached', {}, headers));
     await client;
   } finally {
+    releaseInspection.resolve();
     await f.dispose();
     await client;
   }

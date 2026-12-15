@@ -1092,6 +1092,10 @@ export function registerAgentRuntimeToolRoutes(
         case "screenshot":
           return { session: sessionManager.get(scope.agentId), artifact: await sessionManager.captureArtifact(scope) };
         case "take_control":
+          if (borrowingProjectBrowser) {
+            return reply.code(409).send({ code: "shared_browser_operator_handoff_required",
+              error: "Only the operator can give an Agent control of a shared browser." });
+          }
           return { session: await sessionManager.setControl(scope, "agent") };
         case "close": {
           if (borrowingProjectBrowser) {

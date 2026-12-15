@@ -512,7 +512,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_take_control",
-    description: "Return browser input control to the agent. Control ownership is explicit so agent and operator input cannot race.",
+    description: "Return input control of the Run’s private browser to the Agent. Shared browsers require an operator handoff.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
   },
   {

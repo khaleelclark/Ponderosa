@@ -1235,7 +1235,8 @@ export class BrowserSessionManager {
     preflight?: { sessionId: string; pageId: string; agentId: string; runId: string },
   ): Promise<BrowserSessionDto & { preflightNonDispatch?: boolean }> {
     const session = this.ready(scope);
-    if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
+    const controlEpoch = expectedEpoch ?? session.dto.controlEpoch;
+    if (controlEpoch !== session.dto.controlEpoch) {
       throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
     }
     if (preflight && (owner !== "operator" || scope.owner?.kind !== "chat" || session.dto.id !== preflight.sessionId ||
@@ -1252,13 +1253,13 @@ export class BrowserSessionManager {
     }
     if (owner === "agent" && session.driver.manualState?.() && session.driver.manualState() !== "automation") throw new BrowserSessionError("Resume agent control explicitly before giving an agent control.", 409);
     return this.pageAction(scope, session, undefined, undefined, async driver => {
-      if (expectedEpoch !== undefined && expectedEpoch !== session.dto.controlEpoch) {
+      if (controlEpoch !== session.dto.controlEpoch) {
         throw new BrowserSessionError("browser control changed in another tab; refresh before interacting", 409);
       }
       let preflightNonDispatch: boolean | undefined;
       if (preflight) {
         const scopeGrant = session.preflightGrant;
-        if (session.dto.controlOwner !== "agent" || !scopeGrant || scopeGrant.epoch !== expectedEpoch ||
+        if (session.dto.controlOwner !== "agent" || !scopeGrant || scopeGrant.epoch !== controlEpoch ||
             scopeGrant.agentId !== preflight.agentId || scopeGrant.runId !== preflight.runId ||
             session.dto.activePageId !== preflight.pageId || driver.localActionUncertain?.()) {
           throw new BrowserSessionError("The preflight browser grant changed or is uncertain.", 409);
@@ -1278,9 +1279,8 @@ export class BrowserSessionManager {
         // A control handoff is not navigation or teardown. Keep attached files
         // and their staging alive so taking over cannot destroy an open draft.
         await driver.cancelPendingFileChooser("control_changed");
-        if (preflight && (session.dto.controlOwner !== "agent" || session.dto.controlEpoch !== expectedEpoch ||
-            session.controlRevocationPending)) {
-          throw new BrowserSessionError("The preflight browser grant changed during handoff.", 409);
+        if (session.dto.controlEpoch !== controlEpoch || session.controlRevocationPending) {
+          throw new BrowserSessionError("Browser control changed during handoff.", 409);
         }
         session.dto = {
           ...session.dto, controlOwner: owner, controlEpoch: session.dto.controlEpoch + 1,
