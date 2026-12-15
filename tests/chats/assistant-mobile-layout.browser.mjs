@@ -115,12 +115,15 @@ try {
           await activity.getByText('Synthetic review is pending',{exact:true}).waitFor();
           await activity.getByRole('button',{name:'Close Activity'}).click();
           await editor.fill('Draft preserved across Browser');
+          // Let the composer resize settle before recording reading intent.
+          await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
           await region.evaluate(element=>{
             element.dispatchEvent(new WheelEvent('wheel',{deltaY:-180}));
             element.scrollTop-=180;
             element.dispatchEvent(new Event('scroll'));
           });
-          await page.waitForTimeout(150);
+          const latest=page.getByRole('button',{name:'Scroll to latest'});
+          await latest.waitFor();
           const beforeBrowser=await region.evaluate(element=>element.scrollTop);
           await page.getByRole('button',{name:'Open Browser',exact:true}).click();
           const back=page.getByRole('button',{name:'Back to Assistant chat'});
@@ -138,7 +141,7 @@ try {
           await back.click();
           assert.equal(await editor.textContent(),'Draft preserved across Browser');
           assert(Math.abs(await region.evaluate(element=>element.scrollTop)-beforeBrowser)<=2);
-          await page.getByRole('button',{name:'Scroll to latest'}).click();
+          await latest.click();
 
           const marker = `Intake fixture ${name} ${width}`;
           f.plans.set(assistant.agentId,[{run:async session=>{
