@@ -1952,11 +1952,13 @@ export class BrowserSessionManager {
     return dto;
   }
 
-  admitRuntimeFormPreparation(scope: BrowserScope, token: string): string | undefined {
+  admitRuntimeFormPreparation(scope: BrowserScope, token: string) {
     const session = this.sessions.get(scope.agentId);
-    if (!session || session.dto.status !== "ready" || session.dto.controlOwner !== "agent" ||
-        session.runtimeForm?.admissionToken !== token || !session.runtimeForm.checkApproval()) return;
-    return session.runtimeForm.actorRunId;
+    const form = session?.runtimeForm;
+    if (!form || form.admissionToken !== token || !form.checkApproval()) return;
+    const opening = session.dto.status === "opening" && form.entry.startsWith("https://");
+    if (!opening && (session.dto.status !== "ready" || session.dto.controlOwner !== "agent")) return;
+    return { runId: form.actorRunId, opening };
   }
 
   closeRuntimeForm(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string) {

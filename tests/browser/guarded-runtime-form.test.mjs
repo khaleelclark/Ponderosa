@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { Resolver } from 'node:dns/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -265,6 +267,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(authorityReply));
   });
   const env = { PONDEROSA_JOB_RADAR_BRANCH_ID: '', PONDEROSA_GUARDED_FORM_ENROLLMENT: '',
+    PONDEROSA_GUARDED_FORM_HTTPS_PINS: '', PONDEROSA_GUARDED_FORM_HTTPS_BLOCKED_IPS: '',
     PONDEROSA_GUARDED_FIXTURE_APPROVAL_BRANCH_ID: branch.id, PONDEROSA_GUARDED_FIXTURE_APPROVAL_ORIGIN: approvalPeer,
     PONDEROSA_GUARDED_FIXTURE_APPROVAL_TOKEN: token,
     PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin, enrolledOrigin].join(','),
@@ -760,8 +763,8 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   runId = randomUUID();
   const entryUrl = enrolledOrigin + '/entry';
   const acceptance = { destination: enrolledOrigin + '/apply', status: 201, receiptProperty: 'confirmation' };
-  const assign = (receipt) => {
-    const input = { runId, applicationId: randomUUID(), listingId: randomUUID(), entryUrl };
+  const assign = (receipt, assignedEntry = entryUrl) => {
+    const input = { runId, applicationId: randomUUID(), listingId: randomUUID(), entryUrl: assignedEntry };
     assigned.set(input.listingId, { ...input, projectId, chatId: conversationId, agentId,
       ...(receipt && { acceptance: receipt }) });
     return input;
@@ -785,12 +788,13 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   enrolledDocument = staticForm;
   assert.equal(await API('open', makePacket(plainOrigin, false)).then(r => r.reason), 'unsupported_packet_or_network_manifest');
 
-  async function review(input) {
+  async function review(input, pin) {
     const proposed = await inspectEnrollment(input);
     assert.equal(proposed.status, 'proposed_for_review', JSON.stringify(proposed));
     assert.equal(proposed.method, 'POST');
     assert.equal(proposed.encoding, 'multipart/form-data');
-    assert.equal(proposed.network.destination, enrolledOrigin + '/apply');
+    assert.equal(proposed.network.destination, new URL('/apply', input.entryUrl).href);
+    assert.equal(proposed.network.enrollment.address, pin);
     assert.deepEqual(proposed.network.resources, []);
     assert.equal(proposed.network.enrollment.documentSha256, sha(staticForm));
     renewedDecision = workspace.createDecision({ projectId, agentId, conversationId, runId,
@@ -859,6 +863,123 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   ]);
   t.diagnostic('Ordinary inspection derived the action on a newly allocated origin. Native review and guarded release sent one POST and observed one authority-backed acceptance.');
   t.diagnostic('Untrusted origin, wrong assignment, competing or unknown action, changed document and changed receipt caused zero POSTs. A second approved release without receipt authority sent once and stayed uncertain.');
+  if (process.env.PONDEROSA_TEST_TLS_DIR) {
+    const fixtureName = 'approved-enrollment.test';
+    const wrongName = 'wrong-enrollment.test';
+    const approvedIp = '11.22.33.44', trapIp = '11.22.33.45';
+    const fixtureOrigin = 'https://' + fixtureName;
+    const tlsDir = process.env.PONDEROSA_TEST_TLS_DIR;
+    const tls = { key: await readFile(path.join(tlsDir, 'site.key')), cert: await readFile(path.join(tlsDir, 'site.crt')) };
+    const tlsRows = [];
+    let trapConnections = 0, badTls = 0, postMode = 'accepted', expectedFence;
+    const answerServer = createTlsServer(tls, async (req, res) => {
+      tlsRows.push({ method: req.method, path: req.url, address: req.socket.localAddress,
+        sni: req.socket.servername, host: req.headers.host });
+      if (req.method === 'GET' && req.url === '/entry') {
+        return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(staticForm);
+      }
+      if (req.method === 'POST' && req.url === '/apply') {
+        assert.equal(await readFile(expectedFence.file, 'utf8'), expectedFence.digest);
+        assert.equal(req.headers.cookie, undefined);
+        assert.equal(req.headers.authorization, undefined);
+        assert.equal(req.headers['x-ponderosa-form-review'], undefined);
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        assert.ok(Buffer.concat(chunks).length <= 128 * 1024);
+        const form = await new Response(Buffer.concat(chunks), { headers: { 'content-type': req.headers['content-type'] } }).formData();
+        assert.equal(form.get('surname'), 'Synthetic');
+        assert.deepEqual(Buffer.from(await form.get('document').arrayBuffer()), bytes);
+        if (postMode === 'redirect') return res.writeHead(307, { location: '/redirect-target' }).end();
+        if (postMode === 'drop') return res.destroy();
+        return res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ confirmation: 'tls-receipt' }));
+      }
+      return res.writeHead(404).end();
+    });
+    answerServer.on('tlsClientError', () => { badTls++; });
+    const trapServer = createTlsServer(tls, (_req, res) => res.writeHead(500).end());
+    trapServer.on('connection', () => { trapConnections++; });
+    for (const [server, ip] of [[answerServer, approvedIp], [trapServer, trapIp]]) {
+      server.listen(443, ip);
+      await once(server, 'listening');
+      t.after(() => new Promise(resolve => server.close(resolve)));
+    }
+    let dns = [trapIp, approvedIp];
+    const resolver = t.mock.method(Resolver.prototype, 'resolve4', async name => {
+      assert.ok([fixtureName, wrongName].includes(name), name);
+      return dns;
+    });
+    const input = assign(undefined, fixtureOrigin + '/entry');
+    assert.equal((await API('capabilities')).httpsEnrollment, undefined);
+    assert.equal((await inspectEnrollment(input)).reason, 'untrusted_enrollment_origin');
+    process.env.PONDEROSA_GUARDED_FORM_HTTPS_BLOCKED_IPS = '11.22.33.46';
+    process.env.PONDEROSA_GUARDED_FORM_HTTPS_PINS = JSON.stringify({ [fixtureOrigin]: approvedIp, ['https://' + wrongName]: approvedIp });
+    assert.equal((await API('capabilities')).httpsEnrollment, 'pinned-static-multipart-v1');
+    const rejectedHandshake = once(answerServer, 'tlsClientError');
+    assert.equal((await inspectEnrollment(assign(undefined, 'https://' + wrongName + '/entry'))).reason,
+      'native_multipart_form_unverified');
+    assert.equal(tlsRows.length, 0);
+    await rejectedHandshake;
+    assert.equal(badTls, 1);
+    for (const changed of [[trapIp], [approvedIp, '127.0.0.1'], []]) {
+      dns = changed;
+      assert.equal((await inspectEnrollment(input)).status, 'blocked');
+      assert.equal(tlsRows.length, 0);
+    }
+    dns = [trapIp, approvedIp];
+
+    const rule = { destination: fixtureOrigin + '/apply', status: 201, receiptProperty: 'confirmation' };
+    const posts = () => tlsRows.filter(row => row.method === 'POST');
+    const accepted = await review(assign(rule, fixtureOrigin + '/entry'), approvedIp);
+    const getsBeforeOpen = tlsRows.filter(row => row.method === 'GET').length;
+    const owner = await prepare(accepted, false, enrolledMapping);
+    assert.equal(tlsRows.filter(row => row.method === 'GET').length, getsBeforeOpen + 2,
+      'Core re-inspection and the broker document fetch each use the enrolled TLS destination');
+    assert.equal(posts().length, 0);
+    dns = [trapIp];
+    assert.equal((await API('release', accepted, owner)).status, 'blocked');
+    assert.equal((await API('read_attempt', accepted)).status, 'not_released');
+    assert.equal(posts().length, 0);
+    dns = [trapIp, approvedIp];
+    const prepareFence = (packet) => {
+      const id = sha(JSON.stringify([projectId, conversationId, agentId, packet.applicationId]));
+      expectedFence = { file: path.join(data, 'guarded-form-attempts', id),
+        digest: sha(JSON.stringify(parseRuntimeFormPacket(packet))) };
+    };
+    prepareFence(accepted);
+    const success = await API('release', accepted, owner);
+    assert.equal(success.status, 'acceptance_observed', JSON.stringify(success));
+    assert.equal(success.receipt, 'tls-receipt');
+    assert.equal(posts().length, 1);
+    assert.equal((await API('close', accepted, owner)).status, 'closed');
+    const uncertain = [];
+    for (const variant of ['no-qualified-receipt', 'redirect', 'drop']) {
+      const packet = await review(assign(variant === 'no-qualified-receipt' ? undefined : rule, fixtureOrigin + '/entry'), approvedIp);
+      const state = await prepare(packet, false, enrolledMapping);
+      const before = posts().length;
+      prepareFence(packet);
+      postMode = variant;
+      assert.equal((await API('release', packet, state)).status, 'released_or_unknown');
+      assert.equal((await API('release', packet, state)).status, 'released_or_unknown');
+      assert.equal(posts().length, before + 1);
+      assert.equal((await API('close', packet, state)).status, 'closed');
+      uncertain.push(packet);
+    }
+    await app.close();
+    runId = randomUUID();
+    address = await open();
+    assert.deepEqual(await API('read_attempt', accepted), success);
+    for (const packet of uncertain) {
+      assert.equal((await API('read_attempt', packet)).status, 'released_or_unknown');
+      assert.equal((await API('open', packet)).status, 'released_or_unknown');
+    }
+    assert.equal(posts().length, 4);
+    assert.equal(tlsRows.filter(row => row.path === '/redirect-target').length, 0);
+    assert.equal(trapConnections, 0);
+    assert.ok(resolver.mock.callCount() >= 12);
+    assert.ok(tlsRows.every(row => row.address === approvedIp && row.sni === fixtureName && row.host === fixtureName));
+    t.diagnostic('HTTPS wire: original hostname verified, wrong hostname rejected, zero connections to DNS alternate, zero application POSTs before release.');
+    t.diagnostic('HTTPS wire: four claimed attempts, four bounded POSTs on the approved address, one verified receipt, three uncertain outcomes, zero redirect or replay requests.');
+  }
   assert.equal(stray, 0);
   t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
   t.diagnostic('Radio label bound to its opaque value. Hidden-input and metadata references were bound to their exact document.');

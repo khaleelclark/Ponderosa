@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
-import { enrollmentHtml, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest,
+import { enrollmentHtml, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, runtimeFormTarget,
   type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormJsonEvidence, type RuntimeFormMapping } from "./runtime-form-contract.js";
 
 type PausedFormRequest = {
@@ -125,12 +125,13 @@ export class RuntimeFormBrowser {
         const staticResource = network.resources.includes(request.url);
         if (event.resourceType === "Document" ? request.url !== network.entry && !network.documents?.includes(request.url)
           : !staticResource && !suggestionAllowed) return await deny("unapproved_resource_or_lookup");
-        needsAdmission = event.resourceType !== "Document" && !staticResource;
-        observedSuggestion = needsAdmission && Boolean(suggestion?.choice && suggestionAllowed);
+        needsAdmission = Boolean(network.enrollment?.address) || (event.resourceType !== "Document" && !staticResource);
+        observedSuggestion = Boolean(suggestion?.choice && suggestionAllowed);
       } else {
         return await deny("unclassified_request");
       }
       if (this.resourceCount++ >= 100) return await deny("preparation_request_limit");
+      const target = await runtimeFormTarget(url.href, network.enrollment?.address);
       if (needsAdmission) {
         const { admission } = this.verified;
         const permit = await fetch(admission.url, { redirect: "error", method: "POST",
@@ -141,7 +142,7 @@ export class RuntimeFormBrowser {
           return await deny("preparation_run_or_approval_changed");
         }
       }
-      const response = await runtimeFormRequest(url.href, body, this.stop.signal);
+      const response = await runtimeFormRequest(target, body, this.stop.signal);
       if (response.status < 200 || response.status >= 300) return await deny("resource_failed_or_redirected");
       if (network.enrollment && (response.status !== 200 || !enrollmentHtml.test(response.contentType ?? "") ||
           createHash("sha256").update(response.body).digest("hex") !== network.enrollment.documentSha256)) {

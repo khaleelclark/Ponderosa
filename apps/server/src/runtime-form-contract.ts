@@ -1,5 +1,8 @@
 import { existsSync } from "node:fs";
-import { request } from "node:http";
+import { request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { checkServerIdentity } from "node:tls";
+import { guardedHttpsAvailable, guardedHttpsPin, guardedHttpsUrl, verifyGuardedHttpsPin } from "./runtime-form-https.js";
 
 type RuntimeFormUpload = { url: string; receiptProperty: string; finalPart: string } &
   ({ encoding?: undefined; part: string } | { encoding: "raw"; part?: undefined });
@@ -21,7 +24,7 @@ export interface RuntimeFormNetwork {
   entry: string;
   destination: string;
   resources: string[];
-  enrollment?: { listingId: string; documentSha256: string };
+  enrollment?: { listingId: string; documentSha256: string; address?: string };
   documents?: string[];
   suggestion?: { url: string; parameter: string; answer: string;
     choice?: { items?: string[]; label: string; value: string } };
@@ -84,11 +87,14 @@ export const runtimeFormEnrollment = () => process.env.PONDEROSA_GUARDED_FORM_EN
 export function allowedRuntimeFormEntry(value: unknown): URL | undefined {
   const entry = loopbackUrl(value);
   if (entry && process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").includes(entry.origin)) return entry;
+  const https = guardedHttpsUrl(value);
+  if (https && guardedHttpsPin(https)) return https;
 }
 
 export function runtimeFormAvailable(): boolean {
   return process.platform === "linux" && process.arch === "x64" && existsSync("/usr/bin/setpriv") &&
-    Boolean(process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").every(value => loopbackUrl(value + "/")?.origin === value));
+    (guardedHttpsAvailable() ||
+      Boolean(process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").every(value => loopbackUrl(value + "/")?.origin === value)));
 }
 
 const validJsonPath = (path: unknown): path is string[] => Array.isArray(path) && path.length > 0 && path.length <= 6 &&
@@ -141,7 +147,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
   const entries = Object.entries(answers);
   if (!entries.length || entries.length > 40 ||
       entries.some(([k, v]) => !matches(k, part) || !bounded(v, 2000))) return;
-  const entry = allowedRuntimeFormEntry(network.entry), destination = loopbackUrl(network.destination);
+  const entry = allowedRuntimeFormEntry(network.entry);
+  const destination = entry?.protocol === "https:" ? guardedHttpsUrl(network.destination) : loopbackUrl(network.destination);
   if (!entry || !destination || destination.origin !== entry.origin || destination.href === entry.href) return;
   if (!Array.isArray(network.resources) || network.resources.length > 40) return;
   if (network.documents !== undefined && (!Array.isArray(network.documents) || network.documents.length > 8)) return;
@@ -169,7 +176,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
   if (runtimeFormEnrollment() ? !enrollment : network.enrollment !== undefined) return;
   if (enrollment && (!matches(enrollment.listingId, formId) || !matches(enrollment.documentSha256, formHash) ||
       entry.pathname === destination.pathname || network.resources.length || network.documents !== undefined ||
-      network.upload !== undefined || network.suggestion !== undefined || network.jsonRelease !== undefined)) return;
+      network.upload !== undefined || network.suggestion !== undefined || network.jsonRelease !== undefined ||
+      (entry.protocol === "https:" ? enrollment.address !== guardedHttpsPin(entry) : enrollment.address !== undefined))) return;
   const choice = formObject(suggestion?.choice);
   if (suggestion?.choice !== undefined && (!choice || !matches(choice.label, part) || !matches(choice.value, part) ||
       choice.label === choice.value || (choice.items !== undefined && !validJsonPath(choice.items)))) return;
@@ -183,7 +191,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
     reviewHash: packet.reviewHash, receiptId: packet.receiptId,
     network: {
       entry: entry.href, destination: destination.href, resources: resources.map(url => url!.href),
-      ...(enrollment && { enrollment: { listingId: enrollment.listingId as string, documentSha256: enrollment.documentSha256 as string } }),
+      ...(enrollment && { enrollment: { listingId: enrollment.listingId as string, documentSha256: enrollment.documentSha256 as string,
+        ...(entry.protocol === "https:" && { address: enrollment.address as string }) } }),
       ...(documents && { documents: documents.map(url => url!.href) }),
       ...(suggestion && { suggestion: {
         url: suggestion.url as string, parameter: suggestion.parameter as string, answer: suggestion.answer as string,
@@ -295,18 +304,37 @@ export function runtimeFormJson(packet: RuntimeFormPacket, uploadReceipt: string
   return { bytes: Buffer.from(JSON.stringify(body)), contentType: "application/json" };
 }
 
-export function runtimeFormRequest(url: string, body?: { bytes: Buffer; contentType: string }, signal?: AbortSignal,
+export async function runtimeFormTarget(value: string, address?: string) {
+  const https = guardedHttpsUrl(value);
+  if (https) return { url: https, address: await verifyGuardedHttpsPin(https, address) };
+  const url = loopbackUrl(value);
+  if (!url || address !== undefined) throw new Error("The guarded request destination is unavailable.");
+  return { url };
+}
+
+export function runtimeFormRequest(target: Awaited<ReturnType<typeof runtimeFormTarget>>,
+  body?: { bytes: Buffer; contentType: string }, signal?: AbortSignal,
   receiptBinding?: { attemptId: string; reviewHash: string },
 ) {
+  const { url, address } = target;
+  if (url.protocol === "https:" && (!address || guardedHttpsPin(url) !== address)) {
+    throw new Error("The enrolled HTTPS address changed.");
+  }
+  if (address && body && body.bytes.length > 128 * 1024) throw new Error("The guarded HTTPS body exceeds its size limit.");
   const deadline = AbortSignal.timeout(6000);
+  // A new direct agent for this request has no proxy settings or reused sockets.
+  const agent = address ? new HttpsAgent({ keepAlive: false, maxSockets: 1 }) : undefined;
   return new Promise<{ status: number; contentType?: string; body: Buffer }>((resolve, reject) => {
-    // One direct HTTP connection. No redirects, proxies, or resend behavior.
-    const req = request(url, { method: body ? "POST" : "GET", agent: false,
+    const options = {
+      method: body ? "POST" : "GET",
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       ...(body && { headers: { "content-type": body.contentType, "content-length": body.bytes.length,
-        ...(receiptBinding && { "x-ponderosa-form-attempt": receiptBinding.attemptId, "x-ponderosa-form-review": receiptBinding.reviewHash }),
+        // The loopback fixture can correlate synthetic sends. Real endpoints
+        // receive only the reviewed payload and its HTTP framing.
+        ...(!address && receiptBinding && { "x-ponderosa-form-attempt": receiptBinding.attemptId, "x-ponderosa-form-review": receiptBinding.reviewHash }),
       } }),
-    }, response => {
+    };
+    const receive = (response: import("node:http").IncomingMessage) => {
       let size = 0;
       const chunks: Buffer[] = [];
       const cap = body ? 4096 : 1024 * 1024;
@@ -319,8 +347,15 @@ export function runtimeFormRequest(url: string, body?: { bytes: Buffer; contentT
         if (!response.complete || response.statusCode === undefined) return reject(new Error("Incomplete guarded response."));
         resolve({ status: response.statusCode, contentType: response.headers["content-type"], body: Buffer.concat(chunks) });
       });
-    });
+    };
+    // Keep the original HTTP Host, TLS SNI and certificate hostname. The
+    // connection sees only the already verified IPv4 address, with no fallback.
+    const req = address ? httpsRequest(url, { ...options, agent, hostname: address, family: 4,
+      headers: { ...options.headers, host: url.host },
+      servername: url.hostname, rejectUnauthorized: true, minVersion: "TLSv1.2",
+      checkServerIdentity: (_hostname, certificate) => checkServerIdentity(url.hostname, certificate),
+    }, receive) : httpRequest(url, { ...options, agent: false }, receive);
     req.once("error", reject);
     req.end(body?.bytes);
-  });
+  }).finally(() => agent?.destroy());
 }

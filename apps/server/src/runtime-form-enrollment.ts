@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { DOMParser } from "@xmldom/xmldom";
 import { jobRadarService, readJobRadarResponse } from "./job-radar-service.js";
-import { allowedRuntimeFormEntry, enrollmentHtml, loopbackUrl, runtimeFormRequest, type RuntimeFormNetwork } from "./runtime-form-contract.js";
+import { allowedRuntimeFormEntry, enrollmentHtml, loopbackUrl, runtimeFormRequest, runtimeFormTarget, type RuntimeFormNetwork } from "./runtime-form-contract.js";
+
+import { guardedHttpsPin, guardedHttpsUrl } from "./runtime-form-https.js";
 
 type Assignment = { projectId: string; chatId: string; agentId: string; runId: string;
   applicationId: string; listingId: string; entryUrl: string };
@@ -58,7 +60,8 @@ function nativeDestination(bytes: Buffer, entry: URL): string | undefined {
   }
   const action = form.getAttribute("action")?.trim();
   if (submitters !== 1 || !action) return;
-  const destination = loopbackUrl(new URL(action, entry).href);
+  const parseUrl = entry.protocol === "https:" ? guardedHttpsUrl : loopbackUrl;
+  const destination = parseUrl(new URL(action, entry).href);
   if (destination?.origin === entry.origin && destination.pathname !== entry.pathname) return destination.href;
 }
 
@@ -67,13 +70,16 @@ export async function inspectRuntimeForm(input: Assignment, recheck: () => boole
   if (!entry) return { status: "blocked", reason: "untrusted_enrollment_origin" } as const;
   const listing = await assignedListing(input);
   if (!listing || !recheck()) return { status: "blocked", reason: "listing_or_entry_unverified" } as const;
-  const response = await runtimeFormRequest(entry.href);
+  const address = entry.protocol === "https:" ? guardedHttpsPin(entry) : undefined;
+  const target = await runtimeFormTarget(entry.href, address);
+  if (!recheck()) return { status: "blocked", reason: "listing_or_entry_unverified" } as const;
+  const response = await runtimeFormRequest(target);
   const destination = response.status === 200 && enrollmentHtml.test(response.contentType ?? "") &&
     nativeDestination(response.body, entry);
   if (!destination || !recheck()) return { status: "blocked", reason: "native_multipart_form_unverified" } as const;
   const receipt = acceptance(listing.acceptance, destination);
   const network: RuntimeFormNetwork = { entry: entry.href, destination, resources: [],
-    enrollment: { listingId: input.listingId, documentSha256: createHash("sha256").update(response.body).digest("hex") },
+    enrollment: { listingId: input.listingId, documentSha256: createHash("sha256").update(response.body).digest("hex"), ...(address && { address }) },
     ...(receipt && { acceptance: receipt }) };
   return { status: "proposed_for_review", method: "POST", encoding: "multipart/form-data", network } as const;
 }

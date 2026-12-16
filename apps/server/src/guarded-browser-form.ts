@@ -7,9 +7,11 @@ import type { FastifyInstance } from "fastify";
 import { guardedAttemptConsumer, guardedFixtureScope, readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "./browser-session-manager.js";
 import { formHash, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormAvailable,
-  runtimeFormEnrollment, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, type RuntimeFormPacket } from "./runtime-form-contract.js";
+  runtimeFormEnrollment, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, runtimeFormTarget, type RuntimeFormPacket } from "./runtime-form-contract.js";
 
 import { enrollmentAuthorityMatches, inspectRuntimeForm } from "./runtime-form-enrollment.js";
+
+import { guardedHttpsAvailable } from "./runtime-form-https.js";
 
 const directory = "guarded-form-attempts";
 const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -35,8 +37,10 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
   app.post("/internal/guarded-browser-form-admission", async (request, reply) => {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/u.exec(request.headers.authorization ?? "")?.[1];
     if (!isLoopback(request) || !token) return reply.code(404).send();
-    const run = manager.admitRuntimeFormPreparation({ agentId: chatBrowserOwnerId(chatId), projectId, runId: "", conversationId: chatId }, token);
-    if (!run || !resolveScope(agentId, run, chatId, false)) return reply.code(404).send();
+    const admitted = manager.admitRuntimeFormPreparation({ agentId: chatBrowserOwnerId(chatId), projectId, runId: "", conversationId: chatId }, token);
+    const scope = admitted && resolveScope(agentId, admitted.runId, chatId, admitted.opening);
+    if (!scope || scope.projectId !== projectId || scope.conversationId !== chatId ||
+        scope.actorAgentId !== agentId || scope.actorRunId !== admitted.runId) return reply.code(404).send();
     return reply.code(204).header("Cache-Control", "no-store").send();
   });
   app.post<{ Body: unknown }>("/internal/guarded-browser-form", {
@@ -57,7 +61,8 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
       release: "one-shot-multipart", releaseEncodings: ["multipart", "json"],
       jsonValueSources: ["radio-label", "document-reference"], uploadEncodings: ["multipart", "raw"],
       approvedPacketReplacement: "exact-pre-dispatch",
-      ...(runtimeFormEnrollment() && { enrollment: "scoped-native-multipart-v1" }), liveEmployerForms: false };
+      ...(runtimeFormEnrollment() && { enrollment: "scoped-native-multipart-v1" }),
+      ...(guardedHttpsAvailable() && { httpsEnrollment: "pinned-static-multipart-v1" }), liveEmployerForms: false };
     const runId = body.runId;
     const scopedRun = (discovery = false) => {
       const scope = typeof runId === "string" && formId.test(runId) && resolveScope(agentId, runId, chatId, discovery);
@@ -191,11 +196,12 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
           if (enrollment && !await enrollmentAuthorityMatches(enrollment, packet.network)) {
             return hold("reviewed_form_enrollment_changed");
           }
+          const target = await runtimeFormTarget(packet.network.destination, packet.network.enrollment?.address);
           check();
           if (!fresh?.() || !recheck()) return hold("native_approval_or_run_changed");
           claimStarted = true;
           if (!consume(attemptId, packetHash)) return evidence();
-          const result = await runtimeFormRequest(packet.network.destination, form, undefined, { attemptId, reviewHash: packet.reviewHash });
+          const result = await runtimeFormRequest(target, form, undefined, { attemptId, reviewHash: packet.reviewHash });
           const acceptance = packet.network.acceptance;
           if (acceptance && result.status === acceptance.status && /^application\/json(?:\s*;|$)/iu.test(result.contentType ?? "")) {
             const receipt = formObject(JSON.parse(result.body.toString("utf8")))?.[acceptance.receiptProperty];
