@@ -1034,6 +1034,9 @@ export class BrowserSessionManager {
     if (this.owned(scope).dto.manualControl) throw new BrowserSessionError("Use Resume agent control to keep this manual browser and its open tabs. Close it explicitly before starting a replacement.", 409);
     this.assertAdmission(scope);
     const session = this.owned(scope);
+    if (session.runtimeForm) {
+      throw new BrowserSessionError("Reopen the exact approved packet through the guarded form contract.", 409, "guarded_form_browser_required");
+    }
     if (session.dto.location === "local") throw new BrowserSessionError("Disconnect and reconnect the tab from the local browser extension.", 409);
     if (session.dto.status === "opening" && session.opening) return session.opening;
     const retained = this.retainedBrowsers.beginCleanup(session.dto);

@@ -205,6 +205,8 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
   const basic = makePacket(plainOrigin, false);
   assert.equal((await API('capabilities')).preparation, 'runtime-form-v1');
   const first = await prepare(basic);
+  await assert.rejects(manager.reconnect(scope()), /guarded form contract/);
+  assert.equal(manager.get(scope().agentId).id, first.sessionId);
   assert.equal(plainLog.length, 0);
   assert.equal((await API('release', basic, { ...first, runId: randomUUID() })).status, 'blocked');
   assert.equal((await API('release', { ...basic, answers: { name: 'Changed' } }, first)).status, 'blocked');

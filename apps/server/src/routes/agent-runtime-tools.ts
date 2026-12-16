@@ -723,6 +723,15 @@ export function registerAgentRuntimeToolRoutes(
     const localScope = projectBrowserScope(chatOwnerId);
     const chatBrowser = projectBrowserSessions.get(localScope.agentId);
     let initialChatGrant = projectBrowserGrants.get(chatOwnerId);
+    const runtimeForm = active.runtimeFormBrowserGrant;
+    if (runtimeForm && (requestedSelection !== undefined || initialChatGrant !== runtimeForm.grant ||
+        chatBrowser?.status !== "ready" || chatBrowser.id !== runtimeForm.sessionId ||
+        chatBrowser.controlOwner !== "agent" || chatBrowser.controlEpoch !== runtimeForm.controlEpoch ||
+        !["open", "inspect", "navigate", "act", "console", "network", "screenshot"].includes(operation) ||
+        (operation === "act" && request.body.consequence === "submission"))) {
+      return reply.code(409).send({ code: "guarded_form_browser_required",
+        error: "This Run may prepare only its exact guarded Chat browser. Use the approved form contract to attach, release, or close." });
+    }
     if (active.finalSubmissionGrant) {
       if (initialChatGrant !== active.finalSubmissionGrant || requestedSelection !== undefined ||
           !["act", "inspect", "console", "network", "recording_start", "recording_stop", "screenshot", "close"].includes(operation) ||
@@ -757,7 +766,7 @@ export function registerAgentRuntimeToolRoutes(
         return reply.code(409).send({ code: "chrome_grant_required", error: "The next-Run Chrome grant changed." });
       }
     }
-    let chromeRoute = active.finalSubmissionGrant ? undefined : chromeRoutes.get(active);
+    let chromeRoute = active.finalSubmissionGrant || runtimeForm ? undefined : chromeRoutes.get(active);
     let requestedBrowser = selection === "pine" ? "saved" : wantsChrome ? undefined : selection;
     let startingPine = selection === "pine";
     if (wantsChrome && !chromeRoute && chatBrowser?.status !== "ready" && !ownsChrome &&
@@ -832,10 +841,10 @@ export function registerAgentRuntimeToolRoutes(
       return reply.code(409).send({ code: "browser_selection_conflict", error: "This Run currently controls a shared browser. Release it before opening a temporary browser; no tabs were closed." });
     }
     try {
-      const savedPending = !active.finalSubmissionGrant && requestedBrowser !== "temporary" && projectBrowserSessions.get(projectBrowserScope("saved-browser").agentId)?.nextRunAgentId === agent.id;
+      const savedPending = !active.finalSubmissionGrant && !runtimeForm && requestedBrowser !== "temporary" && projectBrowserSessions.get(projectBrowserScope("saved-browser").agentId)?.nextRunAgentId === agent.id;
       if (savedPending && !browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id)) return reply.code(403).send({ error: "Saved-browser access was not authorized; no control was granted." });
       const ownerProjectId = savedPending ? "saved-browser" : chatOwnerId;
-      if (!active.finalSubmissionGrant && !chromeRoute?.pine && requestedBrowser !== "saved" && requestedBrowser !== "temporary" && await projectBrowserSessions.claimNextRun(projectBrowserScope(ownerProjectId), agent.id, active.runId, active.conversationId)) {
+      if (!active.finalSubmissionGrant && !runtimeForm && !chromeRoute?.pine && requestedBrowser !== "saved" && requestedBrowser !== "temporary" && await projectBrowserSessions.claimNextRun(projectBrowserScope(ownerProjectId), agent.id, active.runId, active.conversationId)) {
         if (activeRuns.get(agent.id) !== active || !capabilityOwnsAuthoritativeRun(capability, active)) {
           const current = projectBrowserSessions.get(projectBrowserScope(ownerProjectId).agentId);
           if (current) await projectBrowserSessions.setControl(projectBrowserScope(ownerProjectId), "operator", current.controlEpoch);
@@ -949,14 +958,14 @@ export function registerAgentRuntimeToolRoutes(
     }
     const savedGrant = projectBrowserGrants.get("saved-browser");
     if (savedGrant?.agentId === agent.id && savedGrant.runId === active.runId) savedBrowserUsedByRun.add(active);
-    if (!active.finalSubmissionGrant && (request.body?.operation !== "open" || chromeRoute?.pine) && savedBrowserUsedByRun.has(active) &&
+    if (!active.finalSubmissionGrant && !runtimeForm && (request.body?.operation !== "open" || chromeRoute?.pine) && savedBrowserUsedByRun.has(active) &&
         (savedGrant?.agentId !== agent.id || savedGrant.runId !== active.runId)) {
       const authorized = browserProfiles.hasSavedBrowserAccess(agent.projectId, agent.id);
       return reply.code(409).send(authorized
         ? { code: "saved_browser_control_changed", error: "The saved browser is no longer assigned to this Run. This action was not applied. Wait for an operator handoff before opening it again." }
         : { code: "saved_browser_access_revoked", error: "Saved browser access was revoked. This action was not applied. Ask the operator to approve access again if needed; temporary browsing remains available." });
     }
-    const ownerProjectId = !active.finalSubmissionGrant && requestedBrowser !== "temporary" && savedGrant?.agentId === agent.id && savedGrant.runId === active.runId ? "saved-browser" : chatOwnerId;
+    const ownerProjectId = !active.finalSubmissionGrant && !runtimeForm && requestedBrowser !== "temporary" && savedGrant?.agentId === agent.id && savedGrant.runId === active.runId ? "saved-browser" : chatOwnerId;
     const projectGrant = projectBrowserGrants.get(ownerProjectId);
     const borrowingProjectBrowser = requestedBrowser !== "temporary" && projectGrant?.agentId === agent.id && projectGrant.runId === active.runId;
     if (initialChatGrant?.finalSubmissionAttemptId && initialChatGrant.agentId === agent.id &&
