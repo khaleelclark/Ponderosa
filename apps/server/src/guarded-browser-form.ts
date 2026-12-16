@@ -4,7 +4,7 @@ import { writeJsonAtomic, lstatSync, readFileSync } from "@ponderosa/native-host
 import { chatBrowserOwnerId, type BrowserSessionDto } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import { guardedAttemptConsumer, guardedFixtureScope, readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
-import type { BrowserSessionManager, BrowserScope } from "./browser-session-manager.js";
+import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "./browser-session-manager.js";
 import { formHash, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormAvailable,
   runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, type RuntimeFormPacket } from "./runtime-form-contract.js";
 
@@ -52,7 +52,8 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     if (!body || body.agentId !== agentId || body.conversationId !== chatId) return hold("wrong_browser_owner");
     if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",
       release: "one-shot-multipart", releaseEncodings: ["multipart", "json"],
-      jsonValueSources: ["radio-label", "document-reference"], uploadEncodings: ["multipart", "raw"], liveEmployerForms: false };
+      jsonValueSources: ["radio-label", "document-reference"], uploadEncodings: ["multipart", "raw"],
+      approvedPacketReplacement: "exact-pre-dispatch", liveEmployerForms: false };
     const packet = parseRuntimeFormPacket(body.packet);
     if (!packet || JSON.stringify(packet).length > 28 * 1024) return hold("unsupported_packet_or_network_manifest");
     const packetHash = sha(packet);
@@ -82,6 +83,12 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     const runId = body.runId;
     if (typeof runId !== "string" || !formId.test(runId)) return hold("active_run_required");
     const opening = body.kind === "open";
+    const replace = opening ? formObject(body.replace) : undefined;
+    if (opening && body.replace !== undefined && (typeof replace?.sessionId !== "string" || !uuid.test(replace.sessionId) ||
+        !Number.isSafeInteger(replace.controlEpoch) || Number(replace.controlEpoch) < 1)) {
+      return hold("exact_browser_epoch_required");
+    }
+    const replacement = replace && { sessionId: replace.sessionId as string, controlEpoch: Number(replace.controlEpoch) };
     if (opening && openingBrowser) return { status: "pending", attemptId };
     if (opening) openingBrowser = true;
     const resolve = (discovery = false) => resolveScope(agentId, runId, chatId, discovery);
@@ -103,15 +110,19 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
         pending.add(attemptId);
         ownsRelease = true;
       }
-      if (prior() !== undefined) return evidence();
+      if (prior() !== undefined || (replacement && pending.has(attemptId))) return evidence();
       const approved = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
       const recheck = () => Boolean(approved?.() && resolve(opening));
       if (!recheck()) return hold("native_approval_or_run_changed");
       if (opening) {
-        let session = await manager.openRuntimeForm(scope, packet, packetHash, recheck, {
+        const canOpen = replacement
+          ? () => recheck() && !pending.has(attemptId) && prior() === undefined
+          : recheck;
+        if (replacement && (prior() !== undefined || pending.has(attemptId))) return evidence();
+        let session = await manager.openRuntimeForm(scope, packet, packetHash, canOpen, {
           url: `http://127.0.0.1:${request.raw.socket.localPort}/internal/guarded-browser-form-admission`,
           token: randomBytes(32).toString("base64url"),
-        }, approved!);
+        }, approved!, replacement);
         if (claimBrowser) session = await claimBrowser(scope, session);
         return { status: "open", sessionId: session.id, controlEpoch: session.controlEpoch, pageId: session.activePageId };
       }
@@ -166,6 +177,9 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
         });
     } catch (error) {
       if (claimStarted) return { status: "released_or_unknown", attemptId };
+      if (error instanceof BrowserSessionError && error.code === "guarded_form_replacement_conflict") {
+        return hold(error.code);
+      }
       if (error instanceof Error && error.message.startsWith("The page did not allow the final form request.")) {
         return { status: "blocked", code: "user_check_required", reason: error.message };
       }

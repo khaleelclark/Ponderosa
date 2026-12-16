@@ -6,13 +6,15 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AgentStore } from '../../packages/agents/dist/index.js';
+import { AgentStore, BranchStore, CoordinationV3Store, WorkspaceStore } from '../../packages/agents/dist/index.js';
 import { BrowserProfileAuthority } from '../../apps/server/dist/browser-profile-authority.js';
 import Fastify from '../../apps/server/node_modules/fastify/fastify.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
 import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { registerBrowserRoutes } from '../../apps/server/dist/routes/browsers.js';
+import { verifyRuntimeFormApproval } from '../../apps/server/dist/app-approval.js';
+import { parseRuntimeFormPacket } from '../../apps/server/dist/runtime-form-contract.js';
 import { registerGuardedFormRoute } from '../../apps/server/dist/guarded-browser-form.js';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -64,9 +66,15 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   const root = await mkdtemp(path.join(tmpdir(), 'runtime-form-'));
   const data = path.join(root, 'data');
   const bytes = Buffer.from('reviewed synthetic résumé\n');
-  const projectId = randomUUID(), conversationId = randomUUID(), agentId = randomUUID(), artifactId = randomUUID();
+  const store = new AgentStore(data);
+  const workspace = new WorkspaceStore(data);
+  const branch = new BranchStore(store.sqlite, new CoordinationV3Store(store.sqlite)).create('Disposable employer branch', 'fixture');
+  const project = store.createProject({ label: 'Runtime form test', hostPath: root, defaultEngine: 'codex', chatOwned: true, branchId: branch.id });
+  const projectId = project.id, conversationId = project.lastConversationId, artifactId = randomUUID();
+  const agentId = store.createAgent(projectId, { title: 'Test applicant', engine: 'codex', conversationId }).id;
   const token = randomBytes(32).toString('base64url');
   let runId = randomUUID(), authorized = true, admitted = true, runEnded = false, app, browserClient, broker, manager, profiles;
+  let beforeApproval;
   let stray = 0;
   const sink = await listen(t, (_req, res) => { stray++; res.writeHead(200).end(); });
   const plainLog = [], dynamicLog = [], rawLog = [], jsonLog = [], uploads = [], rawUploads = [];
@@ -208,7 +216,20 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     };
   `;
   const jsonOrigin = await listen(t, fixture(jsonHtml, jsonScript, jsonLog, true));
-  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin].join(','),
+  let renewedDecision, authorityReply;
+  const approvalPeer = await listen(t, (req, res) => {
+    const url = new URL(req.url, 'http://fixture.test');
+    if (req.method !== 'GET' || url.pathname !== '/internal/branches/approval' ||
+        req.headers.authorization !== 'Bearer ' + token || !authorityReply ||
+        Object.entries(Object.fromEntries(url.searchParams)).some(([key, value]) => authorityReply[key] !== value)) {
+      return res.writeHead(404).end();
+    }
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(authorityReply));
+  });
+  const env = { PONDEROSA_JOB_RADAR_BRANCH_ID: '',
+    PONDEROSA_GUARDED_FIXTURE_APPROVAL_BRANCH_ID: branch.id, PONDEROSA_GUARDED_FIXTURE_APPROVAL_ORIGIN: approvalPeer,
+    PONDEROSA_GUARDED_FIXTURE_APPROVAL_TOKEN: token,
+    PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin].join(','),
     PONDEROSA_GUARDED_FIXTURE_SCOPE: [projectId, conversationId, agentId].join(':'),
     PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: sha(token) };
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -218,6 +239,8 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     await manager?.closeAll('test_end');
     await broker?.close();
     profiles?.close();
+    workspace.close();
+    store.close();
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
@@ -228,7 +251,6 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   const activeScope = (agent, run, chat, discovery) => !runEnded && agent === agentId && run === runId && chat === conversationId &&
     (admitted || discovery) ? scope() : undefined;
   const socket = path.join(root, 'broker.sock');
-  new AgentStore(data).close();
   profiles = new BrowserProfileAuthority(data);
   broker = await startBrowserService(socket, data, chromeBrowserDriverFactory(data, undefined, true));
   browserClient = new BrowserServiceClient(socket);
@@ -241,7 +263,11 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
         content: { readRange: async () => bytes, close: async () => {} },
       } : undefined, profiles, () => true, true);
     app = Fastify({ logger: false });
-    registerGuardedFormRoute(app, data, manager, activeScope, async () => () => authorized);
+    registerGuardedFormRoute(app, data, manager, activeScope, async (owner, packet, hash) => {
+      if (packet.decisionId === renewedDecision?.id) return verifyRuntimeFormApproval(store, workspace, owner, packet, hash);
+      await beforeApproval?.(packet);
+      return () => authorized;
+    });
     registerBrowserRoutes(app, {
       browserProfiles: { savedBrowser: () => undefined },
       browserSessions: manager, projectBrowserSessions: manager, liveSseClosures: new Set(),
@@ -289,7 +315,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
       await manager.act(scope(), { action: 'key', key: 'ArrowDown' });
       await manager.act(scope(), { action: 'key', key: 'Enter' });
     } else {
-      await manager.act(scope(), { action: 'fill', selector: '[name=surname]', text: 'Synthetic' });
+      await manager.act(scope(), { action: 'fill', selector: '[name=surname]', text: packet.answers.name });
     }
     const result = await API('attach', packet, { ...owner, selector: asyncForm ? '#external' : '[name=document]' });
     assert.equal(result.status, 'preparing', JSON.stringify(result));
@@ -586,6 +612,103 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   assert.equal((await operatorClose(successor.sessionId, successor.controlEpoch)).statusCode, 200);
   assert.equal(plainLog.length, rawBeforeCleanup);
   t.diagnostic('Operator exact close after Run expiry preserved the replacement and sent zero requests.');
+  const revise = packet => ({ ...packet, revision: packet.revision + 1, decisionId: randomUUID(), receiptId: randomUUID(),
+    reviewHash: sha('new native review'), answers: { name: 'Revised synthetic answer' } });
+  const retire = (packet, replace, extra = {}) => API('open', packet, { replace, ...extra });
+  assert.equal(capability.approvedPacketReplacement, 'exact-pre-dispatch');
+  runEnded = false;
+  const original = makePacket(plainOrigin, false);
+  const old = await prepare(original);
+  const oldRunId = runId;
+  const newRunId = randomUUID();
+  renewedDecision = workspace.createDecision({ projectId, agentId, conversationId, runId: oldRunId,
+    mode: 'approval', question: 'Approve the changed synthetic answer?', options: [{ id: 'approve', label: 'Approve' }],
+    allowOther: true, blocking: true, idempotencyKey: 'replacement-approval' });
+  const updated = { ...revise(original), decisionId: renewedDecision.id };
+  const rawBeforeReplacement = plainLog.length;
+
+  // Pause a release before its final verification so the next Run can observe
+  // the in-flight operation without letting it reach the receiving endpoint.
+  const releaseEntered = Promise.withResolvers();
+  const continueRelease = Promise.withResolvers();
+  beforeApproval = async packet => {
+    if (packet.decisionId === original.decisionId) {
+      releaseEntered.resolve();
+      await continueRelease.promise;
+    }
+  };
+  const oldRelease = API('release', original, old);
+  await releaseEntered.promise;
+  try {
+    const handedOff = await manager.setControl(scope(), 'operator', old.controlEpoch);
+    const expected = { sessionId: old.sessionId, controlEpoch: handedOff.controlEpoch };
+    runId = newRunId;
+    assert.equal((await retire(updated, expected)).status, 'pending');
+    assert.equal(manager.get(scope().agentId).id, old.sessionId);
+  } finally {
+    continueRelease.resolve();
+    beforeApproval = undefined;
+  }
+  assert.equal((await oldRelease).status, 'blocked');
+  const expected = { sessionId: old.sessionId, controlEpoch: manager.get(scope().agentId).controlEpoch };
+  assert.equal((await API('read_attempt', original)).status, 'not_released');
+  assert.equal((await API('open', updated)).status, 'blocked');
+  assert.equal((await retire(updated, expected, { runId: oldRunId })).reason, 'active_browser_grant_required');
+  assert.equal((await retire(updated, expected, { agentId: randomUUID() })).reason, 'wrong_browser_owner');
+  assert.equal((await retire(updated, expected)).reason, 'native_approval_or_run_changed');
+  assert.equal(manager.get(scope().agentId).id, old.sessionId);
+  const approval = { app: 'Job Radar', state: 'resolved', optionId: 'approve',
+    revision: updated.revision, reviewHash: updated.reviewHash,
+    artifacts: [{ name: 'reviewed.txt', sha256: updated.artifact.sha256 }],
+    receipt: { id: updated.receiptId, approvedAt: new Date().toISOString() } };
+  workspace.reconcileAppApproval(renewedDecision.id, approval, approval.receipt.approvedAt);
+  authorityReply = { ...approval, branchId: branch.id, projectId, chatId: conversationId, agentId, decisionId: renewedDecision.id,
+    receipt: { ...approval.receipt, optionId: 'approve' }, runtimeFormApplicationId: updated.applicationId,
+    runtimeFormPacketSha256: sha(JSON.stringify(parseRuntimeFormPacket(updated))) };
+  assert.equal((await retire({ ...updated, answers: { name: 'Wrong answer' } }, expected)).reason, 'native_approval_or_run_changed');
+  // Give the scope checks independent, otherwise approved packets so the
+  // manager must reject the mismatch at the session boundary.
+  for (const [other, match] of [[updated, { ...expected, controlEpoch: old.controlEpoch }],
+    [original, expected], [{ ...revise(original), applicationId: randomUUID() }, expected],
+    [{ ...revise(original), network: { ...updated.network, destination: plainOrigin + '/different' } }, expected]]) {
+    assert.equal((await retire(other, match)).reason, 'guarded_form_replacement_conflict');
+    assert.equal(manager.get(scope().agentId).id, old.sessionId);
+    assert.equal(manager.get(scope().agentId).status, 'ready');
+  }
+  const renewed = await retire(updated, expected);
+  assert.equal(renewed.status, 'open', JSON.stringify(renewed));
+  assert.notEqual(renewed.sessionId, old.sessionId);
+  assert.equal((await retire(updated, expected)).reason, 'guarded_form_replacement_conflict');
+  assert.equal((await API('release', original, old)).status, 'blocked');
+  assert.equal(manager.get(scope().agentId).id, renewed.sessionId);
+  assert.equal(manager.get(scope().agentId).status, 'ready');
+  assert.equal(plainLog.length, rawBeforeReplacement);
+
+  const preparedRenewal = await prepare(updated);
+  assert.equal(preparedRenewal.sessionId, renewed.sessionId);
+  mode = 'drop-after';
+  assert.equal((await API('release', updated, preparedRenewal)).status, 'released_or_unknown');
+  assert.equal(plainLog.length, rawBeforeReplacement + 1);
+  assert.ok(plainLog.at(-1).receipt);
+  assert.equal(Object.fromEntries(plainLog.at(-1).parts).surname, updated.answers.name);
+  const settled = await manager.setControl(scope(), 'operator', preparedRenewal.controlEpoch);
+  runId = randomUUID();
+  const afterPossibleSend = revise(updated);
+  const settledOwner = { sessionId: settled.id, controlEpoch: settled.controlEpoch };
+  assert.equal((await retire(afterPossibleSend, settledOwner)).status, 'released_or_unknown');
+  assert.equal((await API('open', afterPossibleSend)).status, 'released_or_unknown');
+  assert.equal(manager.get(scope().agentId).id, settled.id);
+  assert.equal(manager.get(scope().agentId).status, 'ready');
+  assert.equal((await operatorClose(settled.id, settled.controlEpoch)).statusCode, 200);
+  await app.close();
+  address = await open();
+  assert.equal((await retire(afterPossibleSend, settledOwner)).status, 'released_or_unknown');
+  assert.equal((await API('release', updated, preparedRenewal)).status, 'released_or_unknown');
+  const receipts = await fetch(plainOrigin + '/observe').then(response => response.json());
+  assert.ok(receipts.includes(plainLog.at(-1).receipt));
+  assert.equal(plainLog.length, rawBeforeReplacement + 1);
+  t.diagnostic('Fresh approval replaced the exact pre-dispatch session with zero POSTs, then released the revised answer once.');
+  t.diagnostic('In-flight release, stale ownership, and changed identity preserved the held browser. A dropped response blocked replacement and replay after restart.');
   assert.equal(stray, 0);
   t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
   t.diagnostic('Radio label bound to its opaque value. Hidden-input and metadata references were bound to their exact document.');

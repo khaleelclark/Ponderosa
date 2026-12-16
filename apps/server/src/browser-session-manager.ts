@@ -213,6 +213,7 @@ interface ManagedSession {
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
   runtimeForm?: { packetHash: string; actorAgentId: string; actorRunId: string;
+    applicationId: string; revision: number; entry: string; destination: string;
     admissionToken: string; checkApproval: () => boolean;
     binding?: { id: string; epoch: number; expiresAt: number } };
   guardedFixtureBinding?: {
@@ -1886,13 +1887,14 @@ export class BrowserSessionManager {
   }
 
   async openRuntimeForm(scope: BrowserScope, packet: RuntimeFormPacket, packetHash: string,
-    recheck: () => boolean, admission: RuntimeFormBrowserInput["admission"], checkApproval: () => boolean): Promise<BrowserSessionDto> {
+    recheck: () => boolean, admission: RuntimeFormBrowserInput["admission"], checkApproval: () => boolean,
+    replacement?: { sessionId: string; controlEpoch: number }): Promise<BrowserSessionDto> {
     if (scope.owner?.kind !== "chat" || !scope.actorAgentId || !scope.actorRunId || !this.resolveUploadArtifact) {
       throw new BrowserSessionError("An exact active Chat Run is required.", 409);
     }
     const { actorAgentId, actorRunId, ...operatorScope } = scope;
     const existing = this.sessions.get(scope.agentId);
-    if (existing && existing.dto.status !== "closed" && existing.dto.status !== "failed") {
+    if (!replacement && existing && existing.dto.status !== "closed" && existing.dto.status !== "failed") {
       const held = existing.runtimeForm;
       if (held?.packetHash === packetHash && held.actorAgentId === actorAgentId && existing.dto.status === "ready" &&
           (held.actorRunId === actorRunId || existing.dto.controlOwner === "operator")) {
@@ -1920,12 +1922,31 @@ export class BrowserSessionManager {
     if (!recheck() || this.sessions.get(scope.agentId) !== existing) {
       throw new BrowserSessionError("The Run or browser changed before guarded open.", 409);
     }
-    const dto = await this.open(operatorScope, packet.network.entry, "operator", undefined, false, false,
-      { packet, artifact, admission, authority: { packetHash, actorAgentId, actorRunId, admissionToken: admission.token, checkApproval } });
+    const { applicationId, revision, network: { entry, destination } } = packet;
+    if (replacement) {
+      const held = existing?.runtimeForm;
+      if (!existing || !held || existing.dto.id !== replacement.sessionId ||
+          existing.dto.controlEpoch !== replacement.controlEpoch || existing.dto.status !== "ready" ||
+          existing.dto.controlOwner !== "operator" || !sameScope(existing.dto, operatorScope) ||
+          held.actorAgentId !== actorAgentId || held.actorRunId === actorRunId ||
+          held.applicationId !== applicationId || held.revision >= revision ||
+          held.entry !== entry || held.destination !== destination) {
+        throw new BrowserSessionError("The exact held browser is not eligible for approved replacement.", 409, "guarded_form_replacement_conflict");
+      }
+      // The caller checked approval and the application fence. Close fences
+      // the matching session synchronously before waiting for broker teardown.
+      await this.close(operatorScope, "guarded_form_approval_replaced", replacement);
+      if (!recheck() || this.sessions.get(scope.agentId) !== existing || existing.opening) {
+        throw new BrowserSessionError("The Run or browser changed while retiring the held form.", 409);
+      }
+    }
+    const dto = await this.open(operatorScope, entry, "operator", undefined, false, false,
+      { packet, artifact, admission, authority: { packetHash, actorAgentId, actorRunId, applicationId, revision, entry, destination,
+        admissionToken: admission.token, checkApproval } });
     const session = this.sessions.get(scope.agentId);
-    if (!session || session.dto.id !== dto.id || session.runtimeForm?.packetHash !== packetHash ||
-        !session.driver?.runtimeFormState || !recheck()) {
-      if (session?.dto.id === dto.id) await this.close(operatorScope, "guarded_form_open_fenced");
+    const openedHere = session?.dto.id === dto.id && session.runtimeForm?.admissionToken === admission.token;
+    if (!openedHere || !session.driver?.runtimeFormState || !recheck()) {
+      if (openedHere) await this.close(operatorScope, "guarded_form_open_fenced");
       throw new BrowserSessionError("The approved Run or guarded browser changed while opening.", 409);
     }
     return dto;
