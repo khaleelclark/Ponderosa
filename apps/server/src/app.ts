@@ -1,3 +1,6 @@
+import { BrowserSessionError } from "./browser-security.js";
+import { registerGuardedFormRoute } from "./guarded-browser-form.js";
+import { verifyRuntimeFormApproval } from "./app-approval.js";
 import { configureBranchAdmissionHold } from "@ponderosa/agents";
 import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
 import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
@@ -862,6 +865,33 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
     return projectBrowserScope(owner, grant);
   };
+  registerGuardedFormRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope,
+    (owner, packet, packetHash) => verifyRuntimeFormApproval(store, workspace, owner, packet, packetHash),
+    async (scope, session) => {
+      const agentId = scope.actorAgentId!, runId = scope.actorRunId!;
+      const key = chatBrowserOwnerId(scope.conversationId!);
+      const previous = projectBrowserGrants.get(key);
+      const run = activeRuns.get(agentId);
+      if (!run || run.runId !== runId || run.finalSubmissionGrant || !ownsActiveRun(agentId, run) ||
+          (previous && (previous.agentId !== agentId || previous.runId !== runId)) ||
+          projectBrowserGrants.get("saved-browser")?.agentId === agentId) {
+        throw new BrowserSessionError("The active Run cannot claim the guarded Chat browser.", 409);
+      }
+      const grant = previous ?? { agentId, runId };
+      projectBrowserGrants.set(key, grant);
+      try {
+        const privateScope = browserScopeForRun(agentId, run);
+        if (privateScope) await browserSessions.closeRun(privateScope, "guarded_form_browser_granted");
+        if (projectBrowserGrants.get(key) !== grant || !ownsActiveRun(agentId, run) ||
+            projectBrowserSessions.get(scope.agentId)?.id !== session.id) {
+          throw new BrowserSessionError("The exact Run or guarded session changed.", 409);
+        }
+        return await projectBrowserSessions.setControl(projectBrowserScope(key, grant), "agent", session.controlEpoch);
+      } catch (error) {
+        if (!previous && projectBrowserGrants.get(key) === grant) projectBrowserGrants.delete(key);
+        throw error;
+      }
+    });
   registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   registerGuardedHostedSubmit(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());

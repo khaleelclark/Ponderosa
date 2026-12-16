@@ -1,0 +1,179 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import path from "node:path";
+import { writeJsonAtomic, lstatSync, readFileSync } from "@ponderosa/native-host/fs";
+import { chatBrowserOwnerId, type BrowserSessionDto } from "@ponderosa/core";
+import type { FastifyInstance } from "fastify";
+import { guardedAttemptConsumer, guardedFixtureScope, readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
+import type { BrowserSessionManager, BrowserScope } from "./browser-session-manager.js";
+import { formHash, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormAvailable,
+  runtimeFormMultipart, runtimeFormRequest, type RuntimeFormPacket } from "./runtime-form-contract.js";
+
+const directory = "guarded-form-attempts";
+const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+type Owner = { projectId: string; chatId: string; agentId: string; decisionId: string };
+type VerifyApproval = (owner: Owner, packet: RuntimeFormPacket, packetHash: string) => Promise<(() => boolean) | undefined>;
+
+export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, manager: BrowserSessionManager,
+  resolveScope: (agent: string, run: string, chat: string, discovery: boolean) => BrowserScope | undefined,
+  verifyApproval: VerifyApproval,
+  claimBrowser?: (scope: BrowserScope, session: BrowserSessionDto) => Promise<BrowserSessionDto>,
+): void {
+  const scopePin = guardedFixtureScope();
+  const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  if (!scopePin || !tokenHash || !formHash.test(tokenHash) || !runtimeFormAvailable()) return;
+  const { projectId, chatId, agentId } = scopePin;
+  const expectedToken = Buffer.from(tokenHash, "hex");
+  const consume = guardedAttemptConsumer(dataDir, directory);
+  const pending = new Set<string>();
+  let openingBrowser = false;
+  const isLoopback = (request: import("fastify").FastifyRequest) => request.raw.socket.remoteAddress === "127.0.0.1" &&
+    request.headers.host === `127.0.0.1:${request.raw.socket.localPort}`;
+  app.post("/internal/guarded-browser-form-admission", async (request, reply) => {
+    const token = /^Bearer ([A-Za-z0-9_-]{43})$/u.exec(request.headers.authorization ?? "")?.[1];
+    if (!isLoopback(request) || !token) return reply.code(404).send();
+    const run = manager.admitRuntimeFormPreparation({ agentId: chatBrowserOwnerId(chatId), projectId, runId: "", conversationId: chatId }, token);
+    if (!run || !resolveScope(agentId, run, chatId, false)) return reply.code(404).send();
+    return reply.code(204).header("Cache-Control", "no-store").send();
+  });
+  app.post<{ Body: unknown }>("/internal/guarded-browser-form", {
+    bodyLimit: 32 * 1024,
+    onRequest: async (request, reply) => {
+      const token = /^Bearer ([A-Za-z0-9_-]{43,128})$/u.exec(request.headers.authorization ?? "")?.[1];
+      if (!isLoopback(request) || !token ||
+          !timingSafeEqual(createHash("sha256").update(token).digest(), expectedToken)) {
+        return reply.code(404).send({ status: "blocked" });
+      }
+      reply.header("Cache-Control", "no-store");
+    },
+  }, async request => {
+    const body = formObject(request.body);
+    const hold = (reason: string) => ({ status: "blocked", reason });
+    if (!body || body.agentId !== agentId || body.conversationId !== chatId) return hold("wrong_browser_owner");
+    if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",
+      release: "one-shot-multipart", liveEmployerForms: false };
+    const packet = parseRuntimeFormPacket(body.packet);
+    if (!packet || JSON.stringify(packet).length > 28 * 1024) return hold("unsupported_packet_or_network_manifest");
+    const packetHash = sha(packet);
+    // Durable across a Run, browser replacement and approval replay. Revision
+    // changes do not reopen an application after any possible dispatch.
+    const attemptId = sha([projectId, chatId, agentId, packet.applicationId]);
+    const prior = () => readGuardedFixtureAttempt(dataDir, attemptId, directory);
+    const receiptPath = path.join(dataDir, directory, `${attemptId}.receipt.json`);
+    const evidence = () => {
+      const fence = prior();
+      if (fence !== undefined) {
+        if (fence === packetHash) {
+          const stat = lstatSync(receiptPath, { throwIfNoEntry: false });
+          if (stat?.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() &&
+              !(stat.mode & 0o077) && stat.size <= 2048) {
+            const receipt = formObject(JSON.parse(readFileSync(receiptPath, "utf8")));
+            if (receipt?.attemptId === attemptId && receipt.packetHash === packetHash) return receipt;
+          }
+        }
+        return { status: "released_or_unknown", attemptId };
+      }
+      return pending.has(attemptId) ? { status: "pending", attemptId } : { status: "not_released", attemptId };
+    };
+    if (body.kind === "read_attempt") {
+      try { return evidence(); } catch { return { status: "released_or_unknown", attemptId }; }
+    }
+    const runId = body.runId;
+    if (typeof runId !== "string" || !formId.test(runId)) return hold("active_run_required");
+    const opening = body.kind === "open";
+    if (opening && openingBrowser) return { status: "pending", attemptId };
+    if (opening) openingBrowser = true;
+    const resolve = (discovery = false) => resolveScope(agentId, runId, chatId, discovery);
+    let ownsRelease = false;
+    let claimStarted = false;
+    try {
+      if (body.kind === "release" && prior() !== undefined) return evidence();
+      const scope = resolve(opening || body.kind === "close");
+      if (!scope || scope.projectId !== projectId || scope.actorAgentId !== agentId || scope.actorRunId !== runId ||
+          scope.conversationId !== chatId) return hold("active_browser_grant_required");
+      if (body.kind === "close") {
+        if (typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
+            !Number.isSafeInteger(body.controlEpoch)) return hold("exact_browser_epoch_required");
+        await manager.closeRuntimeForm(scope, { sessionId: body.sessionId, controlEpoch: Number(body.controlEpoch) }, packetHash);
+        return { status: "closed" };
+      }
+      if (body.kind === "release") {
+        if (pending.has(attemptId)) return { status: "pending", attemptId };
+        pending.add(attemptId);
+        ownsRelease = true;
+      }
+      if (prior() !== undefined) return evidence();
+      const approved = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
+      const recheck = () => Boolean(approved?.() && resolve(opening));
+      if (!recheck()) return hold("native_approval_or_run_changed");
+      if (opening) {
+        let session = await manager.openRuntimeForm(scope, packet, packetHash, recheck, {
+          url: `http://127.0.0.1:${request.raw.socket.localPort}/internal/guarded-browser-form-admission`,
+          token: randomBytes(32).toString("base64url"),
+        }, approved!);
+        if (claimBrowser) session = await claimBrowser(scope, session);
+        return { status: "open", sessionId: session.id, controlEpoch: session.controlEpoch, pageId: session.activePageId };
+      }
+      if (typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
+          !Number.isSafeInteger(body.controlEpoch)) return hold("exact_browser_epoch_required");
+      const owner = { sessionId: body.sessionId, controlEpoch: Number(body.controlEpoch) };
+      if (body.kind === "state") return await manager.runtimeFormAction(scope, owner, packetHash, async driver =>
+        driver.runtimeFormState?.() ?? hold("guarded_broker_required"));
+      if (body.kind === "attach") {
+        const selector = body.selector;
+        if (typeof selector !== "string" || !selector.trim() || selector.length > 500) return hold("exact_file_input_required");
+        return await manager.runtimeFormAction(scope, owner, packetHash, async driver =>
+          driver.runtimeFormAttach?.(selector) ?? hold("guarded_broker_required"));
+      }
+      if (body.kind === "bind") {
+        const mapping = parseRuntimeFormMapping(body.mapping, packet);
+        if (!mapping) return hold("mapping_does_not_cover_the_reviewed_packet");
+        return await manager.bindRuntimeForm(scope, owner, packetHash, mapping) ?? hold("guarded_broker_required");
+      }
+      const binding = formObject(body.binding);
+      if (body.kind !== "release" || typeof binding?.id !== "string" || !uuid.test(binding.id) ||
+          typeof binding.pageId !== "string" || !uuid.test(binding.pageId)) return hold("exact_form_binding_required");
+      return await manager.verifyRuntimeForm(scope, owner, packetHash, { id: binding.id, pageId: binding.pageId },
+        async ({ mapping, uploadReceipt, artifact }, check) => {
+          const fields = Object.fromEntries(Object.entries(mapping.parts).map(([id, name]) => [name, packet.answers[id]!]));
+          const upload = packet.network.upload;
+          if (upload) {
+            if (!uploadReceipt) return hold("approved_upload_unverified");
+            fields[upload.finalPart] = uploadReceipt;
+          }
+          const bytes = Buffer.from(artifact.base64, "base64");
+          if (createHash("sha256").update(bytes).digest("hex") !== packet.artifact.sha256) return hold("reviewed_attachment_changed");
+          const form = await runtimeFormMultipart(fields, mapping.filePart
+            ? { ...artifact, bytes, part: mapping.filePart } : undefined);
+          const fresh = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
+          check();
+          if (!fresh?.() || !recheck()) return hold("native_approval_or_run_changed");
+          claimStarted = true;
+          if (!consume(attemptId, packetHash)) return evidence();
+          const result = await runtimeFormRequest(packet.network.destination, form, undefined, { attemptId, reviewHash: packet.reviewHash });
+          const acceptance = packet.network.acceptance;
+          if (acceptance && result.status === acceptance.status && result.contentType?.startsWith("application/json")) {
+            const receipt = formObject(JSON.parse(result.body.toString("utf8")))?.[acceptance.receiptProperty];
+            if (typeof receipt === "string" && formId.test(receipt)) {
+              const observed = { status: "acceptance_observed", attemptId, packetHash, receipt, httpStatus: result.status };
+              writeJsonAtomic(receiptPath, observed);
+              return observed;
+            }
+          }
+          return { status: "released_or_unknown", attemptId, httpStatus: result.status };
+        });
+    } catch (error) {
+      if (claimStarted) return { status: "released_or_unknown", attemptId };
+      if (error instanceof Error && error.message.startsWith("The page did not allow the final form request.")) {
+        return { status: "blocked", code: "user_check_required", reason: error.message };
+      }
+      if (error instanceof Error && /Form values, required controls|reviewed file input|approved upload receipt|bound document, form/.test(error.message)) {
+        return hold(error.message);
+      }
+      return hold("guarded_session_or_form_unavailable");
+    } finally {
+      if (ownsRelease) pending.delete(attemptId);
+      if (opening) openingBrowser = false;
+    }
+  });
+}

@@ -1,3 +1,4 @@
+import type { RuntimeFormBinding, RuntimeFormBrowserInput, RuntimeFormMapping, RuntimeFormPacket } from "./runtime-form-contract.js";
 import { NATIVE_PREPARATION_WINDOW_MS } from "./native-guarded-fixture.js";
 import {networkCursorPattern, noNetworkEvidence, type BrowserNetworkResult} from "@ponderosa/core";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
@@ -211,6 +212,9 @@ interface ManagedSession {
   preflightGrant?: { agentId: string; runId: string; epoch: number; effectPossible: boolean };
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
+  runtimeForm?: { packetHash: string; actorAgentId: string; actorRunId: string;
+    admissionToken: string; checkApproval: () => boolean;
+    binding?: { id: string; epoch: number; expiresAt: number } };
   guardedFixtureBinding?: {
     id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined; actorAgentId: string | undefined;
     preparedPacket?: { sha256: string; expiresAt: number };
@@ -570,7 +574,7 @@ export class BrowserSessionManager {
         (!session.cleanupSource || reason === "promoted_to_saved_browser")) {
       // Checkpoint identity, not page content, credentials, or outstanding grants.
       const { id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId } = session.dto;
-      const body = JSON.stringify({ checkpointVersion: session.retainedLaunchGeneration ? 3 : 2, id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId, launchGeneration: session.retainedLaunchGeneration });
+      const body = JSON.stringify({ ...(session.runtimeForm && { guardedRuntimeForm: true }), checkpointVersion: session.retainedLaunchGeneration ? 3 : 2, id, projectId, agentId, runId, profileId, profileMode, controlEpoch, openedAt, privateSignIn, owner, conversationId, launchGeneration: session.retainedLaunchGeneration });
       this.retainedBrowsers.write(session.dto, body, session.cleanupSource);
     }
     this.emit(session.dto, {
@@ -870,7 +874,7 @@ export class BrowserSessionManager {
     throw new BrowserSessionError(failure, 503);
   }
 
-  open(scope: BrowserScope, url?: string, initialOwner: BrowserControlOwner = "agent", localFactory?: BrowserDriverFactory, nativeManual = false, connectOnOpen = false): Promise<BrowserSessionDto> {
+  open(scope: BrowserScope, url?: string, initialOwner: BrowserControlOwner = "agent", localFactory?: BrowserDriverFactory, nativeManual = false, connectOnOpen = false, runtimeForm?: RuntimeFormBrowserInput & { authority: NonNullable<ManagedSession["runtimeForm"]> }): Promise<BrowserSessionDto> {
     this.assertAdmission(scope);
     if (connectOnOpen && !nativeManual) throw new BrowserSessionError("An initial Chrome connection requires an owned native browser.", 409);
     if (nativeManual && (localFactory || initialOwner !== "operator")) throw new BrowserSessionError("Manual hosted sessions must be opened by the operator.", 409);
@@ -889,9 +893,10 @@ export class BrowserSessionManager {
       return existing.opening;
     }
     const now = new Date().toISOString();
-    const launchDescription = localFactory ? { profileMode: "disposable" as const } : this.launchDescription(scope);
+    const launchDescription = localFactory || runtimeForm ? { profileMode: "disposable" as const } : this.launchDescription(scope);
     const session: ManagedSession = {
       retainedLaunchGeneration: this.retainShared && !localFactory ? randomUUID() : undefined,
+      runtimeForm: runtimeForm?.authority,
       dto: {
         id: randomUUID(),
         ...scope,
@@ -976,6 +981,7 @@ export class BrowserSessionManager {
           (event) => this.commitPageEvent(session.dto, session, 1, event), {
             ...(nativeManual ? { ...launch?.driver, nativeManual: true, initialUrl, connectOnOpen } : { ...launch?.driver, nativeManual: false }),
             owner: scope.owner,
+            runtimeForm: runtimeForm && { packet: runtimeForm.packet, artifact: runtimeForm.artifact, admission: runtimeForm.admission },
             retainedLaunchGeneration: session.retainedLaunchGeneration,
             signal: session.launchAbort.signal,
           });
@@ -988,9 +994,13 @@ export class BrowserSessionManager {
           throw new BrowserSessionError("browser session closed while it was opening", 409);
         }
         session.driver = createdDriver;
-        session.dto.capabilities = { ...session.dto.capabilities, retainedAcrossAppRestart: Boolean(createdDriver.suspend), nativeDisplay: Boolean(createdDriver.resizeDesktop) };
+        session.dto.capabilities = { ...session.dto.capabilities, retainedAcrossAppRestart: !runtimeForm && Boolean(createdDriver.suspend), nativeDisplay: Boolean(createdDriver.resizeDesktop) };
         if (createdDriver.submissionClick) session.dto.capabilities.submissionClick = true;
         if (process.platform !== "win32" && createdDriver.clickBoundSubmission) session.dto.capabilities.boundSubmissionClick = true;
+        if (runtimeForm) {
+          const state = await createdDriver.runtimeFormState?.();
+          if (state?.status !== "preparing") throw new BrowserSessionError("A compatible guarded browser broker is required.", 409);
+        }
         if (url && !nativeManual) await createdDriver.navigate(validateBrowserUrl(url));
         if (this.sessions.get(scope.agentId) !== session || session.driver !== createdDriver || session.dto.status !== "opening") {
           throw new BrowserSessionError("browser session closed while it was opening", 409);
@@ -1360,6 +1370,7 @@ export class BrowserSessionManager {
    * command cannot continue into the operator's private session. */
   async revokeAgentControl(scope: BrowserScope): Promise<BrowserSessionDto> {
     const session = this.ready(scope);
+    if (session.runtimeForm) return this.close(scope, "guarded_form_revoked");
     if (session.guardedFixtureBinding?.preparedPacket) return this.close(scope, "guarded_fixture_revoked");
     session.recording = undefined;
     this.markActivity(session);
@@ -1578,6 +1589,7 @@ export class BrowserSessionManager {
   ): Promise<BrowserUploadResponseDto> {
     const session = this.ready(scope);
     this.assertControl(session, owner, expectedControlEpoch);
+    if (session.runtimeForm) throw new BrowserSessionError("Attach the reviewed artifact through the guarded form contract.", 409);
     if (!this.resolveUploadArtifact) {
       throw new BrowserSessionError("Browser file upload is unavailable.", 503, "upload_not_retained");
     }
@@ -1818,7 +1830,7 @@ export class BrowserSessionManager {
   ): Promise<GuardedFixtureBinding | undefined> {
     const session = this.ready(scope);
     if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
-        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return undefined;
+        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn || session.runtimeForm) return undefined;
     return this.pageAction(scope, session, "agent", authority.controlEpoch,
       async driver => driver.bindGuardedHostedSubmit?.(plan), binding => {
         session.guardedHostedBinding = binding && { id: binding.id, lifecycleEpoch: session.lifecycleEpoch,
@@ -1870,6 +1882,111 @@ export class BrowserSessionManager {
     }
   }
 
+  async openRuntimeForm(scope: BrowserScope, packet: RuntimeFormPacket, packetHash: string,
+    recheck: () => boolean, admission: RuntimeFormBrowserInput["admission"], checkApproval: () => boolean): Promise<BrowserSessionDto> {
+    if (scope.owner?.kind !== "chat" || !scope.actorAgentId || !scope.actorRunId || !this.resolveUploadArtifact) {
+      throw new BrowserSessionError("An exact active Chat Run is required.", 409);
+    }
+    const { actorAgentId, actorRunId, ...operatorScope } = scope;
+    const existing = this.sessions.get(scope.agentId);
+    if (existing && existing.dto.status !== "closed" && existing.dto.status !== "failed") {
+      const held = existing.runtimeForm;
+      if (held?.packetHash === packetHash && held.actorAgentId === actorAgentId && existing.dto.status === "ready" &&
+          (held.actorRunId === actorRunId || existing.dto.controlOwner === "operator")) {
+        if (held.actorRunId !== actorRunId) {
+          held.actorRunId = actorRunId;
+          held.binding = undefined;
+        }
+        held.checkApproval = checkApproval;
+        return publicDto(existing);
+      }
+      throw new BrowserSessionError("Close the existing browser before opening this guarded form.", 409);
+    }
+    const file = await this.resolveUploadArtifact(scope, "operator", packet.artifact.id);
+    if (!file) throw new BrowserSessionError("The reviewed attachment is unavailable.", 409);
+    let artifact: RuntimeFormBrowserInput["artifact"];
+    try {
+      if (file.artifact.sha256 !== packet.artifact.sha256 || !file.artifact.size ||
+          file.artifact.size > FIXTURE_ARTIFACT_LIMIT || !file.artifact.mediaType) {
+        throw new BrowserSessionError("The reviewed attachment changed or exceeds the guarded size limit.", 409);
+      }
+      const bytes = await file.content.readRange(FIXTURE_ARTIFACT_LIMIT + 1);
+      validateUploadArtifact(file.artifact, bytes);
+      artifact = { name: uploadDisplayName(file.artifact), mediaType: file.artifact.mediaType, base64: bytes.toString("base64") };
+    } finally { await file.content.close(); }
+    if (!recheck() || this.sessions.get(scope.agentId) !== existing) {
+      throw new BrowserSessionError("The Run or browser changed before guarded open.", 409);
+    }
+    const dto = await this.open(operatorScope, packet.network.entry, "operator", undefined, false, false,
+      { packet, artifact, admission, authority: { packetHash, actorAgentId, actorRunId, admissionToken: admission.token, checkApproval } });
+    const session = this.sessions.get(scope.agentId);
+    if (!session || session.dto.id !== dto.id || session.runtimeForm?.packetHash !== packetHash ||
+        !session.driver?.runtimeFormState || !recheck()) {
+      if (session?.dto.id === dto.id) await this.close(operatorScope, "guarded_form_open_fenced");
+      throw new BrowserSessionError("The approved Run or guarded browser changed while opening.", 409);
+    }
+    return dto;
+  }
+
+  admitRuntimeFormPreparation(scope: BrowserScope, token: string): string | undefined {
+    const session = this.sessions.get(scope.agentId);
+    if (!session || session.dto.status !== "ready" || session.dto.controlOwner !== "agent" ||
+        session.runtimeForm?.admissionToken !== token || !session.runtimeForm.checkApproval()) return;
+    return session.runtimeForm.actorRunId;
+  }
+
+  closeRuntimeForm(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string) {
+    const session = this.runtimeFormSession(scope, owner, packetHash);
+    return this.close(session.dto, "guarded_form_closed");
+  }
+
+  private runtimeFormSession(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string) {
+    const session = this.ready(scope);
+    if (scope.owner?.kind !== "chat" || session.runtimeForm?.packetHash !== packetHash ||
+        session.runtimeForm.actorAgentId !== scope.actorAgentId || session.runtimeForm.actorRunId !== scope.actorRunId ||
+        session.dto.id !== owner.sessionId || session.dto.controlEpoch !== owner.controlEpoch) {
+      throw new BrowserSessionError("The guarded form session, Run, or browser control changed.", 409);
+    }
+    return session;
+  }
+
+  runtimeFormAction<T>(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string,
+    action: (driver: Pick<BrowserDriver, "runtimeFormState" | "runtimeFormAttach" | "runtimeFormBind">) => Promise<T>) {
+    const session = this.runtimeFormSession(scope, owner, packetHash);
+    return this.pageAction(scope, session, "agent", owner.controlEpoch, action);
+  }
+
+  bindRuntimeForm(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string, mapping: RuntimeFormMapping) {
+    const session = this.runtimeFormSession(scope, owner, packetHash);
+    return this.pageAction(scope, session, "agent", owner.controlEpoch,
+      async driver => driver.runtimeFormBind?.(mapping), result => {
+        session.runtimeForm!.binding = result?.status === "prepared" ? { id: result.binding.id, epoch: owner.controlEpoch, expiresAt: Date.now() + 120_000 } : undefined;
+        return result;
+      });
+  }
+
+  verifyRuntimeForm<T>(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string,
+    binding: RuntimeFormBinding,
+    action: (verified: { mapping: RuntimeFormMapping; uploadReceipt?: string; artifact: RuntimeFormBrowserInput["artifact"] },
+      check: () => void) => Promise<T>) {
+    const session = this.runtimeFormSession(scope, owner, packetHash);
+    return this.pageAction(scope, session, "agent", owner.controlEpoch, async driver => {
+      const prepared = session.runtimeForm?.binding;
+      if (!driver.runtimeFormVerify || prepared?.id !== binding.id || prepared.epoch !== owner.controlEpoch || prepared.expiresAt <= Date.now()) {
+        throw new BrowserSessionError("The bound document, form or approved values changed.", 409);
+      }
+      const verified = await driver.runtimeFormVerify(binding);
+      const epoch = session.lifecycleEpoch;
+      const check = () => {
+        this.assertLifecycle(scope, session, driver, epoch);
+        this.assertControl(session, "agent", owner.controlEpoch);
+        if (prepared.expiresAt <= Date.now()) throw new BrowserSessionError("The form binding expired. Verify the current form again.", 409);
+      };
+      check();
+      return action(verified, check);
+    });
+  }
+
   async bindGuardedFixture(
     scope: BrowserScope,
     authority: { sessionId: string; controlEpoch: number },
@@ -1877,7 +1994,7 @@ export class BrowserSessionManager {
   ): Promise<GuardedFixtureBinding | undefined> {
     const session = this.ready(scope);
     if (scope.owner?.kind !== "chat" || session.dto.id !== authority.sessionId ||
-        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn) return undefined;
+        session.dto.location !== "hosted" || session.dto.profileMode !== "disposable" || session.dto.privateSignIn || session.runtimeForm) return undefined;
     return this.pageAction(scope, session, "agent", authority.controlEpoch,
       async driver => driver.bindGuardedFixture?.(target), binding => {
         session.guardedFixtureBinding = binding && {
@@ -2553,8 +2670,8 @@ export class BrowserSessionManager {
     const retaining = reason === "server_shutdown" || reason === "deployment_drain";
     const results = await Promise.allSettled([...this.sessions.values()].map(async session => {
       if (session.detaching) return session.detaching;
-      if (retaining && session.dto.status === "ready" && session.guardedFixtureBinding?.preparedPacket) {
-        await this.close(session.dto, "guarded_fixture_restart");
+      if (retaining && session.dto.status === "ready" && (session.runtimeForm || session.guardedFixtureBinding?.preparedPacket)) {
+        await this.close(session.dto, "guarded_preparation_restart");
         return;
       }
       if (retaining && session.dto.status === "ready" && session.controlRevocationPending) await this.revokeAgentControl(session.dto);
@@ -2606,7 +2723,7 @@ export class BrowserSessionManager {
       // An equal session ID cannot tie an unbound receipt to a broker launch.
       if (!checkpoint?.record?.launchGeneration || !checkpoint.body || checkpoint.conflict) continue;
       checkpoints.delete(`${id}.json`);
-      const { checkpointVersion: _version, launchGeneration: _generation, ...fields } = JSON.parse(checkpoint.body.toString("utf8"));
+      const { checkpointVersion: _version, launchGeneration: _generation, guardedRuntimeForm, ...fields } = JSON.parse(checkpoint.body.toString("utf8"));
       const recorded = fields as BrowserSessionDto;
       let resolved: BrowserScope;
       let retainedLaunchGeneration: string | undefined;
@@ -2633,6 +2750,10 @@ export class BrowserSessionManager {
         const launch = await this.acquireLaunch(dto, session, { profileMode: dto.profileMode, profileId: dto.profileId });
         session.driver = await factory(id, () => {}, undefined, event => this.commitPageEvent(session.dto, session, 1, event), { ...launch?.driver, owner: dto.owner, retainedLaunchGeneration });
         if (process.platform !== "win32" && session.driver.clickBoundSubmission) session.dto.capabilities.boundSubmissionClick = true;
+        if (guardedRuntimeForm === true) {
+          await this.close(session.dto, "guarded_form_retired_after_restart");
+          continue;
+        }
         session.dto.manualControl = session.driver.manualState?.();
         session.dto.capabilities.nativeDisplay = Boolean(session.driver.resizeDesktop);
         session.localRevision = session.driver.controlRevision?.();

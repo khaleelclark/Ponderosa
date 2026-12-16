@@ -1,3 +1,5 @@
+import { RuntimeFormBrowser } from "./runtime-form-browser.js";
+import { runtimeFormAvailable, runtimeFormSocketFilter, type RuntimeFormBrowserInput, type RuntimeFormBinding, type RuntimeFormMapping } from "./runtime-form-contract.js";
 import {BrowserNetworkBuffer, noNetworkEvidence, type BrowserNetworkQuery, type BrowserNetworkResult} from "@ponderosa/core";
 import { armHostedResponse } from "./guarded-hosted-response.js";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
@@ -44,6 +46,7 @@ export function browserRuntimeCapabilities(env: NodeJS.ProcessEnv = process.env)
 export interface BrowserDriverLaunchOptions {
   /** Host-only process launcher assigned by the local supervisor. */
   containment?: BrowserLaunchCgroup;
+  runtimeForm?: RuntimeFormBrowserInput;
   /** Binds a retained checkpoint before dispatch to its exact supervisor launch. */
   retainedLaunchGeneration?: string;
   /** Exact custody negotiated with the independent broker. */
@@ -137,6 +140,10 @@ export interface BrowserTerminationHandle {
 }
 
 export interface BrowserDriver extends BrowserTerminationHandle {
+  runtimeFormState?(): Promise<ReturnType<RuntimeFormBrowser["state"]>>;
+  runtimeFormAttach?(selector: string): ReturnType<RuntimeFormBrowser["attach"]>;
+  runtimeFormBind?(mapping: RuntimeFormMapping): ReturnType<RuntimeFormBrowser["bind"]>;
+  runtimeFormVerify?(binding: RuntimeFormBinding): ReturnType<RuntimeFormBrowser["verify"]>;
   bindGuardedHostedSubmit?(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined>;
   submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
   bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
@@ -439,6 +446,7 @@ export class ChromeCdpDriver implements BrowserDriver {
   private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
   private fixtureSealed = false;
+  private runtimeForm?: RuntimeFormBrowser;
   private stagedFixture?: {
     bindingId: string;
     packetSha256: string;
@@ -781,7 +789,10 @@ export class ChromeCdpDriver implements BrowserDriver {
     throwIfLaunchAborted(launch.signal);
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
     throwIfLaunchAborted(launch.signal);
-    const hostedHeaded = launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
+    if (launch.runtimeForm && (!runtimeFormAvailable() || launch.retainProfile || launch.nativeManual)) {
+      throw new Error("A guarded runtime form requires an isolated, disposable Linux browser.");
+    }
+    const hostedHeaded = !launch.runtimeForm && launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
     const displayExecutable = hostedHeaded ? findVirtualDisplayExecutable() : undefined;
     // Hosts without the packaged display service keep the existing isolated
     // headless browser available and advertise hostedHeaded=false. Hosted
@@ -858,7 +869,15 @@ export class ChromeCdpDriver implements BrowserDriver {
           child = contained.child;
           nativeProcessAuthority = contained.authority;
         } else {
-          child = spawnOwned(executable, browserArgs, {
+          let launcher = executable;
+          let args = browserArgs;
+          if (launch.runtimeForm) {
+            const filter = path.join(profileDir, "runtime-form.seccomp");
+            await fs.writeFile(filter, runtimeFormSocketFilter(), { mode: 0o400, flag: "wx" });
+            launcher = "/usr/bin/setpriv";
+            args = ["--no-new-privs", "--seccomp-filter", filter, "--", executable, ...browserArgs];
+          }
+          child = spawnOwned(launcher, args, {
             stdio: ["ignore", "ignore", "pipe", "pipe", "pipe", ...(profile ? [profile.fd] : [])],
             env: browserEnv,
             detached: true,
@@ -913,6 +932,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       });
       try {
         await Promise.race([driver.initialize(), aborted]);
+        if (launch.runtimeForm) await Promise.race([driver.installRuntimeForm(launch.runtimeForm), aborted]);
       } finally {
         removeAbortListener?.();
       }
@@ -1501,6 +1521,31 @@ export class ChromeCdpDriver implements BrowserDriver {
       return { status: "dispatched", ...(observation ? { observation } : {}) };
     } finally { observer?.close(); }
   }
+
+  private async installRuntimeForm(input: RuntimeFormBrowserInput) {
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string }; childFrames?: unknown[] };
+    };
+    if (this.pagesById.size !== 1 || frameTree.frame.url !== "about:blank" || frameTree.childFrames?.length) {
+      throw new Error("Guarded preparation must start before any document is loaded.");
+    }
+    const guard = new RuntimeFormBrowser(this.connection, page.cdpSessionId, frameTree.frame.id, page.pageId, input);
+    this.runtimeForm = guard;
+    await guard.start();
+  }
+
+  private guardedRuntimeForm(): RuntimeFormBrowser {
+    if (!this.runtimeForm || this.closing || this.pagesById.size !== 1 || this.currentPage().pageId !== this.runtimeForm.pageId) {
+      throw new Error("The guarded form tab changed.");
+    }
+    return this.runtimeForm;
+  }
+
+  async runtimeFormState() { return this.guardedRuntimeForm().state(); }
+  async runtimeFormAttach(selector: string) { return this.guardedRuntimeForm().attach(selector); }
+  async runtimeFormBind(mapping: RuntimeFormMapping) { return this.guardedRuntimeForm().bind(mapping); }
+  async runtimeFormVerify(binding: RuntimeFormBinding) { return this.guardedRuntimeForm().verify(binding); }
 
   private guardedTarget(target: GuardedFixtureTarget): boolean {
     const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
@@ -2379,6 +2424,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.stopNetworkObservation();
     await this.recordingDiscard();
     this.closing = true; this.lifecycleGeneration += 1; this.clearPendingChooser("session_closed");
+    await this.runtimeForm?.close().catch(() => undefined);
     const staged = this.stagedFixture;
     if (staged) {
       staged.authorize(undefined);

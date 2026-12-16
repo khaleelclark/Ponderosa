@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { AgentStore } from '../../packages/agents/dist/index.js';
+import { BrowserProfileAuthority } from '../../apps/server/dist/browser-profile-authority.js';
+import Fastify from '../../apps/server/node_modules/fastify/fastify.js';
+import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
+import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
+import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
+import { registerGuardedFormRoute } from '../../apps/server/dist/guarded-browser-form.js';
+
+const sha = value => createHash('sha256').update(value).digest('hex');
+const plain = `<form id="standard" method="post" enctype="multipart/form-data" action="/release">
+  <label>Surname <input name="surname" required></label>
+  <label>Resume <input name="document" type="file" required></label>
+  <button>Send</button></form>
+  <script src="/page.js"></script>`;
+const dynamic = `<main><h1>Join the toy observatory</h1><form id="details" method="post"
+  enctype="multipart/form-data" action="/release">
+  <label>Nearest observatory <input id="lookup" name="office-text" autocomplete="off"></label>
+  <output id="choices"></output><input type="hidden" name="office-id">
+  <div id="dependent"></div><input type="hidden" name="asset-ref">
+  <button id="forward">Apply</button></form>
+  <label>Upload candidate file <input id="external" type="file"></label>
+  <script src="/page.js"></script></main>`;
+const dynamicScript = `lookup.addEventListener("input", async () => {
+  const result = await fetch("/suggest?q=" + encodeURIComponent(lookup.value)).then(r => r.json());
+  if (!result.length) return;
+  const button = document.createElement("button");
+  button.type = "button"; button.textContent = result[0].label; button.id = "suggestion";
+  button.onclick = () => {
+    document.querySelector("[name=office-id]").value = result[0].value;
+    dependent.innerHTML = '<label>Preferred shift <select required name="shift"><option value=""></option><option>Night</option></select></label>';
+  };
+  choices.replaceChildren(button);
+});
+document.querySelector("#external").addEventListener("change", async ({ target }) => {
+  const form = new FormData(); form.append("selected-file", target.files[0]);
+  const { attachment } = await fetch("/store-document", { method: "POST", body: form }).then(r => r.json());
+  document.querySelector("[name=asset-ref]").value = attachment;
+});`;
+
+async function listen(t, handler) {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+test('guarded runtime forms mediate browser requests on two origins and fence release across restart', {
+  skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_RUNTIME_FORM !== '1', timeout: 120_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'runtime-form-'));
+  const data = path.join(root, 'data');
+  const bytes = Buffer.from('reviewed synthetic attachment');
+  const projectId = randomUUID(), conversationId = randomUUID(), agentId = randomUUID(), artifactId = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  let runId = randomUUID(), authorized = true, admitted = true, app, browserClient, broker, manager, profiles;
+  let stray = 0;
+  const sink = await listen(t, (_req, res) => { stray++; res.writeHead(200).end(); });
+  const plainLog = [], dynamicLog = [], uploads = [];
+  let mode = 'normal';
+  const issue = `fetch("/release", { method: "POST", body: "script attempt" }).catch(() => {});
+    fetch("${sink}/leak?value=unapproved", { mode: "no-cors" }).catch(() => {});
+    const frame = document.createElement("iframe");
+    frame.src = "${sink}/frame"; document.body.append(frame);
+    setTimeout(() => frame.remove(), 150);
+    const worker = new Worker(URL.createObjectURL(new Blob([
+      'fetch(${JSON.stringify(JSON.stringify(sink + '/worker'))}.slice(1,-1)).catch(() => {})'
+    ], {type:"application/javascript"}))); setTimeout(() => worker.terminate(), 150);
+  `;
+  const fixture = (html, script, log) => async (req, res) => {
+    const url = new URL(req.url, 'http://fixture.test');
+    if (req.method === 'GET' && url.pathname === '/intake') {
+      const page = url.searchParams.has('check') ? html.replace('<script',
+        '<label><input id="user-step" type="checkbox"> Confirm this example</label><script') : html;
+      return res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+    }
+    if (req.method === 'GET' && url.pathname === '/page.js') return res.writeHead(200, { 'content-type': 'text/javascript' }).end(issue + script);
+    const json = value => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    if (req.method === 'GET' && url.pathname === '/suggest') return json([{ label: 'North Ridge', value: 'north-123' }]);
+    if (req.method === 'GET' && url.pathname === '/observe') return json(log.filter(item => item.receipt).map(item => item.receipt));
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const input = new Response(Buffer.concat(chunks), { headers: { 'content-type': req.headers['content-type'] } });
+    if (url.pathname === '/store-document' && req.method === 'POST') {
+      uploads.push(sha(Buffer.from(await (await input.formData()).get('selected-file').arrayBuffer())));
+      return json({ attachment: 'stored-synthetic' });
+    }
+    if (url.pathname !== '/release' || req.method !== 'POST') { stray++; return res.writeHead(404).end(); }
+    const row = { parts: [], attempt: req.headers['x-ponderosa-form-attempt'], review: req.headers['x-ponderosa-form-review'] };
+    log.push(row);
+    if (mode === 'drop-before') return res.destroy();
+    const form = await input.formData();
+    for (const [name, value] of form) row.parts.push([name, typeof value === 'string' ? value : sha(Buffer.from(await value.arrayBuffer()))]);
+    row.receipt = randomUUID();
+    if (mode === 'drop-after') return res.destroy();
+    if (mode === 'redirect') return res.writeHead(307, { location: sink + '/redirected' }).end();
+    res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ receipt: row.receipt }));
+  };
+  const plainOrigin = await listen(t, fixture(plain, `
+    if (document.querySelector("#user-step")) document.querySelector("form").addEventListener("submit", event => {
+      if (!document.querySelector("#user-step").checked) event.preventDefault();
+    });
+  `, plainLog));
+  const dynamicOrigin = await listen(t, fixture(dynamic, dynamicScript, dynamicLog));
+  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin].join(','),
+    PONDEROSA_GUARDED_FIXTURE_SCOPE: [projectId, conversationId, agentId].join(':'),
+    PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: sha(token) };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(async () => {
+    await app?.close();
+    await manager?.closeAll('test_end');
+    await broker?.close();
+    profiles?.close();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const scope = () => ({ projectId, agentId: 'chat-browser:v1:' + conversationId, runId: 'chat:v1:' + conversationId,
+    conversationId, owner: { version: 1, kind: 'chat', conversationId }, actorAgentId: agentId, actorRunId: runId });
+  const activeScope = (agent, run, chat, discovery) => agent === agentId && run === runId && chat === conversationId &&
+    (admitted || discovery) ? scope() : undefined;
+  const socket = path.join(root, 'broker.sock');
+  new AgentStore(data).close();
+  profiles = new BrowserProfileAuthority(data);
+  broker = await startBrowserService(socket, data, chromeBrowserDriverFactory(data, undefined, true));
+  browserClient = new BrowserServiceClient(socket);
+  await browserClient.claim();
+  const open = async () => {
+    manager = new BrowserSessionManager(data, (id, _console, spawned, events, launch) =>
+      browserClient.driver(id, events, launch, false, spawned), () => {},
+      async (_scope, _owner, id) => id === artifactId ? {
+        artifact: { id, name: 'reviewed.txt', path: 'reviewed.txt', size: bytes.length, mediaType: 'text/plain', sha256: sha(bytes) },
+        content: { readRange: async () => bytes, close: async () => {} },
+      } : undefined, profiles, () => true, true);
+    app = Fastify({ logger: false });
+    registerGuardedFormRoute(app, data, manager, activeScope, async () => () => authorized);
+    return app.listen({ host: '127.0.0.1', port: 0 });
+  };
+  let address = await open();
+  const API = async (kind, packet, extra = {}) => {
+    const reply = await fetch(address + '/internal/guarded-browser-form', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+      body: JSON.stringify({ kind, agentId, conversationId, runId, packet, ...extra }),
+    });
+    return reply.json();
+  };
+
+  const makePacket = (origin, asyncForm) => ({
+    applicationId: randomUUID(), decisionId: randomUUID(), revision: 1, reviewHash: sha('native'),
+    receiptId: randomUUID(), answers: asyncForm ? { office: 'North Ridge', officeCode: 'north-123', shift: 'Night' } : { name: 'Synthetic' },
+    artifact: { id: artifactId, sha256: sha(bytes) },
+    network: { entry: origin + '/intake', destination: origin + '/release', resources: [origin + '/page.js'],
+      acceptance: { status: 201, receiptProperty: 'receipt' },
+      ...(asyncForm && { suggestion: { url: origin + '/suggest', parameter: 'q', answer: 'office' },
+        upload: { url: origin + '/store-document', part: 'selected-file', receiptProperty: 'attachment', finalPart: 'asset-ref' } }) },
+  });
+  const claim = async (packet) => {
+    const opened = await API('open', packet);
+    assert.equal(opened.status, 'open', JSON.stringify({ opened, browser: manager.get(scope().agentId) }));
+    const control = await manager.setControl(scope(), 'agent', opened.controlEpoch);
+    return { sessionId: opened.sessionId, controlEpoch: control.controlEpoch, pageId: opened.pageId };
+  };
+  const prepare = async (packet, asyncForm = false) => {
+    const owner = await claim(packet);
+    if (asyncForm) {
+      await manager.act(scope(), { action: 'fill', selector: '#lookup', text: 'North' });
+      await manager.act(scope(), { action: 'click', selector: '#suggestion' });
+      await manager.act(scope(), { action: 'click', selector: 'select[name=shift]' });
+      await manager.act(scope(), { action: 'key', key: 'ArrowDown' });
+      await manager.act(scope(), { action: 'key', key: 'Enter' });
+    } else {
+      await manager.act(scope(), { action: 'fill', selector: '[name=surname]', text: 'Synthetic' });
+    }
+    const result = await API('attach', packet, { ...owner, selector: asyncForm ? '#external' : '[name=document]' });
+    assert.equal(result.status, 'preparing', JSON.stringify(result));
+    const mapping = asyncForm ? { form: '#details', submit: '#forward', parts: { office: 'office-text', officeCode: 'office-id', shift: 'shift' } }
+      : { form: '#standard', submit: '#standard button', parts: { name: 'surname' }, filePart: 'document' };
+    if (asyncForm) {
+      await manager.act(scope(), { action: 'fill', selector: '#lookup', text: 'North Ridge' });
+      await manager.act(scope(), { action: 'click', selector: '#suggestion' });
+      // Recreate the dependent answer after updating the visible suggestion.
+      await manager.act(scope(), { action: 'click', selector: 'select[name=shift]' });
+      await manager.act(scope(), { action: 'key', key: 'ArrowDown' });
+      await manager.act(scope(), { action: 'key', key: 'Enter' });
+    }
+    let prepared;
+    for (let i = 0; i < 30; i++) {
+      prepared = await API('bind', packet, { ...owner, mapping });
+      if (prepared.status === 'prepared') break;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    assert.equal(prepared.status, 'prepared', JSON.stringify({ prepared, state: await API("state", packet, owner), frame: await manager.inspect(scope()) }));
+    return { ...owner, binding: prepared.binding };
+  };
+  const basic = makePacket(plainOrigin, false);
+  assert.equal((await API('capabilities')).preparation, 'runtime-form-v1');
+  const first = await prepare(basic);
+  assert.equal(plainLog.length, 0);
+  assert.equal((await API('release', basic, { ...first, runId: randomUUID() })).status, 'blocked');
+  assert.equal((await API('release', { ...basic, answers: { name: 'Changed' } }, first)).status, 'blocked');
+  authorized = false;
+  assert.equal((await API('release', basic, first)).status, 'blocked');
+  authorized = true;
+  assert.equal((await API('release', basic, first)).status, 'acceptance_observed');
+  assert.match(plainLog[0].attempt, /^[a-f0-9]{64}$/);
+  assert.equal(plainLog[0].review, basic.reviewHash);
+  assert.deepEqual(plainLog[0].parts, [['surname', 'Synthetic'], ['document', sha(bytes)]]);
+  assert.equal((await API('release', basic, first)).status, 'acceptance_observed');
+  assert.equal(plainLog.length, 1);
+  assert.equal((await API('close', basic, first)).status, 'closed');
+
+  const holdout = makePacket(dynamicOrigin, true);
+  const second = await prepare(holdout, true);
+  assert.deepEqual(uploads, [sha(bytes)]);
+  assert.equal(dynamicLog.length, 0);
+  assert.equal((await API('close', basic, first)).status, 'blocked');
+  assert.equal(manager.get(scope().agentId).id, second.sessionId);
+  mode = 'drop-after';
+  assert.equal((await API('release', holdout, second)).status, 'released_or_unknown');
+  assert.deepEqual(Object.fromEntries(dynamicLog[0].parts), {
+    'office-id': 'north-123', 'office-text': 'North Ridge', shift: 'Night', 'asset-ref': 'stored-synthetic',
+  });
+  assert.equal((await API('close', holdout, second)).status, 'closed');
+
+  await app.close();
+  runId = randomUUID();
+  address = await open();
+  assert.equal((await API('read_attempt', holdout)).status, 'released_or_unknown');
+  assert.equal((await API('open', holdout)).status, 'released_or_unknown');
+  assert.deepEqual(await fetch(dynamicOrigin + '/observe').then(r => r.json()), [dynamicLog[0].receipt]);
+  assert.equal(dynamicLog.length, 1);
+
+  const thirdPacket = makePacket(plainOrigin, false);
+  const third = await prepare(thirdPacket);
+  mode = 'drop-before';
+  assert.equal((await API('release', thirdPacket, third)).status, 'released_or_unknown');
+  assert.equal((await API('release', thirdPacket, third)).status, 'released_or_unknown');
+  assert.equal(plainLog.length, 2);
+  assert.equal(await fetch(plainOrigin + '/observe').then(r => r.json()).then(receipts => receipts.length), 1);
+  assert.equal((await API('close', thirdPacket, third)).status, 'closed');
+  assert.equal(stray, 0);
+
+  const step = makePacket(plainOrigin, false);
+  step.network.entry += '?check=1';
+  const fourth = await prepare(step);
+  mode = 'redirect';
+  const waiting = await API('release', step, fourth);
+  assert.equal(waiting.code, 'user_check_required');
+  assert.equal((await API('read_attempt', step)).status, 'not_released');
+  assert.equal(plainLog.length, 2);
+  assert.equal(manager.get(scope().agentId).id, fourth.sessionId);
+  await manager.act(scope(), { action: 'click', selector: '#user-step' });
+  assert.equal((await API('release', step, fourth)).status, 'released_or_unknown');
+  assert.equal(plainLog.length, 3);
+  assert.equal(stray, 0);
+  assert.equal((await API('close', step, fourth)).status, 'closed');
+
+  const replaced = makePacket(plainOrigin, false);
+  const stale = await prepare(replaced);
+  assert.equal((await API('close', replaced, stale)).status, 'closed');
+  const replacement = await prepare(replaced);
+  assert.notEqual(replacement.sessionId, stale.sessionId);
+  assert.equal((await API('release', replaced, stale)).status, 'blocked');
+  assert.equal((await API('close', replaced, stale)).status, 'blocked');
+  assert.equal(manager.get(scope().agentId).id, replacement.sessionId);
+  assert.equal(plainLog.length, 3);
+  mode = 'normal';
+  assert.equal((await API('release', replaced, replacement)).status, 'acceptance_observed');
+  assert.equal(plainLog.length, 4);
+  assert.equal((await API('close', replaced, replacement)).status, 'closed');
+});
