@@ -75,13 +75,13 @@ export async function* streamProcess(
   }
 
   const providerEnvironment = runtimeEnvironment(environment);
-  beforeRuntimeSpawn?.();
   const contained = spawnContainedCli({
     bin,
     args,
     cwd,
     env: providerEnvironment,
     stdin: stdin === undefined ? "ignore" : "pipe",
+    beforeRuntimeSpawn,
   });
   const child: ChildProcess = contained.child;
 

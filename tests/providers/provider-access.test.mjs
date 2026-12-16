@@ -1324,6 +1324,8 @@ test('Claude Assistant interpretation uses an isolated tool-free invocation and 
     assertCurrent(){throw Error('Intake source revoked');},
   }), /source revoked/);
   await assert.rejects(wrapped.interpretAssistantIntake({...scoped,signal:AbortSignal.abort(Error('Intake expired'))}), /expired/);
+  const missing = authority.wrap(new ClaudeAdapter({bin:path.join(root,'missing-claude')}));
+  await assert.rejects(missing.interpretAssistantIntake(scoped), {code:'ENOENT'});
   const claimCount = () => store.sqlite.prepare("SELECT count(*) n FROM host_lifecycle_commits WHERE kind='provider-start-admission'").get().n;
   assert.equal(claimCount(),0);
   assert.doesNotThrow(() => requireProviderStartsDrained(store.sqlite,agent.id));
