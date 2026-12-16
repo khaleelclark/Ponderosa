@@ -7,7 +7,7 @@ import test from "node:test";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
 import { removePromptInjectionMembershipSql } from "../shared/pre-0060-state.mjs";
-import { AgentStore, AssistantTaskStore, BranchStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
+import { AgentStore, AssistantTaskStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
 function fixture(t, gmailArrival) {
   const root = mkdtempSync(join(tmpdir(),"assistant-task-storage-"));
@@ -1034,4 +1034,105 @@ test("production Gmail pull renews the bound lease and reconciles paged and expi
   await poll();
   assert.equal(requests.length,before);
   assert.equal(cursor(),'200');
+});
+
+test("Assistant assignment workers inherit current Browser policy before and during provider work", {timeout: 30000}, async t => {
+  const {withFixture, until}=await import('../shared/fixture.mjs');
+  let store, assistantId, changeOnOpen;
+  const toolsAtOpen=new Map();
+  await withFixture(t, async f => {
+    const app=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    assistantId=app.agentId;
+    const assistant=store.getAgent(assistantId);
+    const scope='/api/branches/'+store.getConversation(assistant.conversationId).branchId;
+    const path='/api/branches/assistant/tasks';
+    const headers={'x-ponderosa-assistant':assistantId};
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${assistantId}/schedule`,{
+      expectedVersionId:app.versionId,expectedSettingsRevision:app.settingsRevision,automatic:false,
+    }));
+    const policy=(id,revision,restrictedCapabilityIds)=>f.api('PUT',scope+'/agents/'+id+'/capabilities',{
+      revision,restrictedCapabilityIds,
+    }).then(f.ok);
+    const ordinary=store.createAgent(assistant.projectId,{
+      title:'Unrelated reporting child',engine:'codex',conversationId:assistant.conversationId,managerAgentId:assistantId,
+    });
+    f.ok(await f.api('POST',`/api/branches/engine/agents/${ordinary.id}/messages`,{
+      text:'Hold the unrelated work',idempotencyKey:randomUUID(),
+    }));
+    await until(()=>f.turns.some(turn=>turn.agentId===ordinary.id),'unrelated provider turn');
+    const ordinarySession=f.sessions.get(ordinary.id);
+    const authority=new CoordinationV3Store(store.sqlite);
+    const ordinaryRun=authority.activeAgentRun(ordinary.id);
+    // Hold the actual opening at its persisted Request boundary while the
+    // operator changes policy. No timing assumption about the scheduler tick.
+    store.sqlite.exec(`CREATE TEMP TRIGGER hold_assignment_fixture AFTER INSERT ON activation_sources
+      WHEN new.source_kind='request' AND new.source_id GLOB 'assistant-assignment:*'
+      BEGIN UPDATE agent_activations SET available_at='9999-12-31T00:00:00.000Z' WHERE id=new.activation_id; END`);
+    const task=f.ok(await f.api('POST',path,{
+      text:'Inspect the disposable assignment sample',idempotencyKey:'policy-fixture',
+    },headers)).task;
+    const requestId='assistant-assignment:'+task.id;
+    const request=await until(()=>authority.getRequest(requestId),'assignment Request persisted');
+    const workerId=request.recipientAgentId;
+    const worker=store.getAgent(workerId);
+    assert.equal(worker.spawnedByAgentId,undefined,'Legacy-shaped assignment has no spawner');
+    assert.equal(worker.managerAgentId,assistantId);
+    assert.equal(f.turns.some(turn=>turn.agentId===workerId),false);
+    await policy(workerId,0,['files.import_host']);
+    await policy(assistantId,0,['browser.read']);
+    const inherited=f.ok(await f.api('GET',scope+'/agents/'+workerId+'/capabilities'));
+    assert.deepEqual(inherited.policy.restrictedCapabilityIds,['files.import_host']);
+    assert.deepEqual([...inherited.effective.restrictedCapabilityIds].sort(),['browser.read','files.import_host']);
+    const allowLease=id=>store.sqlite.prepare(`UPDATE agent_activations SET available_at=?
+      WHERE id IN (SELECT activation_id FROM activation_sources WHERE source_kind='request' AND source_id=?)`)
+      .run(new Date().toISOString(),id);
+    allowLease(requestId);
+    const turn=await until(()=>f.turns.find(value=>value.agentId===workerId),'restricted provider turn');
+    assert.match(turn.input.prompt,/Inspect the disposable assignment sample/);
+    const session=f.sessions.get(workerId);
+    assert(!toolsAtOpen.get(workerId).includes('ponderosa_browser_inspect'),'Browser Read was removed before provider admission');
+    assert(toolsAtOpen.get(ordinary.id).includes('ponderosa_browser_inspect'));
+    const run=authority.activeAgentRun(workerId);
+    assert.equal(authority.activeAgentRun(ordinary.id).id,ordinaryRun.id);
+    await policy(assistantId,1,['browser.read','browser.interact']);
+    const pause=await until(()=>store.sqlite.prepare(
+      "SELECT run_id,checkpoint_json FROM agent_run_pauses WHERE agent_id=? AND state='paused'"
+    ).get(workerId),'assignment Run fenced');
+    assert.equal(pause.run_id,run.id);
+    assert.equal(JSON.parse(pause.checkpoint_json).accessRevocationHold,true);
+    assert.equal((await f.tool(session,'ponderosa_team_directory',{})).status,401,'old worker capability');
+    assert.equal(authority.activeAgentRun(ordinary.id).id,ordinaryRun.id);
+    assert.notEqual((await f.tool(ordinarySession,'ponderosa_team_directory',{})).status,401);
+    const local=f.ok(await f.api('GET',scope+'/agents/'+workerId+'/capabilities'));
+    assert.deepEqual(local.policy.restrictedCapabilityIds,['files.import_host']);
+
+    await policy(assistantId,2,[]);
+    const preparing=f.ok(await f.api('POST',path,{
+      text:'Check the provider preparation boundary',idempotencyKey:'policy-preparation-fixture',
+    },headers)).task;
+    const preparingId='assistant-assignment:'+preparing.id;
+    const preparingRequest=await until(()=>authority.getRequest(preparingId),'second assignment Request persisted');
+    changeOnOpen=preparingRequest.recipientAgentId;
+    allowLease(preparingId);
+    await until(()=>store.sqlite.prepare(`SELECT id FROM scheduler_runs
+      WHERE agent_id=? AND status IN ('failed','cancelled','outcome_unknown')`).get(changeOnOpen),'provider submission held');
+    assert(toolsAtOpen.get(changeOnOpen).includes('ponderosa_browser_inspect'),'Browser Read was still offered at preparation');
+    assert.equal(f.turns.some(item=>item.agentId===changeOnOpen),false,'the stale preparation never reached provider input');
+  },{storeFactory:dir=>store=new AgentStore(dir),
+    onProviderOpen:options=>{
+      toolsAtOpen.set(options.agentId,options.dynamicTools.map(tool=>tool.name));
+      // Exercise the submission guard independently of the active-run fence.
+      if(options.agentId===changeOnOpen)new CapabilityPolicyStore(store.sqlite).put({
+        scopeKind:'agent',scopeId:assistantId,expectedRevision:3,restrictedCapabilityIds:['browser.read'],
+      });
+    },
+    onProviderSession:(session,options)=>{
+      if(options.agentId!==changeOnOpen)return;
+      const start=session.startTurn.bind(session);
+      session.startTurn=input=>{
+        input.assertCurrent();
+        return start(input);
+      };
+    },
+    providerRunPlan:({agentId})=>agentId===assistantId?{run:async()=>{}}:{hold:true}});
 });

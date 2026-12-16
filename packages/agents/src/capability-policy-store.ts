@@ -148,9 +148,10 @@ export class CapabilityPolicyStore {
       WHERE agents.id = ? AND agents.deleted_at IS NULL
     `).get(agentId) as OwnershipRow | undefined;
     if (!owner) throw new Error("Agent not found");
-    const ancestors: Array<{ id: string; title: string }> = [];
+    const ancestors: Array<{ id: string; title: string; relation: string }> = [];
     const seen = new Set([agentId]);
-    let parentId = owner.spawned_by_agent_id ?? undefined;
+    let parentId = owner.spawned_by_agent_id ?? this.assignmentPolicyParent(agentId);
+    let relation = owner.spawned_by_agent_id ? "spawner" : "Assistant assignment";
     while (parentId) {
       if (seen.has(parentId)) {
         throw new Error("Agent spawner lineage contains a cycle");
@@ -167,10 +168,28 @@ export class CapabilityPolicyStore {
       if (!parent) {
         throw new Error("Agent spawner lineage is incomplete");
       }
-      ancestors.push({ id: parent.id, title: parent.title });
-      parentId = parent.spawned_by_agent_id ?? undefined;
+      ancestors.push({ id: parent.id, title: parent.title, relation });
+      parentId = parent.spawned_by_agent_id ?? this.assignmentPolicyParent(parent.id);
+      relation = parent.spawned_by_agent_id ? "spawner" : "Assistant assignment";
     }
     return this.resolveOwnership(owner, runId, ancestors.reverse());
+  }
+
+  private assignmentPolicyParent(agentId: string): string | undefined {
+    // The worker creation key and operator dispatch receipt bind the exact
+    // assignment independently of reporting changes and task cleanup.
+    const row = this.sqlite.prepare(`
+      SELECT request.requester_agent_id AS id
+      FROM agents worker
+      JOIN coordination_requests request ON request.id = worker.creation_idempotency_key
+        AND request.recipient_agent_id = worker.id AND request.project_id = worker.project_id
+        AND request.conversation_id = worker.conversation_id
+      JOIN coordination_idempotency receipt ON receipt.project_id = request.project_id
+        AND receipt.actor_scope = 'user:local-operator' AND receipt.operation = 'coordinate'
+        AND receipt.idempotency_key = request.id AND json_extract(receipt.result_json, '$.requestIds[0]') = request.id
+      WHERE worker.id = ? AND request.id = 'assistant-assignment:' || json_extract(request.payload_json, '$.assistantTaskId')
+    `).get(agentId) as { id: string | null } | undefined;
+    return row?.id ?? undefined;
   }
 
   private ownershipForChat(chatId: string): OwnershipRow {
@@ -185,14 +204,14 @@ export class CapabilityPolicyStore {
     return owner;
   }
 
-  private resolveOwnership(owner: OwnershipRow, runId?: string, agentAncestors:Array<{id:string;title:string}>=[]): EffectiveCapabilityPolicy {
+  private resolveOwnership(owner: OwnershipRow, runId?: string, agentAncestors:Array<{id:string;title:string;relation:string}>=[]): EffectiveCapabilityPolicy {
     const layers: Array<[CapabilityScopeKind, string, string]> = [
       ["global", "ponderosa", "Installation defaults"],
       ["product", owner.branch_id ? "branches" : "interactive", owner.branch_id ? "Ponderosa Branches defaults" : "Ponderosa defaults"],
     ];
     if (owner.branch_id) layers.push(["branch", owner.branch_id, owner.branch_name ?? "Branch"]);
     layers.push(["chat", owner.conversation_id, owner.conversation_title]);
-    for(const ancestor of agentAncestors)layers.push(["agent",ancestor.id,`${ancestor.title} (spawner)`]);
+    for(const ancestor of agentAncestors)layers.push(["agent",ancestor.id,`${ancestor.title} (${ancestor.relation})`]);
     if (owner.agent_id) layers.push(["agent", owner.agent_id, owner.agent_title ?? "Agent"]);
     if (runId) layers.push(["run", runId, "Run"]);
     return this.resolveLayers(layers);
