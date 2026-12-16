@@ -1285,9 +1285,12 @@ test('Claude Assistant interpretation uses an isolated tool-free invocation and 
     const args = process.argv.slice(2), arg = name => args[args.indexOf(name)+1];
     if (!['--safe-mode','--strict-mcp-config','--no-session-persistence'].every(flag=>args.includes(flag)) ||
         arg('--tools') !== '' || arg('--setting-sources') !== '' || arg('--max-turns') !== '1' ||
-        arg('--model') !== 'sonnet' || arg('--effort') !== 'medium' || fs.readdirSync(process.cwd()).length) process.exit(2);
+        arg('--model') !== 'sonnet' || arg('--effort') !== 'medium' || fs.readdirSync(process.cwd()).length ||
+        args.some(value => value === 'synthetic assignment' || value === 'simulated tool attempt')) process.exit(2);
+    const prompt = fs.readFileSync(0, 'utf8');
+    if (!['synthetic assignment','simulated tool attempt'].includes(prompt)) process.exit(3);
     console.log(JSON.stringify({type:'system',subtype:'init',model:'claude-sonnet-fixture'}));
-    const content = arg('-p') === 'simulated tool attempt'
+    const content = prompt === 'simulated tool attempt'
       ? [{type:'tool_use',name:'Bash',id:'fake',input:{command:'inert marker'}}]
       : [{type:'text',text:'{"kind":"assignment"}'}];
     console.log(JSON.stringify({type:'assistant',message:{model:'claude-sonnet-fixture',content}}));
