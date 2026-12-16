@@ -1,3 +1,4 @@
+import { previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -395,11 +396,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           if (target.kind !== 'request') return [];
           const row = coordination.getRequest(target.id);
           if (!row) return [];
-          const result = store.sqlite.prepare(`SELECT json_extract(payload_json,'$.text') text
+          const result = store.sqlite.prepare(`SELECT json_extract(payload_json,'$.text') text, resulting_version version
             FROM coordination_request_updates WHERE request_id=? AND actor_kind='agent' AND actor_id=?
               AND kind IN ('completed','blocked','failed') ORDER BY resulting_version DESC LIMIT 1`)
-            .get(row.id, row.recipientAgentId) as {text?: string} | undefined;
-          return [{requestId:row.id, state:row.state, ...(result?.text ? {text:result.text} : {})}];
+            .get(row.id, row.recipientAgentId) as {text?: string; version: number} | undefined;
+          return [{requestId:row.id, state:row.state, ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
         });
         return {task, requestResults, feedback:taskFeedback(task)};
       }
@@ -447,14 +448,18 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           if (existing) return {communicationEventId:eventId,replayed:true};
           // A terminal Request has the same source version in the watch and the digest.
           const source = watch.target.kind === 'request' && watch.event === 'terminal'
-            ? store.sqlite.prepare(`SELECT status.source_key key FROM assistant_task_watch_evidence observation
-                JOIN assistant_status_sources status ON status.source_key=observation.transition_key
-                WHERE observation.id=? AND observation.watch_id=? AND status.kind='request' AND status.source_id=?`)
+            ? store.sqlite.prepare(`SELECT transition_key key FROM assistant_task_watch_evidence
+                WHERE id=? AND watch_id=? AND reference_id=?`)
               .get(evidence.id,watch.id,watch.target.id) as {key:string}|undefined
             : undefined;
-          const delivered = source && store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?')
-            .get(current.agentId,source.key) as {id:string}|undefined;
-          if (delivered) return {communicationEventId:delivered.id,replayed:true};
+          const sourceKey = source?.key.startsWith('request:') ? source.key : undefined;
+          const delivered = sourceKey && reportedAssistantResult(store, current.agentId, sourceKey);
+          if (delivered) return {communicationEventId:delivered,replayed:true};
+          const historical = sourceKey && previouslyProjectedRequestResult(store, current.agentId, sourceKey);
+          if (sourceKey && historical) {
+            recordAssistantResult(store,current.agentId,sourceKey,historical,new Date().toISOString());
+            return {communicationEventId:historical,replayed:true};
+          }
           const link = watchLink(watch.target, current.agentId);
           const text = link ? `${notificationText}
 
@@ -471,8 +476,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             payload: {communication, assistantWatch: {taskId, watchId: watch.id, evidenceId: evidence.id}},
             scopeKey: `conversation:${current.conversationId}`, runAuthorization, steeringInjectionId: steeringInjectionId ?? null,
           });
-          if (source) store.sqlite.prepare('INSERT INTO assistant_report_sources VALUES(?,?,?,?)')
-            .run(current.agentId,source.key,eventId,communication.createdAt);
+          if (sourceKey) recordAssistantResult(store,current.agentId,sourceKey,eventId,communication.createdAt);
           return {communicationEventId:eventId,replayed:false};
         }).immediate();
         await context.reconcile({projectId: current.projectId, communicationEventId: notification.communicationEventId});

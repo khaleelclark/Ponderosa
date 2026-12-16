@@ -1,3 +1,7 @@
+import { CapabilityPolicyStore } from "@ponderosa/agents";
+import { CAPABILITY_IDS } from "@ponderosa/core";
+import { activeChatResourceOwner } from "../product-scope.js";
+import { previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -88,7 +92,7 @@ interface AgentCommunicationRoutesContext {
 const AGENT_MESSAGE_FIELDS = new Set([
   "intent", "text", "artifactIds", "steeringInjectionId", "recipientAgentIds",
   "urgency", "messagePurpose", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
-  "taskDelivery",
+  "taskDelivery", "terminalResults",
 ]);
 
 export function validateAgentMessageBodyShape(body: unknown): string | undefined {
@@ -106,6 +110,15 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
   if (candidate.intent !== undefined &&
       !["broadcast", "direct_to_user", "collaboration"].includes(candidate.intent as string)) {
     return "intent must be broadcast, direct_to_user, or collaboration";
+  }
+  if (candidate.terminalResults !== undefined &&
+      (candidate.intent !== "direct_to_user" || candidate.delivery !== undefined ||
+        !Array.isArray(candidate.terminalResults) || candidate.terminalResults.length < 1 || candidate.terminalResults.length > 20 ||
+        candidate.terminalResults.some(ref => !ref || typeof ref !== "object" || Array.isArray(ref) ||
+          Object.keys(ref).length !== 2 || typeof ref.requestId !== "string" || !ref.requestId.trim() ||
+          ref.requestId.length > 200 || !Number.isSafeInteger(ref.version) || ref.version < 1) ||
+        new Set(candidate.terminalResults.map(ref => requestResultKey(ref.requestId, ref.version))).size !== candidate.terminalResults.length)) {
+    return "terminalResults requires 1 to 20 unique exact Request versions on a direct_to_user message";
   }
   if (candidate.taskDelivery !== undefined && candidate.taskDelivery !== 'final' && candidate.taskDelivery !== 'blocked') {
     return 'taskDelivery must be final or blocked';
@@ -495,6 +508,10 @@ export function registerAgentCommunicationRoutes(
        ...(documentTitle?{documentTitle}:{}),...(taskDelivery?{taskDelivery}:{})},suppliedSteeringFence); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
     const replyRequest = requiredReplyRequest(coordinationV3, capability.runId, selectedReplyAuthority, taskDelivery);
+    const terminalResults = request.body.intent === "direct_to_user"
+      ? request.body.terminalResults?.map(ref => ({requestId: ref.requestId, version: ref.version}))
+        .sort((a,b) => requestResultKey(a.requestId,a.version).localeCompare(requestResultKey(b.requestId,b.version)))
+      : undefined;
     const candidateRequiredReplyFingerprint = createHash("sha256").update(JSON.stringify({
       intent, text, recipientAgentIds: inferredRecipientAgentIds,
       artifactIds: artifactIds ?? [],
@@ -503,6 +520,7 @@ export function registerAgentCommunicationRoutes(
       steeringInjectionId: suppliedSteeringFence ?? null,
       ...(taskDelivery ? { taskDelivery } : {}),
       ...(messagePurpose ? { messagePurpose } : {}),
+      ...(terminalResults ? { terminalResults } : {}),
     })).digest("hex");
     const baseRequestFingerprint = conversationDeliveryRequestFingerprint({
       version: 1,
@@ -519,6 +537,7 @@ export function registerAgentCommunicationRoutes(
     const requestFingerprint = createHash('sha256').update(JSON.stringify({
       baseRequestFingerprint, steeringInjectionId: suppliedSteeringFence ?? null, taskDelivery: taskDelivery ?? null,
       ...(messagePurpose ? { messagePurpose } : {}),
+      ...(terminalResults ? { terminalResults } : {}),
     })).digest('hex');
     const requestedIdempotencyKey = request.body?.idempotencyKey?.trim();
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
@@ -789,7 +808,7 @@ export function registerAgentCommunicationRoutes(
         }
         if (alreadyReplied()) return reply.code(204).send();
         if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
-        intake = coordinationV3.recordRuntimeCommunication({
+        const publishDirect = () => coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
           sender: proposedCommunication.sender,
@@ -797,6 +816,7 @@ export function registerAgentCommunicationRoutes(
           audience: proposedCommunication.audience,
           payload: {
             communication: proposedCommunication,
+            ...(terminalResults ? {terminalResults} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint
@@ -811,6 +831,33 @@ export function registerAgentCommunicationRoutes(
           ...(taskDelivery ? { taskDelivery } : {}),
           now: proposedCommunication.createdAt,
         });
+        intake = terminalResults ? store.sqlite.transaction(() => {
+          const speaker = workspace.getPreferences().outputApps?.speakerAgentId;
+          const policies = new CapabilityPolicyStore(store.sqlite);
+          const allowed = (ids: readonly string[]) => !ids.includes(CAPABILITY_IDS.workspaceRead);
+          if (speaker !== capability.agentId || !capability.conversationId ||
+              currentAuthor.conversationId !== capability.conversationId || !text ||
+              !allowed(policies.resolveForAgent(speaker, capability.runId).restrictedCapabilityIds)) {
+            throw Error("Only the current Assistant can report verified terminal results in its conversation");
+          }
+          const keys = terminalResults.map(({requestId,version}) => {
+            const result = requestResultVersion(store,requestId,version);
+            const key = requestResultKey(requestId,version);
+            const owner = result?.chatId ? activeChatResourceOwner(store,"chat",result.chatId) : undefined;
+            if (!result?.chatId || !result.text?.trim() || !owner || owner.executionId ||
+                !activeChatResourceOwner(store,"agent",result.agentId) ||
+                !allowed(policies.resolveForChat(result.chatId).restrictedCapabilityIds) ||
+                !allowed(policies.resolveForAgent(result.agentId).restrictedCapabilityIds)) {
+              throw Error("Exact terminal Request result unavailable");
+            }
+            const already = reportedAssistantResult(store,speaker,key) ?? previouslyProjectedRequestResult(store,speaker,key);
+            if (already && already !== proposedCommunication.eventId) throw Error(`Terminal result already reported: ${key}`);
+            return {key,already};
+          });
+          const receipt = publishDirect();
+          for (const {key,already} of keys) if (!already) recordAssistantResult(store,speaker,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+          return receipt;
+        }).immediate() : publishDirect();
         artifactsCommitted = true;
       } catch (error) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "message authorization failed" });

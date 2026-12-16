@@ -262,6 +262,7 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
             { required: ["document"] },
             { required: ["citations"] },
             { required: ["taskDelivery"] },
+            { required: ["terminalResults"] },
           ],
         },
       },
@@ -276,6 +277,12 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         description: "Omit for immediate communication.",
       },
       text: { type: "string", minLength: 1, description: `Complete message text. Content above 10,000 Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
+      terminalResults: {
+        type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
+        description: "Current Assistant only. For a direct summary, list exact Request IDs and versions from verified results. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
+        items: { type: "object", additionalProperties: false, required: ["requestId", "version"],
+          properties: { requestId: {type: "string", minLength: 1, maxLength: 200}, version: {type: "integer", minimum: 1} } },
+      },
       taskDelivery: { type: "string", enum: ["final", "blocked"], description: "Operator-task outcome: final requires the whole human objective complete and all tracked results integrated. blocked requires an actionable blocking Decision; the task waits for its answer. Batch completion or remaining implementation is progress: continue. Grants no permissions and cancels no delegated work." },
       artifactIds: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,

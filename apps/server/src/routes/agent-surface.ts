@@ -227,6 +227,7 @@ registerAgentCoordinationRoutes(app, {
 
 registerAgentRequestCommandRoutes(app, {
   store,
+  assistantSpeaker: () => workspace.getPreferences().outputApps?.speakerAgentId,
   coordinationV3,
   agentMessageCapabilities,
   activeRuns,

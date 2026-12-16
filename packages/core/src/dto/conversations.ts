@@ -913,7 +913,7 @@ interface AgentMessageRequestBase {
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
   | { intent?: undefined; recipientAgentIds?: never }
   | { intent: "broadcast"; recipientAgentIds?: never }
-  | { intent: "direct_to_user"; recipientAgentIds?: never }
+  | { intent: "direct_to_user"; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | {
       intent: "collaboration";
       /** Stable agent IDs; display handles are presentation only. Must be non-empty. */
