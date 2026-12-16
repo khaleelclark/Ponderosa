@@ -837,9 +837,9 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const interpret = !explicitTask && canSaveAssignment && !providerSlash && text &&
-        engine.adapter.interpretAssistantIntake && coordinationV3.activeAgentRun(agent.id) &&
-        runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const intakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
+        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access"
+        ? coordinationV3.activeAgentRun(agent.id) : undefined;
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
@@ -895,7 +895,8 @@ export function registerAgentMessageRunRoute(
             payload: {
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
-              ...(interpret ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
+              ...(intakeRun ? {assistantInterpretation:true, assistantAssignment:agent.id,
+                assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
               dispatch: {
                 text: publishedText,
                 ...(shareWithOrganization ? { conversationText: publishedText } : {}),
@@ -912,10 +913,10 @@ export function registerAgentMessageRunRoute(
                 attachments: messageAttachments.map((item) => ({
                   id: item.id, name: item.name, mediaType: item.mediaType, size: item.size,
                 })),
-                engine: interpret ? runtimeEngineId : request.body.engine ?? null,
-                model: interpret ? effectiveModel : requestedModel ?? null,
-                effort: interpret ? effectiveEffort : request.body.effort ?? null,
-                speed: interpret ? effectiveSpeed : request.body.speed ?? null,
+                engine: intakeRun ? runtimeEngineId : request.body.engine ?? null,
+                model: intakeRun ? effectiveModel : requestedModel ?? null,
+                effort: intakeRun ? effectiveEffort : request.body.effort ?? null,
+                speed: intakeRun ? effectiveSpeed : request.body.speed ?? null,
               },
             },
             ...(userTextArtifact ? { artifacts: [runtimeArtifactMetadata(userTextArtifact)] } : {}),
@@ -925,7 +926,7 @@ export function registerAgentMessageRunRoute(
               priority: request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
-              ...(interpret ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
+              ...(intakeRun ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
             },
             now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
           });

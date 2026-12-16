@@ -134,6 +134,10 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   assert.equal((await list()).length, 3, 'The saved third message waits for interpretation capacity');
   assert.equal(f.turns.filter(turn => turn.agentId === assistant.agentId).length, 1);
   assert.equal(f.steers.length, 0, 'Separate task intake never steers Josh');
+  const {available_at: fallbackAt} = store.sqlite.prepare("SELECT available_at FROM agent_activations WHERE id=?")
+    .get(third.body.deliveryId);
+  await until(() => Date.now() > Date.parse(fallbackAt), 'ordinary fallback window elapsed with all slots occupied');
+  assert.equal((await list()).length, 3);
 
   const resultFrame = text => page.locator('[data-assistant-layout] .chat-message-frame').filter({hasText:text});
   const finishWorker = async (sent, turn, text) => {
