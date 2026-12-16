@@ -28,7 +28,7 @@ const dynamic = `<main><h1>Join the toy observatory</h1><form id="details" metho
   <button id="forward">Apply</button></form>
   <label>Upload candidate file <input id="external" type="file"></label>
   <script src="/page.js"></script></main>`;
-const dynamicScript = `lookup.addEventListener("input", async () => {
+const dynamicScript = (raw = false) => `lookup.addEventListener("input", async () => {
   const result = await fetch("/suggest?q=" + encodeURIComponent(lookup.value)).then(r => r.json());
   if (!result.length) return;
   const button = document.createElement("button");
@@ -40,9 +40,13 @@ const dynamicScript = `lookup.addEventListener("input", async () => {
   choices.replaceChildren(button);
 });
 document.querySelector("#external").addEventListener("change", async ({ target }) => {
-  const form = new FormData(); form.append("selected-file", target.files[0]);
-  const { attachment } = await fetch("/store-document", { method: "POST", body: form }).then(r => r.json());
+  ${raw ? `const options = { headers: { "Content-Type": "application/octet-stream", "X-Unapproved": "private" },
+    body: target.files[0] };` : `const form = new FormData(); form.append("selected-file", target.files[0]);
+    const options = { body: form };`}
+  const { attachment } = await fetch("/store-document", { method: "POST", ...options }).then(r => r.json());
   document.querySelector("[name=asset-ref]").value = attachment;
+  ${raw ? `fetch("/store-document", { method: "POST",
+    headers: { "Content-Type": "application/octet-stream" }, body: "retry" }).catch(() => {});` : ""}
 });`;
 
 async function listen(t, handler) {
@@ -53,18 +57,18 @@ async function listen(t, handler) {
   return 'http://127.0.0.1:' + server.address().port;
 }
 
-test('guarded runtime forms mediate browser requests on two origins and fence release across restart', {
+test('guarded runtime forms mediate multipart and raw uploads and fence release across restart', {
   skip: process.platform !== 'linux' || process.env.PONDEROSA_TEST_RUNTIME_FORM !== '1', timeout: 120_000,
 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'runtime-form-'));
   const data = path.join(root, 'data');
-  const bytes = Buffer.from('reviewed synthetic attachment');
+  const bytes = Buffer.from('reviewed synthetic résumé\n');
   const projectId = randomUUID(), conversationId = randomUUID(), agentId = randomUUID(), artifactId = randomUUID();
   const token = randomBytes(32).toString('base64url');
   let runId = randomUUID(), authorized = true, admitted = true, app, browserClient, broker, manager, profiles;
   let stray = 0;
   const sink = await listen(t, (_req, res) => { stray++; res.writeHead(200).end(); });
-  const plainLog = [], dynamicLog = [], uploads = [];
+  const plainLog = [], dynamicLog = [], rawLog = [], uploads = [], rawUploads = [];
   let mode = 'normal';
   const issue = `fetch("/release", { method: "POST", body: "script attempt" }).catch(() => {});
     fetch("${sink}/leak?value=unapproved", { mode: "no-cors" }).catch(() => {});
@@ -75,7 +79,7 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
       'fetch(${JSON.stringify(JSON.stringify(sink + '/worker'))}.slice(1,-1)).catch(() => {})'
     ], {type:"application/javascript"}))); setTimeout(() => worker.terminate(), 150);
   `;
-  const fixture = (html, script, log) => async (req, res) => {
+  const fixture = (html, script, log, rawUpload = false) => async (req, res) => {
     const url = new URL(req.url, 'http://fixture.test');
     if (req.method === 'GET' && url.pathname === '/intake') {
       const page = url.searchParams.has('check') ? html.replace('<script',
@@ -88,8 +92,15 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
     if (req.method === 'GET' && url.pathname === '/observe') return json(log.filter(item => item.receipt).map(item => item.receipt));
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const input = new Response(Buffer.concat(chunks), { headers: { 'content-type': req.headers['content-type'] } });
+    const body = Buffer.concat(chunks);
+    const contentType = req.headers['content-type'];
+    const input = new Response(body, { headers: { 'content-type': contentType } });
     if (url.pathname === '/store-document' && req.method === 'POST') {
+      if (rawUpload) {
+        rawUploads.push({ body, contentType, unapproved: req.headers['x-unapproved'] });
+        if (contentType !== 'application/octet-stream' || !body.equals(bytes)) return res.writeHead(415).end();
+        return json({ attachment: 'stored-direct' });
+      }
       uploads.push(sha(Buffer.from(await (await input.formData()).get('selected-file').arrayBuffer())));
       return json({ attachment: 'stored-synthetic' });
     }
@@ -109,8 +120,9 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
       if (!document.querySelector("#user-step").checked) event.preventDefault();
     });
   `, plainLog));
-  const dynamicOrigin = await listen(t, fixture(dynamic, dynamicScript, dynamicLog));
-  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin].join(','),
+  const dynamicOrigin = await listen(t, fixture(dynamic, dynamicScript(), dynamicLog));
+  const rawOrigin = await listen(t, fixture(dynamic, dynamicScript(true), rawLog, true));
+  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin].join(','),
     PONDEROSA_GUARDED_FIXTURE_SCOPE: [projectId, conversationId, agentId].join(':'),
     PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: sha(token) };
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -203,7 +215,9 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
     return { ...owner, binding: prepared.binding };
   };
   const basic = makePacket(plainOrigin, false);
-  assert.equal((await API('capabilities')).preparation, 'runtime-form-v1');
+  const capability = await API('capabilities');
+  assert.equal(capability.preparation, 'runtime-form-v1');
+  assert.deepEqual(capability.uploadEncodings, ['multipart', 'raw']);
   const first = await prepare(basic);
   await assert.rejects(manager.reconnect(scope()), /guarded form contract/);
   assert.equal(manager.get(scope().agentId).id, first.sessionId);
@@ -280,4 +294,41 @@ test('guarded runtime forms mediate browser requests on two origins and fence re
   assert.equal((await API('release', replaced, replacement)).status, 'acceptance_observed');
   assert.equal(plainLog.length, 4);
   assert.equal((await API('close', replaced, replacement)).status, 'closed');
+
+  const mismatched = makePacket(rawOrigin, true);
+  const unmatched = await claim(mismatched);
+  assert.equal((await API('attach', mismatched, { ...unmatched, selector: '#external' })).status, 'preparing');
+  const observeBlock = async (packet, session, reason) => {
+    for (let i = 0; i < 30; i++) {
+      const state = await API('state', packet, session);
+      if (state.blockedActions.includes(reason)) return;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    assert.fail('Broker did not report ' + reason);
+  };
+  await observeBlock(mismatched, unmatched, 'unsupported_upload_encoding');
+  assert.equal(rawUploads.length, 0);
+  assert.equal(rawLog.length, 0);
+  assert.equal((await API('close', mismatched, unmatched)).status, 'closed');
+
+  const raw = makePacket(rawOrigin, true);
+  raw.network.upload = { url: rawOrigin + '/store-document', encoding: 'raw',
+    receiptProperty: 'attachment', finalPart: 'asset-ref' };
+  const direct = await prepare(raw, true);
+  assert.deepEqual(rawUploads, [{ body: bytes, contentType: 'application/octet-stream', unapproved: undefined }]);
+  assert.equal(rawLog.length, 0);
+  assert.equal((await API('state', raw, direct)).attachment, 'accepted');
+  await observeBlock(raw, direct, 'upload_requires_reviewed_attachment');
+  assert.equal((await API('release', mismatched, direct)).status, 'blocked');
+  assert.equal((await API('release', { ...raw, network: mismatched.network }, direct)).status, 'blocked');
+  assert.equal(rawLog.length, 0);
+  assert.equal((await API('release', raw, direct)).status, 'acceptance_observed');
+  assert.equal((await API('release', raw, direct)).status, 'acceptance_observed');
+  assert.equal(rawLog.length, 1);
+  assert.equal(Object.fromEntries(rawLog[0].parts)['asset-ref'], 'stored-direct');
+  assert.equal(rawUploads.length, 1);
+  assert.equal((await API('close', raw, direct)).status, 'closed');
+  t.diagnostic('Raw upload: one exact artifact, zero application POSTs before release, one POST and acceptance after release.');
+  t.diagnostic('Page headers were stripped. Wrong encoding, changed manifest and replay produced zero additional requests.');
+
 });

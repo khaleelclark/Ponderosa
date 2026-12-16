@@ -1,13 +1,16 @@
 import { existsSync } from "node:fs";
 import { request } from "node:http";
 
+type RuntimeFormUpload = { url: string; receiptProperty: string; finalPart: string } &
+  ({ encoding?: undefined; part: string } | { encoding: "raw"; part?: undefined });
+
 export interface RuntimeFormNetwork {
   entry: string;
   destination: string;
   resources: string[];
   documents?: string[];
   suggestion?: { url: string; parameter: string; answer: string };
-  upload?: { url: string; part: string; receiptProperty: string; finalPart: string };
+  upload?: RuntimeFormUpload;
   acceptance?: { status: number; receiptProperty: string };
 }
 
@@ -96,7 +99,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
   if (network.suggestion !== undefined && (!suggestion || !sideEndpoint(suggestion.url) ||
       !matches(suggestion.parameter, part) || !matches(suggestion.answer, part) || !Object.hasOwn(answers, suggestion.answer))) return;
   if (network.upload !== undefined && (!upload || !sideEndpoint(upload.url) || upload.url === suggestion?.url ||
-      !matches(upload.part, part) || !matches(upload.receiptProperty, part) || !matches(upload.finalPart, part))) return;
+      !matches(upload.receiptProperty, part) || !matches(upload.finalPart, part) ||
+      (upload.encoding === "raw" ? upload.part !== undefined : upload.encoding !== undefined || !matches(upload.part, part)))) return;
   if (network.acceptance !== undefined && (!acceptance || !Number.isInteger(acceptance.status) ||
       Number(acceptance.status) < 200 || Number(acceptance.status) > 299 || !matches(acceptance.receiptProperty, part))) return;
   return {
@@ -107,7 +111,12 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
       ...(documents && { documents: documents.map(url => url!.href) }),
       ...(suggestion && { suggestion: { url: suggestion.url as string, parameter: suggestion.parameter as string, answer: suggestion.answer as string } }),
       ...(acceptance && { acceptance: { status: Number(acceptance.status), receiptProperty: acceptance.receiptProperty as string } }),
-      ...(upload && { upload: { url: upload.url as string, part: upload.part as string, receiptProperty: upload.receiptProperty as string, finalPart: upload.finalPart as string } }),
+      ...(upload && { upload: {
+        url: upload.url as string,
+        ...(upload.encoding === "raw" ? { encoding: "raw" as const } : { part: upload.part as string }),
+        receiptProperty: upload.receiptProperty as string,
+        finalPart: upload.finalPart as string,
+      } }),
     },
     answers: Object.fromEntries(entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) as Record<string, string>,
     artifact: { id: artifact.id, sha256: artifact.sha256 },

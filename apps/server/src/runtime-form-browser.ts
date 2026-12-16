@@ -6,6 +6,13 @@ import type { BrowserProtocolConnection } from "./approved-chrome-connection.js"
 import { formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormMultipart, runtimeFormRequest,
   type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormMapping } from "./runtime-form-contract.js";
 
+type PausedFormRequest = {
+  requestId: string;
+  frameId: string;
+  resourceType: string;
+  request: { url: string; method: string; headers: Record<string, string>; hasPostData?: boolean };
+};
+
 export class RuntimeFormBrowser {
   private readonly stop = new AbortController();
   private readonly bytes: Buffer;
@@ -42,18 +49,14 @@ export class RuntimeFormBrowser {
   async start() {
     this.connection.onEvent(event => {
       if (event.sessionId === this.session && event.method === "Fetch.requestPaused") {
-        void this.intercept(event.params as {
-          requestId: string; frameId: string; resourceType: string;
-          request: { url: string; method: string; hasPostData?: boolean };
-        });
+        void this.intercept(event.params as PausedFormRequest);
       }
     });
     await this.command("Network.setBypassServiceWorker", { bypass: true });
     await this.command("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
   }
 
-  private async intercept(event: { requestId: string; frameId: string; resourceType: string;
-    request: { url: string; method: string; hasPostData?: boolean } }) {
+  private async intercept(event: PausedFormRequest) {
     const { requestId, request } = event;
     const { network, answers } = this.verified.packet;
     const deny = async (reason: string) => {
@@ -81,9 +84,21 @@ export class RuntimeFormBrowser {
       if (request.method === "POST" && upload && request.url === upload.url &&
           (event.resourceType === "Fetch" || event.resourceType === "XHR")) {
         if (!this.attachment || this.uploadStarted) return await deny("upload_requires_reviewed_attachment");
+        const headers = Object.entries(request.headers);
+        const contentType = headers.find(([name]) => name.toLowerCase() === "content-type")?.[1]?.toLowerCase();
+        const raw = upload.encoding === "raw";
+        const compatible = raw
+          ? contentType === "application/octet-stream" || contentType === this.verified.artifact.mediaType.toLowerCase()
+          : /^multipart\/form-data;\s*boundary=[\w-]+$/u.test(contentType ?? "");
+        if (!contentType || !compatible || !request.hasPostData ||
+            headers.some(([name]) => name.toLowerCase() === "content-encoding")) {
+          return await deny("unsupported_upload_encoding");
+        }
         this.uploadStarted = true;
         needsAdmission = true;
-        body = await runtimeFormMultipart({}, { ...this.verified.artifact, part: upload.part, bytes: this.bytes });
+        // The observed request selects the encoding. Only the approved artifact supplies bytes.
+        body = raw ? { bytes: this.bytes, contentType }
+          : await runtimeFormMultipart({}, { ...this.verified.artifact, part: upload.part, bytes: this.bytes });
       } else if (request.method === "GET" && !request.hasPostData) {
         const suggestion = network.suggestion;
         const query = suggestion && url.searchParams.get(suggestion.parameter);

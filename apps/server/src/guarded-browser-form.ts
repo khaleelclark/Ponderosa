@@ -51,7 +51,7 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     const hold = (reason: string) => ({ status: "blocked", reason });
     if (!body || body.agentId !== agentId || body.conversationId !== chatId) return hold("wrong_browser_owner");
     if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",
-      release: "one-shot-multipart", liveEmployerForms: false };
+      release: "one-shot-multipart", uploadEncodings: ["multipart", "raw"], liveEmployerForms: false };
     const packet = parseRuntimeFormPacket(body.packet);
     if (!packet || JSON.stringify(packet).length > 28 * 1024) return hold("unsupported_packet_or_network_manifest");
     const packetHash = sha(packet);
