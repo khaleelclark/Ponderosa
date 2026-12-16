@@ -147,8 +147,10 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   const oldHeaded = process.env.PONDEROSA_BROWSER_HOSTED_HEADED;
   process.env.PONDEROSA_BROWSER_HOSTED_HEADED = '0';
   const oldHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  const oldScope = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE;
   process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = origin;
   process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = sha(token);
+  process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = [scope.projectId, conversationId, agentId].join(":");
   t.after(async () => {
     try {
       await app?.close();
@@ -167,6 +169,8 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
       else process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = oldOrigin;
       if (oldHash === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
       else process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = oldHash;
+      if (oldScope === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE;
+      else process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = oldScope;
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       await rm(root, { recursive: true, force: true });
@@ -603,10 +607,13 @@ test('fixture route preserves uncertainty after a local or competing claim', { s
   const fields = { answer: 'synthetic' }, revision = 1;
   let scope = { actorAgentId: agentId, actorRunId: runId, conversationId, projectId };
   let deny = 'unclaimed', calls = 0;
+  let hasBrowserGrant = false;
   const previousOrigin = process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
   const previousHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  const previousScope = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE;
   process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = fixtureOrigin;
   process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = sha(token);
+  process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = [projectId, conversationId, agentId].join(":");
   try {
     registerGuardedFixtureRoute(app, root, {
       submitGuardedFixture(_scope, _owner, packet, consume) {
@@ -615,12 +622,14 @@ test('fixture route preserves uncertainty after a local or competing claim', { s
         if (deny === 'competing') assert.equal(guardedAttemptConsumer(root)(packet.attemptId, packet.packetSha256), true);
         return { status: 'blocked' };
       },
-    }, () => scope);
+    }, (_agent, _run, _chat, discovery) => discovery || hasBrowserGrant ? scope : undefined);
   } finally {
     if (previousOrigin === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
     else process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = previousOrigin;
     if (previousHash === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
     else process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = previousHash;
+    if (previousScope === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE;
+    else process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = previousScope;
   }
   const origin = await app.listen({ port: 0, host: '127.0.0.1' });
   const request = async (kind, body) => {
@@ -641,6 +650,15 @@ test('fixture route preserves uncertainty after a local or competing claim', { s
       artifactId, artifactSha256, packetSha256 };
   };
   const unclaimed = makePacket();
+  assert.deepEqual(await request('capabilities', { ...unclaimed, conversationId: randomUUID() }), { status: 'blocked' });
+  assert.deepEqual(await request('submit', { ...unclaimed, agentId: randomUUID() }), { status: 'blocked' });
+  scope = { ...scope, projectId: randomUUID() };
+  assert.deepEqual(await request('capabilities', unclaimed), { status: 'blocked' });
+  scope = { ...scope, projectId };
+  assert.equal((await request('capabilities', unclaimed)).liveEmployerForms, false);
+  assert.deepEqual(await request('submit', unclaimed), { status: 'blocked' });
+  assert.equal(calls, 0);
+  hasBrowserGrant = true;
   assert.deepEqual(await request('submit', unclaimed), { status: 'blocked' });
   assert.deepEqual(await request('read_attempt', unclaimed), { status: 'unfenced' });
   for (deny of ['local', 'competing']) {

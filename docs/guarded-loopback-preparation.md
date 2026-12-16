@@ -4,9 +4,9 @@ This is the Engine’s disposable fixture contract. It qualifies the preparation
 
 ## Discovery and ownership
 
-Use the existing authenticated loopback Engine route `POST /internal/guarded-browser-fixture` with the approved fixture token. The Engine and broker need the same exact configured loopback origin and native fixture transport. The token is a private host integration credential. Keep it out of Agent tools, browser pages and provider input.
+Use the existing authenticated loopback Engine route `POST /internal/guarded-browser-fixture` with the approved fixture token. The Engine and broker need the same exact configured loopback origin and native fixture transport. The Engine also requires `PONDEROSA_GUARDED_FIXTURE_SCOPE=projectId:chatId:agentId` for exactly one isolated test scope. Without a valid scope the route is absent. A request with any other project, Chat, or Agent is refused even when its token is valid. The token is a private host integration credential. Keep it out of Agent tools, browser pages and provider input.
 
-Send `kind: "capabilities"` with the authorized Agent, active Run and Chat identifiers and the Run’s current Chat Browser grant. The supported fixture reports `guarded-loopback-preparation-v1` and `liveEmployerForms: false`. Missing capability or a response without that exact version means hold the preparation. The response does not grant permission to fill or send.
+Send `kind: "capabilities"` with the authorized Agent, active Run and Chat identifiers. Discovery works with the browser closed. Binding, preparation, submission and attempt queries still require the Run’s current Chat Browser grant. The supported fixture reports `guarded-loopback-preparation-v1` and `liveEmployerForms: false`. Missing capability or a response without that exact version means hold the preparation. The response does not grant permission to fill or send.
 
 Radar owns the approval Decision, approved packet and stable attempt identity. Reuse the saved Decision through recovery. Start an isolated hosted disposable browser and use `bind` for the exact posting and session epoch. Keep the returned binding with the packet. The packet hash includes Agent, Run, Chat, session and control epoch, page and binding IDs, exact posting and destination, revision, sorted fields, and reviewed artifact ID and digest.
 

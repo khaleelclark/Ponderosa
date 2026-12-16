@@ -853,10 +853,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }
     return undefined;
   });
-  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string) => {
+  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string, discovery = false) => {
     const run = activeRuns.get(agentId);
     if (!run || run.runId !== runId || run.conversationId !== conversationId || !ownsActiveRun(agentId, run)) return undefined;
     const owner = chatBrowserOwnerId(conversationId);
+    if (discovery) return projectBrowserScope(owner, { agentId, runId });
     const grant = projectBrowserGrants.get(owner);
     if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
     return projectBrowserScope(owner, grant);

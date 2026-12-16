@@ -104,11 +104,14 @@ export function registerGuardedFixtureRoute(
   app: FastifyInstance,
   dataDir: string,
   manager: BrowserSessionManager,
-  resolveScope: (agentId: string, runId: string, conversationId: string) => BrowserScope | undefined,
+  resolveScope: (agentId: string, runId: string, conversationId: string, discovery: boolean) => BrowserScope | undefined,
 ): void {
   const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
   const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
-  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
+  const [projectId, chatId, agentId, extraScope] = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE?.split(":") ?? [];
+  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash) ||
+      !projectId || !chatId || !agentId || extraScope !== undefined ||
+      ![projectId, chatId, agentId].every(part => id.test(part))) return;
   const expectedToken = Buffer.from(tokenHash, "hex");
   const attempts = path.join(dataDir, "guarded-browser-attempts");
   const consume = guardedAttemptConsumer(dataDir);
@@ -130,9 +133,12 @@ export function registerGuardedFixtureRoute(
     }
     let claimStarted = false;
     try {
-      const scope = resolveScope(body.agentId as string, body.runId as string, body.conversationId as string);
-      if (!scope || scope.conversationId !== body.conversationId ||
-          scope.actorAgentId !== body.agentId || scope.actorRunId !== body.runId) {
+      if (body.agentId !== agentId || body.conversationId !== chatId) {
+        return reply.code(409).send({ status: "blocked" });
+      }
+      const scope = resolveScope(agentId, body.runId as string, chatId, body.kind === "capabilities");
+      if (!scope || scope.projectId !== projectId || scope.conversationId !== chatId ||
+          scope.actorAgentId !== agentId || scope.actorRunId !== body.runId) {
         return reply.code(409).send({ status: "blocked" });
       }
       const native = process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native";
