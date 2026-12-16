@@ -33,7 +33,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   const value = `synthetic-${randomUUID()}`;
   const bytes = Buffer.from(`synthetic artifact ${randomUUID()}`);
   const artifactSha256 = sha(bytes);
-  const fields = { answer: value, ...(scenario === 'preparation' && { location: 'Austin, TX' }) };
+  const fields = { answer: value, ...(scenario === 'preparation' && { location: 'Austin, TX', 'selected-location': '{"name":"Austin, TX"}' }) };
   const agentId = randomUUID(), runId = randomUUID(), conversationId = randomUUID();
   const owner = { version: 1, kind: 'chat', conversationId };
   const scope = { projectId: randomUUID(), agentId: `chat-browser:v1:${conversationId}`, runId: `chat:v1:${conversationId}`,
@@ -75,9 +75,9 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
         const form = await new Response(raw, { headers: { 'content-type': type } }).formData();
         const uploaded = Buffer.from(await form.get('artifact').arrayBuffer());
         body = { attemptId: form.get('attemptId'), packetSha256: form.get('packetSha256'), postingId: form.get('postingId'),
-          fields: { answer: form.get('answer'), ...(scenario === 'preparation' && { location: form.get('location') }) },
+          fields: { answer: form.get('answer'), ...(scenario === 'preparation' && { location: form.get('location'), 'selected-location': form.get('selected-location') }) },
           artifact: { base64: uploaded.toString('base64') } };
-        if (body.fields.answer !== value || body.fields.location !== fields.location || sha(uploaded) !== artifactSha256 || body.postingId !== posting ||
+        if (body.fields.answer !== value || body.fields.location !== fields.location || body.fields['selected-location'] !== fields['selected-location'] || sha(uploaded) !== artifactSha256 || body.postingId !== posting ||
             !/^[a-f0-9]{64}$/u.test(body.attemptId) || !/^[a-f0-9]{64}$/u.test(body.packetSha256)) {
           res.writeHead(400).end(); return;
         }
@@ -127,7 +127,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
       ? `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="${nativeFixturePolicy(destination)}"></head>
         <form enctype="multipart/form-data" method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
         <input name="answer" required oninput="this.form.requestSubmit()">
-        ${scenario === 'preparation' ? '<select name="location" required><option value="">Select a location</option><option>Boston, MA</option><option>Austin, TX</option></select>' : ''}
+        ${scenario === 'preparation' ? '<input name="location" list="locations" required><datalist id="locations"><option value="Boston, MA"><option value="Austin, TX"></datalist><input type="hidden" name="selected-location">' : ''}
         <input name="artifact" type="file" required onchange="this.form.requestSubmit()">
         <button type="submit">Send</button></form>`
       : `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
@@ -241,6 +241,15 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
       preparation: 'guarded-loopback-preparation-v1', scope: 'disposable-loopback-static-multipart',
       liveEmployerForms: false, attemptEvidence: 'guarded-fixture-attempt-v1',
     });
+    const wrongBacking = packet(binding, { fields: { ...fields, 'selected-location': '{"name":"Boston, MA"}' } });
+    assert.deepEqual(await request({ ...wrongBacking, kind: 'prepare' }), { status: 'blocked' });
+    assert.deepEqual(await request({ ...wrongBacking, kind: 'read_attempt' }), { status: 'unfenced' });
+    assert.equal(rawPosts, 0);
+    assert.deepEqual(await request({ kind: 'close', sessionId: randomUUID() }), { status: 'blocked' });
+    assert.deepEqual(await request({ kind: 'close' }), { status: 'closed' });
+    session = await manager.open(scope, postingUrl);
+    controlEpoch = session.controlEpoch;
+    binding = await bind();
     const draft = packet(binding);
     const prepare = { ...draft, kind: 'prepare' };
     assert.deepEqual(await request({ ...prepare, packetSha256: '0'.repeat(64) }), { status: 'blocked' });

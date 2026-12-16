@@ -131,6 +131,13 @@ export async function submitNativeGuardedFixture(
     const fields = entries.map(([name]) => controls.filter(element => element.name === name));
     const options = (control, index) => [...control.options].filter(option =>
       option.value === entries[index][1] && !option.matches(":disabled"));
+    const backing = expected.approvedSelects && fields[entries.findIndex(([name]) => name === "selected-location")]?.[0];
+    const suggestion = (control, index) => backing && entries[index][0] === "location" &&
+      control instanceof HTMLInputElement && control.type === "text" &&
+      control.list instanceof HTMLDataListElement && options(control.list, index).length === 1;
+    const validBacking = (control, index) => control === backing && control instanceof HTMLInputElement &&
+      control.type === "hidden" && typeof expected.fields.location === "string" &&
+      entries[index][1] === JSON.stringify({ name: expected.fields.location });
     const validate = () => bound?.id === expected.bindingId && location.href === expected.postingUrl && !window.frames.length &&
       document.forms.length === 1 && document.forms[0] === form &&
       form.dataset.ponderosaFixture === expected.postingId && form.method === "post" &&
@@ -146,8 +153,10 @@ export async function submitNativeGuardedFixture(
       fields.every((matches, index) => matches.length === 1 && matches[0] !== artifact && matches[0].form === form &&
         !matches[0].matches(":disabled") && !matches[0].readOnly &&
         (matches[0] instanceof HTMLTextAreaElement ||
-          (matches[0] instanceof HTMLInputElement && matches[0].type === "text") ||
-          (expected.approvedSelects && matches[0] instanceof HTMLSelectElement &&
+          (matches[0] instanceof HTMLInputElement && matches[0].type === "text" &&
+            (!backing || entries[index][0] !== "location" || suggestion(matches[0], index))) ||
+          validBacking(matches[0], index) ||
+          (expected.approvedSelects && (!backing || entries[index][0] !== "location") && matches[0] instanceof HTMLSelectElement &&
             !matches[0].multiple && options(matches[0], index).length === 1)));
     if (!validate()) return false;
     ${body}
@@ -187,7 +196,17 @@ export async function submitNativeGuardedFixture(
     for (const [index, value] of Object.values(input.fields).entries()) {
       const operation = (await evaluate(program(`
         const control = fields[${index}][0];
+        if (control === backing) return validBacking(control, ${index}) && control.value === entries[${index}][1] ? "selected" : false;
         control.focus();
+        if (suggestion(control, ${index})) {
+          if (!validate() || document.activeElement !== control) return false;
+          const [option] = options(control.list, ${index});
+          control.value = option.value;
+          backing.value = JSON.stringify({ name: option.value });
+          control.dispatchEvent(new Event("input", { bubbles: true }));
+          control.dispatchEvent(new Event("change", { bubbles: true }));
+          return validate() && control.value === option.value ? "selected" : false;
+        }
         if (control instanceof HTMLSelectElement) {
           if (!validate() || document.activeElement !== control) return false;
           const [option] = options(control, ${index});
@@ -215,7 +234,8 @@ export async function submitNativeGuardedFixture(
     const matchesPreparedForm = `validate() && artifact.files?.length === 1 &&
       !form.matches(":invalid") && entries.every(([, value], index) => {
         const control = fields[index][0];
-        return control.value === value && (!(control instanceof HTMLSelectElement) ||
+        return control.value === value && (!backing || entries[index][0] !== "location" || suggestion(control, index)) &&
+          (!(control instanceof HTMLSelectElement) ||
           control.selectedOptions[0] === options(control, index)[0]);
       })`;
     const prepared = await evaluate(program(`

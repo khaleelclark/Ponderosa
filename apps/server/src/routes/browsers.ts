@@ -1,3 +1,4 @@
+import { isGuardedFixtureOpen } from "../guarded-browser-fixture.js";
 import {browserRouteUsesOwnerHandle} from "../browser-owner-route.js";
 import { browserOwnerId, browserOwnerFromId, chatBrowserOwnerId } from "@ponderosa/core";
 import type {
@@ -439,7 +440,8 @@ export function registerBrowserRoutes(
         }
         // The native desktop bridge uses Linux display tools. Other hosts use
         // the same in-app tabs and controls over the ordinary Chrome driver.
-        const nativeManual = process.platform === "linux";
+        const nativeManual = process.platform === "linux" &&
+          !(remember === false && isGuardedFixtureOpen(scope, request.body?.url));
         const session = await projectBrowserSessions.open(scope, request.body?.url, "operator", undefined, nativeManual, nativeManual);
         return projectBrowserDto(request.params.projectId, session);
       } catch (error) {

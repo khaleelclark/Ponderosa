@@ -14,6 +14,22 @@ export function guardedFixtureOrigin(value: string | undefined): string | undefi
     Number(value.split(":").at(-1)) <= 65535 ? value : undefined;
 }
 
+export function guardedFixtureScope() {
+  const [projectId, chatId, agentId, extraScope] = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE?.split(":") ?? [];
+  if (!projectId || !chatId || !agentId || extraScope !== undefined ||
+      ![projectId, chatId, agentId].every(part => id.test(part))) return;
+  return { projectId, chatId, agentId };
+}
+
+export function isGuardedFixtureOpen(scope: BrowserScope, url: string | undefined): boolean {
+  const allowed = guardedFixtureScope();
+  const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+  return Boolean(allowed && origin && hex.test(process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 ?? "") &&
+    process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native" && scope.projectId === allowed.projectId &&
+    scope.owner?.kind === "chat" && scope.owner.conversationId === allowed.chatId &&
+    url?.startsWith(origin + "/postings/") && id.test(url.slice((origin + "/postings/").length)));
+}
+
 export interface GuardedFixtureTarget {
   postingUrl: string;
   destination: string;
@@ -108,10 +124,9 @@ export function registerGuardedFixtureRoute(
 ): void {
   const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
   const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
-  const [projectId, chatId, agentId, extraScope] = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE?.split(":") ?? [];
-  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash) ||
-      !projectId || !chatId || !agentId || extraScope !== undefined ||
-      ![projectId, chatId, agentId].every(part => id.test(part))) return;
+  const allowed = guardedFixtureScope();
+  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash) || !allowed) return;
+  const { projectId, chatId, agentId } = allowed;
   const expectedToken = Buffer.from(tokenHash, "hex");
   const attempts = path.join(dataDir, "guarded-browser-attempts");
   const consume = guardedAttemptConsumer(dataDir);
@@ -127,7 +142,7 @@ export function registerGuardedFixtureRoute(
     },
   }, async (request, reply) => {
     const body = request.body as Record<string, unknown> | null;
-    if (!body || !["capabilities", "bind", "prepare", "submit", "read_attempt"].includes(body.kind as string) ||
+    if (!body || !["capabilities", "bind", "prepare", "submit", "read_attempt", "close"].includes(body.kind as string) ||
         ![body.agentId, body.runId, body.conversationId].every(value => typeof value === "string" && id.test(value))) {
       return reply.code(400).send({ status: "blocked" });
     }
@@ -158,6 +173,17 @@ export function registerGuardedFixtureRoute(
       const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
         ...(native ? { transport: "native" } : {}) };
       if (body.kind === "bind") return await manager.bindGuardedFixture(scope, owner, target) ?? reply.code(409).send({ status: "blocked" });
+      if (body.kind === "close") {
+        const session = manager.get(scope.agentId);
+        if (!session || session.id !== owner.sessionId || session.controlEpoch !== owner.controlEpoch ||
+            session.controlOwner !== "agent" || session.location !== "hosted" || session.profileMode !== "disposable" ||
+            session.privateSignIn || !session.pages.some(page => page.id === session.activePageId &&
+              (page.url === target.postingUrl || page.url === "about:blank"))) {
+          return reply.code(409).send({ status: "blocked" });
+        }
+        await manager.close(scope);
+        return { status: "closed" };
+      }
       const prepareOnly = body.kind === "prepare";
       if (prepareOnly && target.transport !== "native") return reply.code(409).send({ status: "blocked" });
       const binding = body.binding as Partial<GuardedFixtureBinding> | undefined;
