@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
+import { removePromptInjectionMembershipSql } from "../shared/pre-0060-state.mjs";
 import { AgentStore, AssistantTaskStore, BranchStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
 function fixture(t, gmailArrival) {
@@ -165,7 +166,10 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{
   const f=fixture(t);
   const input=f.draft();
-  const removeGmailSchema="DROP TABLE assistant_gmail_subscriptions; DELETE FROM _schema_version WHERE name='0059_assistant_gmail_subscriptions.sql';";
+  const removeGmailSchema=`${removePromptInjectionMembershipSql}
+    DROP TABLE assistant_gmail_subscriptions;
+    DELETE FROM _schema_version WHERE name='0059_assistant_gmail_subscriptions.sql';
+  `;
   f.store.sqlite.exec(`${removeGmailSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
     DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql','0058_assistant_arrival_checkpoints.sql')`);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 1 did not reopen",{cause:error}); }

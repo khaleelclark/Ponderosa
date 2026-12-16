@@ -31,6 +31,7 @@ export class ContextTransitionWake {
 
   constructor(db: Db) {
     db.exec("CREATE TEMP TABLE transition_dirty(scope TEXT,id TEXT,PRIMARY KEY(scope,id)) WITHOUT ROWID");
+    // An outer UPSERT can override a trigger’s INSERT OR IGNORE conflict policy.
     for (const [table, scope, id, columns] of watches) {
       for (const event of [
         { action: "INSERT", row: "NEW" },
@@ -39,7 +40,8 @@ export class ContextTransitionWake {
       ]) {
         db.exec(`CREATE TEMP TRIGGER transition_dirty_${table}_${event.action.split(" ")[0]}
           AFTER ${event.action} ON main.${table} WHEN ${event.row}.${id} IS NOT NULL
-          BEGIN INSERT OR IGNORE INTO transition_dirty VALUES('${scope}',${event.row}.${id}); END`);
+          BEGIN INSERT INTO transition_dirty VALUES('${scope}',${event.row}.${id})
+          ON CONFLICT(scope,id) DO NOTHING; END`);
       }
     }
     // Provider acknowledgements and exit proofs can arrive without editing the activation.
@@ -47,15 +49,17 @@ export class ContextTransitionWake {
       const row = event === "DELETE" ? "OLD" : "NEW";
       db.exec(`CREATE TEMP TRIGGER transition_dirty_injection_${event.split(" ")[0]}
         AFTER ${event} ON main.scheduler_prompt_injections BEGIN
-        INSERT OR IGNORE INTO transition_dirty
-          SELECT 'agent',agent_id FROM scheduler_runs WHERE id=${row}.run_id;
+        INSERT INTO transition_dirty
+          SELECT 'agent',agent_id FROM scheduler_runs WHERE id=${row}.run_id
+          ON CONFLICT(scope,id) DO NOTHING;
         END`);
     }
     db.exec(`CREATE TEMP TRIGGER transition_dirty_provider_receipt AFTER INSERT ON main.host_lifecycle_commits
       WHEN NEW.kind IN ('provider-process-registration','provider-process-exit',
         'provider-start-admission','provider-start-settlement','provider-start-unknown')
-      BEGIN INSERT OR IGNORE INTO transition_dirty
-        SELECT 'agent',agent_id FROM scheduler_runs WHERE id=json_extract(NEW.receipt_json,'$.runId');
+      BEGIN INSERT INTO transition_dirty
+        SELECT 'agent',agent_id FROM scheduler_runs WHERE id=json_extract(NEW.receipt_json,'$.runId')
+        ON CONFLICT(scope,id) DO NOTHING;
       END`);
     const read = db.prepare("SELECT scope,id FROM transition_dirty");
     const clear = db.prepare("DELETE FROM transition_dirty");

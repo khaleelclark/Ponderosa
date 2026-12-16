@@ -3,10 +3,12 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {AgentStore} from '../../packages/agents/dist/index.js';
+import {AgentStore,CapabilityPolicyStore} from '../../packages/agents/dist/index.js';
+import {CAPABILITY_IDS} from '@ponderosa/core';
 import {backfillPromptInjectionMembership} from '../../packages/agents/dist/prompt-injection-membership.js';
 import {transitionUnsubmittedActivationSql} from '../../packages/agents/dist/coordination-v3-transition-unsubmitted.js';
 import {ContextTransitionWake} from '../../apps/server/dist/context-transition-wake.js';
+import {removePromptInjectionMembershipSql} from '../shared/pre-0060-state.mjs';
 
 const now = new Date().toISOString();
 const chat = 'conversation:chat';
@@ -34,6 +36,7 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   let store=new AgentStore(dir);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
   let db=store.sqlite;
+  db.exec(removePromptInjectionMembershipSql);
   for (const id of ['unsubmitted','pending','detached','attached','acknowledged','unknown','other-chat','mixed','only-new']) {
     activation(db,id,id==='pending'?'pending':'retry_pending');
   }
@@ -52,8 +55,12 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   steer(db,'mixed-unknown','previous',6,'mixed','outcome_unknown');
   for(let seq=10;seq<150;seq++) steer(db,`historical-${seq}`,'previous',seq,'unrelated');
 
-  // Simulate packets present before the migration first installed its triggers.
-  db.exec('DELETE FROM prompt_injection_members');
+  assert.equal(db.prepare("SELECT name FROM _schema_version ORDER BY name DESC LIMIT 1").pluck().get(),
+    '0059_assistant_gmail_subscriptions.sql');
+  store.close();
+  store=new AgentStore(dir);
+  db=store.sqlite;
+  assert.equal(db.prepare('SELECT count(*) FROM prompt_injection_members').pluck().get(),0);
   const eligibility=()=>db.prepare(`SELECT id FROM agent_activations a WHERE ${transitionUnsubmittedActivationSql('a')} ORDER BY id`).pluck().all();
   const expected=['attached','detached','pending','unsubmitted'];
   assert.deepEqual(eligibility(),expected);
@@ -97,4 +104,51 @@ test('transition wake coalesces relevant writes, ignores unrelated activity and 
   const many=Array.from({length:20},(_,i)=>({...held[0],id:String(i)}));
   assert.deepEqual(wake.take({},2_000).select(many),many.slice(8,16));
   assert.deepEqual(wake.take({globalInstructions:'changed'},2_001).select(many),many);
+});
+
+test('pending transition wakes are idempotent across policy upserts and rollback',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'policy-transition-wake-')), store=new AgentStore(dir), db=store.sqlite;
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  activation(db,'first');
+  run(db,'source',1);
+  steer(db,'packet','source',1,'first');
+  const wake=new ContextTransitionWake(db), policies=new CapabilityPolicyStore(db);
+  const held=[
+    {id:'first',project_id:'project',agent_id:'worker',chat_id:'chat',branch_id:null},
+    {id:'other',project_id:'elsewhere',agent_id:'other',chat_id:'other',branch_id:null},
+  ];
+  wake.take({},0);
+  const put=(expectedRevision,restricted)=>policies.put({
+    scopeKind:'agent',scopeId:'worker',expectedRevision,
+    restrictedCapabilityIds:restricted?[CAPABILITY_IDS.memoryRead]:[],
+  });
+  assert.equal(put(0,true).revision,1);
+  assert.equal(put(1,false).revision,2);
+  assert.equal(put(2,true).revision,3);
+  const dirty=db.prepare('SELECT scope,id FROM transition_dirty ORDER BY scope,id');
+  assert.deepEqual(dirty.all(),[{scope:'policy',id:'worker'}]);
+  assert.deepEqual(wake.take({},1).select(held),[held[0]]);
+  assert.deepEqual(policies.get('agent','worker').restrictedCapabilityIds,[CAPABILITY_IDS.memoryRead]);
+  assert.equal(wake.take({},2),undefined);
+
+  const rollback=Error('controlled transaction rollback');
+  assert.throws(db.transaction(()=>{
+    put(3,false);
+    throw rollback;
+  }),error=>error===rollback);
+  assert.equal(policies.get('agent','worker').revision,3);
+  assert.equal(policies.history('agent','worker').changes.length,3);
+  assert.deepEqual(dirty.all(),[]);
+  assert.equal(wake.take({},3),undefined);
+
+  db.transaction(()=>{
+    db.exec("UPDATE OR REPLACE agent_activations SET steering_wait_reason='provider_unsupported' WHERE id='first'");
+    db.exec("UPDATE OR REPLACE agent_activations SET payload_json='{}' WHERE id='first'");
+    db.exec("UPDATE OR REPLACE scheduler_runs SET status='completed' WHERE id='source'");
+    db.exec("UPDATE OR REPLACE scheduler_prompt_injections SET state='cancelled' WHERE id='packet'");
+    db.exec("UPDATE OR REPLACE scheduler_prompt_injections SET acknowledged_at=NULL WHERE id='packet'");
+  })();
+  assert.deepEqual(dirty.all(),[{scope:'activation',id:'first'},{scope:'agent',id:'worker'}]);
+  assert.deepEqual(wake.take({},4).select(held),[held[0]]);
+  assert.equal(wake.take({},5),undefined);
 });
