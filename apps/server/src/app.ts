@@ -1227,6 +1227,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
   const activeAccessRevocation=createActiveAccessRevocation({store,coordinationV3,activeRuns,ownsRun:ownsActiveRun,
     wakeScheduler:()=>coordinationV3Scheduler.notify(),publishPause:publishMessageDeliveryChanged,
+    publishVoiceInvalidation:(agentId,reply)=>publish(agentId,store.appendEvent(agentId,{type:"voice_reply",reply})),
     logError:(error,operation)=>app.log.error({err:error,operation},'access revocation notification failed')});
   // Stop new scheduler/resource admissions before the existing memory fence.
   app.addHook("preClose", async () => {

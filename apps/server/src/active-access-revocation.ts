@@ -1,6 +1,6 @@
 import { newlyRestrictedRuntimeAccess } from "./provider-access-restrictions.js";
 import {CapabilityPolicyStore,type AgentStore,type CoordinationV3Store} from '@ponderosa/agents';
-import {CAPABILITY_IDS} from '@ponderosa/core';
+import {CAPABILITY_IDS,type VoiceReplySnapshot} from '@ponderosa/core';
 import type {ActiveRun} from './app-contracts.js';
 
 /** Fences only currently owned provider Runs affected by an actual restriction.
@@ -9,6 +9,7 @@ export function createActiveAccessRevocation(context:{
  store:AgentStore;coordinationV3:CoordinationV3Store;activeRuns:Map<string,ActiveRun>;
  ownsRun:(agentId:string,run:ActiveRun)=>boolean;
  wakeScheduler:()=>void;publishPause:(agentId:string)=>void;
+ publishVoiceInvalidation:(agentId:string,reply:VoiceReplySnapshot)=>void;
  logError:(error:unknown,operation:string)=>void;
 }) {
  const policies=new CapabilityPolicyStore(context.store.sqlite);
@@ -42,17 +43,26 @@ export function createActiveAccessRevocation(context:{
   return result;
  };
  const beforeGlobalMemoryRevocation=(chatId:string):void=>{
-  const affected:string[]=[];
+  const affected:Array<[agentId:string,run:ActiveRun]>=[];
   context.store.sqlite.transaction(()=>{
    for(const [agentId,run] of candidates()){
     const home=run.homeConversationId??run.conversationId;
     if(home!==chatId&&context.store.getAgent(agentId)?.conversationId!==chatId)continue;
     // Global read was already ineffective if memory reading was restricted.
     if(policies.resolveForAgent(agentId,run.v3SchedulerRunId).restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead))continue;
-    hold(agentId,run);affected.push(agentId);
+    hold(agentId,run);affected.push([agentId,run]);
    }
   })();
-  notify(affected);
+  // The committed fence stops provider events and their watchdog. Publish this
+  // host-owned notice for the exact fenced stream before waking cleanup.
+  for(const [agentId,run] of affected){
+   const stream=run.voiceReply;
+   if(stream && stream.snapshot.runId===run.v3SchedulerRunId && stream.invalidate('context_changed')){
+    try{context.publishVoiceInvalidation(agentId,{...stream.snapshot});}
+    catch(error){context.logError(error,'publish voice invalidation');}
+   }
+  }
+  notify(affected.map(([agentId])=>agentId));
  };
  return {policyChange,beforeGlobalMemoryRevocation};
 }

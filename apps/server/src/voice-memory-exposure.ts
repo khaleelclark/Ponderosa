@@ -16,8 +16,8 @@ export async function voiceMemoryExposure(ports:VoiceExposurePorts,input:{agentI
  try{
   if(ports.opts.memoryEnabled)return invalid;
   if(ports.unavailable(input.projectId,input.agentId,input.conversationId)||!activeChatResourceOwner(ports.store,'agent',input.agentId)||!activeChatResourceOwner(ports.store,'conversation',input.conversationId))return invalid;
-  const db=ports.store.sqlite,run=db.prepare('SELECT agent_id,project_id FROM scheduler_runs WHERE id=?').get(input.runId) as {agent_id:string;project_id:string}|undefined;
-  if(!run||run.agent_id!==input.agentId||run.project_id!==input.projectId)return invalid;
+  const db=ports.store.sqlite,run=db.prepare('SELECT agent_id,project_id,status,side_effects_fenced_at FROM scheduler_runs WHERE id=?').get(input.runId) as {agent_id:string;project_id:string;status:string;side_effects_fenced_at:string|null}|undefined;
+  if(!run||run.agent_id!==input.agentId||run.project_id!==input.projectId||run.side_effects_fenced_at||!['leased','running','completed'].includes(run.status))return invalid;
   const packet=db.prepare('SELECT scheduler_run_id,agent_id,project_id,provider_prompt,prompt_hash,source_manifest_json FROM provider_inputs WHERE execution_id=?').get(input.runId) as {scheduler_run_id:string;agent_id:string;project_id:string;provider_prompt:string;prompt_hash:string;source_manifest_json:string}|undefined;
   if(!packet||!db.prepare("SELECT 1 FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state IN ('submitted','acknowledged') AND submitted_at IS NOT NULL").get(input.runId))return {state:'pending',runId:input.runId};
   if(packet.scheduler_run_id!==input.runId||packet.agent_id!==input.agentId||packet.project_id!==input.projectId||createHash('sha256').update(packet.provider_prompt).digest('hex')!==packet.prompt_hash)return invalid;
