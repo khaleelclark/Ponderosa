@@ -1822,7 +1822,8 @@ export class CoordinationV3Store {
   enqueueAssistantTaskWake(input: { projectId: string; agentId: string; conversationId: string; taskId: string; taskRevision: number; sequence: number; now: string }): string {
     return this.createActivation({
       projectId: input.projectId, agentId: input.agentId, scopeKey: `conversation:${input.conversationId}`,
-      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: 30,
+      // Give ready follow-through a turn ahead of ordinary queued messages, after urgent steering.
+      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: 105,
       dedupeKey: `assistant-task:${input.taskId}:${input.sequence}`, sourceKind: "assistant_task", sourceId: input.taskId,
       payload: { taskId: input.taskId, taskRevision: input.taskRevision, instruction: "Read this Assistant task and its native watch evidence using the task tool. Follow through under current permissions only while the task remains open or waiting. Check existing attempts before retrying an effect." },
       now: input.now, externalIntake: true,
