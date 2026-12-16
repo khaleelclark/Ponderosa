@@ -165,6 +165,9 @@ export class ComputerUseSessions {
         if (this.current !== session || controller.signal.aborted) return;
         session.revision++;
         session.observation = undefined;
+        session.cursor = undefined;
+        session.authorizedFrame = undefined;
+        session.latestFrame = undefined;
       } }),
     ).catch((error: unknown) => {
       if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {

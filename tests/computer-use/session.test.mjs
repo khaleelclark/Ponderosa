@@ -346,3 +346,23 @@ test("native local focus resumes the same Run and grants a fresh observation", a
   assert.deepEqual(reports, ["opened", "waiting", "operator", "resumed"]);
   await sessions.shutdown();
 });
+
+test("a Mac window transition clears the previous cursor and observation without taking control", async () => {
+  const { sessions, owner, launched, actions } = fixture();
+  const agent = owner("window-transition");
+  const opened = await sessions.open(agent, "desktop");
+  const session = sessions.byAgent(agent.run);
+  const { view } = await sessions.frame(session, false);
+  const clicked = await sessions.input(session, false, click, view.revision);
+  assert.deepEqual(clicked.cursor, { x: click.x, y: click.y });
+
+  launched[0].onScreenChange();
+  assert.equal(sessions.status().cursor, undefined);
+  assert.equal(sessions.status().humanActive, false);
+  assert.equal(sessions.status().id, opened.id);
+  await assert.rejects(sessions.input(session, false, click, clicked.revision), { code: "fresh_screen_required" });
+  const fresh = await sessions.frame(session, false);
+  await sessions.input(session, false, click, fresh.view.revision);
+  assert.deepEqual(actions, [click, click]);
+  await sessions.shutdown();
+});

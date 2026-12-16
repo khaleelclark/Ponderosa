@@ -339,3 +339,36 @@ test("typing refusals distinguish an unbound field from uncertain delivery", asy
   f.finish();
   await closing;
 });
+
+test("a successor invalidates the transitioning preview and still requires an active frame", async () => {
+  let changes = 0;
+  const f = fixture();
+  const options = desktopOptions(undefined, () => { changes++; });
+  const desktop = await f.launch(options);
+  await takeFrame(f, desktop);
+  const input = desktop.input({kind: "menu", path: ["File", "New"]}, options.signal);
+  const attempted = f.requests.at(-1);
+  f.reply({ id: attempted.id, ok: false, code: "actionUncertain" });
+  await assert.rejects(input, { code: "input_uncertain" });
+
+  const transitioning = desktop.frame(options.signal, true);
+  f.reply({ event: "screenChanged", revision: 1 });
+  responds(f, "preview", { revision: 1, png });
+  await assert.rejects(transitioning, { code: "fresh_screen_required" });
+  const display = desktop.frame(options.signal, true);
+  responds(f, "preview", { revision: 1, png });
+  await display;
+  await assert.rejects(desktop.input({kind: "type", text: "marker"}, options.signal),
+    { code: "fresh_screen_required" });
+  await takeFrame(f, desktop, 1);
+  const fresh = desktop.input({kind: "click", x: 50, y: 50}, options.signal);
+  responds(f, "input", { revision: 2, dispatch: "accessibility" });
+  await fresh;
+  assert.equal(changes, 1);
+  assert.deepEqual(f.requests.filter(r => r.op === "input").map(r => r.input.kind), ["menu", "click"]);
+
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
