@@ -68,8 +68,9 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   let runId = randomUUID(), authorized = true, admitted = true, app, browserClient, broker, manager, profiles;
   let stray = 0;
   const sink = await listen(t, (_req, res) => { stray++; res.writeHead(200).end(); });
-  const plainLog = [], dynamicLog = [], rawLog = [], uploads = [], rawUploads = [];
+  const plainLog = [], dynamicLog = [], rawLog = [], jsonLog = [], uploads = [], rawUploads = [];
   let mode = 'normal';
+  let duplicateSuggestion = false;
   const issue = `fetch("/release", { method: "POST", body: "script attempt" }).catch(() => {});
     fetch("${sink}/leak?value=unapproved", { mode: "no-cors" }).catch(() => {});
     const frame = document.createElement("iframe");
@@ -88,7 +89,10 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     }
     if (req.method === 'GET' && url.pathname === '/page.js') return res.writeHead(200, { 'content-type': 'text/javascript' }).end(issue + script);
     const json = value => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value));
-    if (req.method === 'GET' && url.pathname === '/suggest') return json([{ label: 'North Ridge', value: 'north-123' }]);
+    if (req.method === 'GET' && url.pathname === '/suggest') return json([
+      { label: 'North Ridge', value: 'north-123' },
+      ...(duplicateSuggestion ? [{ label: 'North Ridge', value: 'north-999' }] : []),
+    ]);
     if (req.method === 'GET' && url.pathname === '/observe') return json(log.filter(item => item.receipt).map(item => item.receipt));
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -108,8 +112,13 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     const row = { parts: [], attempt: req.headers['x-ponderosa-form-attempt'], review: req.headers['x-ponderosa-form-review'] };
     log.push(row);
     if (mode === 'drop-before') return res.destroy();
-    const form = await input.formData();
-    for (const [name, value] of form) row.parts.push([name, typeof value === 'string' ? value : sha(Buffer.from(await value.arrayBuffer()))]);
+    if (contentType === 'application/json') {
+      row.json = JSON.parse(body);
+      row.forwardedPageHeader = req.headers['x-page'];
+    } else {
+      const form = await input.formData();
+      for (const [name, value] of form) row.parts.push([name, typeof value === 'string' ? value : sha(Buffer.from(await value.arrayBuffer()))]);
+    }
     row.receipt = randomUUID();
     if (mode === 'drop-after') return res.destroy();
     if (mode === 'redirect') return res.writeHead(307, { location: sink + '/redirected' }).end();
@@ -122,7 +131,50 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   `, plainLog));
   const dynamicOrigin = await listen(t, fixture(dynamic, dynamicScript(), dynamicLog));
   const rawOrigin = await listen(t, fixture(dynamic, dynamicScript(true), rawLog, true));
-  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin].join(','),
+  const jsonHtml = `<form>
+    <label>City <input data-role="city" required></label>
+    <label>Authorized contact <input type="checkbox" data-role="contact"></label>
+    <label>Reviewed portfolio <input type="file" data-role="file"></label>
+    <output></output><button type="button">Continue</button>
+    <input type="hidden" data-role="region">
+    <input type="hidden" data-role="ref">
+    <label>Exercise <select data-role="exercise"><option>match</option><option>extra</option><option>wrong ref</option><option>wrong region</option><option>pause</option></select></label>
+    </form><script src="/page.js"></script>`;
+  const jsonScript = `
+    const control = role => document.querySelector('[data-role="' + role + '"]');
+    control("city").oninput = async () => {
+      const [choice] = await fetch('/suggest?q=' + encodeURIComponent(control("city").value)).then(r => r.json());
+      const option = document.createElement("button");
+      option.type = "button"; option.textContent = choice.label;
+      option.onclick = () => { control("city").value = choice.label; control("region").value = choice.value; };
+      document.querySelector("output").replaceChildren(option);
+    };
+    control("file").onchange = async () => {
+      const result = await fetch('/store-document', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
+        body: control("file").files[0] }).then(r => r.json());
+      control("ref").value = result.attachment;
+      document.querySelector("form > button").click();
+      const witness = document.createElement("p");
+      witness.id = "premature-witness";
+      witness.textContent = "Premature request exercised";
+      document.body.append(witness);
+    };
+    document.querySelector("form > button").onclick = () => {
+      const mode = control("exercise").value;
+      if (mode === "pause") return;
+      const body = { details: { region: control("region").value, contact: control("contact").checked },
+        portfolio: control("ref").value };
+      if (mode === "extra") body.unreviewed = "extra";
+      if (mode === "wrong ref") body.portfolio = "wrong";
+      if (mode === "wrong region") body.details.region = "wrong";
+      for (let i = 0; i < 2; i++) fetch("/release", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-Page": "never forwarded" },
+        body: JSON.stringify(body)
+      }).catch(() => {});
+    };
+  `;
+  const jsonOrigin = await listen(t, fixture(jsonHtml, jsonScript, jsonLog, true));
+  const env = { PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin].join(','),
     PONDEROSA_GUARDED_FIXTURE_SCOPE: [projectId, conversationId, agentId].join(':'),
     PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: sha(token) };
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -330,5 +382,115 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   assert.equal((await API('close', raw, direct)).status, 'closed');
   t.diagnostic('Raw upload: one exact artifact, zero application POSTs before release, one POST and acceptance after release.');
   t.diagnostic('Page headers were stripped. Wrong encoding, changed manifest and replay produced zero additional requests.');
+  assert.deepEqual(capability.releaseEncodings, ['multipart', 'json']);
+  const field = role => `[data-role="${role}"]`;
+  const makeJson = () => {
+    const packet = makePacket(jsonOrigin, true);
+    packet.answers = { city: 'North Ridge', contact: 'true' };
+    packet.network.suggestion.answer = 'city';
+    packet.network.suggestion.choice = { label: 'label', value: 'value' };
+    packet.network.upload = { url: jsonOrigin + '/store-document', encoding: 'raw',
+      receiptProperty: 'attachment', finalPart: 'unused-multipart-part' };
+    packet.network.jsonRelease = { fields: { contact: { path: ['details', 'contact'], type: 'boolean' },
+      city: { path: ['details', 'region'], type: 'suggestion' } }, upload: ['portfolio'] };
+    return packet;
+  };
+  const mapping = { form: 'form', submit: 'form > button',
+    controls: { city: field('city'), contact: field('contact') } };
+  const prepareJson = async packet => {
+    const session = await claim(packet);
+    assert.equal((await API('bind', packet, { ...session, mapping })).status, 'blocked');
+    await manager.act(scope(), { action: 'fill', selector: field('city'), text: 'North' });
+    await manager.act(scope(), { action: 'click', selector: 'output button' });
+    await manager.act(scope(), { action: 'click', selector: field('contact') });
+    assert.equal((await API('attach', packet, { ...session, selector: field('file') })).status, 'preparing');
+    for (let i = 0; i < 30; i++) {
+      const state = await API('state', packet, session);
+      if (state.attachment === 'accepted') break;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    let witness;
+    for (let i = 0; i < 30; i++) {
+      witness = await manager.inspect(scope(), '#premature-witness').catch(() => '');
+      if (witness.includes('Premature request exercised')) break;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    assert.match(witness, /Premature request exercised/);
+    const bound = await API('bind', packet, { ...session, mapping });
+    if (duplicateSuggestion) {
+      assert.equal(bound.code, 'reviewed_suggestion_unverified', JSON.stringify(bound));
+      return session;
+    }
+    assert.equal(bound.status, 'prepared', JSON.stringify(bound));
+    return { ...session, binding: bound.binding };
+  };
+  const wrongManifest = makeJson();
+  wrongManifest.network.jsonRelease.upload = ['details'];
+  assert.equal((await API('open', wrongManifest)).reason, 'unsupported_packet_or_network_manifest');
+
+  const ambiguous = makeJson();
+  duplicateSuggestion = true;
+  const held = await prepareJson(ambiguous);
+  assert.equal(jsonLog.length, 0);
+  assert.equal((await API('read_attempt', ambiguous)).status, 'not_released');
+  assert.equal((await API('close', ambiguous, held)).status, 'closed');
+  duplicateSuggestion = false;
+
+  const json = makeJson();
+  const scripted = await prepareJson(json);
+  const exercise = async keyCount => {
+    await manager.act(scope(), { action: 'click', selector: field('exercise') });
+    await manager.act(scope(), { action: 'key', key: 'Home' });
+    for (let i = 0; i < keyCount; i++) await manager.act(scope(), { action: 'key', key: 'ArrowDown' });
+    await manager.act(scope(), { action: 'key', key: 'Enter' });
+  };
+  for (const key of [1, 2, 3, 4]) {
+    await exercise(key);
+    const denied = await API('release', json, scripted);
+    assert.equal(denied.code, key === 4 ? 'user_check_required' : 'scripted_release_payload_unverified', JSON.stringify(denied));
+    assert.equal((await API('read_attempt', json)).status, 'not_released');
+    assert.equal(jsonLog.length, 0);
+  }
+  await exercise(0);
+  assert.equal((await API('release', json, { ...scripted, binding: { ...scripted.binding, pageId: randomUUID() } })).status, 'blocked');
+  assert.equal((await API('release', json, { ...scripted, controlEpoch: scripted.controlEpoch - 1 })).status, 'blocked');
+  assert.equal((await API('release', json, { ...scripted, runId: randomUUID() })).status, 'blocked');
+  assert.equal((await API('release', { ...json, artifact: { ...json.artifact, sha256: sha('different file') } }, scripted)).status, 'blocked');
+  await manager.act(scope(), { action: 'fill', selector: field('city'), text: 'South' });
+  assert.equal((await API('release', json, scripted)).status, 'blocked');
+  await manager.act(scope(), { action: 'fill', selector: field('city'), text: 'North' });
+  await manager.act(scope(), { action: 'click', selector: 'output button' });
+  assert.equal(jsonLog.length, 0);
+  mode = 'drop-after';
+  assert.equal((await API('release', json, scripted)).status, 'released_or_unknown');
+  assert.equal(jsonLog.length, 1);
+  assert.deepEqual(jsonLog[0].json, { details: { region: 'north-123', contact: true }, portfolio: 'stored-direct' });
+  assert.equal(jsonLog[0].forwardedPageHeader, undefined);
+  assert.equal((await API('close', json, scripted)).status, 'closed');
+  await app.close();
+  runId = randomUUID();
+  address = await open();
+  assert.equal((await API('read_attempt', json)).status, 'released_or_unknown');
+  assert.equal((await API('release', json, scripted)).status, 'released_or_unknown');
+  assert.equal((await API('open', json)).status, 'released_or_unknown');
+  assert.deepEqual(await fetch(jsonOrigin + '/observe').then(response => response.json()), [jsonLog[0].receipt]);
+  assert.equal(jsonLog.length, 1);
+
+  const noCommit = makeJson();
+  const missing = await prepareJson(noCommit);
+  mode = 'drop-before';
+  assert.equal((await API('release', noCommit, missing)).status, 'released_or_unknown');
+  assert.equal((await API('release', noCommit, missing)).status, 'released_or_unknown');
+  assert.equal(jsonLog.length, 2);
+  assert.equal((await API('close', noCommit, missing)).status, 'closed');
+  const observed = makeJson();
+  const success = await prepareJson(observed);
+  mode = 'normal';
+  assert.equal((await API('release', observed, success)).status, 'acceptance_observed');
+  assert.equal(jsonLog.length, 3);
+  assert.equal((await API('close', observed, success)).status, 'closed');
+  assert.equal(stray, 0);
+  t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
+
 
 });

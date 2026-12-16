@@ -1,29 +1,34 @@
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
-import { formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormMultipart, runtimeFormRequest,
+import { formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest,
   type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormMapping } from "./runtime-form-contract.js";
 
 type PausedFormRequest = {
   requestId: string;
   frameId: string;
   resourceType: string;
-  request: { url: string; method: string; headers: Record<string, string>; hasPostData?: boolean };
+  request: { url: string; method: string; headers: Record<string, string>; hasPostData?: boolean; postData?: string };
 };
+
+type ReleaseWitness = "matched" | "mismatch" | "missing";
 
 export class RuntimeFormBrowser {
   private readonly stop = new AbortController();
   private readonly bytes: Buffer;
   private readonly verified: RuntimeFormBrowserInput;
-  private binding?: { id: string; contextId: number; mapping: RuntimeFormMapping };
+  private binding?: { id: string; contextId: number; mapping: RuntimeFormMapping; suggestionValue?: string };
+  private suggestionValue?: string;
+  private suggestionConflict = false;
   private attachment?: { directory: string; contextId: number; inputId: string };
   private uploadStarted = false;
   private uploadReceipt?: string;
   private blocks = new Set<string>();
   private resourceCount = 0;
-  private releaseCapture?: (seen: boolean) => void;
+  private releaseCapture?: (seen: ReleaseWitness) => void;
 
   constructor(private readonly connection: BrowserProtocolConnection, private readonly session: string,
     private readonly frame: string, readonly pageId: string, input: RuntimeFormBrowserInput) {
@@ -68,18 +73,29 @@ export class RuntimeFormBrowser {
       const url = new URL(request.url);
       if (url.pathname === new URL(network.destination).pathname && url.origin === new URL(network.destination).origin) {
         const accept = this.releaseCapture;
-        if (accept && request.url === network.destination && request.method === "POST" && event.resourceType === "Document") {
+        if (accept && request.url === network.destination && request.method === "POST") {
+          if (network.jsonRelease) {
+            this.releaseCapture = undefined;
+            // The intercepted JSON is evidence only. The Engine sends its own approved body.
+            const matched = (event.resourceType === "Fetch" || event.resourceType === "XHR") && this.matchesJsonRelease(request);
+            if (matched) await this.command("Fetch.failRequest", { requestId, errorReason: "Aborted" });
+            else await deny("scripted_release_payload_unverified");
+            accept(matched ? "matched" : "mismatch");
+            return;
+          }
+          if (event.resourceType !== "Document") return await deny("application_request_blocked_during_preparation");
           this.releaseCapture = undefined;
           // The native document POST is a witness. Only the host's fenced
           // connection may send approved bytes to the receiving endpoint.
           await this.command("Fetch.fulfillRequest", { requestId, responseCode: 204 });
-          accept(true);
+          accept("matched");
           return;
         }
         return await deny("application_request_blocked_during_preparation");
       }
       let body: Awaited<ReturnType<typeof runtimeFormMultipart>> | undefined;
       let needsAdmission = false;
+      let observedSuggestion = false;
       const upload = network.upload;
       if (request.method === "POST" && upload && request.url === upload.url &&
           (event.resourceType === "Fetch" || event.resourceType === "XHR")) {
@@ -110,6 +126,7 @@ export class RuntimeFormBrowser {
         if (event.resourceType === "Document" ? request.url !== network.entry && !network.documents?.includes(request.url)
           : !staticResource && !suggestionAllowed) return await deny("unapproved_resource_or_lookup");
         needsAdmission = event.resourceType !== "Document" && !staticResource;
+        observedSuggestion = needsAdmission && Boolean(suggestion?.choice && suggestionAllowed);
       } else {
         return await deny("unclassified_request");
       }
@@ -126,6 +143,7 @@ export class RuntimeFormBrowser {
       }
       const response = await runtimeFormRequest(url.href, body, this.stop.signal);
       if (response.status < 200 || response.status >= 300) return await deny("resource_failed_or_redirected");
+      if (observedSuggestion) this.recordSuggestion(response);
       if (body && upload) {
         if (!response.contentType?.startsWith("application/json")) return await deny("unsupported_upload_receipt");
         const receipt = formObject(JSON.parse(response.body.toString("utf8")))?.[upload.receiptProperty];
@@ -136,6 +154,42 @@ export class RuntimeFormBrowser {
         responseHeaders: response.contentType ? [{ name: "Content-Type", value: response.contentType }] : [],
         body: response.body.toString("base64") });
     } catch { await deny("approved_request_failed"); }
+  }
+
+  private recordSuggestion(response: { contentType?: string; body: Buffer }) {
+    if (this.suggestionConflict) return;
+    const suggestion = this.verified.packet.network.suggestion!;
+    const choice = suggestion.choice!;
+    if (!response.contentType?.startsWith("application/json") || response.body.length > 32 * 1024) return;
+    try {
+      let options: unknown = JSON.parse(response.body.toString("utf8"));
+      for (const key of choice.items ?? []) options = formObject(options)?.[key];
+      if (!Array.isArray(options) || options.length > 100) return;
+      const approved = this.verified.packet.answers[suggestion.answer];
+      const matched = options.map(formObject).filter(option => option?.[choice.label] === approved);
+      const value = matched[0]?.[choice.value];
+      if (!matched.length) return;
+      if (matched.length !== 1 || typeof value !== "string" || !formId.test(value) ||
+          (this.suggestionValue !== undefined && this.suggestionValue !== value)) {
+        this.suggestionConflict = true;
+        this.suggestionValue = undefined;
+        this.blocks.add("reviewed_suggestion_unverified");
+        return;
+      }
+      this.suggestionValue = value;
+    } catch { /* An unverified suggestion cannot authorize a JSON field. */ }
+  }
+
+  private matchesJsonRelease(request: PausedFormRequest["request"]): boolean {
+    const headers = Object.entries(request.headers);
+    const contentType = headers.find(([name]) => name.toLowerCase() === "content-type")?.[1];
+    const body = request.postData;
+    if (!this.uploadReceipt || !contentType || !/^application\/json(?:;\s*charset=utf-8)?$/iu.test(contentType) ||
+        headers.some(([name]) => name.toLowerCase() === "content-encoding") ||
+        typeof body !== "string" || Buffer.byteLength(body) > 128 * 1024) return false;
+    try {
+      return isDeepStrictEqual(JSON.parse(body), JSON.parse(runtimeFormJson(this.verified.packet, this.uploadReceipt, this.binding?.suggestionValue).bytes.toString("utf8")));
+    } catch { return false; }
   }
 
   state() {
@@ -192,19 +246,21 @@ export class RuntimeFormBrowser {
   }
 
   private expected(mapping: RuntimeFormMapping) {
-    const fields = Object.fromEntries(Object.entries(mapping.parts).map(([id, name]) => [name, this.verified.packet.answers[id]!]));
+    const fields = Object.fromEntries(Object.entries(mapping.parts ?? {}).map(([id, name]) => [name, this.verified.packet.answers[id]!]));
     const upload = this.verified.packet.network.upload;
     if (upload && !this.uploadReceipt) throw new Error("Wait for the approved upload receipt.");
     if (upload) fields[upload.finalPart] = this.uploadReceipt!;
-    return { fields, filePart: mapping.filePart, ...this.verified.packet.artifact, stagedId: this.attachment?.inputId };
+    return { fields, controls: Object.fromEntries(Object.entries(mapping.controls ?? {}).map(([id, selector]) =>
+      [id, { selector, value: this.verified.packet.answers[id] }])),
+      filePart: mapping.filePart, ...this.verified.packet.artifact, stagedId: this.attachment?.inputId };
   }
 
-  private async attest(contextId: number, id: string, mapping: RuntimeFormMapping, bind: boolean): Promise<boolean> {
+  private async attest(contextId: number, id: string, mapping: RuntimeFormMapping, bind: boolean, activated = false): Promise<boolean> {
     if (!this.attachment || (!this.verified.packet.network.upload && this.attachment.contextId !== contextId)) return false;
     const expected = this.expected(mapping);
-    const parameters = { id, bind, expected, mapping, network: this.verified.packet.network };
+    const parameters = { id, bind, activated, expected, mapping, network: this.verified.packet.network };
     const result = await this.evaluate(contextId, `(async () => {
-      const { id, bind, expected, mapping, network } = ${JSON.stringify(parameters)};
+      const { id, bind, activated, expected, mapping, network } = JSON.parse(${JSON.stringify(JSON.stringify(parameters))});
       const forms = document.querySelectorAll(mapping.form);
       const buttons = document.querySelectorAll(mapping.submit);
       const form = forms[0], button = buttons[0];
@@ -214,12 +270,15 @@ export class RuntimeFormBrowser {
         forms.length === 1 && buttons.length === 1 &&
         document.querySelectorAll(mapping.form).length === 1 && document.querySelector(mapping.form) === form &&
         document.querySelectorAll(mapping.submit).length === 1 && document.querySelector(mapping.submit) === button &&
-        form instanceof HTMLFormElement && button?.form === form &&
         (button instanceof HTMLButtonElement || button instanceof HTMLInputElement) &&
-        button.type === "submit" && !button.matches(":disabled") && !form.matches(":invalid") &&
-        !form.noValidate && !form.target && form.method === "post" && form.enctype === "multipart/form-data" &&
-        form.action === network.destination &&
-        !["formaction", "formmethod", "formenctype", "formtarget", "formnovalidate"].some(name => button.hasAttribute(name)) &&
+        (!button.matches(":disabled") || (network.jsonRelease && activated)) &&
+        (network.jsonRelease
+          ? form instanceof HTMLElement && (form.contains(button) || button.form === form) &&
+            ["submit", "button"].includes(button.type) && !form.matches(":invalid") && !form.querySelector(":invalid")
+          : form instanceof HTMLFormElement && button.form === form && button.type === "submit" && !form.matches(":invalid") &&
+            !form.noValidate && !form.target && form.method === "post" && form.enctype === "multipart/form-data" &&
+            form.action === network.destination &&
+            !["formaction", "formmethod", "formenctype", "formtarget", "formnovalidate"].some(name => button.hasAttribute(name))) &&
         (network.upload || (reviewed?.id === expected.stagedId && reviewed.input.isConnected)) &&
         (bind || (bound?.id === id && bound.form === form && bound.button === button));
       if (!valid()) return false;
@@ -231,6 +290,24 @@ export class RuntimeFormBrowser {
             file !== reviewed.input.files?.[0]) return false;
       }
       if (!valid()) return false;
+      if (network.jsonRelease) {
+        const controls = [];
+        for (const { selector, value } of Object.values(expected.controls)) {
+          const matches = document.querySelectorAll(selector), control = matches[0];
+          if (matches.length !== 1 || !(form.contains(control) || control?.form === form) ||
+              !(control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) ||
+              control.type === "file" || control.multiple || controls.includes(control) || control.matches(":disabled")) return false;
+          const observed = control.type === "checkbox" ? String(control.checked)
+            : control.type === "radio" && !control.checked ? undefined : control.value;
+          if (observed !== value || (!bind && bound.controls[controls.length] !== control)) return false;
+          controls.push(control);
+        }
+        const required = form instanceof HTMLFormElement ? [...form.elements] : [...form.querySelectorAll("[required]")];
+        if (required.some(control => control.required && !control.matches(":disabled") && !controls.includes(control) &&
+            !(file && reviewed.id === expected.stagedId && reviewed.input === control))) return false;
+        if (bind) globalThis.ponderosaRuntimeForm = { id, form, button, controls };
+        return true;
+      }
       const values = [...new FormData(form, button)].filter(([, value]) => !(value instanceof File) || value.size || value.name);
       if (values.length !== Object.keys(expected.fields).length + Number(Boolean(expected.filePart)) ||
           new Set(values.map(([name]) => name)).size !== values.length ||
@@ -248,10 +325,15 @@ export class RuntimeFormBrowser {
     if (!verified) throw new Error("Map every reviewed answer once and identify the reviewed file.");
     const contextId = await this.world();
     const id = randomUUID();
+    const suggestionValue = this.suggestionValue;
+    if (this.verified.packet.network.suggestion?.choice && !suggestionValue) {
+      throw new Error("The reviewed suggestion could not be verified.");
+    }
     if (!await this.attest(contextId, id, verified, true)) {
       const required = await this.evaluate(contextId, `(() => {
         const form = document.querySelector(${JSON.stringify(mapping.form)});
-        const invalid = form?.querySelector(":required:invalid");
+        const controls = form instanceof HTMLFormElement ? [...form.elements] : [...(form?.querySelectorAll("[required]") ?? [])];
+        const invalid = controls.find(control => control.matches(":required:invalid"));
         if (!invalid) return null;
         return { required: true, label: (invalid.labels?.[0]?.textContent || invalid.getAttribute("aria-label") || "")
           .replace(/\s+/g, " ").trim().slice(0, 160) };
@@ -262,44 +344,49 @@ export class RuntimeFormBrowser {
       };
       throw new Error("Form values, required controls, destination, or the reviewed attachment could not be verified.");
     }
-    this.binding = { id, contextId, mapping: verified };
+    this.binding = { id, contextId, mapping: verified, suggestionValue };
     return { status: "prepared" as const, binding: { id, pageId: this.pageId } };
   }
 
   async verify(binding: RuntimeFormBinding) {
     const bound = this.binding;
-    if (!bound || binding.id !== bound.id || binding.pageId !== this.pageId ||
+    if (!bound || binding.id !== bound.id || binding.pageId !== this.pageId || bound.suggestionValue !== this.suggestionValue ||
         bound.contextId !== await this.world() || !await this.attest(bound.contextId, bound.id, bound.mapping, false)) {
       throw new Error("The bound document, form or approved values changed.");
     }
-    let finish!: (seen: boolean) => void;
-    const captured = new Promise<boolean>(resolve => { finish = resolve; });
-    const timeout = setTimeout(() => finish(false), 1800);
+    let finish!: (seen: ReleaseWitness) => void;
+    const captured = new Promise<ReleaseWitness>(resolve => { finish = resolve; });
+    const timeout = setTimeout(() => finish("missing"), 1800);
     this.releaseCapture = finish;
     try {
       const submitted = await this.evaluate(bound.contextId, `(() => {
         const bound = globalThis.ponderosaRuntimeForm;
         if (bound?.id !== ${JSON.stringify(bound.id)} || !bound.form.isConnected || !bound.button.isConnected ||
             bound.button.matches(":disabled")) return false;
-        HTMLFormElement.prototype.requestSubmit.call(bound.form, bound.button);
+        ${this.verified.packet.network.jsonRelease
+          ? "HTMLElement.prototype.click.call(bound.button);"
+          : "HTMLFormElement.prototype.requestSubmit.call(bound.form, bound.button);"}
         return true;
       })()`);
-      if (submitted.value !== true || !await captured) {
+      const witness = submitted.value === true ? await captured : "missing";
+      if (witness === "mismatch") throw new Error("The scripted application request did not match the approved JSON payload.");
+      if (witness === "missing") {
         throw new Error("The page did not allow the final form request. Check for required input or a user step.");
       }
     } finally {
       clearTimeout(timeout);
       this.releaseCapture = undefined;
     }
-    if (!await this.attest(bound.contextId, bound.id, bound.mapping, false)) {
+    if (!await this.attest(bound.contextId, bound.id, bound.mapping, false, true) ||
+        bound.suggestionValue !== this.suggestionValue) {
       throw new Error("The bound document, form or approved values changed.");
     }
-    return { mapping: bound.mapping, uploadReceipt: this.uploadReceipt, artifact: this.verified.artifact };
+    return { mapping: bound.mapping, uploadReceipt: this.uploadReceipt, suggestionValue: bound.suggestionValue, artifact: this.verified.artifact };
   }
 
   async close() {
     this.stop.abort();
-    this.releaseCapture?.(false);
+    this.releaseCapture?.("missing");
     if (this.attachment) await fs.rm(this.attachment.directory, { recursive: true, force: true });
   }
 }

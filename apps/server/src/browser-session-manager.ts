@@ -1970,7 +1970,7 @@ export class BrowserSessionManager {
 
   verifyRuntimeForm<T>(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string,
     binding: RuntimeFormBinding,
-    action: (verified: { mapping: RuntimeFormMapping; uploadReceipt?: string; artifact: RuntimeFormBrowserInput["artifact"] },
+    action: (verified: { mapping: RuntimeFormMapping; uploadReceipt?: string; suggestionValue?: string; artifact: RuntimeFormBrowserInput["artifact"] },
       check: () => void) => Promise<T>) {
     const session = this.runtimeFormSession(scope, owner, packetHash);
     return this.pageAction(scope, session, "agent", owner.controlEpoch, async driver => {

@@ -4,14 +4,22 @@ import { request } from "node:http";
 type RuntimeFormUpload = { url: string; receiptProperty: string; finalPart: string } &
   ({ encoding?: undefined; part: string } | { encoding: "raw"; part?: undefined });
 
+type JsonFormField = { path: string[]; type?: "boolean" | "number" | "suggestion" };
+interface JsonFormRelease {
+  fields: Record<string, JsonFormField>;
+  upload: string[];
+}
+
 export interface RuntimeFormNetwork {
   entry: string;
   destination: string;
   resources: string[];
   documents?: string[];
-  suggestion?: { url: string; parameter: string; answer: string };
+  suggestion?: { url: string; parameter: string; answer: string;
+    choice?: { items?: string[]; label: string; value: string } };
   upload?: RuntimeFormUpload;
   acceptance?: { status: number; receiptProperty: string };
+  jsonRelease?: JsonFormRelease;
 }
 
 export interface RuntimeFormPacket {
@@ -34,8 +42,9 @@ export interface RuntimeFormBrowserInput {
 export interface RuntimeFormMapping {
   form: string;
   submit: string;
-  parts: Record<string, string>;
+  parts?: Record<string, string>;
   filePart?: string;
+  controls?: Record<string, string>;
 }
 
 export interface RuntimeFormBinding {
@@ -63,6 +72,31 @@ function loopbackUrl(value: unknown): URL | undefined {
 export function runtimeFormAvailable(): boolean {
   return process.platform === "linux" && process.arch === "x64" && existsSync("/usr/bin/setpriv") &&
     Boolean(process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").every(value => loopbackUrl(value + "/")?.origin === value));
+}
+
+const validJsonPath = (path: unknown): path is string[] => Array.isArray(path) && path.length > 0 && path.length <= 6 &&
+  path.every(key => matches(key, part) && !["__proto__", "constructor", "prototype"].includes(key));
+
+function parseJsonRelease(value: unknown, answers: Record<string, unknown>, choiceAnswer?: string): JsonFormRelease | undefined {
+  const json = formObject(value), fields = formObject(json?.fields);
+  if (!json || !fields || !validJsonPath(json.upload)) return;
+  const paths = [json.upload];
+  const parsed: [string, JsonFormField][] = [];
+  for (const [id, value] of Object.entries(fields)) {
+    const field = formObject(value), answer = answers[id];
+    if (!Object.hasOwn(answers, id) || !field || !validJsonPath(field.path) ||
+        (field.type !== undefined && field.type !== "number" && field.type !== "boolean" &&
+          !(field.type === "suggestion" && id === choiceAnswer)) ||
+        (field.type === "number" && (!Number.isFinite(Number(answer)) || JSON.stringify(Number(answer)) !== answer)) ||
+        (field.type === "boolean" && answer !== "true" && answer !== "false")) return;
+    const path = field.path;
+    if (paths.some(other => other.slice(0, Math.min(other.length, path.length)).every((key, i) => key === path[i]))) return;
+    paths.push(path);
+    parsed.push([id, { path, ...(field.type && { type: field.type }) }]);
+  }
+  if (!parsed.length) return;
+  parsed.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return { fields: Object.fromEntries(parsed), upload: json.upload };
 }
 
 export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | undefined {
@@ -103,13 +137,24 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
       (upload.encoding === "raw" ? upload.part !== undefined : upload.encoding !== undefined || !matches(upload.part, part)))) return;
   if (network.acceptance !== undefined && (!acceptance || !Number.isInteger(acceptance.status) ||
       Number(acceptance.status) < 200 || Number(acceptance.status) > 299 || !matches(acceptance.receiptProperty, part))) return;
+  const choice = formObject(suggestion?.choice);
+  if (suggestion?.choice !== undefined && (!choice || !matches(choice.label, part) || !matches(choice.value, part) ||
+      choice.label === choice.value || (choice.items !== undefined && !validJsonPath(choice.items)))) return;
+  const jsonRelease = network.jsonRelease === undefined ? undefined
+    : parseJsonRelease(network.jsonRelease, answers, choice ? suggestion?.answer as string : undefined);
+  if ((network.jsonRelease !== undefined && (!upload || !jsonRelease)) ||
+      (choice && jsonRelease?.fields[suggestion!.answer as string]?.type !== "suggestion")) return;
   return {
     applicationId: packet.applicationId, decisionId: packet.decisionId, revision: Number(packet.revision),
     reviewHash: packet.reviewHash, receiptId: packet.receiptId,
     network: {
       entry: entry.href, destination: destination.href, resources: resources.map(url => url!.href),
       ...(documents && { documents: documents.map(url => url!.href) }),
-      ...(suggestion && { suggestion: { url: suggestion.url as string, parameter: suggestion.parameter as string, answer: suggestion.answer as string } }),
+      ...(suggestion && { suggestion: {
+        url: suggestion.url as string, parameter: suggestion.parameter as string, answer: suggestion.answer as string,
+        ...(choice && { choice: { ...(choice.items !== undefined && { items: choice.items as string[] }),
+          label: choice.label as string, value: choice.value as string } }),
+      } }),
       ...(acceptance && { acceptance: { status: Number(acceptance.status), receiptProperty: acceptance.receiptProperty as string } }),
       ...(upload && { upload: {
         url: upload.url as string,
@@ -117,6 +162,7 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
         receiptProperty: upload.receiptProperty as string,
         finalPart: upload.finalPart as string,
       } }),
+      ...(jsonRelease && { jsonRelease }),
     },
     answers: Object.fromEntries(entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) as Record<string, string>,
     artifact: { id: artifact.id, sha256: artifact.sha256 },
@@ -124,9 +170,22 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
 }
 
 export function parseRuntimeFormMapping(value: unknown, packet: RuntimeFormPacket): RuntimeFormMapping | undefined {
-  const mapping = formObject(value), parts = formObject(mapping?.parts);
-  if (!mapping || !parts || !bounded(mapping.form, 500) || !mapping.form.trim() ||
+  const mapping = formObject(value);
+  if (!mapping || !bounded(mapping.form, 500) || !mapping.form.trim() ||
       !bounded(mapping.submit, 500) || !mapping.submit.trim()) return;
+  const { jsonRelease } = packet.network;
+  if (jsonRelease) {
+    const controls = formObject(mapping.controls);
+    if (!controls || mapping.parts !== undefined || mapping.filePart !== undefined ||
+        !Object.keys(controls).length ||
+        (packet.network.suggestion?.choice && !Object.hasOwn(controls, packet.network.suggestion.answer)) ||
+        Object.entries(controls).some(([id, selector]) => !Object.hasOwn(packet.answers, id) ||
+          !bounded(selector, 500) || !selector.trim()) ||
+        Object.keys(packet.answers).some(id => !Object.hasOwn(controls, id) && !Object.hasOwn(jsonRelease.fields, id))) return;
+    return { form: mapping.form, submit: mapping.submit, controls: controls as Record<string, string> };
+  }
+  const parts = formObject(mapping.parts);
+  if (!parts || mapping.controls !== undefined) return;
   const entries = Object.entries(parts);
   if (entries.length !== Object.keys(packet.answers).length ||
       entries.some(([answer, name]) => !Object.hasOwn(packet.answers, answer) || !matches(name, part)) ||
@@ -170,6 +229,27 @@ export async function runtimeFormMultipart(
   if (file) data.append(file.part, new Blob([Uint8Array.from(file.bytes)], { type: file.mediaType }), file.name);
   const response = new Response(data);
   return { bytes: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get("content-type")! };
+}
+
+export function runtimeFormJson(packet: RuntimeFormPacket, uploadReceipt: string, suggestionValue?: string) {
+  const json = packet.network.jsonRelease!;
+  const body: Record<string, unknown> = Object.create(null);
+  const put = (path: string[], value: string | number | boolean) => {
+    let object = body;
+    for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
+    object[path.at(-1)!] = value;
+  };
+  for (const [id, { path, type }] of Object.entries(json.fields)) {
+    const answer = packet.answers[id]!;
+    if (type === "suggestion") {
+      if (!suggestionValue || !formId.test(suggestionValue)) throw new Error("The reviewed suggestion could not be verified.");
+      put(path, suggestionValue);
+    } else {
+      put(path, type === "number" ? Number(answer) : type === "boolean" ? answer === "true" : answer);
+    }
+  }
+  put(json.upload, uploadReceipt);
+  return { bytes: Buffer.from(JSON.stringify(body)), contentType: "application/json" };
 }
 
 export function runtimeFormRequest(url: string, body?: { bytes: Buffer; contentType: string }, signal?: AbortSignal,
