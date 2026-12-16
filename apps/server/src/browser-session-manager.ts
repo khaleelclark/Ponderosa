@@ -212,7 +212,7 @@ interface ManagedSession {
   networkGrant?: {pageId: string; runId: string; epoch: number};
   guardedHostedBinding?: { id: string; lifecycleEpoch: number; controlEpoch: number; runId: string | undefined };
   guardedFixtureBinding?: {
-    id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined;
+    id: string; controlEpoch: number; lifecycleEpoch: number; actorRunId: string | undefined; actorAgentId: string | undefined;
     preparedPacket?: { sha256: string; expiresAt: number };
   };
   recording?: {status: BrowserRecordingStatus; destination?: BrowserRecordingDestination; owner: BrowserControlOwner; runId: string; epoch: number; artifact?: BrowserRecordingArtifact};
@@ -1881,7 +1881,8 @@ export class BrowserSessionManager {
     return this.pageAction(scope, session, "agent", authority.controlEpoch,
       async driver => driver.bindGuardedFixture?.(target), binding => {
         session.guardedFixtureBinding = binding && {
-          id: binding.id, controlEpoch: authority.controlEpoch, lifecycleEpoch: session.lifecycleEpoch, actorRunId: scope.actorRunId,
+          id: binding.id, controlEpoch: authority.controlEpoch, lifecycleEpoch: session.lifecycleEpoch,
+          actorRunId: scope.actorRunId, actorAgentId: scope.actorAgentId,
         };
         return binding;
       });
@@ -1903,7 +1904,7 @@ export class BrowserSessionManager {
         const binding = session.guardedFixtureBinding;
         if (!driver.submitGuardedFixture || !this.resolveUploadArtifact || binding?.id !== input.binding.id ||
             binding.controlEpoch !== authority.controlEpoch || binding.lifecycleEpoch !== session.lifecycleEpoch ||
-            binding.actorRunId !== scope.actorRunId || binding !== fixtureGrant) return { status: "blocked" };
+            binding.actorRunId !== scope.actorRunId || binding.actorAgentId !== scope.actorAgentId || binding !== fixtureGrant) return { status: "blocked" };
         const staged = binding.preparedPacket;
         if (staged && (input.prepareOnly || staged.sha256 !== input.packetSha256 || Date.now() >= staged.expiresAt)) {
           return { status: "blocked" };

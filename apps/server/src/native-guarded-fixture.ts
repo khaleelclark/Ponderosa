@@ -4,6 +4,7 @@ import path from "node:path";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
 import type { GuardedFixtureDispatch, GuardedFixtureResult } from "./guarded-browser-fixture.js";
+import { sendGuardedFixtureOnce } from "./guarded-fixture-transport.js";
 
 export function nativeFixturePolicy(destination: string): string {
   return `default-src 'none'; base-uri 'none'; form-action ${destination}`;
@@ -29,6 +30,17 @@ export async function submitNativeGuardedFixture(
   };
   const bytes = Buffer.from(input.artifact.base64, "base64");
   if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== input.artifact.sha256) return { status: "blocked" };
+  const multipart = stage ? new FormData() : undefined;
+  if (multipart) {
+    for (const [name, value] of Object.entries(input.fields)) multipart.append(name, value);
+    multipart.append("artifact", new Blob([bytes]), "fixture-artifact.bin");
+    multipart.append("attemptId", input.attemptId);
+    multipart.append("packetSha256", input.packetSha256);
+    multipart.append("postingId", input.postingId);
+  }
+  const serialized = multipart ? new Response(multipart) : undefined;
+  const hostBody = serialized ? Buffer.from(await serialized.arrayBuffer()) : undefined;
+  const hostSignal = new AbortController();
   const directory = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-native-fixture-"));
   const file = path.join(directory, "fixture-artifact.bin");
   let enabled = false, bypassed = false, touched = false, cleared = false, permitSubmission = false, blocked = false;
@@ -39,8 +51,10 @@ export async function submitNativeGuardedFixture(
   const timer = setTimeout(() => {
     blocked = true;
     permitSubmission = false;
+    hostSignal.abort();
     finish({ status: sent ? "uncertain" : "blocked" });
   }, NATIVE_PREPARATION_WINDOW_MS);
+  let captured = false;
   const dispose = connection.onEvent(event => {
     if (event.method !== "Fetch.requestPaused" || event.sessionId !== sessionId) return;
     const eventParams = event.params as {
@@ -53,8 +67,18 @@ export async function submitNativeGuardedFixture(
       try {
         const exact = eventParams.frameId === frameId && eventParams.resourceType === "Document" &&
           request.url === input.destination && request.method === "POST";
-        if (exact && dispatchAuthorized && permitSubmission && !sent && !blocked && responseStatusCode === undefined) {
+        if (exact && dispatchAuthorized && permitSubmission && !captured && !blocked && responseStatusCode === undefined) {
           check();
+          captured = true;
+          if (hostBody && serialized) {
+            // Satisfy the renderer locally. Chromium never gets this POST.
+            await command("Fetch.fulfillRequest", { requestId, responseCode: 204 });
+            check();
+            if (blocked) return;
+            sent = requestId;
+            finish(await sendGuardedFixtureOnce(input, hostBody, serialized.headers.get("content-type")!, hostSignal.signal));
+            return;
+          }
           sent = requestId;
           await command("Fetch.continueRequest", { requestId, interceptResponse: true });
           return;
@@ -79,11 +103,13 @@ export async function submitNativeGuardedFixture(
           finish(result);
         } else {
           blocked = true;
+          hostSignal.abort();
           await command("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
           if (permitSubmission) finish({ status: sent ? "uncertain" : "blocked" });
         }
       } catch {
         blocked = true;
+        hostSignal.abort();
         await command("Fetch.failRequest", { requestId: eventParams.requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
         finish({ status: sent ? "uncertain" : "blocked" });
       }
@@ -92,6 +118,7 @@ export async function submitNativeGuardedFixture(
   const expected = JSON.stringify({
     bindingId: input.binding.id, postingId: input.postingId, postingUrl: input.postingUrl, destination: input.destination,
     fields: input.fields, attemptId: input.attemptId, packetSha256: input.packetSha256, sha256: input.artifact.sha256,
+    approvedSelects: Boolean(stage),
   });
   const program = (body: string) => `(async () => {
     const expected = JSON.parse(${JSON.stringify(expected)});
@@ -102,6 +129,8 @@ export async function submitNativeGuardedFixture(
     const controls = form ? [...form.elements].filter(element => element.name) : [];
     const artifact = controls.find(element => element.name === "artifact");
     const fields = entries.map(([name]) => controls.filter(element => element.name === name));
+    const options = (control, index) => [...control.options].filter(option =>
+      option.value === entries[index][1] && !option.matches(":disabled"));
     const validate = () => bound?.id === expected.bindingId && location.href === expected.postingUrl && !window.frames.length &&
       document.forms.length === 1 && document.forms[0] === form &&
       form.dataset.ponderosaFixture === expected.postingId && form.method === "post" &&
@@ -114,10 +143,12 @@ export async function submitNativeGuardedFixture(
       [...form.elements].filter(element => element.name).length === controls.length &&
       controls.length === entries.length + 1 && artifact instanceof HTMLInputElement && artifact.type === "file" &&
       !artifact.matches(":disabled") && !artifact.multiple && artifact.form === form &&
-      fields.every(matches => matches.length === 1 && matches[0] !== artifact && matches[0].form === form &&
+      fields.every((matches, index) => matches.length === 1 && matches[0] !== artifact && matches[0].form === form &&
         !matches[0].matches(":disabled") && !matches[0].readOnly &&
         (matches[0] instanceof HTMLTextAreaElement ||
-          (matches[0] instanceof HTMLInputElement && matches[0].type === "text")));
+          (matches[0] instanceof HTMLInputElement && matches[0].type === "text") ||
+          (expected.approvedSelects && matches[0] instanceof HTMLSelectElement &&
+            !matches[0].multiple && options(matches[0], index).length === 1)));
     if (!validate()) return false;
     ${body}
   })()`;
@@ -154,12 +185,22 @@ export async function submitNativeGuardedFixture(
     if (!artifact.objectId || blocked) return { status: "blocked" };
     touched = true;
     for (const [index, value] of Object.values(input.fields).entries()) {
-      if ((await evaluate(program(`
+      const operation = (await evaluate(program(`
         const control = fields[${index}][0];
         control.focus();
+        if (control instanceof HTMLSelectElement) {
+          if (!validate() || document.activeElement !== control) return false;
+          const [option] = options(control, ${index});
+          control.selectedIndex = option.index;
+          control.dispatchEvent(new Event("input", { bubbles: true }));
+          control.dispatchEvent(new Event("change", { bubbles: true }));
+          return validate() && control.selectedOptions[0] === option ? "selected" : false;
+        }
         control.select();
         return validate() && document.activeElement === control;
-      `))).value !== true || blocked) return { status: "blocked" };
+      `))).value;
+      if (blocked || (operation !== true && operation !== "selected")) return { status: "blocked" };
+      if (operation === "selected") continue;
       check();
       if (value) await command("Input.insertText", { text: value });
       else {
@@ -172,7 +213,11 @@ export async function submitNativeGuardedFixture(
     await command("DOM.setFileInputFiles", { files: [file], objectId: artifact.objectId });
     if (blocked) return { status: "blocked" };
     const matchesPreparedForm = `validate() && artifact.files?.length === 1 &&
-      !form.matches(":invalid") && entries.every(([, value], index) => fields[index][0].value === value)`;
+      !form.matches(":invalid") && entries.every(([, value], index) => {
+        const control = fields[index][0];
+        return control.value === value && (!(control instanceof HTMLSelectElement) ||
+          control.selectedOptions[0] === options(control, index)[0]);
+      })`;
     const prepared = await evaluate(program(`
       const file = artifact.files?.[0];
       if (!file || !(${matchesPreparedForm})) return false;
@@ -217,6 +262,7 @@ export async function submitNativeGuardedFixture(
     return { status: sent ? "uncertain" : "blocked" };
   } finally {
     clearTimeout(timer);
+    hostSignal.abort();
     permitSubmission = false;
     // Leave the deny rule installed until the populated document is gone.
     if (!cleared) cleared = !touched || await retireDocument();

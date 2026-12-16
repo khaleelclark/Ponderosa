@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -33,7 +33,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   const value = `synthetic-${randomUUID()}`;
   const bytes = Buffer.from(`synthetic artifact ${randomUUID()}`);
   const artifactSha256 = sha(bytes);
-  const fields = { answer: value };
+  const fields = { answer: value, ...(scenario === 'preparation' && { location: 'Austin, TX' }) };
   const agentId = randomUUID(), runId = randomUUID(), conversationId = randomUUID();
   const owner = { version: 1, kind: 'chat', conversationId };
   const scope = { projectId: randomUUID(), agentId: `chat-browser:v1:${conversationId}`, runId: `chat:v1:${conversationId}`,
@@ -52,9 +52,17 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   const sinkUrl = `http://127.0.0.1:${sink.address().port}/deny`;
   let redirect = false;
   let cancelOnRead = false;
-  let drop = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles, brokerDriver;
+  let drop = false, dropBeforeCommit = false, wrongDestination = false, alteredBytes = false, admit = true, app, store, manager, broker, profiles, brokerDriver;
   const server = createServer(async (req, res) => {
     if (req.method === 'POST') rawPosts++;
+    const lookup = req.method === 'GET' && /^\/receipts\/([a-f0-9]{64})$/u.exec(req.url);
+    if (lookup) {
+      const found = actions.filter(action => action.attemptId === lookup[1]);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(found.map(
+        ({ receipt, packetSha256 }) => ({ receipt, packetSha256 }),
+      )));
+      return;
+    }
     const posting = /^\/postings\/([ab])(?:\/submit)?$/u.exec(req.url)?.[1];
     if (!posting) { if (req.method !== "GET") actions.push({ unauthorizedDestination: true }); res.writeHead(404).end(); return; }
     if (req.method === 'POST') {
@@ -67,8 +75,9 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
         const form = await new Response(raw, { headers: { 'content-type': type } }).formData();
         const uploaded = Buffer.from(await form.get('artifact').arrayBuffer());
         body = { attemptId: form.get('attemptId'), packetSha256: form.get('packetSha256'), postingId: form.get('postingId'),
-          fields: { answer: form.get('answer') }, artifact: { base64: uploaded.toString('base64') } };
-        if (body.fields.answer !== value || sha(uploaded) !== artifactSha256 || body.postingId !== posting ||
+          fields: { answer: form.get('answer'), ...(scenario === 'preparation' && { location: form.get('location') }) },
+          artifact: { base64: uploaded.toString('base64') } };
+        if (body.fields.answer !== value || body.fields.location !== fields.location || sha(uploaded) !== artifactSha256 || body.postingId !== posting ||
             !/^[a-f0-9]{64}$/u.test(body.attemptId) || !/^[a-f0-9]{64}$/u.test(body.packetSha256)) {
           res.writeHead(400).end(); return;
         }
@@ -76,6 +85,22 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
       } else body = JSON.parse(raw);
       if (!/^[a-f0-9]{64}$/u.test(body.attemptId) || !/^[a-f0-9]{64}$/u.test(body.packetSha256)) {
         res.writeHead(400).end(); return;
+      }
+      if (dropBeforeCommit) { res.destroy(); return; }
+      if (scenario === 'preparation') {
+        // Record every accepted POST in this scenario. A replay creates another application.
+        const record = { ...body, receipt: randomUUID() };
+        actions.push(record);
+        if (redirect) { res.writeHead(307, { location: sinkUrl }).end(); return; }
+        if (drop) { res.destroy(); return; }
+        res.writeHead(201, {
+          'x-ponderosa-fixture-observation': 'application-created-v1',
+          'x-ponderosa-fixture-posting': posting,
+          'x-ponderosa-fixture-attempt': body.attemptId,
+          'x-ponderosa-fixture-packet': body.packetSha256,
+          'x-ponderosa-fixture-receipt': record.receipt,
+        }).end();
+        return;
       }
       const application = path.join(root, `application-${body.attemptId}.json`);
       if (!existsSync(application)) {
@@ -102,6 +127,7 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
       ? `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="${nativeFixturePolicy(destination)}"></head>
         <form enctype="multipart/form-data" method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
         <input name="answer" required oninput="this.form.requestSubmit()">
+        ${scenario === 'preparation' ? '<select name="location" required><option value="">Select a location</option><option>Boston, MA</option><option>Austin, TX</option></select>' : ''}
         <input name="artifact" type="file" required onchange="this.form.requestSubmit()">
         <button type="submit">Send</button></form>`
       : `<form method="post" data-ponderosa-fixture="${posting}" action="${wrongDestination ? sinkUrl : destination}">
@@ -207,12 +233,17 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   let binding = await bind();
   assert.match(binding.id, /^[a-f0-9-]{36}$/u);
   if (scenario === 'preparation') {
+    assert.deepEqual(await request({ kind: 'capabilities',sessionId:undefined,controlEpoch:undefined,postingId:undefined }), {
+      preparation: 'guarded-loopback-preparation-v1', scope: 'disposable-loopback-static-multipart',
+      liveEmployerForms: false, attemptEvidence: 'guarded-fixture-attempt-v1',
+    });
     const draft = packet(binding);
     const prepare = { ...draft, kind: 'prepare' };
     assert.deepEqual(await request({ ...prepare, packetSha256: '0'.repeat(64) }), { status: 'blocked' });
     assert.deepEqual(await request({ ...prepare, runId: randomUUID() }), { status: 'blocked' });
     assert.deepEqual(await request(prepare), { status: 'prepared' });
     assert.equal(rawPosts, 0);
+    assert.deepEqual(await request({ ...draft, kind: 'read_attempt' }), { status: 'unfenced' });
     assert.equal(denied, 0);
     assert.match(await manager.inspect(scope), /Send/);
     await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', draft.attemptId)), { code: 'ENOENT' });
@@ -233,6 +264,8 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
     assert.equal(rawPosts, 1);
     assert.deepEqual(actions[0].fields, fields);
     assert.equal(sha(Buffer.from(actions[0].artifact.base64, 'base64')), artifactSha256);
+    const observed = results.find(result => result.status === 'observed');
+    assert.deepEqual(await request({ ...draft, kind: 'read_attempt' }), { status: 'fenced', observation: observed });
     assert.deepEqual(await request(draft), { status: 'uncertain' });
     assert.equal(rawPosts, 1);
 
@@ -255,7 +288,56 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
     assert.equal(rawPosts, 1);
     assert.equal((await request(recovered)).status, 'observed');
     assert.equal(rawPosts, 2);
-    t.diagnostic('Same prepared document dispatched once; revoked preparation dispatched zero; reopened form reused the attempt and dispatched once.');
+
+    const replace = async () => {
+      await manager.close(scope);
+      session = await manager.open(scope, postingUrl);
+      controlEpoch = session.controlEpoch;
+    };
+    await replace();
+    const closedBeforeDispatch = packet(await bind());
+    assert.deepEqual(await request({ ...closedBeforeDispatch, kind: 'prepare' }), { status: 'prepared' });
+    await manager.close(scope);
+    assert.deepEqual(await request(closedBeforeDispatch), { status: 'blocked' });
+    await assert.rejects(readFile(path.join(dataDir, 'guarded-browser-attempts', closedBeforeDispatch.attemptId)), { code: 'ENOENT' });
+    assert.equal(rawPosts, 2);
+
+    for (const failure of ['after_commit', 'before_commit', 'redirect']) {
+      await replace();
+      const before = rawPosts, acceptedBefore = actions.length;
+      const attempt = packet(await bind());
+      assert.deepEqual(await request({ ...attempt, kind: 'prepare' }), { status: 'prepared' });
+      assert.equal(rawPosts, before);
+      drop = failure === 'after_commit';
+      dropBeforeCommit = failure === 'before_commit';
+      redirect = failure === 'redirect';
+      assert.deepEqual(await request(attempt), { status: 'uncertain' });
+      assert.equal(rawPosts, before + 1);
+      const receipts = await fetch(`${origin}/receipts/${attempt.attemptId}`).then(response => response.json());
+      assert.equal(receipts.length, failure === 'before_commit' ? 0 : 1);
+      assert.equal(actions.length, acceptedBefore + receipts.length);
+      if (receipts.length) assert.equal(receipts[0].packetSha256, attempt.packetSha256);
+      drop = dropBeforeCommit = redirect = false;
+      assert.deepEqual(await request(attempt), { status: 'uncertain' });
+      await app.close();
+      store.close();
+      await startApp();
+      assert.deepEqual(await request({ ...attempt, kind: 'read_attempt' }), { status: 'fenced' });
+      assert.deepEqual(await request({ ...attempt, kind: 'read_attempt', runId: randomUUID() }), { status: 'blocked' });
+      assert.deepEqual(await request(attempt), { status: 'uncertain' });
+      await replace();
+      const retry = packet(await bind(), { attemptId: attempt.attemptId });
+      assert.deepEqual(await request({ ...retry, kind: 'prepare' }), { status: 'blocked' });
+      assert.deepEqual(await request(retry), { status: 'blocked' });
+      assert.equal(rawPosts, before + 1);
+      assert.equal(denied, 0);
+    }
+    const fences = await readdir(path.join(dataDir, 'guarded-browser-attempts'));
+    const finalActions = fences.filter(name => /^[a-f0-9]{64}$/u.test(name)).length;
+    assert.equal(finalActions, 5);
+    assert.equal(rawPosts, 5);
+    assert.equal(actions.length, 4);
+    t.diagnostic(JSON.stringify({ finalActions, rawPosts, accepted: actions.length, redirectRequests: denied, deduplication: false }));
     return;
   }
   assert.deepEqual(await request({ ...packet(binding), packetSha256: '0'.repeat(64) }), { status: 'blocked' });

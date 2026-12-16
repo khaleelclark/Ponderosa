@@ -39,6 +39,22 @@ export type GuardedFixtureResult =
   | { status: "blocked" | "uncertain" | "prepared" }
   | { status: "observed"; evidenceId: string; fixtureReceiptId: string; attemptId: string; packetSha256: string; postingId: string };
 
+function readFixtureObservation(filename: string, attemptId: string, packetSha256: string, postingId: string): GuardedFixtureResult | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) ||
+        stat.nlink !== 1 || stat.size > 1024) return undefined;
+    const data = JSON.parse(readFileSync(fd, "utf8"));
+    if (data?.status !== "observed" || typeof data.evidenceId !== "string" || !uuid.test(data.evidenceId) ||
+        typeof data.fixtureReceiptId !== "string" || !uuid.test(data.fixtureReceiptId) ||
+        data.attemptId !== attemptId || data.packetSha256 !== packetSha256 || data.postingId !== postingId) return undefined;
+    return { status: "observed", evidenceId: data.evidenceId, fixtureReceiptId: data.fixtureReceiptId, attemptId, packetSha256, postingId };
+  } catch { return undefined; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export function readGuardedFixtureAttempt(dataDir: string, attemptId: string, directoryName = "guarded-browser-attempts"): string | undefined {
   if (!hex.test(attemptId)) return undefined;
   const attempts = path.join(dataDir, directoryName);
@@ -108,22 +124,33 @@ export function registerGuardedFixtureRoute(
     },
   }, async (request, reply) => {
     const body = request.body as Record<string, unknown> | null;
-    if (!body || (body.kind !== "bind" && body.kind !== "prepare" && body.kind !== "submit") ||
-        ![body.agentId, body.runId, body.conversationId, body.postingId].every(value => typeof value === "string" && id.test(value)) ||
-        typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
-        !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
+    if (!body || !["capabilities", "bind", "prepare", "submit", "read_attempt"].includes(body.kind as string) ||
+        ![body.agentId, body.runId, body.conversationId].every(value => typeof value === "string" && id.test(value))) {
       return reply.code(400).send({ status: "blocked" });
     }
-    const owner = { sessionId: body.sessionId, controlEpoch: body.controlEpoch as number };
-    const postingId = body.postingId as string;
-    const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
-      ...(process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native" ? { transport: "native" } : {}) };
+    let claimedHere = false;
     try {
       const scope = resolveScope(body.agentId as string, body.runId as string, body.conversationId as string);
       if (!scope || scope.conversationId !== body.conversationId ||
           scope.actorAgentId !== body.agentId || scope.actorRunId !== body.runId) {
         return reply.code(409).send({ status: "blocked" });
       }
+      const native = process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native";
+      if (body.kind === "capabilities") return {
+        preparation: native ? "guarded-loopback-preparation-v1" : "unsupported",
+        scope: "disposable-loopback-static-multipart",
+        liveEmployerForms: false,
+        attemptEvidence: "guarded-fixture-attempt-v1",
+      };
+      if (typeof body.postingId !== "string" || !id.test(body.postingId) ||
+          typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
+          !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
+        return reply.code(400).send({ status: "blocked" });
+      }
+      const owner = { sessionId: body.sessionId, controlEpoch: body.controlEpoch as number };
+      const { postingId } = body;
+      const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
+        ...(native ? { transport: "native" } : {}) };
       if (body.kind === "bind") return await manager.bindGuardedFixture(scope, owner, target) ?? reply.code(409).send({ status: "blocked" });
       const prepareOnly = body.kind === "prepare";
       if (prepareOnly && target.transport !== "native") return reply.code(409).send({ status: "blocked" });
@@ -153,8 +180,15 @@ export function registerGuardedFixtureRoute(
       }
       const { attemptId, packetSha256 } = body;
       const prior = readGuardedFixtureAttempt(dataDir, attemptId);
+      if (body.kind === "read_attempt") {
+        if (prior === undefined) return { status: "unfenced" };
+        if (hex.test(prior) && prior !== packetSha256) return reply.code(409).send({ status: "blocked" });
+        const observation = prior === packetSha256
+          ? readFixtureObservation(path.join(attempts, `${attemptId}.observed.json`), attemptId, packetSha256, postingId)
+          : undefined;
+        return { status: "fenced", ...(observation && { observation }) };
+      }
       if (prior !== undefined) return { status: !hex.test(prior) || prior === packetSha256 ? "uncertain" : "blocked" };
-      let claimedHere = false;
       const result = await manager.submitGuardedFixture(scope, owner, {
         ...target, binding: { id: binding.id, pageId: binding.pageId }, attemptId,
         packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
@@ -167,6 +201,7 @@ export function registerGuardedFixtureRoute(
       }
       return result;
     } catch {
+      if (claimedHere) return { status: "uncertain" };
       return reply.code(409).send({ status: "blocked" });
     }
   });

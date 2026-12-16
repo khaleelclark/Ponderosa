@@ -7,7 +7,7 @@ import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingData} from "@ponderosa/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { request as fixtureHttpRequest } from "node:http";
+import { sendGuardedFixtureOnce } from "./guarded-fixture-transport.js";
 import { existsSync, promises as fs } from "@ponderosa/native-host/fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -1620,36 +1620,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     // one fresh host HTTP connection after document and form verification.
     const body = JSON.stringify({ attemptId: input.attemptId, packetSha256: input.packetSha256,
       postingId: input.postingId, fields: input.fields, artifact: input.artifact });
-    return new Promise(resolve => {
-      const request = fixtureHttpRequest(input.destination, {
-        method: "POST", agent: false, signal: AbortSignal.timeout(8000),
-        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
-      }, response => {
-        const headers = response.headers;
-        const receipt = headers["x-ponderosa-fixture-receipt"];
-        response.once("error", () => resolve({ status: "uncertain" }));
-        response.once("aborted", () => resolve({ status: "uncertain" }));
-        let bytes = 0;
-        response.on("data", (chunk: Buffer) => {
-          if ((bytes += chunk.length) > 4096) response.destroy();
-        });
-        response.once("end", () => {
-          if (!response.complete || response.statusCode !== 201 ||
-              headers["x-ponderosa-fixture-observation"] !== "application-created-v1" ||
-              headers["x-ponderosa-fixture-posting"] !== input.postingId ||
-              headers["x-ponderosa-fixture-attempt"] !== input.attemptId ||
-              headers["x-ponderosa-fixture-packet"] !== input.packetSha256 ||
-              typeof receipt !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(receipt)) {
-            resolve({ status: "uncertain" });
-          } else {
-            resolve({ status: "observed", evidenceId: randomUUID(), fixtureReceiptId: receipt,
-              attemptId: input.attemptId, packetSha256: input.packetSha256, postingId: input.postingId });
-          }
-        });
-      });
-      request.once("error", () => resolve({ status: "uncertain" }));
-      request.end(body);
-    });
+    return sendGuardedFixtureOnce(input, Buffer.from(body), "application/json");
   }
 
   async pages(): Promise<BrowserPagesInfo> {
