@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
-import { formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest,
+import { enrollmentHtml, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest,
   type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormJsonEvidence, type RuntimeFormMapping } from "./runtime-form-contract.js";
 
 type PausedFormRequest = {
@@ -143,6 +143,10 @@ export class RuntimeFormBrowser {
       }
       const response = await runtimeFormRequest(url.href, body, this.stop.signal);
       if (response.status < 200 || response.status >= 300) return await deny("resource_failed_or_redirected");
+      if (network.enrollment && (response.status !== 200 || !enrollmentHtml.test(response.contentType ?? "") ||
+          createHash("sha256").update(response.body).digest("hex") !== network.enrollment.documentSha256)) {
+        return await deny("enrolled_document_changed");
+      }
       if (observedSuggestion) this.recordSuggestion(response);
       if (body && upload) {
         if (!response.contentType?.startsWith("application/json")) return await deny("unsupported_upload_receipt");
@@ -151,7 +155,11 @@ export class RuntimeFormBrowser {
         this.uploadReceipt = receipt;
       }
       await this.command("Fetch.fulfillRequest", { requestId, responseCode: response.status,
-        responseHeaders: response.contentType ? [{ name: "Content-Type", value: response.contentType }] : [],
+        responseHeaders: network.enrollment ? [
+          { name: "Content-Type", value: "text/html; charset=utf-8" },
+          { name: "Content-Security-Policy", value: "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
+        ] :
+          response.contentType ? [{ name: "Content-Type", value: response.contentType }] : [],
         body: response.body.toString("base64") });
     } catch { await deny("approved_request_failed"); }
   }
@@ -278,7 +286,9 @@ export class RuntimeFormBrowser {
             ["submit", "button"].includes(button.type) && !form.matches(":invalid") && !form.querySelector(":invalid")
           : form instanceof HTMLFormElement && button.form === form && button.type === "submit" && !form.matches(":invalid") &&
             !form.noValidate && !form.target && form.method === "post" && form.enctype === "multipart/form-data" &&
-            form.action === network.destination &&
+            form.action === network.destination && (!network.enrollment ||
+              (document.forms.length === 1 && [...form.elements].filter(control =>
+                control.type === "submit" || control.type === "image").length === 1)) &&
             !["formaction", "formmethod", "formenctype", "formtarget", "formnovalidate"].some(name => button.hasAttribute(name))) &&
         (network.upload || (reviewed?.id === expected.stagedId && reviewed.input.isConnected)) &&
         (bind || (bound?.id === id && bound.form === form && bound.button === button));

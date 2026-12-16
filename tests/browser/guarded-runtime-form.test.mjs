@@ -216,9 +216,47 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     };
   `;
   const jsonOrigin = await listen(t, fixture(jsonHtml, jsonScript, jsonLog, true));
+  const assigned = new Map();
+  const enrolledRequests = [];
+  const staticForm = `<!doctype html><main><form class="join" method="post" enctype="multipart/form-data" action="./apply">
+    <label>Public alias <input name="surname" required></label><label>Work sample <input type="file" name="document" required></label>
+    <button id="send-portfolio">Send</button></form></main>`;
+  let enrolledDocument = staticForm;
+  let pageChangesAfterOpenCheck = false;
+  const enrolledOrigin = await listen(t, async (request, response) => {
+    enrolledRequests.push({ method: request.method, url: request.url });
+    if (request.method === 'GET' && request.url === '/entry') {
+      const doc = enrolledDocument;
+      if (pageChangesAfterOpenCheck) {
+        pageChangesAfterOpenCheck = false;
+        enrolledDocument = staticForm.replace('Public alias', 'Changed label');
+      }
+      return response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(doc);
+    }
+    if (request.method === 'POST' && request.url === '/apply') {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const form = await new Response(Buffer.concat(chunks), { headers: {
+        'content-type': request.headers['content-type'],
+      } }).formData();
+      assert.equal(form.get('surname'), 'Synthetic');
+      assert.deepEqual(Buffer.from(await form.get('document').arrayBuffer()), bytes);
+      return response.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ confirmation: 'example-accepted' }));
+    }
+    return response.writeHead(404).end();
+  });
   let renewedDecision, authorityReply;
   const approvalPeer = await listen(t, (req, res) => {
     const url = new URL(req.url, 'http://fixture.test');
+    if (req.method === 'GET' && url.pathname === '/internal/branches/form-enrollment' &&
+        req.headers.authorization === 'Bearer ' + token) {
+      const record = assigned.get(url.searchParams.get('listingId'));
+      if (!record || url.searchParams.size !== 7 ||
+          Object.entries(Object.fromEntries(url.searchParams)).some(([key, value]) => record[key] !== value)) {
+        return res.writeHead(404).end();
+      }
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(record));
+    }
     if (req.method !== 'GET' || url.pathname !== '/internal/branches/approval' ||
         req.headers.authorization !== 'Bearer ' + token || !authorityReply ||
         Object.entries(Object.fromEntries(url.searchParams)).some(([key, value]) => authorityReply[key] !== value)) {
@@ -226,10 +264,10 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     }
     return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(authorityReply));
   });
-  const env = { PONDEROSA_JOB_RADAR_BRANCH_ID: '',
+  const env = { PONDEROSA_JOB_RADAR_BRANCH_ID: '', PONDEROSA_GUARDED_FORM_ENROLLMENT: '',
     PONDEROSA_GUARDED_FIXTURE_APPROVAL_BRANCH_ID: branch.id, PONDEROSA_GUARDED_FIXTURE_APPROVAL_ORIGIN: approvalPeer,
     PONDEROSA_GUARDED_FIXTURE_APPROVAL_TOKEN: token,
-    PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin].join(','),
+    PONDEROSA_GUARDED_FORM_ORIGINS: [plainOrigin, dynamicOrigin, rawOrigin, jsonOrigin, enrolledOrigin].join(','),
     PONDEROSA_GUARDED_FIXTURE_SCOPE: [projectId, conversationId, agentId].join(':'),
     PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: sha(token) };
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -304,9 +342,18 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     const opened = await API('open', packet);
     assert.equal(opened.status, 'open', JSON.stringify({ opened, browser: manager.get(scope().agentId) }));
     const control = await manager.setControl(scope(), 'agent', opened.controlEpoch);
+    let document;
+    for (let i = 0; i < 30; i++) {
+      document = JSON.parse(await manager.inspect(scope()));
+      if (document.url === packet.network.entry && document.documentReadyState === 'complete') break;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    assert.equal(document.url, packet.network.entry);
+    assert.equal(document.documentReadyState, 'complete');
     return { sessionId: opened.sessionId, controlEpoch: control.controlEpoch, pageId: opened.pageId };
   };
-  const prepare = async (packet, asyncForm = false) => {
+  const prepare = async (packet, asyncForm = false,
+    multipart = { form: '#standard', submit: '#standard button', parts: { name: 'surname' }, filePart: 'document' }) => {
     const owner = await claim(packet);
     if (asyncForm) {
       await manager.act(scope(), { action: 'fill', selector: '#lookup', text: 'North' });
@@ -320,7 +367,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     const result = await API('attach', packet, { ...owner, selector: asyncForm ? '#external' : '[name=document]' });
     assert.equal(result.status, 'preparing', JSON.stringify(result));
     const mapping = asyncForm ? { form: '#details', submit: '#forward', parts: { office: 'office-text', officeCode: 'office-id', shift: 'shift' } }
-      : { form: '#standard', submit: '#standard button', parts: { name: 'surname' }, filePart: 'document' };
+      : multipart;
     if (asyncForm) {
       await manager.act(scope(), { action: 'fill', selector: '#lookup', text: 'North Ridge' });
       await manager.act(scope(), { action: 'click', selector: '#suggestion' });
@@ -709,6 +756,109 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   assert.equal(plainLog.length, rawBeforeReplacement + 1);
   t.diagnostic('Fresh approval replaced the exact pre-dispatch session with zero POSTs, then released the revised answer once.');
   t.diagnostic('In-flight release, stale ownership, and changed identity preserved the held browser. A dropped response blocked replacement and replay after restart.');
+  process.env.PONDEROSA_GUARDED_FORM_ENROLLMENT = '1';
+  runId = randomUUID();
+  const entryUrl = enrolledOrigin + '/entry';
+  const acceptance = { destination: enrolledOrigin + '/apply', status: 201, receiptProperty: 'confirmation' };
+  const assign = (receipt) => {
+    const input = { runId, applicationId: randomUUID(), listingId: randomUUID(), entryUrl };
+    assigned.set(input.listingId, { ...input, projectId, chatId: conversationId, agentId,
+      ...(receipt && { acceptance: receipt }) });
+    return input;
+  };
+  const inspectEnrollment = input => API('inspect', undefined, input);
+  const requestsBeforeInspect = enrolledRequests.length;
+  const firstListing = assign(acceptance);
+  assert.equal((await API('capabilities')).enrollment, 'scoped-native-multipart-v1');
+  assert.equal((await inspectEnrollment({ ...firstListing, entryUrl: sink + '/untrusted' })).reason, 'untrusted_enrollment_origin');
+  assert.equal((await inspectEnrollment({ ...firstListing, applicationId: randomUUID() })).reason, 'listing_or_entry_unverified');
+  assert.equal((await inspectEnrollment({ ...firstListing, runId: randomUUID() })).reason, 'scoped_enrollment_required');
+  assert.equal(enrolledRequests.length, requestsBeforeInspect);
+
+  for (const doc of [staticForm.replace(' action="./apply"', ''),
+    staticForm.replace('</button>', '</button><button formaction="./other">Other</button>'),
+    staticForm.replace('./apply', sink + '/outside'),
+    staticForm + '<script>fetch("/apply", { method: "POST" })</script>']) {
+    enrolledDocument = doc;
+    assert.equal((await inspectEnrollment(firstListing)).reason, 'native_multipart_form_unverified');
+  }
+  enrolledDocument = staticForm;
+  assert.equal(await API('open', makePacket(plainOrigin, false)).then(r => r.reason), 'unsupported_packet_or_network_manifest');
+
+  async function review(input) {
+    const proposed = await inspectEnrollment(input);
+    assert.equal(proposed.status, 'proposed_for_review', JSON.stringify(proposed));
+    assert.equal(proposed.method, 'POST');
+    assert.equal(proposed.encoding, 'multipart/form-data');
+    assert.equal(proposed.network.destination, enrolledOrigin + '/apply');
+    assert.deepEqual(proposed.network.resources, []);
+    assert.equal(proposed.network.enrollment.documentSha256, sha(staticForm));
+    renewedDecision = workspace.createDecision({ projectId, agentId, conversationId, runId,
+      mode: 'approval', question: 'Approve the observed action and reviewed answers?', options: [{ id: 'approve', label: 'Approve' }],
+      allowOther: true, blocking: true, idempotencyKey: input.listingId });
+    const packet = { ...makePacket(enrolledOrigin, false), applicationId: input.applicationId,
+      decisionId: renewedDecision.id, network: proposed.network };
+    runId = randomUUID();
+    assert.equal((await inspectEnrollment(input)).reason, 'scoped_enrollment_required');
+    assert.equal((await API('open', packet)).reason, 'native_approval_or_run_changed');
+    const approval = { app: 'Job Radar', state: 'resolved', optionId: 'approve',
+      revision: packet.revision, reviewHash: packet.reviewHash, artifacts: [{ name: 'reviewed.txt', sha256: sha(bytes) }],
+      receipt: { id: packet.receiptId, approvedAt: new Date().toISOString() } };
+    workspace.reconcileAppApproval(renewedDecision.id, approval, approval.receipt.approvedAt);
+    authorityReply = { ...approval, branchId: branch.id, projectId, chatId: conversationId, agentId, decisionId: renewedDecision.id,
+      receipt: { ...approval.receipt, optionId: 'approve' }, runtimeFormApplicationId: packet.applicationId,
+      runtimeFormPacketSha256: sha(JSON.stringify(parseRuntimeFormPacket(packet))) };
+    assert.equal((await API('open', packet)).reason, 'reviewed_form_enrollment_changed');
+    assigned.get(input.listingId).runId = runId;
+    return packet;
+  }
+
+  const enrolled = await review(firstListing);
+  enrolledDocument = staticForm.replace('./apply', './changed');
+  assert.equal((await API('open', enrolled)).reason, 'reviewed_form_enrollment_changed');
+  enrolledDocument = staticForm;
+  pageChangesAfterOpenCheck = true;
+  const changed = await API('open', enrolled);
+  if (changed.status === 'open') {
+    await manager.setControl(scope(), 'agent', changed.controlEpoch).catch(() => undefined);
+    const current = manager.get(scope().agentId);
+    const state = await API('state', enrolled, { sessionId: current.id, controlEpoch: current.controlEpoch });
+    assert.ok(state.blockedActions.includes('enrolled_document_changed'), JSON.stringify(state));
+    assert.equal((await API('close', enrolled, { sessionId: current.id, controlEpoch: current.controlEpoch })).status, 'closed');
+  } else {
+    assert.equal(manager.get(scope().agentId).status, 'failed');
+  }
+  enrolledDocument = staticForm;
+  const enrolledMapping = { form: 'form.join', submit: '#send-portfolio', parts: { name: 'surname' }, filePart: 'document' };
+  const enrolledOwner = await prepare(enrolled, false, enrolledMapping);
+  assigned.get(firstListing.listingId).acceptance = { ...acceptance, receiptProperty: 'unverifiedReceipt' };
+  assert.equal((await API('release', enrolled, enrolledOwner)).reason, 'reviewed_form_enrollment_changed');
+  assert.equal((await API('read_attempt', enrolled)).status, 'not_released');
+  assert.equal(enrolledRequests.filter(row => row.method === 'POST').length, 0);
+  assigned.get(firstListing.listingId).acceptance = acceptance;
+  const enrolledResult = await API('release', enrolled, enrolledOwner);
+  assert.equal(enrolledResult.status, 'acceptance_observed');
+  assert.equal(enrolledResult.receipt, 'example-accepted');
+  assert.equal((await API('release', enrolled, enrolledOwner)).status, 'acceptance_observed');
+  assert.equal((await API('close', enrolled, enrolledOwner)).status, 'closed');
+
+  const unverified = await review(assign());
+  assert.equal(unverified.network.acceptance, undefined);
+  const unverifiedOwner = await prepare(unverified, false, enrolledMapping);
+  assert.equal((await API('release', unverified, unverifiedOwner)).status, 'released_or_unknown');
+  assert.equal((await API('read_attempt', unverified)).status, 'released_or_unknown');
+  assert.equal((await API('release', unverified, unverifiedOwner)).status, 'released_or_unknown');
+  assert.equal((await API('close', unverified, unverifiedOwner)).status, 'closed');
+  await app.close();
+  runId = randomUUID();
+  address = await open();
+  assert.deepEqual(await API('read_attempt', enrolled), enrolledResult);
+  assert.equal((await API('release', unverified, unverifiedOwner)).status, 'released_or_unknown');
+  assert.deepEqual(enrolledRequests.filter(row => row.method === 'POST'), [
+    { method: 'POST', url: '/apply' }, { method: 'POST', url: '/apply' },
+  ]);
+  t.diagnostic('Ordinary inspection derived the action on a newly allocated origin. Native review and guarded release sent one POST and observed one authority-backed acceptance.');
+  t.diagnostic('Untrusted origin, wrong assignment, competing or unknown action, changed document and changed receipt caused zero POSTs. A second approved release without receipt authority sent once and stayed uncertain.');
   assert.equal(stray, 0);
   t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
   t.diagnostic('Radio label bound to its opaque value. Hidden-input and metadata references were bound to their exact document.');

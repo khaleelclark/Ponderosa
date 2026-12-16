@@ -1,12 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { writeJsonAtomic, lstatSync, readFileSync } from "@ponderosa/native-host/fs";
 import { chatBrowserOwnerId, type BrowserSessionDto } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import { guardedAttemptConsumer, guardedFixtureScope, readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "./browser-session-manager.js";
 import { formHash, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormAvailable,
-  runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, type RuntimeFormPacket } from "./runtime-form-contract.js";
+  runtimeFormEnrollment, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, type RuntimeFormPacket } from "./runtime-form-contract.js";
+
+import { enrollmentAuthorityMatches, inspectRuntimeForm } from "./runtime-form-enrollment.js";
 
 const directory = "guarded-form-attempts";
 const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -53,7 +56,28 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",
       release: "one-shot-multipart", releaseEncodings: ["multipart", "json"],
       jsonValueSources: ["radio-label", "document-reference"], uploadEncodings: ["multipart", "raw"],
-      approvedPacketReplacement: "exact-pre-dispatch", liveEmployerForms: false };
+      approvedPacketReplacement: "exact-pre-dispatch",
+      ...(runtimeFormEnrollment() && { enrollment: "scoped-native-multipart-v1" }), liveEmployerForms: false };
+    const runId = body.runId;
+    const scopedRun = (discovery = false) => {
+      const scope = typeof runId === "string" && formId.test(runId) && resolveScope(agentId, runId, chatId, discovery);
+      return scope && scope.projectId === projectId && scope.actorAgentId === agentId && scope.actorRunId === runId &&
+        scope.conversationId === chatId ? scope : undefined;
+    };
+    if (body.kind === "inspect") {
+      const { applicationId, listingId, entryUrl } = body;
+      if (!runtimeFormEnrollment() || typeof runId !== "string" || !scopedRun(true) ||
+          typeof applicationId !== "string" || !formId.test(applicationId) ||
+          typeof listingId !== "string" || !formId.test(listingId) || typeof entryUrl !== "string") {
+        return hold("scoped_enrollment_required");
+      }
+      try {
+        return await inspectRuntimeForm({ projectId, chatId, agentId, runId, applicationId, listingId, entryUrl },
+          () => Boolean(scopedRun(true)));
+      } catch {
+        return hold("native_multipart_form_unverified");
+      }
+    }
     const packet = parseRuntimeFormPacket(body.packet);
     if (!packet || JSON.stringify(packet).length > 28 * 1024) return hold("unsupported_packet_or_network_manifest");
     const packetHash = sha(packet);
@@ -80,7 +104,6 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     if (body.kind === "read_attempt") {
       try { return evidence(); } catch { return { status: "released_or_unknown", attemptId }; }
     }
-    const runId = body.runId;
     if (typeof runId !== "string" || !formId.test(runId)) return hold("active_run_required");
     const opening = body.kind === "open";
     const replace = opening ? formObject(body.replace) : undefined;
@@ -91,14 +114,14 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     const replacement = replace && { sessionId: replace.sessionId as string, controlEpoch: Number(replace.controlEpoch) };
     if (opening && openingBrowser) return { status: "pending", attemptId };
     if (opening) openingBrowser = true;
-    const resolve = (discovery = false) => resolveScope(agentId, runId, chatId, discovery);
+    const enrollment = packet.network.enrollment && { projectId, chatId, agentId, runId,
+      applicationId: packet.applicationId, listingId: packet.network.enrollment.listingId, entryUrl: packet.network.entry };
     let ownsRelease = false;
     let claimStarted = false;
     try {
       if (body.kind === "release" && prior() !== undefined) return evidence();
-      const scope = resolve(opening || body.kind === "close");
-      if (!scope || scope.projectId !== projectId || scope.actorAgentId !== agentId || scope.actorRunId !== runId ||
-          scope.conversationId !== chatId) return hold("active_browser_grant_required");
+      const scope = scopedRun(opening || body.kind === "close");
+      if (!scope) return hold("active_browser_grant_required");
       if (body.kind === "close") {
         if (typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
             !Number.isSafeInteger(body.controlEpoch)) return hold("exact_browser_epoch_required");
@@ -112,9 +135,15 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
       }
       if (prior() !== undefined || (replacement && pending.has(attemptId))) return evidence();
       const approved = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
-      const recheck = () => Boolean(approved?.() && resolve(opening));
+      const recheck = () => Boolean(approved?.() && scopedRun(opening));
       if (!recheck()) return hold("native_approval_or_run_changed");
       if (opening) {
+        if (enrollment) {
+          const observation = await inspectRuntimeForm(enrollment, recheck);
+          if (observation.status !== "proposed_for_review" || !isDeepStrictEqual(observation.network, packet.network)) {
+            return hold("reviewed_form_enrollment_changed");
+          }
+        }
         const canOpen = replacement
           ? () => recheck() && !pending.has(attemptId) && prior() === undefined
           : recheck;
@@ -159,13 +188,16 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
             ? runtimeFormJson(packet, uploadReceipt!, jsonEvidence)
             : await runtimeFormMultipart(fields, mapping.filePart ? { ...artifact, bytes, part: mapping.filePart } : undefined);
           const fresh = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
+          if (enrollment && !await enrollmentAuthorityMatches(enrollment, packet.network)) {
+            return hold("reviewed_form_enrollment_changed");
+          }
           check();
           if (!fresh?.() || !recheck()) return hold("native_approval_or_run_changed");
           claimStarted = true;
           if (!consume(attemptId, packetHash)) return evidence();
           const result = await runtimeFormRequest(packet.network.destination, form, undefined, { attemptId, reviewHash: packet.reviewHash });
           const acceptance = packet.network.acceptance;
-          if (acceptance && result.status === acceptance.status && result.contentType?.startsWith("application/json")) {
+          if (acceptance && result.status === acceptance.status && /^application\/json(?:\s*;|$)/iu.test(result.contentType ?? "")) {
             const receipt = formObject(JSON.parse(result.body.toString("utf8")))?.[acceptance.receiptProperty];
             if (typeof receipt === "string" && formId.test(receipt)) {
               const observed = { status: "acceptance_observed", attemptId, packetHash, receipt, httpStatus: result.status };

@@ -21,6 +21,7 @@ export interface RuntimeFormNetwork {
   entry: string;
   destination: string;
   resources: string[];
+  enrollment?: { listingId: string; documentSha256: string };
   documents?: string[];
   suggestion?: { url: string; parameter: string; answer: string;
     choice?: { items?: string[]; label: string; value: string } };
@@ -67,13 +68,22 @@ export const formObject = (value: unknown): Record<string, unknown> | undefined 
 const matches = (value: unknown, pattern: RegExp): value is string => typeof value === "string" && pattern.test(value);
 const bounded = (value: unknown, max: number): value is string => typeof value === "string" && value.length <= max;
 
-function loopbackUrl(value: unknown): URL | undefined {
+export function loopbackUrl(value: unknown): URL | undefined {
   if (!bounded(value, 2048)) return;
   try {
     const url = new URL(value);
     if (url.href === value && url.protocol === "http:" && url.hostname === "127.0.0.1" &&
         url.port && !url.hash && !url.username && !url.password) return url;
   } catch { /* unsupported URL */ }
+}
+
+export const enrollmentHtml = /^text\/html(?:\s*;\s*charset\s*=\s*(?:"utf-8"|utf-8))?$/iu;
+
+export const runtimeFormEnrollment = () => process.env.PONDEROSA_GUARDED_FORM_ENROLLMENT === "1";
+
+export function allowedRuntimeFormEntry(value: unknown): URL | undefined {
+  const entry = loopbackUrl(value);
+  if (entry && process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").includes(entry.origin)) return entry;
 }
 
 export function runtimeFormAvailable(): boolean {
@@ -131,9 +141,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
   const entries = Object.entries(answers);
   if (!entries.length || entries.length > 40 ||
       entries.some(([k, v]) => !matches(k, part) || !bounded(v, 2000))) return;
-  const entry = loopbackUrl(network.entry), destination = loopbackUrl(network.destination);
-  if (!entry || !destination || destination.origin !== entry.origin || destination.href === entry.href ||
-      !process.env.PONDEROSA_GUARDED_FORM_ORIGINS?.split(",").includes(entry.origin)) return;
+  const entry = allowedRuntimeFormEntry(network.entry), destination = loopbackUrl(network.destination);
+  if (!entry || !destination || destination.origin !== entry.origin || destination.href === entry.href) return;
   if (!Array.isArray(network.resources) || network.resources.length > 40) return;
   if (network.documents !== undefined && (!Array.isArray(network.documents) || network.documents.length > 8)) return;
   const resources = network.resources.map(loopbackUrl);
@@ -156,6 +165,11 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
       (upload.encoding === "raw" ? upload.part !== undefined : upload.encoding !== undefined || !matches(upload.part, part)))) return;
   if (network.acceptance !== undefined && (!acceptance || !Number.isInteger(acceptance.status) ||
       Number(acceptance.status) < 200 || Number(acceptance.status) > 299 || !matches(acceptance.receiptProperty, part))) return;
+  const enrollment = formObject(network.enrollment);
+  if (runtimeFormEnrollment() ? !enrollment : network.enrollment !== undefined) return;
+  if (enrollment && (!matches(enrollment.listingId, formId) || !matches(enrollment.documentSha256, formHash) ||
+      entry.pathname === destination.pathname || network.resources.length || network.documents !== undefined ||
+      network.upload !== undefined || network.suggestion !== undefined || network.jsonRelease !== undefined)) return;
   const choice = formObject(suggestion?.choice);
   if (suggestion?.choice !== undefined && (!choice || !matches(choice.label, part) || !matches(choice.value, part) ||
       choice.label === choice.value || (choice.items !== undefined && !validJsonPath(choice.items)))) return;
@@ -169,6 +183,7 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
     reviewHash: packet.reviewHash, receiptId: packet.receiptId,
     network: {
       entry: entry.href, destination: destination.href, resources: resources.map(url => url!.href),
+      ...(enrollment && { enrollment: { listingId: enrollment.listingId as string, documentSha256: enrollment.documentSha256 as string } }),
       ...(documents && { documents: documents.map(url => url!.href) }),
       ...(suggestion && { suggestion: {
         url: suggestion.url as string, parameter: suggestion.parameter as string, answer: suggestion.answer as string,
