@@ -1306,4 +1306,37 @@ test('Claude Assistant interpretation uses an isolated tool-free invocation and 
   await assert.rejects(adapter.interpretAssistantIntake({...input,prompt:'simulated tool attempt'}), /without tools/);
   assert.equal(handles.length,2);
   assert(handles.every(handle => !handle.isAlive()));
+
+  const {ProviderStartAuthority} = await import('../../apps/server/dist/provider-start-authority.js');
+  const {ProviderProcessAuthority} = await import('../../apps/server/dist/provider-process-authority.js');
+  const {requireProviderStartsDrained} = await import('@ponderosa/agents');
+  const store = new AgentStore(path.join(root,'state'));
+  t.after(() => store.close());
+  const project = store.createProject({label:'Intake start fixture', hostPath:root, defaultEngine:'claude'});
+  const chat = store.createConversation(project.id,{title:'Intake start'});
+  const agent = store.createAgent(project.id,{title:'Fixture Assistant',engine:'claude',conversationId:chat.id});
+  const worker = 'intake-fixture-worker';
+  const processes = new ProviderProcessAuthority(store.sqlite,worker);
+  const authority = new ProviderStartAuthority(store.sqlite,worker,processes);
+  const wrapped = authority.wrap(adapter);
+  const scoped = {...input,agentId:agent.id};
+  await assert.rejects(wrapped.interpretAssistantIntake({...scoped,
+    assertCurrent(){throw Error('Intake source revoked');},
+  }), /source revoked/);
+  await assert.rejects(wrapped.interpretAssistantIntake({...scoped,signal:AbortSignal.abort(Error('Intake expired'))}), /expired/);
+  const claimCount = () => store.sqlite.prepare("SELECT count(*) n FROM host_lifecycle_commits WHERE kind='provider-start-admission'").get().n;
+  assert.equal(claimCount(),0);
+  assert.doesNotThrow(() => requireProviderStartsDrained(store.sqlite,agent.id));
+  assert.equal(await wrapped.interpretAssistantIntake(scoped),'{"kind":"assignment"}');
+  await authority.drain([agent.id]);
+  assert.equal(claimCount(),1);
+  assert.doesNotThrow(() => requireProviderStartsDrained(store.sqlite,agent.id));
+
+  const uncertain = authority.wrap({async interpretAssistantIntake(options){
+    options.beforeRuntimeSpawn();
+    throw Error('Unknown launch result');
+  }});
+  await assert.rejects(uncertain.interpretAssistantIntake(scoped), /Unknown launch result/);
+  assert.equal(claimCount(),2);
+  assert.throws(() => requireProviderStartsDrained(store.sqlite,agent.id), /unsettled or unknown/);
 });

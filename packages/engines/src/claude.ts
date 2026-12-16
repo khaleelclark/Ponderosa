@@ -314,7 +314,6 @@ export class ClaudeAdapter implements Adapter {
     const cwd = await mkdtemp(join(tmpdir(), "ponderosa-assistant-intake-"));
     try {
       input.signal.throwIfAborted();
-      input.assertCurrent();
       const args = [
         "-p", "--output-format", "stream-json", "--verbose",
         "--permission-mode", "dontAsk", "--tools", "", "--safe-mode",
@@ -326,7 +325,7 @@ export class ClaudeAdapter implements Adapter {
       let answer = "";
       let completed = false;
       for await (const event of this.run(args, cwd, input.signal, CLAUDE_MODEL_ENVIRONMENT,
-        undefined, input.onRuntimeSpawned, input.model, input.prompt)) {
+        undefined, input.onRuntimeSpawned, input.model, input.prompt, input.beforeRuntimeSpawn ?? input.assertCurrent)) {
         if (event.type === "text") answer += event.delta;
         else if (event.type === "turn_done") completed = true;
         else if (["error", "command", "file_change", "tool_call", "tool_result", "work_start"].includes(event.type)) {
@@ -373,6 +372,7 @@ export class ClaudeAdapter implements Adapter {
     onRuntimeSpawned?: (handle: RuntimeProcessHandle) => void,
     model?: string,
     stdin?: string,
+    beforeRuntimeSpawn?: () => void,
   ): AsyncGenerator<AgentEvent> {
     const mapper = claudeStreamEventMapper(), guard = claudeModelGuard(model, environment);
     for await (const event of streamProcess({
@@ -381,6 +381,7 @@ export class ClaudeAdapter implements Adapter {
       cwd,
       signal,
       stdin,
+      beforeRuntimeSpawn,
       onRuntimeRootExit,
       onRuntimeSpawned,
       environment,

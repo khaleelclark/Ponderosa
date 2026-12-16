@@ -129,8 +129,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const second = await submit('Review a different synthetic sample β.', true);
   const secondTurn = await lease(second);
   assert.notEqual(secondTurn.agentId, firstTurn.agentId);
-  const longText = 'Wait for the next available worker slot γ. ' + 'Synthetic long body. '.repeat(510) + 'Exact trailing text.';
-  const third = await submit(longText);
+  const third = await submit('Review the third synthetic sample after capacity opens γ.');
   assert.equal((await list()).length, 3, 'The saved third message waits for interpretation capacity');
   assert.equal(f.turns.filter(turn => turn.agentId === assistant.agentId).length, 1);
   assert.equal(f.steers.length, 0, 'Separate task intake never steers Josh');
@@ -159,11 +158,9 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const openedAt = Date.now();
   await finishWorker(first, firstTurn, 'Verified synthetic flights.');
   const thirdTurn = await lease(third, openedAt);
-  const fullDocument = thirdTurn.input.inputFiles?.find(item => item.kind === 'artifact');
-  assert.equal(fullDocument?.original.sha256, createHash('sha256').update(longText).digest('hex'));
-  assert.equal(fullDocument.source.id, third.body.communicationEventId);
+  assert.match(thirdTurn.input.prompt, /Review the third synthetic sample after capacity opens γ/);
   await finishWorker(second, secondTurn, 'Verified the different synthetic sample.');
-  await finishWorker(third, thirdTurn, 'Verified the exact synthetic long document.');
+  await finishWorker(third, thirdTurn, 'Verified the third synthetic sample.');
 
   for (const text of ['Thanks, Josh.', 'For the flights, depart on Friday.', 'Could you narrow that down?']) {
     const accepted = await submit(text);
@@ -207,7 +204,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   for (const sent of [first,second,third]) {
     assert.equal(savedTasks.filter(task => task.id === sent.taskId).length, 1);
   }
-  for (const result of ['Verified synthetic flights.', 'Verified the different synthetic sample.', 'Verified the exact synthetic long document.']) {
+  for (const result of ['Verified synthetic flights.', 'Verified the different synthetic sample.', 'Verified the third synthetic sample.']) {
     const message = resultFrame(result);
     await message.waitFor();
     assert.equal(await message.count(), 1);
@@ -357,4 +354,54 @@ test('Stale proposals fall back to Josh and saved intake survives a lost acknowl
   assert.equal(originalSource.n,1);
   assert(taskRows().filter(row => row.communication_id === receipt.communicationEventId).length <= 1);
   assert.equal(restartProbeCalls,1, "An interrupted model invocation falls back without resending the input");
+});
+
+test('Document previews and fenced Runs cannot authorize an independent Send', {timeout:30_000}, async t => {
+  const {AgentStore, CoordinationV3Store} = await import('../../../packages/agents/dist/index.js');
+  const {fixture, until} = await import('../../../tests/shared/fixture.mjs');
+  let store, resolveProbe;
+  const probed = [];
+  const f = await fixture({
+    storeFactory: directory => (store = new AgentStore(directory)),
+    providerRunPlan: () => ({hold:true, output:false}),
+    assistantIntakeOracle: async ({prompt, signal}) => {
+      probed.push(oracleInput(prompt).message.id);
+      await new Promise(resolve => {
+        resolveProbe = resolve;
+        signal.addEventListener('abort',resolve,{once:true});
+      });
+      return assignment;
+    },
+  });
+  t.after(() => f.dispose());
+  const {app} = f.ok(await f.api('POST', '/api/branches/assistant', {initialize:true}));
+  const url = '/api/branches/engine/agents/' + app.agentId + '/messages';
+  const send = text => f.api('POST',url,{text,idempotencyKey:randomUUID()}).then(f.ok);
+  const activation = id => store.sqlite.prepare("SELECT state,payload_json FROM agent_activations WHERE id=?").get(id);
+  await send('Keep the original fixture running.');
+  await until(() => f.sessions.get(app.agentId),'original Josh Run');
+  const longText = 'Review this separate sample. ' + 'Synthetic document body. '.repeat(510) +
+    'Correction: keep this in the current conversation and do not create a task.';
+  const document = await send(longText);
+  const source = JSON.parse(activation(document.deliveryId).payload_json);
+  const documentRow = (await f.detail(app.agentId, '/api/branches/engine')).messages
+    .find(row => row.communicationEventId === document.communicationEventId);
+  assert.equal(documentRow.document.artifactId,source.communication.document.artifactId);
+  const download = await f.api('GET',documentRow.document.downloadUrl);
+  assert.equal(download.status,200);
+  assert.equal(download.body,longText);
+  assert.equal(source.assistantInterpretation,undefined);
+
+  const racing = await send('Review a separate short sample.');
+  await until(() => resolveProbe,'proposal in flight');
+  const run = store.sqlite.prepare("SELECT id,fencing_token,lease_owner FROM scheduler_runs WHERE agent_id=? AND status='running'").get(app.agentId);
+  const authority = new CoordinationV3Store(store.sqlite);
+  authority.fenceRunSideEffects(run.id,run.fencing_token,run.lease_owner);
+  const late = await send('Review a separate sample after the fence.');
+  assert.equal(JSON.parse(activation(late.deliveryId).payload_json).assistantInterpretation,undefined);
+  resolveProbe();
+  await until(() => JSON.parse(activation(racing.deliveryId).payload_json).assistantDisposition === 'conversation','fenced proposal released to ordinary Josh delivery');
+  assert.deepEqual(probed,[racing.communicationEventId]);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
+  for (const receipt of [document,racing,late]) assert.equal(activation(receipt.deliveryId).state,'pending');
 });

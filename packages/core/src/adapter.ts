@@ -594,6 +594,8 @@ export interface AssistantIntakeInput {
   prompt: string;
   systemPrompt: string;
   assertCurrent(): void;
+  /** Host admission at the synchronous process-launch boundary. */
+  beforeRuntimeSpawn?(): void;
   model?: string;
   effort?: string;
   speed?: string;

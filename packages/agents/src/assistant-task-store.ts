@@ -178,7 +178,7 @@ export class AssistantTaskStore {
   intakeCandidates(owner: AssistantTaskOwner): Array<Pick<AssistantTask, "id" | "revision" | "communicationEventId" | "outcome">> {
     this.requireOwner(owner);
     return this.db.prepare(`SELECT id,revision,communication_id communicationEventId,
-      substr(json_extract(details_json,'$.outcome'),1,512) outcome
+      substr(json_extract(details_json,'$.outcome'),1,513) outcome
       FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
       ORDER BY id LIMIT 13`).all(owner.agentId,owner.conversationId,owner.projectId) as
       Array<Pick<AssistantTask, "id" | "revision" | "communicationEventId" | "outcome">>;

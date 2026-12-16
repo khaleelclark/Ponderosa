@@ -1,4 +1,4 @@
-import {assistantIntakeDeadlineMs} from "../assistant-message-intake.js";
+import {assistantIntakeDeadlineMs, assistantIntakeTextLimit} from "../assistant-message-intake.js";
 import { branchAdmissionHoldsRun } from "@ponderosa/agents";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
 import { acceptedGoalResumeCommand } from "../native-goal-command-availability.js";
@@ -837,9 +837,13 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const intakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
+      const activeIntakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
+        !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
         engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access"
         ? coordinationV3.activeAgentRun(agent.id) : undefined;
+      const intakeRun = activeIntakeRun && Date.parse(activeIntakeRun.leaseExpiresAt) > Date.now() &&
+        coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
+        ? activeIntakeRun : undefined;
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {

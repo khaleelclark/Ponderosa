@@ -1803,7 +1803,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
   beginAssistantIntake = createAssistantMessageIntake({
-    store, coordination:coordinationV3, tasks:() => assistantTasks,
+    store, coordination:coordinationV3, workerId:coordinationV3WorkerId, tasks:() => assistantTasks,
     owner:() => {
       const speaker = outputApps.status().app;
       return speaker && {agentId:speaker.agentId, projectId:speaker.projectId, conversationId:speaker.chatId};
