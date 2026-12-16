@@ -128,7 +128,7 @@ export function registerGuardedFixtureRoute(
         ![body.agentId, body.runId, body.conversationId].every(value => typeof value === "string" && id.test(value))) {
       return reply.code(400).send({ status: "blocked" });
     }
-    let claimedHere = false;
+    let claimStarted = false;
     try {
       const scope = resolveScope(body.agentId as string, body.runId as string, body.conversationId as string);
       if (!scope || scope.conversationId !== body.conversationId ||
@@ -193,15 +193,20 @@ export function registerGuardedFixtureRoute(
         ...target, binding: { id: binding.id, pageId: binding.pageId }, attemptId,
         packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
         ...(prepareOnly && { prepareOnly: true as const }),
-      }, () => { claimedHere = consume(attemptId, packetSha256); return claimedHere; });
-      if (result.status === "blocked" && !claimedHere && readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256) return { status: "uncertain" };
+      }, () => {
+        claimStarted = true;
+        return consume(attemptId, packetSha256);
+      });
+      if (result.status === "blocked" && (claimStarted || readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256)) {
+        return { status: "uncertain" };
+      }
       if (result.status === "observed") {
         try { writeJsonAtomic(path.join(attempts, `${attemptId}.observed.json`), result); }
         catch { return { status: "uncertain" }; }
       }
       return result;
     } catch {
-      if (claimedHere) return { status: "uncertain" };
+      if (claimStarted) return { status: "uncertain" };
       return reply.code(409).send({ status: "blocked" });
     }
   });

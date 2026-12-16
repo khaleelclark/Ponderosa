@@ -16,7 +16,7 @@ import { BrowserServiceClient, startBrowserService } from '../../apps/server/dis
 import { BrowserProfileAuthority } from '../../apps/server/dist/browser-profile-authority.js';
 import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
-import { registerGuardedFixtureRoute } from '../../apps/server/dist/guarded-browser-fixture.js';
+import { guardedAttemptConsumer, registerGuardedFixtureRoute } from '../../apps/server/dist/guarded-browser-fixture.js';
 
 import { nativeFixturePolicy, submitNativeGuardedFixture } from "../../apps/server/dist/native-guarded-fixture.js";
 
@@ -351,12 +351,16 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
   alteredBytes = false;
   assert.deepEqual(await request(packet(binding, { artifactSha256: '0'.repeat(64) })), { status: 'blocked' });
-  assert.deepEqual(await request(packet(binding, { fields: native ? { wrongName: value } : { answer: 'unapproved fixture value' } })), { status: 'blocked' });
+  const wrongFields = packet(binding, { fields: native ? { wrongName: value } : { answer: 'unapproved fixture value' } });
+  assert.deepEqual(await request(wrongFields), { status: 'uncertain' });
+  assert.deepEqual(await request({ ...wrongFields, kind: 'read_attempt' }), { status: 'fenced' });
 
   if (!native) {
     binding = await bind();
     await manager.act(scope, { action: 'click', selector: '#replace' });
-    assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+    const replaced = packet(binding);
+    assert.deepEqual(await request(replaced), { status: 'uncertain' });
+    assert.deepEqual(await request({ ...replaced, kind: 'read_attempt' }), { status: 'fenced' });
   }
 
   for (const nextUrl of [postingUrl, `${origin}/postings/b`]) {
@@ -368,7 +372,9 @@ for (const scenario of ['host', 'native', 'preparation']) test(`guarded ${scenar
   if (!native) {
     binding = await bind();
     await manager.act(scope, { action: 'click', selector: '#retarget' });
-    assert.deepEqual(await request(packet(binding)), { status: 'blocked' });
+    const retargeted = packet(binding);
+    assert.deepEqual(await request(retargeted), { status: 'uncertain' });
+    assert.deepEqual(await request({ ...retargeted, kind: 'read_attempt' }), { status: 'fenced' });
   }
   wrongDestination = true;
   await manager.navigate(scope, postingUrl, 'agent', controlEpoch);
@@ -579,4 +585,72 @@ test('native preparation retains the deny rule when retiring the populated docum
   assert.ok(!calls.includes('Fetch.continueRequest'));
   assert.ok(!calls.includes('Fetch.disable'));
   assert.equal(disposed, false);
+});
+
+test('fixture route preserves uncertainty after a local or competing claim', { skip: process.platform !== 'linux' }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guarded-route-'));
+  const app = Fastify({ logger: false });
+  t.after(async () => {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const token = randomBytes(32).toString('base64url');
+  const fixtureOrigin = 'http://127.0.0.1:9900';
+  const agentId = randomUUID(), runId = randomUUID(), conversationId = randomUUID(), projectId = randomUUID();
+  const sessionId = randomUUID(), controlEpoch = 1, postingId = 'fixture';
+  const binding = { id: randomUUID(), pageId: randomUUID() };
+  const artifactId = randomUUID(), artifactSha256 = sha('fixture artifact');
+  const fields = { answer: 'synthetic' }, revision = 1;
+  let scope = { actorAgentId: agentId, actorRunId: runId, conversationId, projectId };
+  let deny = 'unclaimed', calls = 0;
+  const previousOrigin = process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
+  const previousHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+  process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = fixtureOrigin;
+  process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = sha(token);
+  try {
+    registerGuardedFixtureRoute(app, root, {
+      submitGuardedFixture(_scope, _owner, packet, consume) {
+        calls++;
+        if (deny === 'local') assert.equal(consume(), true);
+        if (deny === 'competing') assert.equal(guardedAttemptConsumer(root)(packet.attemptId, packet.packetSha256), true);
+        return { status: 'blocked' };
+      },
+    }, () => scope);
+  } finally {
+    if (previousOrigin === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN;
+    else process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN = previousOrigin;
+    if (previousHash === undefined) delete process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
+    else process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 = previousHash;
+  }
+  const origin = await app.listen({ port: 0, host: '127.0.0.1' });
+  const request = async (kind, body) => {
+    const response = await fetch(origin + '/internal/guarded-browser-fixture', {
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ kind, ...body }),
+    });
+    return response.json();
+  };
+  const postingUrl = fixtureOrigin + '/postings/' + postingId;
+  const makePacket = () => {
+    const attemptId = sha(randomUUID());
+    const transport = process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === 'native' ? { transport: 'native' } : {};
+    const packetSha256 = sha(JSON.stringify({ attemptId, projectId, agentId, runId, conversationId, sessionId, controlEpoch,
+      bindingId: binding.id, pageId: binding.pageId, postingId, postingUrl, destination: postingUrl + '/submit',
+      ...transport, revision, fields, artifactId, artifactSha256 }));
+    return { attemptId, agentId, runId, conversationId, sessionId, controlEpoch, postingId, binding, revision, fields,
+      artifactId, artifactSha256, packetSha256 };
+  };
+  const unclaimed = makePacket();
+  assert.deepEqual(await request('submit', unclaimed), { status: 'blocked' });
+  assert.deepEqual(await request('read_attempt', unclaimed), { status: 'unfenced' });
+  for (deny of ['local', 'competing']) {
+    const claimed = makePacket();
+    assert.deepEqual(await request('submit', claimed), { status: 'uncertain' });
+    assert.deepEqual(await request('read_attempt', claimed), { status: 'fenced' });
+    assert.deepEqual(await request('submit', claimed), { status: 'uncertain' });
+    scope = undefined;
+    assert.deepEqual(await request('read_attempt', claimed), { status: 'blocked' });
+    scope = { actorAgentId: agentId, actorRunId: runId, conversationId, projectId };
+  }
+  assert.equal(calls, 3);
 });

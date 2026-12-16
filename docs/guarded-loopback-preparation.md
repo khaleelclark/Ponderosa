@@ -6,7 +6,7 @@ This is the Engine’s disposable fixture contract. It qualifies the preparation
 
 Use the existing authenticated loopback Engine route `POST /internal/guarded-browser-fixture` with the approved fixture token. The Engine and broker need the same exact configured loopback origin and native fixture transport. The token is a private host integration credential. Keep it out of Agent tools, browser pages and provider input.
 
-Send `kind: "capabilities"` with the authorized Agent, active Run and Chat identifiers before opening the browser. The supported fixture reports `guarded-loopback-preparation-v1` and `liveEmployerForms: false`. Missing capability or a response without that exact version means hold the preparation. The response does not grant permission to fill or send.
+Send `kind: "capabilities"` with the authorized Agent, active Run and Chat identifiers and the Run’s current Chat Browser grant. The supported fixture reports `guarded-loopback-preparation-v1` and `liveEmployerForms: false`. Missing capability or a response without that exact version means hold the preparation. The response does not grant permission to fill or send.
 
 Radar owns the approval Decision, approved packet and stable attempt identity. Reuse the saved Decision through recovery. Start an isolated hosted disposable browser and use `bind` for the exact posting and session epoch. Keep the returned binding with the packet. The packet hash includes Agent, Run, Chat, session and control epoch, page and binding IDs, exact posting and destination, revision, sorted fields, and reviewed artifact ID and digest.
 
@@ -20,7 +20,7 @@ Call `prepare` with the approved packet. A `prepared` result means the bound con
 
 `read_attempt` accepts the exact original packet with a currently authorized caller and never dispatches or reads the browser. `unfenced` means there was no release fence at the instant of that read. An in-flight request could still reach its fence. `fenced` means the release fence exists, even when receipt observation is missing. A normal acceptance may include an exact verified `observation`. A lost acknowledgement or an ambiguous response after fencing cannot authorize a repeat.
 
-Use read-only receipt reconciliation after an ambiguous result. A later missing receipt is not proof that the employer did not commit. A release fence survives app restart and browser replacement. The caller must not create a replacement attempt for a fenced application while its outcome is unresolved.
+Use read-only receipt reconciliation after an ambiguous result. A later missing receipt is not proof that the employer did not commit. A release fence survives app restart and browser replacement. The Engine query still requires the original active Run and its in-memory Chat Browser grant. When a restart or Run replacement removes that authority, keep the application held for authorized receipt reconciliation. An authorization refusal from `read_attempt` provides no evidence about release. The caller must not create a replacement attempt for a fenced application while its outcome is unresolved.
 
 ## Release scope
 
