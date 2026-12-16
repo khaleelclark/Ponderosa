@@ -341,6 +341,7 @@ export interface DraftPendingSubmissionDto {
     broadcastAttachmentOwnerAgentId?: string;
     runtime: {
       activeRunDelivery: "steer" | "queue";
+      assistantTask?: true;
       engine?: string;
       model?: string;
       effort?: string;
@@ -426,9 +427,10 @@ export function draftPendingSubmissionError(value: unknown, maxAttachmentsPerMes
             !route.runtime || typeof route.runtime !== "object" || Array.isArray(route.runtime)) return true;
         const runtime = route.runtime as Record<string, unknown>;
         if (Object.keys(runtime).some(key => ![
-          "activeRunDelivery", "engine", "model", "effort", "speed",
+          "activeRunDelivery", "engine", "model", "effort", "speed", "assistantTask",
         ].includes(key)) ||
             (runtime.activeRunDelivery !== "steer" && runtime.activeRunDelivery !== "queue") ||
+            (runtime.assistantTask !== undefined && runtime.assistantTask !== true) ||
             [runtime.engine, runtime.model, runtime.effort, runtime.speed].some(value =>
               value !== undefined && (typeof value !== "string" || value.length > 200))) return true;
         if (route.mentionBindings === undefined) return false;

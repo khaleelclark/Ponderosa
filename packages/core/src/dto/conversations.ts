@@ -815,6 +815,8 @@ export interface MessageDto {
 /** POST /api/agents/:id/messages body — send a user turn. */
 export interface SendMessageRequest {
   text: string;
+  /** Explicitly delegate a separate task from the Assistant composer. */
+  assistantTask?: true;
   /** Stable across an exact transport retry so long-text artifact publication is idempotent. */
   idempotencyKey?: string;
   attachmentIds?: string[];
@@ -888,7 +890,8 @@ export type SendMessageResponse =
   | StartedMessageResponse
   | QueuedMessageResponse
   | RecoveringMessageResponse
-  | SettledMessageResponse;
+  | SettledMessageResponse
+  | { queued: false; communicationEventId: string; assistantTask: { id: string; wait?: "capacity" | "provider" | "access" } };
 
 /** Internal source/projection channel after the server has routed an intent. */
 export type AgentMessageChannel = "individual" | "main" | "collaboration";

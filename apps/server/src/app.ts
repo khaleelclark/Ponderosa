@@ -1400,8 +1400,22 @@ app.server.on("upgrade", linkPreviewUpgrade);
     serverMetrics,
   });
 
+  const assignmentProviderAvailable = (id: string): boolean => {
+    const provider = engines.get(id);
+    return Boolean(provider && providerEnabled(id) && provider.isInstalled?.() !== false &&
+      (!provider.authStatus || engineAuthStatuses.snapshot(id).authenticated !== false));
+  };
+  const assistantAssignmentWait = (id: string, agentId: string): "capacity" | "provider" | "access" | undefined => {
+    const denied = assistantCheckPolicies.resolveForAgent(agentId).restrictedCapabilityIds;
+    if ([CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate].some(capability => denied.includes(capability))) return "access";
+    if (!assignmentProviderAvailable(id)) return "provider";
+    if (!coordinationV3Scheduler.isLeasingRuns() || coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "capacity";
+  };
+
   const application=registerApplicationRoutes(app, {
     pocketVoice,
+    assistantTaskStore: () => assistantTasks,
+    assistantAssignmentWait,
     isAssistantChatAgent:(agentId, conversationId)=>{
       const assistant = outputApps.status().app;
       return assistant?.agentId === agentId && assistant.chatId === conversationId;
@@ -1804,13 +1818,15 @@ app.server.on("upgrade", linkPreviewUpgrade);
     if (event && event.type !== "branch_checkpoint" && event.type !== "coordination_changed" &&
         !(event.type === "notification_changed" && event.decisionId)) return;
     if (!event && !includeDue) {
+      try { dispatchAssistantAssignment?.(); }
+      catch (error) { app.log.warn(freshFailureDiagnostic(error,"Assistant assignments could not be dispatched")); }
       if (now < nextAssistantReconciliation) return;
       nextAssistantReconciliation = now + 5000;
     }
     const target = event?.type === "branch_checkpoint" ? {kind:"execution" as const,id:event.executionId}
       : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
     try {
-      if (!event) dispatchAssistantAssignment?.();
+      if (!event && includeDue) dispatchAssistantAssignment?.();
       if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event && !includeDue})) coordinationV3Scheduler.notify();
       if (!event && !includeDue && gmailArrival) {
         const speaker = outputApps.status().app;
@@ -1825,7 +1841,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
   dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
     availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
-    engineAvailable:id=>engines.has(id)&&providerEnabled(id),
+    readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),
+    assignmentWait:assistantAssignmentWait,
     reconcile:reconcileRuntimeCommunicationProjections,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     notify:()=>coordinationV3Scheduler.notify()});

@@ -1,3 +1,4 @@
+import { assistantAssignmentSource } from "./assistant-assignment-source.js";
 import { freshFailureDiagnostic } from "./working-copy-diagnostic.js";
 import { pauseOwnedNativeGoal } from "./native-goal-stop.js";
 import { pollSettingsTransitionReservations, requestSettingsTransition, settingsTransitionTarget } from "./context-transition-admission.js";
@@ -371,6 +372,10 @@ export function createCoordinationScheduler(
       typeof managedOpeningRequest.runtimeSelection === "object"
         ? managedOpeningRequest.runtimeSelection as Record<string, unknown>
         : undefined;
+    const assignmentWorker = lease.activations.some(activation => activation.kind === "coordination_request")
+      ? store.getAgent(lease.agentId) : undefined;
+    const assignment = assignmentWorker && assistantAssignmentSource(store, assignmentWorker, lease.runId);
+    const assignmentRuntime = assignment?.authorized ? assignment.runtime : undefined;
     const steeringRecovery = activationPayloads
       .map((payload) => payload.steeringRecovery)
       .find((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object");
@@ -402,11 +407,11 @@ export function createCoordinationScheduler(
       },
       payload: {
         text: dispatchText,
-        ...(typeof dispatch?.engine === "string" ? { engine: dispatch.engine } : {}),
-        ...(typeof dispatch?.model === "string" ? { model: dispatch.model } : {}),
-        ...(typeof dispatch?.effort === "string" ? { effort: dispatch.effort }
+        ...(assignmentRuntime ? {engine: assignmentRuntime.engine} : typeof dispatch?.engine === "string" ? { engine: dispatch.engine } : {}),
+        ...(assignmentRuntime?.model !== undefined ? {model: assignmentRuntime.model} : typeof dispatch?.model === "string" ? { model: dispatch.model } : {}),
+        ...(assignmentRuntime ? {effort: assignmentRuntime.effort ?? ""} : typeof dispatch?.effort === "string" ? { effort: dispatch.effort }
           : exactTransition ? { effort: "" } : {}),
-        ...(typeof dispatch?.speed === "string"
+        ...(assignmentRuntime ? {speed: assignmentRuntime.speed ?? ""} : typeof dispatch?.speed === "string"
           ? { speed: dispatch.speed }
           : typeof managedOpeningRuntimeSelection?.speed === "string"
             ? { speed: managedOpeningRuntimeSelection.speed }
@@ -483,7 +488,7 @@ export function createCoordinationScheduler(
         return { accepted: false, retryable: true, error: "Model changed; queued for a fresh provider session" };
       }
       const inputFiles = compilation.inputFiles ?? [];
-      requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: lease.projectId, agentId: lease.agentId, store, assets });
+      requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
       const session = run.runtimeSession;
       const providerSessionId = readProviderSessionIdentifier(session);
       const assertCurrent = () => {
@@ -501,7 +506,7 @@ export function createCoordinationScheduler(
             AND p.state IN ('paused','resume_requested'))`)
           .get(lease.runId, lease.agentId, lease.fencingToken, providerSessionId, new Date().toISOString(), lease.injectionId);
         if (!owned || !renewExecutionLease(lease.agentId, run)) throw new SteeringAuthorityChangedError("Steering lost current leased authority");
-        requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: lease.projectId, agentId: lease.agentId, store, assets });
+        requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
         coordinationV3.assertBranchGuidanceSubmission(lease.injectionId,lease.runId);
       };
       try {

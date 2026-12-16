@@ -147,6 +147,7 @@ export interface ProviderRunExecutionInput {
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
   workingCopy: ResolvedAgentWorkingCopy;
+  assertAssistantAssignmentCurrent?: () => void;
   inputFiles?: RuntimeInputFile[];
   runtimeAttachmentDirectory: string | undefined;
   runtimeAttachmentCleanupAfterRun: boolean;
@@ -265,6 +266,7 @@ export function startProviderRunExecution(
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,
+    assertAssistantAssignmentCurrent,
     inputFiles = [],
     runtimeAttachmentDirectory,
     runtimeAttachmentCleanupAfterRun,
@@ -492,6 +494,7 @@ export function startProviderRunExecution(
         }
       }
       const assertCurrentRuntimeAccess = (): void => {
+        assertAssistantAssignmentCurrent?.();
         if (guardedRefresh && !guardedRefreshSubmitted && !assertRefreshCurrent())
           throw new Error("The reviewed continuation lost its durable reservation.");
         assertRetainedContextPolicy?.();
@@ -1043,7 +1046,7 @@ export function startProviderRunExecution(
                             !renewExecutionLease(agent.id, activeRun) || reusableRuntime(agent.id) !== persistentRuntime)
                           throw new Error("The reviewed continuation lost its exact fresh Run authority.");
                         assertCurrentRuntimeAccess();
-                        requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
+                        requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
                         submitInput(readProviderSessionIdentifier(persistentRuntime!.session));
                         guardedRefreshSubmitted = true;
                       } } : {}),
@@ -1151,8 +1154,9 @@ export function startProviderRunExecution(
       const sessionId = resumeSessionId;
       {
         const bufferedSessionEvents: Extract<AgentEvent, { type: "session" }>[] = [];
+        assertAssistantAssignmentCurrent?.();
         if (inputFiles.length && !persistentRuntime) throw new Error("This engine has no typed-file session transport; input was not submitted");
-        requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
+        requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
         await validateSettingsTransitionSources?.();
         if (guardedRefresh && !persistentRuntime)
           throw new Error("The reviewed continuation has no guarded provider submission transport.");

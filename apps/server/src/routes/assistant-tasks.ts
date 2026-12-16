@@ -21,7 +21,8 @@ interface Context {
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   notify(): void;
   availableCapacity(): boolean;
-  engineAvailable(id: string): boolean;
+  readyAssignmentEngines(): string[];
+  assignmentWait(engineId: string, agentId: string): "capacity" | "provider" | "access" | undefined;
   reconcile(filter: {projectId: string; communicationEventId: string}): Promise<unknown>;
 }
 
@@ -56,24 +57,35 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     });
   }
 
+  function composerAssignment(task: Pick<AssistantTask, 'communicationEventId' | 'agentId' | 'projectId'>) {
+    const runtime = coordination.runtimeCommunication(`dispatch:${task.communicationEventId}:${task.agentId}`);
+    const payload = runtime?.payload as {assistantAssignment?: string; dispatch?: {engine: string; model?: string; effort?: string; speed?: string}} | undefined;
+    if (runtime?.projectId !== task.projectId || payload?.assistantAssignment !== task.agentId || !payload.dispatch) return;
+    const {engine, model, effort, speed} = payload.dispatch;
+    return {engine, model, effort, speed};
+  }
+
   function dispatch(): boolean {
     if (!context.availableCapacity() || !context.outputApps.status().app) return false;
     const current = owner();
     const root = store.getAgent(current.agentId);
-    if (!root || !context.engineAvailable(root.activeEngine)) return false;
+    if (!root) return false;
     const restricted = policies.resolveForAgent(root.id).restrictedCapabilityIds;
     if (assignmentCapabilities.some(id => restricted.includes(id))) return false;
-    const task = tasks.nextParallelAssignment(current);
+    const task = tasks.nextParallelAssignment(current, root.activeEngine, context.readyAssignmentEngines());
     if (!task) return false;
+    const runtime = composerAssignment(task);
+    const original = runtime && store.getCommunicationEvent(task.projectId, task.communicationEventId);
+    if (runtime && !original) return false;
     const requestId = parallelRequestId(task.id);
     const corrections = taskFeedback(task);
-    const assignmentText = task.outcome + (corrections.length
+    const assignmentText = (original?.text || task.outcome) + (corrections.length
       ? '\n\nOperator corrections saved before dispatch:\n' + corrections.map(item=>'- '+item.text).join('\n') : '');
     // A crash before the Request commits can leave an idle worker. Reuse the
     // exact creation receipt on the next dispatch, without starting it twice.
     const worker = store.createAgent(current.projectId, {
       title: 'Assignment ' + task.id.slice(0, 8), conversationId: current.conversationId,
-      engine: root.activeEngine, model: root.model, effort: root.effort,
+      ...(runtime ?? {engine: root.activeEngine, model: root.model, effort: root.effort, speed: root.speed}),
       managerAgentId: root.id, idempotencyKey: requestId,
     });
     if (worker.managerAgentId !== root.id || worker.conversationId !== current.conversationId) {
@@ -88,9 +100,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       coordination.coordinate({projectId:current.projectId, conversationId:current.conversationId,
         requesterAgentId:root.id, actorScope:'user:local-operator', idempotencyKey:requestId,
-        requests:[{requestId, recipientAgentId:worker.id, lifetime:{kind:'indefinite'}, payload:{
+        requests:[{requestId, recipientAgentId:worker.id, lifetime:{kind:'indefinite'},
+          ...(original ? {communicationEventId: original.eventId} : {}), payload:{
           text: 'Complete this separate user assignment, then return the result and evidence on this exact Request. Follow the active permissions.\n\n' + assignmentText,
           assistantTaskId:task.id,
+          ...(original ? {assistantTaskSource: original.eventId} : {}),
         }}],
       });
       tasks.watch(current, task.id, {target:{kind:'request', id:requestId}, event:'terminal', commitment:'follow_through'});
@@ -145,7 +159,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       links.set(path + '/' + encode(id) + '/host/' + encode(action.key),
         (action.operation === 'ssh' ? 'SSH' : 'File creation') + ' · ' + action.target + ' · ' + action.state.replaceAll('_', ' '));
     }
-    const parallel = task.communicationEventId.startsWith('assistant-assignment:');
+    const parallel = task.communicationEventId.startsWith('assistant-assignment:') || Boolean(composerAssignment(task));
     const assignment = parallel ? coordination.requestDelivery(parallelRequestId(id)) : undefined;
     const delivery = assignment?.deliveryState;
     const worker = assignment && store.getAgent(assignment.recipientAgentId);
@@ -155,7 +169,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       (!delivery || ['queued_for_next_run', 'queued_behind_active_run', 'attached_to_run', 'delivered_to_run'].includes(delivery))
       ? delivery === 'attached_to_run' || delivery === 'delivered_to_run' ? 'working' as const : 'queued' as const
       : undefined;
-    return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress, waitingOn, nextAction, result,
+    const runtime = state === 'open' && !assignment ? composerAssignment(task) : undefined;
+    const wait = runtime ? context.assignmentWait(runtime.engine, task.agentId) : undefined;
+    const waitLabels = {capacity: 'A worker slot', provider: 'The selected provider', access: 'Assistant assignment access'};
+    return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress,
+      waitingOn: waitingOn ?? (wait ? waitLabels[wait] : undefined), nextAction, result,
       scheduledWatches: task.watches.flatMap(watch => (state === 'open' || state === 'waiting') && watch.target.kind === 'external'
         ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
         : []),
@@ -293,7 +311,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         payload:{communication,assistantAssignment:current.agentId}});
       const changed = tasks.update(current,taskId,task.revision,{feedbackEventId:eventId,
         nextAction:'Review the operator feedback for this task.'});
-      const awaitingDispatch = task.communicationEventId.startsWith('assistant-assignment:') &&
+      const awaitingDispatch = (task.communicationEventId.startsWith('assistant-assignment:') || composerAssignment(task)) &&
         !coordination.getRequest(parallelRequestId(taskId));
       if (!awaitingDispatch) tasks.wakeForFeedback(current,taskId);
       return changed;

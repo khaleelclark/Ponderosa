@@ -1,3 +1,4 @@
+import PlaylistAddOutlinedIcon from "@mui/icons-material/PlaylistAddOutlined";
 import {useMutationNotification} from "../MutationNotifications";
 import {productApiPath} from "../../api/productScope.js";
 import {
@@ -7,9 +8,11 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
   Paper,
   Stack,
   TextField,
+  Tooltip,
   Typography,
 } from "@mui/material";
 import {
@@ -2472,6 +2475,7 @@ export function Composer({
       },
     ) => Promise<unknown> | unknown,
     action: "send" | "queue",
+    assistantTask = false,
   ) => {
     if (dictationSettlingRef.current || voiceCaptureActiveRef.current) {
       setSendError(
@@ -2682,6 +2686,7 @@ export function Composer({
             ...(recipientBindings.length ? { mentionBindings: recipientBindings } : {}),
             ...(hasBroadcastMention(safeRoutingText) && files.length ? { broadcastAttachmentOwnerAgentId: recipientBindings[0]?.agentId ?? conversationDraftId } : {}),
             runtime: { activeRunDelivery: action === "queue" ? "queue" : "steer",
+              ...(assistantTask ? { assistantTask: true as const } : {}),
               ...(capturedEngine ? { engine: capturedEngine } : {}),
               ...(capturedModel ? { model: capturedModel } : {}),
               ...(capturedEffort ? { effort: capturedEffort } : {}),
@@ -3652,6 +3657,12 @@ export function Composer({
   const sendActions = (
         <Box data-composer-send-actions sx={{ display: assistantMessages ? "flex" : { xs: "flex", md: "contents" }, alignItems: "center", gap: 0.25, flexShrink: 0, ...(assistantMessages?{order:2}:{}) }}>
         <ComposerErrorReview key={attachmentImportScope} error={submissionError?sendError:undefined}/>
+        {assistantMessages && conversationDraftId && draftStorageKey && <Tooltip title="Start a separate task with an Assistant worker">
+          <span><IconButton aria-label="Start Task" disabled={!canSend || Boolean(durableRetryAction)}
+            sx={{ width: 44, height: 44 }} onClick={() => submit(onSend, "send", true)}>
+            <PlaylistAddOutlinedIcon />
+          </IconButton></span>
+        </Tooltip>}
         <ComposerSendActions
           runControl={runControl}
           steeringOnly={assistantMessages}

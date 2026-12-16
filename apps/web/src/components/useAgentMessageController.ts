@@ -210,6 +210,7 @@ export function useAgentMessageController({
                 ? { speed: exactRuntime?.speed ?? speed }
                 : {}),
               activeRunDelivery: exactRuntime?.activeRunDelivery ?? activeRunDelivery,
+              ...(exactRuntime?.assistantTask ? { assistantTask: true as const } : {}),
             },
             uploads: [],
           }),
@@ -275,6 +276,7 @@ export function useAgentMessageController({
                 onAccepted?.(response, prepared.request.activeRunDelivery ?? "steer");
                 onNotice(directAgentDeliveryNotice(response, prepared.request.activeRunDelivery ?? "steer"));
               }
+              if ("assistantTask" in response) void queryClient.invalidateQueries({queryKey: ["assistant-tasks", prepared.agentId]});
               void queryClient.invalidateQueries({
                 queryKey: queryKeys.queuedMessages.agent(prepared.agentId),
               });

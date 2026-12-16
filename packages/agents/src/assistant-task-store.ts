@@ -114,7 +114,7 @@ export class AssistantTaskStore {
   }
   private requireHumanSource(owner: AssistantTaskOwner, eventId: string): void {
     if (!id(eventId)) throw Error("Exact original human communication required");
-    const queued = eventId.startsWith("assistant-assignment:") ? this.coordination.runtimeCommunication(eventId) : undefined;
+    const queued = this.coordination.runtimeCommunication(eventId.startsWith("assistant-assignment:") ? eventId : `dispatch:${eventId}:${owner.agentId}`);
     const assignment = queued?.projectId === owner.projectId
       ? queued.payload as { assistantAssignment?: string; communication?: CommunicationEvent } | undefined : undefined;
     const source = assignment?.assistantAssignment === owner.agentId
@@ -161,13 +161,23 @@ export class AssistantTaskStore {
     return (this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND project_id=?
       ORDER BY updated_at DESC,id LIMIT 100`).all(owner.agentId, owner.conversationId, owner.projectId) as TaskRow[]).map(row=>this.project(row));
   }
-  nextParallelAssignment(owner: AssistantTaskOwner): AssistantTask | undefined {
+  taskForSource(owner: AssistantTaskOwner, eventId: string): string | undefined {
+    return (this.db.prepare('SELECT id FROM assistant_tasks WHERE project_id=? AND conversation_id=? AND agent_id=? AND communication_id=?')
+      .get(owner.projectId, owner.conversationId, owner.agentId, eventId) as {id:string} | undefined)?.id;
+  }
+
+  nextParallelAssignment(owner: AssistantTaskOwner, defaultEngine: string, readyEngines: readonly string[]): AssistantTask | undefined {
     this.requireOwner(owner);
     const row = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
       WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
-      AND communication_id LIKE 'assistant-assignment:%'
+      AND (CASE WHEN communication_id LIKE 'assistant-assignment:%' THEN ? ELSE (
+        SELECT json_extract(c.payload_json,'$.dispatch.engine') FROM runtime_communications c
+        WHERE c.id='dispatch:'||assistant_tasks.communication_id||':'||assistant_tasks.agent_id
+        AND c.project_id=assistant_tasks.project_id AND json_extract(c.payload_json,'$.assistantAssignment')=assistant_tasks.agent_id
+      ) END) IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM coordination_requests WHERE id='assistant-assignment:' || assistant_tasks.id)
-      ORDER BY created_at,id LIMIT 1`).get(owner.agentId, owner.conversationId, owner.projectId) as TaskRow | undefined;
+      ORDER BY created_at,id LIMIT 1`).get(owner.agentId, owner.conversationId, owner.projectId, defaultEngine,
+        JSON.stringify(readyEngines)) as TaskRow | undefined;
     return row && this.project(row);
   }
 
