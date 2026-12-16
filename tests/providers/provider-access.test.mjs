@@ -1272,3 +1272,35 @@ test('Pine systemd fixture observes quick sign-in and tears down a timed-out des
  assert.ok(Number(await readFile(marker,'utf8'))>1);
  assert.equal(await observeRetainedDiagnosticExit(handle.processIdentity),true);
 });
+
+test('Claude Assistant interpretation uses an isolated tool-free invocation and rejects tool events', {
+  skip:process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async t => {
+  const {ClaudeAdapter} = await import('@ponderosa/engines');
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-intake-provider-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const bin = path.join(root, 'fake-claude');
+  await writeFile(bin, '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2), arg = name => args[args.indexOf(name)+1];
+    if (!['--safe-mode','--strict-mcp-config','--no-session-persistence'].every(flag=>args.includes(flag)) ||
+        arg('--tools') !== '' || arg('--setting-sources') !== '' || arg('--max-turns') !== '1' ||
+        arg('--model') !== 'sonnet' || arg('--effort') !== 'medium' || fs.readdirSync(process.cwd()).length) process.exit(2);
+    console.log(JSON.stringify({type:'system',subtype:'init',model:'claude-sonnet-fixture'}));
+    const content = arg('-p') === 'simulated tool attempt'
+      ? [{type:'tool_use',name:'Bash',id:'fake',input:{command:'inert marker'}}]
+      : [{type:'text',text:'{"kind":"assignment"}'}];
+    console.log(JSON.stringify({type:'assistant',message:{model:'claude-sonnet-fixture',content}}));
+    console.log(JSON.stringify({type:'result',subtype:'success',is_error:false}));
+  `);
+  await chmod(bin,0o700);
+  const handles = [];
+  const adapter = new ClaudeAdapter({bin,killGraceMs:100});
+  const input = {agentId:'synthetic',prompt:'synthetic assignment',systemPrompt:'Classify isolated fixture',
+    model:'sonnet',effort:'medium',signal:AbortSignal.timeout(5000),assertCurrent(){},
+    onRuntimeSpawned:handle=>handles.push(handle)};
+  assert.equal(await adapter.interpretAssistantIntake(input),'{"kind":"assignment"}');
+  await assert.rejects(adapter.interpretAssistantIntake({...input,prompt:'simulated tool attempt'}), /without tools/);
+  assert.equal(handles.length,2);
+  assert(handles.every(handle => !handle.isAlive()));
+});

@@ -1,3 +1,4 @@
+import {assistantIntakeDeadlineMs} from "../assistant-message-intake.js";
 import { branchAdmissionHoldsRun } from "@ponderosa/agents";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
 import { acceptedGoalResumeCommand } from "../native-goal-command-availability.js";
@@ -409,6 +410,7 @@ export function registerAgentMessageRunRoute(
         const existingPayload = existingUserRuntime.payload as {
           requestFingerprint?: unknown;
           assistantAssignment?: string;
+          assistantInterpretation?: boolean;
           communication?: CommunicationEvent;
         } | undefined;
         if (!existingPayload?.requestFingerprint || existingPayload.requestFingerprint !== requestFingerprint) {
@@ -421,9 +423,11 @@ export function registerAgentMessageRunRoute(
           const id = runContext.assistantTaskStore()?.taskForSource({
             projectId, agentId, conversationId: replayConversationId,
           }, proposedCommunicationEventId);
-          if (!id) return reply.code(409).send({error: "Saved Assistant task is unavailable"});
-          // Its durable source and task already committed together. Projection repair uses the outbox.
-          return reply.code(202).send({queued: false, communicationEventId: proposedCommunicationEventId, assistantTask: {id}, replayed: true});
+          const assignment = id && (!existingPayload.assistantInterpretation || runContext.assistantTaskStore()?.composerAssignment({
+            projectId, agentId, communicationEventId: proposedCommunicationEventId,
+          }));
+          if (id && assignment) return reply.code(202).send({queued: false, communicationEventId: proposedCommunicationEventId, assistantTask: {id}, replayed: true});
+          if (!existingPayload.assistantInterpretation) return reply.code(409).send({error: "Saved Assistant task is unavailable"});
         }
         const canonicalActivation = activationId
           ? coordinationV3.activation(activationId, projectId)
@@ -833,8 +837,10 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const separateTask = canSaveAssignment && (explicitTask ||
-        (!providerSlash && coordinationV3.activeAgentRun(agent.id)));
+      const interpret = !explicitTask && canSaveAssignment && !providerSlash && text &&
+        engine.adapter.interpretAssistantIntake && coordinationV3.activeAgentRun(agent.id) &&
+        runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
         return reply.code(403).send({error: "Assistant assignment access is restricted."});
@@ -889,6 +895,7 @@ export function registerAgentMessageRunRoute(
             payload: {
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
+              ...(interpret ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
               dispatch: {
                 text: publishedText,
                 ...(shareWithOrganization ? { conversationText: publishedText } : {}),
@@ -905,10 +912,10 @@ export function registerAgentMessageRunRoute(
                 attachments: messageAttachments.map((item) => ({
                   id: item.id, name: item.name, mediaType: item.mediaType, size: item.size,
                 })),
-                engine: request.body.engine ?? null,
-                model: requestedModel ?? null,
-                effort: request.body.effort ?? null,
-                speed: request.body.speed ?? null,
+                engine: interpret ? runtimeEngineId : request.body.engine ?? null,
+                model: interpret ? effectiveModel : requestedModel ?? null,
+                effort: interpret ? effectiveEffort : request.body.effort ?? null,
+                speed: interpret ? effectiveSpeed : request.body.speed ?? null,
               },
             },
             ...(userTextArtifact ? { artifacts: [runtimeArtifactMetadata(userTextArtifact)] } : {}),
@@ -918,6 +925,7 @@ export function registerAgentMessageRunRoute(
               priority: request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
+              ...(interpret ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
             },
             now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
           });

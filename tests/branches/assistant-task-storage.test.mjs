@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
-import { removePromptInjectionMembershipSql } from "../shared/pre-0060-state.mjs";
+import { removeAssistantIntakeSql, removePromptInjectionMembershipSql } from "../shared/pre-0060-state.mjs";
 import { AgentStore, AssistantTaskStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
 function fixture(t, gmailArrival) {
@@ -166,6 +166,9 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{
   const f=fixture(t);
   const input=f.draft();
+  f.store.sqlite.exec(removeAssistantIntakeSql);
+  f.reopen();
+  assert.equal(f.store.sqlite.prepare("SELECT count(*) n FROM assistant_intake_inputs").get().n,0);
   const removeGmailSchema=`${removePromptInjectionMembershipSql}
     DROP TABLE assistant_gmail_subscriptions;
     DELETE FROM _schema_version WHERE name='0059_assistant_gmail_subscriptions.sql';

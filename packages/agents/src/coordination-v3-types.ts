@@ -229,6 +229,7 @@ interface RuntimeCommunicationV3InputBase {
     dispatchPolicy: ActivationDispatchPolicy;
     promptClass: ActivationPromptClass;
     dedupeKey?: string;
+    availableAt?: string;
   };
   activations?: Array<{
     agentId: string;
@@ -237,6 +238,7 @@ interface RuntimeCommunicationV3InputBase {
     dispatchPolicy: ActivationDispatchPolicy;
     promptClass: ActivationPromptClass;
     dedupeKey?: string;
+    availableAt?: string;
   }>;
   now?: string;
 }

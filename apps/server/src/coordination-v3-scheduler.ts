@@ -100,6 +100,8 @@ export class CoordinationV3Scheduler {
   private draining = false;
   private readonly dispatchJobs = new Set<Promise<void>>();
   private workflowJob?: Promise<void>;
+  private assistantIntakeJob?: Promise<void>;
+  private readonly assistantIntakeShutdown = new AbortController();
   private contextRecoveryJob?: Promise<void>;
   private stopped = false;
   private started = false;
@@ -176,6 +178,7 @@ export class CoordinationV3Scheduler {
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
       workflowOperations?: WorkflowOperations;
+      beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
       onPassError?: (error: unknown) => void;
       onPassHealthChanged?: (healthy: boolean) => void;
       reconcileContextRecoveries?: () => Promise<void>;
@@ -236,6 +239,7 @@ export class CoordinationV3Scheduler {
 
   requestStop(): void {
     this.stopped = true;
+    this.assistantIntakeShutdown.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.options.workflowOperations?.requestStop?.();
@@ -342,16 +346,17 @@ export class CoordinationV3Scheduler {
           jobs.push(this.trackDispatch(() => this.dispatchSteeringLease(steering)));
         }
       }
-      while (this.isLeasingRuns() && this.store.activeRunCount() < this.maxConcurrentRuns) {
+      const usedCapacity = () => this.store.activeRunCount() + Number(Boolean(this.assistantIntakeJob));
+      while (this.isLeasingRuns() && usedCapacity() < this.maxConcurrentRuns) {
         // Dispatching yields to request handlers. Re-read quarantine before
         // each lease so newly creating/deleting Agents cannot cross this gate.
         const excludedAgentIds = await this.options.blockedAgentIds?.();
         if (excludedAgentIds === null) break;
-        if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
         if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
-        if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
@@ -367,6 +372,20 @@ export class CoordinationV3Scheduler {
         dispatched += 1;
         this.metrics.claimedRuns += 1;
         jobs.push(this.trackDispatch(() => this.dispatchRunLease(lease)));
+      }
+      // Interpretation uses spare capacity after normal scheduler leases.
+      if (this.isLeasingRuns() && !this.assistantIntakeJob && this.store.activeRunCount() < this.maxConcurrentRuns) {
+        const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal);
+        if (work) {
+          const job = this.trackDispatch(() => work.catch(() => {
+            // If an intake cannot settle, its activation becomes normal work at the saved deadline.
+          }));
+          this.assistantIntakeJob = job;
+          void job.then(() => {
+            if (this.assistantIntakeJob === job) this.assistantIntakeJob = undefined;
+            this.notify();
+          });
+        }
       }
       this.maintenanceDrains += 1;
       if (this.maintenanceDrains % 256 === 0) {

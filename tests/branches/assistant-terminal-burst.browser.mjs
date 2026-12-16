@@ -98,7 +98,7 @@ try{
   await until(()=>f.turns.some(t=>t.agentId===rootId),'root busy');
   const list='/api/branches/assistant/tasks', headers={'x-ponderosa-assistant':rootId};
   const items=Array.from({length:24},(_,j)=>'JOSH-BURST-ITEM-'+String(j+1).padStart(2,'0'));
-  const api=(marker,text=marker)=>f.api('POST',`/api/branches/engine/agents/${rootId}/messages`,{text,idempotencyKey:marker});
+  const api=(marker,text=marker)=>f.api('POST',`/api/branches/engine/agents/${rootId}/messages`,{text,idempotencyKey:marker,assistantTask:true});
   const pushes=await Promise.all(items.map(async marker=>({marker,body:f.ok(await api(marker))})));
   assert.equal(new Set(pushes.map(row=>row.body.assistantTask.id)).size,24);
   for(const {marker,body} of pushes.slice(0,8))assert.equal(f.ok(await api(marker)).assistantTask.id,body.assistantTask.id);

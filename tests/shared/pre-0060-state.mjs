@@ -1,6 +1,10 @@
 // Restore the published predecessor schema in a disposable current-state fixture
 // before adding historical injection rows or reopening for upgrade.
-export const removePromptInjectionMembershipSql = `
+export const removeAssistantIntakeSql = `
+  DROP TABLE assistant_intake_inputs;
+  DELETE FROM _schema_version WHERE name='0061_assistant_intake_inputs.sql';
+`;
+export const removePromptInjectionMembershipSql = `${removeAssistantIntakeSql}
   DROP TRIGGER prompt_injection_members_insert;
   DROP TRIGGER prompt_injection_members_update;
   DROP TRIGGER prompt_injection_members_delete;

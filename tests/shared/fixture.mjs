@@ -48,7 +48,7 @@ export function runtimeAttachmentPaths(value) {
 // The child is real but inert: no shell, network, provider account or user data.
 // Inert Windows roots cannot spawn descendants and are assigned to an exact
 // kill-on-close Job before publication; POSIX roots keep their detached group.
-export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, supportsVoiceReplyStream = false, assistantGmailArrival } = {}) {
+export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
   const root = suppliedRoot ?? await mkdtemp(path.join(tmpdir(), 'ponderosa-regression-'));
   const dataDir = path.join(root, 'data');
   const plans = new Map(), sessions = new Map(), turns = [], children = [], failures = [], openingSessions = new Set(), commands = [], steers = [];
@@ -57,6 +57,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
   const providerProbes = [], capabilityDiscoveries = [], knownProviderSessions = new Map();
   const adapter = {
     id: 'codex', displayName: 'Controlled regression adapter', trustedSystemPromptChannel: 'developer', supportsVoiceReplyStream,
+    ...(assistantIntakeOracle ? {interpretAssistantIntake:assistantIntakeOracle} : {}),
     ...(providerContextRecoverySupport ? { contextRecoverySupport: providerContextRecoverySupport } : {}),
     ...(modelValidator ? { validateModel: modelValidator } : {}),
     ...(modelCatalog ? { discoverModelCatalog: modelCatalog, modelSpecificEfforts: true } : {}),

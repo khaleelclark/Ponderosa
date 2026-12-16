@@ -268,6 +268,7 @@ interface CoordinationSchedulerContext {
   providerProcessAuthority: ProviderProcessAuthority;
   runtimeAdmissionBlocker: ReturnType<typeof import("./engine-control-plane.js").createEngineControlPlane>["runtimeAdmissionBlocker"];
   workflowOperations?: WorkflowOperations;
+  beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
 }
 
 export function createCoordinationScheduler(
@@ -457,6 +458,7 @@ export function createCoordinationScheduler(
       });
     },
     workflowOperations: context.workflowOperations,
+    beginAssistantIntake: context.beginAssistantIntake,
     maxConcurrentRuns: opts.communicationV3?.maxConcurrentRuns ?? workspace.getPreferences().maxConcurrentAgentRuns,
     pollMs: opts.communicationV3?.pollMs,
     holdUntilStart: true,

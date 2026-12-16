@@ -16,6 +16,7 @@ export class ProviderStartAuthority {
   return new Proxy(adapter,{get(target,key){
    const method=Reflect.get(target,key,target);
    if(typeof method!=='function')return method;
+   if(key==='interpretAssistantIntake')return (options:Parameters<NonNullable<Adapter['interpretAssistantIntake']>>[0])=>start.open(options.agentId,'assistant-intake',options,(o)=>(method as NonNullable<Adapter['interpretAssistantIntake']>).call(target,o));
    if(key==='openSession')return (options:Parameters<NonNullable<Adapter['openSession']>>[0])=>start.open(options.agentId,'openSession',options,(o)=>(method as NonNullable<Adapter['openSession']>).call(target,o));
    if(key==='seed'||key==='continue')return (options:Parameters<Adapter['seed']>[0])=>({
     // Async generators can launch on the first next(), not on method invocation.

@@ -48,6 +48,15 @@ const taskColumns = `id,project_id projectId,conversation_id conversationId,agen
   wake_activation_id activationId,wake_sequence sequence,created_at createdAt,updated_at updatedAt`;
 const watchColumns = "id,task_id taskId,input_json input,next_check_at nextCheckAt,created_at createdAt,source_cursor cursor,last_checked_at lastCheckedAt";
 const maxWakeEvidence = 100;
+// Only the host can promote an interpreted activation to a worker assignment.
+const committedComposerAssignment = (source: string) => `(
+  COALESCE(json_extract(${source}.payload_json,'$.assistantInterpretation'),0)=0 OR EXISTS(
+    SELECT 1 FROM runtime_communication_activation_intake i
+    JOIN agent_activations a ON a.id=i.activation_id
+    WHERE i.communication_id=${source}.id AND a.state='consumed'
+      AND json_extract(a.payload_json,'$.assistantDisposition')='assignment'
+  )
+)`;
 const active = (status: AssistantTaskState) => status === "open" || status === "waiting";
 const missingGmailSource = "On-arrival Gmail watches require an authorized Gmail push subscription and mailbox history source. Ask the operator before choosing a scheduled watch.";
 const historyId = (value: string): boolean => /^[0-9]{1,40}$/.test(value);
@@ -166,6 +175,25 @@ export class AssistantTaskStore {
       .get(owner.projectId, owner.conversationId, owner.agentId, eventId) as {id:string} | undefined)?.id;
   }
 
+  intakeCandidates(owner: AssistantTaskOwner): Array<Pick<AssistantTask, "id" | "revision" | "communicationEventId" | "outcome">> {
+    this.requireOwner(owner);
+    return this.db.prepare(`SELECT id,revision,communication_id communicationEventId,
+      substr(json_extract(details_json,'$.outcome'),1,512) outcome
+      FROM assistant_tasks WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
+      ORDER BY id LIMIT 13`).all(owner.agentId,owner.conversationId,owner.projectId) as
+      Array<Pick<AssistantTask, "id" | "revision" | "communicationEventId" | "outcome">>;
+  }
+
+  composerAssignment(task: Pick<AssistantTask, "communicationEventId" | "agentId" | "projectId">):
+    {engine: string; model?: string; effort?: string; speed?: string} | undefined {
+    const row = this.db.prepare(`SELECT json_extract(c.payload_json,'$.dispatch') dispatch
+      FROM runtime_communications c WHERE c.id=? AND c.project_id=?
+      AND json_extract(c.payload_json,'$.assistantAssignment')=? AND ${committedComposerAssignment("c")}`)
+      .get(`dispatch:${task.communicationEventId}:${task.agentId}`,task.projectId,task.agentId) as
+      {dispatch: string | null} | undefined;
+    return row?.dispatch ? JSON.parse(row.dispatch) : undefined;
+  }
+
   nextParallelAssignment(owner: AssistantTaskOwner, defaultEngine: string, readyEngines: readonly string[]): AssistantTask | undefined {
     this.requireOwner(owner);
     const row = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
@@ -174,6 +202,7 @@ export class AssistantTaskStore {
         SELECT json_extract(c.payload_json,'$.dispatch.engine') FROM runtime_communications c
         WHERE c.id='dispatch:'||assistant_tasks.communication_id||':'||assistant_tasks.agent_id
         AND c.project_id=assistant_tasks.project_id AND json_extract(c.payload_json,'$.assistantAssignment')=assistant_tasks.agent_id
+        AND ${committedComposerAssignment("c")}
       ) END) IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM coordination_requests WHERE id='assistant-assignment:' || assistant_tasks.id)
       ORDER BY created_at,id LIMIT 1`).get(owner.agentId, owner.conversationId, owner.projectId, defaultEngine,

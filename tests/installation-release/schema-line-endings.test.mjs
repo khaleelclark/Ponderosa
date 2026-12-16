@@ -107,7 +107,7 @@ test('current-state admission accepts a CRLF-created real database without rewri
   };
   try {
     const before = read();
-    assert.equal(before.length, 634, 'the complete current schema fits the fixed object ceiling');
+    assert.equal(before.length, 635, 'the complete current schema fits the fixed object ceiling');
     assert.ok(before.some(row => row.sql?.includes('\r\n')), 'fixture stores real CRLF declarations');
     assert.ok(before.every(row => !row.sql?.includes('\r\r\n')), 'fixture does not double existing CRLF');
     admission = admitDataDirectory(fixture.data);
@@ -140,7 +140,7 @@ test('clean AgentStore bootstrap admits the complete canonical schema and reopen
   try {
     store = new AgentStore(root);
     const original = stateSchemaSignature(store.sqlite);
-    assert.equal(JSON.parse(original).objects.length, 634);
+    assert.equal(JSON.parse(original).objects.length, 635);
     store.close(); store = undefined;
     store = new AgentStore(root);
     assert.equal(stateSchemaSignature(store.sqlite), original);

@@ -1,3 +1,4 @@
+import { createAssistantMessageIntake } from "./assistant-message-intake.js";
 import { configureBranchAdmissionHold } from "@ponderosa/agents";
 import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
 import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
@@ -1042,7 +1043,9 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
   const nextDiagnosticRecheck = new Map<string, number>();
+  let beginAssistantIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
+    beginAssistantIntake: signal => beginAssistantIntake?.(signal),
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
@@ -1798,6 +1801,29 @@ app.server.on("upgrade", linkPreviewUpgrade);
     canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
     nextExternalCron: (recurrence,after) => normalizeTriggerSourceConfig("schedule",{scheduleKind:"cron",...recurrence},new Date(after)).nextFireAt,
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
+  });
+  beginAssistantIntake = createAssistantMessageIntake({
+    store, coordination:coordinationV3, tasks:() => assistantTasks,
+    owner:() => {
+      const speaker = outputApps.status().app;
+      return speaker && {agentId:speaker.agentId, projectId:speaker.projectId, conversationId:speaker.chatId};
+    },
+    permitted: owner => !closed && !deletingAgentIds.has(owner.agentId) &&
+      !deletingProjectIds.has(owner.projectId) && !deletingConversationIds.has(owner.conversationId) &&
+      !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.some(
+        id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate),
+    interpret: async (engineId, input) => {
+      if (!assignmentProviderAvailable(engineId) || (await resourceAdmission.observe()).state === "held" ||
+          closed || !coordinationV3Scheduler.isLeasingRuns()) return;
+      input.assertCurrent();
+      return engines.get(engineId)?.adapter.interpretAssistantIntake?.({...input, onRuntimeSpawned:() => {}});
+    },
+    changed: agentId => {
+      publishMessageDeliveryChanged(agentId);
+      publishCoordinationV3Changed(agentId);
+      reconcileAssistantTasks();
+      coordinationV3Scheduler.notify();
+    },
   });
   let dispatchAssistantAssignment: (() => boolean) | undefined;
   dispatchSettledAssistantEvidence = agentId => {

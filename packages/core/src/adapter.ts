@@ -588,7 +588,21 @@ export interface ProviderUsageSnapshot {
  * The engine adapter. Adding an engine = implementing this, nothing else.
  * Both methods return a live stream of normalized {@link AgentEvent}s.
  */
+/** Read-only handling proposal for a single already-saved Assistant message. */
+export interface AssistantIntakeInput {
+  agentId: string;
+  prompt: string;
+  systemPrompt: string;
+  assertCurrent(): void;
+  model?: string;
+  effort?: string;
+  speed?: string;
+  signal: AbortSignal;
+  onRuntimeSpawned(handle: RuntimeProcessHandle): void;
+}
+
 export interface Adapter {
+  interpretAssistantIntake?(input: AssistantIntakeInput): Promise<string>;
   readonly nativeTurnActions?: ReadonlyArray<import("./native-turn.js").NativeTurnAction["kind"]>;
   /** Static support only; reading it must not launch a provider or run a probe. */
   readonly contextRecoverySupport?: Readonly<ProviderContextRecoverySupport>;

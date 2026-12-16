@@ -7,6 +7,9 @@ import test from 'node:test';
 
 const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
 
+const oracleInput = prompt => JSON.parse(prompt.split("\n").at(-1));
+const assignment = JSON.stringify({kind:"assignment"});
+
 test('Assistant composer saves separate work while Josh stays busy', {timeout: 120_000}, async t => {
   const {AgentStore} = await import("../../../packages/agents/dist/index.js");
   let store;
@@ -14,6 +17,22 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const f = await fixture({
     webDist: fileURLToPath(new URL('../dist', import.meta.url)),
     storeFactory: directory => (store = new AgentStore(directory)),
+    assistantIntakeOracle: async ({prompt, model, effort}) => {
+      assert.equal(model, 'fixture');
+      assert.equal(effort, 'medium');
+      const {message, tasks, activeMessages} = oracleInput(prompt);
+      assert(activeMessages.some(source => source.text === 'Keep the existing synthetic turn active'));
+      if (message.text === 'For the flights, depart on Friday.') {
+        const target = tasks.find(task => task.outcome === 'Look into flights');
+        assert(target);
+        return JSON.stringify({kind:"follow_up", taskId:target.id, revision:target.revision, sourceId:target.sourceId});
+      }
+      if (message.text === 'Thanks, Josh.' || message.text === 'Could you narrow that down?') {
+        assert(tasks.length >= 2);
+        return JSON.stringify({kind:"conversation"});
+      }
+      return assignment;
+    },
     schedulerMaxConcurrentRuns: 3, providerRunPlan: () => ({hold: true, output: false}),
   });
   let browser;
@@ -65,14 +84,17 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     const body = await response.json();
     assert.equal(response.status(), 202, JSON.stringify(body));
     assert.equal(response.request().postDataJSON().assistantTask, undefined);
-    assert(body.assistantTask?.id, JSON.stringify(body));
+    assert.equal(typeof body.deliveryId, 'string', JSON.stringify(body));
     const saveMs = Date.now() - start;
     assert(saveMs <= 2000, `Task save and receipt took ${saveMs}ms`);
-    await page.getByText(/Message saved\. Task registered/).waitFor();
     return {body, request: response.request().postDataJSON(), saveMs, start};
   };
   const lease = async (sent, eligibility = sent.start) => {
-    const task = await until(async () => (await list()).find(row => row.id === sent.body.assistantTask.id && row.workerAgentId), 'owned worker', 5000);
+    const task = await until(async () => {
+      const owned = store.sqlite.prepare("SELECT id FROM assistant_tasks WHERE communication_id=?").get(sent.body.communicationEventId);
+      return owned && (await list()).find(row => row.id === owned.id && row.workerAgentId);
+    }, 'owned worker', 5000);
+    sent.taskId = task.id;
     const turn = await until(() => f.turns.find(row => row.agentId === task.workerAgentId), 'worker started', 5000);
     const run = store.sqlite.prepare("SELECT created_at FROM scheduler_runs WHERE agent_id=? AND status='running'").get(turn.agentId);
     const leaseMs = Date.parse(run.created_at) - eligibility;
@@ -96,7 +118,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const source = rootDetail.messages.find(message => message.communicationEventId === first.body.communicationEventId);
   assert.equal(source.attachments[0].name, 'fixture.txt');
   const retry = f.ok(await f.api('POST', path, first.request));
-  assert.equal(retry.assistantTask.id, first.body.assistantTask.id);
+  assert.equal(retry.assistantTask.id, first.taskId);
   assert.equal(retry.communicationEventId, first.body.communicationEventId);
   assert.equal((await f.api('POST', path, {...first.request,text:'Changed retry'})).status, 409);
 
@@ -109,24 +131,9 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   assert.notEqual(secondTurn.agentId, firstTurn.agentId);
   const longText = 'Wait for the next available worker slot γ. ' + 'Synthetic long body. '.repeat(510) + 'Exact trailing text.';
   const third = await submit(longText);
-  assert.equal(third.body.assistantTask.wait, 'capacity');
-  assert.equal((await list()).find(row => row.id === third.body.assistantTask.id).waitingOn, 'A worker slot');
+  assert.equal((await list()).length, 3, 'The saved third message waits for interpretation capacity');
   assert.equal(f.turns.filter(turn => turn.agentId === assistant.agentId).length, 1);
   assert.equal(f.steers.length, 0, 'Separate task intake never steers Josh');
-
-  const followup = 'Compare the synthetic sample against the revised instructions.';
-  await page.getByRole('button', {name:'Assistant tasks', exact:true}).click();
-  const dialog = page.getByRole('dialog', {name:'Assistant tasks'});
-  await dialog.locator(`[data-task-disclosure="${third.body.assistantTask.id}"]`).click();
-  await dialog.getByRole('button', {name:'Add correction', exact:true}).click();
-  await dialog.getByRole('textbox', {name:'Task correction', exact:true}).fill(followup);
-  const correction = page.waitForResponse(response => response.url().endsWith(`/${third.body.assistantTask.id}/feedback`) &&
-    response.request().method() === 'POST');
-  await dialog.getByRole('button', {name:'Save correction', exact:true}).click();
-  assert.equal((await correction).status(), 202);
-  await dialog.getByRole('button', {name:'Close', exact:true}).click();
-  assert.equal((await list()).length, 4);
-  assert.equal(f.turns.find(turn => turn.agentId === assistant.agentId).turnId, started.turnId);
 
   const resultFrame = text => page.locator('[data-assistant-layout] .chat-message-frame').filter({hasText:text});
   const finishWorker = async (sent, turn, text) => {
@@ -142,7 +149,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
       throw error;
     });
     assert.equal(await message.count(), 1);
-    console.log(JSON.stringify({task:sent.body.assistantTask.id, saveMs:sent.saveMs,
+    console.log(JSON.stringify({task:sent.taskId, saveMs:sent.saveMs,
       leaseMs:sent.leaseMs, visibleReplyMs:Date.now()-sent.start}));
   };
   const openedAt = Date.now();
@@ -151,9 +158,22 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const fullDocument = thirdTurn.input.inputFiles?.find(item => item.kind === 'artifact');
   assert.equal(fullDocument?.original.sha256, createHash('sha256').update(longText).digest('hex'));
   assert.equal(fullDocument.source.id, third.body.communicationEventId);
-  assert(thirdTurn.input.prompt.includes(followup));
   await finishWorker(second, secondTurn, 'Verified the different synthetic sample.');
   await finishWorker(third, thirdTurn, 'Verified the exact synthetic long document.');
+
+  for (const text of ['Thanks, Josh.', 'For the flights, depart on Friday.', 'Could you narrow that down?']) {
+    const accepted = await submit(text);
+    const state = await until(() => {
+      const row = store.sqlite.prepare("SELECT state,available_at FROM agent_activations WHERE id=?").get(accepted.body.deliveryId);
+      return row.state === 'consumed' || Date.parse(row.available_at) <= Date.now() ? row.state : undefined;
+    }, 'ordinary message resolved to the existing lane');
+    assert.equal(state, text.startsWith('For the flights') ? 'consumed' : 'pending');
+    assert.equal((await list()).length, 4);
+    if (state === 'consumed') {
+      const task = store.sqlite.prepare("SELECT details_json FROM assistant_tasks WHERE id=?").get(first.taskId);
+      assert(JSON.parse(task.details_json).feedbackEventIds.includes(accepted.body.communicationEventId));
+    }
+  }
 
   const decision = await tool('ponderosa_decision', {
     mode:'text', question:'What is the exact isolated answer?', blocking:true, idempotencyKey:'exact-decision',
@@ -181,7 +201,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const savedTasks = await list();
   assert.equal(savedTasks.length, 4);
   for (const sent of [first,second,third]) {
-    assert.equal(savedTasks.filter(task => task.id === sent.body.assistantTask.id).length, 1);
+    assert.equal(savedTasks.filter(task => task.id === sent.taskId).length, 1);
   }
   for (const result of ['Verified synthetic flights.', 'Verified the different synthetic sample.', 'Verified the exact synthetic long document.']) {
     const message = resultFrame(result);
@@ -228,6 +248,7 @@ test('An unavailable selected provider does not block later independent work', {
   let claudeInstalled = false, rootId;
   const f = await fixture({diagnosticProvider:true,
     providerInstalled:id => id !== 'claude' || claudeInstalled,
+    assistantIntakeOracle:async () => assignment,
     providerRunPlan:({agentId}) => agentId === rootId ? {hold:true} : {run:async session => {
       const result = await session.tool('ponderosa_update_request', {text:'Synthetic worker result.'});
       assert.equal(result.success, true, result.text);
@@ -239,7 +260,7 @@ test('An unavailable selected provider does not block later independent work', {
   const path = `/api/branches/engine/agents/${assistant.agentId}/messages`;
   f.ok(await f.api('POST', path, {text:'Hold the synthetic Assistant Run', idempotencyKey:'provider-selection-hold'}));
   await until(() => f.turns.find(turn => turn.agentId === rootId), 'held Assistant Run');
-  const input = {text:'Keep the explicitly selected provider.', idempotencyKey:'provider-selection-original', engine:'claude'};
+  const input = {text:'Keep the explicitly selected provider.', idempotencyKey:'provider-selection-original', assistantTask:true, engine:'claude'};
   const waiting = f.ok(await f.api('POST', path, input));
   assert.equal(waiting.assistantTask.wait, 'provider');
   const ready = f.ok(await f.api('POST', path, {...input,text:'Other provider can proceed.', idempotencyKey:'provider-selection-next', engine:'codex'}));
@@ -259,4 +280,77 @@ test('An unavailable selected provider does not block later independent work', {
   assert.equal(agent.activeEngine, 'claude');
   assert.equal(runs[0].engine, 'claude');
   assert.equal(f.turns.filter(turn => turn.agentId !== rootId && turn.input.prompt.includes(input.text)).length, 1);
+});
+
+test('Stale proposals fall back to Josh and saved intake survives a lost acknowledgement and restart', {timeout:30_000}, async t => {
+  const {AgentStore} = await import('../../../packages/agents/dist/index.js');
+  const {fixture, until} = await import('../../../tests/shared/fixture.mjs');
+  let store, started, finish, restartProbeEntered, restartProbeCalls = 0;
+  const f = await fixture({
+    storeFactory:directory => (store = new AgentStore(directory)),
+    providerRunPlan:() => ({hold:true, output:false}),
+    assistantIntakeOracle:async ({prompt, signal}) => {
+      const {message, tasks} = oracleInput(prompt);
+      if (message.text === 'For the flights, prefer Friday.') {
+        const [target] = tasks;
+        assert(target);
+        started = target;
+        await new Promise(resolve => { finish = resolve; signal.addEventListener('abort', resolve, {once:true}); });
+        return JSON.stringify({kind:'follow_up',taskId:target.id,revision:target.revision,sourceId:target.sourceId});
+      }
+      if (message.text === 'Compare synthetic hotel rates' && ++restartProbeCalls === 1) {
+        restartProbeEntered = true;
+        await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+      }
+      return assignment;
+    },
+  });
+  t.after(() => f.dispose());
+  const {app} = f.ok(await f.api('POST', '/api/branches/assistant', {initialize:true}));
+  const path = '/api/branches/engine/agents/' + app.agentId + '/messages';
+  const taskPath = '/api/branches/assistant/tasks';
+  const headers = {'x-ponderosa-assistant':app.agentId};
+  const send = body => f.api('POST', path, body).then(f.ok);
+  const taskRows = () => store.sqlite.prepare("SELECT id,revision,state,communication_id,details_json FROM assistant_tasks").all();
+  await send({text:'Hold Josh for the race fixture',idempotencyKey:'intake-race-root'});
+  await until(() => f.turns.some(turn => turn.agentId === app.agentId), 'held Josh');
+  const original = await send({text:'Look into flights',idempotencyKey:'intake-race-first'});
+  const task = await until(() => taskRows().find(row => row.communication_id === original.communicationEventId), 'existing flight task');
+  const followupInput = {text:'For the flights, prefer Friday.',idempotencyKey:'intake-race-correction'};
+  const followup = await send(followupInput);
+  await until(() => finish, 'interpretation captured the old revision');
+  assert.equal(started.id, task.id);
+  f.ok(await f.api('PATCH', taskPath + '/' + task.id, {action:'pause',revision:task.revision}, headers));
+  finish();
+  const activation = id => store.sqlite.prepare("SELECT state,available_at,payload_json FROM agent_activations WHERE id=?").get(id);
+  await until(() => Date.parse(activation(followup.deliveryId).available_at) <= Date.now(), 'stale interpretation returned to Josh');
+  assert.equal(activation(followup.deliveryId).state, 'pending');
+  assert.equal(taskRows().length, 1);
+  assert.equal(JSON.parse(taskRows()[0].details_json).feedbackEventIds.length,0);
+  assert.equal((await send(followupInput)).communicationEventId,followup.communicationEventId);
+
+  const restartInput = {text:'Compare synthetic hotel rates',idempotencyKey:'intake-restart'};
+  const receipt = await send(restartInput);
+  await until(() => restartProbeEntered, 'saved intake is in interpretation');
+  const replay = await send(restartInput);
+  assert.equal(replay.deliveryId,receipt.deliveryId);
+  assert.equal(replay.communicationEventId,receipt.communicationEventId);
+  await f.reopen();
+  const reopened = await send(restartInput);
+  assert.equal(reopened.communicationEventId,receipt.communicationEventId);
+  await until(() => {
+    const row = activation(receipt.deliveryId);
+    return row.state === 'consumed' || Date.parse(row.available_at) <= Date.now();
+  }, 'exact intake resumed or reached its durable Josh fallback');
+  const earlier = await send({text:'Look into flights',idempotencyKey:'intake-race-first'});
+  assert.equal(earlier.communicationEventId,original.communicationEventId);
+  assert.equal(earlier.assistantTask.id,task.id);
+  const audit = store.sqlite.prepare("SELECT prompt,prompt_sha256,source_manifest_json FROM assistant_intake_inputs WHERE activation_id=?").get(receipt.deliveryId);
+  assert.equal(audit.prompt_sha256,createHash('sha256').update(audit.prompt).digest('hex'));
+  assert.equal(JSON.parse(audit.source_manifest_json).messageId,receipt.communicationEventId);
+  const originalSource = store.sqlite.prepare(`SELECT count(*) n FROM runtime_communications
+    WHERE json_extract(payload_json,'$.communication.eventId')=?`).get(receipt.communicationEventId);
+  assert.equal(originalSource.n,1);
+  assert(taskRows().filter(row => row.communication_id === receipt.communicationEventId).length <= 1);
+  assert.equal(restartProbeCalls,1, "An interrupted model invocation falls back without resending the input");
 });
