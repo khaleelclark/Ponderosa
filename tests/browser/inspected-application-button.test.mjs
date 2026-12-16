@@ -51,7 +51,14 @@ test('a hosted text-only application button retains its inspected node and refus
       return JSON.parse(await driver.inspect()).controls.filter(control => /^(Submit Application|Send application)$/.test(control.text));
     };
     await driver.navigate(origin + '/article');
-    const readRegion=async selector=>JSON.parse(boundBrowserSnapshot(await driver.inspect(selector),16000));
+    const readRegion = async selector => JSON.parse(boundBrowserSnapshot(await driver.inspect(selector), 16_000));
+    const missing = await readRegion('h3');
+    assert.equal(missing.requestedRegion.error, 'selector_not_found');
+    assert.ok(missing.changedRegions.some(region => region.text === 'Overview'));
+    assert.ok(missing.changedRegions.every(region => !region.text.includes('Exact heading')));
+    const overview = await readRegion('h1');
+    assert.equal(overview.requestedRegion.error, null);
+    assert.equal(overview.changedRegions[0].text, 'Overview');
     for (let attempt=0; attempt<2; attempt++) {
       const heading=await readRegion('#deep-heading');
       assert.equal(heading.changedRegions[0].text,'Exact heading');
@@ -59,11 +66,12 @@ test('a hosted text-only application button retains its inspected node and refus
     }
     assert.equal((await readRegion('.same')).requestedRegion.error,'selector_ambiguous');
     assert.equal((await readRegion('#hidden')).requestedRegion.error,'selector_not_visible');
-    assert.equal((await readRegion('#missing')).requestedRegion.error,'selector_not_found');
+    assert.equal((await readRegion('[')).requestedRegion.error, 'invalid_selector');
     await driver.navigate(origin + '/article#deep-heading');
     const anchored=await readRegion('#deep-heading');
     assert.equal(anchored.url,origin+'/article');
-    assert.equal(anchored.fragmentTargetPresent,true);
+    assert.equal(anchored.fragmentTargetPresent, true);
+    assert.equal(anchored.changedRegions[0].text, 'Exact heading');
     assert(anchored.viewport.scrollY>3000,'the actual navigation retains the anchor while URLs keep fragment redaction');
     await driver.navigate(origin + '/scoped');
     const scoped = JSON.parse(await driver.inspect('#review')).controls;

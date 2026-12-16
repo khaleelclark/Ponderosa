@@ -26,6 +26,9 @@ try {
   const opened = f.ok(await f.tool(provider, tool, {operation:"open",app:"editor"}));
   const oldFrame = await provider.tool(tool, {operation:"inspect"});
   assert.equal(oldFrame.success, true, oldFrame.text);
+  const oldRevision = JSON.parse(oldFrame.text).revision;
+  assert.match(oldFrame.imageUrl, /^data:image\/png;base64,/);
+  assert.equal(Buffer.from(oldFrame.imageUrl.split(",")[1], "base64").subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
 
   await phone.goto(setting);
   await phone.getByRole("button", {name:"Open Computer Use Viewer"}).tap();
@@ -36,7 +39,13 @@ try {
   await until(async () => f.ok(await f.api("GET", "/api/computer-use")).session?.humanActive, "operator owns input");
   const fresh = await waiting;
   assert.equal(fresh.success, true, fresh.text);
-  assert.ok(JSON.parse(fresh.text).revision > JSON.parse(oldFrame.text).revision);
+  assert.ok(JSON.parse(fresh.text).revision > oldRevision);
+  await phone.getByLabel("Desktop cursor", {exact: true}).waitFor();
+  const stale = await f.tool(provider, tool, {
+    operation: "input", revision: oldRevision, input: {kind:"type", text:"Stale input must be refused"},
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, "fresh_screen_required");
   await phone.getByRole("button", {name:"Close Viewer"}).tap();
   await phone.getByRole("dialog", {name:"Computer Use Viewer"}).waitFor({state:"hidden"});
   assert.equal(f.ok(await f.api("GET", "/api/computer-use")).session?.id, opened.id);
@@ -48,7 +57,7 @@ try {
   assert.equal((await f.tool(provider, tool, {operation:"open",app:"editor"})).status, 409);
   provider.finish();
   await f.settled(agent.id);
-  console.log("Mounted Chromium desktop and touch viewport passed with the real private desktop and controlled Codex adapter.");
+  console.log("Mounted desktop and touch viewers rendered a private Linux desktop, fenced stale Agent input, resumed it and stopped the seat.");
 } finally {
   await browser?.close();
   await f.dispose();
