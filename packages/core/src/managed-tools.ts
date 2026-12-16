@@ -279,7 +279,7 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
       text: { type: "string", minLength: 1, description: `Complete message text. Content above 10,000 Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
       terminalResults: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
-        description: "Current Assistant only. For a direct summary, list exact Request IDs and versions from verified results. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
+        description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. The server includes the verified results in the private reply. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
         items: { type: "object", additionalProperties: false, required: ["requestId", "version"],
           properties: { requestId: {type: "string", minLength: 1, maxLength: 200}, version: {type: "integer", minimum: 1} } },
       },

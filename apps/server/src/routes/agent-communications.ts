@@ -1,6 +1,6 @@
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
-import { activeChatResourceOwner } from "../product-scope.js";
+import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
 import { previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -717,6 +717,68 @@ export function registerAgentCommunicationRoutes(
     if (leasedAgentIds.some(agentDeletionInProgress)) {
       return reply.code(409).send({ error: "Agent deletion is in progress" });
     }
+    const verifyTerminalResults = () => {
+      const speaker = workspace.getPreferences().outputApps?.speakerAgentId;
+      const policies = new CapabilityPolicyStore(store.sqlite);
+      const allowed = (ids: readonly string[]) => !ids.includes(CAPABILITY_IDS.workspaceRead);
+      if (speaker !== capability.agentId || !capability.conversationId ||
+          store.getAgent(speaker)?.conversationId !== capability.conversationId || !text ||
+          !allowed(policies.resolveForAgent(speaker, capability.runId).restrictedCapabilityIds)) {
+        throw Error("Only the current Assistant can report verified terminal results in its conversation");
+      }
+      return (terminalResults ?? []).map(({requestId, version}, index) => {
+        const result = requestResultVersion(store, requestId, version);
+        const key = requestResultKey(requestId, version);
+        const owner = result?.chatId ? activeChatResourceOwner(store, "chat", result.chatId) : undefined;
+        const worker = result && store.getAgent(result.agentId);
+        if (!result?.chatId || !result.text?.trim() || !owner || owner.executionId ||
+            owner.projectId !== result.projectId || worker?.conversationId !== result.chatId ||
+            !activeChatResourceOwner(store, "agent", result.agentId) ||
+            projectDeletionInProgress(result.projectId) || conversationDeletionInProgress(result.chatId) ||
+            agentDeletionInProgress(result.agentId) ||
+            !allowed(policies.resolveForChat(result.chatId).restrictedCapabilityIds) ||
+            !allowed(policies.resolveForAgent(result.agentId).restrictedCapabilityIds)) {
+          throw Error("Exact terminal Request result unavailable");
+        }
+        const already = reportedAssistantResult(store, speaker, key) ?? previouslyProjectedRequestResult(store, speaker, key);
+        if (already && already !== communicationEventId) throw Error(`Terminal result already reported: ${key}`);
+
+        let body: string;
+        if (result.artifactId) {
+          const artifact = coordinationV3.runtimeArtifact(result.artifactId);
+          const product = owner.branchId ? "branches" : "dev";
+          if (artifact?.projectId !== result.projectId || artifact.ownerKind !== "request_update" ||
+              artifact.ownerId !== result.updateId || !artifactInProduct(store, result.projectId, result.artifactId, product)) {
+            throw Error("Exact terminal Request result file unavailable");
+          }
+          const prefix = product === "branches" ? "/api/branches/engine" : "/api";
+          const href = `${prefix}/projects/${encodeURIComponent(result.projectId)}/artifacts/${encodeURIComponent(result.artifactId)}/download`;
+          body = `[Download result ${index + 1}](${href})`;
+        } else {
+          // Keep worker-authored Markdown literal. Its contents cannot hide other results or load resources.
+          const longest = Math.max(2, ...(result.text.match(/~{3,}/g) ?? []).map(run => run.length));
+          const fence = "~".repeat(longest + 1);
+          body = `${fence}text\n${result.text}\n${fence}`;
+        }
+        const status = result.kind === "completed" ? "Completed" : result.kind === "blocked" ? "Blocked" : "Failed";
+        return {key, already, markdown: `**Result ${index + 1} · ${status}**\n\n${body}`};
+      });
+    };
+    let verifiedResults: ReturnType<typeof verifyTerminalResults> = [];
+    try {
+      if (terminalResults) verifiedResults = verifyTerminalResults();
+    } catch (error) {
+      return reply.code(409).send({ error: error instanceof Error ? error.message : "Terminal results unavailable" });
+    }
+    const messageContent = verifiedResults.length
+      ? `### Verified Request results\n\n${verifiedResults.map(result => result.markdown).join("\n\n")}\n\n---\n\n${text}`
+      : intent === "broadcast" ? scopedText : text;
+    if (verifiedResults.length && Buffer.byteLength(messageContent, "utf8") > LONG_TEXT_MAX_UTF8_BYTES) {
+      return reply.code(413).send({ error: "Summary with verified terminal results exceeds the 8 MiB limit" });
+    }
+    if (verifiedResults.length && documentContent && documentContent !== messageContent && shouldBackTextWithArtifact(messageContent)) {
+      return reply.code(400).send({ error: "Send the separate document independently so the verified results remain visible" });
+    }
     const releaseDeliveryLease = conversation
       ? leaseConversationDelivery(
           conversationDeliveryLeases,
@@ -729,7 +791,6 @@ export function registerAgentCommunicationRoutes(
     let artifactsCommitted = false;
     try {
     const createdAt = replay?.createdAt ?? new Date().toISOString();
-    const messageContent = intent === "broadcast" ? scopedText : text;
     const messageNeedsArtifact = shouldBackTextWithArtifact(messageContent);
     const explicitDocumentMatchesMessage = Boolean(documentContent && documentContent === messageContent);
     let messageArtifact: PreparedCommunicationArtifact | undefined;
@@ -773,7 +834,8 @@ export function registerAgentCommunicationRoutes(
       artifactId: primaryArtifact.id,
       ...(replayCommunication?.document?.presentation
         ? { presentation: replayCommunication.document.presentation }
-        : !replay ? { presentation: documentTitle ? "attachment" as const : "inline" as const } : {}),
+        : !replay ? { presentation: documentTitle && !(verifiedResults.length && primaryArtifact === messageArtifact)
+          ? "attachment" as const : "inline" as const } : {}),
       title: primaryArtifact.title,
       mediaType: "text/markdown" as const,
       byteLength: primaryArtifact.byteLength,
@@ -832,30 +894,12 @@ export function registerAgentCommunicationRoutes(
           now: proposedCommunication.createdAt,
         });
         intake = terminalResults ? store.sqlite.transaction(() => {
-          const speaker = workspace.getPreferences().outputApps?.speakerAgentId;
-          const policies = new CapabilityPolicyStore(store.sqlite);
-          const allowed = (ids: readonly string[]) => !ids.includes(CAPABILITY_IDS.workspaceRead);
-          if (speaker !== capability.agentId || !capability.conversationId ||
-              currentAuthor.conversationId !== capability.conversationId || !text ||
-              !allowed(policies.resolveForAgent(speaker, capability.runId).restrictedCapabilityIds)) {
-            throw Error("Only the current Assistant can report verified terminal results in its conversation");
+          const verified = verifyTerminalResults();
+          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown)) {
+            throw Error("Terminal results changed before publication");
           }
-          const keys = terminalResults.map(({requestId,version}) => {
-            const result = requestResultVersion(store,requestId,version);
-            const key = requestResultKey(requestId,version);
-            const owner = result?.chatId ? activeChatResourceOwner(store,"chat",result.chatId) : undefined;
-            if (!result?.chatId || !result.text?.trim() || !owner || owner.executionId ||
-                !activeChatResourceOwner(store,"agent",result.agentId) ||
-                !allowed(policies.resolveForChat(result.chatId).restrictedCapabilityIds) ||
-                !allowed(policies.resolveForAgent(result.agentId).restrictedCapabilityIds)) {
-              throw Error("Exact terminal Request result unavailable");
-            }
-            const already = reportedAssistantResult(store,speaker,key) ?? previouslyProjectedRequestResult(store,speaker,key);
-            if (already && already !== proposedCommunication.eventId) throw Error(`Terminal result already reported: ${key}`);
-            return {key,already};
-          });
           const receipt = publishDirect();
-          for (const {key,already} of keys) if (!already) recordAssistantResult(store,speaker,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+          for (const {key,already} of verified) if (!already) recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
           return receipt;
         }).immediate() : publishDirect();
         artifactsCommitted = true;

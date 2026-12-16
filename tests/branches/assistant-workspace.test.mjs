@@ -2,6 +2,7 @@ import '../shared/workspace-resolution.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
@@ -197,38 +198,61 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
  },{storeFactory:dir=>(store=new AgentStore(dir))});
 });
 
-test('verified direct summary coverage survives replay and leaves only the fresh result in a mixed digest',options,t=>{
- let store;
+test('direct summary shows exact outcomes, survives interrupted publication and deduplicates the mixed digest',options,t=>{
+ let store, interrupt=false, interrupted=false;
+ const webDist=process.env.PONDEROSA_TEST_ASSISTANT_SUMMARY_WEB_DIST;
  return withFixture(t,async f=>{
   const app=await assistant(f), chat=await f.createChat('Summary evidence');
-  const coordination=new CoordinationV3Store(store.sqlite);
-  const makeResult=async label=>{
+  const restrictedChat=await f.createChat('Private summary evidence');
+  const makeResult=async (chat,label,text)=>{
+   const coordination=new CoordinationV3Store(store.sqlite);
    const worker=await f.createIdleAgent(chat,label);
    f.plans.set(worker.id,[{output:false,run:async session=>{
-    f.ok(await f.tool(session,'ponderosa_update_request',{text:label+' terminal result'}));
+    f.ok(await f.tool(session,'ponderosa_update_request',{text}));
    }}]);
    const {requestIds:[requestId]}=coordination.coordinate({projectId:chat.projectId,conversationId:chat.id,
     actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:worker.id,
       lifetime:{kind:'indefinite'},payload:{text:label}}]});
-   return until(()=>{
-    const row=coordination.getRequest(requestId);
-    return row?.state==='completed'&&{requestId,version:row.version};
-   },label+' terminal outcome');
+   await f.settled(worker.id);
+   const row=coordination.getRequest(requestId);
+   assert.equal(row?.state,'completed');
+   return {requestId,version:row.version};
   };
-  const refs=await Promise.all(['First source','Second source','Fresh source'].map(makeResult));
-  const [first,second,fresh]=refs;
+  const exactInline='First source exact outcome\n~~~\n![Inactive image](https://example.invalid/image)';
+  const exactDownload=('Second source exact outcome\n'+'Extended verification. '.repeat(500)).trimEnd();
+  const [first,second,fresh,restricted]=await Promise.all([
+   makeResult(chat,'First source',exactInline),
+   makeResult(chat,'Second source',exactDownload),
+   makeResult(chat,'Fresh source','Fresh source terminal result'),
+   makeResult(restrictedChat,'Restricted source','Private outcome must stay in its Chat'),
+  ]);
+  await restrict(f,`/api/conversations/${restrictedChat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  const ledger=()=>store.sqlite.prepare('SELECT source_key key, communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? ORDER BY source_key').all(app.agentId);
   const summary=await run(f,store,app,async session=>{
-   const message={intent:'direct_to_user',text:'First and Second source verified',terminalResults:[first,second],idempotencyKey:'exact-summary'};
+   // The authored prose does not contain the verified results. An open code
+   // fence must not hide the server's outcomes or make worker Markdown active.
+   const message={intent:'direct_to_user',text:'Generic status text\n\n```',terminalResults:[first,second],idempotencyKey:'exact-summary'};
    const invalid=await f.tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:first.version+1}]});
    assert.equal(invalid.status,409);
+   assert.equal((await f.tool(session,'ponderosa_message',{...message,terminalResults:[first,restricted]})).status,409);
    store.sqlite.exec("CREATE TEMP TRIGGER interrupt_summary BEFORE INSERT ON assistant_report_sources BEGIN SELECT RAISE(ABORT,'fixture interrupted coverage'); END");
    try {
     assert.equal((await f.tool(session,'ponderosa_message',message)).status,409);
     assert.equal(store.sqlite.prepare("SELECT count(*) n FROM runtime_communications WHERE json_type(payload_json,'$.terminalResults')='array'").get().n,0);
+    assert.deepEqual(ledger(),[]);
    } finally {
     store.sqlite.exec('DROP TRIGGER interrupt_summary');
    }
-   const firstReply=f.ok(await f.tool(session,'ponderosa_message',message));
+   interrupt=true;
+   let firstReply;
+   try {
+    firstReply=f.ok(await f.tool(session,'ponderosa_message',message));
+    assert.equal(firstReply.recovering,true);
+    assert.equal(ledger().length,2);
+    assert.equal(store.getCommunicationEvent(app.projectId,firstReply.eventId),undefined);
+   } finally {
+    interrupt=false;
+   }
    const retry=f.ok(await f.tool(session,'ponderosa_message',message));
    assert.equal(retry.eventId,firstReply.eventId);
    assert.equal(retry.replayed,true);
@@ -236,7 +260,7 @@ test('verified direct summary coverage survives replay and leaves only the fresh
    assert.equal((await f.tool(session,'ponderosa_message',{...message,idempotencyKey:'duplicate-summary'})).status,409);
    return firstReply.eventId;
   });
-  const ledger=()=>store.sqlite.prepare('SELECT source_key key, communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? ORDER BY source_key').all(app.agentId);
+  assert(interrupted);
   const covered=ledger();
   assert.equal(covered.length,2);
   assert(covered.every(row=>row.id===summary));
@@ -245,10 +269,70 @@ test('verified direct summary coverage survives replay and leaves only the fresh
   const digest=await run(f,store,app,async session=>f.ok(await f.tool(session,'ponderosa_assistant_check',{})));
   assert.deepEqual(digest.sources,[`request:${fresh.requestId}:${fresh.version}`]);
   const messages=(await f.detail(app.agentId,'/api/branches/engine')).messages;
-  assert.equal(messages.filter(item=>item.communicationEventId===summary).length,1);
-  assert.equal(messages.filter(item=>item.communicationEventId===digest.communicationId).length,1);
+  const direct=messages.filter(item=>item.communicationEventId===summary);
+  assert.equal(direct.length,1);
+  assert(direct[0].text.includes(exactInline));
+  assert(direct[0].text.indexOf('Verified Request results') < direct[0].text.indexOf('Generic status text'));
+  const href=direct[0].text.match(/\[Download result [12]\]\(([^)]+)\)/)?.[1];
+  assert(href);
+  assert.equal(f.ok(await f.api('GET',href)),exactDownload);
+  const digestNotice=messages.filter(item=>item.communicationEventId===digest.communicationId);
+  assert.equal(digestNotice.length,1);
+  assert.match(digestNotice[0].text,/Fresh source terminal result/);
+  assert.doesNotMatch(JSON.stringify(messages),/Private outcome must stay in its Chat/);
   assert.equal(ledger().length,3);
- },{storeFactory:dir=>(store=new AgentStore(dir))});
+
+  if(webDist){
+   const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+   const origin=await f.listen();
+   const browser=await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true});
+   try {
+    const context=await browser.newContext({serviceWorkers:'block'});
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const page=await context.newPage();
+    await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
+    const frames=page.locator('[data-assistant-layout] .chat-message-frame');
+    const report=frames.filter({hasText:'Verified Request results'});
+    await report.getByRole('heading',{name:'Verified Request results'}).waitFor();
+    assert.equal(await report.count(),1);
+    assert((await report.locator('pre').allTextContents()).includes(exactInline));
+    assert.equal(await report.getByRole('img',{name:'Inactive image'}).count(),0);
+    const link=report.getByRole('link',{name:/Download result/});
+    assert.equal(await link.getAttribute('href'),href);
+    const [download]=await Promise.all([page.waitForEvent('download'),link.click()]);
+    assert.equal(await download.failure(),null);
+    assert.equal(await frames.filter({hasText:'Fresh source terminal result'}).count(),1);
+    assert.equal(await frames.filter({hasText:'Private outcome must stay in its Chat'}).count(),0);
+    console.log('Mounted Assistant rendered one exact inline result and downloaded the other from its verified link.');
+   } finally {
+    await browser.close();
+   }
+  }
+  const backedResult=await makeResult(chat,'Artifact-backed summary source','Outcome preserved in the inline document');
+  const backedId=await run(f,store,app,async session=>{
+   const message={intent:'direct_to_user',text:'Detailed summary. '.repeat(640),terminalResults:[backedResult],idempotencyKey:'backed-summary'};
+   const conflict=await f.tool(session,'ponderosa_message',{...message,document:{title:'Separate file',content:'Separate file contents'}});
+   assert.equal(conflict.status,400);
+   assert.equal(ledger().length,3);
+   return f.ok(await f.tool(session,'ponderosa_message',message)).eventId;
+  });
+  const backed=(await f.detail(app.agentId,'/api/branches/engine')).messages.find(row=>row.communicationEventId===backedId);
+  assert.equal(backed.document.presentation,'inline');
+  const contents=f.ok(await f.api('GET',backed.document.downloadUrl));
+  assert.match(contents,/Verified Request results[\s\S]*Outcome preserved in the inline document/);
+  assert.equal(ledger().filter(row=>row.id===backedId).length,1);
+ },{webDist,storeFactory:dir=>{
+  store=new AgentStore(dir);
+  const append=store.appendCommunicationEvent.bind(store);
+  store.appendCommunicationEvent=event=>{
+   if(interrupt && event.text.startsWith('### Verified Request results')){
+    interrupted=true;
+    throw Error('fixture interrupted summary publication');
+   }
+   return append(event);
+  };
+  return store;
+ }});
 });
 
 test('default ten-minute automation skips the provider without changes, and its interval is configurable',options,t=>{

@@ -17,14 +17,15 @@ export function recordAssistantResult(store: AgentStore, speaker: string, key: s
 export function requestResultVersion(store: AgentStore, requestId: string, version: number) {
   return store.sqlite.prepare(`SELECT r.project_id projectId,r.conversation_id chatId,r.requester_agent_id requesterId,
     r.recipient_agent_id agentId,u.id updateId,u.created_at createdAt,u.kind,
-    json_extract(u.payload_json,'$.text') text,r.communication_event_id sourceId
+    json_extract(u.payload_json,'$.text') text,json_extract(u.payload_json,'$.artifactId') artifactId,
+    r.communication_event_id sourceId
     FROM assistant_status_sources s JOIN coordination_requests r ON r.id=s.source_id
     JOIN coordination_request_updates u ON u.request_id=r.id AND u.resulting_version=s.source_version
       AND u.actor_kind='agent' AND u.actor_id=r.recipient_agent_id
     WHERE s.source_key=? AND u.kind IN ('completed','blocked','failed')`)
     .get(requestResultKey(requestId, version)) as {
       projectId: string; chatId: string | null; requesterId: string | null; agentId: string;
-      updateId: string; createdAt: string; kind: string; text: string | null; sourceId: string | null;
+      updateId: string; createdAt: string; kind: string; text: string | null; artifactId: string | null; sourceId: string | null;
     } | undefined;
 }
 
