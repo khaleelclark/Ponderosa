@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import type { BrowserProtocolConnection } from "./approved-chrome-connection.js";
 import { formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest,
-  type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormMapping } from "./runtime-form-contract.js";
+  type RuntimeFormBinding, type RuntimeFormBrowserInput, type RuntimeFormJsonEvidence, type RuntimeFormMapping } from "./runtime-form-contract.js";
 
 type PausedFormRequest = {
   requestId: string;
@@ -20,7 +20,7 @@ export class RuntimeFormBrowser {
   private readonly stop = new AbortController();
   private readonly bytes: Buffer;
   private readonly verified: RuntimeFormBrowserInput;
-  private binding?: { id: string; contextId: number; mapping: RuntimeFormMapping; suggestionValue?: string };
+  private binding?: { id: string; contextId: number; mapping: RuntimeFormMapping; evidence: RuntimeFormJsonEvidence };
   private suggestionValue?: string;
   private suggestionConflict = false;
   private attachment?: { directory: string; contextId: number; inputId: string };
@@ -184,11 +184,11 @@ export class RuntimeFormBrowser {
     const headers = Object.entries(request.headers);
     const contentType = headers.find(([name]) => name.toLowerCase() === "content-type")?.[1];
     const body = request.postData;
-    if (!this.uploadReceipt || !contentType || !/^application\/json(?:;\s*charset=utf-8)?$/iu.test(contentType) ||
+    if (!this.binding || !this.uploadReceipt || !contentType || !/^application\/json(?:;\s*charset=utf-8)?$/iu.test(contentType) ||
         headers.some(([name]) => name.toLowerCase() === "content-encoding") ||
         typeof body !== "string" || Buffer.byteLength(body) > 128 * 1024) return false;
     try {
-      return isDeepStrictEqual(JSON.parse(body), JSON.parse(runtimeFormJson(this.verified.packet, this.uploadReceipt, this.binding?.suggestionValue).bytes.toString("utf8")));
+      return isDeepStrictEqual(JSON.parse(body), JSON.parse(runtimeFormJson(this.verified.packet, this.uploadReceipt, this.binding.evidence).bytes.toString("utf8")));
     } catch { return false; }
   }
 
@@ -255,8 +255,9 @@ export class RuntimeFormBrowser {
       filePart: mapping.filePart, ...this.verified.packet.artifact, stagedId: this.attachment?.inputId };
   }
 
-  private async attest(contextId: number, id: string, mapping: RuntimeFormMapping, bind: boolean, activated = false): Promise<boolean> {
-    if (!this.attachment || (!this.verified.packet.network.upload && this.attachment.contextId !== contextId)) return false;
+  private async attest(contextId: number, id: string, mapping: RuntimeFormMapping, bind: boolean,
+    activated = false): Promise<RuntimeFormJsonEvidence | undefined> {
+    if (!this.attachment || (!this.verified.packet.network.upload && this.attachment.contextId !== contextId)) return;
     const expected = this.expected(mapping);
     const parameters = { id, bind, activated, expected, mapping, network: this.verified.packet.network };
     const result = await this.evaluate(contextId, `(async () => {
@@ -292,21 +293,54 @@ export class RuntimeFormBrowser {
       if (!valid()) return false;
       if (network.jsonRelease) {
         const controls = [];
-        for (const { selector, value } of Object.values(expected.controls)) {
+        const coveredRadios = new Set();
+        const radioValues = Object.create(null);
+        const normalize = value => value.replace(/\\s+/gu, " ").trim();
+        const visibleLabels = radio => [...radio.labels].filter(label =>
+          label.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && label.getClientRects().length);
+        const sameGroup = (radio, control) => radio === control ||
+          (control.name && radio.name === control.name && radio.form === control.form &&
+            radio.getRootNode() === control.getRootNode());
+        for (const [key, { selector, value }] of Object.entries(expected.controls)) {
           const matches = document.querySelectorAll(selector), control = matches[0];
           if (matches.length !== 1 || !(form.contains(control) || control?.form === form) ||
               !(control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) ||
-              control.type === "file" || control.multiple || controls.includes(control) || control.matches(":disabled")) return false;
-          const observed = control.type === "checkbox" ? String(control.checked)
-            : control.type === "radio" && !control.checked ? undefined : control.value;
-          if (observed !== value || (!bind && bound.controls[controls.length] !== control)) return false;
+              control.type === "file" || control.multiple || controls.includes(control) || control.matches(":disabled") ||
+              (!bind && bound.controls[controls.length] !== control)) return false;
+          if (network.jsonRelease.fields[key]?.type === "radio") {
+            if (!(control instanceof HTMLInputElement) || control.type !== "radio" || !control.checked ||
+                !control.hasAttribute("value") || !/^[\\w.:%-]{1,200}$/u.test(control.value)) return false;
+            const label = normalize(value);
+            const labels = visibleLabels(control);
+            if (labels.length !== 1 || normalize(labels[0].innerText) !== label) return false;
+            const group = [...document.querySelectorAll('input[type="radio"]')].filter(radio => sameGroup(radio, control));
+            if (group.some(radio => radio !== control &&
+                (radio.checked || visibleLabels(radio).some(other => normalize(other.innerText) === label)))) return false;
+            for (const radio of group) coveredRadios.add(radio);
+            radioValues[key] = control.value;
+          } else {
+            const observed = control.type === "checkbox" ? String(control.checked)
+              : control.type === "radio" && !control.checked ? undefined : control.value;
+            if (observed !== value) return false;
+          }
           controls.push(control);
         }
         const required = form instanceof HTMLFormElement ? [...form.elements] : [...form.querySelectorAll("[required]")];
         if (required.some(control => control.required && !control.matches(":disabled") && !controls.includes(control) &&
-            !(file && reviewed.id === expected.stagedId && reviewed.input === control))) return false;
-        if (bind) globalThis.ponderosaRuntimeForm = { id, form, button, controls };
-        return true;
+            !coveredRadios.has(control) && !(file && reviewed.id === expected.stagedId && reviewed.input === control))) return false;
+        const rule = network.jsonRelease.reference;
+        let node, reference;
+        if (rule) {
+          const matches = document.querySelectorAll(rule.selector);
+          node = matches[0];
+          if (location.href !== rule.document || matches.length !== 1 || (!bind && bound.referenceNode !== node)) return false;
+          if (node instanceof HTMLInputElement && node.type === "hidden" &&
+              !node.matches(":disabled") && (form.contains(node) || node.form === form)) reference = node.value;
+          if (node instanceof HTMLMetaElement && document.head.contains(node)) reference = node.content;
+          if (typeof reference !== "string" || !/^[\\w.:%-]{1,200}$/u.test(reference)) return false;
+        }
+        if (bind) globalThis.ponderosaRuntimeForm = { id, form, button, controls, referenceNode: node };
+        return { radioValues, reference };
       }
       const values = [...new FormData(form, button)].filter(([, value]) => !(value instanceof File) || value.size || value.name);
       if (values.length !== Object.keys(expected.fields).length + Number(Boolean(expected.filePart)) ||
@@ -317,7 +351,7 @@ export class RuntimeFormBrowser {
       if (bind) globalThis.ponderosaRuntimeForm = { id, form, button };
       return true;
     })()`);
-    return result.value === true;
+    return result.value === true ? {} : formObject(result.value) as RuntimeFormJsonEvidence | undefined;
   }
 
   async bind(mapping: RuntimeFormMapping) {
@@ -329,7 +363,8 @@ export class RuntimeFormBrowser {
     if (this.verified.packet.network.suggestion?.choice && !suggestionValue) {
       throw new Error("The reviewed suggestion could not be verified.");
     }
-    if (!await this.attest(contextId, id, verified, true)) {
+    const evidence = await this.attest(contextId, id, verified, true);
+    if (!evidence) {
       const required = await this.evaluate(contextId, `(() => {
         const form = document.querySelector(${JSON.stringify(mapping.form)});
         const controls = form instanceof HTMLFormElement ? [...form.elements] : [...(form?.querySelectorAll("[required]") ?? [])];
@@ -344,16 +379,20 @@ export class RuntimeFormBrowser {
       };
       throw new Error("Form values, required controls, destination, or the reviewed attachment could not be verified.");
     }
-    this.binding = { id, contextId, mapping: verified, suggestionValue };
+    this.binding = { id, contextId, mapping: verified, evidence: { ...evidence, suggestion: suggestionValue } };
     return { status: "prepared" as const, binding: { id, pageId: this.pageId } };
   }
 
   async verify(binding: RuntimeFormBinding) {
     const bound = this.binding;
-    if (!bound || binding.id !== bound.id || binding.pageId !== this.pageId || bound.suggestionValue !== this.suggestionValue ||
-        bound.contextId !== await this.world() || !await this.attest(bound.contextId, bound.id, bound.mapping, false)) {
+    if (!bound || binding.id !== bound.id || binding.pageId !== this.pageId || bound.contextId !== await this.world()) {
       throw new Error("The bound document, form or approved values changed.");
     }
+    const matchesBinding = async (activated: boolean) => {
+      const current = await this.attest(bound.contextId, bound.id, bound.mapping, false, activated);
+      return current !== undefined && isDeepStrictEqual(bound.evidence, { ...current, suggestion: this.suggestionValue });
+    };
+    if (!await matchesBinding(false)) throw new Error("The bound document, form or approved values changed.");
     let finish!: (seen: ReleaseWitness) => void;
     const captured = new Promise<ReleaseWitness>(resolve => { finish = resolve; });
     const timeout = setTimeout(() => finish("missing"), 1800);
@@ -377,11 +416,10 @@ export class RuntimeFormBrowser {
       clearTimeout(timeout);
       this.releaseCapture = undefined;
     }
-    if (!await this.attest(bound.contextId, bound.id, bound.mapping, false, true) ||
-        bound.suggestionValue !== this.suggestionValue) {
+    if (!await matchesBinding(true)) {
       throw new Error("The bound document, form or approved values changed.");
     }
-    return { mapping: bound.mapping, uploadReceipt: this.uploadReceipt, suggestionValue: bound.suggestionValue, artifact: this.verified.artifact };
+    return { mapping: bound.mapping, uploadReceipt: this.uploadReceipt, evidence: bound.evidence, artifact: this.verified.artifact };
   }
 
   async close() {

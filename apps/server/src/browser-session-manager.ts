@@ -1,4 +1,4 @@
-import type { RuntimeFormBinding, RuntimeFormBrowserInput, RuntimeFormMapping, RuntimeFormPacket } from "./runtime-form-contract.js";
+import type { RuntimeFormBinding, RuntimeFormBrowserInput, RuntimeFormJsonEvidence, RuntimeFormMapping, RuntimeFormPacket } from "./runtime-form-contract.js";
 import { NATIVE_PREPARATION_WINDOW_MS } from "./native-guarded-fixture.js";
 import {networkCursorPattern, noNetworkEvidence, type BrowserNetworkResult} from "@ponderosa/core";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
@@ -1970,7 +1970,7 @@ export class BrowserSessionManager {
 
   verifyRuntimeForm<T>(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string,
     binding: RuntimeFormBinding,
-    action: (verified: { mapping: RuntimeFormMapping; uploadReceipt?: string; suggestionValue?: string; artifact: RuntimeFormBrowserInput["artifact"] },
+    action: (verified: { mapping: RuntimeFormMapping; uploadReceipt?: string; evidence: RuntimeFormJsonEvidence; artifact: RuntimeFormBrowserInput["artifact"] },
       check: () => void) => Promise<T>) {
     const session = this.runtimeFormSession(scope, owner, packetHash);
     return this.pageAction(scope, session, "agent", owner.controlEpoch, async driver => {

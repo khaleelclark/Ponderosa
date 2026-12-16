@@ -51,7 +51,8 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
     const hold = (reason: string) => ({ status: "blocked", reason });
     if (!body || body.agentId !== agentId || body.conversationId !== chatId) return hold("wrong_browser_owner");
     if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",
-      release: "one-shot-multipart", releaseEncodings: ["multipart", "json"], uploadEncodings: ["multipart", "raw"], liveEmployerForms: false };
+      release: "one-shot-multipart", releaseEncodings: ["multipart", "json"],
+      jsonValueSources: ["radio-label", "document-reference"], uploadEncodings: ["multipart", "raw"], liveEmployerForms: false };
     const packet = parseRuntimeFormPacket(body.packet);
     if (!packet || JSON.stringify(packet).length > 28 * 1024) return hold("unsupported_packet_or_network_manifest");
     const packetHash = sha(packet);
@@ -134,7 +135,7 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
       if (body.kind !== "release" || typeof binding?.id !== "string" || !uuid.test(binding.id) ||
           typeof binding.pageId !== "string" || !uuid.test(binding.pageId)) return hold("exact_form_binding_required");
       return await manager.verifyRuntimeForm(scope, owner, packetHash, { id: binding.id, pageId: binding.pageId },
-        async ({ mapping, uploadReceipt, suggestionValue, artifact }, check) => {
+        async ({ mapping, uploadReceipt, evidence: jsonEvidence, artifact }, check) => {
           const fields = Object.fromEntries(Object.entries(mapping.parts ?? {}).map(([id, name]) => [name, packet.answers[id]!]));
           const upload = packet.network.upload;
           if (upload) {
@@ -144,7 +145,7 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
           const bytes = Buffer.from(artifact.base64, "base64");
           if (createHash("sha256").update(bytes).digest("hex") !== packet.artifact.sha256) return hold("reviewed_attachment_changed");
           const form = packet.network.jsonRelease
-            ? runtimeFormJson(packet, uploadReceipt!, suggestionValue)
+            ? runtimeFormJson(packet, uploadReceipt!, jsonEvidence)
             : await runtimeFormMultipart(fields, mapping.filePart ? { ...artifact, bytes, part: mapping.filePart } : undefined);
           const fresh = await verifyApproval({ projectId, chatId, agentId, decisionId: packet.decisionId }, packet, packetHash);
           check();

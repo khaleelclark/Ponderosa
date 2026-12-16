@@ -4,10 +4,17 @@ import { request } from "node:http";
 type RuntimeFormUpload = { url: string; receiptProperty: string; finalPart: string } &
   ({ encoding?: undefined; part: string } | { encoding: "raw"; part?: undefined });
 
-type JsonFormField = { path: string[]; type?: "boolean" | "number" | "suggestion" };
+type JsonFormField = { path: string[]; type?: "boolean" | "number" | "suggestion" | "radio" };
 interface JsonFormRelease {
   fields: Record<string, JsonFormField>;
   upload: string[];
+  reference?: { path: string[]; document: string; selector: string };
+}
+
+export interface RuntimeFormJsonEvidence {
+  suggestion?: string;
+  radioValues?: Record<string, string>;
+  reference?: string;
 }
 
 export interface RuntimeFormNetwork {
@@ -77,26 +84,38 @@ export function runtimeFormAvailable(): boolean {
 const validJsonPath = (path: unknown): path is string[] => Array.isArray(path) && path.length > 0 && path.length <= 6 &&
   path.every(key => matches(key, part) && !["__proto__", "constructor", "prototype"].includes(key));
 
-function parseJsonRelease(value: unknown, answers: Record<string, unknown>, choiceAnswer?: string): JsonFormRelease | undefined {
+function parseJsonRelease(value: unknown, answers: Record<string, unknown>, documents: string[], choiceAnswer?: string): JsonFormRelease | undefined {
   const json = formObject(value), fields = formObject(json?.fields);
   if (!json || !fields || !validJsonPath(json.upload)) return;
-  const paths = [json.upload];
+  const reference = formObject(json.reference);
+  if (json.reference !== undefined && (!reference || !validJsonPath(reference.path) ||
+      !bounded(reference.document, 2048) || !documents.includes(reference.document) ||
+      !bounded(reference.selector, 500) || !reference.selector.trim())) return;
+  const paths: string[][] = [];
+  const addPath = (path: string[]) => {
+    if (paths.some(other => other.slice(0, Math.min(other.length, path.length)).every((key, i) => key === path[i]))) return false;
+    paths.push(path);
+    return true;
+  };
+  addPath(json.upload);
+  if (reference && !addPath(reference.path as string[])) return;
   const parsed: [string, JsonFormField][] = [];
   for (const [id, value] of Object.entries(fields)) {
     const field = formObject(value), answer = answers[id];
     if (!Object.hasOwn(answers, id) || !field || !validJsonPath(field.path) ||
-        (field.type !== undefined && field.type !== "number" && field.type !== "boolean" &&
+        (field.type !== undefined && field.type !== "number" && field.type !== "boolean" && field.type !== "radio" &&
           !(field.type === "suggestion" && id === choiceAnswer)) ||
+        (field.type === "radio" && (typeof answer !== "string" || !answer.trim())) ||
         (field.type === "number" && (!Number.isFinite(Number(answer)) || JSON.stringify(Number(answer)) !== answer)) ||
         (field.type === "boolean" && answer !== "true" && answer !== "false")) return;
-    const path = field.path;
-    if (paths.some(other => other.slice(0, Math.min(other.length, path.length)).every((key, i) => key === path[i]))) return;
-    paths.push(path);
-    parsed.push([id, { path, ...(field.type && { type: field.type }) }]);
+    if (!addPath(field.path)) return;
+    parsed.push([id, { path: field.path, ...(field.type && { type: field.type }) }]);
   }
   if (!parsed.length) return;
   parsed.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  return { fields: Object.fromEntries(parsed), upload: json.upload };
+  return { fields: Object.fromEntries(parsed), upload: json.upload,
+    ...(reference && { reference: { path: reference.path as string[], document: reference.document as string,
+      selector: reference.selector as string } }) };
 }
 
 export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | undefined {
@@ -141,7 +160,8 @@ export function parseRuntimeFormPacket(value: unknown): RuntimeFormPacket | unde
   if (suggestion?.choice !== undefined && (!choice || !matches(choice.label, part) || !matches(choice.value, part) ||
       choice.label === choice.value || (choice.items !== undefined && !validJsonPath(choice.items)))) return;
   const jsonRelease = network.jsonRelease === undefined ? undefined
-    : parseJsonRelease(network.jsonRelease, answers, choice ? suggestion?.answer as string : undefined);
+    : parseJsonRelease(network.jsonRelease, answers, [entry.href, ...(documents ?? []).map(url => url!.href)],
+      choice ? suggestion?.answer as string : undefined);
   if ((network.jsonRelease !== undefined && (!upload || !jsonRelease)) ||
       (choice && jsonRelease?.fields[suggestion!.answer as string]?.type !== "suggestion")) return;
   return {
@@ -179,6 +199,7 @@ export function parseRuntimeFormMapping(value: unknown, packet: RuntimeFormPacke
     if (!controls || mapping.parts !== undefined || mapping.filePart !== undefined ||
         !Object.keys(controls).length ||
         (packet.network.suggestion?.choice && !Object.hasOwn(controls, packet.network.suggestion.answer)) ||
+        Object.entries(jsonRelease.fields).some(([id, field]) => field.type === "radio" && !Object.hasOwn(controls, id)) ||
         Object.entries(controls).some(([id, selector]) => !Object.hasOwn(packet.answers, id) ||
           !bounded(selector, 500) || !selector.trim()) ||
         Object.keys(packet.answers).some(id => !Object.hasOwn(controls, id) && !Object.hasOwn(jsonRelease.fields, id))) return;
@@ -231,7 +252,7 @@ export async function runtimeFormMultipart(
   return { bytes: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get("content-type")! };
 }
 
-export function runtimeFormJson(packet: RuntimeFormPacket, uploadReceipt: string, suggestionValue?: string) {
+export function runtimeFormJson(packet: RuntimeFormPacket, uploadReceipt: string, evidence: RuntimeFormJsonEvidence) {
   const json = packet.network.jsonRelease!;
   const body: Record<string, unknown> = Object.create(null);
   const put = (path: string[], value: string | number | boolean) => {
@@ -241,14 +262,21 @@ export function runtimeFormJson(packet: RuntimeFormPacket, uploadReceipt: string
   };
   for (const [id, { path, type }] of Object.entries(json.fields)) {
     const answer = packet.answers[id]!;
-    if (type === "suggestion") {
-      if (!suggestionValue || !formId.test(suggestionValue)) throw new Error("The reviewed suggestion could not be verified.");
-      put(path, suggestionValue);
+    if (type === "suggestion" || type === "radio") {
+      const value = type === "suggestion" ? evidence.suggestion : evidence.radioValues?.[id];
+      if (typeof value !== "string" || !formId.test(value)) throw new Error("The reviewed choice could not be verified.");
+      put(path, value);
     } else {
       put(path, type === "number" ? Number(answer) : type === "boolean" ? answer === "true" : answer);
     }
   }
   put(json.upload, uploadReceipt);
+  if (json.reference) {
+    if (typeof evidence.reference !== "string" || !formId.test(evidence.reference)) {
+      throw new Error("The document reference could not be verified.");
+    }
+    put(json.reference.path, evidence.reference);
+  }
   return { bytes: Buffer.from(JSON.stringify(body)), contentType: "application/json" };
 }
 

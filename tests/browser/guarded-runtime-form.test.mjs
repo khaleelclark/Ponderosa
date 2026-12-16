@@ -71,6 +71,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   const plainLog = [], dynamicLog = [], rawLog = [], jsonLog = [], uploads = [], rawUploads = [];
   let mode = 'normal';
   let duplicateSuggestion = false;
+  const documentReferences = new Set();
   const issue = `fetch("/release", { method: "POST", body: "script attempt" }).catch(() => {});
     fetch("${sink}/leak?value=unapproved", { mode: "no-cors" }).catch(() => {});
     const frame = document.createElement("iframe");
@@ -83,8 +84,16 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   const fixture = (html, script, log, rawUpload = false) => async (req, res) => {
     const url = new URL(req.url, 'http://fixture.test');
     if (req.method === 'GET' && url.pathname === '/intake') {
-      const page = url.searchParams.has('check') ? html.replace('<script',
+      let page = url.searchParams.has('check') ? html.replace('<script',
         '<label><input id="user-step" type="checkbox"> Confirm this example</label><script') : html;
+      if (page.includes('SYNTHETIC_DOCUMENT_NONCE')) {
+        const nonce = randomUUID();
+        documentReferences.add('page-' + nonce);
+        page = page.replace('SYNTHETIC_DOCUMENT_NONCE', nonce);
+        if (url.searchParams.has('meta-reference')) {
+          page = '<meta data-role="document-reference">' + page.replace('<input type="hidden" data-role="document-reference">', '');
+        }
+      }
       return res.writeHead(200, { 'content-type': 'text/html' }).end(page);
     }
     if (req.method === 'GET' && url.pathname === '/page.js') return res.writeHead(200, { 'content-type': 'text/javascript' }).end(issue + script);
@@ -115,6 +124,9 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     if (contentType === 'application/json') {
       row.json = JSON.parse(body);
       row.forwardedPageHeader = req.headers['x-page'];
+      if (!documentReferences.has(row.json.context?.reference) || row.json.details?.cadence !== 'slot:7') {
+        return res.writeHead(422).end();
+      }
     } else {
       const form = await input.formData();
       for (const [name, value] of form) row.parts.push([name, typeof value === 'string' ? value : sha(Buffer.from(await value.arrayBuffer()))]);
@@ -131,17 +143,29 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   `, plainLog));
   const dynamicOrigin = await listen(t, fixture(dynamic, dynamicScript(), dynamicLog));
   const rawOrigin = await listen(t, fixture(dynamic, dynamicScript(true), rawLog, true));
-  const jsonHtml = `<form>
+  const jsonHtml = `<meta name="fixture-seed" content="SYNTHETIC_DOCUMENT_NONCE"><form>
     <label>City <input data-role="city" required></label>
     <label>Authorized contact <input type="checkbox" data-role="contact"></label>
+    <label><input type="radio" name="interval" value="slot:7" data-option="first" required> Every <span>other</span> week</label>
+    <label><input type="radio" name="interval" value="slot:8" data-option="second" required> Every week</label>
     <label>Reviewed portfolio <input type="file" data-role="file"></label>
     <output></output><button type="button">Continue</button>
     <input type="hidden" data-role="region">
     <input type="hidden" data-role="ref">
-    <label>Exercise <select data-role="exercise"><option>match</option><option>extra</option><option>wrong ref</option><option>wrong region</option><option>pause</option></select></label>
+    <input type="hidden" data-role="document-reference">
+    <label>Exercise <select data-role="exercise"><option>match</option><option>extra</option><option>wrong ref</option><option>wrong region</option><option>pause</option><option>wrong reference</option><option>changed node</option><option>duplicate label</option><option>changed radio token</option></select></label>
     </form><script src="/page.js"></script>`;
   const jsonScript = `
     const control = role => document.querySelector('[data-role="' + role + '"]');
+    const referenceNode = control("document-reference");
+    const referenceValue = 'page-' + document.querySelector('meta[name="fixture-seed"]').content;
+    if (referenceNode instanceof HTMLMetaElement) referenceNode.content = referenceValue;
+    else referenceNode.value = referenceValue;
+    control("exercise").onchange = () => {
+      const text = document.querySelector('[data-option="second"]').closest('label').lastChild;
+      text.textContent = control("exercise").value === 'duplicate label' ? ' Every other week' : ' Every week';
+      document.querySelector('[data-option="first"]').value = 'slot:7';
+    };
     control("city").oninput = async () => {
       const [choice] = await fetch('/suggest?q=' + encodeURIComponent(control("city").value)).then(r => r.json());
       const option = document.createElement("button");
@@ -162,11 +186,20 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     document.querySelector("form > button").onclick = () => {
       const mode = control("exercise").value;
       if (mode === "pause") return;
-      const body = { details: { region: control("region").value, contact: control("contact").checked },
-        portfolio: control("ref").value };
+      const radio = document.querySelector('input[name="interval"]:checked');
+      const reference = control("document-reference");
+      const body = { details: { region: control("region").value, contact: control("contact").checked, cadence: radio?.value },
+        portfolio: control("ref").value, context: {
+          reference: reference instanceof HTMLMetaElement ? reference.content : reference.value } };
       if (mode === "extra") body.unreviewed = "extra";
       if (mode === "wrong ref") body.portfolio = "wrong";
       if (mode === "wrong region") body.details.region = "wrong";
+      if (mode === "wrong reference") body.context.reference = "wrong";
+      if (mode === "changed radio token") radio.value = "slot:9";
+      if (mode === "changed node") {
+        const ref = control("document-reference");
+        ref.replaceWith(ref.cloneNode());
+      }
       for (let i = 0; i < 2; i++) fetch("/release", {
         method: "POST", headers: { "Content-Type": "application/json", "X-Page": "never forwarded" },
         body: JSON.stringify(body)
@@ -383,26 +416,30 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   t.diagnostic('Raw upload: one exact artifact, zero application POSTs before release, one POST and acceptance after release.');
   t.diagnostic('Page headers were stripped. Wrong encoding, changed manifest and replay produced zero additional requests.');
   assert.deepEqual(capability.releaseEncodings, ['multipart', 'json']);
+  assert.deepEqual(capability.jsonValueSources, ['radio-label', 'document-reference']);
   const field = role => `[data-role="${role}"]`;
-  const makeJson = () => {
+  const makeJson = (referenceInMeta = false) => {
     const packet = makePacket(jsonOrigin, true);
-    packet.answers = { city: 'North Ridge', contact: 'true' };
+    if (referenceInMeta) packet.network.entry += '?meta-reference';
+    packet.answers = { cadence: 'Every other week', city: 'North Ridge', contact: 'true' };
     packet.network.suggestion.answer = 'city';
     packet.network.suggestion.choice = { label: 'label', value: 'value' };
     packet.network.upload = { url: jsonOrigin + '/store-document', encoding: 'raw',
       receiptProperty: 'attachment', finalPart: 'unused-multipart-part' };
     packet.network.jsonRelease = { fields: { contact: { path: ['details', 'contact'], type: 'boolean' },
-      city: { path: ['details', 'region'], type: 'suggestion' } }, upload: ['portfolio'] };
+      city: { path: ['details', 'region'], type: 'suggestion' }, cadence: { path: ['details', 'cadence'], type: 'radio' } },
+    upload: ['portfolio'], reference: { path: ['context', 'reference'], document: packet.network.entry, selector: field('document-reference') } };
     return packet;
   };
   const mapping = { form: 'form', submit: 'form > button',
-    controls: { city: field('city'), contact: field('contact') } };
+    controls: { city: field('city'), contact: field('contact'), cadence: '[data-option="first"]' } };
   const prepareJson = async packet => {
     const session = await claim(packet);
     assert.equal((await API('bind', packet, { ...session, mapping })).status, 'blocked');
     await manager.act(scope(), { action: 'fill', selector: field('city'), text: 'North' });
     await manager.act(scope(), { action: 'click', selector: 'output button' });
     await manager.act(scope(), { action: 'click', selector: field('contact') });
+    await manager.act(scope(), { action: 'click', selector: '[data-option="first"]' });
     assert.equal((await API('attach', packet, { ...session, selector: field('file') })).status, 'preparing');
     for (let i = 0; i < 30; i++) {
       const state = await API('state', packet, session);
@@ -425,7 +462,10 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     return { ...session, binding: bound.binding };
   };
   const wrongManifest = makeJson();
-  wrongManifest.network.jsonRelease.upload = ['details'];
+  wrongManifest.network.jsonRelease.reference.path = ['details'];
+  assert.equal((await API('open', wrongManifest)).reason, 'unsupported_packet_or_network_manifest');
+  wrongManifest.network.jsonRelease.reference.path = ['context', 'reference'];
+  wrongManifest.network.jsonRelease.reference.document = plainOrigin + '/intake';
   assert.equal((await API('open', wrongManifest)).reason, 'unsupported_packet_or_network_manifest');
 
   const ambiguous = makeJson();
@@ -444,14 +484,29 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
     for (let i = 0; i < keyCount; i++) await manager.act(scope(), { action: 'key', key: 'ArrowDown' });
     await manager.act(scope(), { action: 'key', key: 'Enter' });
   };
-  for (const key of [1, 2, 3, 4]) {
+  for (const key of [1, 2, 3, 4, 5]) {
     await exercise(key);
     const denied = await API('release', json, scripted);
     assert.equal(denied.code, key === 4 ? 'user_check_required' : 'scripted_release_payload_unverified', JSON.stringify(denied));
     assert.equal((await API('read_attempt', json)).status, 'not_released');
     assert.equal(jsonLog.length, 0);
   }
+  await exercise(7);
+  assert.equal((await API('release', json, scripted)).status, 'blocked');
+  await exercise(8);
+  assert.equal((await API('release', json, scripted)).status, 'blocked');
+  await exercise(6);
+  assert.equal((await API('release', json, scripted)).status, 'blocked');
+  assert.equal((await API('read_attempt', json)).status, 'not_released');
+  assert.equal(jsonLog.length, 0);
   await exercise(0);
+  await manager.act(scope(), { action: 'click', selector: '[data-option="second"]' });
+  assert.equal((await API('bind', json, { ...scripted, mapping: { ...mapping,
+    controls: { ...mapping.controls, cadence: '[data-option="second"]' } } })).status, 'blocked');
+  await manager.act(scope(), { action: 'click', selector: '[data-option="first"]' });
+  const rebound = await API('bind', json, { ...scripted, mapping });
+  assert.equal(rebound.status, 'prepared', JSON.stringify(rebound));
+  scripted.binding = rebound.binding;
   assert.equal((await API('release', json, { ...scripted, binding: { ...scripted.binding, pageId: randomUUID() } })).status, 'blocked');
   assert.equal((await API('release', json, { ...scripted, controlEpoch: scripted.controlEpoch - 1 })).status, 'blocked');
   assert.equal((await API('release', json, { ...scripted, runId: randomUUID() })).status, 'blocked');
@@ -464,7 +519,10 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   mode = 'drop-after';
   assert.equal((await API('release', json, scripted)).status, 'released_or_unknown');
   assert.equal(jsonLog.length, 1);
-  assert.deepEqual(jsonLog[0].json, { details: { region: 'north-123', contact: true }, portfolio: 'stored-direct' });
+  const reference = jsonLog[0].json.context.reference;
+  assert.ok(documentReferences.has(reference));
+  assert.deepEqual(jsonLog[0].json, { details: { region: 'north-123', contact: true, cadence: 'slot:7' },
+    portfolio: 'stored-direct', context: { reference } });
   assert.equal(jsonLog[0].forwardedPageHeader, undefined);
   assert.equal((await API('close', json, scripted)).status, 'closed');
   await app.close();
@@ -483,14 +541,18 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   assert.equal((await API('release', noCommit, missing)).status, 'released_or_unknown');
   assert.equal(jsonLog.length, 2);
   assert.equal((await API('close', noCommit, missing)).status, 'closed');
-  const observed = makeJson();
+  const observed = makeJson(true);
   const success = await prepareJson(observed);
   mode = 'normal';
   assert.equal((await API('release', observed, success)).status, 'acceptance_observed');
   assert.equal(jsonLog.length, 3);
+  assert.notEqual(jsonLog[2].json.context.reference, reference);
+  assert.ok(documentReferences.has(jsonLog[2].json.context.reference));
   assert.equal((await API('close', observed, success)).status, 'closed');
   assert.equal(stray, 0);
   t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
+  t.diagnostic('Radio label bound to its opaque value. Hidden-input and metadata references were bound to their exact document.');
+  t.diagnostic('Duplicate labels, a changed radio value, wrong references and a replaced source node dispatched zero requests.');
 
 
 });
