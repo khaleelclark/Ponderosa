@@ -12,6 +12,7 @@ import Fastify from '../../apps/server/node_modules/fastify/fastify.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
 import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
+import { registerBrowserRoutes } from '../../apps/server/dist/routes/browsers.js';
 import { registerGuardedFormRoute } from '../../apps/server/dist/guarded-browser-form.js';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -65,7 +66,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   const bytes = Buffer.from('reviewed synthetic résumé\n');
   const projectId = randomUUID(), conversationId = randomUUID(), agentId = randomUUID(), artifactId = randomUUID();
   const token = randomBytes(32).toString('base64url');
-  let runId = randomUUID(), authorized = true, admitted = true, app, browserClient, broker, manager, profiles;
+  let runId = randomUUID(), authorized = true, admitted = true, runEnded = false, app, browserClient, broker, manager, profiles;
   let stray = 0;
   const sink = await listen(t, (_req, res) => { stray++; res.writeHead(200).end(); });
   const plainLog = [], dynamicLog = [], rawLog = [], jsonLog = [], uploads = [], rawUploads = [];
@@ -224,7 +225,7 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   });
   const scope = () => ({ projectId, agentId: 'chat-browser:v1:' + conversationId, runId: 'chat:v1:' + conversationId,
     conversationId, owner: { version: 1, kind: 'chat', conversationId }, actorAgentId: agentId, actorRunId: runId });
-  const activeScope = (agent, run, chat, discovery) => agent === agentId && run === runId && chat === conversationId &&
+  const activeScope = (agent, run, chat, discovery) => !runEnded && agent === agentId && run === runId && chat === conversationId &&
     (admitted || discovery) ? scope() : undefined;
   const socket = path.join(root, 'broker.sock');
   new AgentStore(data).close();
@@ -241,6 +242,18 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
       } : undefined, profiles, () => true, true);
     app = Fastify({ logger: false });
     registerGuardedFormRoute(app, data, manager, activeScope, async () => () => authorized);
+    registerBrowserRoutes(app, {
+      browserProfiles: { savedBrowser: () => undefined },
+      browserSessions: manager, projectBrowserSessions: manager, liveSseClosures: new Set(),
+      projectExists: id => id === scope().agentId, projectDeletionInProgress: () => false,
+      projectBrowserScope: id => {
+        assert.equal(id, scope().agentId);
+        return { ...scope(), actorAgentId: undefined, actorRunId: undefined };
+      },
+      projectBrowserDto: (_id, session) => session,
+      getProjectBrowserGrant: () => undefined,
+      deleteProjectBrowserGrant: () => {},
+    });
     return app.listen({ host: '127.0.0.1', port: 0 });
   };
   let address = await open();
@@ -549,6 +562,30 @@ test('guarded runtime forms mediate multipart and raw uploads and fence release 
   assert.notEqual(jsonLog[2].json.context.reference, reference);
   assert.ok(documentReferences.has(jsonLog[2].json.context.reference));
   assert.equal((await API('close', observed, success)).status, 'closed');
+  const hold = makePacket(plainOrigin, false);
+  const heldSession = await claim(hold);
+  const rawBeforeCleanup = plainLog.length;
+  const operatorClose = (sessionId, expectedControlEpoch) => app.inject({
+    method: 'POST', url: `/api/projects/${scope().agentId}/browser/close`,
+    payload: { sessionId, expectedControlEpoch },
+  });
+  runEnded = true;
+  assert.equal((await API('close', hold, heldSession)).reason, 'active_browser_grant_required');
+  assert.equal((await operatorClose(heldSession.sessionId, heldSession.controlEpoch - 1)).statusCode, 409);
+  assert.equal(manager.get(scope().agentId).status, 'ready');
+  assert.equal((await operatorClose(heldSession.sessionId, heldSession.controlEpoch)).statusCode, 200);
+  assert.equal(manager.get(scope().agentId).status, 'closed');
+
+  runEnded = false;
+  runId = randomUUID();
+  const successor = await claim(makePacket(plainOrigin, false));
+  runEnded = true;
+  assert.equal((await operatorClose(heldSession.sessionId, heldSession.controlEpoch)).statusCode, 409);
+  assert.equal(manager.get(scope().agentId).id, successor.sessionId);
+  assert.equal(manager.get(scope().agentId).status, 'ready');
+  assert.equal((await operatorClose(successor.sessionId, successor.controlEpoch)).statusCode, 200);
+  assert.equal(plainLog.length, rawBeforeCleanup);
+  t.diagnostic('Operator exact close after Run expiry preserved the replacement and sent zero requests.');
   assert.equal(stray, 0);
   t.diagnostic('JSON: three fenced releases, three raw application POSTs and two acceptances; no replay or premature send.');
   t.diagnostic('Radio label bound to its opaque value. Hidden-input and metadata references were bound to their exact document.');

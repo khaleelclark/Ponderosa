@@ -484,6 +484,32 @@ export function registerBrowserRoutes(
     },
   );
 
+  app.post<{
+    Params: { projectId: string };
+    Body: { sessionId?: string; expectedControlEpoch?: number };
+  }>(`${projectBrowserRoute}/close`, async (request, reply) => {
+    const { projectId } = request.params;
+    const blocked = projectMutationGuard(projectId, reply);
+    if (blocked) return blocked;
+    const { sessionId, expectedControlEpoch } = request.body ?? {};
+    if (typeof sessionId !== "string" || !sessionId || !Number.isSafeInteger(expectedControlEpoch)) {
+      return reply.code(400).send({ error: "A current browser session and control epoch are required." });
+    }
+    try {
+      const scope = projectBrowserScope(projectId);
+      const grant = getProjectBrowserGrant(projectId);
+      const session = await projectBrowserSessions.close(scope, "operator_closed", {
+        sessionId, controlEpoch: expectedControlEpoch!,
+      });
+      if (projectBrowserSessions.get(scope.agentId)?.id === sessionId && getProjectBrowserGrant(projectId) === grant) {
+        deleteProjectBrowserGrant(projectId);
+      }
+      return projectBrowserDto(projectId, session);
+    } catch (error) {
+      return browserRouteError(reply, error);
+    }
+  });
+
   app.delete<{ Params: { projectId: string } }>(projectBrowserRoute, async (request, reply) => {
     const blocked = projectMutationGuard(request.params.projectId, reply);
     if (blocked) return blocked;

@@ -559,3 +559,80 @@ test('Chrome effects are never repeated when acknowledgement or a post-dispatch 
     assert.equal(grants.get(ownerId), grant);
   });
 });
+
+test('operator exact close cleans only the matching disposable Chat browser without a Run', async t => {
+  const { default: Fastify } = await import('../../apps/server/node_modules/fastify/fastify.js');
+  const { registerBrowserRoutes } = await import('../../apps/server/dist/routes/browsers.js');
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-exact-close-'));
+  const app = Fastify(), grants = new Map(), scopes = new Map(), drivers = [];
+  const manager = new BrowserSessionManager(root, async () => {
+    const driver = {
+      closed: false,
+      isAlive: () => !driver.closed,
+      close: async () => { driver.closed = true; },
+      cancelPendingFileChooser: async () => {},
+      pages: async () => ({ activePageId: '', pages: [] }),
+      pageInfo: async () => ({ url: 'about:blank', title: '' }),
+    };
+    drivers.push(driver);
+    return driver;
+  }, () => {});
+  t.after(async () => {
+    await app.close();
+    await manager.closeAll('fixture_shutdown');
+    await rm(root, { recursive: true, force: true });
+  });
+  const chat = () => {
+    const conversationId = randomUUID();
+    const agentId = chatBrowserOwnerId(conversationId);
+    const scope = { projectId: randomUUID(), agentId, conversationId, runId: 'chat-scope',
+      owner: { kind: 'chat', conversationId, version: 1 } };
+    scopes.set(agentId, scope);
+    return scope;
+  };
+  const target = chat(), sibling = chat(), unopened = chat();
+  registerBrowserRoutes(app, {
+    browserProfiles: { savedBrowser: () => undefined },
+    browserSessions: manager, projectBrowserSessions: manager, liveSseClosures: new Set(),
+    projectExists: id => scopes.has(id), projectDeletionInProgress: () => false,
+    projectBrowserScope: id => scopes.get(id),
+    projectBrowserDto: (_id, session) => session,
+    getProjectBrowserGrant: id => grants.get(id),
+    deleteProjectBrowserGrant: id => grants.delete(id),
+  });
+  const close = (scope, sessionId, expectedControlEpoch) => app.inject({
+    method: 'POST', url: `/api/projects/${scope.agentId}/browser/close`,
+    payload: { sessionId, expectedControlEpoch },
+  });
+  assert.equal((await close(unopened, randomUUID(), 1)).statusCode, 404);
+  assert.equal(drivers.length, 0);
+  const first = await manager.open(target, undefined, 'operator');
+  const other = await manager.open(sibling, undefined, 'operator');
+  assert.equal((await close(target, first.id)).statusCode, 400);
+  assert.equal((await close(sibling, first.id, first.controlEpoch)).statusCode, 409);
+  const grant = { agentId: randomUUID(), runId: randomUUID() };
+  grants.set(target.agentId, grant);
+  const staleEpoch = await close(target, first.id, first.controlEpoch + 1);
+  assert.equal(staleEpoch.statusCode, 409);
+  assert.equal(staleEpoch.json().code, 'browser_close_conflict');
+  assert.equal(grants.get(target.agentId), grant);
+  assert.equal(manager.get(target.agentId).controlEpoch, first.controlEpoch);
+  assert.equal(drivers[0].closed, false);
+
+  const matched = await close(target, first.id, first.controlEpoch);
+  assert.equal(matched.statusCode, 200, matched.body);
+  assert.equal(matched.json().status, 'closed');
+  assert.equal(drivers[0].closed, true);
+  assert.equal(grants.has(target.agentId), false);
+  assert.equal(drivers[1].closed, false);
+  assert.equal(manager.get(sibling.agentId).id, other.id);
+
+  const replacement = await manager.open(target, undefined, 'operator');
+  assert.notEqual(replacement.id, first.id);
+  assert.equal((await close(target, first.id, replacement.controlEpoch)).statusCode, 409);
+  assert.equal(manager.get(target.agentId).id, replacement.id);
+  assert.equal(manager.get(target.agentId).status, 'ready');
+  assert.equal(drivers[2].closed, false);
+  assert.equal(grants.has(target.agentId), false);
+  assert.equal(drivers.length, 3);
+});

@@ -2602,8 +2602,16 @@ export class BrowserSessionManager {
     }, frame: body };
   }
 
-  async close(scope: BrowserScope, reason = "explicit_close"): Promise<BrowserSessionDto> {
+  async close(scope: BrowserScope, reason = "explicit_close",
+    expected?: { sessionId: string; controlEpoch: number }): Promise<BrowserSessionDto> {
     const session = this.owned(scope);
+    if (expected && (session.dto.id !== expected.sessionId || session.dto.controlEpoch !== expected.controlEpoch)) {
+      throw new BrowserSessionError("The browser session or control epoch changed.", 409, "browser_close_conflict");
+    }
+    if (expected && (scope.owner?.kind !== "chat" || session.dto.location !== "hosted" ||
+        session.dto.profileMode !== "disposable")) {
+      throw new BrowserSessionError("Exact cleanup requires a disposable hosted Chat browser.", 409);
+    }
     const retained = this.retainedBrowsers.beginCleanup(session.dto);
     if (!retained && session.dto.status === "closed" && !session.closingDriver && !session.spawnHandles.size &&
         !session.opening && !session.cleanup && !session.cleanupError &&
