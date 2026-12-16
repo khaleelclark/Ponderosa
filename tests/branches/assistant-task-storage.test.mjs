@@ -635,7 +635,7 @@ test("a scheduled watch retains its zone and wake after restart and edits in pla
   assert.equal(updated.target.nextCheckAt,"2026-11-01T15:00:00.000Z");
 });
 
-test("ordinary Assistant sends create independent tasks during a live Branch execution", async t => {
+test("explicitly queued Assistant sends preserve separate Branch watches", async t => {
   const {withFixture, until}=await import('../shared/fixture.mjs');
   const taskByText = new Map();
   let assistantId, releaseFirst, firstStarted, releaseSecond, secondActive, store;
@@ -646,7 +646,7 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
       expectedVersionId:assistant.versionId,expectedSettingsRevision:assistant.settingsRevision,automatic:false,
     }));
     const path='/api/branches/engine/agents/'+assistantId;
-    const send=(text,key)=>f.api('POST',path+'/messages',{text,idempotencyKey:key,activeRunDelivery:'steer'}).then(f.ok);
+    const send=(text,key)=>f.api('POST',path+'/messages',{text,idempotencyKey:key,activeRunDelivery:'queue'}).then(f.ok);
     firstStarted=new Promise(resolve=>{
       releaseFirst=resolve;
     });
@@ -657,6 +657,7 @@ test("ordinary Assistant sends create independent tasks during a live Branch exe
       const firstTask=taskByText.get('Verify the workflow');
       const second=await send('Also research flights','ordinary-flights');
       assert.notEqual(second.communicationEventId,first.communicationEventId);
+      assert.equal(second.assistantTask,undefined);
       assert.equal((await send('Also research flights','ordinary-flights')).deliveryId,second.deliveryId);
       assert.equal(f.steers.length,0);
       releaseFirst();

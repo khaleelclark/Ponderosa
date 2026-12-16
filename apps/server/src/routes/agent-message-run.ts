@@ -356,8 +356,8 @@ export function registerAgentMessageRunRoute(
       // Resolve live Chat context only after the historical replay path below.
       let project = store.getProject(projectId);
       if (!project) return reply.code(404).send({ error: "project not found" });
-      const separateTask = candidate.assistantTask === true;
-      if (candidate.assistantTask !== undefined && !separateTask) return reply.code(400).send({error: "assistantTask must be true"});
+      const explicitTask = candidate.assistantTask === true;
+      if (candidate.assistantTask !== undefined && !explicitTask) return reply.code(400).send({error: "assistantTask must be true"});
       const text = request.body?.text?.trim() ?? "";
       const userMessageIdempotencyKey = request.body?.idempotencyKey?.trim();
       if (userMessageIdempotencyKey && userMessageIdempotencyKey.length > 200) {
@@ -372,7 +372,7 @@ export function registerAgentMessageRunRoute(
       const requestFingerprint = proposedCommunicationEventId
         ? conversationDeliveryRequestFingerprint({
             version: 1,
-            ...(separateTask ? {assistantTask: true} : {}),
+            ...(explicitTask ? {assistantTask: true} : {}),
             agentId,
             text,
             idempotencyKey: userMessageIdempotencyKey,
@@ -394,18 +394,6 @@ export function registerAgentMessageRunRoute(
             agentMentionTrail: request.body.agentMentionTrail ?? [],
           })
         : undefined;
-      const existingUserRuntime = proposedCommunicationEventId
-        ? coordinationV3.runtimeCommunication(`dispatch:${proposedCommunicationEventId}:${agentId}`)
-        : undefined;
-      const existingPayload = existingUserRuntime?.payload &&
-        typeof existingUserRuntime.payload === "object" &&
-        !Array.isArray(existingUserRuntime.payload)
-        ? existingUserRuntime.payload as {
-            requestFingerprint?: unknown;
-            assistantAssignment?: string;
-            communication?: CommunicationEvent;
-          }
-        : undefined;
       const carriesSchedulerIdentity = [
         candidate.v3SchedulerRunId,
         candidate.v3FencingToken,
@@ -414,23 +402,31 @@ export function registerAgentMessageRunRoute(
         candidate.v3ActivationPrompt,
         candidate.v3CommunicationEventId,
       ].some((value) => value !== undefined);
-      if (!carriesSchedulerIdentity && existingUserRuntime && existingPayload?.requestFingerprint) {
-        if (existingPayload.requestFingerprint !== requestFingerprint) {
+      const savedUserRuntime = () => !carriesSchedulerIdentity && proposedCommunicationEventId
+        ? coordinationV3.runtimeCommunication(`dispatch:${proposedCommunicationEventId}:${agentId}`)
+        : undefined;
+      const replayUserSubmission = async (existingUserRuntime: NonNullable<ReturnType<typeof savedUserRuntime>>) => {
+        const existingPayload = existingUserRuntime.payload as {
+          requestFingerprint?: unknown;
+          assistantAssignment?: string;
+          communication?: CommunicationEvent;
+        } | undefined;
+        if (!existingPayload?.requestFingerprint || existingPayload.requestFingerprint !== requestFingerprint) {
           return reply.code(409).send({ error: "runtime communication ID collision" });
         }
         const activationId = existingUserRuntime.activations
           ?.find((activation) => activation.agentId === agentId)?.id;
         const replayConversationId = existingPayload.communication?.conversationId ?? agent?.conversationId;
-        if (separateTask && existingPayload.assistantAssignment === agentId && proposedCommunicationEventId && replayConversationId) {
+        if (existingPayload.assistantAssignment === agentId && proposedCommunicationEventId && replayConversationId) {
           const id = runContext.assistantTaskStore()?.taskForSource({
-            projectId: project.id, agentId, conversationId: replayConversationId,
+            projectId, agentId, conversationId: replayConversationId,
           }, proposedCommunicationEventId);
           if (!id) return reply.code(409).send({error: "Saved Assistant task is unavailable"});
           // Its durable source and task already committed together. Projection repair uses the outbox.
           return reply.code(202).send({queued: false, communicationEventId: proposedCommunicationEventId, assistantTask: {id}, replayed: true});
         }
         const canonicalActivation = activationId
-          ? coordinationV3.activation(activationId, project.id)
+          ? coordinationV3.activation(activationId, projectId)
           : undefined;
         const settledReplay = canonicalActivation &&
           canonicalActivation.state !== "pending" &&
@@ -458,13 +454,13 @@ export function registerAgentMessageRunRoute(
           : leaseAgentDelivery(agentDeliveryLeases, [agentId]);
         try {
           await reconcileRuntimeCommunicationProjections({
-            projectId: project.id,
+            projectId,
             communicationEventId: proposedCommunicationEventId,
           });
           if (settledReplay) return settledReplay;
           let position: number | undefined;
           try {
-            const pending = coordinationV3.pendingActivations(project.id)
+            const pending = coordinationV3.pendingActivations(projectId)
               .filter((activation) => activation.agentId === agentId);
             const index = pending.findIndex((activation) => activation.id === activationId);
             if (index >= 0) position = index + 1;
@@ -494,7 +490,9 @@ export function registerAgentMessageRunRoute(
         } finally {
           releaseReplayLease();
         }
-      }
+      };
+      const existingUserRuntime = savedUserRuntime();
+      if (existingUserRuntime) return replayUserSubmission(existingUserRuntime);
       if (!agent) return reply.code(404).send({ error: "agent not found" });
       if (deletingAgentIds.has(request.params.id)) {
         return reply.code(404).send({ error: "agent not found" });
@@ -524,13 +522,14 @@ export function registerAgentMessageRunRoute(
         secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
       const assistantDirectInput = !internalV3Dispatch && !request.body.sourceChannel &&
         runContext.isAssistantChatAgent(agent.id, agent.conversationId);
-      const independentAssistantInput = assistantDirectInput;
-      if (separateTask && (!assistantDirectInput || !userMessageIdempotencyKey ||
-          request.body.shareWithOrganization || request.body.activeRunDelivery === "queue" ||
-          request.body.agentMentionDepth || !runContext.assistantTaskStore())) {
-        return reply.code(400).send({error: "Start Task requires a new, direct Assistant composer submission."});
+      const tasks = assistantDirectInput ? runContext.assistantTaskStore() : undefined;
+      const canSaveAssignment = tasks && userMessageIdempotencyKey &&
+        !request.body.shareWithOrganization && request.body.activeRunDelivery !== "queue" &&
+        !request.body.agentMentionDepth;
+      if (explicitTask && !canSaveAssignment) {
+        return reply.code(400).send({error: "Task intake requires a new, direct Assistant composer submission."});
       }
-      if (separateTask) {
+      if (explicitTask) {
         try {
           if (parseNativeTurnCommand(text)) return reply.code(400).send({error: "Native commands require the original Agent session."});
         } catch (error) {
@@ -561,7 +560,7 @@ export function registerAgentMessageRunRoute(
       // Saved Agent runtime settings are next-Run defaults. A message delivered
       // into an already-running Run must keep that Run's captured provider and
       // runtime selection, even if Settings changed while it was working.
-      const activeRunSnapshot = !independentAssistantInput && latestRun?.status === "running" ? latestRun : undefined;
+      const activeRunSnapshot = !assistantDirectInput && latestRun?.status === "running" ? latestRun : undefined;
       const requestedEngineId = request.body.engine?.trim();
       const runtimeEngineId = activeRunSnapshot?.engine ?? requestedEngineId ?? agent.activeEngine;
       const engine = engines.get(runtimeEngineId);
@@ -653,9 +652,8 @@ export function registerAgentMessageRunRoute(
       if (activeRunDelivery !== "steer" && activeRunDelivery !== "queue") {
         return reply.code(400).send({ error: "activeRunDelivery must be steer or queue" });
       }
-      // Ordinary Assistant messages can create new work. Only an exact
-      // Decision or task correction should continue the existing work.
-      if (independentAssistantInput && !separateTask) activeRunDelivery = "queue";
+      // Exact Decision and task feedback routes own continuation authority.
+      if (assistantDirectInput) activeRunDelivery = "queue";
       const projectModelOptions = cachedModelOptions(engine.adapter, project.id);
       const recovered = concreteRuntimeSelection(engine.adapter, [
         activeRunSnapshot
@@ -830,43 +828,43 @@ export function registerAgentMessageRunRoute(
             createdAt: communicationCreatedAt,
             ...(userMessageIdempotencyKey ? { idempotencyKey: `user-message:${agent.id}:${userMessageIdempotencyKey}` } : {}),
           };
+      // Preparation can overlap a retry or a Run transition. Choose the lane
+      // at intake, and let a prior receipt win before either lane writes.
+      const concurrentReceipt = savedUserRuntime();
+      if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      if (separateTask && proposedCommunication && directMessageConversationId) {
-        const wait = runContext.assistantAssignmentWait(runtimeEngineId, agent.id);
-        if (wait === "access") return reply.code(403).send({error: "Assistant assignment access is restricted. Send the message to the Assistant directly if it needs the Assistant’s own authority."});
+      const separateTask = canSaveAssignment && (explicitTask ||
+        (!providerSlash && coordinationV3.activeAgentRun(agent.id)));
+      const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
+      if (explicitTask && assignmentWait === "access") {
+        return reply.code(403).send({error: "Assistant assignment access is restricted."});
+      }
+      if (separateTask && assignmentWait !== "access" && tasks && proposedCommunication && directMessageConversationId) {
         const owner = {projectId: project.id, conversationId: directMessageConversationId, agentId: agent.id};
-        const tasks = runContext.assistantTaskStore()!;
         const dispatch = {
           text: publishedText,
           engine: runtimeEngineId, model: effectiveModel, effort: effectiveEffort, speed: effectiveSpeed,
           conversationAttachmentIds: attachmentIds,
           recipients: [{agentId: agent.id, attachments: messageAttachments.map(({id,name,mediaType,size}) => ({id,name,mediaType,size}))}],
         };
-        let receipt: {id: string; fresh: boolean};
+        let taskId: string;
         try {
-          receipt = store.sqlite.transaction(() => {
+          taskId = store.sqlite.transaction(() => {
             const runtimeId = `dispatch:${proposedCommunication.eventId}:${agent.id}`;
-            const prior = coordinationV3.runtimeCommunication(runtimeId);
-            if (prior && (prior.payload as {requestFingerprint?: unknown}).requestFingerprint !== requestFingerprint) {
-              throw new Error("Message key was already used for a different submission.");
-            }
-            if (!prior) {
-              coordinationV3.recordRuntimeCommunication({
-                id: runtimeId, projectId: project.id, sender: proposedCommunication.sender,
-                audience: proposedCommunication.audience, intent: proposedCommunication.intent,
-                scopeKey: `conversation:${directMessageConversationId}`,
-                payload: {communication: proposedCommunication, requestFingerprint, assistantAssignment: agent.id, dispatch},
-                ...(userTextArtifact ? {artifacts: [runtimeArtifactMetadata(userTextArtifact)]} : {}),
-              });
-            }
-            const id = tasks.taskForSource(owner, proposedCommunication.eventId) ?? tasks.create(owner, {
+            coordinationV3.recordRuntimeCommunication({
+              id: runtimeId, projectId: project.id, sender: proposedCommunication.sender,
+              audience: proposedCommunication.audience, intent: proposedCommunication.intent,
+              scopeKey: `conversation:${directMessageConversationId}`,
+              payload: {communication: proposedCommunication, requestFingerprint, assistantAssignment: agent.id, dispatch},
+              ...(userTextArtifact ? {artifacts: [runtimeArtifactMetadata(userTextArtifact)]} : {}),
+            });
+            return tasks.create(owner, {
               communicationEventId: proposedCommunication.eventId,
               outcome: Buffer.byteLength(text) <= 4096 && text ? text : text ? "Complete the attached user assignment." : "Review the attached files.",
               acceptanceCriteria: ["Complete the assignment and report the result."],
             }).id;
-            return {id, fresh: !prior};
           }).immediate();
-          promotedDraftAssetsCommitted = receipt.fresh;
+          promotedDraftAssetsCommitted = true;
         } catch (error) {
           return reply.code(409).send({error: error instanceof Error ? error.message : "Assistant task intake failed"});
         }
@@ -876,7 +874,7 @@ export function registerAgentMessageRunRoute(
         notifyScheduler();
         return reply.code(202).send({
           queued: false, communicationEventId: proposedCommunication.eventId,
-          assistantTask: {id: receipt.id, ...(receipt.fresh && wait ? {wait} : {})},
+          assistantTask: {id: taskId, ...(assignmentWait ? {wait: assignmentWait} : {})},
         });
       }
       let v3Intake: ReturnType<CoordinationV3Store["recordRuntimeCommunication"]> | undefined;
@@ -921,7 +919,7 @@ export function registerAgentMessageRunRoute(
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
             },
-            now: independentAssistantInput ? new Date().toISOString() : proposedCommunication.createdAt,
+            now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
           });
         } catch (error) {
           return reply.code(409).send({ error: error instanceof Error ? error.message : "message intake failed" });
