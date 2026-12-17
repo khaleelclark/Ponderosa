@@ -12,7 +12,6 @@ import { stableJson } from "./coordination-v3-canonical-json.js";
 import { activeAgentOwnerSql, activeChatProductSql } from "./product-scope-sql.js";
 import type { AgentStore } from "./store.js";
 import type { WorkspaceStore } from "./workspace-store.js";
-import type { RunAuthorizationV3 } from "./coordination-v3-types.js";
 import type { CoordinationV3Store } from "./coordination-v3-store.js";
 
 type TaskRow = AssistantTaskOwner & {
