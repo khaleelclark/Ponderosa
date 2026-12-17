@@ -451,7 +451,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             ? coordination.getRequest(watch.target.id) : undefined;
           if (evidence.state === 'native_check_due') {
             if (!watch.lastCheckedAt) throw failure('Inspect the exact native checkpoint before reporting it.',409);
-            if (!checkpoint || ['completed','cancelled','superseded'].includes(checkpoint.state) || checkpoint.recoverySuccessorRequestId) {
+            if (!checkpoint || checkpoint.recoverySuccessorRequestId ||
+                (TERMINAL_REQUEST_STATES.has(checkpoint.state) && checkpoint.state !== 'expired' && checkpoint.state !== 'outcome_unknown')) {
               throw failure('Use the current accepted Request result instead of its due checkpoint.',409);
             }
           }

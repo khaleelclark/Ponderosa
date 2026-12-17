@@ -409,8 +409,8 @@ export class AssistantTaskStore {
         if (target.kind !== "request" || !target.checkpoint || this.observe(task,input) === undefined) return 0;
         const request = this.coordination.getRequest(target.id);
         if (!request) return 0;
-        // Completed/cancelled work is already settled. An uncertain or expired attempt still needs inspection.
-        if (!["completed","cancelled","superseded"].includes(request.state)) {
+        // A canonical terminal result uses its event watch. Expiry and uncertain effects still need inspection.
+        if (!TERMINAL_REQUEST_STATES.has(request.state) || request.state === "expired" || request.state === "outcome_unknown") {
           this.record(watch,[{key:`checkpoint:${target.checkpoint.dueAt}`,state:"native_check_due",referenceId:target.id}],now);
         }
         this.db.prepare("UPDATE assistant_task_watches SET next_check_at=NULL WHERE id=?").run(watch.id);
