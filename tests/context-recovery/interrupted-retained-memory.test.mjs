@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
+import { AgentStore, BranchStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { LocalMemoryService, localMemoryFor } from '../../apps/server/dist/local-memory.js';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { ProviderProcessAuthority } from '../../apps/server/dist/provider-process-authority.js';
@@ -27,11 +27,17 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
     const turns = async () => (await native.requests()).filter(x => x.method === 'turn/start').slice(earlierTurns);
     const allRows = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
     const rows = () => allRows().slice(earlierTurns);
+    const usageSequence = () => store.sqlite.prepare("SELECT coalesce(max(seq),0) FROM events WHERE agent_id=? AND type='context_usage'").pluck().get(agent.id);
+    const finishMeasuredTurn = async text => {
+      const before = usageSequence();
+      await native.sendWorkResult('Synthetic context occupancy.');
+      await until(() => usageSequence() > before, 'current provider context usage');
+      await native.sendTool('ponderosa_message', { text });
+    };
     if (earlierTurns) {
       await f.send(agent.id, 'Earlier completed instruction.');
       await until(() => allRows()[0]?.prompt_injection_state === 'injected', 'earlier injected turn');
-      await native.sendWorkResult('Synthetic context occupancy.');
-      await native.sendTool('ponderosa_message', { text: 'Earlier instruction completed.' });
+      await finishMeasuredTurn('Earlier instruction completed.');
       await until(() => allRows()[0]?.status === 'completed', 'earlier turn completion');
     }
 
@@ -44,9 +50,7 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
       text: 'Independent synthetic follow-up.', idempotencyKey: randomUUID(), recipients: [{ agentId: agent.id }], activeRunDelivery: 'queue',
     }));
     await until(async () => (await turns()).length === 2, 'independent follow-up');
-    await native.sendWorkResult('Synthetic context occupancy.');
-    await until(() => store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(agent.id), 'provider context usage');
-    await native.sendTool('ponderosa_message', { text: 'Independent follow-up completed.' });
+    await finishMeasuredTurn('Independent follow-up completed.');
     await until(() => rows()[1]?.status === 'completed', 'follow-up completion');
     const source = rows()[1];
     assert.equal(source.provider_session_id, origin.provider_session_id);
@@ -59,7 +63,7 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
     }));
     await until(async () => (await turns()).length === 3 || rows()[2]?.status === 'failed', 'second follow-up admission or failure');
     assert.equal((await turns()).length, 3, JSON.stringify({ proofs, row: rows()[2]?.status }));
-    await native.sendTool('ponderosa_message', { text: 'Second follow-up completed.' });
+    await finishMeasuredTurn('Second follow-up completed.');
     await until(() => rows()[2]?.status === 'completed', 'second follow-up completion');
     assert.equal(rows()[2].provider_session_id, origin.provider_session_id);
     assert.equal(rows()[0].status, 'cancelled');
@@ -71,12 +75,19 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
     const input = { ...proofs.at(-1).input, sourceRunId: rows()[2].id, currentRunId: randomUUID() };
     const proof = await memory.prepareRetainedInputProof(input);
     assert.equal(proof.isCurrent(), true);
+    const transitionArgs = [input.agentId, input.chatId, input.sessionId, input.originRunId, input.sourceRunId];
+    const authorization = memory.transitionAuthorization(...transitionArgs);
+    assert.ok(authorization, 'settings preflight accepts the same proven canceled turn after restart');
+    const validateArgs = [input.agentId, input.chatId, input.originRunId, input.sourceRunId, input.sourceRunId, authorization.signature];
+    assert.equal(await memory.validateTransitionReads(...validateArgs), true);
 
     store.sqlite.exec('SAVEPOINT interrupted_origin');
     try {
       store.sqlite.prepare('UPDATE memory_exposure_runs SET attempted=1 WHERE run_id=?').run(origin.id);
       assert.equal(proof.isCurrent(), false, 'a memory attempt invalidates the recovered origin');
       assert.equal((await memory.prepareRetainedInputProof(input)).status, 'unavailable');
+      assert.equal(memory.transitionAuthorization(...transitionArgs), undefined);
+      assert.equal(memory.transitionAuthorizationStillValid(...validateArgs), false);
     } finally {
       store.sqlite.exec('ROLLBACK TO interrupted_origin; RELEASE interrupted_origin');
     }
@@ -86,6 +97,8 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
       store.sqlite.prepare("DELETE FROM activation_sources WHERE source_kind='interrupted_provider_switch' AND source_id=?").run(origin.id);
       assert.equal(proof.isCurrent(), false, 'a missing exact recovery link fences the session');
       assert.equal((await memory.prepareRetainedInputProof(input)).status, 'unavailable');
+      assert.equal(memory.transitionAuthorization(...transitionArgs), undefined);
+      assert.equal(memory.transitionAuthorizationStillValid(...validateArgs), false);
     } finally {
       store.sqlite.exec('ROLLBACK TO interrupted_recovery; RELEASE interrupted_recovery');
     }
@@ -109,6 +122,61 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
       } finally {
         store.sqlite.exec('ROLLBACK TO mixed_legacy_lineage; RELEASE mixed_legacy_lineage');
       }
+
+      f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, { model: 'fixture-next' }));
+      const coordination = new CoordinationV3Store(store.sqlite);
+      const branches = new BranchStore(store.sqlite, coordination);
+      const instruction = 'Return the original held Profile result.';
+      const branch = branches.deploy({
+        chatId: chat.id, idempotencyKey: 'retained-profile',
+        definition: { schema: 'ponderosa.branch.v1', name: 'Retained Profile', trigger: { kind: 'manual' }, entry: 'profile',
+          steps: [{ id: 'profile', kind: 'agent', target: { kind: 'persistent_organization', ref: 'profile' }, instructions: instruction }],
+          controls: [], edges: [], policy: { maxConcurrentExecutions: 1, maxPathInstances: 1, maxStepInvocations: 1, failure: { action: 'stop' } } },
+        bindings: { agents: { profile: agent.id }, directories: {} },
+      });
+      const execution = branches.accept(branch.id, 'original-profile', '');
+      branches.advance();
+      const { requestId } = branches.detail(execution.id).attempts[0];
+      const { activation_id: activationId } = store.sqlite.prepare(
+        "SELECT activation_id FROM activation_sources WHERE source_kind='request' AND source_id=?").get(requestId);
+      const oldFingerprint = 'a'.repeat(64);
+      const hold = () => coordination.holdSettingsTransitionReservation({
+        projectId: chat.projectId, agentId: agent.id, activationId, fingerprint: oldFingerprint,
+      });
+      assert.equal(hold(), true);
+      const retry = { projectId: chat.projectId, requestId, expectedActivationId: activationId,
+        expectedHold: oldFingerprint, idempotencyKey: 'accepted-profile-retry' };
+      assert.deepEqual(coordination.retryHeldSettingsTransitionRequest(retry), {
+        accepted: true, replayed: false, activationId, targetAgentId: agent.id,
+      });
+      // Persist the shape left by the old preflight after the retry receipt.
+      assert.equal(hold(), true);
+      const attached = () => store.sqlite.prepare(
+        'SELECT run_id,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(activationId);
+      assert.deepEqual(attached(), []);
+      assert.ok(store.acceptedProviderSessionContextUsage(agent.id), 'settings handoff has a current measured context boundary');
+      await f.reopen();
+      const handoff = await until(async () => (await turns())[3], 'retained settings handoff', 7000).catch(async error => {
+        const notices = f.ok(await f.api('GET', '/api/notifications')).items.filter(item => item.agentId === agent.id);
+        const sources = store.sqlite.prepare('SELECT source_kind FROM activation_sources WHERE activation_id=?').pluck().all(activationId);
+        const transfers = store.sqlite.prepare('SELECT state,last_error FROM context_rollovers WHERE agent_id=?').all(agent.id);
+        throw new Error(JSON.stringify({ sources, attached: attached(), transfers, notices: notices.map(item => item.body) }), { cause: error });
+      });
+      assert.equal(handoff.params.threadId, source.provider_session_id);
+      assert.ok(!JSON.stringify(handoff).includes(instruction));
+      await native.sendAnswer('Synthetic prior work is retained.');
+      const replacement = await until(async () => (await turns())[4], 'verified replacement context', 15000);
+      assert.equal(replacement.params.model, 'fixture-next');
+      await native.sendAnswer('Synthetic replacement context received.');
+      const profile = await until(async () => (await turns())[5], 'original held Profile Request', 15000);
+      assert.ok(JSON.stringify(profile).includes(instruction));
+      await native.sendTool('ponderosa_update_request', { text: 'Original Profile result delivered.' });
+      await until(() => attached().length === 1 && attached()[0].consumed_at, 'original activation consumed');
+      const reopened = new CoordinationV3Store(store.sqlite);
+      assert.equal(reopened.retryHeldSettingsTransitionRequest(retry).replayed, true);
+      assert.equal(reopened.getRequest(requestId).state, 'completed');
+      assert.equal(attached().length, 1);
+      assert.equal(rows()[0].status, 'cancelled');
     }
   }, {
     storeFactory: root => (store = new AgentStore(root)),

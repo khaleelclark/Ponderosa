@@ -636,8 +636,9 @@ export class LocalMemoryService{
     WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=? ORDER BY r.fencing_token,r.id`).iterate(agentId,origin.fencing_token,source.fencing_token) as Iterable<any>;
    for(const row of rows){
     first??=row.id;last=row.id;attempted ||= Boolean(row.attempted);
-    if(row.scope_key!==origin.scope_key||row.status!=='completed'||row.provider_session_id!==sessionId||row.prompt_injection_state!=='injected'||
-       row.receipt_agent!==agentId||row.chat_id!==chatId||row.receipt_fence!==row.fencing_token||! /^[0-9a-f]{64}$/.test(row.authorization_hash??'')||
+    const recoveredTurn=row.status==='cancelled'&&this.recoveredUnusedMemoryTurn(row.id,sourceRunId);
+    if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredTurn)||row.provider_session_id!==sessionId||row.prompt_injection_state!=='injected'||
+       row.receipt_agent!==agentId||row.chat_id!==chatId||(!recoveredTurn&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??'')||
        row.pending!==0||row.uncertain!==0||row.unverified!==0)return undefined;
    }
    return first===originRunId&&last===sourceRunId?{signature,attempted}:undefined;
