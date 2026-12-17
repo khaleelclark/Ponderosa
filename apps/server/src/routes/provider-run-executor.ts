@@ -315,6 +315,11 @@ export function startProviderRunExecution(
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
     let v3PromptInjected = false;
+    const independentWorkflowMarker = store.sqlite.prepare(`
+      SELECT 1 FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id
+      WHERE attached.run_id=? AND source.source_kind='independent_workflow_refresh' LIMIT 1
+    `).get(runId);
     let continuationHandoffConsumed = false;
     let providerWorkObserved = false;
     let projectedProviderNonExecutionEvidence = false;
@@ -401,7 +406,9 @@ export function startProviderRunExecution(
         runId, engineId: runtimeEngineId,
       });
       const assertRefreshCurrent = () => {
-        if (!assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
+        if (!independentWorkflowMarker && !assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
+        if (!assertIndependentWorkflowRefresh)
+          throw new Error("Independent workflow refresh has no submission guard.");
         assertIndependentWorkflowRefresh();
         return true;
       };

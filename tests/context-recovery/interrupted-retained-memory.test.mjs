@@ -459,7 +459,10 @@ for (const race of [
   test(`measured canonical refresh with ${race}`, { timeout: 60000 }, t => exerciseMeasuredRefresh(t, race));
 }
 
-test('an independent native Branch Request starts fresh across a historical unknown turn', { timeout: 60000 }, async t => {
+for (const loseConsumption of [false, true]) test(
+  loseConsumption ? 'independent native Branch Request holds when consumption proof changes before write'
+    : 'an independent native Branch Request starts fresh across a historical unknown turn',
+  { timeout: 60000 }, async t => {
   let store, native;
   await withFixture(t, async f => {
     const chat = await f.createChat('Independent Branch work');
@@ -537,8 +540,44 @@ test('an independent native Branch Request starts fresh across a historical unkn
       VALUES ('held-old-process','fixture','provider',?,?,?,123,123,'fixture',?)`,
     [chat.projectId,agent.id,original.id,new Date().toISOString()], 'old process still has authority');
     rejects("INSERT INTO prompt_injection_members SELECT ?,id FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'", [activation.id,original.id], 'prior injection already contains this activation');
+    let refusedRunId;
+    if (loseConsumption) {
+      const startTurn = CodexAppServerSession.prototype.startTurn;
+      t.mock.method(CodexAppServerSession.prototype, 'startTurn', function (input) {
+        assert.equal(typeof input.beforeSubmit, 'function', 'the executor forwarded the native write guard');
+        return startTurn.call(this, { ...input, beforeSubmit: () => {
+          const changed = store.sqlite.prepare(`UPDATE scheduler_run_activations SET consumed_at=NULL
+            WHERE run_id=? AND activation_id IN (SELECT activation_id FROM activation_sources
+              WHERE source_kind='interrupted_provider_switch' AND source_id=?)`).run(runs()[1].id, original.id);
+          assert.equal(changed.changes, 1);
+          refusedRunId = attachment()[0].run_id;
+          try { input.beforeSubmit(); } catch (error) {
+            assert.match(error.message, /independent workflow evidence changed/i);
+            assert.equal(store.sqlite.prepare("SELECT state FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'")
+              .pluck().get(refusedRunId), 'pending');
+            throw error;
+          }
+        } });
+      });
+    }
     assert.deepEqual(attachment(), []);
     await f.reopen();
+    if (loseConsumption) {
+      await until(() => refusedRunId && store.sqlite.prepare(`SELECT 1 FROM agent_activations a JOIN activation_sources source
+        ON source.activation_id=a.id AND source.source_kind='settings_transition_reservation_wait'
+        WHERE a.id=? AND a.state='retry_pending'`).get(activation.id) &&
+        store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE id=?").pluck().get(refusedRunId)==='failed',
+      'uninjected claim returned to the held activation');
+      const attempt = store.sqlite.prepare("SELECT submitted_at,acknowledged_at,provider_turn_id FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(refusedRunId);
+      assert.deepEqual(attempt, { submitted_at: null, acknowledged_at: null, provider_turn_id: null });
+      assert.ok(store.getProviderInput(refusedRunId), 'the prepared packet remains available for audit');
+      assert.equal(store.sqlite.prepare('SELECT prompt_injection_state FROM scheduler_runs WHERE id=?').pluck().get(refusedRunId), 'not_injected');
+      assert.deepEqual(attachment(), [{ run_id: refusedRunId, consumed_at: null }]);
+      assert.equal((await turns()).length, before);
+      assert.equal(new CoordinationV3Store(store.sqlite).getRequest(next.requestId).state, 'open');
+      assert.equal(new CoordinationV3Store(store.sqlite).getRequest(prior.requestId).state, 'outcome_unknown');
+      return;
+    }
     const turn = await until(async () => (await turns())[before], 'fresh provider turn for the original pending Branch Request', 5000).catch(async cause => {
       const notices = f.ok(await f.api('GET', '/api/notifications')).items.filter(item => item.agentId === agent.id);
       throw new Error(JSON.stringify({ attached: attachment(), notices: notices.map(item => item.body) }), { cause });
