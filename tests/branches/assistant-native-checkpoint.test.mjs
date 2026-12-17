@@ -10,7 +10,7 @@ const getSource = input => JSON.parse(input.prompt.match(/Assistant assignment s
 
 test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000}, async t => {
   await Promise.all([false,true].map(replace => t.test(replace ? 'HARD-1216-6' : 'HARD-1216-5', async scenario => {
-    let store, taskId, requestId, dueAt, observation, winner, fixtureError, workerSession;
+    let store, taskId, requestId, dueAt, observation, winner, fixtureError, workerSession, milestoneId;
     let dueTurns=0, workerTurns=0, completionTurns=0;
     const label=replace?'Verified one replacement outcome.':'The active attempt expired and needs reconciliation.';
     await withFixture(scenario,async f=>{
@@ -59,6 +59,8 @@ test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000},
       const announce=async (session,evidenceId) => {
         const args={operation:'notify',taskId,evidenceId,text:label};
         const first=await taskCall(session,args);
+        milestoneId=first.communicationEventId;
+        assert(milestoneId);
         assert.deepEqual(await taskCall(session,args),{...first,replayed:true});
       };
       const wake=plan(async (session,input)=>{
@@ -159,12 +161,14 @@ test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000},
         assert.equal(count.n,1);
         assert.equal(store.listAgents(root.projectId).length,2,'no helper worker');
         const detail=await f.detail(root.agentId,api);
-        const notices=detail.messages.filter(item=>item.text.startsWith(label));
+        const notices=detail.messages.filter(item=>item.text.includes(label));
         assert.equal(notices.length,1);
+        assert.equal(notices[0].communicationEventId,milestoneId);
+        assert(notices[0].text.startsWith('**Verify exact checkpoint output**\n\n'));
         assert.equal(detail.messages.filter(item=>item.text.includes('Late output must not be accepted')).length,0);
         return notices[0].createdAt;
       };
-      await checked(async()=> (await f.detail(root.agentId,api)).messages.some(item=>item.text.startsWith(label)),'operator milestone projected');
+      await checked(async()=> (await f.detail(root.agentId,api)).messages.some(item=>item.communicationEventId===milestoneId),'operator milestone projected');
       const milestoneAt=await verify();
       assert(Date.parse(milestoneAt)>=Date.parse(observation.dispatchAt));
       await f.reopen();
