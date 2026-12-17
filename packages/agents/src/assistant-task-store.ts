@@ -305,11 +305,17 @@ export class AssistantTaskStore {
         const version = receipt.resultVersion;
         const workerResult = version && receipt.requestId && this.workerResult(receipt.requestId,version);
         if (!workerResult || !receipt.requestId || !version ||
-            (patch.resultEvidence ? patch.resultEvidence.requestId !== receipt.requestId || patch.resultEvidence.version !== version
-              : details.result !== workerResult.text) ||
+            (patch.resultEvidence
+              ? patch.resultEvidence.requestId !== receipt.requestId || patch.resultEvidence.version !== version
+              : details.result !== workerResult.text.trim()) ||
             (receipt.reviewRequired && receipt.reviewState !== "accepted")) {
           throw Error("Completion needs worker and outstanding review evidence for the exact correction revision");
         }
+        const reviewedText = note(workerResult.text, "result");
+        if (patch.result !== undefined && details.result !== reviewedText) {
+          throw Error("Assistant task result must match the exact worker evidence");
+        }
+        details.result = reviewedText;
         details.resultRevision = latestCorrection.revision;
         details.resultEvidence = {requestId:receipt.requestId,version};
       } else if (patch.result !== undefined) {

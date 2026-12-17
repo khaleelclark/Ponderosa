@@ -1262,7 +1262,11 @@ test("STRESS716-STEER revision receipts survive store restart and bind review an
   const secondReview = f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization);
   assert.notEqual(secondReview.reviewRequestId,firstReview.reviewRequestId);
   complete(secondReview.reviewRequestId,reviewer.id,'{"accepted":true}');
-  const completed = f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 716, rounding verified',state:'completed'});
+  const resultEvidence = {requestId:rework.requestId,version:f.coordination.getRequest(rework.requestId).version};
+  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 700',resultEvidence,state:'completed'}),/exact worker evidence/);
+  assert.equal(f.tasks.get(f.owner,rent.id).result,'Rent 700');
+  const completed = f.tasks.update(f.owner,rent.id,saved.revision,{resultEvidence,state:'completed'});
+  assert.equal(completed.result,'Rent 716, rounding verified');
   assert.equal(completed.resultRevision,receipt.revision);
   assert.equal(completed.resultEvidence.requestId,rework.requestId);
   assert.deepEqual(f.tasks.get(f.owner,desk.id),desk);

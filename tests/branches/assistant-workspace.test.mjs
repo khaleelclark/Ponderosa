@@ -204,16 +204,18 @@ test('direct milestone links exact outcomes, survives interrupted publication an
  return withFixture(t,async f=>{
   const app=await assistant(f), chat=await f.createChat('Summary evidence');
   const restrictedChat=await f.createChat('Private summary evidence');
-  const makeResult=async (chat,label,text)=>{
+  const makeResult=async (chat,label,text,apiPrefix='/api')=>{
    const coordination=new CoordinationV3Store(store.sqlite);
-   const worker=await f.createIdleAgent(chat,label);
+   const worker=f.ok(await f.api('POST',`${apiPrefix}/projects/${chat.projectId}/agents`,{
+    title:label,engine:'codex',conversationId:chat.id,idempotencyKey:randomUUID(),
+   }));
    f.plans.set(worker.id,[{output:false,run:async session=>{
     f.ok(await f.tool(session,'ponderosa_update_request',{text}));
    }}]);
    const {requestIds:[requestId]}=coordination.coordinate({projectId:chat.projectId,conversationId:chat.id,
     actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:worker.id,
       lifetime:{kind:'indefinite'},payload:{text:label}}]});
-   await f.settled(worker.id);
+   await f.settled(worker.id,[],apiPrefix);
    const row=coordination.getRequest(requestId);
    assert.equal(row?.state,'completed');
    return {requestId,version:row.version};
@@ -226,10 +228,11 @@ test('direct milestone links exact outcomes, survives interrupted publication an
    makeResult(chat,'Fresh source','Fresh source terminal result'),
    makeResult(restrictedChat,'Restricted source','Private outcome must stay in its Chat'),
   ]);
+  const branchResult=await makeResult({id:app.chatId,projectId:app.projectId},'Branch source','Branch source exact outcome','/api/branches/engine');
   await restrict(f,`/api/conversations/${restrictedChat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
   const ledger=()=>store.sqlite.prepare('SELECT source_key key, communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? ORDER BY source_key').all(app.agentId);
   const summary=await run(f,store,app,async session=>{
-   const message={intent:'direct_to_user',text:'Summary evidence · Compared both outputs and verified the sample.',terminalResults:[first,second],idempotencyKey:'exact-summary'};
+   const message={intent:'direct_to_user',text:'Summary evidence · Compared both outputs and verified the sample.',terminalResults:[first,second,branchResult],idempotencyKey:'exact-summary'};
    const invalid=await f.tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:first.version+1}]});
    assert.equal(invalid.status,409);
    assert.equal((await f.tool(session,'ponderosa_message',{...message,terminalResults:[first,restricted]})).status,409);
@@ -246,7 +249,7 @@ test('direct milestone links exact outcomes, survives interrupted publication an
    try {
     firstReply=f.ok(await f.tool(session,'ponderosa_message',message));
     assert.equal(firstReply.recovering,true);
-    assert.equal(ledger().length,2);
+    assert.equal(ledger().length,3);
     assert.equal(store.getCommunicationEvent(app.projectId,firstReply.eventId),undefined);
    } finally {
     interrupt=false;
@@ -260,7 +263,7 @@ test('direct milestone links exact outcomes, survives interrupted publication an
   });
   assert(interrupted);
   const covered=ledger();
-  assert.equal(covered.length,2);
+  assert.equal(covered.length,3);
   assert(covered.every(row=>row.id===summary));
   await f.reopen();
   assert.deepEqual(ledger(),covered);
@@ -272,14 +275,14 @@ test('direct milestone links exact outcomes, survives interrupted publication an
   assert(!direct[0].text.includes(exactInline));
   assert.match(direct[0].text,/Summary evidence · Compared both outputs and verified the sample/);
   assert.match(direct[0].text,/focus=request%3A/);
-  const href=direct[0].text.match(/\[Verified result [12]\]\(([^)]*\/download)\)/)?.[1];
+  const href=direct[0].text.match(/\[Verified result \d+\]\(([^)]*\/download)\)/)?.[1];
   assert(href);
   assert.equal(f.ok(await f.api('GET',href)),exactDownload);
   const digestNotice=messages.filter(item=>item.communicationEventId===digest.communicationId);
   assert.equal(digestNotice.length,1);
   assert.match(digestNotice[0].text,/Fresh source terminal result/);
   assert.doesNotMatch(JSON.stringify(messages),/Private outcome must stay in its Chat/);
-  assert.equal(ledger().length,3);
+  assert.equal(ledger().length,4);
 
   if(webDist){
    const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
@@ -289,6 +292,11 @@ test('direct milestone links exact outcomes, survives interrupted publication an
     const context=await browser.newContext({serviceWorkers:'block'});
     await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
     const page=await context.newPage();
+    const previews=[];
+    context.on('request',request=>{
+     const url=new URL(request.url());
+     if(url.pathname.endsWith('/files/view') || url.pathname.includes('/workspace-files/') || url.searchParams.get('workspace')?.includes('/files/view')) previews.push(request.url());
+    });
     await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
     const frames=page.locator('[data-assistant-layout] .chat-message-frame');
     const report=frames.filter({hasText:'Compared both outputs and verified the sample'});
@@ -300,9 +308,28 @@ test('direct milestone links exact outcomes, survives interrupted publication an
     assert.equal(await link.getAttribute('href'),href);
     const [download]=await Promise.all([page.waitForEvent('download'),link.click()]);
     assert.equal(await download.failure(),null);
+    const requestTrace=direct[0].text.match(/\[Verified result \d+\]\((\/projects\/[^)]*)\)/)?.[1];
+    assert(requestTrace,direct[0].text);
+    const traceLink=report.getByRole('link',{name:/Verified result/}).and(report.locator('a[href^="/projects/"]'));
+    await Promise.all([page.waitForURL(origin+requestTrace),traceLink.click()]);
+    assert.equal(new URL(page.url()).searchParams.get('focus'),`request:${first.requestId}`);
+    await page.goBack();
+    await report.waitFor();
+    const [,branchLabel,branchTrace]=direct[0].text.match(/\[(Verified result \d+)\]\((\/branches\?[^)]*)\)/)??[];
+    assert(branchTrace);
+    const branchLink=report.getByRole('link',{name:branchLabel,exact:true});
+    await Promise.all([page.waitForURL(origin+branchTrace),branchLink.click()]);
+    const branchDestination=new URL(page.url());
+    assert.equal(branchDestination.searchParams.get('branch'),app.branchId);
+    assert.equal(branchDestination.searchParams.get('chat'),app.chatId);
+    const branchWorkspace=new URL(branchDestination.searchParams.get('workspace'),origin);
+    assert.equal(branchWorkspace.searchParams.get('focus'),`request:${branchResult.requestId}`);
+    assert.deepEqual(previews,[]);
+    await page.goBack();
+    await report.waitFor();
     assert.equal(await frames.filter({hasText:'Fresh source terminal result'}).count(),1);
     assert.equal(await frames.filter({hasText:'Private outcome must stay in its Chat'}).count(),0);
-    console.log('Mounted Assistant showed one curated milestone and downloaded the exact long result through its verified link.');
+    console.log('Mounted Assistant opened both exact Request traces without file previews and downloaded the verified result.');
    } finally {
     await browser.close();
    }
@@ -312,7 +339,7 @@ test('direct milestone links exact outcomes, survives interrupted publication an
    const message={intent:'direct_to_user',text:'Detailed summary. '.repeat(640),terminalResults:[backedResult],idempotencyKey:'backed-summary'};
    const conflict=await f.tool(session,'ponderosa_message',{...message,document:{title:'Separate file',content:'Separate file contents'}});
    assert.equal(conflict.status,400);
-   assert.equal(ledger().length,3);
+   assert.equal(ledger().length,4);
    return f.ok(await f.tool(session,'ponderosa_message',message)).eventId;
   });
   const backed=(await f.detail(app.agentId,'/api/branches/engine')).messages.find(row=>row.communicationEventId===backedId);
