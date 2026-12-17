@@ -730,7 +730,7 @@ export class LocalMemoryService{
 
  /** Inspect the actual previously disclosed sources before reusing a retained
   * provider session after authorization changes. No source text is persisted. */
- async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>()):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
+ async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>(),recoveredTurns=new Map<string,string>()):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
   let recordedSources=false;
   try{
    const db=this.ports.store.sqlite,origin=db.prepare('SELECT fencing_token,scope_key FROM scheduler_runs WHERE id=? AND agent_id=?').get(originRunId,agentId) as {fencing_token:number;scope_key:string}|undefined;
@@ -763,7 +763,7 @@ export class LocalMemoryService{
     const parentSource=db.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?').get(parent.source_run_id,agentId) as {fencing_token:number}|undefined;
     if(!parentSource||parentSource.fencing_token>=origin.fencing_token||payload?.workingCopyTransition&&marker.sourceFence!==parentSource.fencing_token)return inheritedRecorded?'unavailable':'unknown';
     const inherited=await this.retainedMemoryExposureStatus(agentId,chatId,parent.old_provider_session_id,
-      marker.authorizationOriginRunId,parent.source_run_id,seen);
+      marker.authorizationOriginRunId,parent.source_run_id,seen,recoveredTurns);
     if(inherited!=='valid')return inherited==='unknown'&&inheritedRecorded?'unavailable':inherited;
    }
    recordedSources=recordedSources||Boolean(db.prepare(`SELECT 1 FROM memory_exposure_sources e JOIN scheduler_runs r ON r.id=e.run_id
@@ -781,7 +781,11 @@ export class LocalMemoryService{
    if(!rows.length||rows[0].id!==originRunId||rows.at(-1)?.id!==sourceRunId)return incomplete();
    for(const row of rows){
     if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))return 'unavailable';
-    const recoveredTurn=row.status==='cancelled'&&this.recoveredUnusedMemoryTurn(row.id,sourceRunId);
+    const recoveredTurn=row.status==='cancelled';
+    if(recoveredTurn){
+     if(!this.recoveredUnusedMemoryTurn(row.id,sourceRunId))return 'unavailable';
+     recoveredTurns.set(row.id,sourceRunId);
+    }
     if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredTurn)||row.provider_session_id!==sessionId||
      row.prompt_injection_state!=='injected'||row.receipt_agent!==agentId||row.chat_id!==chatId||
      (!recoveredTurn&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
@@ -803,6 +807,7 @@ export class LocalMemoryService{
     for(const ref of refs){const row=await this.core.database.get(ref.source_id,[ref.scope]);if(!row||this.transitionChunkHash(row)!==ref.content_hash){changed=true;break;}}
    });
    await guard();
+   if([...recoveredTurns].some(([run,boundary])=>!this.recoveredUnusedMemoryTurn(run,boundary)))return 'unavailable';
    return changed?'changed':this.acceptTransitionSourceEpochs(epochs)?'valid':recordedSources?'unavailable':'unknown';
   }catch{return recordedSources?'unavailable':'unknown';}
  }
@@ -813,7 +818,8 @@ export class LocalMemoryService{
  async prepareRetainedInputProof(input:{agentId:string;chatId:string;sessionId:string;originRunId:string;sourceRunId:string;currentRunId:string}):
   Promise<{status:'valid'|'unknown'|'changed'|'unavailable';isCurrent:()=>boolean}>{
   const {agentId,chatId,sessionId,originRunId,sourceRunId,currentRunId}=input;
-  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId);
+  const recoveredTurns=new Map<string,string>();
+  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId,new Set(),recoveredTurns);
   if(status==='changed'||status==='unavailable')return {status,isCurrent:()=>false};
   try{
    const db=this.ports.store.sqlite,agent=this.ports.store.getAgent(agentId),owner=activeChatResourceOwner(this.ports.store,'agent',agentId);
@@ -841,7 +847,8 @@ export class LocalMemoryService{
       (r.status IN ('leased','running') OR (r.status='outcome_unknown' AND r.prompt_injection_state<>'not_injected') OR r.prompt_injection_state='injecting'
        OR EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=r.id AND i.state='outcome_unknown')) LIMIT 1`)
       .get(agentId,source.scope_key,currentRunId,floor);
-    return !uncertain&&(origin.status!=='cancelled'||this.recoveredUnusedMemoryTurn(originRunId,sourceRunId))&&
+    return !uncertain&&[...recoveredTurns].every(([run,boundary])=>this.recoveredUnusedMemoryTurn(run,boundary))&&
+      (origin.status!=='cancelled'||this.recoveredUnusedMemoryTurn(originRunId,sourceRunId))&&
       memoryLineageStart(this.ports.store,agentId,chatId,originRunId)===floor&&!!current&&current.projectId===agent.projectId&&current.conversationId===chatId&&!!currentOwner&&
       currentOwner.projectId===owner.projectId&&currentOwner.branchId===owner.branchId&&!currentOwner.executionId&&
       this.ports.store.resumeSessionState(agentId)?.sessionId===sessionId&&
