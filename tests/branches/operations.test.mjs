@@ -11,6 +11,7 @@ import {CoordinationV3Scheduler} from '../../apps/server/dist/coordination-v3-sc
 import {branchOperationalSummary} from '../../apps/server/dist/branch-operations.js';
 import {previewBranchExecutionActions} from '../../apps/server/dist/branch-detail-preview.js';
 import {registerBranchRoutes} from '../../apps/server/dist/routes/branches.js';
+import {reconcileSettingsTransitionReservations,transitionFingerprint} from '../../apps/server/dist/context-transition-admission.js';
 
 const healthy={authentication:'authenticated',intakeReady:true};
 function fixture(t,width=1){
@@ -407,6 +408,57 @@ test('a held overdue retry reports its exact step and resumes the same Request a
   assert.equal(completed.steps[0].result.output,'Verified saved result');
   assert.equal(reopened.sqlite.prepare('SELECT count(*) n FROM coordination_requests').get().n,1);
  }finally{await app.close();reopened.close()}
+ f.pass();
+});
+
+test('a versioned preflight rechecks a held Branch Request after an already accepted Resume',t=>{
+ const f=fixture(t);f.branches.advance();
+ const {requestId}=f.branches.detail(f.execution.id).attempts[0];
+ const {activationId}=f.coordination.peekNextRunnable();
+ const projectId=f.project.id,agentId=f.agent.id,expectedHold='a'.repeat(64);
+ const target={projectId,agentId,activationId};
+ const command={projectId,requestId,expectedActivationId:activationId,expectedHold,idempotencyKey:'already-accepted'};
+ const held=()=>f.coordination.holdSettingsTransitionReservation({...target,fingerprint:expectedHold});
+
+ assert.equal(held(),true);
+ assert.deepEqual(f.coordination.retryHeldSettingsTransitionRequest(command),{
+  accepted:true,replayed:false,activationId,targetAgentId:agentId,
+ });
+ assert.equal(held(),true,'the old preflight returned to the same hold');
+
+ const store=new AgentStore(f.root);
+ try{
+  const coordinationV3=new CoordinationV3Store(store.sqlite);
+  const branches=new BranchStore(store.sqlite,coordinationV3);
+  const ctx={app:{},store,coordinationV3,workspace:{
+   getPreferences:()=>({}),getNotificationByDedupeKey:()=>undefined,forEachNotification(){},
+  }};
+  assert.equal(coordinationV3.retryHeldSettingsTransitionRequest(command).replayed,true);
+  assert.equal(coordinationV3.peekNextRunnable(),undefined,'the saved receipt does not mutate the new hold');
+  assert.equal(coordinationV3.settingsTransitionReservationHeld({...target,fingerprint:expectedHold}),true);
+  assert.notEqual(transitionFingerprint(ctx,projectId,agentId,activationId),expectedHold);
+
+  reconcileSettingsTransitionReservations(ctx);
+  assert.equal(coordinationV3.settingsTransitionRequestHold({projectId,requestId}),undefined);
+  assert.ok(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending' AND source_id='preflight'").get(activationId));
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs').get().n,0,'reconciliation only permits admission checks');
+
+  const resumed=coordinationV3.leaseNextRun({workerId:'resumed-original-request'});
+  assert.deepEqual(resumed.activationIds,[activationId]);
+  coordinationV3.markRunStarted(resumed.runId,resumed.fencingToken);
+  coordinationV3.preparePromptInjection({...resumed,prompt:'Run the original step'});
+  coordinationV3.markPromptSubmitted(resumed);
+  coordinationV3.acknowledgePromptInjection(resumed);
+  coordinationV3.updateRequest({requestId,updateId:'verified-result',kind:'completed',actor:{kind:'agent',id:agentId},payload:{text:'Original request completed'}});
+  coordinationV3.completeRun(resumed.runId,resumed.fencingToken);
+  branches.advance();
+
+  assert.equal(coordinationV3.retryHeldSettingsTransitionRequest(command).replayed,true);
+  reconcileSettingsTransitionReservations(ctx);
+  assert.equal(coordinationV3.leaseNextRun({workerId:'replay'}),undefined);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=? AND consumed_at IS NOT NULL').get(activationId).n,1);
+  assert.equal(branches.detail(f.execution.id).steps[0].result.output,'Original request completed');
+ }finally{store.close();}
  f.pass();
 });
 
