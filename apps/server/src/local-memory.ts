@@ -706,8 +706,8 @@ export class LocalMemoryService{
  }
  /** A completed independent recovery can retain an interrupted turn with a durable unused-memory receipt. */
  private recoveredUnusedMemoryTurn(originRunId:string,sourceRunId:string):boolean{
-  return Boolean(this.ports.store.sqlite.prepare(`
-   SELECT 1 FROM scheduler_runs origin
+  const receipt=this.ports.store.sqlite.prepare(`
+   SELECT receipt.authorization_hash FROM scheduler_runs origin
    JOIN memory_exposure_runs receipt ON receipt.run_id=origin.id AND receipt.agent_id=origin.agent_id
      AND receipt.fencing_token>0 AND receipt.fencing_token<origin.fencing_token
      AND origin.scope_key='conversation:'||receipt.chat_id
@@ -725,7 +725,8 @@ export class LocalMemoryService{
      AND receipt.attempted=0 AND receipt.pending=0 AND receipt.uncertain=0 AND receipt.unverified=0
      AND receipt.mutation_epoch=receipt.checked_epoch
      AND NOT EXISTS(SELECT 1 FROM memory_exposure_sources WHERE run_id=origin.id)
-   LIMIT 1`).get(sourceRunId,originRunId));
+   LIMIT 1`).get(sourceRunId,originRunId) as {authorization_hash:string}|undefined;
+  return /^[0-9a-f]{64}$/.test(receipt?.authorization_hash??'');
  }
 
  /** Inspect the actual previously disclosed sources before reusing a retained

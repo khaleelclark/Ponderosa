@@ -96,6 +96,11 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
         const legacy = await memory.prepareRetainedInputProof(input);
         assert.equal(legacy.status, 'unknown');
         assert.equal(legacy.isCurrent(), true);
+        const receipt = store.sqlite.prepare('SELECT authorization_hash FROM memory_exposure_runs WHERE run_id=?').get(origin.id);
+        store.sqlite.prepare('UPDATE memory_exposure_runs SET authorization_hash=? WHERE run_id=?').run('invalid',origin.id);
+        assert.equal(legacy.isCurrent(), false, 'a malformed canceled-turn receipt invalidates legacy fallback');
+        assert.equal((await memory.prepareRetainedInputProof(input)).status, 'unavailable');
+        store.sqlite.prepare('UPDATE memory_exposure_runs SET authorization_hash=? WHERE run_id=?').run(receipt.authorization_hash,origin.id);
         store.sqlite.prepare("DELETE FROM activation_sources WHERE source_kind='interrupted_provider_switch' AND source_id=?").run(origin.id);
         assert.equal(legacy.isCurrent(), false, 'legacy fallback must recheck the later canceled turn');
         const invalid = await memory.prepareRetainedInputProof(input);
