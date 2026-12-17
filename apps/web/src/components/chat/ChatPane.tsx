@@ -609,7 +609,7 @@ function ChatPaneComponent({
         );
       }}))}/>
       {foregroundStatus && <Box component="div" role="status" aria-label={foregroundStatus} aria-atomic="true"
-        data-chat-scroll-row id="assistant-reply-indicator" sx={{alignSelf:"flex-start",minWidth:0,maxWidth:"calc(100% - 32px)",mx:2,my:1}}>
+        data-chat-scroll-row data-assistant-reply-activity id="assistant-reply-indicator" sx={{alignSelf:"flex-start",minWidth:0,maxWidth:"calc(100% - 32px)",mx:2,my:1}}>
         <ButtonBase aria-haspopup="dialog" onClick={() => conversationChrome?.openActivity?.(replyPreparationRunId)}
           sx={{display:"block",maxWidth:"100%",height:32,px:1.25,borderRadius:2,bgcolor:"action.hover",color:"text.secondary",
             textOverflow:"ellipsis",whiteSpace:"nowrap",overflow:"hidden",typography:"caption"}}>
