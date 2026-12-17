@@ -88,7 +88,7 @@ test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000},
         const lease=store.sqlite.prepare(`SELECT attached.attached_at leasedAt, attached.run_id runId
           FROM assistant_task_watch_evidence evidence JOIN scheduler_run_activations attached ON attached.activation_id=evidence.activation_id
           WHERE evidence.id=?`).get(evidence.id);
-        observation={dueAt,recordedAt:evidence.recordedAt,...lease,dispatchAt,answeredAt:new Date().toISOString(),requestId,workerId:worker.id};
+        observation={dueAt,recordedAt:evidence.recordedAt,...lease,dispatchAt,checkpointHandledAt:new Date().toISOString(),requestId,workerId:worker.id};
       });
       const completion=plan(async session=>{
         completionTurns++;
@@ -159,14 +159,17 @@ test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000},
         assert.equal(count.n,1);
         assert.equal(store.listAgents(root.projectId).length,2,'no helper worker');
         const detail=await f.detail(root.agentId,api);
-        assert.equal(detail.messages.filter(item=>item.text.startsWith(label)).length,1);
+        const notices=detail.messages.filter(item=>item.text.startsWith(label));
+        assert.equal(notices.length,1);
         assert.equal(detail.messages.filter(item=>item.text.includes('Late output must not be accepted')).length,0);
+        return notices[0].createdAt;
       };
       await checked(async()=> (await f.detail(root.agentId,api)).messages.some(item=>item.text.startsWith(label)),'operator milestone projected');
-      await verify();
+      const milestoneAt=await verify();
+      assert(Date.parse(milestoneAt)>=Date.parse(observation.dispatchAt));
       await f.reopen();
-      await verify();
-      console.log(JSON.stringify({case:scenario.name,...observation,winner,workerTurns,dueTurns,completionTurns}));
+      assert.equal(await verify(),milestoneAt);
+      console.log(JSON.stringify({case:scenario.name,...observation,milestoneAt,winner,workerTurns,dueTurns,completionTurns}));
     },{storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:2});
   })));
 });
