@@ -81,6 +81,14 @@
       "origin": "Cold cache credit, hard-limit and pressure holds, and automatic queued recovery"
     },
     {
+      "path": "tests/chats/assistant-foreground-waits.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; disposable scheduler and controlled provider",
+      "origin": "Assistant foreground receipt tracks actual admission waits without starting another Run"
+    },
+    {
       "path": "tests/browser/linux-browser-package.test.mjs",
       "feature": "browser",
       "lane": "server",
@@ -3345,6 +3353,14 @@
   "upstreamMaster": "65f8dd704cbf5b72930d01d41a2cfc960cba78f5",
   "alignedConsolidationHead": "43372a05f211917051f877bce2ed12cea373e03b",
   "helpers": [
+    {
+      "path": "tests/chats/assistant-foreground-load.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, local Chrome; three controlled running Assistant projects with mounted normal Send",
+      "classification": "manual-qualification-entrypoint"
+    },
     {
       "oldPath": "apps/server/test/fixture.mjs",
       "path": "tests/shared/fixture.mjs",

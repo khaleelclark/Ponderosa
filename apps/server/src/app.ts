@@ -809,6 +809,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       const registration = engines.get(agent.activeEngine);
       return registration ? runtimeAdmissionBlocker(agent.activeEngine, registration) : { kind: "provider_unavailable", providerId: agent.activeEngine.slice(0, 128) };
     },
+    schedulerWait: () => {
+      if (!coordinationV3Scheduler.isLeasingRuns()) return "deployment_drain";
+      if (coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "scheduler_capacity";
+    },
     store,
     coordinationV3,
     workspace,

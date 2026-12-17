@@ -51,6 +51,7 @@ interface ReadModelContext {
    * runtime authority itself, not by this observation. */
   runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
+  schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   workspace: WorkspaceStore;
@@ -159,6 +160,7 @@ export function createServerReadModels(context: ReadModelContext) {
       return agent?.projectId === projectId ? [[id, { agent, run: coordinationV3.activeAgentRun(id), blocked: coordinationV3.providerBlockedState(id) }] as const] : [];
     }));
     const admission = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
+    const schedulerWait = context.schedulerWait?.();
     for (const [id, rows] of receipts) receipts.set(id, rows.map(receipt => {
       if (!waiting(receipt)) return receipt;
       const target = current.get(receipt.targetAgentId);
@@ -167,8 +169,11 @@ export function createServerReadModels(context: ReadModelContext) {
       if (!admission.has(key)) admission.set(key, context.admissionBlocker?.({ ...target.agent, activeEngine: engine }));
       // Reuse exact Run/hold and selected-runtime admission authority. A
       // different pending question/dependency is not this message's blocker.
+      const hasContextHold = receipt.contextRecoveryRequired || receipt.settingsTransitionHold ||
+        receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
       const queueWaitReason = target.run ? "current_run"
-        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry" : admission.get(key)?.kind;
+        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
+        : admission.get(key)?.kind ?? (hasContextHold ? undefined : schedulerWait);
       return queueWaitReason ? { ...receipt, queueWaitReason } : receipt;
     }));
     return receipts;

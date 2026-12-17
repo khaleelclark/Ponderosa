@@ -234,7 +234,7 @@ export interface MessageDeliveryReceiptDto {
     "provider_not_ready" | "provider_unsupported" | "preparation_retry" | "run_starting" | "scheduler_pending";
   /** Current shared health/admission projection for an unstarted delivery;
    * never evidence that this message reached an earlier Run. */
-  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry";
+  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry" | "deployment_drain" | "scheduler_capacity";
   /** Temporary, bounded public commentary for this exact acknowledged delivery.
    * Not authored Communication, completion, or proof of semantic understanding. */
   liveProgress?: { text: string; createdAt: string; seq: number; truncated?: true; recipientHandle: string;

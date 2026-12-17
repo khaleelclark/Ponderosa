@@ -121,6 +121,8 @@ function deliveryWaitLabel(receipt: MessageDeliveryReceiptDto): { compact: strin
     default: break;
   }
   switch (receipt.queueWaitReason) {
+    case "deployment_drain": return { compact: "Waiting For Leasing", detail: "the message is saved while new Run leases are paused." };
+    case "scheduler_capacity": return { compact: "Waiting For A Run Slot", detail: "the message is saved and all Run slots are currently in use." };
     case "host_resource_pressure": return { compact: "Waiting For Host Resources", detail: "host-resource protection is holding new work." };
     case "provider_disabled": return { compact: "Provider Disabled", detail: "the selected provider is disabled; this message has not started." };
     case "authentication_unknown": return { compact: "Queued", detail: "a shared provider check is still running; your message remains saved and starts when admission is confirmed." };
@@ -186,7 +188,7 @@ export function MessageDeliveryStatus({
     receipts = receipts.filter(receipt => {
       const tone = severity(receipt);
       return tone === "warning" && receipt.state !== "retrying" || tone === "error" ||
-        receipt.queueWaitReason === "authentication_required" || receipt.canRetry ||
+        deliveryWaitLabel(receipt) !== undefined || receipt.canRetry ||
         receipt.settingsTransitionHold || receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
     });
     if (!receipts.length) return deliveryCheck;
