@@ -10,7 +10,7 @@ import { CodexAppServerSession } from '../../packages/engines/dist/index.js';
 import { inertCodex } from '../shared/inert-codex.mjs';
 import { ownedChroma } from '../memory/portability-fixture.mjs';
 
-test('an independently recovered native thread can receive another instruction', { timeout: 60000 }, async t => {
+for (const position of ['origin', 'middle']) test(`an independently recovered native thread can receive another instruction after a canceled ${position} turn`, { timeout: 60000 }, async t => {
   let store, native;
   const prepareProof = LocalMemoryService.prototype.prepareRetainedInputProof;
   const proofs = [];
@@ -23,8 +23,17 @@ test('an independently recovered native thread can receive another instruction',
   await withFixture(t, async f => {
     const chat = await f.createChat('Interrupted retained thread');
     const agent = await f.createIdleAgent(chat, 'Synthetic Worker');
-    const turns = async () => (await native.requests()).filter(x => x.method === 'turn/start');
-    const rows = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
+    const earlierTurns = position === 'middle' ? 1 : 0;
+    const turns = async () => (await native.requests()).filter(x => x.method === 'turn/start').slice(earlierTurns);
+    const allRows = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
+    const rows = () => allRows().slice(earlierTurns);
+    if (earlierTurns) {
+      await f.send(agent.id, 'Earlier completed instruction.');
+      await until(() => allRows()[0]?.prompt_injection_state === 'injected', 'earlier injected turn');
+      await native.sendWorkResult('Synthetic context occupancy.');
+      await native.sendTool('ponderosa_message', { text: 'Earlier instruction completed.' });
+      await until(() => allRows()[0]?.status === 'completed', 'earlier turn completion');
+    }
 
     await f.send(agent.id, 'Original synthetic instruction.');
     await until(async () => (await turns()).length === 1 && rows()[0]?.prompt_injection_state === 'injected', 'original injected turn');
@@ -53,6 +62,8 @@ test('an independently recovered native thread can receive another instruction',
     await native.sendTool('ponderosa_message', { text: 'Second follow-up completed.' });
     await until(() => rows()[2]?.status === 'completed', 'second follow-up completion');
     assert.equal(rows()[2].provider_session_id, origin.provider_session_id);
+    assert.equal(rows()[0].status, 'cancelled');
+    if (earlierTurns) assert.equal(proofs.at(-1)?.input.originRunId, allRows()[0].id);
     assert.equal(proofs.at(-1)?.status, 'valid');
     assert.equal(proofs.at(-1)?.current, true);
 

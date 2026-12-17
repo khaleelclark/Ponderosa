@@ -704,8 +704,8 @@ export class LocalMemoryService{
   const started=Date.parse(origin.created_at),updated=Date.parse(grant.updated_at);
   return Number.isFinite(started)&&Number.isFinite(updated)&&updated>=started;
  }
- /** A completed independent recovery can retain an interrupted origin with a durable unused-memory receipt. */
- private recoveredUnusedMemoryOrigin(originRunId:string,sourceRunId:string):boolean{
+ /** A completed independent recovery can retain an interrupted turn with a durable unused-memory receipt. */
+ private recoveredUnusedMemoryTurn(originRunId:string,sourceRunId:string):boolean{
   return Boolean(this.ports.store.sqlite.prepare(`
    SELECT 1 FROM scheduler_runs origin
    JOIN memory_exposure_runs receipt ON receipt.run_id=origin.id AND receipt.agent_id=origin.agent_id
@@ -781,10 +781,10 @@ export class LocalMemoryService{
    if(!rows.length||rows[0].id!==originRunId||rows.at(-1)?.id!==sourceRunId)return incomplete();
    for(const row of rows){
     if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))return 'unavailable';
-    const recoveredOrigin=row.id===originRunId&&row.status==='cancelled'&&this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId);
-    if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredOrigin)||row.provider_session_id!==sessionId||
+    const recoveredTurn=row.status==='cancelled'&&this.recoveredUnusedMemoryTurn(row.id,sourceRunId);
+    if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredTurn)||row.provider_session_id!==sessionId||
      row.prompt_injection_state!=='injected'||row.receipt_agent!==agentId||row.chat_id!==chatId||
-     (!recoveredOrigin&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
+     (!recoveredTurn&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
    }
    const refs=db.prepare(`SELECT DISTINCT e.scope,e.source_id,e.content_hash FROM memory_exposure_sources e
     JOIN scheduler_runs r ON r.id=e.run_id WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=?`)
@@ -823,7 +823,7 @@ export class LocalMemoryService{
    if(!agent||agent.conversationId!==chatId||!owner||owner.executionId||!origin||!source||
       origin.scope_key!==source.scope_key||origin.fencing_token>source.fencing_token||
       origin.provider_session_id!==sessionId||source.provider_session_id!==sessionId||
-      (origin.status!=='completed'&&!this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId))||
+      (origin.status!=='completed'&&!this.recoveredUnusedMemoryTurn(originRunId,sourceRunId))||
       source.status!=='completed'||origin.prompt_injection_state!=='injected'||source.prompt_injection_state!=='injected'||
       this.ports.store.resumeSessionState(agentId)?.sessionId!==sessionId)return {status:'unavailable',isCurrent:()=>false};
    const product:ProductScope=owner.branchId?'branches':'dev',initialGrant=this.getGrant(chatId,product);
@@ -841,7 +841,7 @@ export class LocalMemoryService{
       (r.status IN ('leased','running') OR (r.status='outcome_unknown' AND r.prompt_injection_state<>'not_injected') OR r.prompt_injection_state='injecting'
        OR EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=r.id AND i.state='outcome_unknown')) LIMIT 1`)
       .get(agentId,source.scope_key,currentRunId,floor);
-    return !uncertain&&(origin.status!=='cancelled'||this.recoveredUnusedMemoryOrigin(originRunId,sourceRunId))&&
+    return !uncertain&&(origin.status!=='cancelled'||this.recoveredUnusedMemoryTurn(originRunId,sourceRunId))&&
       memoryLineageStart(this.ports.store,agentId,chatId,originRunId)===floor&&!!current&&current.projectId===agent.projectId&&current.conversationId===chatId&&!!currentOwner&&
       currentOwner.projectId===owner.projectId&&currentOwner.branchId===owner.branchId&&!currentOwner.executionId&&
       this.ports.store.resumeSessionState(agentId)?.sessionId===sessionId&&
