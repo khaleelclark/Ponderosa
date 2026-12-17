@@ -49,6 +49,14 @@
       "origin": "Guarded form identity, durable attempt and sanitized evidence"
     },
     {
+      "path": "tests/browser/guarded-runtime-form.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, built server, hosted Chrome, PONDEROSA_TEST_RUNTIME_FORM=1 and disposable loopback state; PONDEROSA_TEST_TLS_DIR enables the TLS fixture",
+      "origin": "Guarded runtime form preparation, exact release, and replay fencing"
+    },
+    {
       "path": "tests/context-recovery/prompt-injection-membership.test.mjs",
       "feature": "context-recovery",
       "lane": "server",
