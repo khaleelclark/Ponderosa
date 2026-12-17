@@ -144,6 +144,7 @@ export interface ProviderRunExecutionInput {
   runtimeSessionContractHash: string;
   retainedVerifiedContext: boolean;
   assertRetainedContextPolicy?:()=>void;
+  assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
   workingCopy: ResolvedAgentWorkingCopy;
@@ -263,6 +264,7 @@ export function startProviderRunExecution(
     runtimeSessionContractHash,
     retainedVerifiedContext,
     assertRetainedContextPolicy,
+    assertIndependentWorkflowRefresh,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,
@@ -393,11 +395,16 @@ export function startProviderRunExecution(
         }, 250) : undefined;
     try {
       const scopeKey = coordinationV3.runScopeKey(runId, agent.id);
-      const assertRefreshCurrent = () => coordinationV3.assertCanonicalRefreshDispatch({
+      const assertCanonicalRefreshCurrent = () => coordinationV3.assertCanonicalRefreshDispatch({
         agentId: agent.id, projectId: project.id, scopeKey: scopeKey ?? "",
         activationIds: v3InjectionId ? coordinationV3.activationIdsForInjection(v3InjectionId, runId) : [],
         runId, engineId: runtimeEngineId,
       });
+      const assertRefreshCurrent = () => {
+        if (!assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
+        assertIndependentWorkflowRefresh();
+        return true;
+      };
       const guardedRefresh = assertRefreshCurrent();
       let guardedRefreshSubmitted = false;
       if (guardedRefresh && (resumeSessionId || continuationHandoff || input.nativeAction ||
@@ -1047,7 +1054,9 @@ export function startProviderRunExecution(
                           throw new Error("The reviewed continuation lost its exact fresh Run authority.");
                         assertCurrentRuntimeAccess();
                         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
-                        submitInput(readProviderSessionIdentifier(persistentRuntime!.session));
+                        const session = readProviderSessionIdentifier(persistentRuntime!.session);
+                        assertIndependentWorkflowRefresh?.(session);
+                        submitInput(session);
                         guardedRefreshSubmitted = true;
                       } } : {}),
                       assertCurrent: () => {

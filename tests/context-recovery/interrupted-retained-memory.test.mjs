@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { AgentStore, BranchStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
+import { independentWorkflowRefreshProof } from '../../apps/server/dist/independent-workflow-refresh.js';
 import { LocalMemoryService, localMemoryFor } from '../../apps/server/dist/local-memory.js';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { ProviderProcessAuthority } from '../../apps/server/dist/provider-process-authority.js';
@@ -457,3 +458,115 @@ for (const race of [
 ]) {
   test(`measured canonical refresh with ${race}`, { timeout: 60000 }, t => exerciseMeasuredRefresh(t, race));
 }
+
+test('an independent native Branch Request starts fresh across a historical unknown turn', { timeout: 60000 }, async t => {
+  let store, native;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Independent Branch work');
+    const agent = await f.createIdleAgent(chat, 'Native Branch worker');
+    const instruction = 'Independent current workflow instruction.';
+    const priorInput = 'UNRESOLVED-OLD-WORKFLOW-INPUT';
+    const privateHistory = 'PRIVATE-HISTORY-FROM-OLD-GENERATION';
+    const roomHistory = 'ROOM-HISTORY-FROM-OLD-GENERATION';
+    const oldOutput = 'UNVERIFIED-OLD-PROVIDER-OUTPUT';
+    const graph = {
+      schema: 'ponderosa.branch.v1', name: 'Independent Branch', trigger: { kind: 'manual' }, entry: 'work',
+      steps: [{ id: 'work', kind: 'agent', target: { kind: 'persistent_organization', ref: 'worker' }, instructions: instruction }],
+      controls: [], edges: [], policy: { maxConcurrentExecutions: 1, maxPathInstances: 1, maxStepInvocations: 1, failure: { action: 'stop' } },
+    };
+    const branchStore = () => new BranchStore(store.sqlite, new CoordinationV3Store(store.sqlite));
+    const newRequest = (branchId, key, input) => {
+      const branches = branchStore();
+      const execution = branches.accept(branchId, key, input);
+      branches.advance();
+      return { execution, requestId: branches.detail(execution.id).attempts[0].requestId };
+    };
+    const runs = () => store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE agent_id=? ORDER BY fencing_token').all(agent.id);
+    const turns = async () => (await native.requests()).filter(request => request.method === 'turn/start');
+    const branch = branchStore().deploy({ chatId: chat.id, idempotencyKey: 'independent-workflow', definition: graph,
+      bindings: { agents: { worker: agent.id }, directories: {} } });
+    const prior = newRequest(branch.id, 'prior', priorInput);
+    const original = await until(() => runs().find(run => run.prompt_injection_state === 'injected'), 'acknowledged original Branch turn');
+    const root = store.sqlite.prepare('SELECT pid FROM provider_process_authority WHERE run_id=?').get(original.id);
+    assert.ok(root, 'fixture native process is registered');
+    await native.sendPartialAnswer(oldOutput);
+    await until(() => store.sqlite.prepare(`SELECT 1 FROM events WHERE agent_id=? AND type IN ('text','command','work_start','tool_result')
+      AND json_extract(payload_json,'$.executionId')=? AND instr(payload_json,?)>0`).get(agent.id,original.id,oldOutput), 'old output in Work log');
+    process.kill(root.pid, 'SIGKILL');
+    await until(() => runs()[0]?.status === 'outcome_unknown', 'uncertain original turn');
+    await f.reopen();
+    await until(() => !store.sqlite.prepare('SELECT 1 FROM provider_process_authority WHERE run_id=?').get(original.id), 'old provider exit');
+    branchStore().cancel(prior.execution.id);
+    await until(() => branchStore().detail(prior.execution.id).execution.state === 'canceled', 'earlier Branch cancellation');
+
+    await f.send(agent.id, privateHistory);
+    await until(() => runs()[1]?.prompt_injection_state === 'injected', 'independent same-session turn');
+    await native.sendWorkResult('Independent turn has a measured boundary.');
+    await native.sendTool('ponderosa_message', { text: 'Independent turn completed.' });
+    await until(() => runs()[1]?.status === 'completed', 'completed follow-up in old generation');
+    assert.equal(runs()[1].provider_session_id, original.provider_session_id);
+    assert.ok(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id
+      WHERE attached.run_id=? AND source.source_kind='interrupted_provider_switch' AND source.source_id=?`).get(runs()[1].id, original.id));
+    f.ok(await f.api('POST', `/api/conversations/${chat.id}/messages`, { text: roomHistory, idempotencyKey: randomUUID() }));
+    f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, { model: 'fixture-next' }));
+    await f.reopen();
+    const before = (await turns()).length;
+    const next = newRequest(branch.id, 'next', 'VERIFIED-CURRENT-INPUT');
+    const activation = store.sqlite.prepare("SELECT activation_id AS id FROM activation_sources WHERE source_kind='request' AND source_id=?").get(next.requestId);
+    const attachment = () => store.sqlite.prepare('SELECT run_id,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(activation.id);
+    const coordination = new CoordinationV3Store(store.sqlite);
+    const oldFingerprint = 'a'.repeat(64);
+    assert.equal(coordination.holdSettingsTransitionReservation({
+      projectId:chat.projectId,agentId:agent.id,activationId:activation.id,fingerprint:oldFingerprint,
+    }), true);
+    const proof = () => independentWorkflowRefreshProof(store,coordination,activation.id,original.provider_session_id);
+    assert.ok(proof());
+    const rejects = (sql, args, label) => {
+      store.sqlite.exec('SAVEPOINT corrupt_evidence');
+      try {
+        store.sqlite.prepare(sql).run(...args);
+        assert.equal(proof(), undefined, label);
+      } finally { store.sqlite.exec('ROLLBACK TO corrupt_evidence; RELEASE corrupt_evidence'); }
+    };
+    rejects("UPDATE branch_executions SET state='waiting' WHERE id=?", [prior.execution.id], 'older execution still active');
+    rejects("INSERT INTO activation_sources VALUES(?,'request_update',?)", [activation.id,prior.requestId], 'inherited callback');
+    rejects("UPDATE coordination_requests SET payload_json=json_set(payload_json,'$.input','unproven input') WHERE id=?", [next.requestId], 'unproven input');
+    rejects("UPDATE coordination_requests SET origin_run_id=? WHERE id=?", [original.id,next.requestId], 'request depends on old run');
+    rejects(`INSERT INTO provider_process_authority(id,worker_id,purpose,project_id,agent_id,run_id,pid,pgid,birth_marker,created_at)
+      VALUES ('held-old-process','fixture','provider',?,?,?,123,123,'fixture',?)`,
+    [chat.projectId,agent.id,original.id,new Date().toISOString()], 'old process still has authority');
+    rejects("INSERT INTO prompt_injection_members SELECT ?,id FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'", [activation.id,original.id], 'prior injection already contains this activation');
+    assert.deepEqual(attachment(), []);
+    await f.reopen();
+    const turn = await until(async () => (await turns())[before], 'fresh provider turn for the original pending Branch Request', 5000).catch(async cause => {
+      const notices = f.ok(await f.api('GET', '/api/notifications')).items.filter(item => item.agentId === agent.id);
+      throw new Error(JSON.stringify({ attached: attachment(), notices: notices.map(item => item.body) }), { cause });
+    });
+    assert.notEqual(turn.params.threadId, original.provider_session_id);
+    const submitted = JSON.stringify(turn);
+    assert.ok(submitted.includes(instruction));
+    assert.ok(submitted.includes('VERIFIED-CURRENT-INPUT'));
+    for (const sentinel of [priorInput, privateHistory, roomHistory, oldOutput]) assert.ok(!submitted.includes(sentinel), sentinel);
+    await native.sendTool('ponderosa_update_request', { text: 'Independent current workflow result.' });
+    await until(() => attachment().length === 1 && attachment()[0].consumed_at, 'exact current activation consumed');
+    const packet = store.getProviderInput(attachment()[0].run_id, true);
+    assert.equal(packet.sourceManifest.historyMessageCount, 0);
+    for (const sentinel of [priorInput, privateHistory, roomHistory, oldOutput]) assert.ok(!packet.exactPrompt.includes(sentinel), sentinel);
+    await f.reopen();
+    assert.equal(branchStore().accept(branch.id, 'next', 'VERIFIED-CURRENT-INPUT').id, next.execution.id);
+    assert.equal(new CoordinationV3Store(store.sqlite).getRequest(next.requestId).state, 'completed');
+    assert.equal(new CoordinationV3Store(store.sqlite).getRequest(prior.requestId).state, 'outcome_unknown');
+    assert.equal(runs()[0].status, 'outcome_unknown');
+    assert.equal(runs()[0].side_effects_fenced_at, null);
+    assert.equal(attachment().length, 1);
+    assert.equal((await turns()).length, before + 1);
+  }, {
+    storeFactory: root => (store = new AgentStore(root)),
+    nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
+    localMemoryForRoot: async root => ({
+      chromaUrl: await ownedChroma(), collectionPrefix: 'independent_' + randomUUID().replaceAll('-', ''),
+      modelDir: process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR, stateDirectory: path.join(root, 'memory-policy'), provision: true,
+    }),
+  });
+});

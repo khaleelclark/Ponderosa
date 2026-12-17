@@ -184,7 +184,7 @@ export { BranchTriggerStore } from "./branch-trigger-store.js";
 export type * from "./branch-trigger-types.js";
 export { CapabilityPolicyStore, CapabilityPolicyRevisionConflictError } from "./capability-policy-store.js";
 
-export {failedSettingsHandoffUnsubmittedSql,transitionUnsubmittedActivationSql} from "./coordination-v3-transition-unsubmitted.js";
+export {failedSettingsHandoffUnsubmittedSql,runExitUnprovenSql,transitionUnsubmittedActivationSql} from "./coordination-v3-transition-unsubmitted.js";
 export {settingsTransitionActivationHoldSql,settingsTransitionRecoveryInProgressSql,unsettledSettingsTransitionPredecessor} from "./coordination-v3-settings-transition-hold.js";
 export {REQUEST_SOURCE_LINEAGE_CTE,requestSourceLineageBody} from "./coordination-v3-request-lineage.js";
 

@@ -1,3 +1,4 @@
+import { independentWorkflowRefreshProof } from "./independent-workflow-refresh.js";
 import { ContextTransitionWake } from "./context-transition-wake.js";
 import { branchAdmissionHoldActivationSql, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
 import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
@@ -136,6 +137,10 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  // A newly drained interrupted session changes admission only for independent input.
  if(ctx.coordinationV3 && agent && row) {
   const boundary=interruptedProviderSwitch({...ctx,coordinationV3:ctx.coordinationV3},agent,(row as {scope_key:string}).scope_key);
+  // Only qualifying existing workflow holds need the new admission recheck.
+  if(row.kind==='coordination_request' && session &&
+     independentWorkflowRefreshProof(store,ctx.coordinationV3,activationId,session.sessionId))
+   fingerprint.push('independent-workflow-refresh-v1');
   if(boundary && independentProviderSwitchInput(store,agent,activationId,boundary.resumesNative))
    fingerprint.push('interrupted-provider-boundary',boundary.sourceRunId,boundary.sourceFence);
  }
@@ -560,6 +565,25 @@ export async function requestSettingsTransition(input: {
       agent.workingCopy.state!=='ready'||contract.cwd!==agent.workingCopy.rootPath||
       typeof packet.exactSystemPrompt!=='string'||typeof packet.executionId!=='string'||
       (typeof dispatch?.engine==='string'&&dispatch.engine!==agent.activeEngine))return unchangedOrHold('The saved provider boundary does not match the current Agent, Chat, runtime or queued work.');
+   const independentWorkflow = nativeAdapter && pending.kind==='coordination_request' && historicalSources.size>0 &&
+     store.sqlite.prepare(`SELECT 1 FROM branch_attempts attempt JOIN activation_sources source ON source.source_id=attempt.request_id
+       WHERE source.activation_id=? AND source.source_kind='request'`).get(pending.id);
+   if(independentWorkflow && store.sqlite.prepare(`SELECT 1 FROM scheduler_runs WHERE agent_id=? AND provider_session_id=?
+      AND status='outcome_unknown' AND prompt_injection_state<>'not_injected'`).get(agent.id,accepted.sessionId)){
+    const proof=independentWorkflowRefreshProof(store,coordinationV3,pending.id,accepted.sessionId);
+    if(!proof) return hold('An earlier workflow outcome is unknown and the new Request cannot be verified as independent with current inputs and drained authority. The Request remains queued.');
+    return store.sqlite.transaction(()=>{
+     const selected=coordinationV3.peekNextRunnable({excludedAgentIds});
+     if(selected?.activationId!==pending.id || selected.agentId!==agent.id || selected.projectId!==pending.projectId ||
+        selected.scopeKey!==row.scope_key || currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id)) return false;
+     store.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN
+       ('workflow_context_refresh','independent_workflow_refresh')`).run(pending.id);
+     store.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+       VALUES(?,'settings_transition_retry_pending','preflight'),(?,'workflow_context_refresh',?), (?,'independent_workflow_refresh',?)`)
+       .run(pending.id,pending.id,accepted.sessionId,pending.id,proof);
+     return true;
+    }).immediate();
+   }
    const memoryOrigin = store.providerSessionOriginRunId(agent.id, accepted.sessionId) ?? packet.executionId;
    const memory=localMemoryFor(app);
    if(!memory){

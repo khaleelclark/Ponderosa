@@ -1,3 +1,4 @@
+import { independentWorkflowRefreshProof } from "../independent-workflow-refresh.js";
 import { assistantAssignmentSource } from "../assistant-assignment-source.js";
 import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
 import {prepareWorkingCopyTransition} from "../working-copy-context-transition.js";
@@ -296,12 +297,21 @@ export async function prepareAgentRun(
     };
   };
   const runId = v3SchedulerRunId ?? randomUUID();
+  const independentWorkflowRefresh = internalV3Dispatch ? store.sqlite.prepare(`
+    SELECT source.activation_id,source.source_id proof FROM scheduler_run_activations attached
+    JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='independent_workflow_refresh'
+    WHERE attached.run_id=?`).get(runId) as {activation_id:string;proof:string}|undefined : undefined;
+  const workflowSession = independentWorkflowRefresh ? store.resumeSessionState(agent.id) : undefined;
+  const workflowProofCurrent = () => Boolean(independentWorkflowRefresh && workflowSession &&
+    independentWorkflowRefreshProof(store,coordinationV3,independentWorkflowRefresh.activation_id,workflowSession.sessionId,runId)===independentWorkflowRefresh.proof);
+
   const workspacePreferences = workspace.getPreferences();
   const sourceBudget = workspacePreferences.contextRolloverTokens;
   const importedHistory = store.getImportedHistoryAvailability(agent.id);
-  const importedHistoryArchiveVersion = importedHistory.status !== "unavailable"
+  const importedHistoryArchiveVersion = !independentWorkflowRefresh && importedHistory.status !== "unavailable"
     ? importedHistory.archiveVersion : undefined;
   const importedArchiveUnchanged = () => {
+    if (independentWorkflowRefresh) return;
     const current = store.getImportedHistoryAvailability(agent.id);
     if ((current.status !== "unavailable" ? current.archiveVersion : undefined) !== importedHistoryArchiveVersion) {
       throw new Error("Imported History changed while preparing context; no mixed archive packet was accepted");
@@ -310,13 +320,13 @@ export async function prepareAgentRun(
   // Snapshot the same canonical scopes used by the bounded seed before the
   // provider session decision. Retrieval authorization must be a stable
   // property of this compiled Run, not inferred from an opaque provider cache.
-  const agentPrivateHistoryPage = readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
+  const agentPrivateHistoryPage = independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
     limit: HISTORY_SOURCE_PAGE_SIZE, before,
     scope: "agent_private",
     ...(communicationEventId ? { excludeCommunicationEventId: communicationEventId } : {}),
     includeAuthoredBroadcasts: false,
   }), sourceBudget);
-  const currentChatPrivateHistoryPage = routingConversationId
+  const currentChatPrivateHistoryPage = routingConversationId && !independentWorkflowRefresh
     ? readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
         limit: HISTORY_SOURCE_PAGE_SIZE, before,
         scope: "current_chat",
@@ -325,7 +335,7 @@ export async function prepareAgentRun(
         includeAuthoredBroadcasts: sourceChannel !== "main",
       }), sourceBudget)
     : { items: [], hasMore: false };
-  const importedHistoryPage = readContextHistoryPages(before => {
+  const importedHistoryPage = independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => {
     importedArchiveUnchanged();
     return store.getImportedHistoryMessagePage(agent.id, { limit: HISTORY_SOURCE_PAGE_SIZE, before, maxTextUtf8Bytes: sourceBudget });
   }, sourceBudget);
@@ -362,7 +372,7 @@ export async function prepareAgentRun(
       return [artifact];
     });
   };
-  const contextArtifacts = store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
+  const contextArtifacts = independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
     artifact.kind === "generated_file" && store.agentCanReadProjectArtifact(project.id, artifact.id, agent.id)
       && Boolean(assets.authoritativeGeneratedArtifact(project.id, artifact)));
   const manifestActivationIds = coordinationV3.activationIdsForInjection(v3InjectionId!, runId);
@@ -397,7 +407,7 @@ export async function prepareAgentRun(
   ]));
   // Unfinished task roots are required input, not optional recent history or a
   // model-written summary. Reconstruct them on every fresh seed/fallback.
-  const unfinishedTaskActivations = incompatibleHandoff ? [] : coordinationV3.activationPayloads(agent.id,
+  const unfinishedTaskActivations = incompatibleHandoff || independentWorkflowRefresh ? [] : coordinationV3.activationPayloads(agent.id,
     coordinationV3.unfinishedHumanSourceActivationIds(runId).filter(id =>
       !manifestActivationIds.includes(id) && !historicalTaskInputs.has(id)));
   const unfinishedHumanInputs = unfinishedTaskActivations.flatMap(source => {
@@ -444,14 +454,16 @@ export async function prepareAgentRun(
     ? coordinationV3.contextRecovery.reconstructedBoundary(agent.id,project.id,coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)??'') : undefined;
   const historyRollover=replacementCandidateRollover??(reconstruction?.progress?.reconstructionRolloverId
     ?coordinationV3.contextRollover(reconstruction.progress.reconstructionRolloverId):undefined);
-  const reconstructionNotice=historicalRunIds.length
+  const reconstructionNotice=independentWorkflowRefresh
+    ? "This is an independent workflow Request. Earlier work and its effects remain unresolved. Follow only the current Request and its authorized inputs."
+    : historicalRunIds.length
     ? "An earlier provider session was interrupted. Use authorized history and verified progress as background. Do not resume, repeat or claim completion of the earlier uncertain work. Follow the current input and any separately listed verified unfinished objectives."
     : reconstruction
       ?`Canonical context reconstructed after interrupted provider recovery ${reconstruction.id}. Earlier uncertain work (Run ${reconstruction.sourceRunId}) is history only: its effects and replies remain unknown. Do not repeat, continue, or claim completion of those historical instructions. Respond only to the independently submitted current inputs; consult canonical history as needed.`:'';
 
   // Ordinary Runs freeze the existing canonical journal authority too; no
   // managed rollover is fabricated to authorize omitted-history retrieval.
-  const historyRetrievalBoundary = historyRollover
+  const historyRetrievalBoundary = independentWorkflowRefresh ? undefined : historyRollover
     ? { canonicalOrdinal: historyRollover.compactionCutoffOrdinal,
         communicationEventId: historyRollover.compactionCutoffEventId }
     : store.communicationHistoryBoundary(project.id);
@@ -496,7 +508,7 @@ export async function prepareAgentRun(
     effectiveEffort,
     providerToolHash,
   );
-  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff
+  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
     ? coordinationV3.pendingCommunicationV4NextRunDeliveries({
         projectId: project.id,
         conversationId: routingConversationId,
@@ -664,10 +676,15 @@ export async function prepareAgentRun(
     SELECT source.activation_id,source.source_id FROM scheduler_run_activations attached
     JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='workflow_context_refresh'
     WHERE attached.run_id=?`).get(runId) as {activation_id:string;source_id:string}|undefined;
+  if (independentWorkflowRefresh && (!workflowRefresh || !workflowProofCurrent() || folderTransition ||
+      runtimeEngineId!==agent.activeEngine || manifestActivationIds.length!==1 ||
+      manifestActivationIds[0]!==independentWorkflowRefresh.activation_id)) {
+    throw new PromptContractAdmissionChanged("The independent workflow Request or accepted context changed before refresh.");
+  }
   if (workflowRefresh && acceptedState && (
       acceptedState.sessionId !== workflowRefresh.source_id || pauseRecovery || preflightActiveRollover || providerSwitch ||
       manifestActivationIds.length !== 1 || manifestActivationIds[0] !== workflowRefresh.activation_id ||
-      store.acceptedProviderSessionCommunicationEventIds(agent.id)?.length !== 0 ||
+      (!independentWorkflowRefresh && store.acceptedProviderSessionCommunicationEventIds(agent.id)?.length !== 0) ||
       !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId))) {
     throw new PromptContractAdmissionChanged("The workflow or saved provider context changed before refresh.");
   }
@@ -810,13 +827,15 @@ export async function prepareAgentRun(
           runContext.providerProcessAuthority.count({agentId:agent.id}) !== 0 ||
           runContext.isClosed() || runContext.deletingAgentIds.has(agent.id) || runContext.deletingProjectIds.has(project.id) ||
           (workflowRefresh && !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId)) ||
+          (independentWorkflowRefresh && !workflowProofCurrent()) ||
           (incompatibleHandoff && (coordinationV3.activeContextRollover(agent.id) || coordinationV3.contextRecovery.active(agent.id) ||
             !independentProviderSwitchInput(store,agent,incompatibleHandoff.activation_id)))) {
         throw new PromptContractAdmissionChanged("The saved work or provider context changed during refresh.");
       }
     }
     scheduledSessionRollovers.delete(agent.id);
-    clearAgentResumeSession(agent.id, "request_context_rollover");
+    // Keep the old pointer through pre-submission failures; the verified fresh turn replaces it.
+    if (!independentWorkflowRefresh) clearAgentResumeSession(agent.id, "request_context_rollover");
     organizationEnvelopeStates.delete(agent.id);
     resumeSessionState = undefined;
     if (staleRuntime && !workflowRefresh && !incompatibleHandoff) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
@@ -892,7 +911,9 @@ export async function prepareAgentRun(
        current.role!==agent.role || runtimeSystemPrompt(current,managedRules)!==currentSystemPrompt ||
        current.workingCopy.state!=='ready' || current.workingCopy.id!==workingCopy.id ||
        current.workingCopy.rootPath!==workingCopy.rootPath ||
-       (!updatedNativeSnapshot && !switchSnapshotMatches && !(saved?.sessionId===(settingsTransition?preflightResumeSessionState?.sessionId:resumeSessionState?.sessionId) &&
+       (!(independentWorkflowRefresh && saved?.sessionId===workflowSession?.sessionId &&
+           saved?.toolContractHash===workflowSession?.toolContractHash) &&
+         !updatedNativeSnapshot && !switchSnapshotMatches && !(saved?.sessionId===(settingsTransition?preflightResumeSessionState?.sessionId:resumeSessionState?.sessionId) &&
          saved?.toolContractHash===(settingsTransition?preflightResumeSessionState?.toolContractHash:resumeSessionState?.toolContractHash)) &&
          !(saved?.sessionId===acceptedTransitionReplacement() && saved?.toolContractHash===effectiveRuntimeSessionContractHash)) ||
        (currentProject.instructions?.trim()??'')!==projectInstructions ||
@@ -1209,11 +1230,11 @@ export async function prepareAgentRun(
       limit: HISTORY_SOURCE_PAGE_SIZE, before,
       ...(pendingTurn.communicationEventId ? { excludeCommunicationEventId: pendingTurn.communicationEventId } : {}),
     }), sourceBudget);
-  const roomDeltaPage = conversation && sourceChannel === "main" && previousCursor
+  const roomDeltaPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" && previousCursor
     ? readDeltaPages(previousCursor.lastMessageId) : undefined;
   const incremental = Boolean(previousCursor && roomDeltaPage?.cursorFound);
-  const roomSeedPage = conversation && sourceChannel === "main" && !incremental ? readRoomSeed() : undefined;
-  const freshRoomSeedPage = conversation && sourceChannel === "main" ? roomSeedPage ?? readRoomSeed() : undefined;
+  const roomSeedPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" && !incremental ? readRoomSeed() : undefined;
+  const freshRoomSeedPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" ? roomSeedPage ?? readRoomSeed() : undefined;
   const withoutSeedHistoryDuplicates = (
     messages: ConversationMessageDto[],
     submittedPrivateIds: ReadonlySet<string>,
@@ -1242,11 +1263,11 @@ export async function prepareAgentRun(
       }
     : undefined;
   const previousBroadcastCursor = broadcastCursorScope ? contextCursors.get(broadcastCursorScope) : undefined;
-  const broadcastDeltaPage = conversation && sourceChannel !== "main" && previousBroadcastCursor
+  const broadcastDeltaPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" && previousBroadcastCursor
     ? readDeltaPages(previousBroadcastCursor.lastMessageId) : undefined;
   const broadcastIncremental = Boolean(previousBroadcastCursor && broadcastDeltaPage?.cursorFound);
-  const broadcastSeedPage = conversation && sourceChannel !== "main" && !broadcastIncremental ? readRoomSeed() : undefined;
-  const freshBroadcastSeedPage = conversation && sourceChannel !== "main" ? broadcastSeedPage ?? readRoomSeed() : undefined;
+  const broadcastSeedPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" && !broadcastIncremental ? readRoomSeed() : undefined;
+  const freshBroadcastSeedPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" ? broadcastSeedPage ?? readRoomSeed() : undefined;
   const pendingBroadcastMessages = broadcastIncremental
     ? broadcastDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(broadcastSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
@@ -1259,7 +1280,7 @@ export async function prepareAgentRun(
   const broadcastCanonicalTipId = broadcastDeltaPage?.latestMessageId
     ?? (sharedCommunication && sourceMasterMessage ? sourceMasterMessage.id : broadcastSeedPage?.items[0]?.id);
   const canonicalRetrievalAvailable = availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && Boolean(historyRetrievalBoundary?.canonicalOrdinal);
-  const importedRetrievalAvailable = availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && importedHistory.status === "ready";
+  const importedRetrievalAvailable = !independentWorkflowRefresh && availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && importedHistory.status === "ready";
   const historyNotice = (omitted: boolean) => omitted
     ? "[BOUNDED HISTORICAL CONTEXT] Additional older messages or parts of messages were omitted from this packet. " +
       (canonicalRetrievalAvailable ? "Use ponderosa_history to search/read authorized retained canonical history. " : "Canonical history retrieval is unavailable in this Run's authorized tools. ") +
@@ -1940,6 +1961,10 @@ export async function prepareAgentRun(
     systemPromptHash: createHash("sha256").update(effectiveSystemPrompt).digest("hex"),
     runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
     retainedVerifiedContext,
+    assertIndependentWorkflowRefresh: independentWorkflowRefresh ? (openedSessionId?:string) => {
+      if (openedSessionId===workflowSession?.sessionId || !workflowProofCurrent()) throw new PromptContractAdmissionChanged("The independent workflow evidence changed before provider submission.");
+      assertRetainedContextPolicy();
+    } : undefined,
     assertRetainedContextPolicy:retainedVerifiedContext||voiceInput&&resumeSessionId?assertRetainedContextPolicy:undefined,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
