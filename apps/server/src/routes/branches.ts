@@ -10,6 +10,7 @@ import type {OutputAgentApps} from '../output-agent-apps.js';
 import {BRANCH_INSTALLATION_HOLD_UNTIL,BRANCH_INSTALLATION_RETRY_READY_SQL,describeBranchDeletionFailure,BranchImportFolderError,type BranchInstallationService} from '../branch-installation-service.js';
 import type {ChatCreator} from './projects.js';
 import { normalizeTriggerSourceConfig, type BranchTriggerSourceService } from '../branch-trigger-service.js';
+import { activateAssistantBranch, reviewedAssistantBranch, testAssistantBranch } from '../assistant-branch-draft.js';
 import { assertBranchEditable, validateLocalBranchDeployment } from '../branch-deployment-validation.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
@@ -28,7 +29,7 @@ import {jobRadarOperatorOrigin} from '../job-radar-service.js';
 import {resolveBranchDiagnostic} from '../branch-diagnostic.js';
 import {workspaceNotificationPage} from './notifications.js';
 
-export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; deploymentAdmission?: Parameters<typeof branchOperationalSummary>[6]; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
+export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; assistantTasks?:import('@ponderosa/agents').AssistantTaskStore; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; deploymentAdmission?: Parameters<typeof branchOperationalSummary>[6]; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
   const { branches, store, sources, notify } = context;
   // These routes inherit the existing operator-only request hook. Agent capability
   // tokens cannot turn Branch read access into private historical Request access.
@@ -496,6 +497,8 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       const body=validatedObject(request.body,'Branch trigger');exactObjectFields(body,['enabled','reviewedTrigger'],'Branch trigger');
       if(typeof body.enabled!=='boolean'||!body.reviewedTrigger)throw new Error('An enabled switch and reviewed trigger snapshot are required');
       assertEditable(request.params.id);
+      const branch=branches.getBranch(request.params.id);
+      if(branch?.assistantDraftRevision!==undefined&&!branch.enabled)throw new Error('Review and enable the workflow before resuming automatic runs.');
       const current=branches.trigger(request.params.id);if(!current)return reply.code(404).send({error:'Trigger not found'});
       const reviewed=validatedObject(body.reviewedTrigger,'Reviewed Branch trigger');
       const config=current.sourceConfig;
@@ -525,9 +528,13 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     try {
       const input=request.body,projected=validateLocal(input),preview=branches.preview(input);
       const live=branches.trigger(input.branchId!);
+      const previewBranch=branches.getBranch(input.branchId!);
+      if(previewBranch?.assistantDraftRevision!==undefined&&previewBranch.assistantDraftRevision!==input.expectedDraftRevision)
+        return reply.code(409).send({error:'The draft changed. Reload the workflow before reviewing.'});
       const before=live?{sourceKind:live.sourceKind,sourceConfig:live.sourceConfig,enabled:live.enabled}:null;
       const source=input.definition.trigger;
-      const after=source.kind!=='manual'&&projected?{sourceKind:source.kind,sourceConfig:projected.sourceConfig,enabled:projected.enabledOverride??input.bindings.triggers![source.configRef]!.enabled}:null;
+      const after=source.kind!=='manual'&&projected?{sourceKind:source.kind,sourceConfig:projected.sourceConfig,enabled:input.bindings.triggers![source.configRef]!.enabled}:null;
+      if(after&&previewBranch?.assistantDraftRevision===undefined)after.enabled=projected?.enabledOverride??after.enabled;
       if(stableJson(before)!==stableJson(after))return {...preview,triggerChange:{before,after}};
       if(after?.sourceKind==='schedule'&&'scheduleKind' in after.sourceConfig&&after.sourceConfig.scheduleKind!=='once'){
         return {...preview,unchangedScheduleEnabled:after.enabled};
@@ -571,6 +578,71 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       notify();
       return result;
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : 'Invalid Branch deployment', ...(error instanceof BranchValidationError?{issues:[error.issue]}:{}) }); }
+  });
+  const assistantDraftOwner=(branchId:string)=>{
+    const draft=branches.assistantDraft(branchId),speaker=context.outputApps.status().app;
+    if(!draft||!speaker||draft.assistantAgentId!==speaker.agentId)throw new Error('The draft Assistant is unavailable.');
+    return {agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId};
+  };
+  const readPins=(id:string,body:Record<string,unknown>)=>{
+    if(typeof body.versionId!=='string'||typeof body.bindingRevisionId!=='string')throw new Error('The reviewed version and binding are required.');
+    return {branchId:id,versionId:body.versionId,bindingRevisionId:body.bindingRevisionId};
+  };
+  app.get<{Params:{id:string}}>('/api/branches/:id/draft',async(request,reply)=>{
+    const draft=branches.assistantDraft(request.params.id);
+    if(!draft||!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(request.params.id))
+      return reply.code(404).send({error:'Draft unavailable'});
+    reply.header('cache-control','private, no-store');
+    return {revision:draft.revision,definition:draft.definition,bindings:draft.bindings};
+  });
+  app.put<{Params:{id:string};Body:DeployBranchRequest}>('/api/branches/:id/draft',async(request,reply)=>{
+    try {
+      const id=request.params.id,input={...request.body,branchId:id};
+      assertEditable(id);
+      if(input.chatId!=='')throw new Error('The workflow draft is independent of a working Chat.');
+      const draft=branches.saveAssistantDraft(input);
+      notify();
+      return draft;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.get<{Params:{id:string}}>('/api/branches/:id/activation-review',async(request,reply)=>{
+    try{
+      const id=request.params.id,owner=assistantDraftOwner(id),branch=branches.getBranch(id)!;
+      const {review}=reviewedAssistantBranch(context,readPins(id,{...branch}),owner.agentId);
+      reply.header('cache-control','private, no-store');
+      return review;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.post<{Params:{id:string};Body:unknown}>('/api/branches/:id/activate-draft',async(request,reply)=>{
+    try{
+      const id=request.params.id,body=validatedObject(request.body,'Reviewed workflow activation');
+      exactObjectFields(body,['versionId','bindingRevisionId','reviewHash'],'Reviewed workflow activation');
+      if(typeof body.reviewHash!=='string')throw new Error('Review the current workflow before enabling.');
+      const prior=branches.trigger(id);
+      const branch=activateAssistantBranch(context,readPins(id,body),assistantDraftOwner(id).agentId,body.reviewHash);
+      try{await sources.applyDefinitionChange(prior,branches.trigger(id));await sources.refresh();}
+      catch{notify();return reply.code(202).send({...branch,triggerSync:'pending'});}
+      notify();return branch;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.get<{Params:{id:string}}>('/api/branches/:id/test-tasks',async(request,reply)=>{
+    try{
+      const owner=assistantDraftOwner(request.params.id);
+      const tasks=context.assistantTasks?.list(owner).filter(task=>task.state==='open'||task.state==='waiting')??[];
+      reply.header('cache-control','private, no-store');
+      return tasks.map(({id,outcome})=>({id,outcome}));
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.post<{Params:{id:string};Body:unknown}>('/api/branches/:id/test-once',async(request,reply)=>{
+    try{
+      const id=request.params.id,body=validatedObject(request.body,'Workflow test');
+      exactObjectFields(body,['versionId','bindingRevisionId','taskId','occurrenceKey','input'],'Workflow test');
+      if(!context.assistantTasks||typeof body.taskId!=='string'||typeof body.occurrenceKey!=='string'||
+        !body.occurrenceKey.trim()||body.occurrenceKey.length>128||typeof body.input!=='string')throw new Error('A test key, input and active Assistant task are required.');
+      const {execution}=testAssistantBranch(context,context.assistantTasks,assistantDraftOwner(id),readPins(id,body),body.taskId,
+        'operator:'+body.occurrenceKey,body.input);
+      notify();return execution;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
   });
   app.post<{ Params: { id: string }; Body: { occurrenceKey: string; input: string; expectedVersionId?: string } }>('/api/branches/:id/executions', async (request, reply) => {
     try { const execution = branches.accept(request.params.id, request.body.occurrenceKey, request.body.input, undefined, request.body.expectedVersionId); notify(); return execution; }

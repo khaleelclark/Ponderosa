@@ -11,6 +11,7 @@ import type { BranchTriggerSourceService } from '../branch-trigger-service.js';
 import { exactObjectFields, validatedObject } from '../object-validation.js';
 import type { OutputAgentApps } from '../output-agent-apps.js';
 import { activeChatResourceOwner } from '../branch-resource-owner.js';
+import { reviewedAssistantBranch, testAssistantBranch } from '../assistant-branch-draft.js';
 
 interface Context {
   store: AgentStore;
@@ -32,7 +33,10 @@ const fields = {
   execution: ['branchId', 'executionId', 'cursor'],
   create: ['name', 'idempotencyKey'],
   validate: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger'],
-  save: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey'],
+  save: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey', 'draftRevision'],
+  publish: ['branchId', 'versionId', 'draftRevision', 'idempotencyKey'],
+  test: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey', 'taskId'],
+  review_enable: ['branchId', 'versionId', 'bindingRevisionId'],
   start: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey', 'taskId'],
 } as const;
 type Operation = keyof typeof fields;
@@ -43,6 +47,8 @@ type Receipt = {
   executionId?: string;
   state?: BranchExecutionDto['state'];
   watchId?: string;
+  draftRevision?: number;
+  enabled?: boolean;
 };
 const failure = (message: string, statusCode: number) => Object.assign(new Error(message), { statusCode });
 const hash = (value: unknown) => createHash('sha256').update(stableJson(value)).digest('hex');
@@ -58,7 +64,7 @@ const branchLink = (id: string) => '/branches?branch=' + encodeURIComponent(id) 
 const executionLink = (id: string, executionId: string) =>
   '/branches?branch=' + encodeURIComponent(id) + '&execution=' + encodeURIComponent(executionId) + '&tab=executions';
 const branchReceipt = (branch: BranchDto): Receipt =>
-  ({ branchId: branch.id, versionId: branch.versionId, bindingRevisionId: branch.bindingRevisionId });
+  ({ branchId: branch.id, versionId: branch.versionId, bindingRevisionId: branch.bindingRevisionId, enabled:branch.enabled, draftRevision:branch.assistantDraftRevision });
 
 export function registerAgentBranchesActions(app: FastifyInstance, context: Context): void {
   const { store, branches, coordinationV3 } = context;
@@ -142,7 +148,10 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           : text(body, 'bindingRevisionId');
         const binding = bindingRevisionId ? branches.bindingRevision(branch!.id, bindingRevisionId) : undefined;
         if (bindingRevisionId && !binding) throw failure('Binding revision not found', 404);
-        return { branch, version, bindingRevisionId, bindings: binding,
+        const saved=branches.assistantDraft(branch!.id);
+        const draft=saved?.assistantAgentId===cap.agentId
+          ? {revision:saved.revision,definition:saved.definition,bindings:saved.bindings} : undefined;
+        return { branch, version, bindingRevisionId, bindings: binding, draft,
           versions: body.versionId === undefined ? branches.versions(branch!.id) : undefined,
           href: branchLink(branch!.id) };
       }
@@ -192,11 +201,22 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       if (branch && branch.id === speaker.branchId) {
         throw failure('The Assistant carrier workflow is operator-managed', 403);
       }
+      const savedDraft=branchId===undefined?undefined:branches.assistantDraft(branchId);
+      const pins=()=>({branchId:branch!.id,versionId:text(body,'versionId'),bindingRevisionId:text(body,'bindingRevisionId')});
+      if(operation==='review_enable'){
+        const {review}=reviewedAssistantBranch(context,pins(),speaker.agentId,cap.runId);
+        return {review,href:branchLink(branch!.id),enableRequiresOperator:true};
+      }
       function deployment(key: string): DeployBranchRequest {
-        const definition = validateBranchDefinition(body.definition);
-        const bindings = validateBranchBindings(body.bindings, definition);
+        const publish=operation==='publish';
+        if(publish&&(!savedDraft||!savedDraft.definition||!savedDraft.bindings))throw failure('Save the draft before publishing',409);
+        const definition = validateBranchDefinition(publish&&savedDraft?savedDraft.definition:body.definition);
+        const bindings = validateBranchBindings(publish&&savedDraft?savedDraft.bindings:body.bindings, definition);
         const input = { chatId: '', branchId: branchId!, expectedVersionId: text(body, 'versionId', 200, true),
-          idempotencyKey: key, definition, bindings };
+          idempotencyKey: key, definition, bindings,
+          ...(savedDraft && operation!=='validate' ? {expectedDraftRevision:body.draftRevision as number} : {}) };
+        if(savedDraft&&operation!=='validate'&&(!Number.isSafeInteger(input.expectedDraftRevision)||input.expectedDraftRevision!==savedDraft.revision))
+          throw failure('Draft revision changed; inspect before saving or publishing',409);
         validateDefinitionAccess(input);
         return input;
       }
@@ -207,7 +227,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         if (body.configureTrigger !== undefined && typeof body.configureTrigger !== 'boolean') {
           throw failure('Invalid configureTrigger', 400);
         }
-        if (body.configureTrigger !== true) {
+        if (!savedDraft && body.configureTrigger !== true) {
           const current = branches.trigger(branch!.id);
           const source = input.definition.trigger;
           const before = current && { kind: current.sourceKind, sourceConfig: current.sourceConfig, enabled: current.enabled };
@@ -231,7 +251,8 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       const actionId = 'assistant-branches:' + hash([cap.agentId, action, key]);
       const { steeringInjectionId: _injection, idempotencyKey: _key, ...command } = body;
       const fingerprint = hash(command);
-      const priorTrigger = operation === 'save' ? branches.trigger(branch!.id) : undefined;
+      const publishes=operation==='publish'||operation==='save'&&!savedDraft;
+      const priorTrigger = publishes ? branches.trigger(branch!.id) : undefined;
       // Use the Branch unit so its checkpoint publishes only after the receipt commits.
       const committed = branches.unitTransaction((): { receipt: Receipt; replayed: boolean } => {
         coordinationV3.requireCurrentPromptInjection(authorization, injection);
@@ -243,12 +264,28 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           return { receipt, replayed: true };
         }
 
+        if((operation==='save'&&savedDraft||operation==='publish'||operation==='test')&&
+          (!savedDraft||savedDraft.assistantAgentId!==cap.agentId||branch!.enabled))
+          throw failure('An inactive draft owned by this Assistant is required',409);
         let receipt: Receipt;
         if (operation === 'create') {
-          receipt = branchReceipt(branches.create(text(body, 'name', 240), actionId));
-        } else if (operation === 'save') {
+          receipt = branchReceipt(branches.create(text(body, 'name', 240), actionId, cap.agentId));
+        } else if (operation === 'save' && savedDraft) {
+          const input=deployment(actionId);
+          assertBranchEditable(store,branch!.id);
+          const saved=branches.saveAssistantDraft(input);
+          receipt={...branchReceipt(branch!),draftRevision:saved.revision};
+        } else if (publishes) {
           const input = deployment(actionId);
           receipt = branchReceipt(branches.deploy(input, undefined, validate(input)));
+        } else if(operation==='test'){
+          const owner={agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId};
+          const requested=pins();
+          if(branch!.versionId!==requested.versionId||branch!.bindingRevisionId!==requested.bindingRevisionId)
+            throw failure('Workflow version or binding changed; inspect before testing',409);
+          const {execution,watch}=testAssistantBranch(context,context.tasks,owner,requested,text(body,'taskId'),actionId,
+            text(body,'input',65_536,true),cap.runId);
+          receipt={...branchReceipt(branch!),executionId:execution.id,state:execution.state,watchId:watch.id};
         } else {
           const versionId = text(body, 'versionId');
           const bindingRevisionId = text(body, 'bindingRevisionId');
@@ -280,7 +317,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       context.notify();
       const { receipt, replayed } = committed;
       let triggerSync: 'pending' | undefined;
-      if (operation === 'save') {
+      if (publishes) {
         try {
           if (replayed) await context.sources.reconcileBranch(receipt.branchId);
           else await context.sources.applyDefinitionChange(priorTrigger, branches.trigger(receipt.branchId));

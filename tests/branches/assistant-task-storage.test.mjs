@@ -263,12 +263,13 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
       assert.equal((await call(session, 'ponderosa_assistant_task', {operation:'create', assignment})).task.id, taskId);
       const draft = await call(session, 'ponderosa_branches', {operation:'create', name:'Task sample', idempotencyKey:'create-sample'});
       branchId = draft.branchId;
-      const saved = await call(session, 'ponderosa_branches', {operation:'save', branchId, versionId:'',
+      const edited = await call(session, 'ponderosa_branches', {operation:'save', branchId, versionId:'', draftRevision:draft.draftRevision,
         idempotencyKey:'save-sample', definition:{schema:'ponderosa.branch.v1', name:'Task sample', entry:'review',
           trigger:{kind:'manual'}, steps:[{id:'review', kind:'human_gate', prompt:'Approve the sample', editable:false}],
           edges:[], controls:[], policy:{maxConcurrentExecutions:1, failure:{action:'stop'}}},
         bindings:{agents:{}, directories:{}}});
-      const start = {operation:'start', branchId, versionId:saved.versionId,
+      const saved=await call(session,'ponderosa_branches',{operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:'publish-sample'});
+      const start = {operation:'test', branchId, versionId:saved.versionId,
         bindingRevisionId:saved.bindingRevisionId, input:'review sample', idempotencyKey:'run-sample', taskId};
       const refused = await session.tool('ponderosa_branches', {...start, taskId:randomUUID()});
       assert.equal(refused.success, false);
@@ -466,12 +467,13 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
         const {task} = await call('ponderosa_assistant_task',{operation:'create',
           assignment:{communicationEventId,outcome:'Prepare a workflow',acceptanceCriteria:['Review the sample']}});
-        const {branchId} = await call('ponderosa_branches',{operation:'create',name:'Concurrent workflow',idempotencyKey:'parallel-create'});
-        const saved = await call('ponderosa_branches',{operation:'save',branchId,versionId:'',idempotencyKey:'parallel-save',
+        const {branchId,draftRevision} = await call('ponderosa_branches',{operation:'create',name:'Concurrent workflow',idempotencyKey:'parallel-create'});
+        const edited = await call('ponderosa_branches',{operation:'save',branchId,versionId:'',draftRevision,idempotencyKey:'parallel-save',
           definition:{schema:'ponderosa.branch.v1',name:'Concurrent workflow',entry:'review',trigger:{kind:'manual'},
             steps:[{id:'review',kind:'human_gate',prompt:'Review the running workflow',editable:false}],controls:[],edges:[],
             policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
-        const execution = await call('ponderosa_branches',{operation:'start',branchId,versionId:saved.versionId,
+        const saved=await call('ponderosa_branches',{operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:'parallel-publish'});
+        const execution = await call('ponderosa_branches',{operation:'test',branchId,versionId:saved.versionId,
           bindingRevisionId:saved.bindingRevisionId,input:'Review this workflow',idempotencyKey:'parallel-start',taskId:task.id});
         workflowExecutionId = execution.executionId;
         await new Promise(resume => { releaseRoot = resume; resolve(); });
@@ -744,12 +746,13 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
       const outcome=input.prompt.includes('Also research flights')?'Also research flights':'Verify the workflow';
       const {task}=await taskTool({operation:'create',assignment:{communicationEventId,outcome,acceptanceCriteria:['Review the completed gate']}});
-      const {branchId}=await branch({operation:'create',name:outcome,idempotencyKey:task.id+'-create'});
-      const saved=await branch({operation:'save',branchId,versionId:'',idempotencyKey:task.id+'-save',
+      const {branchId,draftRevision}=await branch({operation:'create',name:outcome,idempotencyKey:task.id+'-create'});
+      const edited=await branch({operation:'save',branchId,versionId:'',draftRevision,idempotencyKey:task.id+'-save',
         definition:{schema:'ponderosa.branch.v1',name:outcome,entry:'review',trigger:{kind:'manual'},
           steps:[{id:'review',kind:'human_gate',prompt:'Review the fixture',editable:false}],controls:[],edges:[],
           policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
-      const {executionId}=await branch({operation:'start',branchId,versionId:saved.versionId,bindingRevisionId:saved.bindingRevisionId,
+      const saved=await branch({operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:task.id+'-publish'});
+      const {executionId}=await branch({operation:'test',branchId,versionId:saved.versionId,bindingRevisionId:saved.bindingRevisionId,
         input:outcome,idempotencyKey:task.id+'-start',taskId:task.id});
       await call('ponderosa_message',{text:'Saved: '+outcome});
       taskByText.set(outcome,{taskId:task.id,executionId,communicationEventId});

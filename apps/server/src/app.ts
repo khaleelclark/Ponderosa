@@ -1943,7 +1943,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
-  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
+  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,assistantTasks,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
     deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns(), brokerHold }),
     providerStatus:async id=>{const registration=engines.get(id);return registration?{...await runtimeStatus(id,registration),enabled:providerEnabled(id)}:{authentication:'error',intakeReady:false,availabilityDetail:'Provider is not configured'};},

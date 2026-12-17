@@ -456,22 +456,45 @@ export class BranchStore {
     const now=new Date().toISOString();
     this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,enabled,created_at,updated_at) VALUES(?,'',?,'','',0,?,?)",id,name,now,now);
   }
-  create(name: string, idempotencyKey: string): BranchDto {
+  create(name: string, idempotencyKey: string, assistantAgentId?: string): BranchDto {
     branchKey(idempotencyKey); name=branchText(name).trim();
     if(!name || name.length>240)throw new Error('A Branch name is required');
     return this.unitTransaction(()=>{
-      const key=`create:${idempotencyKey}`,hash=payloadHash({name});
+      const key=`create:${idempotencyKey}`,hash=payloadHash({name,assistantAgentId});
       const prior=this.row("SELECT * FROM branch_deployments WHERE chat_id='' AND idempotency_key=?",key);
       if(prior){if(prior.input_hash!==hash)throw new Error('Creation idempotency conflict');return this.getBranch(JSON.parse(prior.result_json).id)!;}
       const id=randomUUID(),now=new Date().toISOString();
-      this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,created_at,updated_at) VALUES(?,'',?,'','',?,?)",id,name,now,now);
+      this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,enabled,created_at,updated_at,assistant_author_id,assistant_draft_revision) VALUES(?,'',?,'','',?,?,?,?,?)",
+        id,name,assistantAgentId?0:1,now,now,assistantAgentId??null,assistantAgentId?0:null);
       const result=this.getBranch(id)!;
       this.run("INSERT INTO branch_deployments VALUES('',?,?,?)",key,hash,stableJson(result));return result;
     })();
   }
+  assistantDraft(id:string): (import('@ponderosa/core').AssistantBranchDraftDto & {assistantAgentId:string}) | undefined {
+    const row=this.row('SELECT assistant_author_id,assistant_draft_revision,assistant_draft_json FROM branches WHERE id=? AND assistant_author_id IS NOT NULL',id);
+    if(!row)return undefined;
+    return {
+      assistantAgentId:row.assistant_author_id,
+      revision:row.assistant_draft_revision,
+      ...(row.assistant_draft_json ? JSON.parse(row.assistant_draft_json) : {}),
+    };
+  }
+  saveAssistantDraft(input:DeployBranchRequest): import('@ponderosa/core').AssistantBranchDraftDto {
+    const definition=validateBranchDefinition(input.definition),bindings=validateBranchBindings(input.bindings,definition);
+    return this.unitTransaction(()=>{
+      const id=input.branchId!,branch=this.getBranch(id);
+      if(!branch||branch.enabled||branch.versionId!==input.expectedVersionId||branch.assistantDraftRevision!==input.expectedDraftRevision||
+        branch.assistantDraftRevision===undefined||this.row('SELECT deleting FROM branches WHERE id=?',id)?.deleting)
+        throw new Error('The inactive draft changed. Reload before saving.');
+      const revision=branch.assistantDraftRevision+1;
+      this.run('UPDATE branches SET assistant_draft_revision=?,assistant_draft_json=? WHERE id=?',revision,stableJson({definition,bindings}),id);
+      return {revision,definition,bindings};
+    }).immediate();
+  }
   getBranch(id: string): BranchDto | undefined {
-    const r = this.row('SELECT b.*,t.enabled trigger_enabled,t.source_kind trigger_kind,t.next_fire_at FROM branches b LEFT JOIN trigger_definitions t ON t.id=b.trigger_id WHERE b.id=?', id);
+    const r = this.row('SELECT b.id,b.chat_id,b.enabled,b.name,b.active_version_id,b.binding_revision_id,b.assistant_draft_revision,b.trigger_id,b.created_at,t.enabled trigger_enabled,t.source_kind trigger_kind,t.next_fire_at FROM branches b LEFT JOIN trigger_definitions t ON t.id=b.trigger_id WHERE b.id=?', id);
     return r && { id: r.id, chatId: r.chat_id, enabled: Boolean(r.enabled), name: r.name, versionId: r.active_version_id, bindingRevisionId: r.binding_revision_id,
+      ...(r.assistant_draft_revision!==null?{assistantDraftRevision:r.assistant_draft_revision}:{}),
       ...(r.trigger_id ? { triggerId: r.trigger_id, triggerEnabled: Boolean(r.trigger_enabled), triggerKind:r.trigger_kind??undefined, nextFireAt:r.next_fire_at??undefined } : {}), createdAt: r.created_at };
   }
   version(branchId: string, versionId: string): BranchVersionDto | undefined {
@@ -496,7 +519,7 @@ export class BranchStore {
         CASE WHEN ? IN ('alphabetical','custom') THEN lower(b.name) END,
         CASE WHEN ?='last_used' THEN COALESCE(recent_use.last_used_at,b.created_at) END DESC,
         CASE WHEN ?='last_used' THEN b.id END ASC,
-        b.rowid DESC) navigation_rank,b.*,recent_use.last_used_at
+        b.rowid DESC) navigation_rank,b.id,b.chat_id,b.enabled,b.name,b.active_version_id,b.binding_revision_id,b.assistant_draft_revision,b.trigger_id,b.created_at,recent_use.last_used_at
       FROM branches b LEFT JOIN preferred ON preferred.id=b.id LEFT JOIN recent_use ON recent_use.id=b.id
       WHERE b.deleting=0 AND (? IS NULL OR b.chat_id=?) AND instr(lower(b.name),lower(?))>0
         AND (? IS NULL OR b.id IN (SELECT value FROM json_each(?)))
@@ -511,6 +534,7 @@ export class BranchStore {
       ORDER BY page.navigation_rank`,options.recency??'[]',JSON.stringify(sort==='custom'?options.order??[]:[]),sort,sort,sort,sort,chatId??null,chatId??null,search.trim().slice(0,240),ids,ids??'[]',beforeId??null,options.completeOrganized&&options.ids?-1:options.limit??100);
     const runCounts=readBranchRunCounts(this.sqlite,rows.map(row=>row.id));
     return rows.map(r=>({runCounts:runCounts.get(r.id)!,id:r.id,chatId:r.chat_id,enabled:Boolean(r.enabled),name:r.name,versionId:r.active_version_id,bindingRevisionId:r.binding_revision_id,
+      ...(r.assistant_draft_revision!==null?{assistantDraftRevision:r.assistant_draft_revision}:{}),
       ...(r.trigger_id?{triggerId:r.trigger_id,triggerEnabled:Boolean(r.trigger_enabled),triggerKind:r.trigger_kind??undefined,nextFireAt:r.next_fire_at??undefined}:{}),activeExecutions:Number(r.active_executions),createdAt:r.created_at,...(r.last_used_at?{lastUsedAt:r.last_used_at}:{})}));
   }
   preview(input: DeployBranchRequest): BranchDeploymentPreviewDto {
@@ -599,6 +623,9 @@ export class BranchStore {
       }
       const existing = input.branchId ? this.getBranch(input.branchId) : undefined;
       if (input.branchId && (!existing || existing.chatId !== input.chatId || existing.versionId !== input.expectedVersionId)) throw new Error("Branch deployment revision conflict");
+      if(existing?.assistantDraftRevision!==undefined && existing.assistantDraftRevision!==input.expectedDraftRevision)
+        throw new Error('The draft changed. Review the current edits before publishing.');
+      const inactiveDraft=existing?.assistantDraftRevision!==undefined && !existing.enabled;
       // Durable file events accepted before an edit belong to the previous
       // immutable definition/binding. Seal them before switching that owner.
       if(existing?.triggerId&&this.triggers.getTriggerDefinition(existing.triggerId)?.sourceKind==='filesystem')this.triggers.flushFilesystemTriggerBurst(existing.triggerId,now);
@@ -634,14 +661,14 @@ export class BranchStore {
         let triggerId: string;
         if (currentTrigger?.sourceKind === definition.trigger.kind) {
           const changed = stableJson(currentTrigger.sourceConfig) !== stableJson(trigger.sourceConfig);
-          const updated = this.triggers.updateTriggerDefinition(currentTrigger.id, { name: definition.name.slice(0,120), enabled: trigger.enabledOverride ?? local.enabled,
+          const updated = this.triggers.updateTriggerDefinition(currentTrigger.id, { name: definition.name.slice(0,120), enabled: !inactiveDraft && (trigger.enabledOverride ?? local.enabled),
             ...(changed || trigger.resetSchedule ? { sourceConfig: trigger.sourceConfig, nextFireAt: trigger.nextFireAt ?? null } : {}), now });
           triggerId = updated!.id;
         } else {
           if (currentTrigger) this.triggers.updateTriggerDefinition(currentTrigger.id, { enabled: false, now });
           triggerId = this.triggers.createTriggerDefinition({ projectId: input.chatId ? this.chat(input.chatId).project_id : "", conversationId: input.chatId, branchId,
             name: definition.name.slice(0,120), instructions: "Accept untrusted event data into this Branch", sourceKind: definition.trigger.kind,
-            sourceConfig: trigger.sourceConfig, enabled: trigger.enabledOverride ?? local.enabled, nextFireAt: trigger.nextFireAt,
+            sourceConfig: trigger.sourceConfig, enabled: !inactiveDraft && (trigger.enabledOverride ?? local.enabled), nextFireAt: trigger.nextFireAt,
             now }).id;
         }
         this.run("UPDATE branches SET trigger_id = ? WHERE id = ?", triggerId, branchId);
@@ -651,6 +678,8 @@ export class BranchStore {
         const target=bindings.branches?.[step.branchRef];
         if(target){if(!this.row("SELECT 1 FROM branches WHERE id=? AND deleting=0",target))throw new Error('Called Branch is unavailable');this.run("INSERT OR IGNORE INTO branch_dependencies VALUES(?,?,?)",branchId,target,step.branchRef);}
       }
+      if(existing?.assistantDraftRevision!==undefined)
+        this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1,assistant_draft_json=NULL WHERE id=?',branchId);
       const result = this.getBranch(branchId)!;
       this.run("INSERT INTO branch_deployments VALUES(?,?,?,?)", input.chatId, input.idempotencyKey, hash, stableJson(result));
       return result;
@@ -661,6 +690,11 @@ export class BranchStore {
     if(expectedVersionId!==undefined)branchKey(expectedVersionId);
     const input = branchText(value), hash = payloadHash({ input, source: "manual" });
     return this.acceptInput(branchId, occurrenceKey, input, hash, { source: "manual", ...(assistant ? { assistant } : { operator: "local-operator" }) }, now, "manual", undefined, expectedVersionId);
+  }
+  testAssistantDraft(branchId:string,occurrenceKey:string,value:string,versionId:string,bindingRevisionId:string,owner:{agentId:string;taskId:string;runId?:string},now=new Date().toISOString()):BranchExecutionDto {
+    const input=branchText(value);
+    return this.acceptInput(branchId,'test:'+payloadHash(occurrenceKey),input,payloadHash({input,versionId,bindingRevisionId,owner:{agentId:owner.agentId,taskId:owner.taskId}}),
+      {source:'manual',assistant:owner,testOnce:true},now,'manual',undefined,versionId,bindingRevisionId);
   }
   /** Recreate private data owners without an acceptance, budget debit or dispatchable frontier. */
   importRuntimeTree(planId:string,data:import('@ponderosa/core').BranchPortableExecutionTree,plan:import('@ponderosa/core').BranchRuntimeTreePlan,branchMap:Record<string,string>,chatMap:Record<string,string>,agentMap:Record<string,string>,now=new Date().toISOString()) {
@@ -1807,7 +1841,7 @@ export class BranchStore {
     validateHistoricalRequest(request,host.updates.filter(update=>update.row.request_id===request.id).map(update=>update.row).sort((a,b)=>a.resulting_version-b.resulting_version),host);
     return true;
   }
-  private acceptInput(branchId: string, occurrenceKey: string, input: string, hash: string, provenance: Record<string, unknown>, now: string, admissionSource: "manual" | "automatic" | "call", reservedId?:string, expectedVersionId?:string): BranchExecutionDto {
+  private acceptInput(branchId: string, occurrenceKey: string, input: string, hash: string, provenance: Record<string, unknown>, now: string, admissionSource: "manual" | "automatic" | "call", reservedId?:string, expectedVersionId?:string, testBindingRevisionId?:string): BranchExecutionDto {
     return this.unitTransaction(() => {
       const prior = this.row("SELECT id, input_hash, admission_source, version_id FROM branch_executions WHERE branch_id = ? AND occurrence_key = ?", branchId, occurrenceKey);
       if (prior) {
@@ -1818,7 +1852,13 @@ export class BranchStore {
       const branch = this.getBranch(branchId);
       if (!branch) throw new Error("Branch not found");
       if (branchAdmissionHeld(this.sqlite, branchId)) throw new Error("Branch admission is held by the host");
-      if(!branch.enabled || this.row("SELECT deleting FROM branches WHERE id=?",branchId)?.deleting) throw new Error("Branch is disabled");
+      if(this.row("SELECT deleting FROM branches WHERE id=?",branchId)?.deleting)throw new Error("Branch is unavailable");
+      if(testBindingRevisionId!==undefined){
+        const draft=this.assistantDraft(branchId);
+        if(branch.enabled||!draft||draft.definition||this.trigger(branchId)?.enabled||
+          branch.bindingRevisionId!==testBindingRevisionId)
+          throw new Error('Test once requires the current published, inactive workflow and binding.');
+      }else if(!branch.enabled)throw new Error("Branch is disabled");
       if(!branch.versionId)throw new Error('Publish the Branch definition before running it');
       if(expectedVersionId!==undefined&&branch.versionId!==expectedVersionId)throw new Error('The published workflow version changed. Review the current version before starting a new run.');
       if(branch.chatId)this.chat(branch.chatId);
@@ -4541,11 +4581,32 @@ export class BranchStore {
     this.unitTransaction(()=>{
       const branch=this.getBranch(branchId);
       if(typeof enabled!=='boolean'||!branch)throw new Error('Invalid Branch availability');
+      if(enabled&&!branch.enabled&&branch.assistantDraftRevision!==undefined)throw new Error('Review and enable this workflow explicitly.');
       // Accepted file events retain their original binding and configuration.
       // Seal before pausing admission; later edits must not reinterpret them.
       if(!enabled&&branch.enabled&&branch.triggerId&&this.triggers.getTriggerDefinition(branch.triggerId)?.sourceKind==='filesystem')this.triggers.flushFilesystemTriggerBurst(branch.triggerId);
       this.run("UPDATE branches SET enabled=? WHERE id=? AND deleting=0",enabled?1:0,branchId);
+      if(!enabled&&branch.enabled&&branch.assistantDraftRevision!==undefined){
+        if(branch.triggerId)this.triggers.updateTriggerDefinition(branch.triggerId,{enabled:false});
+        this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1 WHERE id=?',branchId);
+      }
     })();
+  }
+  activateAssistantDraft(branchId:string,expected:Pick<BranchDto,'versionId'|'bindingRevisionId'|'assistantDraftRevision'>,automatic:boolean,schedule?:{sourceConfig:TriggerSourceConfig;nextFireAt?:string}):BranchDto {
+    return this.unitTransaction(()=>{
+      const branch=this.getBranch(branchId),draft=this.assistantDraft(branchId);
+      if(!branch||branch.enabled||!draft||draft.definition||branch.versionId!==expected.versionId||!branch.versionId||
+        branch.bindingRevisionId!==expected.bindingRevisionId||draft.revision!==expected.assistantDraftRevision||
+        this.row('SELECT deleting FROM branches WHERE id=?',branchId)?.deleting)
+        throw new Error('The reviewed workflow changed. Review it again before enabling.');
+      if(automatic){
+        if(!branch.triggerId||!schedule)throw new Error('The reviewed trigger is unavailable.');
+        this.triggers.updateTriggerDefinition(branch.triggerId,{enabled:true,...schedule,nextFireAt:schedule.nextFireAt??null});
+      }
+      this.run('UPDATE branches SET enabled=1 WHERE id=?',branchId);
+      this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1 WHERE id=?',branchId);
+      return this.getBranch(branchId)!;
+    }).immediate();
   }
   private text(execution:BranchExecutionDto,value:string):string { return interpolateBranchText(value,this.definition(execution),execution.configuration!); }
   private ancestors(id:string):Row[] {

@@ -118,6 +118,7 @@ export interface BranchDto {
   /** Canonical last use, supplied by directory reads. Creation is the fallback. */
   lastUsedAt?: string;
  id: string; chatId: string; enabled?: boolean; name: string; versionId: string; bindingRevisionId: string;
+ assistantDraftRevision?: number;
  triggerId?: string; triggerEnabled?: boolean; triggerKind?: TriggerSourceKind; nextFireAt?: string; activeExecutions?: number; runCounts?:BranchRunCountsDto; createdAt: string;
 }
 export interface BranchCheckpointInvocationDto {
@@ -262,7 +263,29 @@ export interface BranchDecisionDto { id:string; kind:string; nodeId?:string; fai
 export type CreateBranchRequest =
   | {name:string;idempotencyKey:string;example?:never}
   | {example:'approval';idempotencyKey:string};
+export interface AssistantBranchDraftDto {
+  revision: number;
+  definition?: BranchDefinition;
+  bindings?: BranchBindings;
+}
+
+export interface BranchActivationReviewDto {
+  reviewHash: string;
+  versionId: string;
+  bindingRevisionId: string;
+  sourceKind: 'manual' | TriggerSourceKind;
+  sourceConfig?: TriggerSourceConfig;
+  automatic: boolean;
+  actions: string[];
+  grants: string[];
+  restrictions: string[];
+  results: string[];
+}
+
+export interface AssistantBranchTestTaskDto { id: string; outcome: string }
+
 export interface DeployBranchRequest {
+  expectedDraftRevision?: number;
   chatId: string; branchId?: string; expectedVersionId?: string;
   idempotencyKey: string; definition: BranchDefinition; bindings: BranchBindings;
 }

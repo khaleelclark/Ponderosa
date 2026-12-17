@@ -3546,6 +3546,11 @@
       "classification": "shared-controlled-fixture"
     },
     {
+      "path": "tests/branches/assistant-draft-lifecycle.browser.mjs",
+      "moduleBase": "apps/server/package.json",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/branches/additive-memory-mounted.browser.mjs",
       "moduleBase": "apps/server/package.json",
       "classification": "manual-qualification-entrypoint"
