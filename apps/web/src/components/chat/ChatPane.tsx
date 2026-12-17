@@ -184,12 +184,31 @@ function ChatPaneComponent({
   );
   const chatMessages = agentChat.messages;
   const replyRows=useTextReplyProjection(chatMessages,projectId??'',JSON.stringify([projectId,fileOwnerAgentId,scrollStorageKey]),{active:active!==false&&Boolean(projectId),agentId:fileOwnerAgentId});
-  const showReplyPreparation = assistantMessages && active && replyPreparationRunId &&
-    !pendingDecisions.length &&
-    !runs.some(run=>run.id===replyPreparationRunId && run.status!=="running") &&
-    !replyRows.some(row=>row.message.role==="assistant" && row.message.executionId===replyPreparationRunId) &&
-    !activity.some(item=>item.executionId===replyPreparationRunId &&
-      ["tool_call","tool_result","command"].includes(item.event.type));
+  const foregroundStatus = (() => {
+    if (!assistantMessages || !active || pausedRunId) return;
+    if (replyPreparationRunId) {
+      if (pendingDecisions.some(decision => decision.runId === replyPreparationRunId || decision.coordinationRunId === replyPreparationRunId) ||
+          runs.some(run => run.id === replyPreparationRunId && run.status !== "running") ||
+          replyRows.some(row => row.message.role === "assistant" && row.message.executionId === replyPreparationRunId)) return;
+      let latest: AgentActivityDto | undefined;
+      for (const item of activity) {
+        if (item.executionId !== replyPreparationRunId || item.agentId !== fileOwnerAgentId ||
+            !["command", "tool_call", "tool_result", "browser_action"].includes(item.event.type)) continue;
+        if (!latest || item.seq > latest.seq) latest = item;
+      }
+      if (latest?.event.type === "command") return `${agentName} is running a command`;
+      if (latest?.event.type === "tool_call") {
+        return /^(?:read|search|web)(?:[ _-]|$)/iu.test(latest.event.name)
+          ? `${agentName} is checking a source` : `${agentName} is using a tool`;
+      }
+      if (latest?.event.type === "browser_action") return `${agentName} is using the browser`;
+      if (latest) return `${agentName} is working on your reply`;
+      return "Preparing reply";
+    }
+    const latestUser = chatMessages.findLast(message => message.role === "user");
+    const receipt = latestUser?.deliveryReceipts?.find(item => item.targetAgentId === fileOwnerAgentId);
+    if (!receipt?.executionId && receipt?.state === "queued" && receipt.queueWaitReason) return "Reply queued";
+  })();
   const visibleRunIds = useMemo(
     () => new Set(agentChat.runs.map(run => run.id)),
     [agentChat.runs],
@@ -349,7 +368,7 @@ function ChatPaneComponent({
     latestTimelineItem?.id ?? "none",
     latestActivity?.id ?? "none",
     latestRunOutputSeq,
-    showReplyPreparation ? "reply-preparing" : "",
+    foregroundStatus ? "reply-indicator" : "",
   ].join(":");
 
   return (
@@ -357,7 +376,7 @@ function ChatPaneComponent({
       overlay={assistantMessages && conversationChrome?.activityOpen && conversationChrome.closeActivity && fileOwnerAgentId ?
         <AssistantActivity agentId={fileOwnerAgentId} agentName={agentName} projectId={projectId} conversationId={conversationId}
           runs={agentChat.runs} activityByRun={activityByRun} chatMessages={chatMessages} pendingDecisions={pendingDecisions.length}
-          pausedRunId={pausedRunId} projectRoot={projectRoot} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent}
+          pausedRunId={pausedRunId} focusRunId={conversationChrome.activityRunId} projectRoot={projectRoot} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent}
           onClose={conversationChrome.closeActivity} /> : undefined}
       bottomPanel={projectId && conversationId && fileOwnerAgentId ? <ChatDecisionPanel projectId={projectId} conversationId={conversationId} agentId={fileOwnerAgentId} decisions={pendingDecisions}
         active={active} focusDecisionId={focusId?.startsWith('decision:') ? focusId.slice(9) : undefined} agentTitle={id => agentNameForId?.(id) ?? agentName} /> : undefined}
@@ -589,10 +608,13 @@ function ChatPaneComponent({
           </Fragment>
         );
       }}))}/>
-      {showReplyPreparation && <Box component="div" role="status" aria-label="Preparing reply"
-        data-chat-scroll-row id={`reply-preparing:${replyPreparationRunId}`}
-        sx={{alignSelf:"flex-start",mx:2,my:1,px:1.25,py:0.25,borderRadius:2,bgcolor:"action.hover",color:"text.secondary"}}>
-        <span aria-hidden="true">•••</span>
+      {foregroundStatus && <Box component="div" role="status" aria-label={foregroundStatus} aria-atomic="true"
+        data-chat-scroll-row id="assistant-reply-indicator" sx={{alignSelf:"flex-start",minWidth:0,maxWidth:"calc(100% - 32px)",mx:2,my:1}}>
+        <ButtonBase aria-haspopup="dialog" onClick={() => conversationChrome?.openActivity?.(replyPreparationRunId)}
+          sx={{display:"block",maxWidth:"100%",height:32,px:1.25,borderRadius:2,bgcolor:"action.hover",color:"text.secondary",
+            textOverflow:"ellipsis",whiteSpace:"nowrap",overflow:"hidden",typography:"caption"}}>
+          {foregroundStatus}
+        </ButtonBase>
       </Box>}
     </ChatSurface>
   );

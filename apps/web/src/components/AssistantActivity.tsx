@@ -42,7 +42,7 @@ function AssignmentActivity({ task, agentId, projectId, conversationId }: {
 }
 
 export function AssistantActivity({ agentId, agentName, projectId, conversationId, runs, activityByRun, chatMessages,
-  pendingDecisions, pausedRunId, projectRoot, onOpenFile, onOpenAgent, onClose }: {
+  pendingDecisions, pausedRunId, focusRunId, projectRoot, onOpenFile, onOpenAgent, onClose }: {
   agentId: string;
   agentName: string;
   projectId?: string;
@@ -52,6 +52,7 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
   chatMessages: MessageDto[];
   pendingDecisions: number;
   pausedRunId?: string;
+  focusRunId?: string;
   projectRoot?: string;
   onOpenFile?(file: ResponseFileActivityDto): void;
   onOpenAgent?(agentId: string): void;
@@ -62,7 +63,8 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
   const assignments = tasks.data?.tasks ?? [];
   const active = assignments.filter(task => task.state === "open" || task.state === "waiting");
   const recent = assignments.filter(task => !active.includes(task)).slice(0, 4);
-  const orderedRuns = [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const orderedRuns = [...runs].sort((a, b) =>
+    Number(b.id === focusRunId) - Number(a.id === focusRunId) || b.startedAt.localeCompare(a.startedAt));
   return <Dialog open onClose={onClose} aria-labelledby={titleId} fullWidth maxWidth="sm"
     slotProps={{paper:{sx:{m:{xs:1,sm:4},width:{xs:"calc(100% - 16px)",sm:undefined}}}}}>
     <DialogTitle id={titleId} sx={{display:"flex",justifyContent:"space-between",alignItems:"center",py:.5}}>
@@ -75,10 +77,10 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
         {pendingDecisions > 0 && <Alert severity="warning">{pendingDecisions === 1 ? "A question needs your answer in chat." : `${pendingDecisions} questions need answers in chat.`}</Alert>}
         {tasks.isError && <Alert severity="warning">Assignment activity could not be loaded.</Alert>}
         {!orderedRuns.length && !assignments.length && !tasks.isPending && <Typography color="text.secondary">No recent activity.</Typography>}
-        {orderedRuns.map(run => <Box key={run.id}>
+        {orderedRuns.map(run => <Box key={run.id} data-assistant-activity-run={run.id}>
           <AgentWorkReceipt run={run} agentName={agentName} paused={run.id === pausedRunId}
             active={run.status === "running" || run.status === "compacting"} entries={activityByRun.get(run.id) ?? []}
-            projectId={projectId} projectRoot={projectRoot} onOpenFile={onOpenFile} activityLabel={runLabel(run)} assistantMessages inline />
+            projectId={projectId} projectRoot={projectRoot} onOpenFile={onOpenFile} focusId={focusRunId} activityLabel={runLabel(run)} assistantMessages inline />
           {chatMessages.filter(message => message.role === "user" &&
             message.deliveryReceipts?.some(receipt => receipt.executionId === run.id && receipt.liveProgress)).map(message =>
               <LiveAgentProgress key={message.id} receipts={message.deliveryReceipts?.filter(receipt => receipt.executionId === run.id)}

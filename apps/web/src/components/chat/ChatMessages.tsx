@@ -189,14 +189,31 @@ export function linkPreviewScopeForMessage(
   return activeScope;
 }
 
+/** A Branch record is an application destination, even inside a file-scoped Chat. */
+function branchLinkHref(href: string): string | undefined {
+  if (typeof window === "undefined" || !href.includes("branches")) return;
+  const origin = window.location.origin;
+  let url: URL;
+  try { url = new URL(href, window.location.href); } catch { return; }
+  if (url.origin !== origin || url.username || url.password || !/^\/branches\/?$/u.test(url.pathname)) return;
+  if (!url.searchParams.has("branch") && !url.searchParams.has("execution")) return;
+  for (const key of ["branch", "execution", "step", "chat"]) {
+    const ids = url.searchParams.getAll(key);
+    if (ids.length > 1 || ids.some(id => !/^[a-z\d_-]+$/iu.test(id))) return;
+  }
+  return url.pathname + url.search + url.hash;
+}
+
 function ChatLink({ href, children, previewScope, projectId, fileScope, openWebLinksExternally = false }: { href: string; children: ReactNode; previewScope?: LinkPreviewScope; projectId?: string; fileScope?: WorkspaceFileOwnerDto; openWebLinksExternally?: boolean }): JSX.Element {
   const projectBrowser = useProjectBrowser();
-  const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
-  const link = linkPresentation(href);
   const [chooserOpen, setChooserOpen] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
 
+  const branchHref = branchLinkHref(href);
+  if (branchHref) return <a className="chat-text-navigation" href={branchHref}>{children}</a>;
+  const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
+  const link = linkPresentation(href);
   if (projectFilePreview) return <a className="chat-text-navigation" href={projectFilePreview} target="_blank" rel="noreferrer">{children}</a>;
   if (isLocalWorkspaceHref(href)) return <Box component="span">{children}</Box>;
   if (!link) return <a className="chat-text-navigation" href={href} download={/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/artifacts\/[^/?#]+\/download$/u.test(href) || undefined}>{children}</a>;

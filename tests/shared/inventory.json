@@ -3370,6 +3370,13 @@
       "classification": "manual-qualification-entrypoint"
     },
     {
+      "path": "tests/chats/assistant-audit-chat.browser.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium or WebKit, disposable Assistant data"
+    },
+    {
       "oldPath": "apps/server/test/fixture.mjs",
       "path": "tests/shared/fixture.mjs",
       "moduleBase": "apps/server/package.json",

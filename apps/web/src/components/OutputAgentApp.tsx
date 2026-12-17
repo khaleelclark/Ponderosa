@@ -67,8 +67,9 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const [route,setRoute]=useState<BranchRoute>();
  const [routeOwnerKey,setRouteOwnerKey]=useState('');
  const [browserRoute,setBrowserRoute]=useState<Extract<NonNullable<BranchRoute['workspace']>,{kind:'browser'}>>();
- const [activityOpen,setActivityOpen]=useState(false);
- const closeActivity=()=>setActivityOpen(false);
+ const [activityTarget,setActivityTarget]=useState<{runId?:string}>();
+ const openActivity=(runId?:string)=>setActivityTarget({runId});
+ const closeActivity=()=>setActivityTarget(undefined);
  const browserTrigger=useRef<HTMLElement>();
  const closeBrowser=()=>{
   setBrowserRoute(undefined);
@@ -97,7 +98,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  useEffect(()=>{if(assistant&&app)onIdentityChanged?.();},[assistant,ownerKey,app?.title]);
  // Fence feedback before paint and invalidate late completions, including A → B → A.
  useLayoutEffect(()=>{
-  setBrowserRoute(undefined);setActivityOpen(false);
+  setBrowserRoute(undefined);closeActivity();
   mounted.current=true;ownerGeneration.current++;setSaved('');setError('');setConflict(false);setDisableSettings(false);
   return()=>{mounted.current=false;ownerGeneration.current++;};
  },[ownerKey]);
@@ -186,7 +187,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   void act(()=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(app.agentId)}/schedule`,{method:'PUT',body:JSON.stringify({expectedVersionId:scheduleBase.versionId,expectedSettingsRevision:scheduleBase.settingsRevision,automatic,...(intervalChanged||(scheduleBase.triggerKind==='manual'&&automatic)?{everyMs:interval*60000}:{})})}),'Schedule Saved',value=>{setScheduleBase(value);commitApp(value);},'schedule');
  };
  const descriptorRead=workspaceRead(assistant?"assistant":`output:${id}`,assistant?displayName:"Conversation",assistant?status:output,Boolean(app));
- return <ThemeProvider theme={assistantTheme}><ConversationChromeContext.Provider value={{assistantAgentId:assistant?app?.agentId:undefined,statusHost,callActionsHost,browserActionHost,activityOpen,closeActivity}}><WorkspaceConnectionProvider value={connection}><WorkspaceRefreshProvider connection={connection}><Box component={embedded?'section':'main'} data-assistant-conversation data-assistant-layout={assistant||undefined} sx={{...ponderosaSurfaceVariables(colorMode),"--assistant-outgoing":assistantTheme.palette.primary.main,"--assistant-on-outgoing":assistantTheme.palette.primary.contrastText,position:"relative",containerType:assistant?"inline-size":undefined,bgcolor:"background.default",height:embedded?'100%':'var(--ponderosa-app-viewport-block-size, 100dvh)',flex:1,display:'flex',flexDirection:'column',minHeight:0,minWidth:0,pb:'env(safe-area-inset-bottom)'}}>
+ return <ThemeProvider theme={assistantTheme}><ConversationChromeContext.Provider value={{assistantAgentId:assistant?app?.agentId:undefined,statusHost,callActionsHost,browserActionHost,activityOpen:Boolean(activityTarget),activityRunId:activityTarget?.runId,openActivity,closeActivity}}><WorkspaceConnectionProvider value={connection}><WorkspaceRefreshProvider connection={connection}><Box component={embedded?'section':'main'} data-assistant-conversation data-assistant-layout={assistant||undefined} sx={{...ponderosaSurfaceVariables(colorMode),"--assistant-outgoing":assistantTheme.palette.primary.main,"--assistant-on-outgoing":assistantTheme.palette.primary.contrastText,position:"relative",containerType:assistant?"inline-size":undefined,bgcolor:"background.default",height:embedded?'100%':'var(--ponderosa-app-viewport-block-size, 100dvh)',flex:1,display:'flex',flexDirection:'column',minHeight:0,minWidth:0,pb:'env(safe-area-inset-bottom)'}}>
   <Stack component="header" aria-hidden={Boolean(browserRoute)||undefined} direction="row" alignItems="center" spacing={assistant?0:1} sx={{px:{xs:1,sm:2.5},minHeight:{xs:76,sm:64},pt:embedded?0:'env(safe-area-inset-top)',borderBottom:1,borderColor:'divider',flexShrink:0,...(assistant?{display:'grid',gridTemplateColumns:'repeat(3, minmax(0, 1fr))','@container (max-width: 435px)':{gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr) auto'}}:{}),...(browserRoute?{visibility:'hidden'}:{})}}>
    <Box sx={{display:'flex',alignItems:'center',minWidth:0}}>
     {embedded?<><MobileNavigationButton/>{returnTo&&<Tooltip title="Back To Your Chat"><IconButton href={returnTo} aria-label="Back To Your Chat" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}} sx={{width:44,height:44}}><ArrowBackIosNewIcon sx={{fontSize:20}}/></IconButton></Tooltip>}</>:<Button variant="text" href="/home" color="inherit" sx={{minHeight:44}}>Ponderosa</Button>}
@@ -196,7 +197,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
    <Box data-conversation-contact sx={{flex:1,minWidth:0,textAlign:assistant?'center':undefined}}>
     <Typography component="h1" sx={{fontWeight:650,fontSize:'1rem',minWidth:0}}>
      {assistant&&app&&route?.workspace?.kind==='agent'&&route.workspace.agentId===app.agentId&&route.workspace.view==='chat' ?
-      <ButtonBase aria-label={`Open ${displayName} Activity`} aria-haspopup="dialog" onClick={()=>setActivityOpen(true)}
+      <ButtonBase aria-label={`Open ${displayName} Activity`} aria-haspopup="dialog" onClick={()=>openActivity()}
        sx={{maxWidth:'100%',minHeight:32,borderRadius:1,font:'inherit',gap:.25,px:.5,'&.Mui-focusVisible':{outline:'2px solid',outlineColor:'primary.main'}}}>
        <Box component="span" sx={{minWidth:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{displayName}</Box>
        <ExpandMoreIcon sx={{fontSize:15,color:'text.secondary'}}/>

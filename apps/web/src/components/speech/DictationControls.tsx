@@ -152,6 +152,7 @@ export function DictationControls({
           <IconButton
             ref={buttonRef}
             color={active || paused ? "primary" : "inherit"}
+            sx={inlineVoiceOptions ? { width: 44, height: 44 } : undefined}
             aria-label="Voice Options"
             aria-haspopup="menu"
             aria-expanded={Boolean(anchor)}
@@ -159,7 +160,7 @@ export function DictationControls({
             disabled={disabled || callOpen || recordingOpen}
             onClick={event => setAnchor(event.currentTarget)}
           >
-            <GraphicEqIcon />
+            <GraphicEqIcon sx={inlineVoiceOptions ? { fontSize: 18 } : undefined} />
           </IconButton>
         </span>
       </Tooltip>

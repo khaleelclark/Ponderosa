@@ -3869,7 +3869,7 @@ export function Composer({
         useFlexGap
         sx={{ alignItems: assistantMessages ? "flex-end" : "center", flexWrap: assistantMessages ? "nowrap" : "wrap" }}
       >
-        <Box data-composer-input-shell sx={assistantMessages ? {
+        <Box data-composer-input-shell data-composer-wrapped={fullWidthEditor || undefined} sx={assistantMessages ? {
           display:"flex",alignItems:"flex-end",flexWrap:"wrap",gap:.25,flex:1,minWidth:0,
           border:1,borderColor:"divider",borderRadius:fullWidthEditor ? 4 : "28px",bgcolor:"background.paper",p:.5,
           "&:focus-within":{borderColor:"primary.main"},
@@ -3888,7 +3888,7 @@ export function Composer({
         ) : null}
         {!assistantMessages ? trailingControls : null}
         </Box>
-        <Box ref={anchorRef} sx={{ order: fullWidthEditor ? -1 : assistantMessages ? 0 : -1, flex: assistantMessages && !fullWidthEditor ? "1 1 0" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined }}>
+        <Box ref={anchorRef} sx={{ order: fullWidthEditor ? -1 : assistantMessages ? 0 : -1, flex: assistantMessages && !fullWidthEditor ? "1 1 0" : "1 0 100%", minWidth: 0, alignSelf: assistantMessages ? "center" : undefined, px: fullWidthEditor ? 1 : undefined }}>
           <ComposerTextInput
             text={draftMutationLocked ? "" : text}
             inputRef={inputRef}
