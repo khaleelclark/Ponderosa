@@ -173,6 +173,7 @@ try {
       'mounted product shows one immediate outgoing message');
     probe.releaseText.resolve();
     await page.getByText(sample.answer, {exact: true}).waitFor();
+    if (checkActivity) await page.locator('[data-assistant-reply-activity]').waitFor({state: 'hidden'});
     const firstTextAt = Date.now();
     probe.releaseFinal.resolve();
     const finalText = sample.answer + '. Verified.';

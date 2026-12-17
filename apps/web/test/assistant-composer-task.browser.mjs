@@ -55,12 +55,14 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     communicationEventId:originalReceipt.communicationEventId, outcome:'Track synthetic Branch', acceptanceCriteria:['Report the finished execution'],
   }});
   const branch = await tool('ponderosa_branches', {operation:'create', name:'Composer watch fixture', idempotencyKey:'create-fixture'});
-  const saved = await tool('ponderosa_branches', {operation:'save', branchId:branch.branchId, versionId:'',
+  const draft = await tool('ponderosa_branches', {operation:'save', branchId:branch.branchId, versionId:'', draftRevision:branch.draftRevision,
     idempotencyKey:'save-fixture', definition:{schema:'ponderosa.branch.v1', name:'Composer watch fixture', entry:'review',
       trigger:{kind:'manual'}, steps:[{id:'review', kind:'human_gate', prompt:'Approve the isolated sample', editable:false}],
       edges:[], controls:[], policy:{maxConcurrentExecutions:1, failure:{action:'stop'}}},
     bindings:{agents:{}, directories:{}}});
-  const {executionId} = await tool('ponderosa_branches', {operation:'start', branchId:branch.branchId, versionId:saved.versionId,
+  const saved = await tool('ponderosa_branches', {operation:'publish', branchId:branch.branchId, versionId:'',
+    draftRevision:draft.draftRevision, idempotencyKey:'publish-fixture'});
+  const {executionId} = await tool('ponderosa_branches', {operation:'test', branchId:branch.branchId, versionId:saved.versionId,
     bindingRevisionId:saved.bindingRevisionId, input:'review the sample', idempotencyKey:'run-fixture', taskId:watched.id});
   const gate = await until(async () => f.ok(await f.api('GET', '/api/branch-executions/' + executionId)).gates
     .find(row => row.state === 'waiting'), 'isolated Branch gate');
@@ -139,12 +141,22 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   assert.equal((await list()).length, 3);
 
   const resultFrame = text => page.locator('[data-assistant-layout] .chat-message-frame').filter({hasText:text});
+  const milestones = [];
   const finishWorker = async (sent, turn, text) => {
     const worker = f.sessions.get(turn.agentId);
     const completed = await worker.tool('ponderosa_update_request', {text});
     assert.equal(completed.success, true, completed.text);
     worker.finish();
-    const message = resultFrame(text);
+    const workerCompletedMs = Date.now() - sent.start;
+    const evidence = await until(async () => {
+      const {task} = await tool('ponderosa_assistant_task', {operation:'get', taskId:sent.taskId});
+      return task.evidence.find(item => item.state === 'completed' &&
+        task.watches.some(watch => watch.id === item.watchId && watch.target.kind === 'request'));
+    }, 'exact completed Request evidence');
+    const milestone = 'Milestone: ' + text.replace('Verified ', 'Checked ');
+    milestones.push(milestone);
+    await tool('ponderosa_assistant_task', {operation:'notify', taskId:sent.taskId, evidenceId:evidence.id, text:milestone});
+    const message = resultFrame(milestone);
     await message.waitFor().catch(async error => {
       const details = await f.detail(assistant.agentId, '/api/branches/engine');
       console.error({canonical: details.messages.find(row=>row.text.includes(text)),
@@ -152,8 +164,9 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
       throw error;
     });
     assert.equal(await message.count(), 1);
+    assert.equal(await resultFrame(text).count(), 0, 'Raw worker output stays in its Request trace');
     console.log(JSON.stringify({task:sent.taskId, saveMs:sent.saveMs,
-      leaseMs:sent.leaseMs, visibleReplyMs:Date.now()-sent.start}));
+      leaseMs:sent.leaseMs, workerCompletedMs, visibleReplyMs:Date.now()-sent.start}));
   };
   const openedAt = Date.now();
   await finishWorker(first, firstTurn, 'Verified synthetic flights.');
@@ -198,13 +211,12 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     'watched Branch completed while the Assistant remains active');
 
   await page.reload();
-  await page.getByText('Look into flights', {exact:true}).waitFor();
   const savedTasks = await list();
   assert.equal(savedTasks.length, 4);
   for (const sent of [first,second,third]) {
     assert.equal(savedTasks.filter(task => task.id === sent.taskId).length, 1);
   }
-  for (const result of ['Verified synthetic flights.', 'Verified the different synthetic sample.', 'Verified the third synthetic sample.']) {
+  for (const result of milestones) {
     const message = resultFrame(result);
     await message.waitFor();
     assert.equal(await message.count(), 1);
@@ -239,8 +251,8 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     throw error;
   });
   console.log(JSON.stringify({watchStartMs: Date.now() - rootSettledAt, heldAssistantMs: rootSettledAt - busySince}));
-  await page.getByText(noticeText, {exact:true}).waitFor();
-  assert.equal(await page.getByText(noticeText, {exact:true}).count(), 1);
+  await resultFrame(noticeText).waitFor();
+  assert.equal(await resultFrame(noticeText).count(), 1);
 
 });
 

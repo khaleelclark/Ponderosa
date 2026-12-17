@@ -131,7 +131,7 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
       await page.getByRole('button',{name:/Remove audit-fixture/}).waitFor();
       const link=label=>region.getByRole('link',{name:label,exact:true});
       await link('Workflow link').waitFor();
-      const sourceTop=width===320?285:175;
+      const sourceTop=width===320?340:175;
       await region.evaluate((node,top)=>{
         node.dispatchEvent(new WheelEvent('wheel',{deltaY:-2000}));
         node.scrollTop=top;
