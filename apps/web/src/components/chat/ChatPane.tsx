@@ -132,6 +132,7 @@ function ChatPaneComponent({
   runOutput = [],
   runs = [],
   activeExecutionId,
+  replyQueued,
   replyPreparationRunId,
   pausedRunId,
   projectRoot,
@@ -166,6 +167,7 @@ function ChatPaneComponent({
   runOutput?: RunOutputDto[];
   runs?: AgentRunDto[];
   activeExecutionId?: string;
+  replyQueued?: boolean;
   replyPreparationRunId?: string;
   pausedRunId?: string;
   projectRoot?: string;
@@ -205,9 +207,7 @@ function ChatPaneComponent({
       if (latest) return `${agentName} is working on your reply`;
       return "Preparing reply";
     }
-    const latestUser = chatMessages.findLast(message => message.role === "user");
-    const receipt = latestUser?.deliveryReceipts?.find(item => item.targetAgentId === fileOwnerAgentId);
-    if (!receipt?.executionId && receipt?.state === "queued" && receipt.queueWaitReason) return "Reply queued";
+    if (replyQueued) return "Reply queued";
   })();
   const visibleRunIds = useMemo(
     () => new Set(agentChat.runs.map(run => run.id)),

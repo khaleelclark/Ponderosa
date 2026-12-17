@@ -1075,6 +1075,9 @@ export function AgentDetail({
         olderTelemetryError={olderTelemetryError}
         hasOlderTelemetry={hasOlderTelemetry}
         activeExecutionId={runtimeActivity?.executionId}
+        replyQueued={assistantMessages && detail.messages.findLast(message => message.role === "user")
+          ?.deliveryReceipts?.some(receipt => receipt.targetAgentId === agentId && receipt.state === "queued" &&
+            !receipt.executionId && Boolean(receipt.queueWaitReason))}
         replyPreparationRunId={assistantMessages && status === "running" && !pause && !stopping &&
           projectedHealth?.phase?.kind !== "stopping" &&
           projectedHealth?.latestRun?.runId === runtimeActivity?.executionId &&

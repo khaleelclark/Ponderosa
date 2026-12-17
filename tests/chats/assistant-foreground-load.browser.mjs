@@ -9,6 +9,7 @@ import {fixture, until} from '../shared/fixture.mjs';
 
 const {chromium} = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
 const checkActivity = process.env.PONDEROSA_EXPECT_ASSISTANT_ACTIVITY === '1';
+const drillCapacityWait = process.env.PONDEROSA_ASSISTANT_CAPACITY_DRILL === '1';
 const webDist = process.env.PONDEROSA_ASSISTANT_WEB ?? fileURLToPath(new URL('../../apps/web/dist', import.meta.url));
 const projects = ['Rent calculator', 'Desk comparison', 'Music shortlist'];
 const questions = [
@@ -115,6 +116,8 @@ try {
   const load = await f.api('GET', '/api/diagnostics/ready');
   console.log(JSON.stringify({scenario: 'three active projects', readiness: load.body.deploymentDrain, runtimes: load.body.runtimes}));
   for (const sample of questions) {
+    const waitAtCapacity = drillCapacityWait && sample === questions[0];
+    if (waitAtCapacity) f.ok(await f.api('PATCH', '/api/workspace/preferences', {maxConcurrentAgentRuns: 3}));
     const probe = {releaseText: Promise.withResolvers(), releaseFinal: Promise.withResolvers()};
     replies.set(sample.question, probe);
     await editor.fill(sample.question);
@@ -148,6 +151,17 @@ try {
     const messageId = body.communicationEventId ?? body.message?.communicationEventId;
     assert(messageId, 'normal Send must return a durable message receipt');
     assert.equal(body.assistantTask, undefined, 'ordinary question must not register another project');
+    if (waitAtCapacity) {
+      const receipts = await until(async () => {
+        const detail = await f.detail(assistantId, '/api/branches/engine');
+        const rows = detail.messages.find(message => message.communicationEventId === messageId)?.deliveryReceipts;
+        return rows?.some(receipt => !receipt.executionId && receipt.queueWaitReason === 'scheduler_capacity') && rows;
+      }, 'the accepted message is waiting for the fourth slot', 5000);
+      await page.locator('[data-assistant-reply-activity]').getByRole('button', {name: 'Reply queued', exact: true}).waitFor();
+      assert.equal(probe.providerStartedAt, undefined);
+      console.log(JSON.stringify({scenario: 'mounted capacity wait', messageId, receipts}));
+      f.ok(await f.api('PATCH', '/api/workspace/preferences', {maxConcurrentAgentRuns: 4}));
+    }
     try {
       await until(() => probe.providerStartedAt, 'foreground provider starts during load');
     } catch (error) {
@@ -173,7 +187,7 @@ try {
       'mounted product shows one immediate outgoing message');
     probe.releaseText.resolve();
     await page.getByText(sample.answer, {exact: true}).waitFor();
-    if (checkActivity) await page.locator('[data-assistant-reply-activity]').waitFor({state: 'hidden'});
+    if (checkActivity || waitAtCapacity) await page.locator('[data-assistant-reply-activity]').waitFor({state: 'hidden'});
     const firstTextAt = Date.now();
     probe.releaseFinal.resolve();
     const finalText = sample.answer + '. Verified.';
