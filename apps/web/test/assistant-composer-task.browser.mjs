@@ -9,6 +9,7 @@ const {chromium} = createRequire(new URL('../../server/package.json', import.met
 
 const oracleInput = prompt => JSON.parse(prompt.split("\n").at(-1));
 const assignment = JSON.stringify({kind:"assignment"});
+const flightCorrection = 'For “Look into flights”, depart on Friday.';
 
 test('Assistant composer saves separate work while Josh stays busy', {timeout: 120_000}, async t => {
   const {AgentStore} = await import("../../../packages/agents/dist/index.js");
@@ -17,12 +18,15 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   const f = await fixture({
     webDist: fileURLToPath(new URL('../dist', import.meta.url)),
     storeFactory: directory => (store = new AgentStore(directory)),
+    resourceAdmissionObservation: {sample: async () => ({
+      availableBytes: 8 * 1024 ** 3, memoryFullPercent: 0, ioFullPercent: 0, source: 'linux_host',
+    })},
     assistantIntakeOracle: async ({prompt, model, effort}) => {
       assert.equal(model, 'fixture');
       assert.equal(effort, 'medium');
       const {message, tasks, activeMessages} = oracleInput(prompt);
       assert(activeMessages.some(source => source.text === 'Keep the existing synthetic turn active'));
-      if (message.text === 'For the flights, depart on Friday.') {
+      if (message.text === flightCorrection) {
         const target = tasks.find(task => task.outcome === 'Look into flights');
         assert(target);
         return JSON.stringify({kind:"follow_up", taskId:target.id, revision:target.revision, sourceId:target.sourceId});
@@ -175,13 +179,13 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
   await finishWorker(second, secondTurn, 'Verified the different synthetic sample.');
   await finishWorker(third, thirdTurn, 'Verified the third synthetic sample.');
 
-  for (const text of ['Thanks, Josh.', 'For the flights, depart on Friday.', 'Could you narrow that down?']) {
+  for (const text of ['Thanks, Josh.', flightCorrection, 'Could you narrow that down?']) {
     const accepted = await submit(text);
     const state = await until(() => {
       const row = store.sqlite.prepare("SELECT state,available_at FROM agent_activations WHERE id=?").get(accepted.body.deliveryId);
       return row.state === 'consumed' || Date.parse(row.available_at) <= Date.now() ? row.state : undefined;
     }, 'ordinary message resolved to the existing lane');
-    assert.equal(state, text.startsWith('For the flights') ? 'consumed' : 'pending');
+    assert.equal(state, text === flightCorrection ? 'consumed' : 'pending');
     assert.equal((await list()).length, 4);
     if (state === 'consumed') {
       const task = store.sqlite.prepare("SELECT details_json FROM assistant_tasks WHERE id=?").get(first.taskId);
