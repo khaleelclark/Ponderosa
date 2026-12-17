@@ -759,7 +759,9 @@ export function compileActivationPrompt(
     const payload = activation.payload && typeof activation.payload === "object"
       ? activation.payload as Record<string, unknown>
       : {};
-    const activationInstruction = activation.kind === "coordination_request" && payload.resultRepair && typeof payload.resultRepair === "object"
+    const activationInstruction = activation.kind === "human_message" && payload.assistantCorrectionNeedsTarget === 1
+      ? "An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running."
+      : activation.kind === "coordination_request" && payload.resultRepair && typeof payload.resultRepair === "object"
       ? String((payload.resultRepair as { instruction?: unknown }).instruction ?? "")
       : activation.kind === "coordination_join_progress"
       ? "This is an intermediate aggregate result. Act on it now, but do not terminally update a continuation while the Join remains open; end the Run to return to durable waiting when no independent work remains."

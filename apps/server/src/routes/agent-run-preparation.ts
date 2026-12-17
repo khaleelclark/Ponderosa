@@ -1510,12 +1510,15 @@ export async function prepareAgentRun(
         AND original.agent_id=obligation.agent_id AND original.project_id=obligation.project_id
         AND original.scope_key=obligation.scope_key AND original.blocking_decision_id=answer.source_id
       WHERE attached.run_id=?`).all(runId) as Array<{id:string}>;
+    const needsCorrectionTarget = manifestActivationPayloads.some(({kind,payload}) =>
+      kind === 'human_message' && (payload as {assistantCorrectionNeedsTarget?: unknown} | undefined)?.assistantCorrectionNeedsTarget === 1);
     const timeZone = workspace.getPreferences().assistantTimeZone;
     return [
       timeZone ? 'Assistant scheduling context: ' + JSON.stringify({ operatorTimeZone: timeZone }) +
         '. Interpret unspecified local times in this zone. Use an explicitly requested zone instead when supplied. Persist the chosen zone with recurring schedules.' : '',
       sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +
         '. Use the task tool to save each unrelated assignment under its own source ID before acknowledging it. Keep earlier Branch executions and workers running. For a correction, load and update the referenced task only. Use an inline reply for a quick question.' : '',
+      needsCorrectionTarget ? 'An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running.' : '',
       decisionTaskIds.length ? 'Assistant tasks for the saved Decision answer: ' +
         JSON.stringify(decisionTaskIds.map(task=>task.id)) + '. Load the exact task and continue from its saved state.' : '',
       taskIds.length ? 'Assistant watch wakes for task IDs: ' + JSON.stringify(taskIds) +

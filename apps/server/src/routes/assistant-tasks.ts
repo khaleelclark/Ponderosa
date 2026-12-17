@@ -1,3 +1,4 @@
+import { namedCorrectionTarget } from "../assistant-message-intake.js";
 import { assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -96,7 +97,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         requests:[{requestId, recipientAgentId:worker.id, lifetime:{kind:'indefinite'},
           ...(original ? {communicationEventId: original.eventId} : {}), payload:{
           text: 'Complete this separate user assignment, then return the result and evidence on this exact Request. Follow the active permissions.\n\n' + assignmentText,
-          assistantTaskId:task.id,
+          assistantTaskId:task.id, assistantTaskRevision:task.revision,
           ...(original ? {assistantTaskSource: original.eventId} : {}),
         }}],
       });
@@ -165,6 +166,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const projectStatus = (state === 'waiting' ? waitingOn : state === 'open' ? progress : undefined)
       ?.trim().split(/\r?\n/u, 1)[0]?.slice(0, 96);
     return {id, revision, state, dispatch, workerAgentId, ownerLabel, projectStatus, outcome, acceptanceCriteria, progress,
+      corrections:task.corrections, resultRevision:task.resultRevision,
       waitingOn: waitingOn ?? (wait ? waitLabels[wait] : undefined), nextAction, result,
       scheduledWatches: task.watches.flatMap(watch => {
         if (state !== 'open' && state !== 'waiting') return [];
@@ -278,8 +280,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       throw failure('The Assistant changed. Reload the conversation.',409);
     }
     const body = validatedObject(request.body,'Task feedback');
-    exactObjectFields(body,['text','idempotencyKey'],'Task feedback');
-    const {text,idempotencyKey} = body;
+    exactObjectFields(body,['text','idempotencyKey','revision'],'Task feedback');
+    const {text,idempotencyKey,revision} = body;
+    if (revision !== undefined && (!Number.isSafeInteger(revision) || Number(revision) < 0)) {
+      throw failure('An exact task revision is required.',400);
+    }
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text)>4096 ||
         typeof idempotencyKey !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(idempotencyKey)) {
       throw failure('Feedback and a stable submission key are required.',400);
@@ -300,16 +305,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         if (existing.communication?.text !== communication.text) throw failure('Feedback key was already used for different text.',409);
         return task;
       }
-      if (task.state !== 'open' && task.state !== 'waiting') throw failure('This task is no longer active.',409);
+      if (revision !== undefined && revision !== task.revision) throw failure('The task changed. Load the current revision.',409);
+      if (task.state === 'cancelled' || task.state === 'paused') throw failure('Resume this task before applying a correction.',409);
       coordination.recordRuntimeCommunication({id:eventId,projectId:current.projectId,sender:communication.sender,
         audience:communication.audience,intent:communication.intent,scopeKey:'conversation:'+current.conversationId,
         payload:{communication,assistantAssignment:current.agentId}});
-      const changed = tasks.update(current,taskId,task.revision,{feedbackEventId:eventId,
-        nextAction:'Review the operator feedback for this task.'});
-      const awaitingDispatch = (task.communicationEventId.startsWith('assistant-assignment:') || tasks.composerAssignment(task)) &&
-        !coordination.getRequest(parallelRequestId(taskId));
-      if (!awaitingDispatch) tasks.wakeForFeedback(current,taskId);
-      return changed;
+      return tasks.correct(current,taskId,task.revision,communication);
     }).immediate();
     context.notify();
     void context.reconcile({projectId:current.projectId,communicationEventId:eventId}).catch(()=>undefined);
@@ -333,7 +334,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId'],
+        reviewCorrection: ['taskId', 'revision', 'reviewerAgentId'], reworkCorrection: ['taskId', 'revision', 'reviewRequestId']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
       if (steeringInjectionId !== undefined && typeof steeringInjectionId !== 'string') throw failure('Invalid steering reference.', 400);
@@ -385,6 +387,24 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (typeof taskId !== 'string' || taskId.length > 200) throw failure('An exact task ID is required.', 400);
       const task = tasks.get(current, taskId);
       if (!task) throw failure('Assistant task unavailable.', 404);
+      if (operation === 'reviewCorrection') {
+        if (typeof body.reviewerAgentId !== 'string' || body.revision !== task.revision ||
+            assignmentCapabilities.some(id => policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(id))) {
+          throw failure('Exact correction revision and reviewer authority required.',409);
+        }
+        const receipt = tasks.reviewCorrection(current,taskId,task.revision,body.reviewerAgentId,runAuthorization);
+        context.notify();
+        return {receipt};
+      }
+      if (operation === 'reworkCorrection') {
+        if (typeof body.reviewRequestId !== 'string' || body.revision !== task.revision ||
+            assignmentCapabilities.some(id => policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(id))) {
+          throw failure('Exact correction revision and reviewer result are required.',409);
+        }
+        const receipt = tasks.reworkCorrection(current,taskId,task.revision,body.reviewRequestId,runAuthorization);
+        context.notify();
+        return {receipt};
+      }
       if (operation === 'get') {
         const requestResults = task.watches.flatMap(({target}) => {
           if (target.kind !== 'request') return [];
@@ -394,7 +414,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             FROM coordination_request_updates WHERE request_id=? AND actor_kind='agent' AND actor_id=?
               AND kind IN ('completed','blocked','failed') ORDER BY resulting_version DESC LIMIT 1`)
             .get(row.id, row.recipientAgentId) as {text?: string; version: number} | undefined;
-          return [{requestId:row.id, state:row.state, ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
+          const binding = row.payload as {assistantTaskId?: string; assistantTaskRevision?: number} | null;
+          return [{requestId:row.id, state:row.state,
+            ...(binding?.assistantTaskId === task.id ? {taskRevision:binding.assistantTaskRevision} : {}), ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
         });
         return {task, requestResults, feedback:taskFeedback(task)};
       }
@@ -515,12 +537,26 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const patch = validatedObject(body.patch, 'Task update');
       exactObjectFields(patch, ['outcome', 'acceptanceCriteria', 'constraints', 'progress', 'waitingOn', 'nextAction',
-        'result', 'feedbackEventId', 'links', 'state'], 'Task update');
+        'result', 'resultEvidence', 'feedbackEventId', 'links', 'state'], 'Task update');
       if (patch.state !== undefined && patch.state !== 'open' && patch.state !== 'waiting' && patch.state !== 'completed') {
         throw failure('Only the operator can pause, resume or cancel a task.', 403);
       }
-      if (patch.feedbackEventId !== undefined) requireAttachedSource(patch.feedbackEventId);
       if (body.revision !== task.revision) throw failure('The task changed. Load the current revision.', 409);
+      if (patch.feedbackEventId !== undefined) {
+        requireAttachedSource(patch.feedbackEventId);
+        if (Object.keys(patch).some(key => key !== 'feedbackEventId')) {
+          throw failure('Record exact feedback before updating task progress or results.', 409);
+        }
+        const feedback = coordination.runtimeCommunicationForEvent(patch.feedbackEventId as string,current.agentId)?.payload as
+          {communication?:CommunicationEvent} | undefined;
+        if (!feedback?.communication) throw failure('Exact task feedback is unavailable.', 404);
+        if (!namedCorrectionTarget(feedback.communication.text,tasks.intakeCandidates(current),task)) {
+          throw failure('Ask the operator which Assistant task they want to correct.',409);
+        }
+        const updated = tasks.correct(current,task.id,task.revision,feedback.communication);
+        context.notify();
+        return {task:updated};
+      }
       return {task: tasks.update(current, task.id, task.revision, patch as AssistantTaskPatch)};
     } catch (error) {
       return reply.code((error as {statusCode?: number}).statusCode ?? 409).send({error: (error as Error).message});

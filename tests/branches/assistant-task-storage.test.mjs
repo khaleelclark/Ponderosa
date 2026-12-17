@@ -1144,3 +1144,180 @@ test("Assistant assignment workers inherit current Browser policy before and dur
     },
     providerRunPlan:({agentId})=>agentId===assistantId?{run:async()=>{}}:{hold:true}});
 });
+
+for (const supported of [true,false]) test(`STRESS716-STEER exact native correction with steering ${supported ? "accepted" : "refused"}`,
+  {timeout:30_000}, async t => {
+    const {withFixture,until} = await import('../shared/fixture.mjs');
+    let store;
+    await withFixture(t, async f => {
+      const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+      f.ok(await f.api('PUT','/api/branches/output-apps/'+root.agentId+'/schedule',{
+        expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,everyMs:600_000,
+      }));
+      f.ok(await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:4}));
+      const path = '/api/branches/assistant/tasks';
+      const headers = {'x-ponderosa-assistant':root.agentId};
+      const tasks = () => f.api('GET',path,undefined,headers).then(f.ok).then(x=>x.tasks);
+      const coordination = new CoordinationV3Store(store.sqlite);
+      const ids = [];
+      for (const [name,key] of [['Rent calculator','rent-original'],['Desk plan','desk-original'],['Music cue','music-original']]) {
+        ids.push(f.ok(await f.api('POST',path,{text:name,idempotencyKey:key},headers)).task.id);
+      }
+      const rentRequest = 'assistant-assignment:'+ids[0];
+      const worker = await until(()=>coordination.getRequest(rentRequest),'rent worker admitted');
+      await until(()=>f.turns.some(turn=>turn.agentId===worker.recipientAgentId),'rent worker saw original');
+      // Keep the worker active independently from when this test observes admission.
+      const current = await until(()=>f.sessions.get(worker.recipientAgentId),'native worker session');
+      const before = (await tasks()).filter(task=>task.id!==ids[0]).map(({id,revision,outcome})=>({id,revision,outcome}));
+      const endpoint = path+'/'+ids[0]+'/feedback';
+      const revision = (await tasks()).find(task=>task.id===ids[0]).revision;
+      const input = {text:'Use rent 716 rather than 700',idempotencyKey:'rent-correct-once',revision};
+      const saved = f.ok(await f.api('POST',endpoint,input,headers)).task;
+      const correction = saved.corrections[0];
+      assert.equal(correction.revision,saved.revision);
+      assert.equal(correction.status,'queued_for_handoff');
+      assert.equal(coordination.getRequest(correction.requestId).recipientAgentId,worker.recipientAgentId);
+      assert.deepEqual(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.map(x=>x.requestId),[correction.requestId]);
+      assert.equal((await f.api('POST',endpoint,{...input,text:'Other amount'},headers)).status,409);
+      assert.equal((await f.api('POST',endpoint,{...input,idempotencyKey:'stale-rent-correction'},headers)).status,409);
+      await until(()=>f.steers.find(steer=>steer.agentId===worker.recipientAgentId &&
+        steer.input.prompt.includes(input.text)),'exact corrected prompt reached native steering');
+      const reflected = await until(async ()=>{
+        const row = (await tasks()).find(task=>task.id===ids[0]).corrections[0];
+        return supported ? row.status==='delivered_to_worker' && row : row.reason?.includes('could not accept') && row;
+      },'durable exact delivery disposition');
+      assert.equal(reflected.status,supported?'delivered_to_worker':'queued_for_handoff');
+      assert.deepEqual((await tasks()).filter(task=>task.id!==ids[0]).map(({id,revision,outcome})=>({id,revision,outcome})),before);
+      const independentReader = new CoordinationV3Store(store.sqlite);
+      assert.equal(independentReader.getRequest(correction.requestId).payload.assistantTaskRevision,correction.revision);
+      if (supported) {
+        const injection = store.sqlite.prepare(`SELECT injection.id FROM scheduler_prompt_injections injection
+          JOIN prompt_injection_members member ON member.injection_id=injection.id
+          JOIN activation_sources source ON source.activation_id=member.activation_id
+          WHERE source.source_kind='request' AND source.source_id=? AND injection.state='acknowledged'`)
+          .get(correction.requestId);
+        f.ok(await f.tool(current,'ponderosa_update_request',{
+          requestId:correction.requestId,steeringInjectionId:injection.id,kind:'progress',text:'Rent correction acknowledged',
+        }));
+        assert.equal((await tasks()).find(task=>task.id===ids[0]).corrections[0].status,'worker_acknowledged');
+      } else {
+        f.ok(await f.tool(current,'ponderosa_update_request',{text:'Original rent evidence'}));
+      }
+      current.finish();
+      if (!supported) await until(()=>f.turns.some(turn=>turn.agentId===worker.recipientAgentId &&
+        turn.input.prompt.includes(input.text)),'next Run gets the refused live steer');
+      assert.equal(f.steers.filter(steer=>steer.input.prompt.includes(input.text)).length,1);
+    }, {
+      storeFactory:dataDir=>(store=new AgentStore(dataDir)),
+      providerRunPlan:()=>({hold:true}),
+      steeringResponse:async()=>({status:supported?'accepted':'unsupported'}),
+    });
+  });
+
+test("STRESS716-STEER revision receipts survive store restart and bind review and rework", t => {
+  const f = fixture(t);
+  const rent = f.tasks.create(f.owner,{...f.draft(),outcome:"Rent calculator"});
+  const desk = f.tasks.create(f.owner,{...f.draft(),outcome:"Desk plan"});
+  const music = f.tasks.create(f.owner,{...f.draft(),outcome:"Music cue"});
+  const agent = title => f.store.createAgent(f.owner.projectId,{
+    title,engine:'codex',conversationId:f.owner.conversationId,managerAgentId:f.owner.agentId,
+  });
+  const worker = agent("Builder"), reviewer = agent("Independent reviewer");
+  const oldId = 'assistant-assignment:'+rent.id;
+  f.coordination.coordinate({projectId:f.owner.projectId,conversationId:f.owner.conversationId,requesterAgentId:f.owner.agentId,
+    actorScope:'user:local-operator',idempotencyKey:oldId,requests:[{requestId:oldId,recipientAgentId:worker.id,
+      lifetime:{kind:'indefinite'},payload:{text:'Original rent',assistantTaskId:rent.id,assistantTaskRevision:rent.revision}}]});
+  const complete = (requestId,actorId,text) => f.coordination.updateRequest({requestId,updateId:randomUUID(),
+    actor:{kind:'agent',id:actorId},kind:'completed',payload:{text}});
+  complete(oldId,worker.id,'Rent 700');
+  const earlier = f.tasks.update(f.owner,rent.id,rent.revision,{result:'Rent 700',state:'completed'});
+  const source = f.store.getCommunicationEvent(f.owner.projectId,f.human('Use rent 716'));
+  const saved = f.tasks.correct(f.owner,rent.id,earlier.revision,source);
+  const receipt = saved.corrections[0];
+  assert.equal(receipt.previousRevision,earlier.revision);
+  assert.equal(saved.result,'Rent 700');
+  assert.ok(saved.resultRevision<receipt.revision);
+  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 700',state:'completed'}),/exact correction/);
+  f.reopen();
+  assert.deepEqual(f.tasks.correct(f.owner,rent.id,earlier.revision,source).corrections,[receipt]);
+  assert.equal(f.coordination.getRequest(receipt.requestId).payload.assistantCorrectionSource,source.eventId);
+  complete(receipt.requestId,worker.id,'Rent 716');
+  f.tasks.wakeForFeedback(f.owner,rent.id);
+  const lease = f.coordination.leaseNextRun({workerId:'review-fixture',excludedAgentIds:[worker.id,reviewer.id]});
+  assert.equal(lease.agentId,f.owner.agentId);
+  f.coordination.markRunStarted(lease.runId,lease.fencingToken);
+  const authorization = {runId:lease.runId,agentId:f.owner.agentId,fencingToken:lease.fencingToken};
+  assert.throws(()=>f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,worker.id,authorization),/independent/);
+  const firstReview = f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization);
+  const reviewRequest = f.coordination.getRequest(firstReview.reviewRequestId);
+  assert.equal(reviewRequest.payload.reviewedRequestId,receipt.requestId);
+  assert.equal(reviewRequest.payload.assistantTaskRevision,receipt.revision);
+  complete(reviewRequest.id,reviewer.id,'{"accepted":false,"reason":"Verify rounding"}');
+  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 716',state:'completed'}),/outstanding review/);
+  const rework = f.tasks.reworkCorrection(f.owner,rent.id,saved.revision,reviewRequest.id,authorization);
+  assert.notEqual(rework.requestId,receipt.requestId);
+  assert.equal(f.tasks.reworkCorrection(f.owner,rent.id,saved.revision,reviewRequest.id,authorization).requestId,rework.requestId);
+  complete(rework.requestId,worker.id,'Rent 716, rounding verified');
+  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 716, rounding verified',state:'completed'}),/outstanding review/);
+  const secondReview = f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization);
+  assert.notEqual(secondReview.reviewRequestId,firstReview.reviewRequestId);
+  complete(secondReview.reviewRequestId,reviewer.id,'{"accepted":true}');
+  const completed = f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 716, rounding verified',state:'completed'});
+  assert.equal(completed.resultRevision,receipt.revision);
+  assert.equal(completed.resultEvidence.requestId,rework.requestId);
+  assert.deepEqual(f.tasks.get(f.owner,desk.id),desk);
+  assert.deepEqual(f.tasks.get(f.owner,music.id),music);
+});
+
+test("STRESS716-STEER ordinary Send only applies the uniquely named correction", {timeout:30_000}, async t => {
+  const {withFixture,until} = await import('../shared/fixture.mjs');
+  let store;
+  await withFixture(t,async f=>{
+    const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    f.ok(await f.api('PUT','/api/branches/output-apps/'+root.agentId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,everyMs:600_000,
+    }));
+    f.ok(await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:5}));
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':root.agentId};
+    const ordinary = text => f.api('POST','/api/branches/engine/agents/'+root.agentId+'/messages',{text,idempotencyKey:randomUUID()});
+    f.ok(await ordinary('Keep this foreground question open'));
+    await until(()=>f.turns.some(turn=>turn.agentId===root.agentId),'foreground in progress');
+    for (const [name,key] of [['Rent calculator','rent-assignment'],['Desk plan','desk-assignment'],['Music cue','music-assignment']]) {
+      f.ok(await f.api('POST',path,{text:name,idempotencyKey:key},headers));
+    }
+    await until(()=>f.turns.length>=4,'all three jobs started');
+    const list = () => f.api('GET',path,undefined,headers).then(f.ok).then(x=>x.tasks);
+    const baseline = (await list()).map(({id,revision})=>({id,revision}));
+    const send = async text => {
+      const {communicationEventId} = f.ok(await ordinary(text));
+      const lookup = store.sqlite.prepare(`SELECT json_extract(a.payload_json,'$.assistantDisposition') disposition,
+          json_extract(a.payload_json,'$.assistantCorrectionNeedsTarget') clarification
+        FROM agent_activations a JOIN activation_sources s ON s.activation_id=a.id
+        JOIN runtime_communications r ON r.id=s.source_id
+        WHERE json_extract(r.payload_json,'$.communication.eventId')=? AND a.kind='human_message'`);
+      return until(()=>{const row=lookup.get(communicationEventId);return row?.disposition && row;},'one-Send intake disposition');
+    };
+    assert.deepEqual(await send('Use 716 for that one'),{disposition:'conversation',clarification:1});
+    assert.deepEqual((await list()).map(({id,revision})=>({id,revision})),baseline);
+    assert.equal((await send('Rent calculator should use 716')).disposition,'follow_up');
+    const updated = await list();
+    assert.equal(updated.find(task=>task.outcome==='Rent calculator').corrections.length,1);
+    for (const task of updated.filter(task=>task.outcome!=='Rent calculator')) {
+      assert.equal(task.revision,baseline.find(old=>old.id===task.id).revision);
+    }
+    const foreground = f.sessions.get(root.agentId);
+    f.ok(await f.tool(foreground,'ponderosa_message',{text:'Foreground answer'}));
+    foreground.finish();
+    await until(()=>f.turns.find(turn=>turn.agentId===root.agentId &&
+      JSON.stringify(turn.input).includes('Ask which task they mean')),'ambiguity asks before a mutation');
+
+  },{
+    storeFactory:dataDir=>(store=new AgentStore(dataDir)), providerRunPlan:()=>({hold:true}),
+    assistantIntakeOracle:async ({prompt})=>{
+      const body = JSON.parse(prompt.split('\n').at(-1));
+      const rent = body.tasks.find(task=>task.outcome==='Rent calculator');
+      return JSON.stringify({kind:'follow_up',taskId:rent.id,revision:rent.revision,sourceId:rent.sourceId});
+    },
+  });
+});

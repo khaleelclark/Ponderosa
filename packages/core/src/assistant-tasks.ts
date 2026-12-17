@@ -25,6 +25,19 @@ export type AssistantTaskLink =
   | { kind: "branch_version"; branchId: string; versionId: string }
   | { kind: "artifact"; id: string; projectId: string };
 
+export interface AssistantCorrectionReceipt {
+  sourceId: string;
+  previousRevision: number;
+  revision: number;
+  requestId?: string;
+  status: "queued_for_handoff" | "delivered_to_worker" | "worker_acknowledged" | "not_applied";
+  reason?: string;
+  resultVersion?: number;
+  reviewRequestId?: string;
+  reviewRequired?: boolean;
+  reviewState?: "pending" | "accepted" | "changes_required";
+}
+
 export interface AssistantTaskPatch {
   outcome?: string;
   acceptanceCriteria?: string[];
@@ -33,6 +46,7 @@ export interface AssistantTaskPatch {
   progress?: string;
   waitingOn?: string | null;
   result?: string;
+  resultEvidence?: {requestId: string; version: number};
   state?: AssistantTaskState;
   feedbackEventId?: string;
   links?: AssistantTaskLink[];
@@ -63,7 +77,10 @@ export interface AssistantTask extends AssistantTaskCreate, AssistantTaskOwner {
   progress?: string;
   waitingOn?: string;
   result?: string;
+  resultRevision?: number;
+  resultEvidence?: {requestId: string; version: number};
   feedbackEventIds: string[];
+  corrections?: AssistantCorrectionReceipt[];
   links: AssistantTaskLink[];
   watches: AssistantTaskWatch[];
   evidence: AssistantTaskWatchEvidence[];

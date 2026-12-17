@@ -2,7 +2,7 @@ import type { CommunicationEvent } from "@ponderosa/core";
 import { createHash, randomUUID } from "node:crypto";
 import {
   BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES,
-  type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
+  type AssistantCorrectionReceipt, type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
   type AssistantTaskState, type AssistantTaskWatch, type AssistantTaskWatchEvidence,
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CoordinationRequestState,
 } from "@ponderosa/core";
@@ -12,6 +12,7 @@ import { stableJson } from "./coordination-v3-canonical-json.js";
 import { activeAgentOwnerSql, activeChatProductSql } from "./product-scope-sql.js";
 import type { AgentStore } from "./store.js";
 import type { WorkspaceStore } from "./workspace-store.js";
+import type { RunAuthorizationV3 } from "./coordination-v3-types.js";
 import type { CoordinationV3Store } from "./coordination-v3-store.js";
 
 type TaskRow = AssistantTaskOwner & {
@@ -19,7 +20,8 @@ type TaskRow = AssistantTaskOwner & {
   authored: string; details: string; activationId: string | null; sequence: number;
   createdAt: string; updatedAt: string;
 };
-type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "feedbackEventIds" | "links">;
+type Correction = Omit<AssistantCorrectionReceipt, "status" | "resultVersion" | "reviewState">;
+type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "resultRevision" | "resultEvidence" | "feedbackEventIds" | "links"> & { corrections?: Correction[] };
 type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string; cursor: string | null; lastCheckedAt: string | null };
 type Observation = { key: string; state: string; referenceId: string; legacyRecordedSince?: string };
 type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" | "gmail_arrival" }>;
@@ -164,7 +166,10 @@ export class AssistantTaskStore {
       ORDER BY COALESCE(e.activation_id=?,0) DESC,e.recorded_at DESC,e.rowid DESC LIMIT ?`)
       .all(row.id, JSON.stringify(visible.map(watch => watch.id)),row.activationId,maxWakeEvidence) as AssistantTaskWatchEvidence[];
     const saved: Details = JSON.parse(details);
-    return { ...task, ...saved, links:saved.links.filter(link=>this.linkReadable(row,link)), watches:watches.flatMap(watch=>{
+    const { corrections, ...detailsView } = saved;
+    return { ...task, ...detailsView, ...(corrections ? {
+      corrections: corrections.map(correction => this.correctionReceipt(row.id, correction)),
+    } : {}), links:saved.links.filter(link=>this.linkReadable(row,link)), watches:watches.flatMap(watch=>{
       const projected = this.projectWatch(watch);
       const readable = visible.includes(watch);
       if (readable) return [projected];
@@ -266,6 +271,10 @@ export class AssistantTaskStore {
       const state = patch.state ?? row.state;
       if (!allowedStates.has(state)) throw Error("Invalid Assistant task state");
       const details: Details = JSON.parse(row.details);
+      if (details.corrections?.length && (patch.outcome !== undefined || patch.constraints !== undefined ||
+          patch.acceptanceCriteria !== undefined)) {
+        throw Error("Changes to corrected acceptance require a new exact operator correction");
+      }
       for (const key of ["outcome", "nextAction", "progress", "waitingOn", "result"] as const) {
         if ((key === "waitingOn" || key === "nextAction") && patch[key] === null) delete details[key];
         else if (patch[key] !== undefined) details[key] = note(patch[key], key);
@@ -291,6 +300,22 @@ export class AssistantTaskStore {
         if (links.size > 100) throw Error("Assistant task link limit reached");
         details.links = [...links.values()];
       }
+      const latestCorrection = details.corrections?.at(-1);
+      if (latestCorrection && (state === "completed" || patch.result !== undefined)) {
+        const receipt = this.correctionReceipt(row.id, latestCorrection);
+        const version = receipt.resultVersion;
+        const workerResult = version && receipt.requestId && this.workerResult(receipt.requestId,version);
+        if (!workerResult || !receipt.requestId || !version ||
+            (patch.resultEvidence ? patch.resultEvidence.requestId !== receipt.requestId || patch.resultEvidence.version !== version
+              : details.result !== workerResult.text) ||
+            (receipt.reviewRequired && receipt.reviewState !== "accepted")) {
+          throw Error("Completion needs worker and outstanding review evidence for the exact correction revision");
+        }
+        details.resultRevision = latestCorrection.revision;
+        details.resultEvidence = {requestId:receipt.requestId,version};
+      } else if (patch.result !== undefined) {
+        details.resultRevision = row.revision;
+      }
       if (state === "completed" && !details.result) throw Error("Assistant task completion requires a result");
       this.db.prepare("UPDATE assistant_tasks SET state=?,details_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(state,stableJson(details),now,row.id);
@@ -306,6 +331,201 @@ export class AssistantTaskStore {
       }
       if (!active(row.state) && active(state)) this.reconcileTask(this.row(owner,taskId)!, now, true);
       return this.project(this.row(owner,taskId)!);
+    }).immediate();
+  }
+
+
+  private workerResult(requestId: string, version: number): {text:string} | undefined {
+    return this.db.prepare(`SELECT json_extract(u.payload_json,'$.text') text FROM coordination_request_updates u
+      JOIN coordination_requests r ON r.id=u.request_id AND r.version = u.resulting_version AND r.state='completed'
+      WHERE u.request_id=? AND u.resulting_version=? AND u.actor_kind='agent' AND u.actor_id=r.recipient_agent_id
+        AND u.kind='completed' AND json_type(u.payload_json,'$.text')='text'`).get(requestId,version) as {text:string} | undefined;
+  }
+
+  private reviewState(requestId: string): AssistantCorrectionReceipt["reviewState"] {
+    const review = this.coordination.getRequest(requestId);
+    if (!review || !TERMINAL_REQUEST_STATES.has(review.state)) return "pending";
+    const result = this.workerResult(requestId,review.version);
+    try {
+      if (result && JSON.parse(result.text)?.accepted === true) return "accepted";
+    } catch { /* An unstructured review cannot approve the artifact. */ }
+    return "changes_required";
+  }
+
+  reviewCorrection(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, reviewerAgentId: string,
+    authorization: RunAuthorizationV3, now = new Date().toISOString()): AssistantCorrectionReceipt {
+    return this.db.transaction(() => {
+      const task = this.get(owner,taskId);
+      const correction = task?.corrections?.at(-1);
+      if (!task || !active(task.state) || task.revision !== expectedRevision || !correction?.requestId || !correction.resultVersion) {
+        throw Error("An exact completed worker result and current task revision are required");
+      }
+      const result = this.workerResult(correction.requestId,correction.resultVersion);
+      const worker = this.coordination.getRequest(correction.requestId);
+      const reviewer = this.store.getAgent(reviewerAgentId);
+      if (!result || !worker || !reviewer || reviewer.id === worker.recipientAgentId ||
+          reviewer.projectId !== owner.projectId || reviewer.conversationId !== owner.conversationId ||
+          reviewer.managerAgentId !== owner.agentId) throw Error("An independent Assistant-owned reviewer is required");
+      if (correction.reviewRequestId) {
+        if (this.coordination.getRequest(correction.reviewRequestId)?.recipientAgentId !== reviewerAgentId) {
+          throw Error("This revision already has an exact reviewer");
+        }
+        return correction;
+      }
+      const requestId = "assistant-correction-review:" + createHash("sha256").update(worker.id).digest("hex");
+      const source = this.correctionSource(owner,correction.sourceId);
+      if (!source) throw Error("Exact operator correction is unavailable");
+      this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
+        requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
+        requests:[{requestId,recipientAgentId:reviewerAgentId,lifetime:{kind:"indefinite"},payload:{
+          assistantTaskId:taskId,assistantTaskRevision:correction.revision,
+          reviewedRequestId:worker.id,reviewedRequestVersion:worker.version,
+          text:`Review the exact result for task ${taskId}, revision ${correction.revision}. Verify the operator correction, applicable original criteria and evidence independently. Return JSON with accepted true only for a verified result. Otherwise return accepted false and the correction needed.\n\nCriteria: ${JSON.stringify(task.acceptanceCriteria)}\nExact operator correction: ${source.text}\nWorker result: ${result.text}`,
+        }}],
+      },now);
+      const row = this.row(owner,taskId)!;
+      const details: Details = JSON.parse(row.details);
+      details.corrections!.at(-1)!.reviewRequestId = requestId;
+      details.corrections!.at(-1)!.reviewRequired = true;
+      this.db.prepare("UPDATE assistant_tasks SET details_json=? WHERE id=?").run(stableJson(details),taskId);
+      this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
+      return this.get(owner,taskId)!.corrections!.at(-1)!;
+    }).immediate();
+  }
+
+  private correctionSource(owner: AssistantTaskOwner, sourceId: string): CommunicationEvent | undefined {
+    return this.store.getCommunicationEvent(owner.projectId,sourceId) ??
+      ((this.coordination.runtimeCommunicationForEvent(sourceId,owner.agentId) ??
+        this.coordination.runtimeCommunication(sourceId))?.payload as {communication?:CommunicationEvent} | undefined)?.communication;
+  }
+
+  reworkCorrection(owner: AssistantTaskOwner, taskId: string, revision: number, reviewRequestId: string,
+    authorization: RunAuthorizationV3, now = new Date().toISOString()): AssistantCorrectionReceipt {
+    return this.db.transaction(() => {
+      const task = this.get(owner,taskId);
+      const correction = task?.corrections?.at(-1);
+      const review = this.coordination.getRequest(reviewRequestId);
+      const requestId = "assistant-correction-rework:" + createHash("sha256").update(reviewRequestId).digest("hex");
+      if (task && correction?.requestId === requestId && task.revision === revision) return correction;
+      const worker = correction?.requestId && this.coordination.getRequest(correction.requestId);
+      const source = correction && this.correctionSource(owner,correction.sourceId);
+      const result = review && this.workerResult(review.id,review.version);
+      if (!task || !active(task.state) || task.revision !== revision || !correction ||
+          correction.reviewRequestId !== reviewRequestId || correction.reviewState !== "changes_required" ||
+          !worker || !result || !source) throw Error("An exact reviewer result requiring changes is needed");
+      this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
+        requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
+        requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},payload:{
+          assistantTaskId:taskId,assistantTaskRevision:correction.revision,
+          assistantCorrectionSource:source.eventId,reviewRequestId,reviewVersion:review!.version,
+          text:`Address the independent review of task ${taskId}, revision ${correction.revision}. Return the changed result and fresh verification on this Request.\n\nOperator correction: ${source.text}\nReviewer result: ${result.text}`,
+        }}],
+      },now);
+      const details: Details = JSON.parse(this.row(owner,taskId)!.details);
+      const saved = details.corrections!.at(-1)!;
+      saved.requestId = requestId;
+      delete saved.reviewRequestId;
+      this.db.prepare("UPDATE assistant_tasks SET details_json=? WHERE id=?").run(stableJson(details),taskId);
+      this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
+      return this.get(owner,taskId)!.corrections!.at(-1)!;
+    }).immediate();
+  }
+
+  private correctionReceipt(taskId: string, correction: Correction): AssistantCorrectionReceipt {
+    if (!correction.requestId) return {...correction, status:"not_applied"};
+    const request = this.coordination.getRequest(correction.requestId);
+    if (!request) return {...correction, status:"queued_for_handoff"};
+    const binding = request.payload as {assistantTaskId?: string; assistantTaskRevision?: number} | null;
+    if (binding?.assistantTaskId !== taskId || (binding.assistantTaskRevision ?? -1) < correction.revision) {
+      return {...correction, status:"not_applied", reason:"The worker Request does not include this correction."};
+    }
+    const delivery = this.coordination.requestDelivery(request.id);
+    const acknowledgement = this.db.prepare(`SELECT resulting_version version, kind FROM coordination_request_updates
+      WHERE request_id=? AND actor_kind='agent' AND actor_id=?
+        AND kind IN ('progress','completed') ORDER BY resulting_version DESC LIMIT 1`)
+      .get(request.id, request.recipientAgentId) as {version:number;kind:string} | undefined;
+    if (["failed","blocked","cancelled","superseded","expired","recipient_unavailable","outcome_unknown"].includes(request.state) ||
+        delivery?.deliveryState === "delivery_failed" || delivery?.deliveryState === "delivery_uncertain" ||
+        delivery?.deliveryState === "delivery_cancelled") {
+      return {...correction, status:"not_applied", reason:delivery?.deliveryState === "delivery_uncertain"
+        ? "Delivery is uncertain. Reconcile it before sending another correction."
+        : "The exact worker Request could not complete this correction."};
+    }
+    if (acknowledgement) return {...correction, status:"worker_acknowledged",
+      ...(correction.reviewRequestId ? {reviewState:this.reviewState(correction.reviewRequestId)} : {}),
+      ...(request.state === "completed" && acknowledgement.kind === "completed" && acknowledgement.version === request.version
+        ? {resultVersion: request.version} : {})};
+    const delivered = this.db.prepare(`SELECT 1 FROM activation_sources s
+      JOIN prompt_injection_members member ON member.activation_id=s.activation_id
+      JOIN scheduler_prompt_injections injection ON injection.id=member.injection_id
+      WHERE s.source_kind='request' AND s.source_id=? AND injection.state='acknowledged' LIMIT 1`).get(request.id);
+    if (delivered || delivery?.deliveryState === "delivered_to_run") return {...correction, status:"delivered_to_worker"};
+    return {...correction, status:"queued_for_handoff",
+      ...(delivery?.steeringWaitReason === "provider_unsupported" ? {reason:"The active worker could not accept steering."} : {})};
+  }
+
+  /** Records a single original operator instruction and admits its exact worker handoff atomically. */
+  correct(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, source: CommunicationEvent, now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      this.requireHumanSource(owner, source.eventId);
+      const previous = this.get(owner, taskId);
+      if (!previous) throw Error("Assistant task unavailable");
+      const prior = previous.corrections?.find(item => item.sourceId === source.eventId);
+      if (prior) return previous;
+      if (this.db.prepare(`SELECT 1 FROM assistant_tasks task, json_each(task.details_json,'$.corrections') receipt
+        WHERE task.project_id=? AND task.conversation_id=? AND task.agent_id=?
+          AND json_extract(receipt.value,'$.sourceId')=? LIMIT 1`)
+        .get(owner.projectId,owner.conversationId,owner.agentId,source.eventId)) {
+        throw Error("This operator correction already belongs to another Assistant task");
+      }
+      if (previous.revision !== expectedRevision || (previous.state === "cancelled" || previous.state === "paused")) throw Error("Assistant task changed or unavailable");
+      const storedSource = this.correctionSource(owner,source.eventId);
+      if (storedSource?.text !== source.text || storedSource.sender.kind !== "user" ||
+          storedSource.intent !== "user_dm" || storedSource.audience.kind !== "user_agent" ||
+          storedSource.audience.agentId !== owner.agentId || storedSource.projectId !== owner.projectId ||
+          storedSource.conversationId !== owner.conversationId || storedSource.document || storedSource.attachments?.length) {
+        throw Error("An exact saved text correction is required");
+      }
+      const baseId = "assistant-assignment:" + taskId;
+      const original = this.coordination.getRequest(baseId);
+      const parallel = previous.communicationEventId.startsWith("assistant-assignment:") || this.composerAssignment(previous);
+      const watched = previous.watches.flatMap(({target}) => {
+        const request = target.kind === "request" && this.coordination.getRequest(target.id);
+        return request && request.requesterAgentId === owner.agentId && request.projectId === owner.projectId &&
+          request.conversationId === owner.conversationId && request.recipientAgentId !== owner.agentId ? [request] : [];
+      });
+      const candidate = original ?? (watched.length === 1 ? watched[0] : undefined);
+      const worker = candidate?.requesterAgentId === owner.agentId && candidate.projectId === owner.projectId &&
+        candidate.conversationId === owner.conversationId ? candidate : undefined;
+      const revision = previous.revision + 1;
+      const correction: Correction = {sourceId:source.eventId, previousRevision:expectedRevision, revision,
+        ...(previous.corrections?.at(-1)?.reviewRequired ? {reviewRequired:true} : {})};
+      if (worker) {
+        const requestId = "assistant-correction:" + source.eventId;
+        this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
+          requesterAgentId:owner.agentId,actorScope:"user:local-operator",idempotencyKey:requestId,
+          requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},
+            payload:{assistantTaskId:taskId,assistantTaskRevision:revision,assistantCorrectionSource:source.eventId,
+              text:`Apply this exact operator correction to Assistant task ${taskId}, revision ${revision}. Retain its result and verification on this Request. Earlier work remains available as earlier evidence.\n\nObjective: ${previous.outcome}\nCriteria: ${JSON.stringify(previous.acceptanceCriteria)}\nCorrection: ${source.text}`}}],
+        }, now);
+        correction.requestId = requestId;
+      } else if (parallel) {
+        correction.requestId = baseId;
+      } else {
+        correction.reason = watched.length > 1 ? "Several worker Requests match. Resolve the exact handoff." : "No worker Request was established.";
+      }
+      const row = this.row(owner, taskId)!;
+      const details: Details = JSON.parse(row.details);
+      if (details.feedbackEventIds.length >= 100) throw Error("Assistant task feedback limit reached");
+      if (!details.feedbackEventIds.includes(source.eventId)) details.feedbackEventIds.push(source.eventId);
+      details.corrections = [...(details.corrections ?? []), correction];
+      details.nextAction = "Review the operator feedback for this task.";
+      if (details.result && details.resultRevision === undefined) details.resultRevision = previous.revision;
+      this.db.prepare(`UPDATE assistant_tasks SET state='open',details_json=?,revision=?,updated_at=? WHERE id=?`)
+        .run(stableJson(details),revision,now,taskId);
+      if (worker) this.watch(owner,taskId,{target:{kind:"request",id:correction.requestId!},event:"terminal",commitment:"follow_through"},now);
+      if (!worker && !parallel) this.wakeForFeedback(owner,taskId,now);
+      return this.get(owner,taskId)!;
     }).immediate();
   }
 

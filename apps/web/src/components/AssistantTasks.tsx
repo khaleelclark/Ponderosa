@@ -48,8 +48,15 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
     ['Progress', task.progress],
     ['Waiting on', task.waitingOn],
     ['Next action', task.nextAction],
-    ['Result', task.result],
+    [task.resultRevision === undefined ? 'Result' : `Result · Revision ${task.resultRevision}`, task.result],
   ] as const;
+  const correction = task.corrections?.at(-1);
+  const correctionStatuses = {
+    queued_for_handoff: 'Queued for next handoff',
+    delivered_to_worker: 'Delivered to worker',
+    worker_acknowledged: 'Worker acknowledged',
+    not_applied: 'Not applied',
+  };
   const transition = task.state === 'paused' ? 'resume' : 'pause';
   const transitionLabel = task.watchDetails?.length
     ? transition === 'pause' ? 'Pause watch' : 'Resume watch'
@@ -114,6 +121,11 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           <Typography component="h4" variant="subtitle2">{label}</Typography>
           <ChatMessageBody text={value} compactMarkdown collapseLongMessage={false}/>
         </Box>)}
+        {correction && <Box>
+          <Typography component="h4" variant="subtitle2">Correction · Revision {correction.revision}</Typography>
+          <Typography variant="body2">{correctionStatuses[correction.status]}</Typography>
+          {correction.reason && <Typography variant="body2">{correction.reason}</Typography>}
+        </Box>}
         {links.length > 0 && <Box>
           <Typography component="h4" variant="subtitle2">Evidence</Typography>
           <Box component="ul" sx={{my: 0, pl: 2.5}}>
@@ -129,10 +141,12 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           <Typography variant="body2">{environment.host}</Typography>
           {environment.workingDirectory && <Typography component="div" variant="body2"><code>{environment.workingDirectory}</code></Typography>}
         </Box>}
-        {open && <Stack direction="row" spacing={1} flexWrap="wrap">
+        {(open || task.state === 'completed') && <Stack direction="row" spacing={1} flexWrap="wrap">
           {task.state !== 'paused' && <Button size="small" disabled={disabled} onClick={onCorrect} sx={{minHeight:44}}>Add correction</Button>}
+          {open && <>
           <Button size="small" disabled={disabled} onClick={() => onAction(transition)} sx={{minHeight: 44}}>{transitionLabel}</Button>
           <Button size="small" color="error" disabled={disabled} onClick={() => onAction('cancel')} sx={{minHeight: 44}}>Cancel task</Button>
+          </>}
         </Stack>}
       </Stack>}
       </Box>
@@ -171,9 +185,10 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
   };
   const [cancelId, setCancelId] = useState<string>();
   const [assignment, setAssignment] = useState('');
-  const [correctionId, setCorrectionId] = useState<string>();
+  const [correctionTarget, setCorrectionTarget] = useState<{id:string; revision:number}>();
+  const correctionId = correctionTarget?.id;
   const [acknowledgement, setAcknowledgement] = useState('');
-  const assignmentAttempt = useRef<{text: string; idempotencyKey: string; taskId?: string} | null>(null);
+  const assignmentAttempt = useRef<{text: string; idempotencyKey: string; taskId?: string; revision?: number} | null>(null);
   const savingAssignment = useRef(false);
   const inFlight = useRef(false);
   const tasks = useAssistantTasks(agentId, open);
@@ -189,7 +204,7 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
   }, [correctionId]);
   const submitAssignment = useMutation({
     retry: false,
-    mutationFn: ({taskId, ...draft}: {text: string; idempotencyKey: string; taskId?: string}) =>
+    mutationFn: ({taskId, ...draft}: {text: string; idempotencyKey: string; taskId?: string; revision?: number}) =>
       requestJson<{task: TaskSummary; otherWorkActive?: boolean}>(taskId ? endpoint + '/' + encodeURIComponent(taskId) + '/feedback' : endpoint, {
         method: 'POST', headers: {'x-ponderosa-assistant': agentId}, body: JSON.stringify(draft),
       }),
@@ -199,15 +214,16 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
       const status = task.dispatch === 'working' ? 'Assignment added. Working now.' : 'Assignment added to the queue.';
       setAcknowledgement(submitted.taskId ? 'Correction saved to this task.' :
         status + (otherWorkActive ? ' Other work is still running.' : ''));
-      setCorrectionId(undefined);
+      setCorrectionTarget(undefined);
       void client.invalidateQueries({queryKey: ['assistant-tasks', agentId]});
     },
   });
   const addAssignment = () => {
     const text = assignment.trim();
     if (savingAssignment.current || !text || new TextEncoder().encode(text).length > 4096) return;
-    const attempt = assignmentAttempt.current?.text === text && assignmentAttempt.current.taskId === correctionId
-      ? assignmentAttempt.current : {text, taskId:correctionId, idempotencyKey:createClientId('assistant-assignment-')};
+    const attempt = assignmentAttempt.current?.text === text && assignmentAttempt.current.taskId === correctionId &&
+      assignmentAttempt.current.revision === correctionTarget?.revision
+      ? assignmentAttempt.current : {text, taskId:correctionId, revision:correctionTarget?.revision, idempotencyKey:createClientId('assistant-assignment-')};
     assignmentAttempt.current = attempt;
     setAcknowledgement('');
     savingAssignment.current = true;
@@ -258,12 +274,12 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
           <Stack spacing={.75} sx={{overflowWrap: 'anywhere'}}>
             <Box component="form" ref={correctionRef} onSubmit={event => {event.preventDefault(); addAssignment();}}>
               <Stack spacing={1}>
-                {correcting && <Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Correction for {assistantTaskTitle(correcting.outcome)}</Typography>}
+                {correcting && <Typography variant="body2" sx={{overflowWrap:'anywhere'}}>Correction for {assistantTaskTitle(correcting.outcome)} · Revision {correctionTarget?.revision}</Typography>}
                 <TextField label={correctionId ? "Task correction" : "New assignment"} value={assignment} onChange={event => setAssignment(event.target.value)}
                   fullWidth multiline minRows={2} disabled={submitAssignment.isPending}/>
                 <Button type="submit" disabled={submitAssignment.isPending || !assignment.trim() ||
                   new TextEncoder().encode(assignment.trim()).length > 4096}>{correctionId ? "Save correction" : "Add assignment"}</Button>
-                {correctionId && <Button disabled={submitAssignment.isPending} onClick={() => {setCorrectionId(undefined); setAssignment('');}}>Back to new assignment</Button>}
+                {correctionId && <Button disabled={submitAssignment.isPending} onClick={() => {setCorrectionTarget(undefined); setAssignment('');}}>Back to new assignment</Button>}
                 {acknowledgement && <Typography role="status">{acknowledgement}</Typography>}
                 {submitAssignment.isError && <Alert severity="error">{errorDetail(submitAssignment.error)}</Alert>}
               </Stack>
@@ -284,7 +300,7 @@ export function AssistantTasks({agentId}: {agentId: string}): JSX.Element {
               <TaskCard key={task.id} task={task} expanded={expandedId === task.id} environment={tasks.data?.environment}
                 disabled={action.isPending || submitAssignment.isPending || tasks.isError}
                 onToggle={button => {rememberRow(button); setExpandedId(current => current === task.id ? undefined : task.id);}}
-                onCorrect={() => {setCorrectionId(task.id); setAssignment(''); setAcknowledgement(''); submitAssignment.reset();}}
+                onCorrect={() => {setCorrectionTarget({id:task.id,revision:task.revision}); setAssignment(''); setAcknowledgement(''); submitAssignment.reset();}}
                 onAction={operation => {
                   if (operation === 'cancel') setCancelId(task.id);
                   else void apply(task, operation);
