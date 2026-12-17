@@ -1,11 +1,13 @@
 import type { CommunicationEvent } from "@ponderosa/core";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES,
   type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
   type AssistantTaskState, type AssistantTaskWatch, type AssistantTaskWatchEvidence,
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CoordinationRequestState,
 } from "@ponderosa/core";
+import { REQUEST_SOURCE_LINEAGE_CTE } from "./coordination-v3-request-lineage.js";
+import type { RunAuthorizationV3 } from "./coordination-v3-types.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { activeAgentOwnerSql, activeChatProductSql } from "./product-scope-sql.js";
 import type { AgentStore } from "./store.js";
@@ -100,6 +102,15 @@ function watchInput(input: AssistantTaskWatchInput): AssistantTaskWatchInput {
     if (!id(target.versionId) || !id(target.branchId)) throw Error("Exact Branch and execution version required");
     return { target: { kind, id: target.id, branchId: target.branchId, versionId: target.versionId }, event: input.event, commitment: input.commitment };
   }
+  if (kind === "request" && target.checkpoint !== undefined) {
+    const {dueAt, policy} = target.checkpoint ?? {};
+    if (input.event !== "terminal" || typeof dueAt !== "string" || !Number.isFinite(Date.parse(dueAt)) ||
+        (policy !== "observe" && (policy !== "retry_unstarted" || input.commitment !== "follow_through"))) {
+      throw Error("A Request checkpoint requires a due time and an accepted terminal watch policy");
+    }
+    return {target:{kind,id:target.id,checkpoint:{dueAt:new Date(dueAt).toISOString(),policy}},
+      event:input.event,commitment:input.commitment};
+  }
   if (kind !== "request" && kind !== "decision") throw Error("Unknown Assistant watch target");
   return { target: { kind, id: target.id }, event: input.event, commitment: input.commitment };
 }
@@ -111,6 +122,11 @@ export class AssistantTaskStore {
   ) {}
 
   private get db() { return this.store.sqlite; }
+
+  private checkpointScope(task: TaskRow): string {
+    const {outcome,acceptanceCriteria,constraints,feedbackEventIds} = JSON.parse(task.details) as Details;
+    return createHash("sha256").update(stableJson({outcome,acceptanceCriteria,constraints,feedbackEventIds})).digest("hex");
+  }
 
   private ownerIsCurrent(owner: AssistantTaskOwner): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM agents a JOIN conversations c ON c.id=a.conversation_id
@@ -158,7 +174,9 @@ export class AssistantTaskStore {
   private projectWatch(row: WatchRow): AssistantTaskWatch {
     const input: AssistantTaskWatchInput = JSON.parse(row.input);
     if (input.target.kind === "external" && row.nextCheckAt) input.target.nextCheckAt = row.nextCheckAt;
-    return { ...input, id:row.id, createdAt:row.createdAt, ...(row.lastCheckedAt ? {lastCheckedAt:row.lastCheckedAt} : {}) };
+    return { ...input, id:row.id, createdAt:row.createdAt,
+      ...(input.target.kind === "request" && row.nextCheckAt ? {nextCheckAt:row.nextCheckAt} : {}),
+      ...(row.lastCheckedAt ? {lastCheckedAt:row.lastCheckedAt} : {}) };
   }
   get(owner: AssistantTaskOwner, taskId: string): AssistantTask | undefined {
     this.requireOwner(owner);
@@ -342,10 +360,28 @@ export class AssistantTaskStore {
       const old = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches WHERE task_id=? AND input_json=?`).get(taskId,key) as WatchRow|undefined;
       let row = old;
       if (!row) {
+        const checkpoint = input.target.kind === "request" ? input.target.checkpoint : undefined;
+        if (checkpoint && this.db.prepare(`SELECT 1 FROM assistant_task_watches
+          WHERE target_kind='request' AND target_id=? AND json_type(input_json,'$.target.checkpoint')='object'
+          AND (task_id=? OR json_extract(input_json,'$.target.checkpoint.policy')='retry_unstarted')`)
+          .get(input.target.id,taskId)) throw Error("An exact Request checkpoint has already been accepted");
+        if (checkpoint?.policy === "retry_unstarted") {
+          const request = this.coordination.getRequest(input.target.id);
+          const worker = request && this.store.getAgent(request.recipientAgentId);
+          const deadline = this.db.prepare("SELECT deadline_at deadline FROM coordination_requests WHERE id=?")
+            .get(input.target.id) as {deadline:string|null}|undefined;
+          if (!deadline?.deadline || deadline.deadline > checkpoint.dueAt || !request || request.requesterAgentId !== owner.agentId || request.projectId !== owner.projectId ||
+              request.conversationId !== owner.conversationId || worker?.managerAgentId !== owner.agentId ||
+              (request.payload as {completionMode?:string} | null)?.completionMode !== "record" ||
+              (request.state !== "open" && request.state !== "in_progress")) {
+            throw Error("Replacement policy requires this Assistant's exact managed Request with a native deadline by the checkpoint");
+          }
+        }
         const count = this.db.prepare("SELECT COUNT(*) count FROM assistant_task_watches WHERE task_id=?").get(taskId) as {count:number};
         if (count.count >= 100) throw Error("Assistant task watch limit reached");
-        row = {id:randomUUID(),taskId,input:key,createdAt:now,nextCheckAt:input.target.kind==="external"?input.target.nextCheckAt:null,
-          cursor:subscription?.startCursor ?? null,lastCheckedAt:null};
+        // A native checkpoint uses the cursor to bind its accepted task scope across restart.
+        row = {id:randomUUID(),taskId,input:key,createdAt:now,nextCheckAt:input.target.kind==="external"?input.target.nextCheckAt:checkpoint?.dueAt ?? null,
+          cursor:subscription?.startCursor ?? (checkpoint ? this.checkpointScope(task) : null),lastCheckedAt:null};
         // The indexed external family includes scheduled and arrival sources.
         this.db.prepare(`INSERT INTO assistant_task_watches
           (id,task_id,target_kind,target_id,input_json,next_check_at,created_at,source_cursor) VALUES (?,?,?,?,?,?,?,?)`)
@@ -354,6 +390,105 @@ export class AssistantTaskStore {
       this.record(row,observation,now);
       this.queue(task, now);
       return this.projectWatch(row);
+    }).immediate();
+  }
+
+  /** Existing scheduler polling finds elapsed one-shot deadlines independently of the carrier. */
+  reconcileNativeCheckpoints(now = new Date().toISOString()): number {
+    const due = this.db.prepare(`SELECT ${watchColumns} FROM assistant_task_watches
+      WHERE target_kind='request' AND next_check_at<=?
+        AND task_id IN (SELECT id FROM assistant_tasks WHERE state IN ('open','waiting'))
+      ORDER BY next_check_at,id`).all(now) as WatchRow[];
+    let queued = 0;
+    for (const watch of due) {
+      queued += this.db.transaction(() => {
+        const task = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks WHERE id=?`).get(watch.taskId) as TaskRow | undefined;
+        if (!task || !active(task.state) || !this.ownerIsCurrent(task) || this.access.canFollowTask?.(task) === false) return 0;
+        const input = JSON.parse(watch.input) as AssistantTaskWatchInput;
+        const target = input.target;
+        if (target.kind !== "request" || !target.checkpoint || this.observe(task,input) === undefined) return 0;
+        const request = this.coordination.getRequest(target.id);
+        if (!request) return 0;
+        // Completed/cancelled work is already settled. An uncertain or expired attempt still needs inspection.
+        if (!["completed","cancelled","superseded"].includes(request.state)) {
+          this.record(watch,[{key:`checkpoint:${target.checkpoint.dueAt}`,state:"native_check_due",referenceId:target.id}],now);
+        }
+        this.db.prepare("UPDATE assistant_task_watches SET next_check_at=NULL WHERE id=?").run(watch.id);
+        return this.queue(task,now) ? 1 : 0;
+      }).immediate();
+    }
+    return queued;
+  }
+
+  inspectNativeCheckpoint(owner: AssistantTaskOwner, taskId: string, evidenceId: string, authorization: RunAuthorizationV3,
+    steeringInjectionId: string | null, canReplace: boolean, now = new Date().toISOString()) {
+    return this.db.transaction(() => {
+      this.requireOwner(owner);
+      this.coordination.requireCurrentPromptInjection(authorization,steeringInjectionId);
+      const task = this.row(owner,taskId);
+      const watch = this.db.prepare(`SELECT w.id,w.input_json input,w.source_cursor cursor FROM assistant_task_watch_evidence e
+        JOIN assistant_task_watches w ON w.id=e.watch_id
+        JOIN scheduler_run_activations a ON a.activation_id=e.activation_id
+        WHERE e.id=? AND w.task_id=? AND e.state='native_check_due' AND a.run_id=?`)
+        .get(evidenceId,taskId,authorization.runId) as {id:string;input:string;cursor:string|null}|undefined;
+      const input = watch && JSON.parse(watch.input) as AssistantTaskWatchInput | undefined;
+      const target = input?.target;
+      if (!task || !watch || !active(task.state) || authorization.agentId !== owner.agentId || this.access.canFollowTask?.(owner) === false ||
+          !input || target?.kind !== "request" || !target.checkpoint || target.checkpoint.dueAt > now ||
+          this.observe(owner,input) === undefined) throw Error("Exact active Run checkpoint evidence is required");
+      this.db.prepare("UPDATE assistant_task_watches SET last_checked_at=COALESCE(last_checked_at,?) WHERE id=?").run(now,watch.id);
+      const request = this.coordination.getRequest(target.id)!;
+      const delivery = this.coordination.requestDelivery(request.id)!;
+      const run = this.db.prepare(`${REQUEST_SOURCE_LINEAGE_CTE}
+        SELECT r.id,r.status FROM request_source_lineage l JOIN scheduler_run_activations a ON a.activation_id=l.activation_id
+        JOIN scheduler_runs r ON r.id=a.run_id WHERE l.request_id=? AND r.agent_id=?
+        ORDER BY CASE WHEN r.status IN ('leased','running') THEN 0 ELSE 1 END,r.created_at DESC,r.id DESC LIMIT 1`)
+        .get(request.id,request.recipientAgentId) as {id:string;status:string}|undefined;
+      const dependencies = Boolean(this.db.prepare(`SELECT 1 FROM coordination_joins WHERE state='open'
+        AND project_id=? AND owner_agent_id=?
+        AND EXISTS(SELECT 1 FROM json_each(continuation_request_ids_json) WHERE value=?)`)
+        .get(request.projectId,request.recipientAgentId,request.id));
+      const snapshot = {requestId:request.id,version:request.version,state:request.state,deliveryState:delivery.deliveryState,
+        ...(run ? {run} : {}),dependencies,dueAt:target.checkpoint.dueAt};
+      if (request.recoverySuccessorRequestId) return {...snapshot,disposition:"replacement_exists",winnerRequestId:request.recoverySuccessorRequestId};
+      if (request.state === "completed") return {...snapshot,disposition:"completed",winnerRequestId:request.id};
+      if (!canReplace || target.checkpoint.policy !== "retry_unstarted" || watch.cursor !== this.checkpointScope(task) ||
+          request.state !== "expired" || request.version !== 1 || run || dependencies ||
+          this.coordination.settingsTransitionRequestHold({projectId:request.projectId,requestId:request.id})) {
+        return {...snapshot,disposition:"reconcile"};
+      }
+      const worker = this.store.getAgent(request.recipientAgentId);
+      const original = this.db.prepare(`SELECT deadline_at deadline,reply_authority_json replyAuthority,communication_event_id source
+        FROM coordination_requests WHERE id=? AND NOT EXISTS (SELECT 1 FROM coordination_join_members WHERE request_id=?)`)
+        .get(request.id,request.id) as {deadline:string|null;replyAuthority:string|null;source:string|null}|undefined;
+      const held = this.db.prepare(`SELECT 1 FROM agent_run_pauses WHERE agent_id=? AND state IN ('paused','resume_requested')
+        UNION ALL SELECT 1 FROM assistant_worker_retirements WHERE agent_id=?
+        UNION ALL SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running') LIMIT 1`)
+        .get(request.recipientAgentId,request.recipientAgentId,request.recipientAgentId);
+      const pristine = this.db.prepare(`${REQUEST_SOURCE_LINEAGE_CTE}
+        SELECT COUNT(*) total, SUM(CASE WHEN a.kind='coordination_request' AND a.state='cancelled'
+          AND a.last_delivery_error='request expired before delivery' AND a.delivery_failures=0 AND a.consumed_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections injection, json_each(injection.activation_ids_json) member
+            WHERE member.value=a.id)
+          THEN 1 ELSE 0 END) untouched FROM request_source_lineage l JOIN agent_activations a ON a.id=l.activation_id
+        WHERE l.request_id=? AND a.agent_id=?`).get(request.id,request.recipientAgentId) as {total:number;untouched:number};
+      if (request.requesterAgentId !== owner.agentId || request.projectId !== owner.projectId ||
+          request.conversationId !== owner.conversationId || worker?.managerAgentId !== owner.agentId ||
+          worker.conversationId !== owner.conversationId || !original?.deadline || original.deadline > target.checkpoint.dueAt ||
+          held || pristine.total !== 1 || pristine.untouched !== 1 || !this.access.canReadDelegation?.(owner,{...owner,agentId:worker.id})) {
+        return {...snapshot,disposition:"reconcile"};
+      }
+      const winnerRequestId = `assistant-checkpoint:${evidenceId}`;
+      this.coordination.coordinate({
+        projectId:owner.projectId,conversationId:owner.conversationId,requesterAgentId:owner.agentId,
+        actorScope:`agent:${owner.agentId}`,idempotencyKey:winnerRequestId,runAuthorization:authorization,
+        requests:[{requestId:winnerRequestId,recoveryOfRequestId:request.id,recipientAgentId:worker.id,
+          lifetime:{kind:"indefinite"},payload:request.payload,
+          ...(original.source ? {communicationEventId:original.source} : {}),
+          ...(original.replyAuthority ? {replyAuthority:JSON.parse(original.replyAuthority)} : {})}],
+      },now);
+      this.watch(owner,taskId,{target:{kind:"request",id:winnerRequestId},event:"terminal",commitment:"follow_through"},now);
+      return {...snapshot,disposition:"replacement_queued",winnerRequestId};
     }).immediate();
   }
 
@@ -537,6 +672,8 @@ export class AssistantTaskStore {
           .get(target.id,owner.agentId,target.id,row.conversationId,row.projectId,row.agentId);
         if (!action || !this.access.canReadDelegation?.(owner,row)) return;
       }
+      if (target.checkpoint && this.access.canReadDelegation?.(owner,row) === false) return;
+      if (target.checkpoint?.policy === "retry_unstarted" && row.state === "expired") return [];
       const matches = input.event === "terminal" ? TERMINAL_REQUEST_STATES.has(row.state) :
         row.state === "awaiting_answer" || row.state === "blocked" || row.state === "outcome_unknown";
       return matches ? [{

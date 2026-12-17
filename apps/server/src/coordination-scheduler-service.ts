@@ -217,6 +217,7 @@ export async function resolveCoordinationResultArtifacts(input: {
 
 interface CoordinationSchedulerContext {
   checkAdmission?: () => Promise<boolean>;
+  reconcileAssistantDeadlines?(): void;
   contextRecoveryMaintenance: {reconcile():Promise<void>;recovering(agentId:string):boolean};
   contextRecoveryRunning?(agentId:string):boolean;
   resourceAdmission?: import("./resource-admission.js").ResourceAdmission;
@@ -755,7 +756,10 @@ export function createCoordinationScheduler(
         conversationIds: [payload.conversationId],
       });
     },
-    maintainRunAdmission: () => coordinationV3.maintainRunAdmission(),
+    maintainRunAdmission: () => {
+      coordinationV3.maintainRunAdmission();
+      context.reconcileAssistantDeadlines?.();
+    },
     blockedAgentIds: async () => {
       const notices = {app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,
         createOperationalNotification:context.createOperationalNotification,resolveOperationalNotification:context.resolveOperationalNotification};

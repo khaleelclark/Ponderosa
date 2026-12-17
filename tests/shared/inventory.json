@@ -1414,6 +1414,14 @@
       "origin": "Host-scoped Branch admission, global resume and durable queue preservation"
     },
     {
+      "path": "tests/branches/assistant-native-checkpoint.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; disposable state; no provider account",
+      "origin": "Assistant native deadlines, replacement fencing, restart and result deduplication"
+    },
+    {
       "path": "tests/branches/assistant-task-storage.test.mjs",
       "feature": "branches",
       "lane": "server",

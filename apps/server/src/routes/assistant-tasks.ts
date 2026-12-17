@@ -1,4 +1,4 @@
-import { assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
+import { assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -166,9 +166,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       ?.trim().split(/\r?\n/u, 1)[0]?.slice(0, 96);
     return {id, revision, state, dispatch, workerAgentId, ownerLabel, projectStatus, outcome, acceptanceCriteria, progress,
       waitingOn: waitingOn ?? (wait ? waitLabels[wait] : undefined), nextAction, result,
-      scheduledWatches: task.watches.flatMap(watch => (state === 'open' || state === 'waiting') && watch.target.kind === 'external'
-        ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
-        : []),
+      scheduledWatches: task.watches.flatMap(watch => {
+        if (state !== 'open' && state !== 'waiting') return [];
+        if (watch.target.kind === 'external') return [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}];
+        return watch.target.kind === 'request' && watch.nextCheckAt
+          ? [{id:watch.id,nextCheckAt:watch.nextCheckAt,timezone:undefined}] : [];
+      }),
       watchDetails: task.watches.map(watch => {
         const label = watch.needsConnection ? 'Needs connection' : task.state === 'paused' ? 'Paused'
           : watch.target.kind === 'gmail_arrival' ? 'On arrival · Gmail'
@@ -330,7 +333,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
       if (steeringInjectionId !== undefined && typeof steeringInjectionId !== 'string') throw failure('Invalid steering reference.', 400);
@@ -420,6 +423,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             } catch { return false; }
           }}, action);
       }
+      if (operation === 'checkpoint') {
+        if (typeof body.evidenceId !== 'string') throw failure('Exact native checkpoint evidence is required.',400);
+        const receipt = tasks.inspectNativeCheckpoint(current,taskId,body.evidenceId,runAuthorization,steeringInjectionId ?? null,
+          capability.availableToolNames.includes('ponderosa_coordinate'));
+        if (receipt.disposition === 'replacement_queued') context.notify();
+        return receipt;
+      }
       if (operation === 'checked') {
         if (typeof body.evidenceId !== 'string') throw failure('An exact scheduled check is required.',400);
         return tasks.recordSuccessfulCheck(current,taskId,body.evidenceId,capability.v3SchedulerRunId);
@@ -437,13 +447,23 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         const notification = store.sqlite.transaction(() => {
           const existing = coordination.runtimeCommunication(eventId);
           if (existing) return {communicationEventId:eventId,replayed:true};
+          const checkpoint = evidence.state === 'native_check_due' && watch.target.kind === 'request'
+            ? coordination.getRequest(watch.target.id) : undefined;
+          if (evidence.state === 'native_check_due') {
+            if (!watch.lastCheckedAt) throw failure('Inspect the exact native checkpoint before reporting it.',409);
+            if (!checkpoint || ['completed','cancelled','superseded'].includes(checkpoint.state) || checkpoint.recoverySuccessorRequestId) {
+              throw failure('Use the current accepted Request result instead of its due checkpoint.',409);
+            }
+          }
           // A terminal Request has the same source version in the watch and the digest.
           const source = watch.target.kind === 'request' && watch.event === 'terminal'
             ? store.sqlite.prepare(`SELECT transition_key key FROM assistant_task_watch_evidence
                 WHERE id=? AND watch_id=? AND reference_id=?`)
               .get(evidence.id,watch.id,watch.target.id) as {key:string}|undefined
             : undefined;
-          const sourceKey = source?.key.startsWith('request:') ? source.key : undefined;
+          const sourceKey = checkpoint && TERMINAL_REQUEST_STATES.has(checkpoint.state)
+            ? requestResultKey(checkpoint.id,checkpoint.version)
+            : source?.key.startsWith('request:') ? source.key : undefined;
           const delivered = sourceKey && reportedAssistantResult(store, current.agentId, sourceKey);
           if (delivered) return {communicationEventId:delivered,replayed:true};
           const historical = sourceKey && previouslyProjectedRequestResult(store, current.agentId, sourceKey);

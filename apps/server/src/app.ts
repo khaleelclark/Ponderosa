@@ -1092,9 +1092,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
   const nextDiagnosticRecheck = new Map<string, number>();
+  let reconcileNativeAssistantDeadlines = (_force = false) => 0;
   let beginAssistantIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
     beginAssistantIntake: signal => beginAssistantIntake?.(signal),
+    reconcileAssistantDeadlines: () => { reconcileNativeAssistantDeadlines(); },
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
@@ -1875,14 +1877,30 @@ app.server.on("upgrade", linkPreviewUpgrade);
     },
   });
   let dispatchAssistantAssignment: (() => boolean) | undefined;
+  let nextNativeAssistantReconciliation = 0;
+  reconcileNativeAssistantDeadlines = (force = false) => {
+    const now = Date.now();
+    if (closed || (!force && now < nextNativeAssistantReconciliation)) return 0;
+    nextNativeAssistantReconciliation = now + 1000;
+    try { return assistantTasks?.reconcileNativeCheckpoints(new Date(now).toISOString()) ?? 0; }
+    catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Native Assistant checkpoint reconciliation failed"));
+      return 0;
+    }
+  };
   dispatchSettledAssistantEvidence = agentId => {
     if (closed) return;
     try {
       const speaker = outputApps.status().app;
-      if (!speaker || (agentId && agentId !== speaker.agentId)) return;
+      if (!speaker) return;
+      const due = reconcileNativeAssistantDeadlines();
+      if (agentId && agentId !== speaker.agentId) {
+        if (due) coordinationV3Scheduler.notify();
+        return;
+      }
       if (assistantTasks?.dispatchPendingEvidence({
         agentId: speaker.agentId, projectId: speaker.projectId, conversationId: speaker.chatId,
-      })) coordinationV3Scheduler.notify();
+      }) || due) coordinationV3Scheduler.notify();
     } catch (error) {
       app.log.warn(freshFailureDiagnostic(error,"Deferred Assistant evidence could not be dispatched"));
     }
@@ -1902,7 +1920,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
       : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
     try {
       if (!event && includeDue) dispatchAssistantAssignment?.();
-      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event && !includeDue})) coordinationV3Scheduler.notify();
+      const due = !event && reconcileNativeAssistantDeadlines(includeDue);
+      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event && !includeDue}) || due) coordinationV3Scheduler.notify();
       if (!event && !includeDue && gmailArrival) {
         const speaker = outputApps.status().app;
         gmailArrival.tick(speaker && {agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId});

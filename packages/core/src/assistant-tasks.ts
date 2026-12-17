@@ -6,7 +6,7 @@ export interface AssistantTaskOwner {
 export type AssistantTaskState = "open" | "waiting" | "paused" | "cancelled" | "completed";
 export type AssistantTaskWatchTarget =
   | { kind: "gmail_arrival"; id: string; mailboxId: string; query: string }
-  | { kind: "request"; id: string }
+  | { kind: "request"; id: string; checkpoint?: { dueAt: string; policy: "observe" | "retry_unstarted" } }
   | { kind: "decision"; id: string }
   | { kind: "execution"; id: string; branchId: string; versionId: string }
   | { kind: "external"; id: string; nextCheckAt: string } & (
@@ -46,6 +46,7 @@ export interface AssistantTaskWatch extends AssistantTaskWatchInput {
   id: string;
   createdAt: string;
   lastCheckedAt?: string;
+  nextCheckAt?: string;
   needsConnection?: boolean;
 }
 export interface AssistantTaskWatchEvidence {
