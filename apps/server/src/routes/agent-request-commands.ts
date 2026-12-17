@@ -1,4 +1,4 @@
-import { recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
+import { assistantEditorialRequest, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import {
   PONDEROSA_UPDATE_REQUEST_TOOL,
@@ -314,7 +314,7 @@ export function registerAgentRequestCommandRoutes(
       }
       const speaker = context.assistantSpeaker();
       const nativeOwner = speaker && currentRequest.requesterAgentId === speaker && currentRequest.recipientAgentId === capability.agentId;
-      const result = durableResult ?? (nativeOwner ? store.sqlite.transaction(() => {
+      const result = durableResult ?? (nativeOwner && !assistantEditorialRequest(store, speaker, requestId) ? store.sqlite.transaction(() => {
         const updated = coordinationV3.updateRequest(updateInput);
         const source = requestResultVersion(store, requestId, updated.version);
         if (!source?.text?.trim() || !source.chatId || store.getAgent(speaker)?.conversationId !== source.chatId) return updated;

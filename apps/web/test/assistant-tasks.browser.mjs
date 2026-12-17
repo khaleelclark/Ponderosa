@@ -4,7 +4,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 
-const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
+const {chromium, webkit} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
 
 test('Assistant displays canonical task details and submits explicit follow-through controls', {timeout: 60_000}, async t => {
   const {fixture} = await import('../../../tests/shared/fixture.mjs');
@@ -16,7 +16,9 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   });
   const app = server.ok(await server.api('POST', '/api/branches/assistant', {initialize: true})).app;
   const origin = await server.listen();
-  browser = await chromium.launch({executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+  browser = process.env.PONDEROSA_MOUNTED_BROWSER === 'webkit'
+    ? await webkit.launch()
+    : await chromium.launch({executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
 
   const page = await browser.newPage({viewport: {width: 1365, height: 800}, serviceWorkers: 'block'});
   page.setDefaultTimeout(5000);
@@ -24,6 +26,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   page.on('pageerror', error => errors.push(error.message));
   const task = {
     id: 'task/id', revision: 1, state: 'waiting', outcome: 'Verify the sample render',
+    ownerLabel: 'Josh', projectStatus: 'Independent review running',
     acceptanceCriteria: ['Pacing meets the brief'], progress: 'First render finished',
     waitingOn: 'Review of the sample', nextAction: 'Inspect the exact execution', result: 'Sample rendered',
     evidenceLinks: [
@@ -73,6 +76,8 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   const card = dialog.locator('article:has([data-task-disclosure="task/id"])');
   const disclosure = card.getByRole('button', {name: /Verify the sample render/});
   await disclosure.waitFor();
+  await card.getByText("Independent review running", {exact:true}).waitFor();
+  assert.equal(await card.getByText("Owner", {exact:true}).isVisible(),false);
   assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
   assert.equal(await dialog.getByText('Acceptance criteria', {exact:true}).count(),0);
   const compactRows = await dialog.locator('[data-task-disclosure]').evaluateAll(rows =>
@@ -88,7 +93,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   await disclosure.click();
   assert.equal(await completed.getAttribute('aria-expanded'),'false');
   await card.getByText(environment.workingDirectory,{exact:true}).waitFor();
-  for (const value of ['Waiting', ...task.acceptanceCriteria, task.progress, task.waitingOn, task.nextAction, task.result]) {
+  for (const value of ['Owner', task.ownerLabel, 'Waiting', ...task.acceptanceCriteria, task.progress, task.waitingOn, task.nextAction, task.result]) {
     await card.getByText(value, {exact: true}).waitFor();
   }
   const evidence = card.getByRole('link', {name: 'Sample execution'});

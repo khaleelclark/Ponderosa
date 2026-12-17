@@ -69,13 +69,17 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
           '&.Mui-focusVisible': {outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2}}}>
         <Box component="span" sx={{minWidth: 0, flex: 1}}>
           <Typography component="span" variant="body2" fontWeight={650} noWrap sx={{display: 'block'}}>{title}</Typography>
-          {description && <Typography component="span" variant="caption" color="text.secondary" noWrap sx={{display: 'block'}}>{description.trim()}</Typography>}
+          {(task.projectStatus || description) && <Typography component="span" variant="caption" color="text.secondary" noWrap sx={{display: 'block'}}>{task.projectStatus || description?.trim()}</Typography>}
         </Box>
         <Chip size="small" component="span" label={task.dispatch === 'queued' ? 'Queued' : task.dispatch === 'working' ? 'Working' : stateLabels[task.state]} />
         <ExpandMoreIcon fontSize="small" sx={{flexShrink: 0, transform: expanded ? 'rotate(180deg)' : undefined}} />
       </ButtonBase>
       <Box id={`${outcomeId}-details`} hidden={!expanded}>
       {expanded && <Stack spacing={1.5} sx={{p: 1.5, borderTop: 1, borderColor: 'divider'}}>
+        {task.ownerLabel && <Box>
+          <Typography component="h4" variant="subtitle2">Owner</Typography>
+          <Typography variant="body2">{task.ownerLabel}</Typography>
+        </Box>}
         <Box>
           <Typography component="h4" variant="subtitle2">Outcome</Typography>
           <Typography variant="body2" sx={{whiteSpace: 'pre-wrap'}}>{task.outcome}</Typography>

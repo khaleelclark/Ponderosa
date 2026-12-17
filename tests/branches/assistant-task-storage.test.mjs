@@ -520,14 +520,15 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         });
       const updates = await until(async () => {
         const detail = await f.detail(rootId, '/api/branches/engine');
-        const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('request-update-'));
-        return saved.some(message=>message.text.startsWith('Flight evidence collected.')) &&
-          saved.some(message=>message.text.startsWith('Controlled worker result')) && saved;
+        const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
+        assert(!detail.messages.some(message=>message.communicationEventId?.startsWith('request-update-')));
+        return saved.some(message=>message.text.includes('Flight evidence collected.')) &&
+          saved.some(message=>message.text.includes('Controlled worker result')) && saved;
       }, 'both exact terminal results returned to the Assistant conversation');
-      assert.equal(updates.filter(message=>message.text.startsWith('Flight evidence collected.')).length,1);
-      assert.equal(updates.filter(message=>message.text.startsWith('Controlled worker result')).length,1);
+      assert.equal(updates.filter(message=>message.text.includes('Flight evidence collected.')).length,1);
+      assert.equal(updates.filter(message=>message.text.includes('Controlled worker result')).length,1);
       const dispositions=store.sqlite.prepare(`SELECT source_key,communication_id FROM assistant_report_sources
-        WHERE speaker_agent_id=? AND communication_id LIKE 'request-update-%'`).all(rootId);
+        WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-watch-update:%'`).all(rootId);
       assert.equal(dispositions.length,2);
       assert(dispositions.every(item=>/^request:assistant-assignment:.*:\d+$/.test(item.source_key)));
       const firstId = await held;

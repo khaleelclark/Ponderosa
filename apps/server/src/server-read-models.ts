@@ -1,4 +1,4 @@
-import { reportedAssistantResult, requestResultKey } from "./assistant-result-delivery.js";
+import { assistantEditorialRequest, reportedAssistantResult, requestResultKey } from "./assistant-result-delivery.js";
 import { isAppApproval } from "./app-approval.js";
 import {projectReplyToolEvent} from "@ponderosa/engines";
 import {creationMessageKeys} from "./creation-message-identity.js";
@@ -669,10 +669,12 @@ export function createServerReadModels(context: ReadModelContext) {
         if (!id?.startsWith("request-update-")) return true;
         const link = requestUpdateCommunicationIdentity(store.getCommunicationEvent(detail.agent.projectId, id));
         if (!link) return true;
-        const update = store.sqlite.prepare("SELECT resulting_version version FROM coordination_request_updates WHERE id=? AND request_id=?")
-          .get(link.updateId, link.requestId) as {version: number} | undefined;
+        const update = store.sqlite.prepare("SELECT resulting_version version, kind FROM coordination_request_updates WHERE id=? AND request_id=?")
+          .get(link.updateId, link.requestId) as {version: number; kind: string} | undefined;
         const winner = update && reportedAssistantResult(store, agentId, requestResultKey(link.requestId, update.version));
-        return !winner || winner === id;
+        if (winner) return winner === id;
+        return !update || !["completed", "failed", "blocked"].includes(update.kind) ||
+          !assistantEditorialRequest(store, agentId, link.requestId);
       }), detail.agent.conversationId ?? ""),
       decisionEvents: decisionPage.events.map(event => withDecisionRecipient(store, event)),
       history: { limit, hasMore, ...(hasMore ? { cursor: Buffer.from(JSON.stringify(nextCursor)).toString("base64url") } : {}) },

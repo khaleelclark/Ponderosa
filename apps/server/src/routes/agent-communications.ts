@@ -1,7 +1,7 @@
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
-import { previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
+import { assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -112,7 +112,7 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
     return "intent must be broadcast, direct_to_user, or collaboration";
   }
   if (candidate.terminalResults !== undefined &&
-      (candidate.intent !== "direct_to_user" || candidate.delivery !== undefined ||
+      ((candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
         !Array.isArray(candidate.terminalResults) || candidate.terminalResults.length < 1 || candidate.terminalResults.length > 20 ||
         candidate.terminalResults.some(ref => !ref || typeof ref !== "object" || Array.isArray(ref) ||
           Object.keys(ref).length !== 2 || typeof ref.requestId !== "string" || !ref.requestId.trim() ||
@@ -508,10 +508,13 @@ export function registerAgentCommunicationRoutes(
        ...(documentTitle?{documentTitle}:{}),...(taskDelivery?{taskDelivery}:{})},suppliedSteeringFence); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
     const replyRequest = requiredReplyRequest(coordinationV3, capability.runId, selectedReplyAuthority, taskDelivery);
-    const terminalResults = request.body.intent === "direct_to_user"
+    const terminalResults = "terminalResults" in request.body
       ? request.body.terminalResults?.map(ref => ({requestId: ref.requestId, version: ref.version}))
         .sort((a,b) => requestResultKey(a.requestId,a.version).localeCompare(requestResultKey(b.requestId,b.version)))
       : undefined;
+    if (terminalResults && intent !== "direct_to_user") {
+      return reply.code(400).send({ error: "Terminal milestone coverage requires an authorized private reply" });
+    }
     const candidateRequiredReplyFingerprint = createHash("sha256").update(JSON.stringify({
       intent, text, recipientAgentIds: inferredRecipientAgentIds,
       artifactIds: artifactIds ?? [],
@@ -743,7 +746,7 @@ export function registerAgentCommunicationRoutes(
         const already = reportedAssistantResult(store, speaker, key) ?? previouslyProjectedRequestResult(store, speaker, key);
         if (already && already !== communicationEventId) throw Error(`Terminal result already reported: ${key}`);
 
-        let body: string;
+        let evidenceLink = assistantWorkLink({...owner, id:result.chatId}, result.agentId, `request:${requestId}`);
         if (result.artifactId) {
           const artifact = coordinationV3.runtimeArtifact(result.artifactId);
           const product = owner.branchId ? "branches" : "dev";
@@ -752,16 +755,9 @@ export function registerAgentCommunicationRoutes(
             throw Error("Exact terminal Request result file unavailable");
           }
           const prefix = product === "branches" ? "/api/branches/engine" : "/api";
-          const href = `${prefix}/projects/${encodeURIComponent(result.projectId)}/artifacts/${encodeURIComponent(result.artifactId)}/download`;
-          body = `[Download result ${index + 1}](${href})`;
-        } else {
-          // Keep worker-authored Markdown literal. Its contents cannot hide other results or load resources.
-          const longest = Math.max(2, ...(result.text.match(/~{3,}/g) ?? []).map(run => run.length));
-          const fence = "~".repeat(longest + 1);
-          body = `${fence}text\n${result.text}\n${fence}`;
+          evidenceLink = `${prefix}/projects/${encodeURIComponent(result.projectId)}/artifacts/${encodeURIComponent(result.artifactId)}/download`;
         }
-        const status = result.kind === "completed" ? "Completed" : result.kind === "blocked" ? "Blocked" : "Failed";
-        return {key, already, markdown: `**Result ${index + 1} · ${status}**\n\n${body}`};
+        return {key, already, markdown: `[Verified result ${index + 1}](${evidenceLink})`};
       });
     };
     let verifiedResults: ReturnType<typeof verifyTerminalResults> = [];
@@ -771,10 +767,10 @@ export function registerAgentCommunicationRoutes(
       return reply.code(409).send({ error: error instanceof Error ? error.message : "Terminal results unavailable" });
     }
     const messageContent = verifiedResults.length
-      ? `### Verified Request results\n\n${verifiedResults.map(result => result.markdown).join("\n\n")}\n\n---\n\n${text}`
+      ? `${verifiedResults.map(result => result.markdown).join(" · ")}\n\n${text}`
       : intent === "broadcast" ? scopedText : text;
     if (verifiedResults.length && Buffer.byteLength(messageContent, "utf8") > LONG_TEXT_MAX_UTF8_BYTES) {
-      return reply.code(413).send({ error: "Summary with verified terminal results exceeds the 8 MiB limit" });
+      return reply.code(413).send({ error: "Milestone with verified result links exceeds the 8 MiB limit" });
     }
     if (verifiedResults.length && documentContent && documentContent !== messageContent && shouldBackTextWithArtifact(messageContent)) {
       return reply.code(400).send({ error: "Send the separate document independently so the verified results remain visible" });

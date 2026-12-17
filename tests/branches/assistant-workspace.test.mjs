@@ -198,7 +198,7 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
  },{storeFactory:dir=>(store=new AgentStore(dir))});
 });
 
-test('direct summary shows exact outcomes, survives interrupted publication and deduplicates the mixed digest',options,t=>{
+test('direct milestone links exact outcomes, survives interrupted publication and deduplicates the mixed digest',options,t=>{
  let store, interrupt=false, interrupted=false;
  const webDist=process.env.PONDEROSA_TEST_ASSISTANT_SUMMARY_WEB_DIST;
  return withFixture(t,async f=>{
@@ -229,9 +229,7 @@ test('direct summary shows exact outcomes, survives interrupted publication and 
   await restrict(f,`/api/conversations/${restrictedChat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
   const ledger=()=>store.sqlite.prepare('SELECT source_key key, communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? ORDER BY source_key').all(app.agentId);
   const summary=await run(f,store,app,async session=>{
-   // The authored prose does not contain the verified results. An open code
-   // fence must not hide the server's outcomes or make worker Markdown active.
-   const message={intent:'direct_to_user',text:'Generic status text\n\n```',terminalResults:[first,second],idempotencyKey:'exact-summary'};
+   const message={intent:'direct_to_user',text:'Summary evidence · Compared both outputs and verified the sample.',terminalResults:[first,second],idempotencyKey:'exact-summary'};
    const invalid=await f.tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:first.version+1}]});
    assert.equal(invalid.status,409);
    assert.equal((await f.tool(session,'ponderosa_message',{...message,terminalResults:[first,restricted]})).status,409);
@@ -271,9 +269,10 @@ test('direct summary shows exact outcomes, survives interrupted publication and 
   const messages=(await f.detail(app.agentId,'/api/branches/engine')).messages;
   const direct=messages.filter(item=>item.communicationEventId===summary);
   assert.equal(direct.length,1);
-  assert(direct[0].text.includes(exactInline));
-  assert(direct[0].text.indexOf('Verified Request results') < direct[0].text.indexOf('Generic status text'));
-  const href=direct[0].text.match(/\[Download result [12]\]\(([^)]+)\)/)?.[1];
+  assert(!direct[0].text.includes(exactInline));
+  assert.match(direct[0].text,/Summary evidence · Compared both outputs and verified the sample/);
+  assert.match(direct[0].text,/focus=request%3A/);
+  const href=direct[0].text.match(/\[Verified result [12]\]\(([^)]*\/download)\)/)?.[1];
   assert(href);
   assert.equal(f.ok(await f.api('GET',href)),exactDownload);
   const digestNotice=messages.filter(item=>item.communicationEventId===digest.communicationId);
@@ -292,18 +291,18 @@ test('direct summary shows exact outcomes, survives interrupted publication and 
     const page=await context.newPage();
     await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
     const frames=page.locator('[data-assistant-layout] .chat-message-frame');
-    const report=frames.filter({hasText:'Verified Request results'});
-    await report.getByRole('heading',{name:'Verified Request results'}).waitFor();
+    const report=frames.filter({hasText:'Compared both outputs and verified the sample'});
+    await report.waitFor();
     assert.equal(await report.count(),1);
-    assert((await report.locator('pre').allTextContents()).includes(exactInline));
+    assert.equal(await report.locator('pre').count(),0);
     assert.equal(await report.getByRole('img',{name:'Inactive image'}).count(),0);
-    const link=report.getByRole('link',{name:/Download result/});
+    const link=report.getByRole('link',{name:/Verified result/}).and(report.locator('a[href$="/download"]'));
     assert.equal(await link.getAttribute('href'),href);
     const [download]=await Promise.all([page.waitForEvent('download'),link.click()]);
     assert.equal(await download.failure(),null);
     assert.equal(await frames.filter({hasText:'Fresh source terminal result'}).count(),1);
     assert.equal(await frames.filter({hasText:'Private outcome must stay in its Chat'}).count(),0);
-    console.log('Mounted Assistant rendered one exact inline result and downloaded the other from its verified link.');
+    console.log('Mounted Assistant showed one curated milestone and downloaded the exact long result through its verified link.');
    } finally {
     await browser.close();
    }
@@ -319,13 +318,14 @@ test('direct summary shows exact outcomes, survives interrupted publication and 
   const backed=(await f.detail(app.agentId,'/api/branches/engine')).messages.find(row=>row.communicationEventId===backedId);
   assert.equal(backed.document.presentation,'inline');
   const contents=f.ok(await f.api('GET',backed.document.downloadUrl));
-  assert.match(contents,/Verified Request results[\s\S]*Outcome preserved in the inline document/);
+  assert.match(contents,/Verified result 1[\s\S]*Detailed summary/);
+  assert.doesNotMatch(contents,/Outcome preserved in the inline document/);
   assert.equal(ledger().filter(row=>row.id===backedId).length,1);
  },{webDist,storeFactory:dir=>{
   store=new AgentStore(dir);
   const append=store.appendCommunicationEvent.bind(store);
   store.appendCommunicationEvent=event=>{
-   if(interrupt && event.text.startsWith('### Verified Request results')){
+   if(interrupt && event.text.includes('Compared both outputs and verified the sample')){
     interrupted=true;
     throw Error('fixture interrupted summary publication');
    }
@@ -418,3 +418,65 @@ test('Assistant Name uses canonical validation, exact independent conflict check
  assert.equal((await assistant(f)).title,'Pine Partner');await f.reopen();
  const reopened=await assistant(f);assert.equal(reopened.title,'Pine Partner');assert.equal(reopened.agentId,app.agentId);assert.equal(reopened.chatId,app.chatId);
 }));
+
+test('normal Assistant reply covers the exact result before a native replay and restart', options, async t => {
+  let store, rootId, completeWorker, terminal, nativeReplay;
+  const waitForEditorial = new Promise(resolve => { completeWorker = resolve; });
+  const workerText = 'Worker-only trace: verified the Friday fare and fare rules.';
+  const editorialText = 'Flights · Verified the Friday fare and checked the fare rules.';
+  await withFixture(t, async f => {
+    const app = await assistant(f);
+    rootId = app.agentId;
+    f.plans.set(rootId, [{hold:true, output:false}]);
+    f.ok(await f.api('POST', `/api/branches/engine/agents/${rootId}/messages`,
+      {text:'Please report the checked itinerary here.',idempotencyKey:'flights-milestone-root'}));
+    const josh = await until(() => f.sessions.get(rootId) && f.turns.some(turn=>turn.agentId===rootId) &&
+      f.sessions.get(rootId), 'foreground Assistant held');
+    try {
+      f.ok(await f.api('POST','/api/branches/assistant/tasks',
+        {text:'Verify the Friday itinerary',idempotencyKey:'flights-milestone-task'},
+        {'x-ponderosa-assistant':rootId}));
+      const reference = await until(() => terminal, 'terminal result saved before native publication');
+      const reply = f.ok(await f.tool(josh,'ponderosa_message',{text:editorialText,terminalResults:[reference]}));
+      const key = `request:${reference.requestId}:${reference.version}`;
+      const coverage = () => store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?').get(rootId,key);
+      assert.deepEqual(coverage(), {id:reply.eventId});
+      completeWorker();
+      await until(() => nativeReplay, 'identical native result replay reached its adapter');
+      assert(nativeReplay.success,nativeReplay.text);
+      assert.equal(JSON.parse(nativeReplay.text).replayed,true);
+      const verify = async () => {
+        const entries = (await f.detail(rootId,'/api/branches/engine')).messages;
+        assert.equal(entries.filter(row=>row.text.includes(editorialText)).length,1);
+        assert(!entries.some(row=>row.text.includes(workerText)));
+        assert.deepEqual(coverage(), {id:reply.eventId});
+      };
+      await verify();
+      josh.finish();
+      await f.settled(rootId,[], '/api/branches/engine');
+      await f.reopen();
+      await verify();
+    } finally {
+      completeWorker();
+    }
+  }, {
+    storeFactory:directory => store = new AgentStore(directory),
+    providerRunPlan:({agentId,input}) => agentId !== rootId && input.prompt.includes('Verify the Friday itinerary')
+      ? {output:false,run:async session => {
+        const coordination = new CoordinationV3Store(store.sqlite);
+        await until(() => coordination.activeAgentRun(agentId)?.promptInjectionState === 'injected',
+          'worker provider input acknowledged');
+        const run = store.sqlite.prepare(`SELECT r.id,r.fencing_token fence,p.execution_id executionId
+          FROM scheduler_runs r JOIN provider_inputs p ON p.scheduler_run_id=r.id
+          WHERE r.agent_id=? AND r.status='running'`).get(agentId);
+        const [requestId] = coordination.requestIdsAttachedToRun(run.id,agentId);
+        const updateId = randomUUID();
+        const {version} = coordination.updateRequest({requestId,updateId,kind:'completed',actor:{kind:'agent',id:agentId},
+          runAuthorization:{runId:run.id,agentId,fencingToken:run.fence},
+          payload:{text:workerText,executionId:run.executionId,canonicalHandoff:true}});
+        terminal = {requestId,version};
+        await waitForEditorial;
+        nativeReplay = await session.tool('ponderosa_update_request',{requestId,updateId,text:workerText});
+      }} : undefined,
+  });
+});

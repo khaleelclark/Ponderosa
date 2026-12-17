@@ -1,4 +1,4 @@
-import { previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
+import { assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -110,11 +110,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const agent = store.getAgent(agentId);
     const chat = agent && store.getConversation(agent.conversationId);
     if (!agent || !chat) return;
-    const destination = `/projects/${encode(chat.projectId)}/agents/${encode(agentId)}?` +
-      new URLSearchParams({view: 'technical', focus});
-    if (!chat.branchId) return destination;
-    return '/branches?' + new URLSearchParams({branch: chat.branchId, tab: 'chats', chat: chat.id, workspace: destination,
-      ...(chat.executionId ? {execution: chat.executionId} : {})});
+    return assistantWorkLink(chat, agentId, focus);
   }
 
   function watchLink(target: AssistantTaskWatchTarget, agentId: string) {
@@ -165,7 +161,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const runtime = state === 'open' && !assignment ? tasks.composerAssignment(task) : undefined;
     const wait = runtime ? context.assignmentWait(runtime.engine, task.agentId) : undefined;
     const waitLabels = {capacity: 'A worker slot', provider: 'The selected provider', access: 'Assistant assignment access'};
-    return {id, revision, state, dispatch, workerAgentId, outcome, acceptanceCriteria, progress,
+    const ownerLabel = store.getAgent(task.agentId)?.title;
+    const projectStatus = (state === 'waiting' ? waitingOn : state === 'open' ? progress : undefined)
+      ?.trim().split(/\r?\n/u, 1)[0]?.slice(0, 96);
+    return {id, revision, state, dispatch, workerAgentId, ownerLabel, projectStatus, outcome, acceptanceCriteria, progress,
       waitingOn: waitingOn ?? (wait ? waitLabels[wait] : undefined), nextAction, result,
       scheduledWatches: task.watches.flatMap(watch => (state === 'open' || state === 'waiting') && watch.target.kind === 'external'
         ? [{id:watch.id,nextCheckAt:watch.target.nextCheckAt,timezone:watch.target.recurrence?.timezone}]
@@ -453,9 +452,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             return {communicationEventId:historical,replayed:true};
           }
           const link = watchLink(watch.target, current.agentId);
-          const text = link ? `${notificationText}
+          const title = sourceKey ? assistantProjectTitle(task.outcome).replace(/[\\`*_[\]{}<>!#|]/gu, "\\$&") : undefined;
+          const update = title ? `**${title}**\n\n${notificationText}` : notificationText;
+          const text = link ? `${update}
 
-[${link.label}](${link.href})` : notificationText;
+[${link.label}](${link.href})` : update;
           const communication: CommunicationEvent = {
             eventId, schemaVersion: 2, projectId: current.projectId, conversationId: current.conversationId,
             sender: {kind: 'agent', agentId: current.agentId, executionId: capability.runId},

@@ -911,7 +911,7 @@ interface AgentMessageRequestBase {
 }
 
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
-  | { intent?: undefined; recipientAgentIds?: never }
+  | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | { intent: "broadcast"; recipientAgentIds?: never }
   | { intent: "direct_to_user"; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | {

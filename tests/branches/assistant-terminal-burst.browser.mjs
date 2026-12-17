@@ -84,7 +84,7 @@ const f=await fixture({webDist:fileURLToPath(new URL("../../apps/web/dist",impor
       const first=await call(args);
       // Discard the first receipt and replay the exact handoff.
       assert.deepEqual(await call(args),{...first,replayed:true});
-      assert(first.communicationEventId.startsWith(result.text.endsWith('-01')?'assistant-watch-update:':'request-update-'));
+      assert(first.communicationEventId.startsWith('assistant-watch-update:'));
       rootReceipts++;
     }
   }};
@@ -116,9 +116,9 @@ try{
     assert(own.every(task=>task.state==='completed'));
     const messages=(await f.detail(rootId,'/api/branches/engine')).messages;
     for (const marker of items) {
-      const result=messages.filter(m=>m.role==='assistant'&&m.text.startsWith('Verified '+marker));
+      const result=messages.filter(m=>m.role==='assistant'&&m.text.includes('Verified '+marker));
       assert.equal(result.length,1,marker);
-      assert(result[0].communicationEventId.startsWith(marker.endsWith('-01')?'assistant-watch-update:':'request-update-'));
+      assert(result[0].communicationEventId.startsWith('assistant-watch-update:'));
     }
   };
   await verify();
