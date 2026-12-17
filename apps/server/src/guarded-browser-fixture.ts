@@ -14,6 +14,22 @@ export function guardedFixtureOrigin(value: string | undefined): string | undefi
     Number(value.split(":").at(-1)) <= 65535 ? value : undefined;
 }
 
+export function guardedFixtureScope() {
+  const [projectId, chatId, agentId, extraScope] = process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE?.split(":") ?? [];
+  if (!projectId || !chatId || !agentId || extraScope !== undefined ||
+      ![projectId, chatId, agentId].every(part => id.test(part))) return;
+  return { projectId, chatId, agentId };
+}
+
+export function isGuardedFixtureOpen(scope: BrowserScope, url: string | undefined): boolean {
+  const allowed = guardedFixtureScope();
+  const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+  return Boolean(allowed && origin && hex.test(process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256 ?? "") &&
+    process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native" && scope.projectId === allowed.projectId &&
+    scope.owner?.kind === "chat" && scope.owner.conversationId === allowed.chatId &&
+    url?.startsWith(origin + "/postings/") && id.test(url.slice((origin + "/postings/").length)));
+}
+
 export interface GuardedFixtureTarget {
   postingUrl: string;
   destination: string;
@@ -32,11 +48,28 @@ export interface GuardedFixtureDispatch extends GuardedFixtureTarget {
   packetSha256: string;
   fields: Record<string, string>;
   artifact: { sha256: string; base64: string };
+  prepareOnly?: true;
 }
 
 export type GuardedFixtureResult =
-  | { status: "blocked" | "uncertain" }
+  | { status: "blocked" | "uncertain" | "prepared" }
   | { status: "observed"; evidenceId: string; fixtureReceiptId: string; attemptId: string; packetSha256: string; postingId: string };
+
+function readFixtureObservation(filename: string, attemptId: string, packetSha256: string, postingId: string): GuardedFixtureResult | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) ||
+        stat.nlink !== 1 || stat.size > 1024) return undefined;
+    const data = JSON.parse(readFileSync(fd, "utf8"));
+    if (data?.status !== "observed" || typeof data.evidenceId !== "string" || !uuid.test(data.evidenceId) ||
+        typeof data.fixtureReceiptId !== "string" || !uuid.test(data.fixtureReceiptId) ||
+        data.attemptId !== attemptId || data.packetSha256 !== packetSha256 || data.postingId !== postingId) return undefined;
+    return { status: "observed", evidenceId: data.evidenceId, fixtureReceiptId: data.fixtureReceiptId, attemptId, packetSha256, postingId };
+  } catch { return undefined; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
 
 export function readGuardedFixtureAttempt(dataDir: string, attemptId: string, directoryName = "guarded-browser-attempts"): string | undefined {
   if (!hex.test(attemptId)) return undefined;
@@ -87,11 +120,13 @@ export function registerGuardedFixtureRoute(
   app: FastifyInstance,
   dataDir: string,
   manager: BrowserSessionManager,
-  resolveScope: (agentId: string, runId: string, conversationId: string) => BrowserScope | undefined,
+  resolveScope: (agentId: string, runId: string, conversationId: string, discovery: boolean) => BrowserScope | undefined,
 ): void {
   const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
   const tokenHash = process.env.PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256;
-  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash)) return;
+  const allowed = guardedFixtureScope();
+  if (process.platform !== "linux" || !origin || !tokenHash || !hex.test(tokenHash) || !allowed) return;
+  const { projectId, chatId, agentId } = allowed;
   const expectedToken = Buffer.from(tokenHash, "hex");
   const attempts = path.join(dataDir, "guarded-browser-attempts");
   const consume = guardedAttemptConsumer(dataDir);
@@ -107,23 +142,50 @@ export function registerGuardedFixtureRoute(
     },
   }, async (request, reply) => {
     const body = request.body as Record<string, unknown> | null;
-    if (!body || !["bind", "submit"].includes(String(body.kind)) ||
-        ![body.agentId, body.runId, body.conversationId, body.postingId].every(value => typeof value === "string" && id.test(value)) ||
-        typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
-        !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
+    if (!body || !["capabilities", "bind", "prepare", "submit", "read_attempt", "close"].includes(body.kind as string) ||
+        ![body.agentId, body.runId, body.conversationId].every(value => typeof value === "string" && id.test(value))) {
       return reply.code(400).send({ status: "blocked" });
     }
-    const owner = { sessionId: body.sessionId, controlEpoch: body.controlEpoch as number };
-    const postingId = body.postingId as string;
-    const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
-      ...(process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native" ? { transport: "native" } : {}) };
+    let claimStarted = false;
     try {
-      const scope = resolveScope(body.agentId as string, body.runId as string, body.conversationId as string);
-      if (!scope || scope.conversationId !== body.conversationId ||
-          scope.actorAgentId !== body.agentId || scope.actorRunId !== body.runId) {
+      if (body.agentId !== agentId || body.conversationId !== chatId) {
         return reply.code(409).send({ status: "blocked" });
       }
+      const scope = resolveScope(agentId, body.runId as string, chatId, body.kind === "capabilities");
+      if (!scope || scope.projectId !== projectId || scope.conversationId !== chatId ||
+          scope.actorAgentId !== agentId || scope.actorRunId !== body.runId) {
+        return reply.code(409).send({ status: "blocked" });
+      }
+      const native = process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native";
+      if (body.kind === "capabilities") return {
+        preparation: native ? "guarded-loopback-preparation-v1" : "unsupported",
+        scope: "disposable-loopback-static-multipart",
+        liveEmployerForms: false,
+        attemptEvidence: "guarded-fixture-attempt-v1",
+      };
+      if (typeof body.postingId !== "string" || !id.test(body.postingId) ||
+          typeof body.sessionId !== "string" || !uuid.test(body.sessionId) ||
+          !Number.isSafeInteger(body.controlEpoch) || Number(body.controlEpoch) < 1) {
+        return reply.code(400).send({ status: "blocked" });
+      }
+      const owner = { sessionId: body.sessionId, controlEpoch: body.controlEpoch as number };
+      const { postingId } = body;
+      const target: GuardedFixtureTarget = { postingId, postingUrl: `${origin}/postings/${postingId}`, destination: `${origin}/postings/${postingId}/submit`,
+        ...(native ? { transport: "native" } : {}) };
       if (body.kind === "bind") return await manager.bindGuardedFixture(scope, owner, target) ?? reply.code(409).send({ status: "blocked" });
+      if (body.kind === "close") {
+        const session = manager.get(scope.agentId);
+        if (!session || session.id !== owner.sessionId || session.controlEpoch !== owner.controlEpoch ||
+            session.controlOwner !== "agent" || session.location !== "hosted" || session.profileMode !== "disposable" ||
+            session.privateSignIn || !session.pages.some(page => page.id === session.activePageId &&
+              (page.url === target.postingUrl || page.url === "about:blank"))) {
+          return reply.code(409).send({ status: "blocked" });
+        }
+        await manager.close(scope);
+        return { status: "closed" };
+      }
+      const prepareOnly = body.kind === "prepare";
+      if (prepareOnly && target.transport !== "native") return reply.code(409).send({ status: "blocked" });
       const binding = body.binding as Partial<GuardedFixtureBinding> | undefined;
       const fields = body.fields;
       if (!binding || typeof binding.id !== "string" || !uuid.test(binding.id) ||
@@ -150,19 +212,33 @@ export function registerGuardedFixtureRoute(
       }
       const { attemptId, packetSha256 } = body;
       const prior = readGuardedFixtureAttempt(dataDir, attemptId);
+      if (body.kind === "read_attempt") {
+        if (prior === undefined) return { status: "unfenced" };
+        if (hex.test(prior) && prior !== packetSha256) return reply.code(409).send({ status: "blocked" });
+        const observation = prior === packetSha256
+          ? readFixtureObservation(path.join(attempts, `${attemptId}.observed.json`), attemptId, packetSha256, postingId)
+          : undefined;
+        return { status: "fenced", ...(observation && { observation }) };
+      }
       if (prior !== undefined) return { status: !hex.test(prior) || prior === packetSha256 ? "uncertain" : "blocked" };
-      let claimedHere = false;
       const result = await manager.submitGuardedFixture(scope, owner, {
         ...target, binding: { id: binding.id, pageId: binding.pageId }, attemptId,
         packetSha256, fields: normalizedFields, artifactId: body.artifactId, artifactSha256: body.artifactSha256,
-      }, () => { claimedHere = consume(attemptId, packetSha256); return claimedHere; });
-      if (result.status === "blocked" && !claimedHere && readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256) return { status: "uncertain" };
+        ...(prepareOnly && { prepareOnly: true as const }),
+      }, () => {
+        claimStarted = true;
+        return consume(attemptId, packetSha256);
+      });
+      if (result.status === "blocked" && (claimStarted || readGuardedFixtureAttempt(dataDir, attemptId) === packetSha256)) {
+        return { status: "uncertain" };
+      }
       if (result.status === "observed") {
         try { writeJsonAtomic(path.join(attempts, `${attemptId}.observed.json`), result); }
         catch { return { status: "uncertain" }; }
       }
       return result;
     } catch {
+      if (claimStarted) return { status: "uncertain" };
       return reply.code(409).send({ status: "blocked" });
     }
   });

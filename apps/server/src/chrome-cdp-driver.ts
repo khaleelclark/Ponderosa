@@ -1,3 +1,5 @@
+import { RuntimeFormBrowser } from "./runtime-form-browser.js";
+import { runtimeFormAvailable, runtimeFormSocketFilter, type RuntimeFormBrowserInput, type RuntimeFormBinding, type RuntimeFormMapping } from "./runtime-form-contract.js";
 import {BrowserNetworkBuffer, noNetworkEvidence, type BrowserNetworkQuery, type BrowserNetworkResult} from "@ponderosa/core";
 import { armHostedResponse } from "./guarded-hosted-response.js";
 import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
@@ -7,7 +9,7 @@ import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
 import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingData} from "@ponderosa/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { request as fixtureHttpRequest } from "node:http";
+import { sendGuardedFixtureOnce } from "./guarded-fixture-transport.js";
 import { existsSync, promises as fs } from "@ponderosa/native-host/fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -44,6 +46,7 @@ export function browserRuntimeCapabilities(env: NodeJS.ProcessEnv = process.env)
 export interface BrowserDriverLaunchOptions {
   /** Host-only process launcher assigned by the local supervisor. */
   containment?: BrowserLaunchCgroup;
+  runtimeForm?: RuntimeFormBrowserInput;
   /** Binds a retained checkpoint before dispatch to its exact supervisor launch. */
   retainedLaunchGeneration?: string;
   /** Exact custody negotiated with the independent broker. */
@@ -137,9 +140,14 @@ export interface BrowserTerminationHandle {
 }
 
 export interface BrowserDriver extends BrowserTerminationHandle {
+  runtimeFormState?(): Promise<ReturnType<RuntimeFormBrowser["state"]>>;
+  runtimeFormAttach?(selector: string): ReturnType<RuntimeFormBrowser["attach"]>;
+  runtimeFormBind?(mapping: RuntimeFormMapping): ReturnType<RuntimeFormBrowser["bind"]>;
+  runtimeFormVerify?(binding: RuntimeFormBinding): ReturnType<RuntimeFormBrowser["verify"]>;
   bindGuardedHostedSubmit?(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined>;
   submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
   bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
+  fixturePreparationSealed?(): boolean;
   submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
   networkQuery?(query: BrowserNetworkQuery): Promise<BrowserNetworkResult>;
   stopNetworkObservation?(): Promise<void>;
@@ -437,6 +445,14 @@ interface BrowserPreviewStream {
 export class ChromeCdpDriver implements BrowserDriver {
   private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
   private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
+  private fixtureSealed = false;
+  private runtimeForm?: RuntimeFormBrowser;
+  private stagedFixture?: {
+    bindingId: string;
+    packetSha256: string;
+    authorize(check: (() => void) | undefined): void;
+    result: Promise<GuardedFixtureResult>;
+  };
   private networkObservation?: {
     pageId: string; sessionId: string; buffer: BrowserNetworkBuffer;
     unsubscribe: () => void; timer: ReturnType<typeof setTimeout>; listening: boolean;
@@ -773,7 +789,10 @@ export class ChromeCdpDriver implements BrowserDriver {
     throwIfLaunchAborted(launch.signal);
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
     throwIfLaunchAborted(launch.signal);
-    const hostedHeaded = launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
+    if (launch.runtimeForm && (!runtimeFormAvailable() || launch.retainProfile || launch.nativeManual)) {
+      throw new Error("A guarded runtime form requires an isolated, disposable Linux browser.");
+    }
+    const hostedHeaded = !launch.runtimeForm && launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
     const displayExecutable = hostedHeaded ? findVirtualDisplayExecutable() : undefined;
     // Hosts without the packaged display service keep the existing isolated
     // headless browser available and advertise hostedHeaded=false. Hosted
@@ -850,7 +869,15 @@ export class ChromeCdpDriver implements BrowserDriver {
           child = contained.child;
           nativeProcessAuthority = contained.authority;
         } else {
-          child = spawnOwned(executable, browserArgs, {
+          let launcher = executable;
+          let args = browserArgs;
+          if (launch.runtimeForm) {
+            const filter = path.join(profileDir, "runtime-form.seccomp");
+            await fs.writeFile(filter, runtimeFormSocketFilter(), { mode: 0o400, flag: "wx" });
+            launcher = "/usr/bin/setpriv";
+            args = ["--no-new-privs", "--seccomp-filter", filter, "--", executable, ...browserArgs];
+          }
+          child = spawnOwned(launcher, args, {
             stdio: ["ignore", "ignore", "pipe", "pipe", "pipe", ...(profile ? [profile.fd] : [])],
             env: browserEnv,
             detached: true,
@@ -905,6 +932,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       });
       try {
         await Promise.race([driver.initialize(), aborted]);
+        if (launch.runtimeForm) await Promise.race([driver.installRuntimeForm(launch.runtimeForm), aborted]);
       } finally {
         removeAbortListener?.();
       }
@@ -1494,6 +1522,31 @@ export class ChromeCdpDriver implements BrowserDriver {
     } finally { observer?.close(); }
   }
 
+  private async installRuntimeForm(input: RuntimeFormBrowserInput) {
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string }; childFrames?: unknown[] };
+    };
+    if (this.pagesById.size !== 1 || frameTree.frame.url !== "about:blank" || frameTree.childFrames?.length) {
+      throw new Error("Guarded preparation must start before any document is loaded.");
+    }
+    const guard = new RuntimeFormBrowser(this.connection, page.cdpSessionId, frameTree.frame.id, page.pageId, input);
+    this.runtimeForm = guard;
+    await guard.start();
+  }
+
+  private guardedRuntimeForm(): RuntimeFormBrowser {
+    if (!this.runtimeForm || this.closing || this.pagesById.size !== 1 || this.currentPage().pageId !== this.runtimeForm.pageId) {
+      throw new Error("The guarded form tab changed.");
+    }
+    return this.runtimeForm;
+  }
+
+  async runtimeFormState() { return this.guardedRuntimeForm().state(); }
+  async runtimeFormAttach(selector: string) { return this.guardedRuntimeForm().attach(selector); }
+  async runtimeFormBind(mapping: RuntimeFormMapping) { return this.guardedRuntimeForm().bind(mapping); }
+  async runtimeFormVerify(binding: RuntimeFormBinding) { return this.guardedRuntimeForm().verify(binding); }
+
   private guardedTarget(target: GuardedFixtureTarget): boolean {
     const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
     return Boolean(origin && /^[a-zA-Z0-9_-]{1,120}$/u.test(target.postingId) &&
@@ -1501,8 +1554,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       target.postingUrl === `${origin}/postings/${target.postingId}` && target.destination === `${target.postingUrl}/submit`);
   }
 
+  fixturePreparationSealed(): boolean { return this.fixtureSealed; }
+
   async bindGuardedFixture(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined> {
-    if (!this.guardedTarget(target)) return undefined;
+    if (this.fixtureSealed || !this.guardedTarget(target)) return undefined;
     await this.eventQueue;
     const page = this.currentPage();
     const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
@@ -1540,16 +1595,40 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   async submitGuardedFixture(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult> {
-    if (!this.guardedTarget(input)) return { status: "blocked" };
+    if (!this.guardedTarget(input) || (input.prepareOnly && input.transport !== "native")) return { status: "blocked" };
     await this.eventQueue;
     const binding = this.fixtureBinding;
     if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
         binding.page !== this.currentPage() || binding.target.postingUrl !== input.postingUrl) return { status: "blocked" };
-    this.fixtureBinding = undefined;
     const verify = () => {
       check?.();
-      if (this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
+      if (this.closing || this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
     };
+    const staged = this.stagedFixture;
+    if (staged) {
+      if (input.prepareOnly || staged.bindingId !== binding.id || staged.packetSha256 !== input.packetSha256) {
+        return { status: "blocked" };
+      }
+      verify();
+      staged.authorize(verify);
+      return staged.result;
+    }
+    if (input.prepareOnly) {
+      this.fixtureSealed = true;
+      let signalReady!: (result: GuardedFixtureResult) => void;
+      let authorize!: (check: (() => void) | undefined) => void;
+      const ready = new Promise<GuardedFixtureResult>(resolve => { signalReady = resolve; });
+      const authorization = new Promise<(() => void) | undefined>(resolve => { authorize = resolve; });
+      const result = submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+        binding.frameId, binding.contextId, input, verify, { authorization, ready: () => signalReady({ status: "prepared" }) })
+        .finally(() => {
+          this.stagedFixture = undefined;
+          if (this.fixtureBinding === binding) this.fixtureBinding = undefined;
+        });
+      this.stagedFixture = { bindingId: binding.id, packetSha256: input.packetSha256, authorize, result };
+      return Promise.race([ready, result]);
+    }
+    this.fixtureBinding = undefined;
     if (input.transport === "native") return submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
       binding.frameId, binding.contextId, input, verify);
     check?.();
@@ -1586,36 +1665,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     // one fresh host HTTP connection after document and form verification.
     const body = JSON.stringify({ attemptId: input.attemptId, packetSha256: input.packetSha256,
       postingId: input.postingId, fields: input.fields, artifact: input.artifact });
-    return new Promise(resolve => {
-      const request = fixtureHttpRequest(input.destination, {
-        method: "POST", agent: false, signal: AbortSignal.timeout(8000),
-        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
-      }, response => {
-        const headers = response.headers;
-        const receipt = headers["x-ponderosa-fixture-receipt"];
-        response.once("error", () => resolve({ status: "uncertain" }));
-        response.once("aborted", () => resolve({ status: "uncertain" }));
-        let bytes = 0;
-        response.on("data", (chunk: Buffer) => {
-          if ((bytes += chunk.length) > 4096) response.destroy();
-        });
-        response.once("end", () => {
-          if (!response.complete || response.statusCode !== 201 ||
-              headers["x-ponderosa-fixture-observation"] !== "application-created-v1" ||
-              headers["x-ponderosa-fixture-posting"] !== input.postingId ||
-              headers["x-ponderosa-fixture-attempt"] !== input.attemptId ||
-              headers["x-ponderosa-fixture-packet"] !== input.packetSha256 ||
-              typeof receipt !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(receipt)) {
-            resolve({ status: "uncertain" });
-          } else {
-            resolve({ status: "observed", evidenceId: randomUUID(), fixtureReceiptId: receipt,
-              attemptId: input.attemptId, packetSha256: input.packetSha256, postingId: input.postingId });
-          }
-        });
-      });
-      request.once("error", () => resolve({ status: "uncertain" }));
-      request.end(body);
-    });
+    return sendGuardedFixtureOnce(input, Buffer.from(body), "application/json");
   }
 
   async pages(): Promise<BrowserPagesInfo> {
@@ -2374,6 +2424,12 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.stopNetworkObservation();
     await this.recordingDiscard();
     this.closing = true; this.lifecycleGeneration += 1; this.clearPendingChooser("session_closed");
+    await this.runtimeForm?.close().catch(() => undefined);
+    const staged = this.stagedFixture;
+    if (staged) {
+      staged.authorize(undefined);
+      await staged.result.catch(() => undefined);
+    }
     await Promise.all([...this.previewStreams.keys()].map(pageId => this.stopPreview(pageId)));
     this.playwright?.close();
     let closeTimer: NodeJS.Timeout | undefined;

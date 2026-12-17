@@ -1,18 +1,26 @@
 import type { AgentStore, WorkspaceStore } from "@ponderosa/agents";
 import type { AppApproval, AppApprovalRevision, DecisionDto } from "@ponderosa/core";
+import { guardedFixtureScope } from "./guarded-browser-fixture.js";
 import { activeChatResourceOwner } from "./branch-resource-owner.js";
 import { jobRadarService, readJobRadarResponse } from "./job-radar-service.js";
 
 export const unavailableAppApproval = { app: "Job Radar", state: "unavailable" } as const;
 
+function approvalAuthority(branchId: string | undefined, projectId: string, chatId: string, agentId: string): "fixture" | "live" | undefined {
+  if (!branchId) return;
+  if (branchId === process.env.PONDEROSA_JOB_RADAR_BRANCH_ID) return "live";
+  const scope = guardedFixtureScope();
+  if (branchId === process.env.PONDEROSA_GUARDED_FIXTURE_APPROVAL_BRANCH_ID && scope &&
+      scope.projectId === projectId && scope.chatId === chatId && scope.agentId === agentId) return "fixture";
+}
+
 export function isAppApproval(store: AgentStore, decision: DecisionDto): boolean {
   if (decision.appApproval) return true;
   if (decision.mode !== "approval" || !decision.blocking || decision.approvalScope || decision.runtimeAction) return false;
-  const branchId = process.env.PONDEROSA_JOB_RADAR_BRANCH_ID;
-  if (!branchId) return false;
   const chatId = decision.conversationId ?? store.getAgent(decision.agentId)?.conversationId;
   const chat = chatId && store.getConversation(chatId, { includeDeleting: true });
-  return Boolean(chat && chat.branchId === branchId && !chat.executionId && chat.projectId === decision.projectId);
+  return Boolean(chat && !chat.executionId && chat.projectId === decision.projectId &&
+    approvalAuthority(chat.branchId, chat.projectId, chat.id, decision.agentId));
 }
 
 export function appApprovalOwner(store: AgentStore, decision: DecisionDto) {
@@ -22,7 +30,7 @@ export function appApprovalOwner(store: AgentStore, decision: DecisionDto) {
   const owner = activeChatResourceOwner(store, "agent", decision.agentId);
   if (!agent || !chatId || agent.conversationId !== chatId || agent.projectId !== decision.projectId ||
       !owner?.branchId || owner.projectId !== decision.projectId || owner.executionId ||
-      owner.branchId !== process.env.PONDEROSA_JOB_RADAR_BRANCH_ID) return;
+      !approvalAuthority(owner.branchId, owner.projectId, chatId, agent.id)) return;
   return { branchId: owner.branchId, projectId: owner.projectId, chatId, agentId: agent.id, decisionId: decision.id };
 }
 
@@ -53,8 +61,11 @@ export function isAppApprovalRevision(value: unknown): value is AppApprovalRevis
 
 type Owner = NonNullable<ReturnType<typeof appApprovalOwner>>;
 
-async function requestApproval(owner: Owner, optionId: string, expected?: AppApprovalRevision): Promise<AppApproval> {
-  const authority = jobRadarService("/internal/branches/approval");
+async function requestApproval(owner: Owner, optionId: string, expected?: AppApprovalRevision,
+  validate?: (value: Record<string, unknown>) => boolean,
+): Promise<AppApproval> {
+  const channel = approvalAuthority(owner.branchId, owner.projectId, owner.chatId, owner.agentId);
+  const authority = channel && jobRadarService("/internal/branches/approval", channel === "fixture");
   if (!authority) return unavailableAppApproval;
   const { url, token } = authority;
   if (!expected) url.search = new URLSearchParams(owner).toString();
@@ -71,7 +82,7 @@ async function requestApproval(owner: Owner, optionId: string, expected?: AppApp
       return unavailableAppApproval;
     }
     const value = await readJobRadarResponse(response);
-    if (!value || Object.entries(owner).some(([key, id]) => value[key] !== id)) return unavailableAppApproval;
+    if (!value || Object.entries(owner).some(([key, id]) => value[key] !== id) || (validate && !validate(value))) return unavailableAppApproval;
     const revision = { revision: value.revision, reviewHash: value.reviewHash };
     if (!isAppApprovalRevision(revision) || !Array.isArray(value.artifacts) ||
         !value.artifacts.length || value.artifacts.length > 30) return unavailableAppApproval;
@@ -99,6 +110,24 @@ async function requestApproval(owner: Owner, optionId: string, expected?: AppApp
   } catch {
     return unavailableAppApproval;
   }
+}
+
+export async function verifyRuntimeFormApproval(store: AgentStore, workspace: WorkspaceStore,
+  owner: { projectId: string; chatId: string; agentId: string; decisionId: string },
+  packet: { applicationId: string; revision: number; reviewHash: string; receiptId: string; artifact: { sha256: string } },
+  packetHash: string,
+): Promise<(() => boolean) | undefined> {
+  const matches = (approval: AppApproval | undefined) => approval?.state === "resolved" &&
+    approval.revision === packet.revision && approval.reviewHash === packet.reviewHash &&
+    approval.receipt.id === packet.receiptId && approval.artifacts.some(file => file.sha256 === packet.artifact.sha256);
+  const current = workspace.getDecision(owner.decisionId);
+  const authority = current && appApprovalOwner(store, current);
+  const option = current && appApprovalOption(current);
+  if (!authority || !option || !matches(current?.appApproval) ||
+      Object.entries(owner).some(([key, id]) => authority[key as keyof Owner] !== id)) return;
+  if (!matches(await requestApproval(authority, option, undefined, value =>
+    value.runtimeFormApplicationId === packet.applicationId && value.runtimeFormPacketSha256 === packetHash))) return;
+  return () => matches(workspace.getDecision(owner.decisionId)?.appApproval);
 }
 
 type Context = {

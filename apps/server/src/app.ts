@@ -1,4 +1,7 @@
 import { createAssistantMessageIntake } from "./assistant-message-intake.js";
+import { BrowserSessionError } from "./browser-security.js";
+import { registerGuardedFormRoute } from "./guarded-browser-form.js";
+import { verifyRuntimeFormApproval } from "./app-approval.js";
 import { configureBranchAdmissionHold } from "@ponderosa/agents";
 import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
 import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
@@ -854,14 +857,56 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }
     return undefined;
   });
-  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string) => {
+  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string, discovery = false) => {
     const run = activeRuns.get(agentId);
     if (!run || run.runId !== runId || run.conversationId !== conversationId || !ownsActiveRun(agentId, run)) return undefined;
     const owner = chatBrowserOwnerId(conversationId);
+    if (discovery) return projectBrowserScope(owner, { agentId, runId });
     const grant = projectBrowserGrants.get(owner);
     if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
+    const runtimeForm = run.runtimeFormBrowserGrant;
+    if (runtimeForm) {
+      const session = projectBrowserSessions.get(owner);
+      if (runtimeForm.grant !== grant || runtimeForm.sessionId !== session?.id ||
+          runtimeForm.controlEpoch !== session.controlEpoch || session.controlOwner !== "agent") return undefined;
+    }
     return projectBrowserScope(owner, grant);
   };
+  registerGuardedFormRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope,
+    (owner, packet, packetHash) => verifyRuntimeFormApproval(store, workspace, owner, packet, packetHash),
+    async (scope, session) => {
+      const agentId = scope.actorAgentId!, runId = scope.actorRunId!;
+      const key = chatBrowserOwnerId(scope.conversationId!);
+      const previous = projectBrowserGrants.get(key);
+      const run = activeRuns.get(agentId);
+      if (!run || run.runId !== runId || run.finalSubmissionGrant || !ownsActiveRun(agentId, run) ||
+          (previous && (previous.agentId !== agentId || previous.runId !== runId)) ||
+          projectBrowserGrants.get("saved-browser")?.agentId === agentId) {
+        throw new BrowserSessionError("The active Run cannot claim the guarded Chat browser.", 409);
+      }
+      const grant = { agentId, runId };
+      projectBrowserGrants.set(key, grant);
+      // Keep the Run pinned even if claiming or later revoking the Chat browser
+      // fails. Its tool route must not fall back to an ordinary browser.
+      run.runtimeFormBrowserGrant = { sessionId: session.id, controlEpoch: -1, grant };
+      try {
+        const privateScope = browserScopeForRun(agentId, run);
+        if (privateScope) await browserSessions.closeRun(privateScope, "guarded_form_browser_granted");
+        if (projectBrowserGrants.get(key) !== grant || !ownsActiveRun(agentId, run) ||
+            projectBrowserSessions.get(scope.agentId)?.id !== session.id) {
+          throw new BrowserSessionError("The exact Run or guarded session changed.", 409);
+        }
+        const controlled = await projectBrowserSessions.setControl(projectBrowserScope(key, grant), "agent", session.controlEpoch);
+        run.runtimeFormBrowserGrant = { sessionId: session.id, controlEpoch: controlled.controlEpoch, grant };
+        return controlled;
+      } catch (error) {
+        if (projectBrowserGrants.get(key) === grant) {
+          if (previous) projectBrowserGrants.set(key, previous);
+          else projectBrowserGrants.delete(key);
+        }
+        throw error;
+      }
+    });
   registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   registerGuardedHostedSubmit(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());

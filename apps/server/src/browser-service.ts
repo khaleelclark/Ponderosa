@@ -11,8 +11,11 @@ import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
-const methods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
-const automationMethods = new Set(["bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const runtimeFormMethods = ["runtimeFormState", "runtimeFormAttach", "runtimeFormBind", "runtimeFormVerify"];
+const methods = new Set([...runtimeFormMethods, "bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
+const automationMethods = new Set([...runtimeFormMethods, "bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const stagedFixtureMethods = new Set(["pages", "pageInfo", "inspect", "capture", "preview", "consoleQuery", "networkQuery",
+  "cancelPendingFileChooser", "stopNetworkObservation", "submitGuardedFixture"]);
 const OWNER_PROTOCOL = 3;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
@@ -212,7 +215,7 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
           // Paths are derived here, never supplied by browser UI or callers.
           const profileDir = profileId ? path.join(dataDir, "browser-profiles", profileId) : path.join(dataDir, "browser-service-temporary", body.id);
           const launchAbort = new AbortController();
-          const launch: BrowserDriverLaunchOptions = { owner, profileDir, retainProfile: Boolean(profileId), nativeManual: body.nativeManual === true, connectOnOpen: body.connectOnOpen === true, initialUrl: body.url, signal: launchAbort.signal };
+          const launch: BrowserDriverLaunchOptions = { owner, profileDir, runtimeForm: body.runtimeForm, retainProfile: Boolean(profileId), nativeManual: body.nativeManual === true, connectOnOpen: body.connectOnOpen === true, initialUrl: body.url, signal: launchAbort.signal };
           const events: BrowserPageEvent[] = [];
           const entry: Entry = { owner, profileId, events, queue: Promise.resolve(), admittedLease, launchGeneration: body.openingToken, opening: true, cancelled: false, openingToken: body.openingToken, launchAbort,
             spawnHandles: new Set(), observedAuthorities: new Set(), containedAuthorities: new Set(), witnessRequired: body.launchGeneration !== undefined, publicationComplete: false, returnedDriver: false };
@@ -277,11 +280,13 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
           entry.openingToken = undefined;
           entry.launchAbort = undefined;
           if (body.operation === "promote_owner") {
+            if (driver.fixturePreparationSealed?.()) throw new Error("A held preparation cannot change browser ownership.");
             if (entry.owner.kind !== "chat" || body.destination?.version !== 1 || body.destination.kind !== "saved" ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Saved browser custody cannot be replaced.");
             await entry.queue;
             if (lease !== admittedLease) throw new Error("Browser application lease expired.");
             if (entries.get(body.id) !== entry || browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                driver.fixturePreparationSealed?.() ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Browser custody changed before promotion.");
             entry.owner = { version: 1, kind: "saved" };
             result = {};
@@ -310,6 +315,9 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
                 return {};
               }
               if (body.operation !== "call" || !methods.has(body.method) || !Array.isArray(body.args)) throw new Error("Unsupported browser operation.");
+              if (driver.fixturePreparationSealed?.() && !stagedFixtureMethods.has(body.method)) {
+                throw new BrowserSessionError("Close or finish this prepared fixture before other browser input.", 409, "browser_preparation_pending");
+              }
               // Manual takeover may happen after admission but before a queued
               // action runs. Recheck at execution, not only at request arrival.
               if (automationMethods.has(body.method) && driver.manualState && driver.manualState() !== "automation") {
@@ -331,9 +339,11 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
                 };
                 const args = guarded ? [body.args[0], () => {
                   const submission = body.args[0];
+                  const preparation = body.method === "submitGuardedFixture" &&
+                    submission?.transport === "native" && submission.prepareOnly === true;
                   if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
                       !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
-                      readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256) {
+                      (!preparation && readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256)) {
                     throw new Error("Stale guarded browser action discarded.");
                   }
                   checkAuthority();
@@ -449,7 +459,7 @@ export class BrowserServiceClient {
     let cancellation: Promise<unknown> | undefined;
     const cancelOpening = () => cancellation ??= this.rpc({ operation: "cancel_open", id, owner, profileId, openingToken }, 0, observeCleanup, admittedLease);
     const onAbort = () => { void cancelOpening().catch(() => undefined); };
-    const opening = this.rpc({ operation: adopt ? "adopt" : "open", id, owner, profileId, url: launch?.initialUrl, nativeManual: launch?.nativeManual === true, connectOnOpen: launch?.connectOnOpen === true, openingToken, launchGeneration: launch.retainedLaunchGeneration }, undefined, observeCleanup, admittedLease);
+    const opening = this.rpc({ operation: adopt ? "adopt" : "open", id, owner, profileId, url: launch?.initialUrl, runtimeForm: launch?.runtimeForm, nativeManual: launch?.nativeManual === true, connectOnOpen: launch?.connectOnOpen === true, openingToken, launchGeneration: launch.retainedLaunchGeneration }, undefined, observeCleanup, admittedLease);
     if (launch?.signal && !adopt) launch.signal.addEventListener("abort", onAbort, { once: true });
     if (launch?.signal?.aborted && !adopt) onAbort();
     let first: { snapshot: Snapshot };
@@ -487,6 +497,10 @@ export class BrowserServiceClient {
       return result.value?.bytes ? Buffer.from(result.value.bytes, "base64") : result.value;
     };
     const own = {
+      runtimeFormState: () => call("runtimeFormState", []),
+      runtimeFormAttach: (selector: string) => call("runtimeFormAttach", [selector]),
+      runtimeFormBind: (...args: Parameters<NonNullable<BrowserDriver["runtimeFormBind"]>>) => call("runtimeFormBind", args),
+      runtimeFormVerify: (...args: Parameters<NonNullable<BrowserDriver["runtimeFormVerify"]>>) => call("runtimeFormVerify", args),
       clickBoundSubmission: async (...[selector, target, check]: Parameters<NonNullable<BrowserDriver["clickBoundSubmission"]>>) => {
         check?.();
         return call("clickBoundSubmission", [selector, target]);

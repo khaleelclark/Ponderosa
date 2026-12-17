@@ -753,18 +753,21 @@ export class LocalMemoryService{
        OR EXISTS(SELECT 1 FROM memory_exposure_sources e WHERE e.run_id=r.id)) LIMIT 1`)
     .get(agentId,origin.scope_key,origin.fencing_token));
    recordedSources=parents.length>0&&inheritedRecorded;
-   if(parents.length>1)return inheritedRecorded?'unavailable':'unknown';
+   let inheritedUnknown=false;
+   if(parents.length>1)return 'unavailable';
    if(parents.length){
     const parent=parents[0]!,payload=JSON.parse(parent.payload_json),marker=memoryTransitionMarker(payload);
     if(parent.state!=='completed'||parent.completion_reason!=='replacement_verified'||parent.scope_key!==origin.scope_key||
        parent.conversation_id!==chatId||parent.replacement_session_id!==sessionId||!marker||
        marker.oldSessionId!==parent.old_provider_session_id||marker.sourceRunId!==parent.source_run_id||
-       typeof marker.authorizationOriginRunId!=='string')return inheritedRecorded?'unavailable':'unknown';
+       typeof marker.authorizationOriginRunId!=='string')return 'unavailable';
     const parentSource=db.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?').get(parent.source_run_id,agentId) as {fencing_token:number}|undefined;
-    if(!parentSource||parentSource.fencing_token>=origin.fencing_token||payload?.workingCopyTransition&&marker.sourceFence!==parentSource.fencing_token)return inheritedRecorded?'unavailable':'unknown';
+    if(!parentSource||parentSource.fencing_token>=origin.fencing_token||payload?.workingCopyTransition&&marker.sourceFence!==parentSource.fencing_token)return 'unavailable';
     const inherited=await this.retainedMemoryExposureStatus(agentId,chatId,parent.old_provider_session_id,
       marker.authorizationOriginRunId,parent.source_run_id,seen,recoveredTurns);
-    if(inherited!=='valid')return inherited==='unknown'&&inheritedRecorded?'unavailable':inherited;
+    if(inherited==='changed'||inherited==='unavailable')return inherited;
+    if(inherited==='unknown'&&inheritedRecorded)return 'unavailable';
+    inheritedUnknown=inherited==='unknown';
    }
    recordedSources=recordedSources||Boolean(db.prepare(`SELECT 1 FROM memory_exposure_sources e JOIN scheduler_runs r ON r.id=e.run_id
     WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=? LIMIT 1`).get(agentId,origin.fencing_token,source.fencing_token));
@@ -778,14 +781,17 @@ export class LocalMemoryService{
       AND (r.prompt_injection_state<>'not_injected' OR e.pending<>0 OR e.uncertain<>0 OR e.unverified<>0)
     ORDER BY r.fencing_token,r.id`)
     .all(agentId,origin.fencing_token,source.fencing_token) as Array<any>;
-   if(!rows.length||rows[0].id!==originRunId||rows.at(-1)?.id!==sourceRunId)return incomplete();
+   // Legacy receipts may be absent, but that cannot bypass a known cancellation.
    for(const row of rows){
     if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))return 'unavailable';
-    const recoveredTurn=row.status==='cancelled';
-    if(recoveredTurn){
+    if(row.status==='cancelled'){
      if(!this.recoveredUnusedMemoryTurn(row.id,sourceRunId))return 'unavailable';
      recoveredTurns.set(row.id,sourceRunId);
     }
+   }
+   if(inheritedUnknown||!rows.length||rows[0].id!==originRunId||rows.at(-1)?.id!==sourceRunId)return incomplete();
+   for(const row of rows){
+    const recoveredTurn=row.status==='cancelled';
     if(row.scope_key!==origin.scope_key||(row.status!=='completed'&&!recoveredTurn)||row.provider_session_id!==sessionId||
      row.prompt_injection_state!=='injected'||row.receipt_agent!==agentId||row.chat_id!==chatId||
      (!recoveredTurn&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();

@@ -89,6 +89,22 @@ for (const position of ['origin', 'middle']) test(`an independently recovered na
     } finally {
       store.sqlite.exec('ROLLBACK TO interrupted_recovery; RELEASE interrupted_recovery');
     }
+    if (earlierTurns) {
+      store.sqlite.exec('SAVEPOINT mixed_legacy_lineage');
+      try {
+        store.sqlite.prepare('DELETE FROM memory_exposure_runs WHERE run_id=?').run(allRows()[0].id);
+        const legacy = await memory.prepareRetainedInputProof(input);
+        assert.equal(legacy.status, 'unknown');
+        assert.equal(legacy.isCurrent(), true);
+        store.sqlite.prepare("DELETE FROM activation_sources WHERE source_kind='interrupted_provider_switch' AND source_id=?").run(origin.id);
+        assert.equal(legacy.isCurrent(), false, 'legacy fallback must recheck the later canceled turn');
+        const invalid = await memory.prepareRetainedInputProof(input);
+        assert.equal(invalid.status, 'unavailable');
+        assert.equal(invalid.isCurrent(), false);
+      } finally {
+        store.sqlite.exec('ROLLBACK TO mixed_legacy_lineage; RELEASE mixed_legacy_lineage');
+      }
+    }
   }, {
     storeFactory: root => (store = new AgentStore(root)),
     nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
