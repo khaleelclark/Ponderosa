@@ -77,11 +77,8 @@ try{
   const event=()=>f.api('POST',eventPath,{fixture:'synthetic local event'},{'x-ponderosa-event-id':'fixture-event'});
   assert.equal((await event()).status,404);
   assert.deepEqual(await read('/executions'),[]);
-  const testButton=page.getByRole('button',{name:'Test once',exact:true}).filter({visible:true});
-  if(!await testButton.count()){
-    await page.getByRole('button',{name:'Workflow Actions',exact:true}).filter({visible:true}).first().click();
-    await page.getByRole('menuitem',{name:'Test once',exact:true}).click();
-  }else await testButton.first().click();
+  // Publication is durable before the mounted Branch query refreshes.
+  await page.getByRole('button',{name:'Test once',exact:true}).filter({visible:true}).first().click();
   await page.getByRole('combobox',{name:'Assistant task'}).click();
   await page.getByRole('option',{name:task.outcome,exact:true}).click();
   await page.getByRole('button',{name:'Test once',exact:true}).last().click();
