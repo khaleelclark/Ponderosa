@@ -274,7 +274,9 @@ export class AssistantTaskStore {
           patch.acceptanceCriteria !== undefined)) {
         throw Error("Changes to corrected acceptance require a new exact operator correction");
       }
+      const latestCorrection = details.corrections?.at(-1);
       for (const key of ["outcome", "nextAction", "progress", "waitingOn", "result"] as const) {
+        if (key === "result" && latestCorrection) continue;
         if ((key === "waitingOn" || key === "nextAction") && patch[key] === null) delete details[key];
         else if (patch[key] !== undefined) details[key] = note(patch[key], key);
       }
@@ -299,20 +301,20 @@ export class AssistantTaskStore {
         if (links.size > 100) throw Error("Assistant task link limit reached");
         details.links = [...links.values()];
       }
-      const latestCorrection = details.corrections?.at(-1);
       if (latestCorrection && (state === "completed" || patch.result !== undefined)) {
         const receipt = this.correctionReceipt(row.id, latestCorrection);
         const version = receipt.resultVersion;
         const workerResult = version && receipt.requestId && this.workerResult(receipt.requestId,version);
-        if (!workerResult || !receipt.requestId || !version ||
+        const reviewedText = workerResult && workerResult.text.trim();
+        const suppliedText = typeof patch.result === "string" ? patch.result.trim() : undefined;
+        if (!reviewedText || !receipt.requestId || !version ||
             (patch.resultEvidence
               ? patch.resultEvidence.requestId !== receipt.requestId || patch.resultEvidence.version !== version
-              : details.result !== workerResult.text.trim()) ||
+              : (patch.result === undefined ? details.result : suppliedText) !== reviewedText) ||
             (receipt.reviewRequired && receipt.reviewState !== "accepted")) {
           throw Error("Completion needs worker and outstanding review evidence for the exact correction revision");
         }
-        const reviewedText = note(workerResult.text, "result");
-        if (patch.result !== undefined && details.result !== reviewedText) {
+        if (patch.result !== undefined && suppliedText !== reviewedText) {
           throw Error("Assistant task result must match the exact worker evidence");
         }
         details.result = reviewedText;

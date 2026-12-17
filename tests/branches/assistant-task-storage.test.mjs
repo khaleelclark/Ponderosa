@@ -1214,7 +1214,7 @@ for (const supported of [true,false]) test(`STRESS716-STEER exact native correct
     });
   });
 
-test("STRESS716-STEER revision receipts survive store restart and bind review and rework", t => {
+for (const longResult of [false, true]) test(`STRESS716-STEER revision receipts survive store restart and bind review and rework (${longResult ? '4097 UTF-8 bytes' : 'short result'})`, t => {
   const f = fixture(t);
   const rent = f.tasks.create(f.owner,{...f.draft(),outcome:"Rent calculator"});
   const desk = f.tasks.create(f.owner,{...f.draft(),outcome:"Desk plan"});
@@ -1257,16 +1257,22 @@ test("STRESS716-STEER revision receipts survive store restart and bind review an
   const rework = f.tasks.reworkCorrection(f.owner,rent.id,saved.revision,reviewRequest.id,authorization);
   assert.notEqual(rework.requestId,receipt.requestId);
   assert.equal(f.tasks.reworkCorrection(f.owner,rent.id,saved.revision,reviewRequest.id,authorization).requestId,rework.requestId);
-  complete(rework.requestId,worker.id,'Rent 716, rounding verified');
-  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 716, rounding verified',state:'completed'}),/outstanding review/);
+  const correctedResult = 'Rent 716 rounding verified' + (longResult ? ' ' + 'é'.repeat(2035) : '');
+  if (longResult) {
+    assert.equal(Buffer.byteLength(correctedResult),4097);
+    assert.ok(correctedResult.length < 4096);
+  }
+  complete(rework.requestId,worker.id,correctedResult);
+  assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:correctedResult,state:'completed'}),/outstanding review/);
   const secondReview = f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization);
   assert.notEqual(secondReview.reviewRequestId,firstReview.reviewRequestId);
+  assert.ok(f.coordination.getRequest(secondReview.reviewRequestId).payload.text.includes(correctedResult));
   complete(secondReview.reviewRequestId,reviewer.id,'{"accepted":true}');
   const resultEvidence = {requestId:rework.requestId,version:f.coordination.getRequest(rework.requestId).version};
   assert.throws(()=>f.tasks.update(f.owner,rent.id,saved.revision,{result:'Rent 700',resultEvidence,state:'completed'}),/exact worker evidence/);
   assert.equal(f.tasks.get(f.owner,rent.id).result,'Rent 700');
   const completed = f.tasks.update(f.owner,rent.id,saved.revision,{resultEvidence,state:'completed'});
-  assert.equal(completed.result,'Rent 716, rounding verified');
+  assert.equal(completed.result,correctedResult);
   assert.equal(completed.resultRevision,receipt.revision);
   assert.equal(completed.resultEvidence.requestId,rework.requestId);
   assert.deepEqual(f.tasks.get(f.owner,desk.id),desk);
