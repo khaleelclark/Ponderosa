@@ -1,3 +1,4 @@
+export { AntigravityAdapter, type AntigravityAdapterOptions } from "./antigravity.js";
 // @ponderosa/engines — Adapter interface (re-exported from core) + engine adapters
 // + event mappers. The ONLY package that knows engine-specific event shapes
 // (AGENTS.md invariant 2). apps/server depends on this; nothing here calls a

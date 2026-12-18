@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { test } from "node:test";
+import { AntigravityAdapter } from "../dist/index.js";
+
+function fixture(t, mode = "") {
+  const directory = mkdtempSync(join(tmpdir(), "ponderosa-acp-test-"));
+  const log = join(directory, "wire.jsonl");
+  const handles = [];
+  const exits = [];
+  t.after(async () => {
+    await Promise.all(handles.map(handle => handle.close()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    directory,
+    adapter: new AntigravityAdapter({ bin: fileURLToPath(new URL("./inert-agy.mjs", import.meta.url)) }),
+    options: {
+      agentId: "fixture-agent",
+      cwd: directory,
+      signal: new AbortController().signal,
+      history: [],
+      environment: { ACP_TEST_LOG: log, ACP_TEST_MODE: mode, PONDEROSA_AGENT_MESSAGE_TOKEN: "fixture-only-bearer" },
+      onRuntimeSpawned(handle) { handles.push(handle); },
+      onRuntimeRootExit(detail) { exits.push(detail); },
+    },
+    trace: () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    handles,
+    exits,
+  };
+}
+
+async function terminal(iterator) {
+  const events = [];
+  while (true) {
+    const next = await iterator.next();
+    assert.equal(next.done, false, "transport closed before terminal evidence");
+    events.push(next.value);
+    if (["turn_done", "error"].includes(next.value.type)) return events;
+  }
+}
+
+const input = { prompt: "synthetic request", kind: "user_message" };
+
+test("load reply separates duplicate replay from live output and never resubmits seed history", { timeout: 5_000 }, async t => {
+  const { adapter, options, trace } = fixture(t, "load");
+  const session = await adapter.openSession({ ...options, resumeSessionId: "exact-session", history: [
+    { role: "user", text: "redundant canonical history" },
+  ] });
+  const events = session.events[Symbol.asyncIterator]();
+  let verified = 0;
+  const first = await session.startTurn({ ...input, onVerifiedInput() { verified++; } });
+  assert.equal((await session.steer(input)).status, "unsupported");
+  const seen = await terminal(events);
+  assert.deepEqual(seen.map(event => event.type), ["session", "text", "context_usage", "tool_call", "tool_result", "turn_done"]);
+  assert.equal(seen[1].delta, "live answer");
+  assert.equal(seen[3].providerTurnId, first.turnId);
+  assert.equal(seen[4].providerTurnId, first.turnId);
+  assert.equal(verified, 1);
+  const second = await session.startTurn(input);
+  const next = await terminal(events);
+  assert.deepEqual(next.map(event => event.type), ["text", "context_usage", "tool_call", "tool_result", "turn_done"]);
+  assert.notEqual(second.turnId, first.turnId);
+  assert.equal(next[2].providerTurnId, second.turnId);
+  assert.deepEqual(trace().map(value => value.method ?? value.id), [
+    "initialize", "session/load", "session/prompt", "permission-1", "session/prompt", "permission-1",
+  ]);
+  assert(trace().filter(value => value.method === "session/prompt").every(value =>
+    value.params.prompt[0].text === input.prompt));
+  assert.deepEqual(trace().find(value => value.id === "permission-1").result, { outcome: { outcome: "cancelled" } });
+});
+
+test("advertised exact resume wins over load and sends only the saved session ID", { timeout: 5_000 }, async t => {
+  const { adapter, options, trace } = fixture(t);
+  const session = await adapter.openSession({ ...options, resumeSessionId: "exact-session" });
+  assert.equal(session.engineAgentId, "exact-session");
+  assert.deepEqual(trace().map(value => value.method), ["initialize", "session/resume"]);
+  assert.deepEqual(trace()[1].params, { cwd: options.cwd, sessionId: "exact-session", mcpServers: [] });
+});
+
+test("failed or foreign native resume never loads, creates, or prompts", { timeout: 5_000 }, async t => {
+  for (const [mode, error] of [["failed-resume", /session unavailable/], ["foreign-resume", /requested session/]]) {
+    const { adapter, options, trace, handles } = fixture(t, mode);
+    await assert.rejects(adapter.openSession({ ...options, resumeSessionId: "exact-session" }), error);
+    assert.deepEqual(trace().map(value => value.method), ["initialize", "session/resume"]);
+    assert.equal(handles[0].isAlive(), false);
+  }
+});
+
+test("trusted instructions, model then effort, and immutable typed media use distinct native inputs", { timeout: 5_000 }, async t => {
+  const { adapter, directory, options, trace } = fixture(t);
+  const session = await adapter.openSession({ ...options, systemPrompt: "trusted fixture", model: "second", effort: "high" });
+  const image = Buffer.from("synthetic PNG bytes");
+  function attachment(name, body, mediaType) {
+    const localPath = join(directory, name);
+    writeFileSync(localPath, body);
+    return { id: name, kind: "attachment", source: { kind: "communication", id: "synthetic" },
+      original: { localPath, mediaType, sha256: createHash("sha256").update(body).digest("hex"), byteLength: body.length } };
+  }
+  const file = attachment("article #1.txt", Buffer.from("synthetic file"), "text/plain");
+  await session.startTurn({ ...input, inputFiles: [attachment("image.png", image, "image/png"), file] });
+  await terminal(session.events[Symbol.asyncIterator]());
+  const requests = trace();
+  assert.deepEqual(requests[1].params.systemPrompt, { mode: "append", content: [{ type: "text", text: "trusted fixture" }] });
+  assert.deepEqual(requests.slice(2, 4).map(value => [value.params.configId, value.params.value]), [
+    ["model", "second"], ["thought_level", "high"],
+  ]);
+  assert.deepEqual(requests[4].params.prompt, [
+    { type: "text", text: input.prompt },
+    { type: "image", mimeType: "image/png", data: image.toString("base64") },
+    { type: "resource_link", mimeType: "text/plain", name: "article #1.txt", uri: pathToFileURL(file.original.localPath).href },
+  ]);
+  writeFileSync(file.original.localPath, "changed");
+  await assert.rejects(session.startTurn({ ...input, inputFiles: [file] }), /changed/);
+  assert.equal(trace().filter(value => value.method === "session/prompt").length, 1);
+});
+
+test("unsupported managed scope, billing, native tools and trusted channels refuse before work", { timeout: 5_000 }, async t => {
+  const { adapter, options, trace, handles } = fixture(t, "no-system");
+  await assert.rejects(adapter.openSession({ ...options, expectedBillingMode: "subscription" }), /billing mode/);
+  await assert.rejects(adapter.openSession({ ...options, providerRun: { runId: "r", fence: 1 } }), /managed Runs/);
+  await assert.rejects(adapter.openSession({ ...options, dynamicTools: [{ name: "fixture" }] }), /scoped tool contract/);
+  assert.equal(handles.length, 0);
+  await assert.rejects(adapter.openSession({ ...options, systemPrompt: "trusted fixture" }), /trusted system prompt channel/);
+  assert.deepEqual(trace().map(value => value.method), ["initialize"]);
+});
+
+test("cancellation is exact and late output stays out, with no successful receipt for contradictory evidence", { timeout: 8_000 }, async t => {
+  for (const mode of ["cancel", "cancel-unconfirmed", "cancel-no-reply"]) {
+    const { adapter, options, trace } = fixture(t, mode);
+    const session = await adapter.openSession(options);
+    await session.startTurn({ ...input, onVerifiedInput() { assert.fail("unexpected input receipt"); } });
+    const iterator = session.events[Symbol.asyncIterator]();
+    assert.equal((await iterator.next()).value.type, "session");
+    assert.equal((await iterator.next()).value.delta, "began");
+    if (mode === "cancel") await session.interrupt();
+    else {
+      await assert.rejects(session.interrupt(), /not confirmed/);
+      assert.equal(session.isAlive(), false);
+    }
+    const seen = await terminal(iterator);
+    assert.deepEqual(seen.map(event => event.terminalStatus), [mode === "cancel" ? "interrupted" : "unknown"]);
+    assert.deepEqual(trace().filter(value => value.method === "session/cancel").map(value => value.params), [
+      { sessionId: "exact-session" },
+    ]);
+  }
+});
+
+test("degraded transport reports unknown and never repeats the submitted input", { timeout: 5_000 }, async t => {
+  const { adapter, options, trace, exits } = fixture(t, "transport");
+  const session = await adapter.openSession(options);
+  await session.startTurn(input);
+  const seen = await terminal(session.events[Symbol.asyncIterator]());
+  assert.equal(seen.at(-1).terminalStatus, "unknown");
+  assert.equal(exits.length, 1);
+  assert.equal(trace().filter(value => value.method === "session/prompt").length, 1);
+  await assert.rejects(session.startTurn(input), /idle, live/);
+});
+
+test("interruption during asynchronous setup prevents prompt submission", { timeout: 5_000 }, async t => {
+  const { adapter, options, trace } = fixture(t);
+  const session = await adapter.openSession(options);
+  const starting = session.startTurn({ ...input, model: "second" });
+  await session.interrupt();
+  await assert.rejects(starting, /stopped before submission/);
+  assert.deepEqual(trace().map(value => value.method), ["initialize", "session/new", "session/set_config_option"]);
+});

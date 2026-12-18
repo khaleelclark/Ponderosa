@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+if (process.argv[2] !== "acp") process.exit(2);
+if (process.env.PONDEROSA_AGENT_MESSAGE_TOKEN !== undefined) process.exit(3);
+
+const mode = process.env.ACP_TEST_MODE;
+const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(value) + "\n");
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
+const update = (update, sessionId = "exact-session") => send({ method: "session/update", params: { sessionId, update } });
+const chunk = (text, sessionId) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }, sessionId);
+let model = "first";
+let effort = "low";
+let waiting;
+const catalog = () => ({
+  configOptions: [
+    { type: "select", id: "model", currentValue: model, options: [
+      { value: "first", name: "First" }, { value: "second", name: "Second" },
+    ] },
+    { type: "select", id: "thought_level", currentValue: effort, options: [
+      { value: "low", name: "Low" }, ...(model === "second" ? [{ value: "high", name: "High" }] : []),
+    ] },
+  ],
+});
+const rl = createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const { jsonrpc, method, id, params, result } = JSON.parse(line);
+  if (jsonrpc !== "2.0") process.exit(4);
+  log({ method, id, params, result });
+  const reply = result => send({ id, result });
+  switch (method) {
+    case "initialize":
+      reply({
+        protocolVersion: 1,
+        agentInfo: { version: "synthetic" },
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: mode !== "no-image" },
+          sessionCapabilities: {
+            ...(mode === "load" ? {} : { resume: {} }),
+            ...(mode === "no-system" ? {} : { systemPrompt: {} }),
+          },
+        },
+      });
+      break;
+    case "session/load":
+      chunk("duplicated prior response");
+      chunk("duplicated prior response");
+      reply(catalog());
+      break;
+    case "session/resume":
+      if (mode === "failed-resume") send({ id, error: { code: -32002, message: "session unavailable" } });
+      else if (mode === "foreign-resume") reply({ sessionId: "foreign-session" });
+      else reply(catalog());
+      break;
+    case "session/new":
+      reply({ sessionId: "exact-session", ...catalog() });
+      break;
+    case "session/set_config_option":
+      if (params.configId === "model") model = params.value;
+      if (params.configId === "thought_level") effort = params.value;
+      reply(catalog());
+      break;
+    case "session/prompt":
+      if (mode === "transport") process.exit(5);
+      if (["cancel", "cancel-unconfirmed", "cancel-no-reply"].includes(mode)) {
+        waiting = id;
+        chunk("began");
+        break;
+      }
+      waiting = id;
+      chunk("foreign answer", "foreign-session");
+      chunk("live answer");
+      update({ sessionUpdate: "usage_update", used: 32, size: 1024 });
+      update({ sessionUpdate: "tool_call", toolCallId: "reused-id", title: "Fixture", status: "pending" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "reused-id", status: "completed" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "reused-id", status: "completed" });
+      send({ id: "permission-1", method: "session/request_permission", params: {
+        sessionId: "exact-session", options: [{ kind: "allow_always", optionId: "persist" }],
+      } });
+      break;
+    case "session/cancel":
+      chunk("late cancelled output");
+      if (mode !== "cancel-no-reply") send({ id: waiting, result: { stopReason: mode === "cancel" ? "cancelled" : "end_turn" } });
+      break;
+    default:
+      if (id === "permission-1") {
+        // Same stdout write tests ordering at the actual terminal RPC boundary.
+        process.stdout.write([
+          { jsonrpc: "2.0", id: waiting, result: { stopReason: "end_turn" } },
+          { jsonrpc: "2.0", method: "session/update", params: {
+            sessionId: "exact-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "late after response" } },
+          } },
+        ].map(value => JSON.stringify(value) + "\n").join(""));
+      }
+  }
+}

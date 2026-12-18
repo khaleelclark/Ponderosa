@@ -7,16 +7,17 @@ import { JSONL_MAX_RECORD_BYTES, JsonlRecordLimitError, LineBuffer } from "./jso
 import { StderrTail } from "./stderr-tail.js";
 import { runtimeEnvironment } from "./runtime-environment.js";
 
-type RpcId = number;
+type RpcId = string | number;
 export class JsonRpcOutputLimitError extends Error {}
 export class JsonRpcDeadlineError extends Error {
   readonly code = "provider_ack_deadline";
-  constructor(method: string) {
-    super(`Codex did not confirm ${method} before its deadline. The operation's outcome is unconfirmed.`);
+  constructor(method: string, provider = "Codex") {
+    super(`${provider} did not confirm ${method} before its deadline. The operation's outcome is unconfirmed.`);
   }
 }
 
 type RpcMessage = {
+  jsonrpc?: "2.0";
   id?: RpcId;
   method?: string;
   params?: unknown;
@@ -24,7 +25,7 @@ type RpcMessage = {
   error?: { code?: number; message?: string; data?: unknown };
 };
 
-class AsyncQueue<T> implements AsyncIterable<T> {
+export class AsyncQueue<T> implements AsyncIterable<T> {
   private values: T[] = [];
   private waiters: Array<(value: IteratorResult<T>) => void> = [];
   private ended = false;
@@ -61,18 +62,19 @@ export interface JsonRpcNotification {
 
 export interface JsonRpcProcessOptions {
   bin: string;
+  protocolVersion?: "2.0";
   args: string[];
   cwd: string;
-  environment?: Record<string, string>;
+  environment?: NodeJS.ProcessEnv;
   signal: AbortSignal;
   killGraceMs?: number;
   /** Register authority immediately after spawn, before transport setup. */
   onRuntimeSpawned: (handle: RuntimeProcessHandle) => void;
   onRuntimeRootExit: (detail?: ProviderRootExitDetail) => void;
-  handleServerRequest?: (requestId: number, method: string, params: unknown) => Promise<unknown>;
+  handleServerRequest?: (requestId: RpcId, method: string, params: unknown) => Promise<unknown>;
   /** Observe provider notifications even while the Agent has no active turn and
-   * the event iterator is not currently being pulled. */
-  onNotification?: (notification: JsonRpcNotification) => void;
+   * the event iterator is not currently being pulled. False skips queuing. */
+  onNotification?: (notification: JsonRpcNotification) => void | false;
   /** Aggregate stdout budget for short-lived helpers whose notification stream
    * is not consumed. Long-lived runtime sessions leave this unset. */
   maxOutputBytes?: number;
@@ -180,18 +182,19 @@ export class JsonRpcProcess {
     return result;
   }
 
-  request<T>(method: string, params?: unknown, timeoutMs: number | null = 30_000): Promise<T> {
+  /** Observe the response boundary before dispatching later stdout records. */
+  request<T>(method: string, params?: unknown, timeoutMs: number | null = 30_000, onReply?: () => void): Promise<T> {
     if (this.closed) return Promise.reject(this.failure ?? new Error("engine RPC process is closed"));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
-        reject(new JsonRpcDeadlineError(method));
+        reject(new JsonRpcDeadlineError(method, this.opts.protocolVersion ? "Provider" : undefined));
       }, timeoutMs);
       timer?.unref();
       this.pending.set(id, {
-        resolve: (value) => { clearTimeout(timer); resolve(value as T); },
-        reject: (error) => { clearTimeout(timer); reject(error); },
+        resolve: (value) => { clearTimeout(timer); onReply?.(); resolve(value as T); },
+        reject: (error) => { clearTimeout(timer); onReply?.(); reject(error); },
       });
       try { this.write({ id, method, params }); }
       catch (error) {
@@ -235,7 +238,8 @@ export class JsonRpcProcess {
     if (this.closed) return;
     const stdin = this.child.stdin;
     if (!stdin || stdin.destroyed) throw new Error("engine RPC stdin is unavailable");
-    stdin.write(`${JSON.stringify(message)}\n`);
+    const envelope = this.opts.protocolVersion ? { jsonrpc: this.opts.protocolVersion, ...message } : message;
+    stdin.write(`${JSON.stringify(envelope)}\n`);
   }
 
   private receive(line: string): void {
@@ -243,6 +247,7 @@ export class JsonRpcProcess {
     let message: RpcMessage;
     try { message = JSON.parse(line) as RpcMessage; } catch { return; }
     if (!message || typeof message !== "object" || Array.isArray(message)) return;
+    if (this.opts.protocolVersion && message.jsonrpc !== this.opts.protocolVersion) return;
     if (message.id !== undefined && ("result" in message || message.error)) {
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -251,7 +256,7 @@ export class JsonRpcProcess {
       else pending.resolve(message.result);
       return;
     }
-    if (message.id !== undefined && typeof message.method === "string" && message.method) {
+    if ((typeof message.id === "number" || typeof message.id === "string") && typeof message.method === "string" && message.method) {
       void this.respondToServerRequest(message.id, message.method, message.params).catch(error => {
         if (this.closed) return;
         this.finish(error instanceof Error ? error : new Error(String(error)));
@@ -261,8 +266,7 @@ export class JsonRpcProcess {
     }
     if (typeof message.method === "string" && message.method) {
       const notification = { method: message.method, params: message.params };
-      this.opts.onNotification?.(notification);
-      this.queue.push(notification);
+      if (this.opts.onNotification?.(notification) !== false) this.queue.push(notification);
     }
   }
 
