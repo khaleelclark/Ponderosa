@@ -931,8 +931,12 @@ export function registerProjectRoutes(
       }
       return chat;
     }
-    if (!engines.has(defaultEngine)) throw Object.assign(new Error("a configured default engine is required"), {statusCode:400});
-    const creationAdapter = engines.get(defaultEngine)!.adapter;
+    const registration = engines.get(defaultEngine);
+    if (!registration) throw Object.assign(new Error("a configured default engine is required"), {statusCode:400});
+    if (registration.managedRuntimeUnavailableReason) {
+      throw Object.assign(new Error(registration.managedRuntimeUnavailableReason), {statusCode:409});
+    }
+    const creationAdapter = registration.adapter;
     await prepareEngineModels(creationAdapter);
     const creationModelOptions = cachedModelOptions(creationAdapter);
     const resolvedCreation = chatCreationRuntimeSelection(creationAdapter, {

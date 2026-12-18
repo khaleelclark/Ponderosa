@@ -190,7 +190,7 @@ export function registerEngineRoutes(
       if (current) return current;
       const operationStartedAt = new Date().toISOString();
       const operation = (async (): Promise<EngineDto> => {
-      if (workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
+      if (registration.managedRuntimeUnavailableReason || workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
       authStatuses.invalidate(request.params.id);
       let auth: EngineAuthStatus;
       try {

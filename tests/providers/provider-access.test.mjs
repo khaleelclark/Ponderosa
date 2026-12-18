@@ -123,10 +123,17 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-provider-presence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const missing = path.join(root, 'not installed');
-  const registrations = defaultEngineRegistrations({ PONDEROSA_CODEX_BIN: missing, PONDEROSA_CLAUDE_BIN: missing });
+  const registrations = defaultEngineRegistrations({
+    PONDEROSA_CODEX_BIN: missing, PONDEROSA_CLAUDE_BIN: missing, PONDEROSA_ANTIGRAVITY_BIN: missing,
+  });
+  assert.ok(registrations.some(registration => registration.adapter.id === 'antigravity'));
   for (const registration of registrations) {
     assert.equal(registration.isInstalled(), false);
-    assert.deepEqual(await registration.authStatus({ onRuntimeSpawned() { assert.fail('Absent CLI spawned an auth helper'); } }), { authenticated: false });
+    if (registration.authStatus) {
+      assert.deepEqual(await registration.authStatus({ onRuntimeSpawned() { assert.fail('Absent CLI spawned an auth helper'); } }), { authenticated: false });
+    } else {
+      assert.ok(registration.managedRuntimeUnavailableReason, 'A provider without an auth probe must declare its managed runtime blocker');
+    }
   }
   await writeFile(missing, 'fixture'); await chmod(missing, 0o700);
   assert.ok(registrations.every(r => r.isInstalled()), 'Installing at a configured path must be detected without restart');
@@ -137,9 +144,51 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   await writeFile(binary, 'fixture'); await chmod(binary, 0o700);
   assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: '' }).find(r => r.adapter.id === 'claude').isInstalled(), true);
   assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: missing }).find(r => r.adapter.id === 'claude').isInstalled(), false);
+  const agy = path.join(root, process.platform === 'win32' ? 'agy.EXE' : 'agy');
+  await writeFile(agy, 'fixture'); await chmod(agy, 0o700);
+  assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_ANTIGRAVITY_BIN: '' }).find(r => r.adapter.id === 'antigravity').isInstalled(), true);
+  assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_ANTIGRAVITY_BIN: missing }).find(r => r.adapter.id === 'antigravity').isInstalled(), false);
   if (process.platform !== 'win32') {
     await chmod(binary, 0o600);
     assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: '' }).find(r => r.adapter.id === 'claude').isInstalled(), false);
+  }
+});
+
+test('an installed Antigravity CLI stays visible without admitting managed work or running diagnostics', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-admission-'));
+  const registration = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath })
+    .find(entry => entry.adapter.id === 'antigravity');
+  let nativeCalls = 0;
+  const unexpectedNativeCall = async () => { nativeCalls++; throw new Error('Unexpected native call'); };
+  registration.authStatus = unexpectedNativeCall;
+  registration.availabilityProbe = unexpectedNativeCall;
+  registration.adapter.discoverModelCatalog = unexpectedNativeCall;
+  const app = createServer({ dataDir: root, logger: false, engines: [registration] });
+  try {
+    for (const request of [
+      { url: '/api/engines' },
+      { method: 'POST', url: '/api/engines/antigravity/recheck' },
+    ]) {
+      const result = await app.inject(request);
+      assert.equal(result.statusCode, 200);
+      const status = request.method ? result.json() : result.json()[0];
+      assert.equal(status.id, 'antigravity');
+      assert.equal(status.installed, true);
+      assert.equal(status.intakeReady, false);
+      assert.equal(status.modelDiscovery, false);
+      assert.equal(status.availabilityDetail, registration.managedRuntimeUnavailableReason);
+    }
+    const chat = await app.inject({
+      method: 'POST', url: '/api/chats', headers: { 'idempotency-key': 'antigravity-refused-chat' },
+      payload: { label: 'Refused Antigravity Chat', defaultEngine: 'antigravity' },
+    });
+    assert.equal(chat.statusCode, 409);
+    const readiness = await app.inject({ url: '/api/diagnostics/ready' });
+    assert.equal(readiness.statusCode, 503);
+    assert.equal(nativeCalls, 0);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

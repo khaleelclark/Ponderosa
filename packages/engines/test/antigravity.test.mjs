@@ -24,7 +24,10 @@ function fixture(t, mode = "") {
       cwd: directory,
       signal: new AbortController().signal,
       history: [],
-      environment: { ACP_TEST_LOG: log, ACP_TEST_MODE: mode, PONDEROSA_AGENT_MESSAGE_TOKEN: "fixture-only-bearer" },
+      environment: {
+        ACP_TEST_LOG: log, ACP_TEST_MODE: mode, PONDEROSA_AGENT_MESSAGE_TOKEN: "fixture-only-bearer",
+        OPENAI_API_KEY: "fixture-codex-key", ANTHROPIC_API_KEY: "fixture-claude-key", GEMINI_API_KEY: "fixture-gemini-key",
+      },
       onRuntimeSpawned(handle) { handles.push(handle); },
       onRuntimeRootExit(detail) { exits.push(detail); },
     },

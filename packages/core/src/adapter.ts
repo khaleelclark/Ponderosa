@@ -702,6 +702,8 @@ export interface EngineAvailabilityStatus {
 /** One provider registration shared by engine producers and server consumers. */
 export interface EngineRegistration {
   adapter: Adapter;
+  /** Host integration blocker, independent of installation and operator preferences. */
+  managedRuntimeUnavailableReason?: string;
   /** Cheap host executable presence check; never starts a provider process. */
   isInstalled?: () => boolean;
   authStatus?: (options?: EngineProbeOptions) => Promise<EngineAuthStatus>;

@@ -134,7 +134,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     return installed;
   };
   const providerDiscoveryEnabled = (id: string): boolean =>
-    providerEnabled(id) && providerInstalled(id);
+    !engines.get(id)?.managedRuntimeUnavailableReason && providerEnabled(id) && providerInstalled(id);
   const providerInactiveError = (): Error => Object.assign(
     new Error("Provider is not installed or is disabled on this host."),
     { statusCode: 409, code: "PROVIDER_INACTIVE" },
@@ -151,6 +151,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       context.providerProcessAuthority.count({ purpose: `${id} ${kind} diagnostic` }) > 0);
   const runtimeAdmissionBlocker = (id: string, registration: EngineRegistration): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined => {
     const providerId = id.slice(0, 128);
+    if (registration.managedRuntimeUnavailableReason) return { kind: "provider_unavailable", providerId };
     if (!providerEnabled(id)) return { kind: "provider_disabled", providerId };
     if (!providerInstalled(id, registration)) return { kind: "provider_unavailable", providerId };
     const resources = context.resourceAdmission?.snapshot(activeRuns.size);
@@ -191,6 +192,11 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       configured: true, installed: false, authentication: "unauthenticated",
       intakeReady: false, reachability: "unverified",
       availabilityDetail: "Provider CLI is not installed on this host. Install it, then recheck sign-in.",
+    };
+    if (registration.managedRuntimeUnavailableReason) return {
+      configured: true, installed: true, authentication: "error",
+      intakeReady: false, reachability: "unverified",
+      availabilityDetail: registration.managedRuntimeUnavailableReason,
     };
     let auth: import("@ponderosa/core").EngineAuthStatus;
     try {
@@ -315,7 +321,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         ...(defaultModel ? { defaultModel } : {}),
         ...(defaultEffort ? { defaultEffort } : {}),
         ...(catalog ? { cliVersion: catalog.cliVersion, modelCatalogFetchedAt: catalog.fetchedAt } : {}),
-        modelDiscovery: Boolean(adapter.discoverModelCatalog),
+        modelDiscovery: !registration.managedRuntimeUnavailableReason && Boolean(adapter.discoverModelCatalog),
         modelValidation: Boolean(adapter.validateModel),
         modelCatalogKnown: Boolean(catalog) || !adapter.modelSpecificEfforts || models.some((model) => Boolean(model.id)),
         enabled: providerEnabled(adapter.id),

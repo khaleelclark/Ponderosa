@@ -479,7 +479,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   }, (event) => {
     app.log.warn(event, "provider usage retrieval failed");
   });
-  const providerEnabled = (engineId: string): boolean => workspace.getPreferences().providerAvailability[engineId] !== false;
+  const providerEnabled = (engineId: string): boolean =>
+    !engines.get(engineId)?.managedRuntimeUnavailableReason && workspace.getPreferences().providerAvailability[engineId] !== false;
   const {
     agentWorkProjection,
     createOperationalNotification,

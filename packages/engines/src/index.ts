@@ -41,11 +41,12 @@ import type { EngineRegistration } from "@ponderosa/core";
 import { claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
 import { CodexAdapter } from "./codex.js";
 import { ClaudeAdapter } from "./claude.js";
+import { AntigravityAdapter } from "./antigravity.js";
 
 function configuredProviderBinary(
   env: NodeJS.ProcessEnv,
-  key: "PONDEROSA_CODEX_BIN" | "PONDEROSA_CLAUDE_BIN",
-  fallback: "codex" | "claude",
+  key: "PONDEROSA_CODEX_BIN" | "PONDEROSA_CLAUDE_BIN" | "PONDEROSA_ANTIGRAVITY_BIN",
+  fallback: "codex" | "claude" | "agy",
 ): string {
   return env[key]?.trim() || fallback;
 }
@@ -56,6 +57,7 @@ export function defaultEngineRegistrations(
   env = runtimeEnvironment(env);
   const codexBin = configuredProviderBinary(env, "PONDEROSA_CODEX_BIN", "codex");
   const claudeBin = configuredProviderBinary(env, "PONDEROSA_CLAUDE_BIN", "claude");
+  const antigravityBin = configuredProviderBinary(env, "PONDEROSA_ANTIGRAVITY_BIN", "agy");
   const installed = (bin: string): boolean => executableAvailable({ bin, cwd: process.cwd(), env });
   return [
     {
@@ -74,6 +76,12 @@ export function defaultEngineRegistrations(
       authStatus: options => installed(claudeBin)
         ? claudeAuthStatus(env, options) : Promise.resolve({ authenticated: false }),
       availabilityProbe: options => claudeAvailabilityStatus(env, undefined, () => options?.authObservation ? Promise.resolve(options.authObservation) : claudeAuthStatus(env, options), options),
+    },
+    {
+      adapter: new AntigravityAdapter({ bin: antigravityBin }),
+      isInstalled: () => installed(antigravityBin),
+      // An ACP handshake alone cannot establish the effective native tool policy.
+      managedRuntimeUnavailableReason: "Antigravity requires verified host instruction, permission, and MCP handling before it can run managed work.",
     },
   ];
 }

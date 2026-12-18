@@ -3,7 +3,9 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 if (process.argv[2] !== "acp") process.exit(2);
-if (process.env.PONDEROSA_AGENT_MESSAGE_TOKEN !== undefined) process.exit(3);
+if (process.env.PONDEROSA_AGENT_MESSAGE_TOKEN !== undefined ||
+    process.env.OPENAI_API_KEY !== undefined || process.env.ANTHROPIC_API_KEY !== undefined ||
+    process.env.GEMINI_API_KEY !== "fixture-gemini-key") process.exit(3);
 
 const mode = process.env.ACP_TEST_MODE;
 const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(value) + "\n");

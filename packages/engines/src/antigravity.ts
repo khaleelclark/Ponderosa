@@ -97,6 +97,9 @@ export class AntigravityAdapter implements Adapter {
     for (const name of Object.keys(environment)) {
       if (name.startsWith("PONDEROSA_AGENT_")) environment[name] = undefined;
     }
+    for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"]) {
+      environment[name] = undefined;
+    }
     const session = new AntigravitySession(this.options.bin ?? "agy", options, environment);
     try {
       await session.initialize();
