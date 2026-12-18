@@ -452,6 +452,7 @@ export class AssetStore {
   private root?: string;
   private authority: AssetAuthority;
   private readonly portableFiles: boolean;
+  private readonly activeUploadIds = new Set<string>();
 
   private closed = false;
   private closing = false;
@@ -1160,6 +1161,7 @@ export class AssetStore {
     projectId: string;
     agentId: string;
     conversationId?: string;
+    uploadId?: string;
     body: Buffer;
     name?: unknown;
     declaredType?: string;
@@ -1177,7 +1179,23 @@ export class AssetStore {
           name: input.name,
           declaredType: input.declaredType,
         });
-    if (this.portableFiles) return this.stagePortable(input, prepared);
+    let replay: StoredAsset | undefined;
+    if (input.uploadId) {
+      if (!input.conversationId || !RUNTIME_UUID.test(input.uploadId)) throw new AssetError(400, "invalid Chat upload");
+      if (this.authority.deletionRequested(input.uploadId)) throw new AssetError(410, "A staged Chat attachment expired. Retry to upload the retained file again.");
+      const prior = await this.read(projectId, agentId, input.uploadId);
+      if (prior) {
+        if (prior.conversationId !== input.conversationId || prior.sha256 !== prepared.sha256 ||
+            prior.name !== prepared.name || prior.mediaType !== prepared.mediaType || prior.size !== body.length) {
+          throw new AssetError(409, "Chat upload key already belongs to different content");
+        }
+        if (!await this.content(projectId, agentId, prior.id, false)) {
+          throw new AssetError(409, "saved Chat upload is unavailable");
+        }
+        replay = prior;
+      }
+    }
+    if (this.portableFiles) return this.stagePortable(input, prepared, replay);
     const { name, mediaType, width, height, preview } = prepared;
     const now = Date.now();
     const openedDirectory = await this.safeDirectory(projectId, agentId, true);
@@ -1191,7 +1209,8 @@ export class AssetStore {
         existing.set(match[1]!, second.size);
       }
       this.authority.syncAgent(projectId, agentId, existing);
-      const id = randomUUID();
+      if (replay) return publicDto(replay);
+      const id = input.uploadId ?? randomUUID();
       const reservationId = this.authority.reserve(projectId, agentId, id, body.length);
       try {
         this.authority.recordAudit(path.join(directory, "audit.jsonl"), projectId, agentId, { action: "upload_reserved", agentId, projectId, at: new Date(now).toISOString() });
@@ -1227,8 +1246,9 @@ export class AssetStore {
   }
 
   private stagePortable(
-    input: { projectId: string; agentId: string; conversationId?: string; body: Buffer },
+    input: { projectId: string; agentId: string; conversationId?: string; body: Buffer; uploadId?: string },
     prepared: PreparedAssetUpload,
+    replay?: StoredAsset,
   ): AssetDto {
     const { projectId, agentId, body } = input;
     const { name, mediaType, width, height, preview } = prepared;
@@ -1265,7 +1285,8 @@ export class AssetStore {
       if (match && entry.kind === "file" && entry.size !== undefined) existing.set(match[1]!, entry.size);
     }
     fenced(() => this.authority.syncAgent(projectId, agentId, existing));
-    const id = randomUUID();
+    if (replay) return publicDto(replay);
+    const id = input.uploadId ?? randomUUID();
     const reservationId = this.authority.reserve(projectId, agentId, id, body.length);
     const createdAt = new Date().toISOString();
     const { originalFile, previewFile: canonicalPreview } = canonicalFiles(id);
@@ -1617,8 +1638,16 @@ export class AssetStore {
     return withSourceMutation(() => this.recoverRuntimeCommunicationAssociationsUntracked(...args));
   }
 
-  stage(...args: Parameters<AssetStore["stageUntracked"]>): ReturnType<AssetStore["stageUntracked"]> {
-    return withSourceMutation(() => this.stageUntracked(...args));
+  async stage(input: Parameters<AssetStore["stageUntracked"]>[0]): Promise<AssetDto> {
+    const { uploadId } = input;
+    if (!uploadId) return withSourceMutation(() => this.stageUntracked(input));
+    if (this.activeUploadIds.has(uploadId)) throw new AssetError(409, "Chat upload is in progress. Retry the same upload.");
+    this.activeUploadIds.add(uploadId);
+    try {
+      return await withSourceMutation(() => this.stageUntracked(input));
+    } finally {
+      this.activeUploadIds.delete(uploadId);
+    }
   }
 
   associate(...args: Parameters<AssetStore["associateUntracked"]>): ReturnType<AssetStore["associateUntracked"]> {

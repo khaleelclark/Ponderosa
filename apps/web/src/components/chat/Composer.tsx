@@ -328,6 +328,7 @@ export function Composer({
   runControl,
   draftStorageKey,
   draftSnapshotRef,
+  localDraft,
   conversationDraftId,
   leadingControls,
   controls,
@@ -349,7 +350,7 @@ export function Composer({
   defaultDestination,
 }: ComposerProps): JSX.Element {
   const [text, setTextState] = useState(() =>
-    draftStorageKey ? (readChatState(draftStorageKey) ?? "") : "",
+    localDraft?.text ?? (draftStorageKey ? (readChatState(draftStorageKey) ?? "") : ""),
   );
   const textRef = useRef(text);
   const [draftOwnerId] = useState(() => {
@@ -361,21 +362,27 @@ export function Composer({
     writeBrowserStorage("localStorage", key, created);
     return created;
   });
-  const [pastedText, setPastedTextState] = useState<string>();
-  const pastedTextRef = useRef<string>();
+  const [pastedText, setPastedTextState] = useState(localDraft?.pastedText);
+  const pastedTextRef = useRef(pastedText);
   const [pastedTextEditorOpen, setPastedTextEditorOpen] = useState(false);
   const [pastedTextEditorValue, setPastedTextEditorValue] = useState("");
   const [attachments, dispatchAttachments] = useReducer(
     composerAttachmentReducer,
-    { files: [] },
+    { files: localDraft?.files ?? [] },
   );
   const files = attachments.files;
+  const saveLocalAttachments = localDraft?.onChange;
+  useLayoutEffect(() => {
+    saveLocalAttachments?.(files, pastedText);
+  }, [saveLocalAttachments, files, pastedText]);
+  const usesLocalDraft = Boolean(localDraft);
   useImperativeHandle(draftSnapshotRef, () => () => ({
-    text: composerSubmissionText(textRef.current, pastedTextRef.current),
+    text: composerSubmissionText(textRef.current, usesLocalDraft ? undefined : pastedTextRef.current),
+    ...(usesLocalDraft ? { pastedText: pastedTextRef.current } : {}),
     rawText: textRef.current,
     files,
     ownerId: draftOwnerId,
-  }), [files, draftOwnerId]);
+  }), [files, draftOwnerId, usesLocalDraft]);
   const queryClient = useQueryClient();
   const outgoing = useOutgoingMessage();
   const assetLimitsQuery = useQuery({
@@ -633,6 +640,7 @@ export function Composer({
     },
     [],
   );
+  const saveLocalText = localDraft?.onTextChange;
   const update = useCallback(
     (next: string | ((current: string) => string)) => {
       if (draftMutationLockedRef.current) return;
@@ -641,8 +649,9 @@ export function Composer({
       if (resolved === textRef.current) return;
       markDraftEdited();
       replaceText(resolved);
+      saveLocalText?.(resolved);
     },
-    [markDraftEdited, replaceText],
+    [markDraftEdited, replaceText, saveLocalText],
   );
   const insertDictatedText = useCallback(
     (transcript: string, focusEditor = true) => {
@@ -946,7 +955,7 @@ export function Composer({
         NEW_AGENT_DESTINATION_HANDLE,
       )
     : normalizedDestinationDraft.text;
-  const composedText = composerSubmissionText(visibleSubmissionText, pastedText);
+  const composedText = composerSubmissionText(visibleSubmissionText, usesLocalDraft ? undefined : pastedText);
   const renderedDefaultDestination = newAgentSelected || hasBroadcastMention(visibleSubmissionText)
     ? undefined
     : destinationMode === "target-required"
@@ -1210,6 +1219,7 @@ export function Composer({
     pastedTextPresent: Boolean(pastedText),
     pastedTextAttachmentId: pastedTextAttachmentId.current,
     pastedTextUploading,
+    localDraft: usesLocalDraft,
     failedRestoreCount: failedDraftContents.length,
   });
   const canSend =
@@ -1226,7 +1236,7 @@ export function Composer({
       (!disabled && !submissionDisabled &&
         !composerLocked &&
         allowUnmentionedSend &&
-        files.length > 0));
+        (files.length > 0 || Boolean(usesLocalDraft && pastedText))));
   // A retained Send must be retried through Send, never redirected by the
   // queue shortcut into a potentially completed operation of another kind.
   const canQueue = !assistantMessages && Boolean(onQueue) && canSend && durableRetryAction !== "send";
@@ -1788,7 +1798,7 @@ export function Composer({
   ]);
 
   useComposerDraftStorageWrite({
-    draftStorageKey,
+    draftStorageKey: usesLocalDraft ? undefined : draftStorageKey,
     text,
     textRef,
   });
@@ -2515,7 +2525,7 @@ export function Composer({
       : normalizedDraft;
     const safeComposedText = composerSubmissionText(
       safeVisibleText,
-      pastedTextRef.current,
+      usesLocalDraft ? undefined : pastedTextRef.current,
     );
     const safeDefaultDestination = safeNewAgentSelected || hasBroadcastMention(safeVisibleText)
       ? undefined
@@ -2984,7 +2994,7 @@ export function Composer({
         // Runtime commands remain governed by the editable-content guard.
         const submissionMayRetireSavedDraft = submissionMayClearDraft ||
           (!runtimeCommandSubmission && Boolean(submittedDraftScope) && !scopeStillActive);
-        if (submissionMayRetireSavedDraft) {
+        if (submissionMayRetireSavedDraft && !usesLocalDraft) {
           retireSubmittedDraftText(
             draftStorageKey,
             submittedDraftWriteChain.clientId,
@@ -3006,7 +3016,7 @@ export function Composer({
             ? [retainedAgentDestination.binding]
             : []);
           setActiveDefaultDestination(retainedAgentDestination);
-          if (draftStorageKey) writeChatState(draftStorageKey, "");
+          if (draftStorageKey && !usesLocalDraft) writeChatState(draftStorageKey, "");
           replacePastedText(undefined);
           clearDraftAttachments();
         }
@@ -3118,7 +3128,7 @@ export function Composer({
         if (draftContentGeneration.current === submittedContentGeneration) {
           replaceText(submittedText);
           replacePastedText(submittedPastedText);
-          if (draftStorageKey) writeChatState(draftStorageKey, submittedText);
+          if (draftStorageKey && !usesLocalDraft) writeChatState(draftStorageKey, submittedText);
         }
         if (!reported) setSendError(
           error instanceof ApiRequestError && error.status === 429

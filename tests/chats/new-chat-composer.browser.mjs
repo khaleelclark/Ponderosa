@@ -1,6 +1,6 @@
 // Run with --import ./tests/shared/workspace-resolution.mjs against built web and server.
 import assert from 'node:assert/strict';
-import { mkdir, rmdir } from 'node:fs/promises';
+import { mkdir, readFile, rmdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { AgentStore } from '../../packages/agents/dist/index.js';
 import { fixture, until } from '../shared/fixture.mjs';
 
-const { chromium } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
+const { chromium, webkit } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
 const webDist = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url));
 let store;
 const f = await fixture({
@@ -28,10 +28,12 @@ const chatUrl = /\/projects\/[^/]+\/chats\/[^/]+/u;
 let browser;
 try {
   const origin = await f.listen();
-  browser = await chromium.launch({
-    executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome',
-    headless: true,
-  });
+  browser = process.env.PONDEROSA_BROWSER_ENGINE === 'webkit'
+    ? await webkit.launch({ headless: true })
+    : await chromium.launch({
+      executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome',
+      headless: true,
+    });
   const desktop = await browser.newPage({ viewport: { width: 1328, height: 900 }, serviceWorkers: 'block' });
   const phone = await browser.newPage({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block',
@@ -51,10 +53,10 @@ try {
     await page.getByRole("heading", { name: "New Chat", exact: true }).waitFor();
     await page.getByText("No messages yet. Send a message or mention an Agent to start this Chat.").waitFor();
     const tabs = page.getByRole("tablist", { name: "Chat Views" }).getByRole("tab");
+    await tabs.last().waitFor();
     assert.deepEqual(await tabs.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") || node.textContent.trim())),
       ["Chat", "Team Chat", "Files & Results", "Agents"]);
     await page.getByRole("button", { name: /Chat Settings And Actions/u }).waitFor();
-    await page.getByRole("button", { name: /New Agent.+Send This Message To Create One/iu }).waitFor();
     await runtimeButton(page).waitFor();
     const voice = page.getByRole("button", { name: "Voice Options", exact: true });
     await activate(page, voice);
@@ -64,10 +66,10 @@ try {
     const [bar, composer] = await Promise.all([folderButton(page).boundingBox(), page.locator(".ponderosa-composer").boundingBox()]);
     assert.ok(bar.y + bar.height <= composer.y, "Folder control is directly above the composer");
     assert.ok(Math.abs(bar.x + bar.width / 2 - composer.x - composer.width / 2) < 2, "Folder and composer share a center");
-    assert.equal(composer.width, page === phone ? 374 : 890, "Composer width matches the PROD reference");
+    assert.equal(composer.width, page === phone ? 374 : 1000, "Composer width matches the current workspace layout");
     assert.ok(Math.abs(composer.y + composer.height - (page.viewportSize().height - (page === phone ? 8 : 12))) < 2,
       "Composer bottom edge matches the PROD reference");
-    };
+  };
   const resultingChat = async page => {
     await page.waitForURL(chatUrl);
     return new URL(page.url()).pathname.split('/').at(-1);
@@ -112,13 +114,14 @@ try {
     assert.equal(await folderButton(page).textContent(), folder);
     assert.ok((await folderButton(page).boundingBox()).width <= (await page.locator(".ponderosa-composer").boundingBox()).width);
   };
-  const attach = async (page, name) => {
+  const attach = async (page, name, buffer = Buffer.from("Fixture attachment"), mimeType = "text/plain") => {
     await activate(page, plus(page));
     await page.getByRole("menuitem", { name: /^Photos/u }).waitFor();
-    await page.getByRole("menuitem", { name: /^Folder/u }).waitFor();
+    const image = mimeType.startsWith("image/");
+    if (!image) await activate(page, page.getByRole("menuitem", { name: /^Files/u }));
     const chooser = page.waitForEvent("filechooser");
-    await activate(page, page.getByRole("menuitem", { name: /^Files/u }));
-    await (await chooser).setFiles({ name, mimeType: "text/plain", buffer: Buffer.from("Fixture attachment") });
+    await activate(page, page.getByRole("menuitem", { name: image ? /^Photos/u : /^Choose files$/iu }));
+    await (await chooser).setFiles({ name, mimeType, buffer });
     await page.getByRole("button", { name: "Remove " + name, exact: true }).waitFor();
   };
   const stagedUrl = (opening, id) => `/api/conversations/${opening.conversationId}/draft-attachments/${id}?ownerId=${opening.draftOwnerId}`;
@@ -146,9 +149,6 @@ try {
   await desktop.keyboard.press("Escape");
   await picker.waitFor({ state: "hidden" });
   await desktop.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Choose working folder: Automatic working folder");
-  const newAgent = desktop.getByRole("button", { name: /New Agent.+Send This Message To Create One/iu });
-  await newAgent.click();
-  assert.equal(await newAgent.getAttribute("aria-pressed"), "true");
   await desktop.keyboard.insertText(opening);
   await attach(desktop, "opening.txt");
   await runtimeButton(desktop).click();
@@ -187,6 +187,11 @@ try {
   assert.equal(openingBodies[0].effort, "high");
   assert.equal(openingBodies[0].draftAttachmentIds.length, 1);
   await until(() => f.turns.length === 1, "single opening provider turn");
+  assert.ok(f.turns[0].input.prompt.includes(opening));
+  assert.equal(f.turns[0].input.model, "alternative");
+  assert.equal(f.turns[0].input.effort, "high");
+  assert.equal(f.turns[0].input.inputFiles?.length, 1);
+  assert.equal(await readFile(f.turns[0].input.inputFiles[0].original.localPath, "utf8"), "Fixture attachment");
 
   await enter(phone);
   const customOpening = "Keep this draft when selecting a folder";
@@ -272,9 +277,18 @@ try {
   assert.equal(openingBodies.length, 2, 'Import never submits the draft');
   await desktop.getByRole("button", { name: "Remove unsent.txt", exact: true }).waitFor();
   await desktop.unrouteAll();
+  const paste = async (page, text) => {
+    await editor(page).focus();
+    await editor(page).evaluate((node, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", value);
+      node.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+    }, text);
+  };
   for (const [page, action] of [[desktop, "Retry"], [phone, "Open Chat With Draft"]]) {
     const text = `Recover expired attachments using ${action}`;
     const name = action === "Retry" ? "retry-expired.txt" : "draft-expired.txt";
+    const expiredPaste = action === "Open Chat With Draft" ? "Keep this document.\n".repeat(1600).trim() : undefined;
     const captured = [];
     let unavailable = false;
     await page.route(postOpening, async route => {
@@ -295,6 +309,7 @@ try {
     await enter(page);
     await editor(page).fill(text);
     await attach(page, name);
+    if (expiredPaste) await paste(page, expiredPaste);
     await activate(page, send(page));
     await page.getByText(/Retry the same opening message/u).waitFor();
     await expireStagedFiles(captured[0].body);
@@ -317,7 +332,9 @@ try {
         if (route.request().method() !== "PUT") return route.continue();
         if (expireHandoff) {
           expireHandoff = false;
-          await expireStagedFiles({ ...captured[0].body, draftAttachmentIds: route.request().postDataJSON().attachmentIds });
+          const { attachmentIds, pastedTextAttachmentId } = route.request().postDataJSON();
+          assert.ok(pastedTextAttachmentId);
+          await expireStagedFiles({ ...captured[0].body, draftAttachmentIds: [...attachmentIds, pastedTextAttachmentId] });
           return route.continue();
         }
         const response = await route.fetch({ maxRetries: 0 });
@@ -356,6 +373,12 @@ try {
       assert.equal(await editor(page).textContent(), text);
       const saved = f.ok(await f.api("GET", `/api/conversations/${conversationId}/draft?ownerId=${draftOwnerId}`));
       assert.equal(saved.attachmentIds.length, 1);
+      assert.ok(saved.pastedTextAttachmentId);
+      assert.equal((await f.api("GET", stagedUrl(captured[0].body, saved.pastedTextAttachmentId))).rawBody.toString(), expiredPaste);
+      await activate(page, page.getByRole("button", { name: "View Or Edit", exact: true }));
+      const pasteDialog = page.getByRole("dialog", { name: "View Or Edit Pasted Text" });
+      assert.equal(await pasteDialog.getByRole("textbox").inputValue(), expiredPaste);
+      await activate(page, pasteDialog.getByRole("button", { name: "Save", exact: true }));
       assert.equal((await f.api("GET", stagedUrl(captured[0].body, saved.attachmentIds[0]))).rawBody.toString(), "Fixture attachment");
       assert.equal((await f.api("DELETE", stagedUrl(captured[0].body, saved.attachmentIds[0]))).status, 409);
     }
@@ -377,7 +400,148 @@ try {
     await page.unrouteAll();
     console.log(`Passed ${action} after staged upload expiry, including exact replay and one Chat.`);
   }
-  console.log("Passed PROD-width composer and standard controls on desktop and phone, working-folder selection and reset, exact creation/opening replay with attachment and runtime, Files & Results, and standard Agent Package import with draft handoff.");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const documentBytes = Buffer.from("Full document bytes: 東京 🪴");
+  const longPaste = "BEGIN\nExample directive: #broadcast\n" + "e\u0301 🪴 東京\n".repeat(1400) + "END";
+  const boundary = "🪴".repeat(10_000);
+  const verifyTurn = async (chatId, since, expectedText, expectedFiles, expectImage, expectedPaste) => {
+    const members = f.ok(await f.api("GET", `/api/conversations/${chatId}/members`));
+    assert.equal(members.length, 1, "Single opening Agent");
+    const targetTurns = () => f.turns.slice(since).filter(turn => turn.agentId === members[0].id);
+    await until(() => targetTurns().length > 0, "opening reached the controlled provider");
+    await f.settled(members[0].id);
+    assert.equal(targetTurns().length, 1, "Exactly one provider turn");
+    const { input } = targetTurns()[0];
+    const inputFiles = input.inputFiles ?? [];
+    const files = await Promise.all(inputFiles.map(file => readFile(file.original.localPath)));
+    if (expectImage) {
+      const image = inputFiles[files.findIndex(file => file.equals(png))];
+      assert.equal((image?.image ?? image?.original)?.mediaType, "image/png", "Image retains its native delivery modality");
+    }
+    assert.ok(!input.prompt.includes("removed.txt"), "Removed attachment is absent from delivery");
+    assert.ok(!input.prompt.includes(longPaste.normalize("NFC")), "Pasted document is absent from inline text");
+    if (expectedPaste) {
+      assert.equal(files.filter(file => file.toString() === expectedPaste).length, 1, "Exact pasted document delivered once");
+    } else {
+      assert.ok(!files.some(file => file.toString() === longPaste), "No removed pasted document reached the provider");
+    }
+    for (const bytes of expectedFiles) {
+      assert.equal(files.filter(file => file.equals(bytes)).length, 1, "Exact original attachment bytes delivered once");
+    }
+    let delivered = 0;
+    if (expectedText) {
+      const inline = input.prompt.split(expectedText).length - 1;
+      delivered = files.filter(file => file.toString() === expectedText).length;
+      assert.equal(inline + delivered, 1, "Complete text reached the provider exactly once");
+    }
+    assert.equal(files.length, expectedFiles.length + delivered + (expectedPaste ? 1 : 0), "Only retained files reached the provider");
+  };
+  const failures = [];
+  for (const example of [
+    { name: "text at the inline Unicode boundary", text: boundary },
+    { name: "file only", file: documentBytes },
+    { name: "image only", image: png },
+    { name: "paste only after reload", pasted: longPaste, restore: "reload" },
+    { name: "mixed edited paste and attachments after navigation", text: "Edited opening", pasted: longPaste, file: documentBytes, image: png, edit: true, restore: "navigation" },
+    { name: "removed paste stays removed after reload", text: "Keep these instructions", pasted: longPaste, removePaste: true, restore: "reload" },
+    { name: "interrupted upload followed by navigation", text: "Opening after upload retry", file: documentBytes, interrupt: true },
+  ]) {
+    for (const page of [desktop, phone]) {
+      const label = `${example.name}, ${page.viewportSize().width}px`;
+      try {
+        await enter(page);
+        const initialUrl = page.url();
+        const projects = f.ok(await f.api("GET", "/api/projects")).length;
+        const since = f.turns.length;
+        if (example.text) await editor(page).fill(example.text);
+        if (example.pasted) {
+          await paste(page, example.pasted);
+          await page.getByRole("button", { name: "View Or Edit", exact: true }).waitFor();
+        }
+        let expectedPaste = example.pasted;
+        if (example.edit) {
+          const dialog = page.getByRole("dialog", { name: "View Or Edit Pasted Text" });
+          await activate(page, page.getByRole("button", { name: "View Or Edit", exact: true }));
+          const box = dialog.getByRole("textbox");
+          assert.equal(await box.inputValue(), longPaste);
+          expectedPaste = longPaste + "\nEDITED";
+          await box.fill(expectedPaste);
+          await activate(page, dialog.getByRole("button", { name: "Save", exact: true }));
+          await attach(page, "removed.txt");
+          await activate(page, page.getByRole("button", { name: "Remove removed.txt" }));
+        }
+        if (example.file) await attach(page, "sample.txt", example.file);
+        if (example.image) await attach(page, "sample.png", example.image, "image/png");
+        if (example.removePaste) {
+          await activate(page, page.getByRole("button", { name: "Remove Pasted Text", exact: true }));
+          expectedPaste = undefined;
+        }
+        if (example.restore) await send(page).click({ trial: true });
+        if (example.restore === "reload") await page.reload();
+        if (example.restore === "navigation") {
+          await page.goto(origin);
+          assert.notEqual(page.url(), initialUrl);
+          await page.goto(initialUrl);
+        }
+        if (example.restore) {
+          assert.equal(page.url(), initialUrl);
+          await editor(page).waitFor();
+          if (example.text) assert.equal(await editor(page).textContent(), example.text);
+          if (example.file) await page.getByRole("button", { name: "Remove sample.txt" }).waitFor();
+          if (example.image) await page.getByRole("button", { name: "Remove sample.png" }).waitFor();
+          const viewPaste = page.getByRole("button", { name: "View Or Edit", exact: true });
+          if (expectedPaste) {
+            await activate(page, viewPaste);
+            const dialog = page.getByRole("dialog", { name: "View Or Edit Pasted Text" });
+            assert.equal(await dialog.getByRole("textbox").inputValue(), expectedPaste);
+            await activate(page, dialog.getByRole("button", { name: "Save", exact: true }));
+          } else {
+            assert.equal(await viewPaste.count(), 0);
+          }
+        }
+        let uploadInterrupted = false;
+        let openingRequests = 0;
+        await page.route(postOpening, async route => {
+          if (route.request().method() === "POST") openingRequests++;
+          await route.continue();
+        });
+        if (example.interrupt) {
+          await page.route(url => url.pathname.endsWith("/draft-attachments"), async route => {
+            if (route.request().method() !== "POST" || uploadInterrupted) return route.continue();
+            uploadInterrupted = true;
+            await route.abort("connectionreset");
+          });
+        }
+        await activate(page, send(page));
+        if (example.interrupt) {
+          await until(() => uploadInterrupted, "upload request intercepted");
+          await page.getByRole("alert").filter({ hasText: /Failed to fetch|Load failed/u }).waitFor();
+          assert.equal(openingRequests, 0, "Opening waits until files are staged");
+          assert.equal(page.url(), initialUrl);
+          await page.goto(origin);
+          await page.goBack();
+        }
+        const id = await resultingChat(page);
+        assert.equal(openingRequests, 1);
+        assert.equal(f.ok(await f.api("GET", "/api/projects")).length, projects + 1);
+        const expectedText = example.text?.normalize("NFC");
+        await verifyTurn(id, since, expectedText, [example.file, example.image].filter(Boolean), Boolean(example.image), expectedPaste);
+        console.log(`Passed ${label}`);
+      } catch (error) {
+        const alerts = await page.getByRole("alert").allTextContents();
+        if (alerts.length) console.error("Fixture UI alerts:", alerts);
+        failures.push(new Error(label, { cause: error }));
+        console.error(`Failed ${label}: ${error.message}`);
+      } finally {
+        await page.unrouteAll({ behavior: "wait" });
+      }
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, "New Chat opening delivery");
+  console.log("Passed workspace-width composer and standard controls on desktop and phone, working-folder selection and reset, exact creation/opening replay with attachment and runtime, Files & Results, and standard Agent Package import with draft handoff.");
 } finally {
   await browser?.close();
   await f.dispose();

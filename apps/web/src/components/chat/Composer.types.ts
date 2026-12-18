@@ -7,6 +7,7 @@ export interface ComposerDraftSnapshot {
   text: string;
   rawText: string;
   files: File[];
+  pastedText?: string;
   ownerId: string;
 }
 
@@ -46,6 +47,14 @@ export interface ComposerProps extends ChatComposerContract {
   runControl?: {paused:boolean;pending:boolean;resumeDisabled:boolean;onPauseResume():void};
   /** Capture the editable draft when a New Chat action needs a saved owner. */
   draftSnapshotRef?: Ref<() => ComposerDraftSnapshot>;
+  /** Editable attachment bytes for an unsaved New Chat. Mounted after recovery. */
+  localDraft?: {
+    text: string;
+    files: File[];
+    pastedText?: string;
+    onChange(files: File[], pastedText: string | undefined): void;
+    onTextChange(text: string): void;
+  };
   draftStorageKey?: string;
   conversationDraftId?: string;
   insertTextRequest?: { id: string; text: string };

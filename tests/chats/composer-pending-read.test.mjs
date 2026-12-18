@@ -65,7 +65,7 @@ function sendHydrationFixture(){
  const chain={ownedRevision:1,clientId:'owned-client',pendingDeletionIds:new Set(),tail:Promise.resolve()};
  const c={feedbackKey:()=>"test-feedback",feedbackAttempt:"test-attempt",notify(){},submittedDraftScope:"owned-scope",Error,Set,Map,Promise,console,cancelled:false,hydrationGeneration:7,draftHydrationGeneration:{current:7},draftRevision:{current:1},draft:{revision:2,attachmentIds:['sent'],attachments:[{id:'sent'}]},
   api:{downloadDraftAttachment:()=>download.promise,putConversationDraft:async(_scope,body)=>{state.stored=[...body.attachmentIds];return{revision:3};},deleteDraftAttachment:async()=>{}},
-  locallyRemovedDraftAttachmentIds:{current:new Set()},pendingText:undefined,draftStorageKey:undefined,inputRef:{current:{isFocused:()=>false}},draftLocallyEdited:{current:true},draftWriteChain:{current:chain},
+  locallyRemovedDraftAttachmentIds:{current:new Set()},pendingText:undefined,draftStorageKey:undefined,usesLocalDraft:false,inputRef:{current:{isFocused:()=>false}},draftLocallyEdited:{current:true},draftWriteChain:{current:chain},
   draftContentGeneration:{current:3},sendingRef:{current:false},setSending(){},textRef:{current:''},setTextState:s=>state.text=s,
   submittedScopeStillActive:()=>true,setPreparedRetry(){},submittedContentGeneration:3,submittedDraftWriteChain:chain,runtimeCommandSubmission:false,submittedDraftScope:'owned-chat',submittedRecovery:undefined,
   submittedText:'',submittedMentionBindings:[],submittedOwnedDraftRevision:1,retireSubmittedDraftText(){},continuationSeedIntent:{current:undefined},selectionIntent:{current:undefined},draftGeneration:{current:1},draftEditVersion:{current:0},draftAttachmentsLocallyEdited:{current:true},unrestoredDraftAttachmentIds:{current:['sent']},

@@ -243,7 +243,7 @@ export function registerAgentCreationRoutes(
           operationId: creationOperation.id,
         });
       }
-      const abandonMutationFreeOperation = (statusCode: number, error: string, code?: string) => {
+      const abandonMutationFreeOperation = (statusCode: number, error: string, code?: string, unavailableAttachmentIds?: string[]) => {
         const current = store.getAgentCreationOperation(creationOperation.id);
         if (!current || current.status !== "preparing" || current.communicationEventId || current.agentIds.length > 0) {
           return reply.code(409).send({
@@ -252,12 +252,13 @@ export function registerAgentCreationRoutes(
             agentIds: current?.agentIds ?? [],
           });
         }
+        const result = { error, ...(code ? { code } : {}), ...(unavailableAttachmentIds ? { unavailableAttachmentIds } : {}) };
         store.updateAgentCreationOperation(current.id, {
           status: "rolled_back",
           lastError: error,
-          ...(code ? { result: { error, code } } : {}),
+          ...(code ? { result } : {}),
         });
-        return reply.code(statusCode).send({ error, ...(code ? { code } : {}) });
+        return reply.code(statusCode).send(result);
       };
       type PlannedHumanCreation = {
         phase: "planned_human_creation";
@@ -396,9 +397,11 @@ export function registerAgentCreationRoutes(
             ),
           ))
         : [];
-      if (draftAttachments.some((attachment) => !attachment)) {
+      const unavailableAttachmentIds = draftAttachmentIds.filter((_, index) => !draftAttachments[index]);
+      if (unavailableAttachmentIds.length) {
         // Fence the old payload before a client can retry with replacement attachments.
-        return abandonMutationFreeOperation(400, "A staged attachment is unavailable.", AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED);
+        return abandonMutationFreeOperation(400, "A staged attachment is unavailable.",
+          AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, unavailableAttachmentIds);
       }
       const hasInitialTurn = Boolean(initialMessage || draftAttachments.length);
       assertOpeningAdmission();
