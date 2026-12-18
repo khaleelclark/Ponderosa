@@ -175,6 +175,7 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
       assert.equal(status.id, 'antigravity');
       assert.equal(status.installed, true);
       assert.equal(status.intakeReady, false);
+      assert.equal(status.managedRuntimeBlocked, true);
       assert.equal(status.modelDiscovery, false);
       assert.equal(status.availabilityDetail, registration.managedRuntimeUnavailableReason);
     }
@@ -183,6 +184,11 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
       payload: { label: 'Refused Antigravity Chat', defaultEngine: 'antigravity' },
     });
     assert.equal(chat.statusCode, 409);
+    const enable = await app.inject({
+      method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: true },
+    });
+    assert.equal(enable.statusCode, 409);
+    assert.equal(enable.json().error, registration.managedRuntimeUnavailableReason);
     const readiness = await app.inject({ url: '/api/diagnostics/ready' });
     assert.equal(readiness.statusCode, 503);
     assert.equal(nativeCalls, 0);

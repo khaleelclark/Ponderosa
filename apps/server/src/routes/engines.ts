@@ -166,6 +166,9 @@ export function registerEngineRoutes(
       if (typeof request.body?.enabled !== "boolean") {
         return reply.code(400).send({ error: "enabled must be a boolean" });
       }
+      if (request.body.enabled && registration.managedRuntimeUnavailableReason) {
+        return reply.code(409).send({ error: registration.managedRuntimeUnavailableReason });
+      }
       const cursor = workspace.cursor();
       workspace.updatePreferences({
         providerAvailability: {

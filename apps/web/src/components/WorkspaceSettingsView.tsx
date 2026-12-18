@@ -740,7 +740,7 @@ function ProviderSettingsSection({
               control={
                 <Switch
                   checked={engine.enabled !== false}
-                  disabled={updatePending}
+                  disabled={updatePending || engine.managedRuntimeBlocked}
                   onChange={(_, enabled) => onToggleEngine(engine.id, enabled)}
                 />
               }

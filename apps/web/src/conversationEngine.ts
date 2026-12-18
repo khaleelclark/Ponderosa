@@ -22,9 +22,10 @@ export function voiceEligibleAgents(agents: readonly AgentDto[], engines: readon
 }
 
 export function engineUnavailableReason(
-  engine: Pick<EngineDto, "authentication" | "intakeReady" | "enabled" | "installed">,
+  engine: Pick<EngineDto, "authentication" | "intakeReady" | "enabled" | "installed" | "managedRuntimeBlocked">,
 ): string | undefined {
   if (engine.installed === false) return "Not installed";
+  if (engine.managedRuntimeBlocked) return "Managed work unavailable";
   if (engine.enabled === false) return "Disabled";
   if (engine.authentication === "checking") return "Checking Sign-In";
   if (engine.authentication === "error") return "Sign-In Check Failed";

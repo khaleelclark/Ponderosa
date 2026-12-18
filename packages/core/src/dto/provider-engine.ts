@@ -292,6 +292,8 @@ export interface ResourceAdmissionDto {
   ioFullPercent?: number;
 }
 export interface EngineDto {
+  /** The current host integration cannot admit managed work for this provider. */
+  managedRuntimeBlocked?: boolean;
   id: EngineId;
   displayName: string;
   /** Ponderosa-dispatched command that opens this provider's quota card. */

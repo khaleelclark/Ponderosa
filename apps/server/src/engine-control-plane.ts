@@ -321,6 +321,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         ...(defaultModel ? { defaultModel } : {}),
         ...(defaultEffort ? { defaultEffort } : {}),
         ...(catalog ? { cliVersion: catalog.cliVersion, modelCatalogFetchedAt: catalog.fetchedAt } : {}),
+        ...(registration.managedRuntimeUnavailableReason ? { managedRuntimeBlocked: true } : {}),
         modelDiscovery: !registration.managedRuntimeUnavailableReason && Boolean(adapter.discoverModelCatalog),
         modelValidation: Boolean(adapter.validateModel),
         modelCatalogKnown: Boolean(catalog) || !adapter.modelSpecificEfforts || models.some((model) => Boolean(model.id)),
