@@ -55,6 +55,7 @@ import {
 import {
   effortSelectionIsCompatible,
   engineIsAvailable,
+  voiceEligibleAgents,
   modelSelectionIsCompatible,
   resolveRuntimeSelection,
   runtimeControlState,
@@ -1160,7 +1161,7 @@ export function AgentDetail({
           voiceContext: tab === "chat" && detail.agent.conversationId ? {
             projectId: detail.agent.projectId,
             conversationId: detail.agent.conversationId,
-            agents: [detail.agent],
+            agents: voiceEligibleAgents([detail.agent], engines),
             selectedAgentId: detail.agent.id,
             lockAgent: true,
             onOpenRecovery: onOpenVoiceReply ?? (() => setTab('chat')),

@@ -30,8 +30,10 @@ import {WorkspaceConnectionNotice} from './WorkspaceConnectionNotice';
 import {WorkspaceRefreshProvider} from './WorkspaceRefreshContext';
 import {WorkspaceConnectionProvider} from './WorkspaceConnectionContext';
 import {useWorkspaceStream} from '../hooks/useWorkspaceStream';
-import {useWorkspacePreferences} from '../hooks/queries';
+import {useEngines,useWorkspacePreferences} from '../hooks/queries';
 import {useWorkspaceFont} from '../hooks/useWorkspaceFont';
+import {useEngineModelCatalogs} from '../hooks/useEngineModelCatalogs';
+import {engineIsAvailable, engineUnavailableReason, enginesWithModelCatalog, resolveRuntimeSelection, runtimeControlState} from '../conversationEngine';
 import {TextSizeSetting} from './TextSizeSetting';
 
 function ConversationNotice({title,cause,onRetry}:{title:string;cause:string;onRetry?():void}):JSX.Element{
@@ -89,8 +91,13 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
    current&&!current.timeZone?{...current,timeZone:result.timeZone}:current)).catch(()=>undefined);
  },[assistant,hasAssistant,savedTimeZone,client]);
  const output=useQuery({queryKey:['output-app',id],enabled:!assistant&&Boolean(id),retry:false,queryFn:({signal})=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(id!)}`,{signal}),refetchInterval:15000});
- const engines=useQuery({queryKey:['output-app-engines'],queryFn:()=>realApi.listEngines()});
+ const engines=useEngines();
  const app=assistant?(status.isError?undefined:status.data?.app):output.data;
+ const modelCatalog=useEngineModelCatalogs(settings?app?.projectId:undefined,engines.data??[]);
+ const settingsEngines=enginesWithModelCatalog(engines.data??[],modelCatalog.catalogs);
+ const settingsEngine=settingsEngines.find(item=>item.id===engine);
+ const runtime=runtimeControlState(settingsEngine,{model,effort:''});
+ const canSaveRuntime=runtime.ready&&(!model||runtime.models.some(item=>item.id===model&&!item.disabled));
  const displayName=app?.title??(assistant?'Assistant':'Chat');
  useEffect(()=>{if(assistant)document.title=`${displayName} · Ponderosa`;},[assistant,displayName]);
  const ownerKey=app?`${app.branchId}:${app.projectId}:${app.chatId}:${app.agentId}`:'';
@@ -238,14 +245,14 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
      {assistant&&<Box component="section" aria-label="Profile"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Profile</Typography><TextField disabled={busy} label="Name" value={name} onChange={event=>{setSaved('');setName(event.target.value);}} error={Boolean(nameError)} helperText={nameError}/><Button variant="contained" disabled={busy||Boolean(nameError)||!nameChanged} onClick={saveName}>Save Name</Button></Stack></Box>}
      <Box component="section" aria-label="Model"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Model</Typography>
      <WorkspaceQueryError read={workspaceRead("workspace","Engines",engines)}/>
-     <TextField disabled={busy||engines.isPending} select label="Provider" value={engine} onChange={event=>{setSaved('');setEngine(event.target.value);setModel(engines.data?.find(item=>item.id===event.target.value)?.defaultModel??'');}}>
+     <TextField disabled={busy||engines.isPending} select label="Provider" value={engine} onChange={event=>{setSaved('');setEngine(event.target.value);setModel(resolveRuntimeSelection(settingsEngines.find(item=>item.id===event.target.value),undefined).model);}}>
       {engine&&!engines.data?.some(item=>item.id===engine)&&<MenuItem value={engine}>{engine}</MenuItem>}
-      {engines.data?.map(item=><MenuItem key={item.id} value={item.id}>{item.displayName}</MenuItem>)}
+      {settingsEngines.map(item=><MenuItem key={item.id} value={item.id} disabled={!engineIsAvailable(item)}>{item.displayName}{engineIsAvailable(item)?'':` — ${engineUnavailableReason(item)}`}</MenuItem>)}
      </TextField>
      <TextField disabled={busy||engines.isPending} select label="Model" SelectProps={{displayEmpty:true}} InputLabelProps={{shrink:true}} value={model} onChange={event=>{setSaved('');setModel(event.target.value);}}>
-      <MenuItem value="">Provider Default</MenuItem>{model&&!engines.data?.find(item=>item.id===engine)?.models.some(item=>item.id===model)&&<MenuItem value={model}>{model}</MenuItem>}{engines.data?.find(item=>item.id===engine)?.models.filter(item=>item.id).map(item=><MenuItem key={item.id} value={item.id}>{item.label}</MenuItem>)}
+      <MenuItem value="">Provider Default</MenuItem>{model&&!runtime.models.some(item=>item.id===model)&&<MenuItem value={model} disabled>{model} — Unavailable</MenuItem>}{runtime.models.map(item=><MenuItem key={item.id} value={item.id} disabled={item.disabled}>{item.label}</MenuItem>)}
      </TextField>
-     <Button variant="contained" disabled={busy||!engine||!runtimeBase?.runtimeSettings||!runtimeChanged} onClick={()=>{if(!runtimeChanged)return;void act(()=>realApi.updateAgent(app.agentId,{activeEngine:engine,model:model.trim()||null,expectedRuntimeSettings:runtimeBase!.runtimeSettings}),'Model Saved',value=>{const patch={engine:value.activeEngine,model:value.model??undefined,runtimeSettings:{activeEngine:value.activeEngine,model:value.model??null,effort:value.effort??null,speed:value.speed??null}};setRuntimeBase({...runtimeBase!,...patch});commitApp(patch);},'runtime');}}>Save Model</Button></Stack></Box>
+     <Button variant="contained" disabled={busy||!canSaveRuntime||!runtimeBase?.runtimeSettings||!runtimeChanged} onClick={()=>{if(!canSaveRuntime||!runtimeChanged)return;void act(()=>realApi.updateAgent(app.agentId,{activeEngine:engine,model:model.trim()||null,expectedRuntimeSettings:runtimeBase!.runtimeSettings}),'Model Saved',value=>{const patch={engine:value.activeEngine,model:value.model??undefined,runtimeSettings:{activeEngine:value.activeEngine,model:value.model??null,effort:value.effort??null,speed:value.speed??null}};setRuntimeBase({...runtimeBase!,...patch});commitApp(patch);},'runtime');}}>Save Model</Button></Stack></Box>
      <Box component="section" aria-label="Automatic Checks"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Automatic Checks</Typography>
      {assistant&&<Typography variant="body2" color="text.secondary">Automatic checks inspect permitted project status at the chosen interval.</Typography>}
      <FormControlLabel control={<Switch disabled={busy} checked={automatic} onChange={(_,value)=>{setSaved('');setAutomatic(value);}}/>} label="Run Automatically"/>

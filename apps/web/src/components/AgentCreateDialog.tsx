@@ -470,7 +470,7 @@ export function AgentCreateForm({
         size="small"
         runtimeSpacing={2}
         hideModelWhenEmpty={!workflowSetup}
-        hideEffortWhenEmpty={!workflowSetup}
+        hideEffortWhenEmpty
       />
   </>;
 

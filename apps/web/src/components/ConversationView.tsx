@@ -48,6 +48,7 @@ import {
 } from "../hooks/queries";
 import {
   engineIsAvailable,
+  voiceEligibleAgents,
   engineUnavailableReason,
   resolveConversationEngine,
   resolveRuntimeSelection,
@@ -973,7 +974,7 @@ export function ConversationView({
             overlay={!auditOnly && <Stack spacing={0.5} sx={{
               position: "absolute", insetInline: 0, bottom: 2, zIndex: 2, pointerEvents: "none",
             }}>
-              <ProviderFailureBanner onOpenError={onOpenProviderError} messages={detailQuery.data.providerFailureMessages ?? messages} hasMore={detailQuery.data.providerFailuresHasMore} onOpenAgent={id => onOpenAgent(id)} agents={identityAgents} projectId={conversation.projectId} />
+              <ProviderFailureBanner engines={engines} onOpenError={onOpenProviderError} messages={detailQuery.data.providerFailureMessages ?? messages} hasMore={detailQuery.data.providerFailuresHasMore} onOpenAgent={id => onOpenAgent(id)} agents={identityAgents} projectId={conversation.projectId} />
               <ChatWorkingAgents conversationId={conversationId} agents={identityAgents} healthByAgentId={healthByAgentId} />
             </Stack>}
             bottomPanel={!auditOnly && <ChatDecisionPanel projectId={conversation.projectId} conversationId={conversationId} active={!agentWorkOpen && activeView === 'main'}
@@ -1273,7 +1274,7 @@ onClose: () => setAgentWorkOpen(false)}} />
             onOpenRecovery: onOpenVoiceReply ?? (id => onOpenAgent(id)),
             projectId: conversation.projectId,
             conversationId,
-            agents: routingAgents,
+            agents: voiceEligibleAgents(routingAgents, engines),
             selectedAgentId: commandTargetAgent?.conversationId === conversationId ? commandTargetAgent.id : undefined,
           } : undefined}
           draftStorageKey={chatStateKey(

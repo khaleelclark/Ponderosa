@@ -180,7 +180,7 @@ export function DictationControls({
           onClick={() => { if (!anchor) return; openCall(buttonRef.current); }}
         >
           <ListItemIcon><PhoneIcon fontSize="small" /></ListItemIcon>
-          <ListItemText primary={inlineVoiceOptions?"Voice Conversation":"Voice Call"} secondary={active || paused ? "Stop dictation first" : !voiceContext ? "Choose a source Chat and Agent" : undefined} />
+          <ListItemText primary={inlineVoiceOptions?"Voice Conversation":"Voice Call"} secondary={active || paused ? "Stop dictation first" : !voiceContext ? "Choose a source Chat and Agent" : !callEligible ? "No available Agent for this Chat" : undefined} />
         </MenuItem>}
         {onVoiceAttachment&&<MenuItem disabled={!anchor||disabled||callOpen||recordingOpen||active||paused||maxRecordingBytes<=0||!recordingContainer} onClick={openRecording}>
           <ListItemIcon><MicNoneIcon fontSize="small"/></ListItemIcon><ListItemText primary="Record Voice Message"/>

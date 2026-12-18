@@ -1,4 +1,5 @@
 import type {
+  AgentDto,
   EffortOption,
   EngineDto,
   ProjectDto,
@@ -12,6 +13,12 @@ export function engineIsAuthenticated(engine: Pick<EngineDto, "authentication"> 
 
 export function engineIsAvailable(engine: Pick<EngineDto, "authentication" | "intakeReady" | "enabled" | "installed"> | undefined): boolean {
   return Boolean(engine && engine.enabled !== false && engine.installed !== false && engineIsAuthenticated(engine) && engine.intakeReady);
+}
+
+/** Calls need an admitted provider for the Agent's saved runtime. Dictation is local. */
+export function voiceEligibleAgents(agents: readonly AgentDto[], engines: readonly EngineDto[]): AgentDto[] {
+  const ready = new Set(engines.filter(engineIsAvailable).map(engine => engine.id));
+  return agents.filter(agent => ready.has(agent.activeEngine));
 }
 
 export function engineUnavailableReason(
@@ -99,7 +106,7 @@ export function engineAvailabilityPresentation(engines: EngineDto[]): {
     return {
       label: "Inactive",
       severity: "default",
-      detail: `${[missingSummary, disabledSummary].filter(Boolean).join(" ")} ${missing.length ? "Install and sign in to Codex or Claude" : "Enable a provider"} to run work.`,
+      detail: `${[missingSummary, disabledSummary].filter(Boolean).join(" ")} ${missing.length ? "Install and sign in to a supported provider" : "Enable a provider"} to run work.`,
     };
   }
   const detail = [

@@ -683,8 +683,8 @@ function ProviderSettingsSection({
       ) : null}
       {engines.length === 0 ? (
         <Alert severity="info">
-          No AI providers are registered yet. Install and authenticate Codex or
-          Claude Code on this host, then refresh Ponderosa.
+          No AI providers are registered yet. Install and sign in to a supported provider
+          on this host, then refresh Ponderosa.
         </Alert>
       ) : null}
       {usageProviders.length > 1 ? (
@@ -774,7 +774,7 @@ function ProviderSettingsSection({
               re-enabled.
             </Typography>
             <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5}>
-              <FormControl fullWidth>
+              <FormControl fullWidth disabled={!modelState.models.length}>
                 <InputLabel id={`settings-model-${engine.id}`}>
                   Saved Model For New Agents
                 </InputLabel>
@@ -809,7 +809,7 @@ function ProviderSettingsSection({
                   <FormHelperText>{selectedModel.detail}</FormHelperText>
                 ) : null}
               </FormControl>
-              <FormControl fullWidth>
+              {efforts.length > 0 && <FormControl fullWidth>
                 <InputLabel id={`settings-effort-${engine.id}`}>
                   Saved Reasoning For New Agents
                 </InputLabel>
@@ -835,10 +835,10 @@ function ProviderSettingsSection({
                     </MenuItem>
                   ))}
                 </Select>
-              </FormControl>
+              </FormControl>}
             </Stack>
             {engine.modelValidation && engine.installed !== false ? <ProviderModelCheck engine={engine} projectId={validationProjectId} model={resolved.model} /> : null}
-            {engine.configuredModels !== undefined ? (
+            {engine.id === "claude" && engine.configuredModels !== undefined ? (
               <>
                 <Typography variant="caption" color="text.secondary" sx={{ mt: 1 }}>
                   Latest follows upgrades; exact IDs stay pinned.
@@ -870,7 +870,7 @@ function ProviderSettingsSection({
                 }
               >
                 {engine.installed === false
-                  ? "Install this provider’s CLI on the host and sign in, then recheck. You can use Ponderosa with either Codex or Claude."
+                  ? "Install this provider’s CLI on the host and sign in, then recheck."
                   : engine.authentication === "authenticated"
                   ? "Provider access needs attention before it can start new work."
                   : "Sign in on this host, then return to Ponderosa. Sign-in will be checked automatically."}

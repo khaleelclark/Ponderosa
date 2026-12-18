@@ -94,7 +94,7 @@ export function inboxRuntimePayloadSnapshot(input: {
   const singleRecipient = input.recipientCount === 1;
   return {
     ...(input.newAgentRequested ? {
-      engine: input.selectedEngineId ?? input.defaultEngine ?? "codex",
+      engine: input.selectedEngineId ?? input.defaultEngine,
     } : {}),
     ...((input.newAgentRequested || singleRecipient) && input.runtime.model
       ? { model: input.runtime.model }
