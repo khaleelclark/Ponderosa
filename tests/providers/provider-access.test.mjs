@@ -198,6 +198,51 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
   }
 });
 
+test('Agent creation and settings reject a blocked runtime without changing the Chat or existing Agent', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-agent-admission-'));
+  const [codex, , antigravity] = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath });
+  codex.isInstalled = () => true;
+  codex.authStatus = async () => ({ authenticated: true });
+  codex.adapter.discoverModelCatalog = undefined;
+  codex.adapter.listModels = () => [{ id: 'fixture-model', label: 'Fixture model', isDefault: true }];
+  const app = createServer({ dataDir: root, logger: false, engines: [codex, antigravity] });
+  const post = (url, payload, key) => app.inject({ method: 'POST', url, payload, headers: { 'idempotency-key': key } });
+  try {
+    const created = await post('/api/chats', { label: 'Existing Chat', defaultEngine: 'codex' }, 'existing-codex-chat');
+    assert.equal(created.statusCode, 200, created.body);
+    const chat = created.json();
+    const url = `/api/projects/${chat.projectId}/agents`;
+    const allowed = { title: 'Existing Agent', engine: 'codex', conversationId: chat.id, idempotencyKey: 'existing-codex-agent' };
+    const original = await post(url, allowed, 'existing-codex-agent');
+    assert.equal(original.statusCode, 200, original.body);
+    const agentId = original.json().id;
+    const payload = { title: 'Refused Agent', engine: 'antigravity', conversationId: chat.id, initialMessage: 'Synthetic opening' };
+    const direct = await post(url, payload, 'refused-direct-agent');
+    assert.equal(direct.statusCode, 409);
+    assert.equal(direct.json().error, antigravity.managedRuntimeUnavailableReason);
+    const preset = await post(`/api/projects/${chat.projectId}/agent-presets`, {
+      name: 'Antigravity fixture', description: 'Synthetic provider selection', guidance: 'Keep the fixture isolated.',
+      engine: 'antigravity', enabled: true,
+    }, 'blocked-agent-preset');
+    assert.equal(preset.statusCode, 201, preset.body);
+    const fromPreset = await post(url, { ...payload, engine: 'codex', presetId: preset.json().id }, 'refused-preset-agent');
+    assert.equal(fromPreset.statusCode, 409);
+    assert.equal(fromPreset.json().error, antigravity.managedRuntimeUnavailableReason);
+    const edited = await app.inject({ method: 'PATCH', url: `/api/agents/${agentId}`, payload: { activeEngine: 'antigravity' } });
+    assert.equal(edited.statusCode, 409);
+    assert.equal(edited.json().error, antigravity.managedRuntimeUnavailableReason);
+    const replay = await post(url, allowed, 'existing-codex-agent');
+    assert.equal(replay.json().replayed, true);
+    assert.equal(replay.json().id, agentId);
+    const members = await app.inject({ url: `/api/conversations/${chat.id}/members` });
+    assert.equal(members.statusCode, 200);
+    assert.deepEqual(members.json().map(agent => [agent.id, agent.activeEngine]), [[agentId, 'codex']]);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('absent or disabled provider discovery/recheck creates no helpers; reinstall recovers without restarting or rerouting', async () => {
   const app = Fastify({ logger: false });
   let installed = false, enabled = true, discoveries = 0, probes = 0, authReads = 0;

@@ -183,6 +183,7 @@ export class AntigravitySession implements RuntimeSession {
   private context?: RuntimeContextUsage;
   private starting?: { cancelled: boolean };
   private closed = false;
+  private sessionAnnounced = false;
   private active?: {
     id: string;
     input: RuntimeTurnInput;
@@ -283,7 +284,6 @@ export class AntigravitySession implements RuntimeSession {
     await this.configure(this.options.model, this.options.effort);
     this.options.signal.throwIfAborted();
     this.options.assertRuntimeCurrent?.();
-    this.events.push({ type: "session", sessionId });
   }
 
   models(): EngineModelOption[] {
@@ -366,7 +366,8 @@ export class AntigravitySession implements RuntimeSession {
       terminal = reason === "end_turn" ? { type: "turn_done" } :
         { type: "error", terminalStatus: "failed", message: `Antigravity stopped the turn: ${reason}` };
     }
-    this.events.push(terminal);
+    if (reason === "cancelled") this.events.push(terminal);
+    else this.emitLiveEvent(terminal);
     return reason === "cancelled";
   }
 
@@ -407,6 +408,15 @@ export class AntigravitySession implements RuntimeSession {
 
   contextUsage() { return this.context; }
 
+  private emitLiveEvent(event: AgentEvent): void {
+    // Session setup is not evidence that the current prompt was accepted.
+    if (!this.sessionAnnounced) {
+      this.sessionAnnounced = true;
+      this.events.push({ type: "session", sessionId: this.engineAgentId });
+    }
+    this.events.push(event);
+  }
+
   private update(notification: JsonRpcNotification): void {
     const params = object(notification.params);
     const update = object(params?.update);
@@ -423,7 +433,7 @@ export class AntigravitySession implements RuntimeSession {
       case "agent_message_chunk":
       case "agent_thought_chunk":
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
-          this.events.push(update.sessionUpdate === "agent_thought_chunk"
+          this.emitLiveEvent(update.sessionUpdate === "agent_thought_chunk"
             ? { type: "reasoning", delta: content.text }
             : { type: "text", delta: content.text });
         }
@@ -434,14 +444,14 @@ export class AntigravitySession implements RuntimeSession {
         if (!identity(id)) break;
         if (update.sessionUpdate === "tool_call" && !turn.tools.has(id)) {
           turn.tools.set(id, false);
-          this.events.push({
+          this.emitLiveEvent({
             type: "tool_call", providerTurnId, id, name: identity(update.title) ? update.title : "Antigravity tool",
             input: update.rawInput ?? {},
           });
         }
         if ((update.status === "completed" || update.status === "failed") && turn.tools.get(id) !== true) {
           turn.tools.set(id, true);
-          this.events.push({
+          this.emitLiveEvent({
             type: "tool_result", providerTurnId, id, output: identity(update.title) ? update.title : update.status,
             isError: update.status === "failed",
           });
@@ -451,7 +461,7 @@ export class AntigravitySession implements RuntimeSession {
       case "usage_update":
         if (count(update.used) && count(update.size) && update.size > 0 && update.used <= update.size) {
           this.context = { usedTokens: update.used, windowTokens: update.size, providerSessionGeneration: this.engineAgentId };
-          this.events.push({
+          this.emitLiveEvent({
             type: "context_usage", ...this.context,
             providerSessionId: this.engineAgentId, providerSessionGeneration: this.engineAgentId,
           });

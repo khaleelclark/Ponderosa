@@ -68,6 +68,10 @@ for await (const line of rl) {
       break;
     case "session/prompt":
       if (mode === "transport") process.exit(5);
+      if (mode === "reject-prompt") {
+        send({ id, error: { code: -32000, message: "Authentication required" } });
+        break;
+      }
       if (["cancel", "cancel-unconfirmed", "cancel-no-reply"].includes(mode)) {
         waiting = id;
         chunk("began");

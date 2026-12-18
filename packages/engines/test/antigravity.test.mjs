@@ -165,6 +165,15 @@ test("degraded transport reports unknown and never repeats the submitted input",
   await assert.rejects(session.startTurn(input), /idle, live/);
 });
 
+test("a rejected prompt cannot turn a setup event into an input receipt", { timeout: 5_000 }, async t => {
+  const { adapter, options } = fixture(t, "reject-prompt");
+  const session = await adapter.openSession(options);
+  await session.startTurn({ ...input, onVerifiedInput() { assert.fail("unexpected input receipt"); } });
+  const seen = await terminal(session.events[Symbol.asyncIterator]());
+  assert.deepEqual(seen.map(event => event.type), ["error"]);
+  assert.equal(seen[0].terminalStatus, "unknown");
+});
+
 test("interruption during asynchronous setup prevents prompt submission", { timeout: 5_000 }, async t => {
   const { adapter, options, trace } = fixture(t);
   const session = await adapter.openSession(options);

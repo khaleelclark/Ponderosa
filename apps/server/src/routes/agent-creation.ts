@@ -370,6 +370,8 @@ export function registerAgentCreationRoutes(
           return { ...legacyExisting, replayed: true };
         }
       }
+      const hostBlocker = engines.get(request.body.engine)?.managedRuntimeUnavailableReason;
+      if (hostBlocker) return abandonMutationFreeOperation(409, hostBlocker);
       const executableOpening = Boolean(initialMessage || draftAttachmentIds.length);
       const assertOpeningAdmission = () => {
         if (executableOpening && workspace.getPreferences().providerAvailability[request.body.engine] === false) {
