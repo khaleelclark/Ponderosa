@@ -209,19 +209,6 @@ export function registerWorkspacePreferenceRoutes(
     }
     if (patch.notifications !== undefined && (typeof patch.notifications !== "object" || patch.notifications === null || Object.entries(patch.notifications).some(([key, value]) => !["directResponses", "broadcasts"].includes(key) || typeof value !== "boolean"))) return reply.code(400).send({ error: "notification preferences must contain supported boolean switches" });
     if (patch.providerAvailability !== undefined && (typeof patch.providerAvailability !== "object" || patch.providerAvailability === null || Object.entries(patch.providerAvailability).some(([key, value]) => !engines.has(key) || typeof value !== "boolean"))) return reply.code(400).send({ error: "provider availability must contain configured engines and boolean values" });
-    if (patch.providerAvailability !== undefined) {
-      const savedAvailability = workspace.getPreferences().providerAvailability;
-      for (const [id, registration] of engines) {
-        if (!registration.managedRuntimeUnavailableReason) continue;
-        if (patch.providerAvailability[id] === true) {
-          return reply.code(409).send({ error: registration.managedRuntimeUnavailableReason });
-        }
-        // Replacing the preference map must preserve an explicit disable for a blocked provider.
-        if (!Object.hasOwn(patch.providerAvailability, id) && savedAvailability[id] === false) {
-          patch.providerAvailability[id] = false;
-        }
-      }
-    }
     if (patch.defaultUsageProvider !== undefined && (typeof patch.defaultUsageProvider !== "string" || !engines.get(patch.defaultUsageProvider)?.adapter.readProviderUsage)) {
       return reply.code(400).send({ error: "default usage provider must expose subscription usage" });
     }
@@ -302,6 +289,19 @@ export function registerWorkspacePreferenceRoutes(
     if(patch.branchFolders!==undefined&&patch.branchFoldersRevision!==previousPreferences.revision)return reply.code(409).send({error:'Branch folders changed; refresh and reapply the folder action.'});
     if(patch.branchFolders?.some(folder=>folder.branchIds.some(id=>!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(id))))return reply.code(400).send({error:'A Branch in this folder is unavailable. Refresh and retry.'});
     delete patch.branchFoldersRevision;
+    if (patch.providerAvailability !== undefined) {
+      const savedAvailability = previousPreferences.providerAvailability;
+      for (const [id, registration] of engines) {
+        if (!registration.managedRuntimeUnavailableReason) continue;
+        if (patch.providerAvailability[id] === true) {
+          return reply.code(409).send({ error: registration.managedRuntimeUnavailableReason });
+        }
+        // Replacing the preference map must preserve an explicit disable for a blocked provider.
+        if (!Object.hasOwn(patch.providerAvailability, id) && savedAvailability[id] === false) {
+          patch.providerAvailability[id] = false;
+        }
+      }
+    }
     const cursor = workspace.cursor();
     const preferences = workspace.updatePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
     // The store owns normalization; compare only fields delivered in the prompt.

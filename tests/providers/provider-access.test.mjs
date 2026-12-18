@@ -154,7 +154,7 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   }
 });
 
-test('an installed Antigravity CLI stays visible without admitting managed work or running diagnostics', async () => {
+test('an installed Antigravity CLI stays visible without admitting managed work or running diagnostics', { timeout: 10_000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-admission-'));
   const registration = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath })
     .find(entry => entry.adapter.id === 'antigravity');
@@ -189,10 +189,49 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
     });
     assert.equal(enable.statusCode, 409);
     assert.equal(enable.json().error, registration.managedRuntimeUnavailableReason);
-    const disable = await app.inject({
-      method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: false },
+    const avatar = await app.inject({
+      method: 'POST', url: '/api/workspace/profile-images', headers: { 'content-type': 'image/png' },
+      payload: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
     });
-    assert.equal(disable.statusCode, 200);
+    assert.equal(avatar.statusCode, 201, avatar.body);
+    const avatarId = avatar.json().avatarId;
+    const [, format, digest] = avatarId.split(':');
+    const avatarFile = path.join('profile-images', `${digest}.${format}`);
+    const { promises: hostFs } = await import('../../packages/native-host/dist/fs.js');
+    const open = hostFs.open;
+    const avatarRead = Promise.withResolvers();
+    const avatarValidationStarted = Promise.withResolvers();
+    const mocked = t.mock.method(hostFs, 'open', async (file, ...args) => {
+      if (typeof file === 'string' && file.endsWith(avatarFile)) {
+        avatarValidationStarted.resolve();
+        await avatarRead.promise;
+      }
+      return open(file, ...args);
+    });
+    const older = app.inject({
+      method: 'PATCH', url: '/api/workspace/preferences',
+      payload: {
+        providerAvailability: {},
+        profile: { displayName: 'Fixture operator', handle: 'fixture-operator', avatarId },
+      },
+    }).then(response => response);
+    try {
+      await Promise.race([
+        avatarValidationStarted.promise,
+        older.then(response => { assert.fail(`Preferences finished before avatar validation: ${response.statusCode} ${response.body}`); }),
+      ]);
+      const disable = await app.inject({
+        method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: false },
+      });
+      assert.equal(disable.statusCode, 200);
+    } finally {
+      avatarRead.resolve();
+      mocked.mock.restore();
+      await older;
+    }
+    const replaced = await older;
+    assert.equal(replaced.statusCode, 200, replaced.body);
+    assert.equal(replaced.json().providerAvailability.antigravity, false);
     const patchPreferences = providerAvailability => app.inject({
       method: 'PATCH', url: '/api/workspace/preferences', payload: { providerAvailability },
     });
