@@ -189,6 +189,22 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
     });
     assert.equal(enable.statusCode, 409);
     assert.equal(enable.json().error, registration.managedRuntimeUnavailableReason);
+    const disable = await app.inject({
+      method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: false },
+    });
+    assert.equal(disable.statusCode, 200);
+    const patchPreferences = providerAvailability => app.inject({
+      method: 'PATCH', url: '/api/workspace/preferences', payload: { providerAvailability },
+    });
+    const forbiddenPreference = await patchPreferences({ antigravity: true });
+    assert.equal(forbiddenPreference.statusCode, 409);
+    assert.equal(forbiddenPreference.json().error, registration.managedRuntimeUnavailableReason);
+    const savedPreferences = await app.inject({ url: '/api/workspace/preferences' });
+    assert.equal(savedPreferences.statusCode, 200);
+    assert.equal(savedPreferences.json().providerAvailability.antigravity, false);
+    const omitted = await patchPreferences({});
+    assert.equal(omitted.statusCode, 200);
+    assert.equal(omitted.json().providerAvailability.antigravity, false);
     const readiness = await app.inject({ url: '/api/diagnostics/ready' });
     assert.equal(readiness.statusCode, 503);
     assert.equal(nativeCalls, 0);
