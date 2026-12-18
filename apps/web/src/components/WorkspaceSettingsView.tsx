@@ -871,6 +871,8 @@ function ProviderSettingsSection({
               >
                 {engine.installed === false
                   ? "Install this provider’s CLI on the host and sign in, then recheck."
+                  : engine.managedRuntimeBlocked && engine.authDetail
+                  ? engine.authDetail
                   : engine.authentication === "authenticated"
                   ? "Provider access needs attention before it can start new work."
                   : "Sign in on this host, then return to Ponderosa. Sign-in will be checked automatically."}

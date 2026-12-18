@@ -193,7 +193,8 @@ export function registerEngineRoutes(
       if (current) return current;
       const operationStartedAt = new Date().toISOString();
       const operation = (async (): Promise<EngineDto> => {
-      if (registration.managedRuntimeUnavailableReason || workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
+      if (workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
+      if (registration.managedRuntimeUnavailableReason && !registration.authStatus) return engineDto(registration);
       authStatuses.invalidate(request.params.id);
       let auth: EngineAuthStatus;
       try {
@@ -204,6 +205,7 @@ export function registerEngineRoutes(
         return engineDto(registration);
       }
       if (!auth.authenticated || auth.diagnosticFailure) return engineDto(registration);
+      if (registration.managedRuntimeUnavailableReason) return engineDto(registration, true);
       if (!registration.availabilityProbe) {
         const refreshed = await engineDto(registration, true);
         if (refreshed.intakeReady) {

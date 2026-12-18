@@ -193,7 +193,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       intakeReady: false, reachability: "unverified",
       availabilityDetail: "Provider CLI is not installed on this host. Install it, then recheck sign-in.",
     };
-    if (registration.managedRuntimeUnavailableReason) return {
+    if (registration.managedRuntimeUnavailableReason && !registration.authStatus) return {
       configured: true, installed: true, authentication: "error",
       intakeReady: false, reachability: "unverified",
       availabilityDetail: registration.managedRuntimeUnavailableReason,
@@ -204,7 +204,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         engineAuthStatuses.refreshBeforeExpiry(id, () => registration.authStatus!({ proactiveAuthRefresh: true }));
       }
       auth = registration.authStatus
-        ? await engineAuthStatuses.read(id, registration.authStatus, providerEnabled(id) && resources?.state !== "held")
+        ? await engineAuthStatuses.read(id, registration.authStatus,
+          (providerEnabled(id) || (Boolean(registration.managedRuntimeUnavailableReason)
+            && context.workspace.getPreferences().providerAvailability[id] !== false)) && resources?.state !== "held")
         : { authenticated: true, detail: "runtime registered (authentication status not reported)" };
       resources = context.resourceAdmission?.snapshot(activeRuns.size);
     } catch (error) {
@@ -232,7 +234,11 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       : unknown ? "Provider authentication could not be checked."
       : auth.authenticated
       ? "Provider authentication is available."
-      : "Provider authentication is required.";
+      : id === "antigravity"
+        ? process.platform === "linux"
+          ? "Unlock the Engine account’s keyring and run agy login as that account on this host, then recheck sign-in."
+          : "Unlock the Engine account’s keychain and run agy login as that account on this host, then recheck sign-in."
+        : "Provider authentication is required.";
     const denial = runtimeFailureDetail(id);
     const evidence = engineAvailability.get(id);
     const enabled = providerEnabled(id);
@@ -242,7 +248,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       installed: true,
       authentication: checking ? "checking" : unknown ? "error" : auth.authenticated ? "authenticated" : "unauthenticated",
       ...(auth.billingMode ? { billingMode: auth.billingMode } : {}),
-      intakeReady: enabled && !unknown && auth.authenticated && !cleanupPending && !denial && resources?.state !== "held",
+      intakeReady: !registration.managedRuntimeUnavailableReason && enabled && !unknown && auth.authenticated && !cleanupPending && !denial && resources?.state !== "held",
       ...(resources ? { resourceAdmission: resources } : {}),
       authObservedAt: engineAuthStatuses.snapshot(id).observedAt,
       ...(auth.reason ? { authReason: auth.reason } : {}),
@@ -260,7 +266,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       ...(evidence && !evidence.available
         ? { availabilityCategory: evidence.failureCategory ?? "unknown" }
         : {}),
-      ...(!enabled ? { availabilityDetail: "disabled by the operator; queued work is held" }
+      ...(registration.managedRuntimeUnavailableReason
+        ? { availabilityDetail: registration.managedRuntimeUnavailableReason }
+        : !enabled ? { availabilityDetail: "disabled by the operator; queued work is held" }
         : resources?.state === "held"
         ? { availabilityDetail: "Waiting for host resources. Accepted work remains queued and will resume automatically when headroom recovers." }
         : cleanupPending ? { availabilityDetail: "Provider diagnostic cleanup is pending; replacement remains blocked until the owned process exits." }

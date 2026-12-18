@@ -154,13 +154,14 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   }
 });
 
-test('an installed Antigravity CLI stays visible without admitting managed work or running diagnostics', { timeout: 10_000 }, async t => {
+test('Antigravity sign-in can be rechecked while managed work remains blocked', { timeout: 10_000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-admission-'));
   const registration = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath })
     .find(entry => entry.adapter.id === 'antigravity');
   let nativeCalls = 0;
   const unexpectedNativeCall = async () => { nativeCalls++; throw new Error('Unexpected native call'); };
-  registration.authStatus = unexpectedNativeCall;
+  let authenticated = false;
+  registration.authStatus = async () => ({ authenticated });
   registration.availabilityProbe = unexpectedNativeCall;
   registration.adapter.discoverModelCatalog = unexpectedNativeCall;
   const app = createServer({ dataDir: root, logger: false, engines: [registration] });
@@ -179,6 +180,14 @@ test('an installed Antigravity CLI stays visible without admitting managed work 
       assert.equal(status.modelDiscovery, false);
       assert.equal(status.availabilityDetail, registration.managedRuntimeUnavailableReason);
     }
+    const recheck = () => app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+    const signedOut = await recheck();
+    assert.equal(signedOut.json().authentication, 'unauthenticated');
+    assert.match(signedOut.json().authDetail, /agy login/u);
+    authenticated = true;
+    const signedIn = await recheck();
+    assert.equal(signedIn.json().authentication, 'authenticated');
+    assert.equal(signedIn.json().intakeReady, false);
     const chat = await app.inject({
       method: 'POST', url: '/api/chats', headers: { 'idempotency-key': 'antigravity-refused-chat' },
       payload: { label: 'Refused Antigravity Chat', defaultEngine: 'antigravity' },
