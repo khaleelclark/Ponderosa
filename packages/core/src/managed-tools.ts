@@ -343,7 +343,7 @@ export const PONDEROSA_CREATE_MANAGED_AGENT_TOOL: RuntimeDynamicToolSpec = {
     properties: {
       idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
       title: { type: "string", minLength: 2, maxLength: 60 },
-      engine: { type: "string", enum: ["codex", "claude"] },
+      engine: { type: "string", enum: ["codex", "claude", "antigravity"] },
       model: { type: "string", maxLength: 200 },
       effort: { type: "string", maxLength: 40 },
       text: { type: "string", minLength: 1, description: "Self-contained assignment and acceptance criteria." },
