@@ -1,9 +1,28 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ponderosa Local Browser</title><link rel="stylesheet" href="popup.css"></head><body>
-<h1>Ponderosa</h1><p>Connect this browser window</p><p id="status" role="status"></p>
-<label>Ponderosa address<input id="server" type="url" placeholder="https://your-ponderosa.example" autocomplete="off"></label>
-<label>Pairing code<input id="code" autocomplete="off" spellcheck="false" maxlength="32"></label>
-<label class="consent"><input id="consent" type="checkbox">Allow Ponderosa to view, interact with, open and close all application tabs in this window, including tabs added later.</label>
-<button id="connect">Connect this window</button><button id="pause" hidden>Pause for manual control</button><button id="resume" hidden>Resume browser access</button><button id="disconnect" hidden>Disconnect window</button>
-<small class="manual-hint">Pause access to sign in manually.</small>
-<details><summary>About browser access</summary><small>Use a dedicated window. Access includes viewing, interacting with, opening and closing all application tabs in this window, including tabs added later. Other windows stay outside access.</small><small>You can pause access at any time without losing your pairing. Finish signing in or browsing manually, then choose Resume browser access. No cookies or passwords are copied.</small></details>
-<script type="module" src="popup.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Ponderosa Chrome Sharing</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>Chrome Sharing</h1>
+  <p id="status" role="status"></p>
+  <form id="pair">
+    <label>Ponderosa address <input id="server" type="url" placeholder="https://your-ponderosa.example" autocomplete="off" required></label>
+    <label>Pairing code <input id="code" autocomplete="off" spellcheck="false" maxlength="32" required></label>
+    <button id="connect">Pair with Ponderosa</button>
+  </form>
+  <section id="controls" hidden>
+    <p id="instance"></p>
+    <label class="consent"><input id="share" type="checkbox" role="switch" aria-describedby="sharing-scope">Share all Chrome windows</label>
+    <small id="sharing-scope">Ponderosa can view and interact with HTTPS tabs in all normal windows in this Chrome profile, including tabs you open later. Incognito, Chrome settings and other Chrome profiles stay private. Turn sharing off anytime.</small>
+    <button id="pause" hidden>Take manual control</button>
+    <button id="resume" hidden>Resume sharing</button>
+    <button id="retry-stop" hidden>Retry stopping</button>
+    <button id="forget">Forget pairing</button>
+  </section>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

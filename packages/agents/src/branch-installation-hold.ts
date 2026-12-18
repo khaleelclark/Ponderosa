@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {admissionStatement} from './coordination-v3-admission-statements.js';
 
 /** SQL expressions are internal constants, never caller-provided identifiers.
  * Resources keep this exact plan link while publication is unfinished, even
@@ -13,10 +14,19 @@ export function branchInstallationHoldSql(agent:string,chat:string):string {
          AND held_agent.conversation_id=held_resource.local_id)))`;
 }
 
+const admittedSchemas = new WeakMap<Database.Database, 'none'|'ready'|'partial'>();
+
+/** Called only after the data directory's canonical schema has been verified. */
+export function rememberAdmittedBranchSchema(db: Database.Database): void {
+ admittedSchemas.set(db, branchInstallationTables(db));
+}
+
 /** Legacy coordination-only fixtures may have neither Branch table. A partial
  * schema is not proof of absence and must not authorize a new dispatch. */
 export function branchInstallationTables(db:Database.Database):'none'|'ready'|'partial' {
- const {total}=db.prepare("SELECT count(*) AS total FROM sqlite_master WHERE type='table' AND name IN ('branch_installation_plans','branch_installation_resources')").get() as {total:number};
+ const admitted = admittedSchemas.get(db);
+ if (admitted !== undefined) return admitted;
+ const {total}=admissionStatement(db,"SELECT count(*) AS total FROM sqlite_master WHERE type='table' AND name IN ('branch_installation_plans','branch_installation_resources')").get() as {total:number};
  return total===0?'none':total===2?'ready':'partial';
 }
 export function branchInstallationHeld(db:Database.Database,agentId?:string,conversationId?:string):boolean {
@@ -24,5 +34,5 @@ export function branchInstallationHeld(db:Database.Database,agentId?:string,conv
  const tables=branchInstallationTables(db);
  if(tables==='none')return false;
  if(tables==='partial')return true;
- return Boolean(db.prepare(`SELECT 1 WHERE ${branchInstallationHoldSql('@agentId','@conversationId')}`).get({agentId:agentId??null,conversationId:conversationId??null}));
+ return Boolean(admissionStatement(db,`SELECT 1 WHERE ${branchInstallationHoldSql('@agentId','@conversationId')}`).get({agentId:agentId??null,conversationId:conversationId??null}));
 }

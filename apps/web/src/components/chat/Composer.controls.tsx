@@ -11,7 +11,6 @@ import CloseIcon from "@mui/icons-material/Close";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import { MutationErrorDetails } from "../MutationNotifications";
 import {
-  Alert,
   Box,
   Button,
   ClickAwayListener,
@@ -35,7 +34,6 @@ import {
 import type {
   AgentMentionBindingDto,
   AssetLimitsDto,
-  ConversationDraftConflictDto,
   EngineCommand,
   EngineComposerCapability,
   ArtifactDto,
@@ -44,7 +42,6 @@ import { type RefObject, useEffect, useRef, useState } from "react";
 import { FOLDER_PICKER_NOTE } from "./folderAttachments";
 import { isIOSDevice } from "../../browserPlatform";
 import type { ComposerMenuAction } from "./composerContracts";
-import { compactPreviewText } from "./Composer.helpers";
 import { ComposerMentionStatus } from "./Composer.parts";
 import {
   ComposerEditor,
@@ -64,13 +61,9 @@ export function ComposerNotices({
   error,
   attachmentError = false,
   compactError = false,
-  draftConflict,
   failedDraftContents,
   onShowPastedText,
   onRemovePastedText,
-  onRestoreDraft,
-  onDiscardDraft,
-  restoringDraft,
   mutationLocked,
   onRetryDraftContent,
   onRemoveDraftContent,
@@ -81,13 +74,9 @@ export function ComposerNotices({
   error?: string;
   attachmentError?: boolean;
   compactError?: boolean;
-  draftConflict?: ConversationDraftConflictDto;
   failedDraftContents: Array<{ id: string; name: string }>;
   onShowPastedText(): void;
   onRemovePastedText(): void;
-  onRestoreDraft(): void;
-  onDiscardDraft(): void;
-  restoringDraft: boolean;
   mutationLocked: boolean;
   onRetryDraftContent(id: string): void;
   onRemoveDraftContent(id: string): void;
@@ -152,38 +141,6 @@ export function ComposerNotices({
             </Stack>
         </MutationErrorDetails>
       ))}
-      {draftConflict ? (
-        <Alert
-          severity="warning"
-          sx={{ mb: 1 }}
-          action={
-            <Stack direction="row" spacing={0.5}>
-              <Button color="error" size="small" disabled={restoringDraft || mutationLocked} onClick={onDiscardDraft}>
-                Discard
-              </Button>
-              <Button size="small" disabled={restoringDraft || mutationLocked} onClick={onRestoreDraft}>
-                {restoringDraft ? "Working…" : "Restore"}
-              </Button>
-            </Stack>
-          }
-        >
-          This draft changed elsewhere. Your version is preserved.
-          {draftConflict.displaced.text
-            ? ` Text: “${compactPreviewText(draftConflict.displaced.text)}”`
-            : ""}
-          {draftConflict.displaced.pastedTextAttachmentId
-            ? " It includes pasted text."
-            : ""}
-          {draftConflict.displaced.attachmentIds.length > 0
-            ? ` It includes ${draftConflict.displaced.attachmentIds.length} attachment${draftConflict.displaced.attachmentIds.length === 1 ? "" : "s"}.`
-            : ""}
-          {!draftConflict.displaced.text &&
-          !draftConflict.displaced.pastedTextAttachmentId &&
-          draftConflict.displaced.attachmentIds.length === 0
-            ? " It is an empty draft."
-            : ""}
-        </Alert>
-      ) : null}
     </>
   );
 }
@@ -560,7 +517,8 @@ export function ComposerCapabilityPicker({
 export type ComposerMenuSuggestion =
   | { kind: "command"; command: EngineCommand }
   | { kind: "mention"; handle: string }
-  | { kind: "file"; entry: ArtifactDto };
+  | { kind: "file"; entry: ArtifactDto }
+  | { kind: "computer" };
 
 export function ComposerAutocompleteMenu({
   open,
@@ -606,7 +564,7 @@ export function ComposerAutocompleteMenu({
                 ? "Commands"
                 : hasMentions
                   ? "Agent Tags"
-                  : "Project Files & Results"
+                  : "Tools and Project Files"
             }
             sx={{
               maxHeight: "min(40vh, 360px)",
@@ -626,7 +584,7 @@ export function ComposerAutocompleteMenu({
                       ? suggestion.handle
                       : suggestion.kind === "file"
                         ? suggestion.entry.id
-                        : suggestion.command.name
+                        : suggestion.kind === "computer" ? "computer-use" : suggestion.command.name
                   }
                   id={`${listId}-option-${index}`}
                   role="option"
@@ -642,6 +600,11 @@ export function ComposerAutocompleteMenu({
                 >
                   {suggestion.kind === "mention" ? (
                     `#${suggestion.handle}`
+                  ) : suggestion.kind === "computer" ? (
+                    <Box>
+                      <Typography variant="body2">@Computer</Typography>
+                      <Typography variant="caption" color="text.secondary">Mac Desktop</Typography>
+                    </Box>
                   ) : suggestion.kind === "file" ? (
                     <Box>
                       <Typography variant="body2">

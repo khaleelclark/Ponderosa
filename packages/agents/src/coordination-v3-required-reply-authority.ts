@@ -10,6 +10,8 @@ import { PRIORITY } from "./coordination-v3-activation.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { delegationOriginsForActivation, hasOutstandingDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
+import { requireProviderStartsDrained } from "./provider-start-journal.js";
+import { CoordinationV3SourceEffectsAuthority } from "./coordination-v3-source-effects-authority.js";
 import { providerRecoveryAttempts } from "./coordination-v3-provider-recovery.js";
 
 /** Exact human steer whose provider submission could have taken effect. */
@@ -290,6 +292,56 @@ export class CoordinationV3RequiredReplyAuthority {
   /** Repair at the common terminal-accounting seam, including failures and
    * abandoned leases. A savepoint failure holds recovery durably without
    * rolling back the actual provider outcome or fabricating a Decision. */
+  /** A saved informational answer may be delivered once in a fresh Run
+   * after the original process has exited. Keep the uncertain injection and
+   * original work receipts intact, and hold approvals and ambiguous effects. */
+  recoverInterruptedDecisionAnswers(now: string): void {
+    if (!this.canonicalTaskDecisions) return;
+    const rows = this.sqlite.prepare(`SELECT wake.id,wake.payload_json,run.id runId,run.fencing_token fence,
+        run.agent_id agentId,run.project_id projectId,run.scope_key scopeKey,task.source_id decisionId,injection.id injectionId
+      FROM agent_activations wake
+      JOIN activation_sources task ON task.activation_id=wake.id AND task.source_kind='task_decision'
+      JOIN activation_sources message ON message.activation_id=wake.id AND message.source_kind='message'
+        AND message.source_id='decision:'||task.source_id||':response'
+      JOIN scheduler_run_activations attached ON attached.activation_id=wake.id
+      JOIN scheduler_runs run ON run.id=attached.run_id AND run.agent_id=wake.agent_id AND run.project_id=wake.project_id AND run.scope_key=wake.scope_key
+      JOIN scheduler_prompt_injections injection ON injection.run_id=run.id AND injection.kind='steer'
+        AND injection.state='outcome_unknown' AND injection.submitted_at IS NOT NULL AND injection.acknowledged_at IS NULL
+        AND injection.provider_turn_id IS NULL AND injection.activation_ids_json=json_array(wake.id)
+      WHERE wake.kind='human_message' AND wake.dedupe_key='message:'||message.source_id
+        AND wake.state='outcome_unknown' AND wake.dispatch_policy='steer_or_run'
+        AND run.status='outcome_unknown'
+        AND NOT EXISTS (SELECT 1 FROM provider_process_authority process WHERE process.agent_id=run.agent_id)
+        AND NOT EXISTS (SELECT 1 FROM activation_sources retry WHERE retry.activation_id=wake.id AND retry.source_kind='decision_ack_recovery')
+        AND NOT EXISTS (SELECT 1 FROM scheduler_runs newer WHERE newer.agent_id=run.agent_id AND newer.rowid>run.rowid)
+        AND EXISTS (SELECT 1 FROM required_reply_obligations root WHERE root.run_id=run.id
+          AND root.blocking_decision_id=task.source_id AND (root.state='pending' OR (root.state='satisfied' AND root.delivery_phase='initial')))`)
+      .all() as Array<{id:string;payload_json:string;runId:string;fence:number;agentId:string;projectId:string;scopeKey:string;decisionId:string;injectionId:string}>;
+    for (const row of rows) {
+      try {
+        const decision = this.canonicalTaskDecisions(new Set([row.runId])).find(d=>d.id===row.decisionId);
+        if (!decision?.response || decision.status!=="resolved" || !decision.blocking || decision.mode!=="text" ||
+          decision.approvalScope || decision.continuationRequestIds?.length || decision.coordinationRunId!==row.runId ||
+          decision.agentId!==row.agentId || decision.projectId!==row.projectId ||
+          row.scopeKey!==`conversation:${decision.conversationId}` ||
+          stableJson(record(record(JSON.parse(row.payload_json))?.decision)?.response)!==stableJson(decision.response)) continue;
+        requireProviderStartsDrained(this.sqlite,row.agentId);
+        const effects = new CoordinationV3SourceEffectsAuthority(this.sqlite).inspect({
+          agentId:row.agentId,sourceRunId:row.runId,sourceFence:row.fence,
+        });
+        if (effects.effects.some(effect=>effect.kind!=="communication")) continue;
+      } catch {
+        // Missing or uncertain evidence keeps the exact original delivery held.
+        continue;
+      }
+      this.sqlite.prepare(`INSERT INTO activation_sources (activation_id,source_kind,source_id)
+        VALUES (?,'decision_ack_recovery',?)`).run(row.id,row.injectionId);
+      this.sqlite.prepare(`UPDATE agent_activations SET state='pending',dispatch_policy='next_run',
+        available_at=?,updated_at=?,terminal_at=NULL,terminal_outcome=NULL,last_delivery_error=NULL WHERE id=?`)
+        .run(now,now,row.id);
+    }
+  }
+
   repairCanonicalDecisionWait(runId: string, now: string): boolean {
     const run = this.sqlite.prepare('SELECT agent_id, project_id, scope_key, status FROM scheduler_runs WHERE id=?')
       .get(runId) as { agent_id: string; project_id: string; scope_key: string; status: string } | undefined;

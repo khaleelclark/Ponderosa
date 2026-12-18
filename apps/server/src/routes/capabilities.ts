@@ -1,6 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import {CapabilityPolicyStore,CapabilityPolicyRevisionConflictError,type AgentStore,type BranchStore} from '@ponderosa/agents';
-import {BUILT_IN_CAPABILITIES,CAPABILITY_IDS,connectorCapability,parseConnectorCapabilityId,type Adapter,type EngineRegistration,type EngineCapabilities,type CapabilityCatalogEntry,type CapabilityPolicyResponse,type CapabilityScopeKind,type ConnectedToolsResponse} from '@ponderosa/core';
+import {CapabilityPolicyStore,CapabilityPolicyRevisionConflictError,type AgentStore,type BranchStore,type WorkspaceStore} from '@ponderosa/agents';
+import {BUILT_IN_CAPABILITIES,CAPABILITY_IDS,connectorCapability,parseConnectorCapabilityId,type Adapter,type EngineRegistration,type EngineCapabilities,type CapabilityCatalogEntry,type CapabilityPolicyResponse,type CapabilityScopeKind,type ConnectedToolsResponse,validConnectedToolApproval} from '@ponderosa/core';
 import {activeChatResourceOwner} from '../branch-resource-owner.js';
 import {requestProduct,resourceInProduct} from '../product-scope.js';
 import {providerDynamicTools} from '../runtime-selection.js';
@@ -8,7 +8,10 @@ import {providerDynamicTools} from '../runtime-selection.js';
 type Scope={kind:Extract<CapabilityScopeKind,'product'|'branch'|'chat'|'agent'>;id:string;product:'interactive'|'branches';branchId?:string};
 class CapabilityOwnerError extends Error{}
 interface Context {
+ workspace:WorkspaceStore;
+ publishWorkspaceSince(cursor:number):void;
  store:AgentStore;branches:BranchStore;engines:ReadonlyMap<string,EngineRegistration>;dataDir:string;localMemoryEnabled:boolean;
+ computerUseAvailable?():boolean;
  providerEnabled(id:string):boolean;
  discoverCapabilities(projectId:string,cwd:string,adapter:Adapter,model:string|undefined,refresh:boolean,waitForRefresh?:boolean):Promise<EngineCapabilities>;
  policyChange<T>(apply:()=>T):T;
@@ -17,7 +20,7 @@ interface Context {
 /** One operator contract for both products; runtime authority stays in CapabilityPolicyStore. */
 export function registerCapabilityRoutes(app:FastifyInstance,context:Context):void {
  const {store,branches,engines}=context,policies=new CapabilityPolicyStore(store.sqlite);
- const tools=new Map(providerDynamicTools(context.localMemoryEnabled).map(tool=>[tool.name,tool]));
+ const tools=new Map(providerDynamicTools(context.localMemoryEnabled, true).map(tool=>[tool.name,tool]));
  const selectionsFor=(scope:Scope)=>{
   let partial=false;
   const selections=new Map<string,{projectId:string;cwd:string;engineId:string;model?:string}>();
@@ -34,6 +37,26 @@ export function registerCapabilityRoutes(app:FastifyInstance,context:Context):vo
   }else for(const id of engines.keys())add(`product:${scope.product}`,context.dataDir,id);
   return {selections:[...selections.values()],partial};
  };
+ const approvalPath='/api/workspace/capabilities/tool-approvals';
+ const approvalState=()=>({scope:'installation' as const,rules:context.workspace.getPreferences().connectedToolApprovals??[]});
+ app.get(approvalPath,async()=>approvalState());
+ app.put(approvalPath,async(request,reply)=>{
+  const body=request.body;
+  if(!validConnectedToolApproval(body)||typeof (body as {allow?:unknown}).allow!=='boolean')
+   return reply.code(400).send({error:'An exact Codex MCP action and approval choice are required.'});
+  const {server,tool,allow}=body as typeof body & {allow:boolean};
+  const existing=approvalState().rules;
+  const matches=(rule:typeof existing[number])=>rule.server===server&&rule.tool===tool;
+  if(allow===existing.some(matches))return approvalState();
+  if(allow&&(existing.length>=500||server==='ponderosa'||!engines.has('codex')))
+   return reply.code(400).send({error:'This tool approval cannot be added.'});
+  const rules=(allow?[...existing,{server,tool}]:existing.filter(rule=>!matches(rule)))
+   .sort((a,b)=>a.server.localeCompare(b.server)||a.tool.localeCompare(b.tool));
+  const cursor=context.workspace.cursor();
+  context.workspace.updatePreferences({connectedToolApprovals:rules});
+  context.publishWorkspaceSince(cursor);
+  return approvalState();
+ });
  const available=(id:string)=>Boolean(engines.get(id)&&engines.get(id)!.isInstalled?.()!==false&&context.providerEnabled(id));
  const response=(scope:Scope):CapabilityPolicyResponse=>{
   const policy=policies.get(scope.kind,scope.id)??{scopeKind:scope.kind,scopeId:scope.id,revision:0,restrictedCapabilityIds:[],updatedAt:''};
@@ -42,7 +65,8 @@ export function registerCapabilityRoutes(app:FastifyInstance,context:Context):vo
   const hasProvider=selections.some(selection=>available(selection.engineId));
   const entries:CapabilityCatalogEntry[]=BUILT_IN_CAPABILITIES.filter(item=>scope.product==='branches'||item.categoryId!=='workflow').map(item=>{
    const memory=item.id===CAPABILITY_IDS.memoryRead||item.id===CAPABILITY_IDS.memoryWrite;
-   const reason=memory&&!context.localMemoryEnabled?'Local Memory is not configured on this Engine.':item.categoryId!=='workflow'&&!hasProvider?'No installed, enabled provider is available for this scope.':undefined;
+   const desktop=item.id===CAPABILITY_IDS.computerUse;
+   const reason=desktop&&!context.computerUseAvailable?.()?"No supported Computer Use driver and Codex provider are available on this Engine.":memory&&!context.localMemoryEnabled?'Local Memory is not configured on this Engine.':item.categoryId!=='workflow'&&!hasProvider?'No installed, enabled provider is available for this scope.':undefined;
    const includedTools=(item.runtimeToolNames??[]).flatMap(name=>{const tool=tools.get(name);return tool?[{name,description:tool.description}]:[]});
    if(item.id===CAPABILITY_IDS.managedAgentCreate){const manage=tools.get('ponderosa_manage');if(manage)includedTools.push({name:manage.name,description:`Only its create_agent operation is controlled here. ${manage.description}`})}
    return {...item,available:!reason,...(reason?{unavailableReason:reason}:{}),includedTools,...(!includedTools.length?{toolDetailsReason:item.id===CAPABILITY_IDS.filesystemWrite?'Enforced by the provider’s filesystem sandbox or denied native tools. The provider does not advertise a complete native tool inventory.':item.categoryId==='workflow'?'Enforced at workflow Step boundaries.':reason??'No tool definitions are currently reported.'}:{})};

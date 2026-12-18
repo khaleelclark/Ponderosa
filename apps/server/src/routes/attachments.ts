@@ -1,6 +1,7 @@
 import { retainedChatAttachmentContent, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { retireAttachmentUpload } from "../attachment-upload-lifecycle.js";
+import { ATTACHMENT_UPLOAD_KEY, recoverableUploadId, recoverableUploadName } from "../asset-contracts.js";
 import { AssetError, type AssetStore, contentDisposition } from "../assets.js";
 
 /** Serve only bytes already acquired and fully verified by the attachment owner.
@@ -103,14 +104,19 @@ export function registerAttachmentRoutes(
         return reply.code(404).send({ error: "Chat not found" });
       }
       if(reconcilingAssetAgentIds.has(conversation.id))return reply.code(409).send({error:"Asset cleanup is in progress"});
+      const key = request.headers["idempotency-key"];
+      if (key !== undefined && (typeof key !== "string" || !ATTACHMENT_UPLOAD_KEY.test(key))) {
+        return reply.code(400).send({ error: "invalid Chat upload key" });
+      }
       conversationDeliveryLeases.set(conversation.id, (conversationDeliveryLeases.get(conversation.id) ?? 0) + 1);
       try {
         const asset = await assets.stage({
           projectId: conversation.projectId,
           agentId: conversation.id,
           conversationId: conversation.id,
+          uploadId: key ? recoverableUploadId(["conversation", conversation.id], key) : undefined,
           body: request.body,
-          name: request.headers["x-ponderosa-filename"],
+          name: key ? recoverableUploadName(request.headers["x-ponderosa-filename"]) : request.headers["x-ponderosa-filename"],
           declaredType: String(request.headers["x-ponderosa-media-type"] ?? ""),
         });
         return reply.code(201).send(asset);

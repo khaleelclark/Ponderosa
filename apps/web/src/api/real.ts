@@ -613,8 +613,8 @@ export const realApi = {
   getConversationDraftConflicts(conversationId: string, ownerId: string): Promise<ConversationDraftConflictListDto> {
     return requestJson<ConversationDraftConflictListDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft-conflicts?ownerId=${encodeURIComponent(ownerId)}`);
   },
-  putConversationDraft(conversationId: string, request: PutConversationDraftRequest, signal?: AbortSignal): Promise<ConversationDraftDto> {
-    return requestJson<ConversationDraftDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft`, { method: "PUT", body: JSON.stringify(request satisfies PutConversationDraftRequest), signal });
+  putConversationDraft(conversationId: string, request: PutConversationDraftRequest, signal?: AbortSignal, initializeOnly = false): Promise<ConversationDraftDto> {
+    return requestJson<ConversationDraftDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft`, { method: "PUT", headers: initializeOnly ? { "if-none-match": "*" } : undefined, body: JSON.stringify(request satisfies PutConversationDraftRequest), signal });
   },
   restoreConversationDraftConflict(
     conversationId: string,
@@ -636,7 +636,7 @@ export const realApi = {
       { method: "DELETE" },
     );
   },
-  uploadDraftAttachment(conversationId: string, ownerId: string, file: File, shouldRetry?: () => boolean): Promise<DraftAttachmentDto> {
+  uploadDraftAttachment(conversationId: string, ownerId: string, file: File, shouldRetry?: () => boolean, uploadKey?: string): Promise<DraftAttachmentDto> {
     return retryContendedAttachmentUpload(() => requestJson<DraftAttachmentDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft-attachments`, {
       method: "POST",
       headers: {
@@ -644,6 +644,7 @@ export const realApi = {
         "x-ponderosa-media-type": file.type || "application/octet-stream",
         "x-ponderosa-filename": encodeURIComponent(file.name),
         "x-ponderosa-draft-owner": ownerId,
+        ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
       body: file,
     }), shouldRetry);
@@ -1121,13 +1122,14 @@ export const realApi = {
       body: file,
     }));
   },
-  uploadConversationAttachment(conversationId: string, file: File): Promise<AssetDto> {
+  uploadConversationAttachment(conversationId: string, file: File, uploadKey?: string): Promise<AssetDto> {
     return retryContendedAttachmentUpload(() => requestJson<AssetDto>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
         "x-ponderosa-media-type": file.type || "application/octet-stream",
         "x-ponderosa-filename": encodeURIComponent(file.name),
+        ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
       body: file,
     }));
@@ -1334,8 +1336,11 @@ export const realApi = {
     const base = agentId && runId ? browserPath(projectId, agentId, runId) : `/api/projects/${encodeURIComponent(projectId)}/browser`;
     return requestJson(`${base}/pages`, { method: "POST", body: JSON.stringify({ expectedControlEpoch }) });
   },
-  pairLocalBrowser(projectId: string): Promise<LocalBrowserPairingDto> {
-    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST" });
+  getLocalBrowserPairing(projectId: string): Promise<{ enabled: boolean; desktop?: "macos"; wholeChrome?: boolean }> {
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`);
+  },
+  pairLocalBrowser(projectId: string, mode?: "chrome"): Promise<LocalBrowserPairingDto> {
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser/pair`, { method: "POST", body: JSON.stringify({ mode }) });
   },
   listLocalBrowsers(projectId: string): Promise<LocalBrowserConnectionDto[]> {
     return requestJson(`/api/projects/${encodeURIComponent(projectId)}/local-browser`);
@@ -1398,6 +1403,13 @@ export const realApi = {
           const envelope = JSON.parse(event.data as string) as WorkspaceEventEnvelope;
           cursor = Math.max(cursor ?? 0, envelope.id);
           handlers.onEvent(envelope);
+        });
+        source.addEventListener("workspace_cursor", (event) => {
+          if (!isCurrent()) return;
+          const through = Number(event.lastEventId);
+          if (!Number.isSafeInteger(through) || through <= (cursor ?? 0)) return;
+          cursor = through;
+          handlers.onCursor?.(through);
         });
         source.addEventListener("workspace_status", (event) => {
           if (!isCurrent()) return;

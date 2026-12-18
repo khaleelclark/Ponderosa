@@ -51,6 +51,31 @@ test('confirmed queue deletion fences stale queue/history reads without hiding o
  assert.equal(messageHiddenByQueue(projectMessageDeliveryReceipts([source],[{communicationEventId:'message',deliveryReceipts:[next]}],projected)[0]),false,'New canonical attempt supersedes historical proof');
  client.clear();
 });
+test('recipient deletion clears both queues and keeps the delivered sibling in Chat', () => {
+  const { QueryClient } = require('@tanstack/react-query'), client = new QueryClient();
+  const a = { deliveryId: 'a-delivery', messageId: 'message', targetAgentId: 'a', conversationId: 'chat', status: 'queued' };
+  const b = { deliveryId: 'b-delivery', messageId: 'message', targetAgentId: 'b', conversationId: 'chat', status: 'queued' };
+  const next = { ...a, deliveryId: 'next', messageId: 'newer' };
+  const pending = { targetAgentId: 'a', activationId: a.deliveryId, state: 'queued', queuedForNextRun: true,
+    attemptCount: 1, updatedAt: '2026-12-10T00:00:00Z' };
+  const delivered = { ...pending, activationId: b.deliveryId, targetAgentId: 'b', state: 'delivered',
+    queuedForNextRun: undefined, providerAcknowledged: true };
+  const removed = { ...pending, state: 'cancelled', queuedForNextRun: undefined, queueDeliveryCancelled: true };
+  const source = { id: 'message', communicationEventId: 'message', conversationId: 'chat', deliveryReceipts: [pending, delivered] };
+  client.setQueryData(queryKeys.queuedMessages.conversation('chat'), [a, b, next]);
+  client.setQueryData(queryKeys.queuedMessages.agent('a'), [a, next]);
+  client.setQueryData(queryKeys.agents.detail('a'), { messages: [source] });
+  applyQueuedMessageCancellation(client, { cancelled: true, replayed: false, status: 'cancelled', message: {
+    conversationId: 'chat', communicationEventId: 'message', agentId: 'a', deliveryReceipts: [removed, delivered],
+  } }, a.deliveryId);
+  assert.deepEqual(client.getQueryData(queryKeys.queuedMessages.conversation('chat')), [b, next]);
+  assert.deepEqual(client.getQueryData(queryKeys.queuedMessages.agent('a')), [next]);
+  const projected = client.getQueryData(queryKeys.agents.detail('a')).messages[0];
+  assert.equal(messageHiddenByQueue(projected), false);
+  assert.equal(messageHiddenByQueue(projected, undefined, 'a'), true);
+  assert.equal(messageHiddenByQueue(projected, undefined, 'b'), false);
+  client.clear();
+});
 class CapturedRetirementStorageError extends Error {}
 const widget = name => Object.assign(() => null, { displayName: name });
 const mui = new Proxy({}, { get: (target, name) => target[name] ??= widget(name) });
@@ -97,7 +122,8 @@ function status(extra, api = {}) {
 for (const [extra, expected, compact] of [
   [{ state: 'unconfirmed', taskDecisionRepairHold: true }, /could not verify the Decision status for Reader.s work/u, 'Task Check Held'],
   [{ state: 'run_unconfirmed', providerAcknowledged: true }, /lost contact before confirming whether the work finished/u, 'Work Unconfirmed'],
-  [{ state: 'retry_exhausted', providerAcknowledged: true }, /after 6 attempts; automatic recovery stopped/u, 'Reply Exhausted'],
+  [{ state: 'retry_exhausted', providerAcknowledged: true }, /No reply was published/u, 'Reply needs review'],
+  [{ state: 'cancelled', providerAcknowledged: true, replyRecoveryCancelled: true }, /Reply recovery was cancelled/u, 'Reply cancelled'],
   [{ state: 'cancelled', providerAcknowledged: false }, /cancelled/u, 'Cancelled'],
   [{ state: 'cancelled', providerAcknowledged: true, runStopState: 'stopping' }, /termination has not been confirmed/u, 'Delivered · Stopping'],
   [{ state: 'cancelled', providerAcknowledged: true, runStopState: 'unconfirmed' }, /whether its work stopped is unconfirmed/u, 'Delivered · Stop Unconfirmed'],
@@ -120,10 +146,10 @@ test('Q01 uncertain-work retry requires explicit confirmation and retains its id
   const calls = []; let fail = true;
   const render = status({ state: 'retry_exhausted', providerAcknowledged: true, canRetry: true, retryMayDuplicate: true }, { retryMessageDelivery: async (project, activation, body) => { calls.push({ project, activation, ...body }); if (fail) throw Error('Accepted retry response lost'); } });
   const button = label => render().find(node => node.type === mui.Button && text(node) === label);
-  button('Try Work Again').props.onClick(); assert.equal(calls.length, 0);
+  button('Retry').props.onClick(); assert.equal(calls.length, 0);
   assert.equal(render().find(node => node.type === mui.Dialog).props.open, true);
   button('Cancel').props.onClick(); assert.equal(calls.length, 0);
-  button('Try Work Again').props.onClick(); button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
+  button('Retry').props.onClick(); button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
   assert.ok(render().some(node => node.type === mui.Alert && text(node).includes('response lost')));
   fail = false; button('Try Again Anyway').props.onClick(); await new Promise(setImmediate);
   assert.equal(calls.length, 2); assert.deepEqual(calls[1], calls[0]);

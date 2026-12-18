@@ -1,3 +1,4 @@
+import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, validConnectedToolApproval } from "@ponderosa/core";
 import { steeringPreflight } from "./steering-preflight.js";
 import { answerCodexNativeQuestions } from "./native-questions.js";
 import { codexTurnContent } from "./typed-input.js";
@@ -71,6 +72,8 @@ interface ThreadResponse { thread: { id: string }; model?: string }
 interface TurnResponse { turn: { id: string } }
 interface SteerResponse { turnId: string }
 interface DynamicToolCallParams {
+  threadId?: string;
+  turnId?: string;
   callId?: string;
   tool: string;
   namespace?: string | null;
@@ -127,14 +130,31 @@ interface AppServerSessionOptions extends OpenRuntimeSessionOptions {
 export function codexCapabilityRuntimeOptions(
   sandboxMode: string,
   restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"],
-): { sandboxMode: string; config?: Record<string, Record<string, { enabled: boolean }>> } {
-  const restrictedConnectors = [...new Set(restrictions?.restrictedConnectorNames ?? [])].sort();
+  macHost = process.platform === "darwin",
+): { sandboxMode: string; config?: {
+  features?: { apps?: false; computer_use?: false };
+  apps?: Record<string, { enabled: false }>;
+  mcp_servers?: Record<string, { enabled: false }>;
+} } {
+  // A missing or filtered Ponderosa tool must never restore unmanaged Mac input.
+  const denyNativeDesktop = macHost || restrictions?.filesystemWriteRestricted ||
+    restrictions?.restrictedCapabilityIds.includes(CAPABILITY_IDS.computerUse);
+  const restrictedConnectors = [...new Set([
+    ...(restrictions?.restrictedConnectorNames ?? []),
+    ...(denyNativeDesktop ? ["cua_repl"] : []),
+  ])].sort();
+  const disableApps = restrictedConnectors.includes("codex_app");
+  const disableComputerUse = restrictedConnectors.includes("cua_repl");
+  const otherConnectors = restrictedConnectors.filter(name => name !== "codex_app");
+  const disabled = Object.fromEntries(otherConnectors.map(name => [name, { enabled: false } as const]));
   return {
     sandboxMode: restrictions?.filesystemWriteRestricted ? "read-only" : sandboxMode,
     ...(restrictedConnectors.length ? {
       config: {
-        apps: Object.fromEntries(restrictedConnectors.map(name => [name, { enabled: false }])),
-        mcp_servers: Object.fromEntries(restrictedConnectors.map(name => [name, { enabled: false }])),
+        ...(disableApps || disableComputerUse ? {
+          features: { ...(disableApps ? { apps: false } : {}), ...(disableComputerUse ? { computer_use: false } : {}) },
+        } : {}),
+        ...(otherConnectors.length ? { apps: disabled, mcp_servers: disabled } : {}),
       },
     } : {}),
   };
@@ -583,8 +603,9 @@ export class CodexAppServerSession implements RuntimeSession {
       throw new Error("persistent runtime opening requires a spawn-time termination registrar");
     }
     let session: CodexAppServerSession | undefined;
-    const {sandboxMode:effectiveSandboxMode,config:sessionConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
+    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
     const restrictedConnectors=new Set(opts.capabilityRestrictions?.restrictedConnectorNames??[]);
+    if (restrictedConfig?.features?.computer_use === false) restrictedConnectors.add("cua_repl");
     const nativeApprovalRequests = new Set<string>();
     const pendingNativeApprovals = new Map<string, { turnId: string; controller: AbortController }>();
     const approvalPolicy = opts.handleElicitation ? "on-request" : "never";
@@ -635,7 +656,17 @@ export class CodexAppServerSession implements RuntimeSession {
         }
         if (method === "mcpServer/elicitation/request") {
           if (!opts.handleElicitation) throw new Error("MCP elicitation is unavailable");
-          return opts.handleElicitation(normalizeElicitationRequest(params));
+          const request = object(params);
+          const turnId = request?.turnId;
+          if (!session || request?.threadId !== session.engineAgentId || typeof turnId !== "string") {
+            return { action: "cancel" };
+          }
+          const controller = new AbortController();
+          pendingNativeApprovals.set(String(requestId), { turnId, controller });
+          try {
+            return await opts.handleElicitation(normalizeElicitationRequest(params),
+              AbortSignal.any([opts.signal, controller.signal]));
+          } finally { pendingNativeApprovals.delete(String(requestId)); }
         }
         if (/request[_/]?user[_/]?input|ask[_/]?user[_/]?question/iu.test(method)) {
           throw new Error("Ponderosa cannot display this provider-native question. Call ponderosa_decision so the user receives it in their Chat.");
@@ -645,6 +676,10 @@ export class CodexAppServerSession implements RuntimeSession {
         }
         if (session) await session.validateBillingMode();
         const call = params as DynamicToolCallParams;
+        if (call.tool === PONDEROSA_COMPUTER_USE_TOOL.name && (!session || !session.activeTurnId ||
+            call.threadId !== session.engineAgentId || call.turnId !== session.activeTurnId)) {
+          return { success: false, contentItems: [{ type: "inputText", text: "Computer Use requires the current Codex turn." }] };
+        }
         if (/^(?:request_user_input(?:_async)?|AskUserQuestion)$/iu.test(call.tool)) {
           throw new Error("Ponderosa cannot display this provider-native question. Call ponderosa_decision so the user receives it in their Chat.");
         }
@@ -656,11 +691,52 @@ export class CodexAppServerSession implements RuntimeSession {
         });
         return {
           success: result.success,
-          contentItems: [{ type: "inputText", text: result.text }],
+          contentItems: [
+            { type: "inputText", text: result.text },
+            ...(result.imageUrl ? [{ type: "inputImage", imageUrl: result.imageUrl }] : []),
+          ],
         };
       },
     });
     const cliVersion = codexCliVersion(await rpc.initialize());
+    const approvalRules = (opts.connectedToolApprovals ?? [])
+      .filter(rule => validConnectedToolApproval(rule) && !restrictedConnectors.has(rule.server));
+    let sessionConfig: Record<string, unknown> | undefined = restrictedConfig;
+    const disableComputerUse = restrictedConfig?.features?.computer_use === false;
+    if (approvalRules.length || restrictedConfig?.features?.apps === false || disableComputerUse) {
+      // An override for an absent server would create an invalid MCP entry.
+      const actual = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>("config/read", {
+        cwd: opts.cwd, includeLayers: false,
+      });
+      const servers = { ...restrictedConfig?.mcp_servers } as Record<string, unknown>;
+      // Codex exposes its built-in Apps as codex_app without an MCP transport.
+      // Only add the server override if the same name has a configured transport.
+      const disableConfiguredAppsMcp = restrictedConfig?.features?.apps === false &&
+        Object.hasOwn(actual.config.mcp_servers ?? {}, "codex_app");
+      if (disableConfiguredAppsMcp) servers.codex_app = { enabled: false };
+      // The exact restriction can come from discovery of Codex's generated CUA server.
+      // The feature does not tombstone that server, and an absent TOML entry needs a transport even while disabled.
+      const disableGeneratedCua = disableComputerUse && !Object.hasOwn(actual.config.mcp_servers ?? {}, "cua_repl");
+      if (disableGeneratedCua) servers.cua_repl = { enabled: false, command: process.execPath, args: ["--version"] };
+      const tools = new Map<string, Map<string, { approval_mode: "approve" }>>();
+      for (const rule of approvalRules) {
+        if (!actual.config.mcp_servers || !Object.hasOwn(actual.config.mcp_servers, rule.server)) continue;
+        const serverTools = tools.get(rule.server) ?? new Map();
+        serverTools.set(rule.tool, { approval_mode: "approve" });
+        tools.set(rule.server, serverTools);
+      }
+      for (const [name, approved] of tools) {
+        const server = object(actual.config.mcp_servers?.[name]);
+        // Thread overrides can supersede the app-server CLI connector binding.
+        const stdio = typeof server?.command === "string"
+          ? { command: server.command, args: server.args ?? [] }
+          : {};
+        Object.defineProperty(servers, name, {
+          value: { ...stdio, tools: Object.fromEntries(approved) }, enumerable: true,
+        });
+      }
+      if (tools.size || disableConfiguredAppsMcp || disableGeneratedCua) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
+    }
     if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
     opts.assertRuntimeCurrent?.();
     const fork = opts.transcriptFork ? await forkCodexTranscript(rpc,opts.transcriptFork.sourceSessionId,opts.transcriptFork.throughId,() => {
@@ -1130,6 +1206,7 @@ export class CodexAppServerSession implements RuntimeSession {
     input.assertCurrent?.();
     this.seedHistory.splice(0);
     const providerModelGeneration = this.providerModelGeneration;
+    input.beforeSubmit?.();
     const response = await this.rpc.request<TurnResponse>("turn/start", {
       threadId: this.engineAgentId,
       input: content,
@@ -1159,13 +1236,14 @@ export class CodexAppServerSession implements RuntimeSession {
     await this.validateBillingMode();
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
-    if (!this.activeTurnId) return { status: "not_active" };
+    const turnId = this.activeTurnId;
+    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active" };
     const content = codexTurnContent(input);
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
-        expectedTurnId: this.activeTurnId,
+        expectedTurnId: turnId,
         input: content,
         ...(input.clientMessageId ? { clientUserMessageId: input.clientMessageId } : {}),
       }, null);
@@ -1178,8 +1256,8 @@ export class CodexAppServerSession implements RuntimeSession {
         return { status: "not_steerable", reason: rpcError?.message };
       }
       if (/no active turn|turn.*not found|expectedTurnId/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
-        this.activeTurnId = undefined;
-        return { status: "not_active", reason: rpcError?.message };
+        if (this.activeTurnId === turnId) this.activeTurnId = undefined;
+        return { status: "turn_ended", reason: rpcError?.message };
       }
       throw error;
     }
@@ -1651,12 +1729,17 @@ export function mapCodexAppServerNotification(
   if (notification.method !== "item/started" && notification.method !== "item/completed") return [];
   const item = object(params?.item);
   if (!item || typeof item.type !== "string") return [{ type: "work_start", kind: "native_tool" }];
+  const providerTurnId = typeof params?.turnId === "string" && params.turnId ? params.turnId : undefined;
+  const operationAlias = typeof item.callId === "string" && item.callId && item.callId !== item.id
+    ? item.callId : undefined;
+  const scope = providerTurnId ? { providerTurnId, ...(operationAlias ? { operationAlias } : {}) } : {};
   if (notification.method === "item/started" && (item.type === "commandExecution" || item.type === "fileChange")) {
     const boundary: AgentEvent = { type: "work_start", kind: item.type === "commandExecution" ? "command" : "file_change",
       ...(typeof item.id === "string" ? { callId: item.id } : {}) };
     if (item.type === "fileChange" || typeof item.command !== "string") return [boundary];
     return [boundary, {
       type: "command",
+      ...scope,
       command: item.command,
       cwd: typeof item.cwd === "string" ? item.cwd : cwd,
       ...(typeof item.id === "string" ? { callId: item.id } : {}),
@@ -1665,6 +1748,7 @@ export function mapCodexAppServerNotification(
   if (notification.method === "item/completed" && item.type === "commandExecution") {
     return [{
       type: "tool_result",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "command",
       output: typeof item.aggregatedOutput === "string" ? sanitizeTerminalOutput(item.aggregatedOutput) : "",
       ...commandOutcome(item.exitCode, item.signal),
@@ -1687,6 +1771,7 @@ export function mapCodexAppServerNotification(
       const value = change as { path?: unknown; kind?: unknown; diff?: unknown };
       return typeof value.path === "string" ? [{
         type: "file_change" as const,
+        ...scope,
         path: value.path,
         kind: mapFileChangeKind(typeof value.kind === "string" ? value.kind : undefined),
         ...(typeof value.diff === "string" ? { diff: value.diff } : {}),
@@ -1698,6 +1783,7 @@ export function mapCodexAppServerNotification(
     if (item.arguments === undefined) return [{ type: "work_start", kind: "native_tool" }];
     return [{
       type: "tool_call",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "mcp",
       name: `${String(item.server ?? "mcp")}.${String(item.tool ?? "tool")}`,
       input: item.arguments,
@@ -1705,20 +1791,21 @@ export function mapCodexAppServerNotification(
   }
   if (notification.method === "item/completed" && item.type === "mcpToolCall") {
     const isError = Boolean(item.error);
-    return [normalizedToolResult(
+    return [{ ...normalizedToolResult(
       typeof item.id === "string" ? item.id : "mcp",
       JSON.stringify(item.result ?? item.error ?? ""),
       isError,
-    )];
+    ), ...scope }];
   }
   if (notification.method === "item/started" && item.type === "dynamicToolCall") {
     if (item.arguments === undefined) return [{ type: "work_start", kind: "native_tool" }];
     const namespace = typeof item.namespace === "string" && item.namespace ? `${item.namespace}.` : "";
     return [{
       type: "tool_call",
+      ...scope,
       id: typeof item.id === "string" ? item.id : "dynamic-tool",
       name: `${namespace}${String(item.tool ?? "tool")}`,
-      input: item.arguments,
+      input: item.tool === PONDEROSA_COMPUTER_USE_TOOL.name ? {} : item.arguments,
     }];
   }
   if (notification.method === "item/completed" && item.type === "dynamicToolCall") {
@@ -1739,9 +1826,11 @@ export function mapCodexAppServerNotification(
     }
     const normalized = normalizedToolResult(
       typeof item.id === "string" ? item.id : "dynamic-tool",
-      JSON.stringify(item.contentItems ?? []), isError,
+      JSON.stringify(Array.isArray(item.contentItems)
+        ? item.contentItems.filter(content => object(content)?.type !== "inputImage")
+        : []), isError,
     );
-    return [{ ...normalized, ...(voiceReplyStreamId && normalized.isError !== true ? { voiceReplyStreamId, isError: false } : {}) }];
+    return [{ ...normalized, ...scope, ...(voiceReplyStreamId && normalized.isError !== true ? { voiceReplyStreamId, isError: false } : {}) }];
   }
   // A small passive/answer allowlist, rather than a finite tool denylist. Native
   // searches/images/collaboration/review/tool outputs, future and malformed types

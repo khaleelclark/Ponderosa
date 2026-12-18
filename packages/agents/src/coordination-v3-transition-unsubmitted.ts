@@ -26,9 +26,24 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
           OR NOT ${runUnsubmittedSql('run')}
         )
       ))
-    OR (CASE WHEN ${activation}.state='retry_pending'
-      AND ${activation}.kind='human_message' AND ${activation}.prompt_class='human'
-      AND ${activation}.steering_wait_reason IN ('provider_not_ready','provider_unsupported','preparation_retry')
+    OR CASE WHEN ${activation}.state='retry_pending' THEN
+      CASE WHEN (SELECT complete FROM prompt_injection_backfill WHERE singleton=1)=1
+        THEN ${steeringRefusalSql(activation, true)}
+        ELSE ${steeringRefusalSql(activation, false)} END
+      ELSE 0 END)`;
+}
+
+// CASE prevents SQLite from planning a correlated legacy membership walk on
+// the indexed execution path.
+function steeringRefusalSql(activation: string, indexed: boolean): string {
+  const members = (injection: string): string => indexed
+    ? `prompt_injection_members ${injection}_member JOIN scheduler_prompt_injections ${injection}
+        ON ${injection}.id=${injection}_member.injection_id`
+    : `scheduler_prompt_injections ${injection} JOIN json_each(${injection}.activation_ids_json) ${injection}_member`;
+  const matched = (injection: string): string =>
+    `${injection}_member.${indexed ? 'activation_id' : 'value'}=${activation}.id`;
+  return `    ((CASE WHEN ${activation}.state='retry_pending'
+      AND ${activation}.kind IN ('human_message','ordinary_message','urgent_message','coordination_request')
       THEN (
         -- Steer can leave attachments to a completed Run even though none
         -- of the attempts were accepted. Every attempt must agree.
@@ -41,10 +56,9 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
             AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
             AND source.scope_key=${activation}.scope_key
             THEN 1 ELSE 0 END AS refused
-          FROM scheduler_prompt_injections injection
-          LEFT JOIN scheduler_runs source ON source.id=injection.run_id,
-            json_each(injection.activation_ids_json) member
-          WHERE member.value=${activation}.id
+          FROM ${members('injection')}
+          LEFT JOIN scheduler_runs source ON source.id=injection.run_id
+          WHERE ${matched('injection')}
         )
         SELECT coalesce(min(refused),0)=1 AND NOT EXISTS (
           SELECT 1 FROM scheduler_run_activations attached
@@ -62,17 +76,17 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
       -- The unsupported result is a definite no-write refusal. Its cancelled
       -- steer remains exact audit evidence after the old attachment is removed.
       AND EXISTS (
-        SELECT 1 FROM scheduler_prompt_injections refused
-        JOIN scheduler_runs source ON source.id=refused.run_id, json_each(refused.activation_ids_json) member
-        WHERE member.value=${activation}.id AND refused.kind='steer' AND refused.state='cancelled'
+        SELECT 1 FROM ${members('refused')}
+        JOIN scheduler_runs source ON source.id=refused.run_id
+        WHERE ${matched('refused')} AND refused.kind='steer' AND refused.state='cancelled'
           AND refused.submitted_at IS NOT NULL AND refused.terminal_at IS NOT NULL
           AND refused.acknowledged_at IS NULL AND refused.provider_turn_id IS NULL
           AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
           AND source.scope_key=${activation}.scope_key AND source.status='completed'
           AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
           AND NOT EXISTS (
-            SELECT 1 FROM scheduler_prompt_injections prior, json_each(prior.activation_ids_json) prior_member
-            WHERE prior_member.value=${activation}.id AND prior.id<>refused.id
+            SELECT 1 FROM ${members('prior')}
+            WHERE ${matched('prior')} AND prior.id<>refused.id
               AND (prior.state<>'cancelled' OR prior.submitted_at IS NOT NULL
                 OR prior.acknowledged_at IS NOT NULL OR prior.provider_turn_id IS NOT NULL)
           )

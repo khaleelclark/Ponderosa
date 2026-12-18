@@ -87,6 +87,7 @@ export function AgentWorkReceipt({
   focusId,
   inline = false,
   assistantMessages = false,
+  activityLabel,
 }: {
   agentName: string;
   run?: AgentRunDto;
@@ -99,13 +100,14 @@ export function AgentWorkReceipt({
   focusId?: string;
   inline?: boolean;
   assistantMessages?: boolean;
+  activityLabel?: string;
 }): JSX.Element | null {
   const containsFocus =
     run?.id === focusId || entries.some(entry => entry.id === focusId);
-  const [expanded, setExpanded] = useState(containsFocus || (!assistantMessages && active));
+  const [expanded, setExpanded] = useState(containsFocus || ((!assistantMessages || Boolean(activityLabel)) && active));
   useEffect(() => {
-    if (containsFocus || (!assistantMessages && active)) setExpanded(true);
-  }, [active, containsFocus, assistantMessages]);
+    if (containsFocus || ((!assistantMessages || activityLabel) && active)) setExpanded(true);
+  }, [active, containsFocus, assistantMessages, activityLabel]);
   const visibleEntries = useMemo(
     () => receiptActivityEntries(entries, run?.status, assistantMessages),
     [entries, run?.status, assistantMessages],
@@ -121,11 +123,12 @@ export function AgentWorkReceipt({
     ? "1 activity"
     : `${activityCount} activities`;
 
-  if(assistantMessages && !hasVisibleActivity) return null;
+  if(assistantMessages && !hasVisibleActivity && !activityLabel) return null;
   return (
     <Box
-      id={run ? telemetryElementId("runs", run.id) : "unscoped-work"}
+      id={activityLabel ? undefined : run ? telemetryElementId("runs", run.id) : "unscoped-work"}
       component="article"
+      data-chat-scroll-row
       aria-label={run ? `${agentName} Work Details` : "Unscoped Work Details"}
       tabIndex={run?.id === focusId ? -1 : undefined}
       sx={{
@@ -142,6 +145,7 @@ export function AgentWorkReceipt({
           pt: 0,
         }}
       >
+        {activityLabel && <Typography variant="caption" component="div" sx={{fontWeight:650, overflowWrap:"anywhere"}}>{activityLabel}</Typography>}
         <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
           {hasVisibleActivity ? (
             <Button variant="text"

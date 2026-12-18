@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import path from "node:path";
 import {
-  draftRevisionConflicts,
   type AgentStore,
   type WorkspaceStore,
 } from "@ponderosa/agents";
@@ -32,7 +31,7 @@ import {
   type AssetStore,
   type PreparedAssetUpload,
 } from "../assets.js";
-import { RUNTIME_UUID } from "../asset-contracts.js";
+import { ATTACHMENT_UPLOAD_KEY, recoverableUploadId, recoverableUploadName, RUNTIME_UUID } from "../asset-contracts.js";
 import { retireAttachmentUpload } from "../attachment-upload-lifecycle.js";
 
 interface StoredDraftAttachment
@@ -446,10 +445,14 @@ export class DraftService {
     finally { await handle.close(); }
   }
 
-  async reconcileAttachmentCleanup(now = Date.now()): Promise<number> {
+  async reconcileAttachmentCleanup(now = Date.now(), shouldContinue = () => true): Promise<number> {
     let removed = 0;
-    for (const item of this.workspace.draftRecoveryInventory()) this.retireDecisionDraft(item.draftId, item.ownerId);
+    for (const item of this.workspace.draftRecoveryInventory()) {
+      if (!shouldContinue()) return removed;
+      this.retireDecisionDraft(item.draftId, item.ownerId);
+    }
     for (const receipt of this.cleanupAuthority.pendingDraftAttachmentCleanups(now)) {
+      if (!shouldContinue()) break;
       const releaseMutation = this.acquireMutationLease(receipt.draftId);
       if (!releaseMutation) continue;
       try {
@@ -669,6 +672,25 @@ export class DraftService {
       : undefined;
   }
 
+  async replayUpload(
+    draftId: string,
+    ownerId: string,
+    id: string,
+    body: Buffer,
+    prepared: PreparedAssetUpload,
+  ): Promise<DraftAttachmentDto | undefined> {
+    const stored = await this.readStored(draftId, ownerId, id);
+    if (!stored) return undefined;
+    if (stored.name !== prepared.name || stored.mediaType !== prepared.mediaType ||
+        stored.sha256 !== prepared.sha256 || stored.size !== body.length) {
+      throw new AssetError(409, "draft upload key already belongs to different content");
+    }
+    const storedBody = await fs.readFile(this.files(draftId, ownerId, id).body);
+    if (!storedBody.equals(body)) throw new AssetError(409, "saved draft upload is unavailable");
+    this.cleanupAuthority.syncDraftAttachment(draftId, ownerId, id, stored.size);
+    return this.publicAttachment(draftId, ownerId, stored);
+  }
+
   async prepared(
     draftId: string,
     ownerId: string,
@@ -766,7 +788,7 @@ export function registerDraftRoutes(
     WorkspaceStore,
     "cursor" | "discardDraftConflict" | "draftConflictResolution" |
     "getDraft" | "listDraftConflicts" | "putDraft" |
-    "restoreDraftConflict"
+    "restoreDraftConflict" | "wouldDisplaceDraft"
   >,
   maxAttachmentsPerMessage: number,
   publishWorkspaceSince: (cursor: number) => unknown,
@@ -820,6 +842,9 @@ export function registerDraftRoutes(
       return await service.withMutationLock(request.params.id, ownerId, async () => {
         if (!service.canEditOwner(request.params.id, ownerId)) return reply.code(409).send({ error: "The Decision answer draft is no longer editable" });
         const current = workspace.getDraft(request.params.id, ownerId);
+        if (request.headers["if-none-match"] === "*" && (body.expectedRevision !== 0 || current.revision !== 0)) {
+          return reply.code(409).send({ error: "The saved Chat already has a draft. The New Chat draft is retained." });
+        }
         const persist = async () => {
           // No new upload reference may commit after maintenance snapshots
           // this asset owner. Existing references and exact retirement remain safe.
@@ -861,9 +886,14 @@ export function registerDraftRoutes(
             throw error;
           }
         };
+        // Keep missing references in their existing editor for recovery. An alternate
+        // draft must validate them again before it can retain its own references.
+        const displacesDraft = workspace.wouldDisplaceDraft(current, body);
         const referencedIds = [
-          ...(body.captureMetadataOnly ? current.attachmentIds : body.attachmentIds),
-          ...((body.captureMetadataOnly ? current.pastedTextAttachmentId : body.pastedTextAttachmentId) ? [body.captureMetadataOnly ? current.pastedTextAttachmentId! : body.pastedTextAttachmentId!] : []),
+          ...(body.captureMetadataOnly ? [] : body.attachmentIds.filter(id => displacesDraft || !current.attachmentIds.includes(id))),
+          ...(!body.captureMetadataOnly && body.pastedTextAttachmentId &&
+            (displacesDraft || body.pastedTextAttachmentId !== current.pastedTextAttachmentId)
+            ? [body.pastedTextAttachmentId] : []),
           ...(body.pendingSubmissions ?? []).filter(pending => !body.retirePendingSubmissionIds?.includes(pending.idempotencyKey) && !draftPendingSubmissionRetired(current, pending)).flatMap(pending => [
             ...(pending.draftAttachmentIds ?? []), ...(pending.editableDraftAttachmentIds ?? []),
             ...[pending.pastedTextAttachmentId, pending.editablePastedTextAttachmentId].filter((id): id is string => Boolean(id)),
@@ -881,7 +911,6 @@ export function registerDraftRoutes(
             unavailableAttachmentIds,
           });
         }
-        if (draftRevisionConflicts(current, body)) return persist();
         const saved = await persist();
         if (reply.sent || reply.statusCode >= 400) return saved;
         service.enqueueReleasedAttachments(request.params.id, ownerId, current, workspace.getDraft(request.params.id, ownerId));
@@ -1150,54 +1179,39 @@ export function registerDraftRoutes(
             return reply.code(400).send({ error: "draft owner is required" });
           }
           if (!service.canEditOwner(request.params.id, ownerId)) return reply.code(409).send({ error: "The Decision answer draft is no longer editable" });
-          const suppliedName = String(
-            request.headers["x-ponderosa-filename"] ?? "attachment",
-          ).replace(/[\u0000-\u001f\u007f]/g, "");
-          const requestedName =
-            path.basename(suppliedName).slice(0, 240) || "attachment";
-          const id = randomUUID();
-          let reservationId: string;
-          try {
-            reservationId = service.reserveAttachment(
-              request.params.id,
-              ownerId,
-              id,
-              request.body.length,
-            );
-          } catch (error) {
-            if (error instanceof AssetError) {
-              return reply.code(error.statusCode).send({ error: error.message });
-            }
-            throw error;
+          const key = request.headers["idempotency-key"];
+          if (key !== undefined && (typeof key !== "string" || !ATTACHMENT_UPLOAD_KEY.test(key))) {
+            return reply.code(400).send({ error: "invalid draft upload key" });
           }
-          let prepared;
+          const draftId = request.params.id;
+          const id = key ? recoverableUploadId(["draft", draftId, ownerId], key) : randomUUID();
+          let reservationId: string | undefined;
+          const reserve = () => service.reserveAttachment(draftId, ownerId, id, request.body.length);
           try {
-            prepared = await prepareAssetUpload({
-              body: request.body,
-              name: requestedName,
-              declaredType: declaredMediaType,
-            });
-          } catch (error) {
-            service.releaseAttachment(reservationId);
-            if (error instanceof AssetError) {
-              return reply.code(error.statusCode).send({
-                error: `${requestedName}: ${error.message}`,
+            if (!key) reservationId = reserve();
+            const nameHeader = request.headers["x-ponderosa-filename"];
+            const suppliedName = (key ? recoverableUploadName(nameHeader) : String(nameHeader ?? "attachment"))
+              .replace(/[\u0000-\u001f\u007f]/g, "");
+            const requestedName = path.basename(suppliedName).slice(0, 240) || "attachment";
+            let prepared: PreparedAssetUpload;
+            try {
+              prepared = await prepareAssetUpload({
+                body: request.body,
+                name: requestedName,
+                declaredType: declaredMediaType,
               });
+            } catch (error) {
+              if (error instanceof AssetError) throw new AssetError(error.statusCode, `${requestedName}: ${error.message}`);
+              throw error;
             }
-            throw error;
-          }
-          const {
-            name,
-            mediaType,
-            sha256,
-            width,
-            height,
-            preview,
-            previewSha256,
-          } = prepared;
-          try {
-            const attachment = await service.withMutationLock(request.params.id, ownerId, async () => {
-              if (!service.canEditOwner(request.params.id, ownerId)) throw new AssetError(409, "The Decision answer draft is no longer editable");
+            const { name, mediaType, sha256, width, height, preview, previewSha256 } = prepared;
+            const attachment = await service.withMutationLock(draftId, ownerId, async () => {
+              if (!service.canEditOwner(draftId, ownerId)) throw new AssetError(409, "The Decision answer draft is no longer editable");
+              if (key) {
+                const existing = await service.replayUpload(draftId, ownerId, id, request.body, prepared);
+                if (existing) return existing;
+              }
+              const reservation = reservationId ??= reserve();
               service.enqueueAttachmentCleanup(
                 request.params.id,
                 ownerId,
@@ -1228,7 +1242,7 @@ export function registerDraftRoutes(
                 }
                 await writeAtomic(files.metadata, JSON.stringify(metadata));
                 await service.syncAttachmentDirectory(directory);
-                service.settleAttachment(reservationId);
+                service.settleAttachment(reservation);
               } catch (error) {
                 service.enqueueAttachmentCleanup(request.params.id, ownerId, id);
                 throw error;
@@ -1245,7 +1259,7 @@ export function registerDraftRoutes(
             }
             throw error;
           } finally {
-            service.releaseAttachment(reservationId);
+            if (reservationId) service.releaseAttachment(reservationId);
           }
         } finally {
           releaseMutation();

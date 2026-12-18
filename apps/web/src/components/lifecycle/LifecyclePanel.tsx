@@ -6,7 +6,7 @@ import {Alert,Box,Button,MenuItem,Paper,Stack,TextField,Typography} from '@mui/m
 import type {LifecycleDiscoveryPage,MemoryMutationHoldDto,MemoryProvisioningHoldDto} from '@ponderosa/core';
 import {requestJson} from '../../api/real';
 import {currentProductScope} from '../../api/productScope';
-import {lifecycleDiscoveryPage} from './lifecycleDiscovery';
+import {lifecycleDiscoveryPage} from './lifecycleDiscoveryState';
 import {LifecycleReview,type LifecycleKind} from './LifecycleReview';
 import {DestructiveConfirmDialog} from '../ConfirmationDialogs';
 

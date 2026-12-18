@@ -4,6 +4,7 @@ import { hasKnownRetainedMemory } from "../context-transition-admission.js";
 import { pauseOwnedNativeGoal } from "../native-goal-stop.js";
 import { requireCurrentRuntimeInputAccess } from "../runtime-input-files.js";
 import { NativeHistoryAuthority } from "../native-history-authority.js";
+import { committedTextReply } from "../text-reply-receipt.js";
 import { replyStreamCommit } from "../reply-stream-publication.js";
 import { canonicalProviderFailureEvent, redactKnownProviderValues } from "../provider-failure-event.js";
 import {localMemoryFor} from "../local-memory.js";
@@ -97,6 +98,7 @@ export interface ProviderRunExecutionInput {
   activeRun: ActiveRun;
   availableRuntimeTools: RuntimeDynamicToolSpec[];
   capabilityRestrictions:RuntimeCapabilityRestrictions;
+  connectedToolApprovals:import("@ponderosa/core").ConnectedToolApproval[];
   agent: AgentDto;
   agentMessageUrl: string;
   broadcastCanonicalTipId: string | undefined;
@@ -142,9 +144,11 @@ export interface ProviderRunExecutionInput {
   runtimeSessionContractHash: string;
   retainedVerifiedContext: boolean;
   assertRetainedContextPolicy?:()=>void;
+  assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
   workingCopy: ResolvedAgentWorkingCopy;
+  assertAssistantAssignmentCurrent?: () => void;
   inputFiles?: RuntimeInputFile[];
   runtimeAttachmentDirectory: string | undefined;
   runtimeAttachmentCleanupAfterRun: boolean;
@@ -219,6 +223,7 @@ export function startProviderRunExecution(
     activeRun,
     availableRuntimeTools,
     capabilityRestrictions,
+    connectedToolApprovals,
     agent,
     agentMessageUrl,
     broadcastCanonicalTipId,
@@ -259,9 +264,11 @@ export function startProviderRunExecution(
     runtimeSessionContractHash,
     retainedVerifiedContext,
     assertRetainedContextPolicy,
+    assertIndependentWorkflowRefresh,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,
+    assertAssistantAssignmentCurrent,
     inputFiles = [],
     runtimeAttachmentDirectory,
     runtimeAttachmentCleanupAfterRun,
@@ -308,6 +315,11 @@ export function startProviderRunExecution(
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
     let v3PromptInjected = false;
+    const independentWorkflowMarker = store.sqlite.prepare(`
+      SELECT 1 FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id
+      WHERE attached.run_id=? AND source.source_kind='independent_workflow_refresh' LIMIT 1
+    `).get(runId);
     let continuationHandoffConsumed = false;
     let providerWorkObserved = false;
     let projectedProviderNonExecutionEvidence = false;
@@ -387,11 +399,31 @@ export function startProviderRunExecution(
           if (ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && activeRun.voiceReply?.snapshot.state !== "completed") void validateVoiceReplyContext("watchdog");
         }, 250) : undefined;
     try {
+      const scopeKey = coordinationV3.runScopeKey(runId, agent.id);
+      const assertCanonicalRefreshCurrent = () => coordinationV3.assertCanonicalRefreshDispatch({
+        agentId: agent.id, projectId: project.id, scopeKey: scopeKey ?? "",
+        activationIds: v3InjectionId ? coordinationV3.activationIdsForInjection(v3InjectionId, runId) : [],
+        runId, engineId: runtimeEngineId,
+      });
+      const assertRefreshCurrent = () => {
+        if (!independentWorkflowMarker && !assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
+        if (!assertIndependentWorkflowRefresh)
+          throw new Error("Independent workflow refresh has no submission guard.");
+        assertIndependentWorkflowRefresh();
+        return true;
+      };
+      const guardedRefresh = assertRefreshCurrent();
+      let guardedRefreshSubmitted = false;
+      if (guardedRefresh && (resumeSessionId || continuationHandoff || input.nativeAction ||
+          !engine.adapter.openSession || !["codex", "claude"].includes(runtimeEngineId))) {
+        throw new Error("The reviewed continuation requires an exact fresh native turn.");
+      }
       const nativeHistory = new NativeHistoryAuthority(store);
       // Do not consume a pending transcript-fork reservation for the reviewed
       // continuation. takeSeed still checks and reports conflicting holds.
       const reviewedSteeringRun = Boolean(activeRun.v3SchedulerRunId && coordinationV3?.isReviewedSteeringRun(activeRun.v3SchedulerRunId));
-      const nativeSeed = nativeHistory.takeSeed(agent.id,runId,v3FencingToken!,resumeSessionId,!reviewedSteeringRun && Boolean(communicationEventId && store.getCommunicationEvent(agent.projectId,communicationEventId)?.sender.kind==='user'));
+      const nativeSeed = nativeHistory.takeSeed(agent.id,runId,v3FencingToken!,resumeSessionId,!guardedRefresh && !reviewedSteeringRun && Boolean(communicationEventId && store.getCommunicationEvent(agent.projectId,communicationEventId)?.sender.kind==='user'));
+      if (guardedRefresh && nativeSeed) throw new Error("A transcript fork cannot own the reviewed continuation.");
       let nativeForkOpened=false;
       const runCapability = agentMessageCapabilities.get(messageCapability);
       if (!runCapability || runCapability.agentId !== agent.id || runCapability.runId !== runId) {
@@ -476,13 +508,22 @@ export function startProviderRunExecution(
         }
       }
       const assertCurrentRuntimeAccess = (): void => {
+        assertAssistantAssignmentCurrent?.();
+        if (guardedRefresh && !guardedRefreshSubmitted && !assertRefreshCurrent())
+          throw new Error("The reviewed continuation lost its durable reservation.");
         assertRetainedContextPolicy?.();
         if (retainedMemoryInputProof && !retainedMemoryInputProof())
           throw new Error("A previously used memory source or its access changed. The original work remains available for review.");
         const current = runtimeRestrictions(
           new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id, runId), runtimeEngineId,
         );
-        if (newlyRestrictedRuntimeAccess(capabilityRestrictions.restrictedCapabilityIds, current.restrictedCapabilityIds, runtimeEngineId))
+        const currentApprovals = runtimeEngineId === "codex"
+          ? (workspace.getPreferences().connectedToolApprovals ?? []).filter(rule => !capabilityRestrictions.restrictedConnectorNames.includes(rule.server))
+          : [];
+        if (JSON.stringify(currentApprovals) !== JSON.stringify(connectedToolApprovals))
+          throw new Error("Connected tool approvals changed before provider input. Work remains available for review.");
+        if ((guardedRefresh && !guardedRefreshSubmitted && JSON.stringify(current) !== JSON.stringify(capabilityRestrictions)) ||
+            newlyRestrictedRuntimeAccess(capabilityRestrictions.restrictedCapabilityIds, current.restrictedCapabilityIds, runtimeEngineId))
           throw new Error("Access was restricted before provider input. The original work remains available for review.");
       };
       const openPersistentRuntime = async (
@@ -516,10 +557,12 @@ export function startProviderRunExecution(
           environment,
           dynamicTools: availableRuntimeTools,
           capabilityRestrictions,
+          connectedToolApprovals,
           handleDynamicToolCall: createProviderDynamicToolHandler(
             app,
             availableRuntimeTools,
             messageCapability,
+            () => agentMessageCapabilities.get(messageCapability),
           ),
           handleElicitation: async (request, requestSignal) => {
             // Persistent provider sessions outlive the Run that opened them,
@@ -544,6 +587,8 @@ export function startProviderRunExecution(
               return { action: "accept", content: {} };
             }
             const rememberableConfirmation = runtimeElicitations.canRememberForRun(request);
+            const awaitingApproval = request.mode !== "url" && request.blocking !== false &&
+              (rememberableConfirmation || Boolean(nativeApproval && nativeApproval.kind !== "question"));
             const cursor = workspace.cursor();
             const providerName = humanizeProviderName(request.serverName);
             const decision = workspace.createDecision({
@@ -593,6 +638,7 @@ export function startProviderRunExecution(
               blocking: request.mode === "url" || request.blocking !== false,
               runtimeAction: {
                 kind: "mcp_elicitation",
+                ...(awaitingApproval ? { approval: true } : {}),
                 mode: request.mode,
                 serverName: request.serverName,
               },
@@ -608,6 +654,18 @@ export function startProviderRunExecution(
               id: `native-approval:${nativeApproval.sessionId}:${nativeApproval.requestId}`, name: nativeApproval.kind === "question" ? "native_question" : "native_approval", input: nativeApproval });
             const waiting = runtimeElicitations.wait(decision.id, request, requestSignal
               ? AbortSignal.any([currentRun.controller.signal, requestSignal]) : currentRun.controller.signal);
+            if (awaitingApproval) {
+              (currentRun.pendingRuntimeApprovals ??= new Set()).add(decision.id);
+              if (currentRun.ownershipState === "stalled") {
+                currentRun.ownershipState = "running";
+                try { resolveOperationalNotification(`provider-silence:${currentRun.executionId}`, true); }
+                catch { app.log.warn({ agentId: agent.id }, "Could not resolve provider silence notice"); }
+              }
+              void waiting.finally(() => {
+                currentRun.pendingRuntimeApprovals?.delete(decision.id);
+                currentRun.lastEventReceivedAt = new Date().toISOString();
+              });
+            }
             workspace.createNotification({
               projectId: decision.projectId,
               conversationId: decision.conversationId,
@@ -677,7 +735,7 @@ export function startProviderRunExecution(
             rawSession.startTurn===CodexAppServerSession.prototype.startTurn) ||
           (Object.getPrototypeOf(rawSession)===ClaudeStreamSession.prototype &&
             rawSession.startTurn===ClaudeStreamSession.prototype.startTurn);
-        if (reviewedSteeringRun && !qualifiedReviewedTransport) {
+        if ((reviewedSteeringRun || guardedRefresh) && !qualifiedReviewedTransport) {
           await session.close();
           throw new Error("This provider cannot safely start a reviewed continuation; the original delivery remains unknown.");
         }
@@ -773,7 +831,7 @@ export function startProviderRunExecution(
         return operation;
       };
       let persistentRuntime = reusablePersistentRuntime;
-      if(reviewedSteeringRun && persistentRuntime)throw new Error("A reviewed continuation requires a fresh provider process.");
+      if ((reviewedSteeringRun || guardedRefresh) && persistentRuntime) throw new Error("A reviewed continuation requires a fresh provider process.");
       if(nativeSeed && persistentRuntime)throw new Error("Fresh transcript context cannot adopt an existing runtime");
       if (persistentRuntime) {
         let alive = false;
@@ -896,6 +954,13 @@ export function startProviderRunExecution(
           if (event.type === "turn_done" || event.type === "error") return;
         }
       };
+      const submitInput = (providerSessionId?: string): void => {
+        coordinationV3.markPromptSubmitted({
+          injectionId: v3InjectionId!, runId: activeRun.v3SchedulerRunId!,
+          fencingToken: activeRun.v3FencingToken!, providerSessionId,
+        });
+        publishMessageDeliveryChanged(agent.id);
+      };
       const startStream = (sessionId?: string): AsyncIterable<AgentEvent> => sessionId
         ? persistentRuntime
           ? {
@@ -991,6 +1056,17 @@ export function startProviderRunExecution(
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
                       onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
+                      ...(guardedRefresh ? { beforeSubmit: () => {
+                        if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
+                            !renewExecutionLease(agent.id, activeRun) || reusableRuntime(agent.id) !== persistentRuntime)
+                          throw new Error("The reviewed continuation lost its exact fresh Run authority.");
+                        assertCurrentRuntimeAccess();
+                        requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
+                        const session = readProviderSessionIdentifier(persistentRuntime!.session);
+                        assertIndependentWorkflowRefresh?.(session);
+                        submitInput(session);
+                        guardedRefreshSubmitted = true;
+                      } } : {}),
                       assertCurrent: () => {
                         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native turn lost current Run authority");
                         assertSettingsTransitionPolicy?.();
@@ -1095,22 +1171,16 @@ export function startProviderRunExecution(
       const sessionId = resumeSessionId;
       {
         const bufferedSessionEvents: Extract<AgentEvent, { type: "session" }>[] = [];
+        assertAssistantAssignmentCurrent?.();
         if (inputFiles.length && !persistentRuntime) throw new Error("This engine has no typed-file session transport; input was not submitted");
-        requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
+        requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
         await validateSettingsTransitionSources?.();
-        if (activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
-          coordinationV3!.markPromptSubmitted({
-            injectionId: v3InjectionId!,
-            runId: activeRun.v3SchedulerRunId,
-            fencingToken: activeRun.v3FencingToken,
-            providerSessionId: sessionId ?? (persistentRuntime
-              ? readProviderSessionIdentifier(persistentRuntime.session)
-              : undefined),
-          });
-          // Submission is the first durable provider boundary. Refresh message
-          // receipts now; acknowledgement will advance the same receipt to
-          // delivered when the first non-error event arrives.
-          publishMessageDeliveryChanged(agent.id);
+        if (guardedRefresh && !persistentRuntime)
+          throw new Error("The reviewed continuation has no guarded provider submission transport.");
+        if (!guardedRefresh && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
+          submitInput(sessionId ?? (persistentRuntime
+            ? readProviderSessionIdentifier(persistentRuntime.session)
+            : undefined));
         }
         activeRun.voiceReplyTiming ??= {};
         activeRun.voiceReplyTiming.submittedAt ??= new Date().toISOString();
@@ -1460,19 +1530,24 @@ export function startProviderRunExecution(
           const commit=publication?replyStreamCommit(publication,answer,fence):{url:"/api/agent-messages",payload:{text:answer,...(fence?{steeringInjectionId:fence}:{})}};
           const correlation=committingStream.snapshot.presentation==='text'?{token:randomUUID(),streamId:committingStream.snapshot.streamId,sourceId:committingStream.snapshot.messageId}:undefined;
           if(correlation)activeRun.textReplyPublication=correlation;
-          let response;
-          try{response=await app.inject({ method: "POST", url:commit.url,
-            headers: { authorization: `Bearer ${messageCapability}`,...(correlation?{'x-ponderosa-text-publication':correlation.token}:{}) },payload:commit.payload });}
-          finally{if(activeRun.textReplyPublication===correlation)activeRun.textReplyPublication=undefined;}
-          const result = response.json() as { eventId?: string; requestId?:string;updateId?:string; committed?: boolean };
-          if (response.statusCode >= 200 && response.statusCode < 300 && (result.eventId || result.requestId)) {
-            const canonical = result.eventId?coordinationV3.runtimeCommunication(result.eventId):undefined;
-            const requestUpdate=publication?.kind==='request_update'&&result.updateId?coordinationV3.requestLifecycleDetails({projectId:project.id,conversationId:agent.conversationId,recordId:publication.requestId})?.updates.find(update=>update.id===result.updateId):undefined;
-            const binding=canonical?(canonical.payload as {communication?:import('@ponderosa/core').CommunicationEvent})?.communication?.replyStream:requestUpdate?.replyStream;
-            const exact= !correlation || binding?.streamId===correlation.streamId&&binding.sourceId===correlation.sourceId&&binding.runId===runId&&binding.fence===committingStream.snapshot.fence&&binding.steeringInjectionId===committingStream.snapshot.steeringInjectionId;
-            if (activeRun.voiceReply===committingStream&&exact&&(canonical || (publication?.kind==="request_update" && result.requestId===publication.requestId && requestUpdate?.kind===publication.updateKind)) && await validateVoiceReplyContext("publication") && activeRun.voiceReply===committingStream)
-              committingStream.complete(canonical?.createdAt??requestUpdate?.createdAt??new Date().toISOString(),correlation?{eventId:result.eventId,updateId:result.updateId}:undefined);
-            else committingStream.invalidate();
+          let result: { eventId?: string } | undefined;
+          try {
+            const response = await app.inject({ method: "POST", url: commit.url,
+              headers: { authorization: 'Bearer ' + messageCapability, ...(correlation ? { 'x-ponderosa-text-publication': correlation.token } : {}) },
+              payload: commit.payload });
+            if (!correlation && response.statusCode >= 200 && response.statusCode < 300) result = response.json();
+          } catch (error) {
+            if (!correlation) throw error;
+          } finally {
+            if (activeRun.textReplyPublication === correlation) activeRun.textReplyPublication = undefined;
+          }
+          const committed = correlation
+            ? committedTextReply(store, coordinationV3, committingStream.snapshot)
+            : result?.eventId ? coordinationV3.runtimeCommunication(result.eventId) : undefined;
+          if (committed && activeRun.voiceReply === committingStream && await validateVoiceReplyContext("publication") &&
+              activeRun.voiceReply === committingStream) {
+            if ("at" in committed) committingStream.complete(committed.at, committed);
+            else committingStream.complete(committed.createdAt);
           } else committingStream.invalidate();
         } else committingStream.invalidate();
         await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...committingStream.snapshot } });

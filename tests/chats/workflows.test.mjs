@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -24,15 +25,49 @@ async function assertAutomaticContextRecovery(f,store,agent,source,commandsBefor
  return recovery;
 }
 
-test('checks 14, 15: server drafts use revision fencing, owner isolation and durable recovery', options, t => withFixture(t, async f => {
+test('checks 14, 15: drafts converge identical edits, preserve divergent ones and fence old saves after clear', options, t => withFixture(t, async f => {
   const chat = await f.createChat('Drafts'), ownerId = 'browser-a';
+  const agent = await f.createIdleAgent(chat, 'Draft recipient');
   const url = `/api/conversations/${chat.id}/draft`;
-  const initial = f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`));
-  const saved = f.ok(await f.api('PUT', url, { ownerId, clientId: 'tab-a', text: 'Saved draft', attachmentIds: [], expectedRevision: initial.revision }));
-  assert.equal((await f.api('PUT', url, { ownerId, clientId: 'tab-b', text: 'Conflicting draft', attachmentIds: [], expectedRevision: initial.revision })).status, 409);
-  assert.equal(f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`)).text, saved.text);
+  const get = () => f.api('GET', `${url}?ownerId=${ownerId}`).then(f.ok);
+  const conflicts = () => f.api('GET', `${url}-conflicts?ownerId=${ownerId}`).then(f.ok);
+  const clientId = 'page:a:draft:one';
+  const attachment = f.ok(await f.api('POST', `${url}-attachments?ownerId=${ownerId}`, Buffer.from('synthetic file'), {
+    'content-type': 'application/octet-stream',
+    'x-ponderosa-filename': 'draft.txt',
+    'x-ponderosa-media-type': 'text/plain',
+    'x-ponderosa-draft-owner': ownerId,
+  }));
+  const binding = { agentId: agent.id, projectId: chat.projectId, handle: agent.handle, currentHandle: agent.handle, currentTitle: agent.title };
+  const input = { ownerId, clientId, text: 'Saved draft', attachmentIds: [attachment.id], mentionBindings: [binding] };
+  const put = (fields = {}) => f.api('PUT', url, { ...input, expectedRevision: 0, ...fields });
+  const saved = f.ok(await put());
+  assert.deepEqual(f.ok(await put({ clientId: 'tab-b' })), saved);
+  assert.deepEqual((await conflicts()).conflicts, []);
+  const rejected = await put({ clientId: 'tab-b', text: 'Conflicting draft' });
+  assert.equal(rejected.status, 409);
+  assert.deepEqual(rejected.body.displaced.mentionBindings, [binding]);
+  assert.deepEqual(rejected.body.displaced.attachmentIds, [attachment.id]);
+  assert.deepEqual(await get(), saved);
   assert.notEqual(f.ok(await f.api('GET', `${url}?ownerId=browser-b`)).text, saved.text);
-  await f.reopen(); assert.equal(f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`)).text, saved.text);
+
+  const pending = {
+    idempotencyKey: randomUUID(), fingerprint: 'a'.repeat(64), text: 'Unconfirmed send', captureRevision: 0,
+    request: { conversationId: chat.id, recipientAgentIds: [], runtime: { activeRunDelivery: 'steer' } },
+  };
+  const metadata = f.ok(await put({ captureMetadataOnly: true, expectedRevision: saved.revision, pendingSubmissions: [pending] }));
+  assert.ok(metadata.revision > saved.revision);
+  await f.reopen();
+  assert.deepEqual(await get(), metadata);
+  const next = f.ok(await put({ expectedRevision: saved.revision, text: 'Newer edit' }));
+  assert.equal(next.text, 'Newer edit', 'Only capture metadata advanced the observed revision');
+  assert.deepEqual(next.pendingSubmissions, [pending]);
+  const clear = f.ok(await put({ expectedRevision: next.revision, text: '', attachmentIds: [], mentionBindings: [] }));
+  await f.reopen();
+  assert.equal((await put({ expectedRevision: next.revision, text: 'Newer edit' })).status, 409,
+    'Even the same composer incarnation cannot revive a cleared editor');
+  assert.deepEqual(await get(), clear);
+  assert.deepEqual((await conflicts()).conflicts.map(entry => entry.displaced.text), ['Conflicting draft', 'Newer edit']);
 }));
 
 test('checks 29, 30, 91: settings persist and invalid settings do not overwrite valid values', options, t => withFixture(t, async f => {
@@ -555,6 +590,113 @@ test('conversation queue listing preserves exact receipts without projecting the
   }, {storeFactory: root => store = new AgentStore(root)});
 });
 
+test('queued deletion uses the saved Chat for old pending and retry deliveries', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const chat = await f.createChat('Historical queue owner');
+    const foreign = await f.createChat('Foreign project');
+    const otherChatId = randomUUID(), createdAt = new Date().toISOString();
+    store.sqlite.prepare('INSERT INTO conversations(id,project_id,title,created_at,updated_at) VALUES(?,?,?,?,?)')
+      .run(otherChatId, chat.projectId, 'Other Chat in the same project', createdAt, createdAt);
+    const agents = [await f.createIdleAgent(chat, 'Queue recipient'), await f.createIdleAgent(chat, 'Other recipient')];
+    const v3 = new CoordinationV3Store(store.sqlite);
+    const chatQueue = id => `/api/conversations/${id}/queued-messages`;
+    const agentQueue = id => `/api/agents/${id}/queued-messages`;
+    const read = async queue => f.ok(await f.api('GET', queue));
+    const cancel = (queue, delivery, key = randomUUID()) => f.api('POST', `${queue}/${delivery}/cancel`, { idempotencyKey: key });
+    const submit = async (text, targets = agents.slice(0, 1)) => f.ok(await f.api('POST',
+      `/api/conversations/${chat.id}/direct-messages`, {
+        text, recipients: targets.map(agent => ({ agentId: agent.id })), activeRunDelivery: 'queue', idempotencyKey: randomUUID(),
+      }));
+    const rowState = id => store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(id)?.state;
+    const older = (message, state) => {
+      const id = message.recipients[0].deliveryId;
+      store.sqlite.prepare(`UPDATE agent_activations SET state=?, payload_json=json_remove(payload_json, '$.dispatch.conversationId', '$.dispatch.sourceConversationId') WHERE id=?`).run(state, id);
+      store.sqlite.prepare(`UPDATE runtime_communications SET payload_json=json_remove(payload_json, '$.dispatch.conversationId', '$.dispatch.sourceConversationId')
+        WHERE id IN (SELECT source_id FROM activation_sources WHERE source_kind='communication' AND activation_id=?)`).run(id);
+      return id;
+    };
+
+    const pending = await submit('Older pending message'), pendingId = older(pending, 'pending');
+    const retry = await submit('Older retry message'), retryId = older(retry, 'retry_pending');
+    const unrelated = await submit('Keep the newer message'), unrelatedId = unrelated.recipients[0].deliveryId;
+    for (const queue of [chatQueue(chat.id), agentQueue(agents[0].id)]) {
+      assert.deepEqual(new Set((await read(queue)).map(row => row.deliveryId)), new Set([pendingId, retryId, unrelatedId]));
+      assert.ok((await read(queue)).every(row => row.conversationId === chat.id));
+    }
+    assert.equal((await cancel(chatQueue(otherChatId), pendingId)).status, 404);
+    assert.equal((await cancel(chatQueue(foreign.id), pendingId)).status, 404);
+    assert.equal((await cancel(agentQueue(agents[1].id), pendingId)).status, 404);
+    assert.equal(rowState(pendingId), 'pending');
+
+    const foreignUser = { kind: 'user', userId: 'other-operator' };
+    const foreignAudience = { kind: 'user_agent', userId: foreignUser.userId, agentId: agents[0].id };
+    const foreignEvent = { eventId: randomUUID(), schemaVersion: 2, projectId: chat.projectId, conversationId: chat.id,
+      sender: foreignUser, audience: foreignAudience, intent: 'user_dm', text: 'Authored by another user', createdAt: new Date().toISOString() };
+    const otherSender = v3.recordRuntimeCommunication({
+      id: foreignEvent.eventId, projectId: chat.projectId, sender: foreignUser, audience: foreignAudience, intent: 'user_dm',
+      payload: { communication: foreignEvent }, activation: { agentId: agents[0].id, kind: 'human_message', priority: 100,
+        dispatchPolicy: 'next_run', promptClass: 'human' }, now: foreignEvent.createdAt,
+    });
+    assert.ok(otherSender.activationId);
+    assert.equal((await cancel(chatQueue(chat.id), otherSender.activationId)).status, 404);
+    assert.equal((await cancel(agentQueue(agents[0].id), otherSender.activationId)).status, 404);
+    assert.equal(rowState(otherSender.activationId), 'pending');
+
+    const cancellationKey = randomUUID();
+    const first = f.ok(await cancel(chatQueue(chat.id), pendingId, cancellationKey));
+    assert.equal(first.message.communicationEventId, pending.messageId);
+    assert.ok(first.message.deliveryReceipts.every(receipt => receipt.queueDeletionConfirmed));
+    assert.equal(f.ok(await cancel(agentQueue(agents[0].id), pendingId, cancellationKey)).replayed, true);
+    assert.equal(f.ok(await cancel(agentQueue(agents[0].id), pendingId)).status, 'cancelled');
+    assert.equal(f.ok(await cancel(agentQueue(agents[0].id), retryId)).status, 'cancelled');
+
+    const group = await submit('Keep the delivered sibling', agents);
+    const removed = group.recipients.find(row => row.agentId === agents[0].id).deliveryId;
+    const delivered = group.recipients.find(row => row.agentId === agents[1].id).deliveryId;
+    store.sqlite.prepare("UPDATE agent_activations SET state='consumed' WHERE id=?").run(delivered);
+    const sibling = f.ok(await cancel(chatQueue(chat.id), removed)).message.deliveryReceipts;
+    assert.equal(sibling.find(receipt => receipt.activationId === removed).queueDeliveryCancelled, true);
+    assert.equal(sibling.find(receipt => receipt.activationId === delivered).state, 'processed');
+    assert.ok(!sibling.some(receipt => receipt.queueDeletionConfirmed));
+
+    const race = await submit('Lease versus cancellation');
+    const raceId = race.recipients[0].deliveryId;
+    store.sqlite.prepare('UPDATE agent_activations SET priority=1000 WHERE id=?').run(raceId);
+    const [deletion, lease] = await Promise.all([
+      cancel(chatQueue(chat.id), raceId),
+      Promise.resolve().then(() => v3.leaseNextRun({ workerId: 'queue-race-fixture', expectedActivationId: raceId, coalesceLimit: 1 })),
+    ]);
+    assert.equal(Boolean(lease), deletion.status === 409);
+    if (lease) {
+      assert.equal(deletion.body.status, 'delivery_started');
+      assert.equal(deletion.body.error, 'Already started');
+      assert.ok(deletion.body.message.deliveryReceipts.some(receipt => receipt.state === 'preparing'));
+    } else {
+      assert.equal(deletion.body.status, 'cancelled');
+    }
+
+    await f.reopen();
+    for (const id of [pendingId, retryId, removed]) assert.equal(rowState(id), 'cancelled');
+    assert.equal(rowState(unrelatedId), 'pending');
+    for (const queue of [chatQueue(chat.id), agentQueue(agents[0].id)]) {
+      const rows = await read(queue);
+      assert.ok(rows.some(row => row.deliveryId === unrelatedId));
+      assert.ok(!rows.some(row => [pendingId, retryId, removed].includes(row.deliveryId)));
+    }
+    const receipts = f.ok(await f.api('POST', `/api/conversations/${chat.id}/message-delivery-receipts`, {
+      activationIds: [], communicationEventIds: [pending.messageId, retry.messageId, group.messageId],
+    }));
+    const byId = new Map(receipts.items.map(item => [item.communicationEventId, item.deliveryReceipts]));
+    for (const message of [pending, retry]) {
+      assert.ok(byId.get(message.messageId)?.length);
+      assert.ok(byId.get(message.messageId).every(receipt => receipt.queueDeletionConfirmed));
+    }
+    assert.ok(byId.get(group.messageId).some(receipt => receipt.state === 'processed'));
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id IN (?, ?)').get(pendingId, retryId).n, 0);
+  }, { startDrained: true, storeFactory: root => store = new AgentStore(root) });
+});
+
 test('Chat rename history records real PATCH origin, survives restart and never invents no-op or legacy provenance',options,async t=>{
  const known='synthetic-literal-title-token-'+randomUUID(),prior=process.env.PONDEROSA_TEST_TITLE_TOKEN;process.env.PONDEROSA_TEST_TITLE_TOKEN=known;t.after(()=>{if(prior===undefined)delete process.env.PONDEROSA_TEST_TITLE_TOKEN;else process.env.PONDEROSA_TEST_TITLE_TOKEN=prior;});
  let store;await withFixture(t,async f=>{
@@ -688,13 +830,19 @@ test('UI018 maintenance excludes new upload references and retirement survives d
  registerDraftRoutes(app,service,workspace,8,()=>{},id=>reconciling.has(id));
  const put=async(owner,pendingSubmissions,extra={})=>{const current=workspace.getDraft(chat,owner);return app.inject({method:'PUT',url:`/api/conversations/${chat}/draft`,payload:{ownerId:owner,clientId:'tab',text:current.text,attachmentIds:[],expectedRevision:current.revision,pendingSubmissions,...extra}});};
  try{
+  const emptyOwner=randomUUID();
+  const unnecessary=()=>assert.fail('empty asset owner read conversation history');
+  assert.equal(await assets.reconcile(projectId,emptyOwner,unnecessary),0);
+  mkdirSync(path.join(root,'projects',projectId,'agents',emptyOwner,'attachments'),{recursive:true});
+  assert.equal(await assets.reconcile(projectId,emptyOwner,unnecessary),0);
   const release=leaseAgentAssetReconciliation(new Map(),new Set(),()=>false,reconciling,chat);assert.ok(release);assert.equal(leaseAgentAssetReconciliation(new Map([[chat,1]]),new Set(),()=>false,new Set(),chat),undefined,'In-flight delivery excludes maintenance');
   const rejected=await put(ownerId,[target]);assert.equal(rejected.statusCode,409);assert.equal(workspace.getDraft(chat,ownerId).pendingSubmissions?.length??0,0,'Paused GC cannot admit an untracked old upload');release();
   assert.equal((await put(ownerId,[target])).statusCode,200);assert.equal((await put('another-owner',[other])).statusCode,200);
   const retirement=await put(ownerId,[target],{captureMetadataOnly:true,retirePendingSubmissionIds:[target.idempotencyKey]});assert.equal(retirement.statusCode,200);assert.ok(!retirement.json().pendingSubmissions?.length,'Logical removal completes before GC');
   const retained=new Set(workspace.draftRecoveryInventory().flatMap(item=>item.pendingUploads.filter(upload=>upload.agentId===chat).flatMap(upload=>upload.attachmentIds)));assert.ok(retained.has(shared.id));assert.ok(!retained.has(staged.id));
-  const complete=assets.completeDeletion;assets.completeDeletion=async()=>{throw Error('Controlled delayed cleanup');};await assert.rejects(assets.reconcile(projectId,chat,new Set([sent.id]),Date.now()+600000,retained),/delayed cleanup/);assets.completeDeletion=complete;assets.close();assets=new AssetStore(root);
-  await assets.reconcile(projectId,chat,new Set([sent.id]),Date.now()+600000,retained);assert.equal(await assets.read(projectId,chat,staged.id),undefined,'Restart resumes exact durable deletion receipt');assert.ok(await assets.read(projectId,chat,shared.id),'Another draft owner keeps shared upload');assert.ok(await assets.read(projectId,chat,sent.id),'Sent assets are preserved');
+  const reachability=()=>({associatedIds:new Set([sent.id]),retainedStagedIds:retained});
+  const complete=assets.completeDeletion;assets.completeDeletion=async()=>{throw Error('Controlled delayed cleanup');};await assert.rejects(assets.reconcile(projectId,chat,reachability,Date.now()+600000),/delayed cleanup/);assets.completeDeletion=complete;assets.close();assets=new AssetStore(root);
+  await assets.reconcile(projectId,chat,reachability,Date.now()+600000);assert.equal(await assets.read(projectId,chat,staged.id),undefined,'Restart resumes exact durable deletion receipt');assert.ok(await assets.read(projectId,chat,shared.id),'Another draft owner keeps shared upload');assert.ok(await assets.read(projectId,chat,sent.id),'Sent assets are preserved');
   await assets.reconcile(projectId,agentOwner,new Set(),Date.now()+600000);assert.equal(await assets.read(projectId,agentOwner,agentFile.id),undefined,'Existing Agent TTL path remains supported');assert.ok(workspace.getDraft(chat,ownerId).retiredPendingSubmissionIds.some(item=>item.idempotencyKey===target.idempotencyKey),'Cleanup never resurrects retired input');
  }finally{await app.close();assets.close();workspace.close();rmSync(root,{recursive:true,force:true});}
 });
@@ -712,6 +860,10 @@ test('missing draft attachments do not block startup or enter new stale-revision
  const recovered=f.ok(await f.api('GET',`${url}?ownerId=${ownerId}`));
  assert.equal(recovered.text,'Preserved draft text');
  assert.deepEqual(recovered.attachments,[]);
+ const unchanged=f.ok(await f.api('PUT',url,{ownerId,clientId:'other-tab',text:recovered.text,attachmentIds:[missing],expectedRevision:0}));
+ assert.equal(unchanged.revision,recovered.revision);
+ const edited=f.ok(await f.api('PUT',url,{ownerId,clientId,text:'Edited existing draft',attachmentIds:[missing],expectedRevision:recovered.revision}));
+ assert.equal(edited.text,'Edited existing draft');
  const stale=await f.api('PUT',url,{ownerId,clientId:'stale-tab',text:'Stale editor text',attachmentIds:[missing],expectedRevision:0});
  assert.equal(stale.status,400);
  assert.deepEqual(stale.body.unavailableAttachmentIds,[missing]);

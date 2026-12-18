@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type {Adapter,RuntimeProcessHandle} from '@ponderosa/core';
+import type {Adapter,AssistantIntakeInput,RuntimeProcessHandle} from '@ponderosa/core';
 import {admitProviderStart,enableProviderStartCoverage,settleProviderStart,holdProviderStart} from '@ponderosa/agents';
 import type {ProviderProcessAuthority} from './provider-process-authority.js';
 import {providerProcessHandleFacade} from './provider-session-facade.js';
@@ -16,6 +16,7 @@ export class ProviderStartAuthority {
   return new Proxy(adapter,{get(target,key){
    const method=Reflect.get(target,key,target);
    if(typeof method!=='function')return method;
+   if(key==='interpretAssistantIntake')return (options:AssistantIntakeInput)=>start.interpret(options,(o)=>(method as NonNullable<Adapter['interpretAssistantIntake']>).call(target,o));
    if(key==='openSession')return (options:Parameters<NonNullable<Adapter['openSession']>>[0])=>start.open(options.agentId,'openSession',options,(o)=>(method as NonNullable<Adapter['openSession']>).call(target,o));
    if(key==='seed'||key==='continue')return (options:Parameters<Adapter['seed']>[0])=>({
     // Async generators can launch on the first next(), not on method invocation.
@@ -28,6 +29,22 @@ export class ProviderStartAuthority {
    });
    return method.bind(target);
   }});
+ }
+ private async interpret(options:AssistantIntakeInput,invoke:(input:AssistantIntakeInput)=>Promise<string>):Promise<string>{
+  let tracked:ReturnType<ProviderStartAuthority['track']>|undefined;
+  let finished=false;
+  try{
+   return await invoke({...options,beforeRuntimeSpawn:()=>{
+    if(finished||tracked)throw Error('Assistant intake launch is no longer available');
+    options.signal.throwIfAborted();
+    options.assertCurrent();
+    const claim=admitProviderStart(this.db,this.workerId,options.agentId,'assistant-intake');
+    tracked=this.track(options.agentId,claim,options);
+   },onRuntimeSpawned:handle=>{
+    if(!tracked)throw Error('Assistant intake process started without admission');
+    tracked.options.onRuntimeSpawned(handle);
+   }});
+  }finally{finished=true;tracked?.finish();}
  }
  private track<T extends {providerRun?:{runId:string;fence:number};onRuntimeSpawned:(h:RuntimeProcessHandle)=>void}>(agentId:string,claim:string,options:T){
   const registrations=new Set<string>(),owned=new Set<RuntimeProcessHandle>(),durable=new Set<RuntimeProcessHandle>();let finished=false;

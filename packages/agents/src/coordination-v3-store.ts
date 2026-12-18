@@ -1,3 +1,5 @@
+import { backfillPromptInjectionMembership } from "./prompt-injection-membership.js";
+import { assertCanonicalRefreshDispatch } from "./coordination-v3-canonical-refresh.js";
 import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js";
 import type { RuntimeInputFile } from "@ponderosa/core";
 import {payloadHash} from './coordination-v3-canonical-json.js';
@@ -149,6 +151,10 @@ export { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@pon
 /** Transactional authority for Communication V3. Runtime telemetry may mirror
  * these transitions, but scheduler decisions must read this store. */
 export class CoordinationV3Store {
+  assertCanonicalRefreshDispatch(input: Parameters<typeof assertCanonicalRefreshDispatch>[2]): boolean {
+    return assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, input);
+  }
+
   /** Host-only: immutable retained selection, never provider-supplied rows or actors. */
   reviewHostCoordinationCut(branchId:string,executionId:string,input:{checkpointId:number;expectedHash:string},grant:HostArtifactGrant):import('@ponderosa/core').BranchHostGraphReviewDto {
     return new CoordinationV3CutRestorationAuthority(this.sqlite,input=>this.createActivation(input)).review(branchId,executionId,input,grant);
@@ -259,7 +265,7 @@ export class CoordinationV3Store {
 
   constructor(
     sqlite: Database.Database,
-    options: CoordinationV3StoreOptions = {},
+    private readonly options: CoordinationV3StoreOptions = {},
   ) {
     requireAdmittedDatabase(sqlite);
     this.sqlite = sqlite;
@@ -359,6 +365,7 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority = new CoordinationV3RunLifecycleAuthority(
       sqlite,
       this.support,
+      this.runtimeScopeAuthority,
       this.questionAuthority,
       this.activationLifecycle,
       input => this.updateRequest(input),
@@ -673,6 +680,10 @@ export class CoordinationV3Store {
     input: Parameters<CoordinationV3ActivationCommandAuthority["replayCancelPendingActivation"]>[0],
   ): ReturnType<CoordinationV3ActivationCommandAuthority["replayCancelPendingActivation"]> {
     return this.activationCommandAuthority.replayCancelPendingActivation(input);
+  }
+
+  queuedOperatorMessage(activationId: string, projectId: string) {
+    return this.activationCommandAuthority.queuedOperatorMessage(activationId, projectId);
   }
 
   queuedMessageCancellationChange(
@@ -1147,7 +1158,9 @@ export class CoordinationV3Store {
   /** Fence expired live leases before the daemon applies its concurrency
    * budget. This is transactional and does not lease replacement work. */
   recoverExpiredRuns(now = new Date().toISOString()): { retried: number; outcomeUnknown: number } {
-    return this.schedulerLeaseAuthority.recoverExpiredRuns(now);
+    const result = this.schedulerLeaseAuthority.recoverExpiredRuns(now);
+    if (result.retried || result.outcomeUnknown) this.notifyRunSettlement();
+    return result;
   }
 
   cancelJoin(joinId: string, ownerAgentId: string, now = new Date().toISOString()): boolean {
@@ -1183,6 +1196,24 @@ export class CoordinationV3Store {
     return this.schedulerLeaseAuthority.peekNextRunnable(input);
   }
 
+  private repairRunAdmissionDecisions(now: string): void {
+    this.sqlite.transaction(() => {
+      this.requiredReplyAuthority.recoverInterruptedDecisionAnswers(now);
+      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
+        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
+          .all(runId) as Array<{ id: string }>;
+        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
+      }
+    })();
+  }
+
+  /** Settle queued ownership and Decision repair before testing for a candidate. */
+  maintainRunAdmission(now = new Date().toISOString()): void {
+    backfillPromptInjectionMembership(this.sqlite);
+    this.repairRunAdmissionDecisions(now);
+    this.sqlite.transaction(() => this.activationLifecycle.settleUnauthorizedPendingActivations(now))();
+  }
+
   leaseNextRun(input: {
     workerId: string;
     now?: string;
@@ -1191,14 +1222,7 @@ export class CoordinationV3Store {
     excludedAgentIds?: readonly string[];
     expectedActivationId?: string | null;
   }): SchedulerLease | undefined {
-    this.sqlite.transaction(() => {
-      const now = input.now ?? new Date().toISOString();
-      for (const runId of this.requiredReplyAuthority.retryDecisionWaitRepairs(now)) {
-        const rollovers = this.sqlite.prepare("SELECT id FROM context_rollovers WHERE source_run_id=? AND state='session_retiring'")
-          .all(runId) as Array<{ id: string }>;
-        for (const rollover of rollovers) this.prepareContextRolloverContinuation({ id: rollover.id, now });
-      }
-    })();
+    this.repairRunAdmissionDecisions(input.now ?? new Date().toISOString());
     return this.schedulerLeaseAuthority.leaseNextRun(input);
   }
 
@@ -1215,6 +1239,7 @@ export class CoordinationV3Store {
     injectionId: string; runId: string; fencingToken: number; retryDelayMs?: number;
     preserveSteering?: boolean; now?: string;
     activeTurnRefusedSteering?: boolean;
+    providerTurnEnded?: boolean;
     waitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   }): void {
     this.steeringAuthority.deferSteering(input);
@@ -1413,7 +1438,19 @@ export class CoordinationV3Store {
   markPromptSubmitted(input: {
     injectionId: string; runId: string; fencingToken: number; providerSessionId?: string; now?: string;
   }): void {
-    this.runLifecycleAuthority.markPromptSubmitted(input);
+    const now = input.now ?? new Date().toISOString();
+    this.sqlite.transaction(() => {
+      const run = this.sqlite.prepare(`
+        SELECT project_id, agent_id, scope_key FROM scheduler_runs
+        WHERE id=? AND fencing_token=? AND status IN ('leased','running')
+          AND side_effects_fenced_at IS NULL AND lease_expires_at>?
+      `).get(input.runId, input.fencingToken, now) as {
+        project_id: string; agent_id: string; scope_key: string;
+      } | undefined;
+      if (!run || !this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(run.project_id, run.agent_id, run.scope_key))
+        throw new Error("Provider input is no longer authorized for this Run and scope.");
+      this.runLifecycleAuthority.markPromptSubmitted({ ...input, now });
+    })();
   }
 
   acknowledgePromptInjection(input: {
@@ -1434,6 +1471,17 @@ export class CoordinationV3Store {
 
   completeRun(runId: string, fence: number, now = new Date().toISOString()): void {
     this.runLifecycleAuthority.completeRun(runId, fence, now);
+    this.notifyRunSettlement(runId);
+  }
+
+  private notifyRunSettlement(runId?: string): void {
+    const notify = this.options.onRunSettled;
+    if (!notify) return;
+    const owner = runId ? this.sqlite.prepare("SELECT agent_id FROM scheduler_runs WHERE id=? AND status NOT IN ('leased','running')")
+      .get(runId) as {agent_id: string} | undefined : undefined;
+    if (runId && !owner) return;
+    // Callers can enclose a settlement in a larger synchronous transaction.
+    queueMicrotask(() => notify(owner?.agent_id));
   }
 
   requiredReplyObligationForRun(runId: string): RequiredReplyObligation | undefined {
@@ -1462,6 +1510,7 @@ export class CoordinationV3Store {
     now?: string;
   }): void {
     this.runLifecycleAuthority.failRunForActivationCompilation(input);
+    this.notifyRunSettlement(input.runId);
   }
 
   fenceRunSideEffects(runId: string, fencingToken: number, workerId: string): void {
@@ -1498,7 +1547,9 @@ export class CoordinationV3Store {
       message?: string;
     };
   }): "retry" | "terminal" | "resume_same_run" | "outcome_unknown" {
-    return this.runLifecycleAuthority.failRun(input);
+    const result = this.runLifecycleAuthority.failRun(input);
+    if (result !== "resume_same_run") this.notifyRunSettlement(input.runId);
+    return result;
   }
 
   resumeProviderBlockedAgent(
@@ -1532,6 +1583,7 @@ export class CoordinationV3Store {
   cancelAgentRun(input: { agentId: string; idempotencyKey: string; expectedRunId?: string; now?: string }): CancellationResult {
     const result = this.runLifecycleAuthority.cancelAgentRun(input);
     this.contextRolloverAuthority.reconcileRetainedContinuity(input.now ?? new Date().toISOString());
+    if (result.cancelled && !result.replayed) this.notifyRunSettlement(result.runId);
     return result;
   }
 
@@ -1672,6 +1724,10 @@ export class CoordinationV3Store {
     return this.contextRolloverAuthority.recoveryForRun(runId, agentId);
   }
 
+  contextRolloverSettingsTransition(id: string) {
+    return this.contextRolloverAuthority.settingsTransition(id);
+  }
+
   contextRolloverRecoveryForRequest(requestId: string): ContextRolloverV3 | undefined {
     return this.contextRolloverAuthority.recoveryForRequest(requestId);
   }
@@ -1761,6 +1817,17 @@ export class CoordinationV3Store {
       now,
       failureSignal,
     );
+  }
+
+  enqueueAssistantTaskWake(input: { projectId: string; agentId: string; conversationId: string; taskId: string; taskRevision: number; sequence: number; now: string }): string {
+    return this.createActivation({
+      projectId: input.projectId, agentId: input.agentId, scopeKey: `conversation:${input.conversationId}`,
+      // Give ready follow-through a turn ahead of ordinary queued messages, after urgent steering.
+      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: 105,
+      dedupeKey: `assistant-task:${input.taskId}:${input.sequence}`, sourceKind: "assistant_task", sourceId: input.taskId,
+      payload: { taskId: input.taskId, taskRevision: input.taskRevision, instruction: "Read this Assistant task and its native watch evidence using the task tool. Follow through under current permissions only while the task remains open or waiting. Check existing attempts before retrying an effect." },
+      now: input.now, externalIntake: true,
+    });
   }
 
   private createActivation(input: CreateActivationV3Input): string {

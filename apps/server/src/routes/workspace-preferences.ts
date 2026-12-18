@@ -1,3 +1,4 @@
+import type { PocketVoice } from "../pocket-voice.js";
 import {requestProduct,resourceInProduct,mergeProductPreferencePatch} from '../product-scope.js';
 import type {
   MarkWorkspaceResourceUsedRequest,
@@ -28,6 +29,7 @@ import { runtimeSelectionError } from "../runtime-selection.js";
 import { registerOperatorProfileImageRoutes } from "./operator-profile-images.js";
 
 interface WorkspacePreferenceRoutesContext {
+  pocketVoice: PocketVoice;
   opts: CreateServerOptions;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -97,7 +99,11 @@ export function registerWorkspacePreferenceRoutes(
     return preferences;
   });
 
-  app.get("/api/workspace/preferences", async () => workspace.getPreferences());
+  const voiceCapability = () => {
+    const pocketVoiceStatus = context.pocketVoice.status;
+    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready" };
+  };
+  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...voiceCapability() }));
 
   app.get<{ Querystring: { limit?: string } }>(
     "/api/workspace/recent-resources",
@@ -151,6 +157,7 @@ export function registerWorkspacePreferenceRoutes(
 
   app.patch<{ Body: UpdateWorkspacePreferencesRequest }>("/api/workspace/preferences", async (request, reply) => {
     const patch = request.body ?? {};
+    if ("connectedToolApprovals" in patch) return reply.code(400).send({ error: "Use Tool permissions to update connected tool approvals" });
     if ("providerBillingModes" in patch) return reply.code(400).send({ error: "Provider authentication is configured through the native CLI" });
     if ('outputApps' in patch) return reply.code(400).send({error:'Use output-app designation settings to change output roles'});
     if (patch.notificationScopes !== undefined) return reply.code(400).send({ error: "use the resource notification settings endpoint" });
@@ -172,11 +179,15 @@ export function registerWorkspacePreferenceRoutes(
         });
       })) return reply.code(400).send({ error: `invalid ${key}` });
     }
+    if (Object.hasOwn(patch, "computerUseEnabled") || Object.hasOwn(patch, "computerUseMacDesktopAllowed") ||
+        Object.hasOwn(patch, "computerUseMacForegroundAllowed")) {
+      return reply.code(400).send({ error: "Use Computer Use settings." });
+    }
     if (patch.speech !== undefined && !validSpeechPreferences(patch.speech)) {
       return reply.code(400).send({ error: "invalid speech preferences" });
     }
-    if (Object.hasOwn(patch, "revision") || Object.hasOwn(patch, "updatedAt")) {
-      return reply.code(400).send({ error: "preference revision and timestamp are server-owned" });
+    if (Object.hasOwn(patch, "revision") || Object.hasOwn(patch, "updatedAt") || Object.hasOwn(patch, "pocketVoiceAvailable")) {
+      return reply.code(400).send({ error: "preference metadata is server-owned" });
     }
     if (patch.projectSort && !["last_used", "alphabetical", "custom"].includes(patch.projectSort)) return reply.code(400).send({ error: "invalid project sort" });
     for (const [label, sort] of [["home", patch.homeSort], ["chat", patch.chatSort], ["agent", patch.agentSort],['branch',patch.branchSort]] as const) {
@@ -297,6 +308,6 @@ export function registerWorkspacePreferenceRoutes(
       // Keep the accepted context: scheduler admission bridges changed prompt
       // guidance through the verified settings handoff before the next input.
     }
-    return preferences;
+    return { ...preferences, ...voiceCapability() };
   });
 }

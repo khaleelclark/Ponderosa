@@ -437,10 +437,22 @@ function publicDto(asset: StoredAsset): AssetDto {
   return { id, agentId, ...(conversationId ? { conversationId } : {}), name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt };
 }
 
+type AssetReconciliationGuard = {
+  acquire(): (() => void) | undefined;
+  protectedNow(id: string): boolean;
+  shouldContinue(): boolean;
+};
+
+type AssetReconciliationReachability = Set<string> | (() => {
+  associatedIds: Set<string>;
+  retainedStagedIds: ReadonlySet<string>;
+});
+
 export class AssetStore {
   private root?: string;
   private authority: AssetAuthority;
   private readonly portableFiles: boolean;
+  private readonly activeUploadIds = new Set<string>();
 
   private closed = false;
   private closing = false;
@@ -1149,6 +1161,7 @@ export class AssetStore {
     projectId: string;
     agentId: string;
     conversationId?: string;
+    uploadId?: string;
     body: Buffer;
     name?: unknown;
     declaredType?: string;
@@ -1166,7 +1179,23 @@ export class AssetStore {
           name: input.name,
           declaredType: input.declaredType,
         });
-    if (this.portableFiles) return this.stagePortable(input, prepared);
+    let replay: StoredAsset | undefined;
+    if (input.uploadId) {
+      if (!input.conversationId || !RUNTIME_UUID.test(input.uploadId)) throw new AssetError(400, "invalid Chat upload");
+      if (this.authority.deletionRequested(input.uploadId)) throw new AssetError(410, "A staged Chat attachment expired. Retry to upload the retained file again.");
+      const prior = await this.read(projectId, agentId, input.uploadId);
+      if (prior) {
+        if (prior.conversationId !== input.conversationId || prior.sha256 !== prepared.sha256 ||
+            prior.name !== prepared.name || prior.mediaType !== prepared.mediaType || prior.size !== body.length) {
+          throw new AssetError(409, "Chat upload key already belongs to different content");
+        }
+        if (!await this.content(projectId, agentId, prior.id, false)) {
+          throw new AssetError(409, "saved Chat upload is unavailable");
+        }
+        replay = prior;
+      }
+    }
+    if (this.portableFiles) return this.stagePortable(input, prepared, replay);
     const { name, mediaType, width, height, preview } = prepared;
     const now = Date.now();
     const openedDirectory = await this.safeDirectory(projectId, agentId, true);
@@ -1180,7 +1209,8 @@ export class AssetStore {
         existing.set(match[1]!, second.size);
       }
       this.authority.syncAgent(projectId, agentId, existing);
-      const id = randomUUID();
+      if (replay) return publicDto(replay);
+      const id = input.uploadId ?? randomUUID();
       const reservationId = this.authority.reserve(projectId, agentId, id, body.length);
       try {
         this.authority.recordAudit(path.join(directory, "audit.jsonl"), projectId, agentId, { action: "upload_reserved", agentId, projectId, at: new Date(now).toISOString() });
@@ -1216,8 +1246,9 @@ export class AssetStore {
   }
 
   private stagePortable(
-    input: { projectId: string; agentId: string; conversationId?: string; body: Buffer },
+    input: { projectId: string; agentId: string; conversationId?: string; body: Buffer; uploadId?: string },
     prepared: PreparedAssetUpload,
+    replay?: StoredAsset,
   ): AssetDto {
     const { projectId, agentId, body } = input;
     const { name, mediaType, width, height, preview } = prepared;
@@ -1254,7 +1285,8 @@ export class AssetStore {
       if (match && entry.kind === "file" && entry.size !== undefined) existing.set(match[1]!, entry.size);
     }
     fenced(() => this.authority.syncAgent(projectId, agentId, existing));
-    const id = randomUUID();
+    if (replay) return publicDto(replay);
+    const id = input.uploadId ?? randomUUID();
     const reservationId = this.authority.reserve(projectId, agentId, id, body.length);
     const createdAt = new Date().toISOString();
     const { originalFile, previewFile: canonicalPreview } = canonicalFiles(id);
@@ -1367,9 +1399,11 @@ export class AssetStore {
     } catch { return undefined; }
   }
 
-  private async removeUntracked(projectId: string, agentId: string, id: string): Promise<boolean> {
+  private async removeUntracked(
+    projectId: string, agentId: string, id: string, protectedNow?: (id: string) => boolean,
+  ): Promise<boolean> {
     const asset = await this.read(projectId, agentId, id);
-    if (!asset || asset.state !== "staged") return false;
+    if (!asset || asset.state !== "staged" || protectedNow?.(id)) return false;
     const receipt = this.authority.beginDelete(id, projectId, agentId);
     await this.completeDeletion(receipt);
     return true;
@@ -1432,50 +1466,94 @@ export class AssetStore {
     } finally { await openedDirectory.handle.close(); }
   }
 
+  pendingDeletionOwners(): Array<{ projectId: string; agentId: string }> {
+    const owners = new Map<string, { projectId: string; agentId: string }>();
+    for (const { projectId, agentId } of this.authority.pendingDeletions()) {
+      owners.set(`${projectId}:${agentId}`, { projectId, agentId });
+    }
+    return [...owners.values()];
+  }
+
+  private async withAssetReconciliationLease(
+    guard: AssetReconciliationGuard | undefined, work: () => Promise<boolean>,
+  ): Promise<boolean> {
+    if (!guard) return work();
+    if (!guard.shouldContinue()) return false;
+    const release = guard.acquire();
+    if (!release) return false;
+    try { return await work(); }
+    finally { release(); }
+  }
+
+  reconcileDeletionReceipts(
+    projectId: string, agentId: string, protectedNow: (id: string) => boolean,
+    guard?: AssetReconciliationGuard,
+  ): Promise<number> {
+    return withSourceMutation(async () => {
+      let removed = 0;
+      for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
+        if (await this.withAssetReconciliationLease(guard, async () => {
+          if (protectedNow(receipt.assetId)) return false;
+          await this.completeDeletion(receipt);
+          return true;
+        })) removed += 1;
+      }
+      return removed;
+    });
+  }
+
   private async reconcileUntracked(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now = Date.now(),
     retainedStagedIds: ReadonlySet<string> = new Set(),
+    guard?: AssetReconciliationGuard,
   ): Promise<number> {
-    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, associatedIds, now, retainedStagedIds);
+    if (this.portableFiles) return this.reconcilePortable(projectId, agentId, reachability, now, retainedStagedIds, guard);
     const openedDirectory = await this.safeDirectory(projectId, agentId).catch(() => undefined);
     if (!openedDirectory) return 0;
     try {
       const directory = openedDirectory.path;
+      if (!this.authority.pendingDeletions(projectId, agentId).length &&
+          !(await readdir(directory).catch(() => [])).length) return 0;
+      const { associatedIds, retainedStagedIds: retained } = typeof reachability === "function"
+        ? reachability() : { associatedIds: reachability, retainedStagedIds };
       let removed = 0;
       const reachableIds = new Set([
         ...associatedIds,
-        ...retainedStagedIds,
+        ...retained,
         ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
       ]);
-      for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
-        if (reachableIds.has(receipt.assetId)) continue;
-        await this.completeDeletion(receipt);
-        removed += 1;
-      }
+      const isProtected = (id: string): boolean =>
+        reachableIds.has(id) || Boolean(guard?.protectedNow(id)) ||
+        this.authority.runtimeAssociatedAssetIds(projectId, agentId).has(id);
+      removed += await this.reconcileDeletionReceipts(projectId, agentId, isProtected, guard);
       const entries = await readdir(directory).catch(() => []);
       const metadataIds = new Set<string>();
       for (const entry of entries) {
+        if (guard && !guard.shouldContinue()) break;
         if (!entry.endsWith(".json") || !ID.test(entry.slice(0, -5))) continue;
         const id = entry.slice(0, -5);
         if (await this.read(projectId, agentId, id)) metadataIds.add(id);
       }
       for (const entry of entries) {
+        if (guard && !guard.shouldContinue()) break;
         const raw = entry.match(/^([a-f0-9-]{36})\.(bin|preview\.png)$/);
         const temporary = entry.endsWith(".tmp");
         if ((raw && !metadataIds.has(raw[1]!)) || temporary) {
           const target = path.join(directory, entry);
           const old = now - await lstat(target).then((item) => item.mtimeMs).catch(() => now) > STAGED_TTL_MS;
-          if (old && raw?.[1] && !reachableIds.has(raw[1])) {
-            const receipt = this.authority.beginDelete(raw[1], projectId, agentId);
-            await this.completeDeletion(receipt);
-            removed++;
-          } else if (old && temporary) {
-            await rm(target, { force: true });
-            removed++;
-          }
+          const rawId = raw?.[1];
+          if (old && (rawId || temporary) && await this.withAssetReconciliationLease(guard, async () => {
+            if (rawId) {
+              if (isProtected(rawId)) return false;
+              await this.completeDeletion(this.authority.beginDelete(rawId, projectId, agentId));
+            } else {
+              await rm(target, { force: true });
+            }
+            return true;
+          })) removed++;
           continue;
         }
         if (!entry.endsWith(".json") || entry === "audit.jsonl") continue;
@@ -1483,9 +1561,11 @@ export class AssetStore {
         const asset = await this.read(projectId, agentId, id);
         if (!asset) continue;
         if (associatedIds.has(id) && asset.state !== "associated") {
-          await this.associate(projectId, agentId, [id]).catch(() => undefined);
+          await this.withAssetReconciliationLease(guard, async () =>
+            this.associate(projectId, agentId, [id]).then(() => true, () => false));
         } else if (!reachableIds.has(id) && asset.state === "staged" &&
-            now - Date.parse(asset.createdAt) > STAGED_TTL_MS && await this.remove(projectId, agentId, id)) removed++;
+            now - Date.parse(asset.createdAt) > STAGED_TTL_MS &&
+            await this.withAssetReconciliationLease(guard, () => this.remove(projectId, agentId, id, isProtected))) removed++;
       }
       return removed;
     } finally { await openedDirectory.handle.close(); }
@@ -1494,25 +1574,28 @@ export class AssetStore {
   private async reconcilePortable(
     projectId: string,
     agentId: string,
-    associatedIds: Set<string>,
+    reachability: AssetReconciliationReachability,
     now: number,
     retainedStagedIds: ReadonlySet<string>,
+    guard?: AssetReconciliationGuard,
   ): Promise<number> {
     const relative = this.secureDirectory(projectId, agentId);
     const entries = listSecureDirectory({ root: this.dataDir, relativePath: relative });
-    if (!entries) return 0;
+    if (!entries || (!entries.length && !this.authority.pendingDeletions(projectId, agentId).length)) return 0;
+    const { associatedIds, retainedStagedIds: retained } = typeof reachability === "function"
+      ? reachability() : { associatedIds: reachability, retainedStagedIds };
     let removed = 0;
     const reachableIds = new Set([
-      ...associatedIds, ...retainedStagedIds,
+      ...associatedIds, ...retained,
       ...this.authority.runtimeAssociatedAssetIds(projectId, agentId),
     ]);
-    for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
-      if (reachableIds.has(receipt.assetId)) continue;
-      await this.completeDeletion(receipt);
-      removed++;
-    }
+    const isProtected = (id: string): boolean =>
+      reachableIds.has(id) || Boolean(guard?.protectedNow(id)) ||
+      this.authority.runtimeAssociatedAssetIds(projectId, agentId).has(id);
+    removed += await this.reconcileDeletionReceipts(projectId, agentId, isProtected, guard);
     const metadataIds = new Set<string>();
     for (const entry of entries) {
+      if (guard && !guard.shouldContinue()) break;
       if (!entry.name.endsWith(".json") || !ID.test(entry.name.slice(0, -5))) continue;
       const id = entry.name.slice(0, -5);
       if (this.readPortable(projectId, agentId, id)) metadataIds.add(id);
@@ -1522,24 +1605,27 @@ export class AssetStore {
       const raw = /^([a-f0-9-]{36})\.(bin|preview\.png|associated)$/u.exec(entry.name);
       const temporary = entry.name.endsWith(".tmp");
       const old = now - entry.modifiedMs > STAGED_TTL_MS;
-      if (old && raw && !metadataIds.has(raw[1]!) && !reachableIds.has(raw[1]!)) {
-        const receipt = this.authority.beginDelete(raw[1]!, projectId, agentId);
-        await this.completeDeletion(receipt);
-        removed++;
-      } else if (old && temporary && removeSecureFile({
+      const rawId = raw?.[1];
+      if (old && rawId && !metadataIds.has(rawId) &&
+          await this.withAssetReconciliationLease(guard, async () => {
+            if (isProtected(rawId)) return false;
+            await this.completeDeletion(this.authority.beginDelete(rawId, projectId, agentId));
+            return true;
+          })) removed++;
+      if (old && temporary && await this.withAssetReconciliationLease(guard, async () => removeSecureFile({
         root: this.dataDir, relativeDirectory: relative,
         leaf: entry.name, expectedIdentity: entry.identity,
-      })) {
-        removed++;
-      }
+      }))) removed++;
       if (!entry.name.endsWith(".json") || !ID.test(entry.name.slice(0, -5))) continue;
       const id = entry.name.slice(0, -5);
       const asset = this.readPortable(projectId, agentId, id);
       if (!asset) continue;
       if (associatedIds.has(id) && asset.state !== "associated") {
-        await this.associate(projectId, agentId, [id]).catch(() => undefined);
+        await this.withAssetReconciliationLease(guard, async () =>
+          this.associate(projectId, agentId, [id]).then(() => true, () => false));
       } else if (!reachableIds.has(id) && asset.state === "staged" &&
-          now - Date.parse(asset.createdAt) > STAGED_TTL_MS && await this.remove(projectId, agentId, id)) removed++;
+          now - Date.parse(asset.createdAt) > STAGED_TTL_MS &&
+          await this.withAssetReconciliationLease(guard, () => this.remove(projectId, agentId, id, isProtected))) removed++;
     }
     return removed;
   }
@@ -1552,8 +1638,16 @@ export class AssetStore {
     return withSourceMutation(() => this.recoverRuntimeCommunicationAssociationsUntracked(...args));
   }
 
-  stage(...args: Parameters<AssetStore["stageUntracked"]>): ReturnType<AssetStore["stageUntracked"]> {
-    return withSourceMutation(() => this.stageUntracked(...args));
+  async stage(input: Parameters<AssetStore["stageUntracked"]>[0]): Promise<AssetDto> {
+    const { uploadId } = input;
+    if (!uploadId) return withSourceMutation(() => this.stageUntracked(input));
+    if (this.activeUploadIds.has(uploadId)) throw new AssetError(409, "Chat upload is in progress. Retry the same upload.");
+    this.activeUploadIds.add(uploadId);
+    try {
+      return await withSourceMutation(() => this.stageUntracked(input));
+    } finally {
+      this.activeUploadIds.delete(uploadId);
+    }
   }
 
   associate(...args: Parameters<AssetStore["associateUntracked"]>): ReturnType<AssetStore["associateUntracked"]> {

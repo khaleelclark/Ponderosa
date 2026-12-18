@@ -1,3 +1,7 @@
+import { CapabilityPolicyStore } from "@ponderosa/agents";
+import { CAPABILITY_IDS } from "@ponderosa/core";
+import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
+import { assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -88,7 +92,7 @@ interface AgentCommunicationRoutesContext {
 const AGENT_MESSAGE_FIELDS = new Set([
   "intent", "text", "artifactIds", "steeringInjectionId", "recipientAgentIds",
   "urgency", "messagePurpose", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
-  "taskDelivery",
+  "taskDelivery", "terminalResults",
 ]);
 
 export function validateAgentMessageBodyShape(body: unknown): string | undefined {
@@ -106,6 +110,15 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
   if (candidate.intent !== undefined &&
       !["broadcast", "direct_to_user", "collaboration"].includes(candidate.intent as string)) {
     return "intent must be broadcast, direct_to_user, or collaboration";
+  }
+  if (candidate.terminalResults !== undefined &&
+      ((candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
+        !Array.isArray(candidate.terminalResults) || candidate.terminalResults.length < 1 || candidate.terminalResults.length > 20 ||
+        candidate.terminalResults.some(ref => !ref || typeof ref !== "object" || Array.isArray(ref) ||
+          Object.keys(ref).length !== 2 || typeof ref.requestId !== "string" || !ref.requestId.trim() ||
+          ref.requestId.length > 200 || !Number.isSafeInteger(ref.version) || ref.version < 1) ||
+        new Set(candidate.terminalResults.map(ref => requestResultKey(ref.requestId, ref.version))).size !== candidate.terminalResults.length)) {
+    return "terminalResults requires 1 to 20 unique exact Request versions on a direct_to_user message";
   }
   if (candidate.taskDelivery !== undefined && candidate.taskDelivery !== 'final' && candidate.taskDelivery !== 'blocked') {
     return 'taskDelivery must be final or blocked';
@@ -495,6 +508,13 @@ export function registerAgentCommunicationRoutes(
        ...(documentTitle?{documentTitle}:{}),...(taskDelivery?{taskDelivery}:{})},suppliedSteeringFence); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
     const replyRequest = requiredReplyRequest(coordinationV3, capability.runId, selectedReplyAuthority, taskDelivery);
+    const terminalResults = "terminalResults" in request.body
+      ? request.body.terminalResults?.map(ref => ({requestId: ref.requestId, version: ref.version}))
+        .sort((a,b) => requestResultKey(a.requestId,a.version).localeCompare(requestResultKey(b.requestId,b.version)))
+      : undefined;
+    if (terminalResults && intent !== "direct_to_user") {
+      return reply.code(400).send({ error: "Terminal milestone coverage requires an authorized private reply" });
+    }
     const candidateRequiredReplyFingerprint = createHash("sha256").update(JSON.stringify({
       intent, text, recipientAgentIds: inferredRecipientAgentIds,
       artifactIds: artifactIds ?? [],
@@ -503,6 +523,7 @@ export function registerAgentCommunicationRoutes(
       steeringInjectionId: suppliedSteeringFence ?? null,
       ...(taskDelivery ? { taskDelivery } : {}),
       ...(messagePurpose ? { messagePurpose } : {}),
+      ...(terminalResults ? { terminalResults } : {}),
     })).digest("hex");
     const baseRequestFingerprint = conversationDeliveryRequestFingerprint({
       version: 1,
@@ -519,6 +540,7 @@ export function registerAgentCommunicationRoutes(
     const requestFingerprint = createHash('sha256').update(JSON.stringify({
       baseRequestFingerprint, steeringInjectionId: suppliedSteeringFence ?? null, taskDelivery: taskDelivery ?? null,
       ...(messagePurpose ? { messagePurpose } : {}),
+      ...(terminalResults ? { terminalResults } : {}),
     })).digest('hex');
     const requestedIdempotencyKey = request.body?.idempotencyKey?.trim();
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
@@ -698,6 +720,61 @@ export function registerAgentCommunicationRoutes(
     if (leasedAgentIds.some(agentDeletionInProgress)) {
       return reply.code(409).send({ error: "Agent deletion is in progress" });
     }
+    const verifyTerminalResults = () => {
+      const speaker = workspace.getPreferences().outputApps?.speakerAgentId;
+      const policies = new CapabilityPolicyStore(store.sqlite);
+      const allowed = (ids: readonly string[]) => !ids.includes(CAPABILITY_IDS.workspaceRead);
+      if (speaker !== capability.agentId || !capability.conversationId ||
+          store.getAgent(speaker)?.conversationId !== capability.conversationId || !text ||
+          !allowed(policies.resolveForAgent(speaker, capability.runId).restrictedCapabilityIds)) {
+        throw Error("Only the current Assistant can report verified terminal results in its conversation");
+      }
+      return (terminalResults ?? []).map(({requestId, version}, index) => {
+        const result = requestResultVersion(store, requestId, version);
+        const key = requestResultKey(requestId, version);
+        const owner = result?.chatId ? activeChatResourceOwner(store, "chat", result.chatId) : undefined;
+        const worker = result && store.getAgent(result.agentId);
+        if (!result?.chatId || !result.text?.trim() || !owner || owner.executionId ||
+            owner.projectId !== result.projectId || worker?.conversationId !== result.chatId ||
+            !activeChatResourceOwner(store, "agent", result.agentId) ||
+            projectDeletionInProgress(result.projectId) || conversationDeletionInProgress(result.chatId) ||
+            agentDeletionInProgress(result.agentId) ||
+            !allowed(policies.resolveForChat(result.chatId).restrictedCapabilityIds) ||
+            !allowed(policies.resolveForAgent(result.agentId).restrictedCapabilityIds)) {
+          throw Error("Exact terminal Request result unavailable");
+        }
+        const already = reportedAssistantResult(store, speaker, key) ?? previouslyProjectedRequestResult(store, speaker, key);
+        if (already && already !== communicationEventId) throw Error(`Terminal result already reported: ${key}`);
+
+        let evidenceLink = assistantWorkLink({...owner, id:result.chatId}, result.agentId, `request:${requestId}`);
+        if (result.artifactId) {
+          const artifact = coordinationV3.runtimeArtifact(result.artifactId);
+          const product = owner.branchId ? "branches" : "dev";
+          if (artifact?.projectId !== result.projectId || artifact.ownerKind !== "request_update" ||
+              artifact.ownerId !== result.updateId || !artifactInProduct(store, result.projectId, result.artifactId, product)) {
+            throw Error("Exact terminal Request result file unavailable");
+          }
+          const prefix = product === "branches" ? "/api/branches/engine" : "/api";
+          evidenceLink = `${prefix}/projects/${encodeURIComponent(result.projectId)}/artifacts/${encodeURIComponent(result.artifactId)}/download`;
+        }
+        return {key, already, markdown: `[Verified result ${index + 1}](${evidenceLink})`};
+      });
+    };
+    let verifiedResults: ReturnType<typeof verifyTerminalResults> = [];
+    try {
+      if (terminalResults) verifiedResults = verifyTerminalResults();
+    } catch (error) {
+      return reply.code(409).send({ error: error instanceof Error ? error.message : "Terminal results unavailable" });
+    }
+    const messageContent = verifiedResults.length
+      ? `${verifiedResults.map(result => result.markdown).join(" · ")}\n\n${text}`
+      : intent === "broadcast" ? scopedText : text;
+    if (verifiedResults.length && Buffer.byteLength(messageContent, "utf8") > LONG_TEXT_MAX_UTF8_BYTES) {
+      return reply.code(413).send({ error: "Milestone with verified result links exceeds the 8 MiB limit" });
+    }
+    if (verifiedResults.length && documentContent && documentContent !== messageContent && shouldBackTextWithArtifact(messageContent)) {
+      return reply.code(400).send({ error: "Send the separate document independently so the verified results remain visible" });
+    }
     const releaseDeliveryLease = conversation
       ? leaseConversationDelivery(
           conversationDeliveryLeases,
@@ -710,7 +787,6 @@ export function registerAgentCommunicationRoutes(
     let artifactsCommitted = false;
     try {
     const createdAt = replay?.createdAt ?? new Date().toISOString();
-    const messageContent = intent === "broadcast" ? scopedText : text;
     const messageNeedsArtifact = shouldBackTextWithArtifact(messageContent);
     const explicitDocumentMatchesMessage = Boolean(documentContent && documentContent === messageContent);
     let messageArtifact: PreparedCommunicationArtifact | undefined;
@@ -752,6 +828,10 @@ export function registerAgentCommunicationRoutes(
     const document = primaryArtifact ? {
       id: replayCommunication?.document?.id ?? primaryArtifact.id,
       artifactId: primaryArtifact.id,
+      ...(replayCommunication?.document?.presentation
+        ? { presentation: replayCommunication.document.presentation }
+        : !replay ? { presentation: documentTitle && !(verifiedResults.length && primaryArtifact === messageArtifact)
+          ? "attachment" as const : "inline" as const } : {}),
       title: primaryArtifact.title,
       mediaType: "text/markdown" as const,
       byteLength: primaryArtifact.byteLength,
@@ -786,7 +866,7 @@ export function registerAgentCommunicationRoutes(
         }
         if (alreadyReplied()) return reply.code(204).send();
         if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
-        intake = coordinationV3.recordRuntimeCommunication({
+        const publishDirect = () => coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
           sender: proposedCommunication.sender,
@@ -794,6 +874,7 @@ export function registerAgentCommunicationRoutes(
           audience: proposedCommunication.audience,
           payload: {
             communication: proposedCommunication,
+            ...(terminalResults ? {terminalResults} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint
@@ -808,6 +889,15 @@ export function registerAgentCommunicationRoutes(
           ...(taskDelivery ? { taskDelivery } : {}),
           now: proposedCommunication.createdAt,
         });
+        intake = terminalResults ? store.sqlite.transaction(() => {
+          const verified = verifyTerminalResults();
+          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown)) {
+            throw Error("Terminal results changed before publication");
+          }
+          const receipt = publishDirect();
+          for (const {key,already} of verified) if (!already) recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+          return receipt;
+        }).immediate() : publishDirect();
         artifactsCommitted = true;
       } catch (error) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "message authorization failed" });

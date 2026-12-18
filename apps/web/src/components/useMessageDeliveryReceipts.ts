@@ -46,6 +46,8 @@ export function useMessageDeliveryReceipts<T extends ReceiptSource>(sources: rea
       enabled,
       queryKey: [...queryKeys.conversations.activeDeliveryReceipts(id, communicationEventIds.join("\0"), ""),namespace],
       queryFn: ({ signal }: { signal: AbortSignal }) => readReceipts(id, communicationEventIds, signal, namespace),
+      retry: 1,
+      retryDelay: 1_000,
       // Workspace SSE is primary; visible-only polling repairs a missed event.
       refetchInterval: (query: { state: { data?: ActiveMessageDeliveryReceiptsDto } }) =>
         !query.state.data || query.state.data.items.some(item => item.deliveryReceipts.some(receipt =>

@@ -91,6 +91,15 @@ const schemaExtensions = [
   "0051_chat_archives.sql",
   "0052_pending_checkpoint_audit.sql",
   "0053_branch_checkpoint_capture_time.sql",
+  "0054_branch_path_execution_lookup.sql",
+  "0055_assistant_tasks.sql",
+  "0056_assistant_host_actions.sql",
+  "0057_assistant_worker_retirements.sql",
+  "0058_assistant_arrival_checkpoints.sql",
+  "0059_assistant_gmail_subscriptions.sql",
+  "0060_prompt_injection_membership.sql",
+  "0061_assistant_intake_inputs.sql",
+  "0062_assistant_branch_drafts.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

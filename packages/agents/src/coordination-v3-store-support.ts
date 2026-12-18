@@ -62,6 +62,7 @@ export class CoordinationV3StoreSupport {
     if (!this.sqlite.prepare(`
       SELECT 1 FROM agents
       WHERE id = ? AND project_id = ? AND deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=agents.id)
     `).get(agentId, projectId)) {
       throw new Error("agent not found in project");
     }

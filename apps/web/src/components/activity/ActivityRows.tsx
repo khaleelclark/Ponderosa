@@ -191,7 +191,7 @@ function GroupedActivityRow({
   return <Box
     id={telemetryElementId("activity", entry.id)}
     tabIndex={focusId === entry.id ? -1 : undefined}
-    sx={{ pr: 0.5, borderBottom: 1, borderColor: "divider", "&:last-child": { borderBottom: 0 } }}
+    sx={{ minWidth: 0, pr: 0.5, borderBottom: 1, borderColor: "divider", "&:last-child": { borderBottom: 0 } }}
   >
     <Stack direction="row" spacing={0.75} sx={{ py: 0.35, alignItems: "center", minWidth: 0 }}>
       <Button variant="text"
@@ -211,7 +211,7 @@ function GroupedActivityRow({
           fontWeight: 700,
         }}
       >
-        <Box component="span" sx={{ flexShrink: 0 }}>{label}</Box>
+        <Box component="span" sx={{ maxWidth: "65%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</Box>
         {preview ? <Box
           component="span"
           sx={{ ml: 0.75, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "text.secondary", fontFamily: entry.kind === "command" || entry.kind === "tool" ? "monospace" : "inherit", fontWeight: 500 }}
@@ -231,7 +231,7 @@ function GroupedActivityRow({
       /> : null}
       <ActivityTimestamp value={entry.createdAt} />
     </Stack>
-    {expanded ? <Box sx={{ pb: 0.75, pl: 3.25, pr: 0.5 }}>
+    {expanded ? <Box sx={{ pb: 0.75, pl: 3.25, pr: 0.5, overflowWrap: "anywhere" }}>
       {entry.kind === "command" ? (
         entry.internal
           ? <Typography color="text.secondary" sx={{ fontSize: 11.5 }}>

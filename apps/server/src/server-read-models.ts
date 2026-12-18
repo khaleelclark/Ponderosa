@@ -1,3 +1,4 @@
+import { assistantEditorialRequest, reportedAssistantResult, requestResultKey } from "./assistant-result-delivery.js";
 import { isAppApproval } from "./app-approval.js";
 import {projectReplyToolEvent} from "@ponderosa/engines";
 import {creationMessageKeys} from "./creation-message-identity.js";
@@ -39,6 +40,7 @@ import type { ActiveRun, PersistentRuntime, RuntimeOwnershipState } from "./app-
 import {
   isRequestCommunicationHandoffKind,
   requestUpdateCommunicationEventId,
+  requestUpdateCommunicationIdentity,
   requestUpdateCommunicationLink,
 } from "./request-update-communication.js";
 
@@ -49,6 +51,7 @@ interface ReadModelContext {
    * runtime authority itself, not by this observation. */
   runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
+  schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   workspace: WorkspaceStore;
@@ -157,6 +160,7 @@ export function createServerReadModels(context: ReadModelContext) {
       return agent?.projectId === projectId ? [[id, { agent, run: coordinationV3.activeAgentRun(id), blocked: coordinationV3.providerBlockedState(id) }] as const] : [];
     }));
     const admission = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
+    const schedulerWait = context.schedulerWait?.();
     for (const [id, rows] of receipts) receipts.set(id, rows.map(receipt => {
       if (!waiting(receipt)) return receipt;
       const target = current.get(receipt.targetAgentId);
@@ -165,8 +169,11 @@ export function createServerReadModels(context: ReadModelContext) {
       if (!admission.has(key)) admission.set(key, context.admissionBlocker?.({ ...target.agent, activeEngine: engine }));
       // Reuse exact Run/hold and selected-runtime admission authority. A
       // different pending question/dependency is not this message's blocker.
+      const hasContextHold = receipt.contextRecoveryRequired || receipt.settingsTransitionHold ||
+        receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
       const queueWaitReason = target.run ? "current_run"
-        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry" : admission.get(key)?.kind;
+        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
+        : admission.get(key)?.kind ?? (hasContextHold ? undefined : schedulerWait);
       return queueWaitReason ? { ...receipt, queueWaitReason } : receipt;
     }));
     return receipts;
@@ -657,7 +664,18 @@ export function createServerReadModels(context: ReadModelContext) {
         ) || store.readAgentOrganizationEvents(detail.agent.projectId).some(event =>
           event.managerAgentId === agentId
         ),
-      messages: withMessagePresentation(detail.agent.projectId, messagePage.messages, detail.agent.conversationId ?? ""),
+      messages: withMessagePresentation(detail.agent.projectId, messagePage.messages.filter(message => {
+        const id = message.communicationEventId;
+        if (!id?.startsWith("request-update-")) return true;
+        const link = requestUpdateCommunicationIdentity(store.getCommunicationEvent(detail.agent.projectId, id));
+        if (!link) return true;
+        const update = store.sqlite.prepare("SELECT resulting_version version, kind FROM coordination_request_updates WHERE id=? AND request_id=?")
+          .get(link.updateId, link.requestId) as {version: number; kind: string} | undefined;
+        const winner = update && reportedAssistantResult(store, agentId, requestResultKey(link.requestId, update.version));
+        if (winner) return winner === id;
+        return !update || !["completed", "failed", "blocked"].includes(update.kind) ||
+          !assistantEditorialRequest(store, agentId, link.requestId);
+      }), detail.agent.conversationId ?? ""),
       decisionEvents: decisionPage.events.map(event => withDecisionRecipient(store, event)),
       history: { limit, hasMore, ...(hasMore ? { cursor: Buffer.from(JSON.stringify(nextCursor)).toString("base64url") } : {}) },
       coordinationV3: coordinationV3.agentSnapshot(agentId),
@@ -764,7 +782,7 @@ export function createServerReadModels(context: ReadModelContext) {
       if (run.ownershipState !== "running" || !run.lastEventReceivedAt) continue;
       const received = Date.parse(run.lastEventReceivedAt);
       const persisted = run.lastEventPersistedAt ? Date.parse(run.lastEventPersistedAt) : 0;
-      if (received > persisted && now - received >= runtimeStallAfterMs && !backgroundTasksPending(run, now)) transitionRun(agentId, run, "stalled");
+      if (received > persisted && now - received >= runtimeStallAfterMs && !run.pendingRuntimeApprovals?.size && !backgroundTasksPending(run, now)) transitionRun(agentId, run, "stalled");
     }
   }
 

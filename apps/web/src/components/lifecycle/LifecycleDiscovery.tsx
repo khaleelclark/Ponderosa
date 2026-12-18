@@ -8,7 +8,7 @@ import {LifecycleReview} from './LifecycleReview';
 import {BranchLifecycleReview} from './BranchLifecycleReview';
 import {GroupCaptureAbandonmentReview,RetainedGroupCaptureAbandonments} from './GroupCaptureAbandonmentReview';
 import {groupCaptureEntryValid} from './groupCaptureAbandonment';
-import {lifecycleDiscoveryPage} from './lifecycleDiscovery';
+import {lifecycleDiscoveryPage} from './lifecycleDiscoveryState';
 type Kind='imports'|'destinations'|'captures'|'groupCaptures';
 type Entry=LifecycleImportEntry|LifecycleDestinationEntry|LifecycleCaptureEntry|LifecycleGroupCaptureEntry;
 const routes={imports:'agent-imports',destinations:'destinations',captures:'checkpoint-captures',groupCaptures:'checkpoint-capture-groups'};

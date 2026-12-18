@@ -13,8 +13,11 @@ import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED } from "@ponderosa/core";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { pathEntryExists } from "./deletion-tombstone-ownership.js";
+import { managedProjectReceiptPath, managedWorkspacePath } from "./managed-workspaces.js";
+import { creationId } from "./store-workspace-catalog-authority.js";
 import { readRepairableJsonl } from "./append-jsonl.js";
-import { agentJsonPath, communicationEventsPath, communicationProjectionsPath, communicationRevisionsPath, conversationJsonPath, messageDispatchesPath } from "./paths.js";
+import { agentJsonPath, communicationEventsPath, communicationProjectionsPath, communicationRevisionsPath, conversationJsonPath, messageDispatchesPath, projectDir } from "./paths.js";
 import type {
   ArtifactDto,
   AgentActivityDto,
@@ -1396,6 +1399,22 @@ export class AgentStore extends AgentEventSessionFacade {
     return this.workspaceCatalog.getProjectCreation(identity);
   }
 
+  /** Verify the exact createChat key has no committed, staged, or deleted Project. */
+  chatCreationFootprintAbsent(idempotencyKey: string): boolean {
+    const projectId = creationId("project", "workspace", idempotencyKey);
+    const workspaceName = `chat-${createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 12)}`;
+    const workspace = managedWorkspacePath(this.dataDirectory, workspaceName);
+    return !pathEntryExists(projectDir(this.dataDirectory, projectId))
+      && !pathEntryExists(workspace)
+      && !pathEntryExists(managedProjectReceiptPath(path.dirname(workspace), idempotencyKey))
+      && !this.client.prepare(`SELECT 1 FROM projects WHERE id=?
+        UNION ALL SELECT 1 FROM project_deletion_receipts WHERE project_id=?
+        UNION ALL SELECT 1 FROM project_deletion_pending WHERE project_id=?
+        UNION ALL SELECT 1 FROM conversations WHERE project_id=?
+        UNION ALL SELECT 1 FROM agent_creation_operations WHERE project_id=? LIMIT 1`)
+        .get(projectId, projectId, projectId, projectId, projectId);
+  }
+
   isManagedProjectImportDestination(id:string):boolean {
     return this.workspaceCatalog.isManagedProjectImportDestination(id);
   }
@@ -1642,7 +1661,7 @@ export class AgentStore extends AgentEventSessionFacade {
   }
 
   getConversationAttachmentIds(conversationId: string): Set<string> {
-    return this.conversationProjection.getAttachmentIds(conversationId);
+    return this.communicationProjectionLedger.getConversationAttachmentIds(conversationId);
   }
 
   getConversationMessages(
@@ -1912,6 +1931,14 @@ export class AgentStore extends AgentEventSessionFacade {
 
   updateAgentOrganization(id: string, input: UpdateAgentOrganizationRequest): AgentDto | undefined {
     return this.agentManagement.updateAgentOrganization(id, input);
+  }
+
+  setAssistantWorkerManagement(resolve: (ownerId: string) => boolean): void {
+    this.agentManagement.setAssistantWorkerManagement(resolve);
+  }
+
+  canAutomaticallyReorganize(owner: AgentDto): boolean {
+    return this.agentManagement.canAutomaticallyReorganize(owner);
   }
 
   applyAuthorizedAgentReorganization(

@@ -8,16 +8,20 @@ import {
   TERMINAL_REQUEST_STATES,
   type CoordinationReplyAuthority,
   type CoordinationRequestState,
+  type RuntimeCapabilityRestrictions,
+  type RuntimeInputFile,
 } from "@ponderosa/core";
 import type Database from "better-sqlite3";
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@ponderosa/core/seed-history";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import { REQUEST_SOURCE_LINEAGE_CTE } from "./coordination-v3-request-lineage.js";
 import type { ContextRolloverState, ContextRolloverV3 } from "./coordination-v3-types.js";
+import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanonicalRefresh } from "./coordination-v3-canonical-refresh.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
 import { delegationOriginsForActivation, hasOutstandingDelegation, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import type { DirectMessageHistoryProof } from "./direct-message-history.js";
 
 const MAX_INTERNAL_ROLLOVER_FAILURE_CHARACTERS = 1_000;
 const UNSAFE_INTERNAL_ROLLOVER_FAILURE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
@@ -36,12 +40,14 @@ function boundedInternalRolloverFailure(error: string): string {
  * replacement and the still-pending user work. */
 export interface SettingsTransition {
   reason:"settings"|"voice"|"prompt";
-  targetSystemPromptHash?:string; targetRestrictionsHash?:string;
+  targetSystemPromptHash?:string; targetRestrictionsHash?:string; targetToolApprovalsHash?:string; restoredDecisionGrant?:true;
   activationId:string; sourceRunId:string; sourceFence:number;
   oldSessionId:string; oldContractHash:string;
   engineId:string; model:string; effort?:string; speed?:string;
   targetModel:string; targetEffort?:string; targetSpeed?:string;
   authorizationSignatureHash?:string; authorizationOriginRunId?:string;
+  diagnostics?: { contractChanges: string[]; historyProof: "legacy_recovered" | "manifest_verified" | "existing_tail";
+    derivedDirectMessage?: DirectMessageHistoryProof; recoveredDirectActivationIds?: string[] };
 }
 
 /** One operator working-folder choice, retained on its existing rollover. */
@@ -93,7 +99,7 @@ export class CoordinationV3ContextRolloverAuthority {
 
   /** The original handoff Activation is retained as durable transition
    * evidence even after consumption; retries must carry the identical marker. */
-  private settingsTransition(id:string):SettingsTransition|undefined {
+  settingsTransition(id:string):SettingsTransition|undefined {
     const rows=this.sqlite.prepare(`SELECT activation.payload_json FROM agent_activations activation
       JOIN activation_sources source ON source.activation_id=activation.id
       WHERE source.source_kind='context_rollover' AND source.source_id=? AND activation.kind='context_rollover_handoff'
@@ -286,14 +292,21 @@ export class CoordinationV3ContextRolloverAuthority {
   settingsTransitionReservationHeld(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
     if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
+      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id FROM activation_sources held
+        JOIN agent_activations a ON a.id=held.activation_id
+        WHERE a.id=? AND a.agent_id=? AND a.project_id=?
+          AND held.source_kind='settings_transition_reservation_wait'`)
+        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string}[];
+      if (!holds.length) return false;
+      const held = ['pending','retry_pending','attached','outcome_unknown'].includes(holds[0]!.state);
+      // An unchanged hold cannot release work. Only a changed fingerprint
+      // needs the historical proof, including ambiguous steering attempts.
+      if (!held || holds.every(hold => hold.source_id === input.fingerprint)) return held;
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND ${transitionUnsubmittedActivationSql('a')}`)
         .get(input.activationId,input.agentId,input.projectId);
-      if (!pending) return Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources held
-        JOIN agent_activations a ON a.id=held.activation_id WHERE a.id=? AND a.agent_id=? AND a.project_id=?
-          AND a.state IN ('pending','retry_pending','attached','outcome_unknown')
-          AND held.source_kind='settings_transition_reservation_wait'`).get(input.activationId,input.agentId,input.projectId));
+      if (!pending) return true;
       const removed=this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
         AND source_kind='settings_transition_reservation_wait' AND source_id<>?`).run(input.activationId,input.fingerprint);
       const stillHeld=Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
@@ -345,7 +358,13 @@ export class CoordinationV3ContextRolloverAuthority {
     settingsTransition?: SettingsTransition;
     workingCopyTransition?: WorkingCopyTransition;
     /** Explicit idle recovery with no provider-held unfinished work. */
-    canonicalOnlyRefresh?: { fencingToken: number };
+    canonicalOnlyRefresh?: {
+      fencingToken: number;
+      afterFailedHandoff?: {
+        rolloverId: string; continuationActivationId: string;
+        deliverySha256: string; policySha256: string; engineId: string;
+      };
+    };
     /** Internal fallback: exact invoked recovery, not permission to replay its work. */
     recoveryReconstruction?: { recoveryId:string };
     sourceRunId: string;
@@ -410,6 +429,7 @@ export class CoordinationV3ContextRolloverAuthority {
            (t.reason!=='settings' && t.reason!=='voice' && t.reason!=='prompt') ||
            (t.targetSystemPromptHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash)) ||
            (t.targetRestrictionsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetRestrictionsHash)) ||
+           (t.targetToolApprovalsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetToolApprovalsHash)) ||
            (t.reason==='prompt' && (!/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash??'') ||
             t.model!==t.targetModel || (t.effort??null)!==(t.targetEffort??null) ||
             (t.speed??'standard')!==(t.targetSpeed??'standard'))) ||
@@ -481,6 +501,46 @@ export class CoordinationV3ContextRolloverAuthority {
             latest.fencing_token !== input.canonicalOnlyRefresh.fencingToken || input.providerSessionGeneration !== input.oldProviderSessionId) {
           throw new Error("canonical context refresh requires the exact completed idle generation");
         }
+        const recovery = input.canonicalOnlyRefresh.afterFailedHandoff;
+        if (recovery) {
+          // Manual compact can record a more recent uninjected failure as its
+          // source. Bind its exact handoff to the generation, and prove the
+          // accepted completed source independently above.
+          const failed = this.sqlite.prepare(`SELECT 1 FROM context_rollovers prior
+            WHERE prior.id=? AND prior.agent_id=? AND prior.project_id=? AND prior.scope_key=?
+              AND prior.conversation_id=? AND prior.old_provider_session_id=?
+              AND prior.provider_session_generation=? AND prior.trigger_kind='human'
+              AND prior.cycle_number=(SELECT max(cycle_number) FROM context_rollovers
+                WHERE agent_id=prior.agent_id AND provider_session_generation=prior.provider_session_generation)
+              AND ${failedSettingsHandoffUnsubmittedSql('prior')}`).get(recovery.rolloverId, input.agentId,
+                input.projectId, input.scopeKey, input.conversationId,
+                input.oldProviderSessionId, input.providerSessionGeneration);
+          const continuation = this.sqlite.prepare(`SELECT id, scope_key, state, kind, dispatch_policy,
+            json_extract(payload_json,'$.communication.sender.kind') sender_kind,
+            json_extract(payload_json,'$.communication.sender.userId') sender_id,
+            EXISTS(SELECT 1 FROM scheduler_run_activations WHERE activation_id=activation.id) AS attached
+            FROM agent_activations activation WHERE agent_id=? AND project_id=?
+              AND state IN ('pending','retry_pending','attached') ORDER BY id LIMIT 2`)
+            .all(input.agentId, input.projectId) as Array<{
+              id: string; scope_key: string; state: string; kind: string; dispatch_policy: string; attached: number;
+              sender_kind: string; sender_id: string;
+            }>;
+          const queued = continuation[0];
+          if (!failed || continuation.length !== 1 || queued?.id !== recovery.continuationActivationId ||
+              queued.scope_key !== input.scopeKey || queued.state !== 'pending' ||
+              queued.kind !== 'human_message' || queued.dispatch_policy !== 'next_run' || queued.attached ||
+              queued.sender_kind !== 'user' || queued.sender_id !== 'local-operator') {
+            throw new Error("Canonical refresh requires the exact failed unsubmitted handoff and sole never-attempted human delivery");
+          }
+          if (canonicalRefreshDeliverySha256(this.sqlite, queued.id) !== recovery.deliverySha256 ||
+              canonicalRefreshPolicySha256(this.sqlite, input.agentId, recovery.engineId) !== recovery.policySha256) {
+            throw new Error("The reviewed delivery revision or reduced capability policy changed");
+          }
+          if (this.sqlite.prepare(`SELECT 1 FROM context_rollovers WHERE agent_id=? AND state IN
+              ('requested','handoff_committed','session_retiring','continuation_ready','outcome_unknown')`).get(input.agentId)) {
+            throw new Error("Unrelated provider retirement cleanup is still pending");
+          }
+        }
         // Only future, never-attempted human input may wait across retirement.
         // All older obligations and ambiguous deliveries retain their owners.
         // A terminal human delivery rejected before every provider boundary is
@@ -540,7 +600,8 @@ export class CoordinationV3ContextRolloverAuthority {
         ORDER BY cycle_number DESC LIMIT 1
       `).get(input.agentId, input.providerSessionGeneration,
         input.compactionCutoffOrdinal, input.compactionCutoffEventId) as RolloverRow | undefined;
-      const existing = input.settingsTransition ? latest : matchingBoundary ?? latest;
+      const existing = input.settingsTransition || input.canonicalOnlyRefresh?.afterFailedHandoff
+        ? latest : matchingBoundary ?? latest;
       // Automatic pressure owns at most one attempt per durable cycle. A
       // restored headroom can start a later cycle in a later Run.
       // Failed handoffs cannot manufacture a rollover loop. A human may retry only
@@ -647,6 +708,12 @@ export class CoordinationV3ContextRolloverAuthority {
       if (input.canonicalOnlyRefresh || input.recoveryReconstruction) {
         this.sqlite.prepare(`UPDATE context_rollovers SET state='completed', completion_reason='no_continuation_required',
           terminal_at=? WHERE id=?`).run(now, id);
+        const review = input.canonicalOnlyRefresh?.afterFailedHandoff;
+        if (review) {
+          pinCanonicalRefresh(this.sqlite, { agentId: input.agentId, rolloverId: id, activationId: review.continuationActivationId,
+            deliverySha256: review.deliverySha256, policySha256: review.policySha256, engineId: review.engineId,
+            sourceFence: input.canonicalOnlyRefresh!.fencingToken });
+        }
         return { rollover: this.get(id)!, created: true };
       }
       this.createActivation({
@@ -1071,16 +1138,83 @@ export class CoordinationV3ContextRolloverAuthority {
     return this.activeForAgent(agentId);
   }
 
+  /** A temporary grant may end while its exact Decision answer is queued.
+   * The historic handoff remains immutable. Confirm under the restored old policy. */
+  private settingsForDecisionConfirmation(r: ContextRolloverV3, transition: SettingsTransition): SettingsTransition {
+    if (transition.reason !== "settings" || !transition.targetRestrictionsHash ||
+        transition.model !== transition.targetModel || transition.effort !== transition.targetEffort ||
+        (transition.speed ?? "standard") !== (transition.targetSpeed ?? "standard")) return transition;
+    const current = runtimeRestrictions(new CapabilityPolicyStore(this.sqlite).resolveForAgent(r.agentId), transition.engineId);
+    const hash = createHash("sha256").update(JSON.stringify(current)).digest("hex");
+    if (hash === transition.targetRestrictionsHash) return transition;
+    const packet = this.sqlite.prepare(`SELECT p.system_prompt_hash, json_extract(p.source_manifest_json,
+        '$.normalRuntimeContract.capabilityRestrictions') restrictions
+      FROM provider_inputs p JOIN scheduler_runs source ON source.id=p.scheduler_run_id
+      WHERE p.execution_id=? AND p.agent_id=? AND p.project_id=? AND source.provider_session_id=?
+        AND source.fencing_token=? AND json_extract(p.source_manifest_json, '$.schemaVersion')=3
+        AND json_extract(p.source_manifest_json, '$.normalRuntimeContract.contractHash')=?
+        AND json_extract(p.source_manifest_json, '$.normalRuntimeContract.engineId')=?`)
+      .get(r.sourceRunId,r.agentId,r.projectId,r.oldProviderSessionId,transition.sourceFence,
+        transition.oldContractHash,transition.engineId) as { system_prompt_hash: string; restrictions: string | null } | undefined;
+    const prior = packet?.restrictions && JSON.parse(packet.restrictions) as RuntimeCapabilityRestrictions;
+    return prior && packet?.system_prompt_hash === transition.targetSystemPromptHash && stableJson(prior) === stableJson(current)
+      ? { ...transition, targetRestrictionsHash: hash, restoredDecisionGrant: true } : transition;
+  }
+
+  /** One startup retry of a restored-policy confirmation that never reached
+   * the provider. Keep the old activation and its failed Run as audit evidence. */
+  private canRetryDecisionConfirmation(r: ContextRolloverV3, transition: SettingsTransition): boolean {
+    if (!transition.restoredDecisionGrant || !r.continuationActivationId || !r.handoffEventId) return false;
+    return Boolean(this.sqlite.prepare(`SELECT 1 FROM context_rollovers rollover
+      JOIN agents owner ON owner.id=rollover.agent_id AND owner.project_id=rollover.project_id AND owner.deleted_at IS NULL
+      JOIN agent_activations confirmation ON confirmation.id=rollover.continuation_activation_id
+      JOIN scheduler_run_activations attached ON attached.activation_id=confirmation.id
+      JOIN scheduler_runs candidate ON candidate.id=attached.run_id AND candidate.agent_id=owner.id
+        AND candidate.project_id=rollover.project_id AND candidate.scope_key=rollover.scope_key
+      WHERE rollover.id=? AND rollover.state='failed' AND rollover.replacement_run_id IS NULL
+        AND rollover.replacement_input_committed_at IS NULL AND rollover.replacement_session_id IS NULL
+        AND owner.active_session_id=rollover.old_provider_session_id AND owner.active_session_contract_hash=?
+        AND confirmation.kind='context_rollover_continuation' AND confirmation.state='failed'
+        AND confirmation.agent_id=owner.id AND confirmation.project_id=rollover.project_id AND confirmation.scope_key=rollover.scope_key
+        AND EXISTS(SELECT 1 FROM activation_sources source WHERE source.activation_id=confirmation.id
+          AND source.source_kind='context_rollover' AND source.source_id=rollover.id)
+        AND json_extract(confirmation.payload_json,'$.settingsTransition.targetRestrictionsHash')=?
+        AND (SELECT COUNT(*) FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id
+          WHERE s.source_kind='context_rollover' AND s.source_id=rollover.id AND a.kind='context_rollover_continuation')=1
+        AND (SELECT COUNT(*) FROM scheduler_run_activations a WHERE a.activation_id=confirmation.id)=1
+        AND candidate.status='failed' AND candidate.terminal_at IS NOT NULL AND candidate.started_at IS NULL
+        AND attached.consumed_at IS NULL AND candidate.prompt_injection_state='not_injected'
+        AND candidate.provider_session_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM scheduler_runs r WHERE r.agent_id=owner.id AND r.status IN ('leased','running'))
+        AND NOT EXISTS(SELECT 1 FROM provider_inputs p WHERE p.scheduler_run_id=candidate.id OR p.execution_id=candidate.id)
+        AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=candidate.id AND
+          (i.state NOT IN ('pending','cancelled') OR i.submitted_at IS NOT NULL OR i.acknowledged_at IS NOT NULL OR i.provider_turn_id IS NOT NULL))`)
+      .get(r.id,transition.oldContractHash,transition.targetRestrictionsHash));
+  }
+
   prepareContinuation(input: { id: string; now?: string }): ContextRolloverV3 {
     const now = input.now ?? new Date().toISOString();
     return this.sqlite.transaction(() => {
       const current = this.get(input.id);
       if (!current) throw new Error("context rollover not found");
       if (current.state === "completed" || current.state === "continuation_ready") return current;
-      if (current.state !== "session_retiring") throw new Error("context rollover session is not retiring");
+      if (current.state !== "session_retiring" && current.state !== "failed") throw new Error("context rollover session is not retiring");
       if (hasUnresolvedHumanSteering(this.sqlite, current.sourceRunId)) return current;
-      const transition=this.settingsTransition(input.id);
-      if (transition && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) return current;
+      let transition = this.settingsTransition(input.id);
+      if (transition) {
+        if (this.hasOwnedDelegation(current)) return current;
+        if (this.hasOutstandingDecisionWait(current)) {
+          const activationId = transition.activationId;
+          if (!this.settingsTransitionUnsubmittedActivation({ ...current, activationId }) ||
+              !this.hasOutstandingDecisionWait(current, activationId) ||
+              this.hasOutstandingDecisionWait(current, activationId, true)) return current;
+          // Confirmation carries no task sources. The exact answer stays
+          // queued until the fresh provider session has been verified.
+          transition = this.settingsForDecisionConfirmation(current, transition);
+        }
+      }
+      const retry = current.state === "failed";
+      if (retry && (!transition || !this.canRetryDecisionConfirmation(current, transition))) return current;
       if (!transition && current.triggerKind === "automatic" && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) {
         const wake = pendingTaskWakeIds(this.sqlite, { projectId: current.projectId, agentId: current.agentId,
           scopeKey: current.scopeKey, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
@@ -1115,7 +1249,7 @@ export class CoordinationV3ContextRolloverAuthority {
         priority: 110,
         dispatchPolicy: "next_run",
         promptClass: "blocker",
-        dedupeKey: `context-rollover:${current.id}`,
+        dedupeKey: retry ? `context-rollover:${current.id}:unsubmitted-confirmation` : `context-rollover:${current.id}`,
         payload: {
           rolloverId: current.id,
           sourceRunId: current.sourceRunId,
@@ -1161,8 +1295,9 @@ export class CoordinationV3ContextRolloverAuthority {
       }
       this.sqlite.prepare(`
         UPDATE context_rollovers SET state = 'continuation_ready', continuation_activation_id = ?,
-          continuation_ready_at = COALESCE(continuation_ready_at, ?), updated_at = ?
-        WHERE id = ? AND state = 'session_retiring'
+          continuation_ready_at = COALESCE(continuation_ready_at, ?), updated_at = ?,
+          last_error = NULL, terminal_at = NULL, failure_signal = NULL, failure_provenance = 'internal'
+        WHERE id = ? AND state IN ('session_retiring','failed')
       `).run(activationId, now, now, input.id);
       return this.get(input.id)!;
     })();
@@ -1218,7 +1353,7 @@ export class CoordinationV3ContextRolloverAuthority {
   /** A satisfied initial receipt is not task completion while its exact
    * Decision remains outstanding. Only the latest live scoped owner counts;
    * an answer wake must name that blocker in both provenance and payload. */
-  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string): boolean {
+  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string, other = false): boolean {
     if (this.inheritedTaskIsTerminal(r)) return false;
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM required_reply_obligations origin
       JOIN scheduler_runs source_run ON source_run.id = origin.run_id AND source_run.status <> 'cancelled'
@@ -1235,11 +1370,11 @@ export class CoordinationV3ContextRolloverAuthority {
         AND latest.blocking_decision_id IS NOT NULL
         AND (latest.state IN ('pending','recovery_pending','retried') OR (latest.delivery_phase = 'initial' AND latest.state = 'satisfied'))
         AND json_extract(latest.reply_authority_json, '$.intent') IN ('broadcast','direct_to_user')
-        AND (? IS NULL OR EXISTS (SELECT 1 FROM agent_activations wake
+        AND (? IS NULL OR ? = EXISTS (SELECT 1 FROM agent_activations wake
           JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
           WHERE wake.id = ? AND wake.agent_id = latest.agent_id AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
             AND provenance.source_id = latest.blocking_decision_id AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id)) LIMIT 1`)
-      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, activationId ?? null));
+      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, other ? 0 : 1, activationId ?? null));
   }
 
   private hasOwnedDelegation(r: ContextRolloverV3, outstanding = false): boolean {
@@ -1439,6 +1574,7 @@ export class CoordinationV3ContextRolloverAuthority {
         activationIds?: unknown;
         communicationEventIds?: unknown;
         artifactIds?: unknown;
+        inputFiles?: RuntimeInputFile[];
         providerSessionDisposition?: unknown;
         conversationId?: unknown;
         environmentFacts?: unknown;
@@ -1449,6 +1585,18 @@ export class CoordinationV3ContextRolloverAuthority {
           !Array.isArray(manifest.communicationEventIds) || !Array.isArray(manifest.artifactIds) ||
           manifest.artifactIds.length !== 0 || !Array.isArray(manifest.sources)) {
         throw new Error("context rollover replacement manifest is not an exact fresh V3 packet");
+      }
+      const direct = this.settingsTransition(row.id)?.diagnostics?.derivedDirectMessage;
+      const document = direct?.document;
+      if (document) {
+        const file = manifest.inputFiles?.[0];
+        if (manifest.inputFiles?.length !== 1 || file?.kind !== "artifact" || file.id !== document.artifactId ||
+            file.source.kind !== "communication" || file.source.id !== direct.eventId ||
+            file.attachmentOwnerId !== undefined || file.image !== undefined ||
+            file.original.mediaType !== "text/markdown" || file.original.sha256 !== document.sha256 ||
+            file.original.byteLength !== document.byteLength) {
+          throw new Error("context rollover replacement document does not match its frozen direct-message proof");
+        }
       }
       const attachedActivationIds = (this.sqlite.prepare(`
         SELECT activation_id FROM scheduler_run_activations WHERE run_id = ? ORDER BY activation_id

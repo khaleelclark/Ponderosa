@@ -1,6 +1,6 @@
-export function jobRadarService(path: string) {
-  const origin = process.env.PONDEROSA_JOB_RADAR_APPROVAL_ORIGIN;
-  const token = process.env.PONDEROSA_JOB_RADAR_APPROVAL_TOKEN;
+export function jobRadarService(path: string, fixture = false) {
+  const origin = fixture ? process.env.PONDEROSA_GUARDED_FIXTURE_APPROVAL_ORIGIN : process.env.PONDEROSA_JOB_RADAR_APPROVAL_ORIGIN;
+  const token = fixture ? process.env.PONDEROSA_GUARDED_FIXTURE_APPROVAL_TOKEN : process.env.PONDEROSA_JOB_RADAR_APPROVAL_TOKEN;
   if (!origin || !token) return;
   try {
     const url = new URL(origin);

@@ -6,8 +6,12 @@ import { claudeBillingEnvironment } from "./runtime-environment.js";
 // (vs the Agent SDK library) is invisible outside this file (invariant 2).
 
 import { createHash } from "node:crypto";
+import {mkdtemp, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import type {
   Adapter,
+  AssistantIntakeInput,
   AgentEvent,
   ContinueOptions,
   EngineCapabilities,
@@ -305,6 +309,38 @@ export class ClaudeAdapter implements Adapter {
     return args;
   }
 
+  async interpretAssistantIntake(input: AssistantIntakeInput): Promise<string> {
+    if (input.speed && input.speed !== "standard") throw new Error("Assistant intake does not support this Claude speed");
+    const cwd = await mkdtemp(join(tmpdir(), "ponderosa-assistant-intake-"));
+    try {
+      input.signal.throwIfAborted();
+      const args = [
+        "-p", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "dontAsk", "--tools", "", "--safe-mode",
+        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--max-turns", "1",
+        "--system-prompt", input.systemPrompt,
+        ...(input.model ? ["--model", input.model] : []),
+        ...(input.effort ? ["--effort", input.effort] : []),
+      ];
+      let answer = "";
+      let completed = false;
+      for await (const event of this.run(args, cwd, input.signal, CLAUDE_MODEL_ENVIRONMENT,
+        undefined, input.onRuntimeSpawned, input.model, input.prompt, input.beforeRuntimeSpawn ?? input.assertCurrent)) {
+        if (event.type === "text") answer += event.delta;
+        else if (event.type === "turn_done") completed = true;
+        else if (["error", "command", "file_change", "tool_call", "tool_result", "work_start"].includes(event.type)) {
+          throw new Error("Assistant intent probe did not complete without tools");
+        }
+        if (answer.length > 2048) throw new Error("Assistant intent response exceeds its bound");
+      }
+      input.signal.throwIfAborted();
+      if (!completed) throw new Error("Assistant intent probe did not complete");
+      return answer;
+    } finally {
+      await rm(cwd, {recursive: true, force: true});
+    }
+  }
+
   seed(opts: SeedOptions): AsyncIterable<AgentEvent> {
     const prompt = renderSeedPrompt(opts.history, opts.prompt);
     return this.run(
@@ -335,6 +371,8 @@ export class ClaudeAdapter implements Adapter {
     onRuntimeRootExit?: () => void,
     onRuntimeSpawned?: (handle: RuntimeProcessHandle) => void,
     model?: string,
+    stdin?: string,
+    beforeRuntimeSpawn?: () => void,
   ): AsyncGenerator<AgentEvent> {
     const mapper = claudeStreamEventMapper(), guard = claudeModelGuard(model, environment);
     for await (const event of streamProcess({
@@ -342,6 +380,8 @@ export class ClaudeAdapter implements Adapter {
       args,
       cwd,
       signal,
+      stdin,
+      beforeRuntimeSpawn,
       onRuntimeRootExit,
       onRuntimeSpawned,
       environment,

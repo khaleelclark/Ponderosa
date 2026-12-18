@@ -25,6 +25,7 @@ test("pnpm wrapper cleanup removes only build metadata and retains arguments, li
     }
     const nested = path.join(root, "node_modules", "dependency", "node_modules", ".bin");
     mkdirSync(nested, { recursive: true });
+    writeFileSync(path.join(nested, "..", ".package-map.json"), '{"path":"C:/Users/build-user/store"}');
     writeFileSync(path.join(nested, "nested-shim"), "#!/bin/sh\nexec node relative.js \"$@\"\n# cmd-shim-target=C:/Users/build-user/stage/script.js\n");
     prunePackageManagerMetadata(root);
     assert.equal(readFileSync(path.join(nested, "nested-shim"), "utf8"), "#!/bin/sh\nexec node relative.js \"$@\"\n");

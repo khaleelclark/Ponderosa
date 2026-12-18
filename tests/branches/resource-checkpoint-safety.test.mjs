@@ -1,13 +1,14 @@
 import {CAPABILITY_IDS} from '../../packages/core/dist/index.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
-import {AgentStore,BranchStore,CoordinationV3Store,CapabilityPolicyStore} from '../../packages/agents/dist/index.js';
+import {createHash,randomUUID} from 'node:crypto';
+import {AgentStore,BranchStore,CoordinationV3Store,CapabilityPolicyStore,CHAT_CREATION_MODEL_UNAVAILABLE,managedProjectReceiptPath} from '../../packages/agents/dist/index.js';
 import {checkpointPackageCustody} from '../../apps/server/dist/checkpoint-agent-packages.js';
 import {BranchResourceService} from '../../apps/server/dist/branch-resource-service.js';
+import {ChatCreationModelUnavailableError} from '../../apps/server/dist/runtime-selection.js';
 import {BranchScriptService} from '../../apps/server/dist/branch-script-service.js';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
 const edge=(id,from,to,on='success')=>({id,from,to,on});
@@ -66,8 +67,20 @@ for(const mode of ['async','sync','exit'])test(`in-flight Chat creation holds an
  assert.equal(imports,0);assert.equal(f.branches.resourceOperation(f.resource.step_execution_id,'chat').state,'completed');
  assert.equal(f.branches.execution(f.pe.id).checkpointInvocation.state,'interrupted');
  assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM coordination_requests').get().n,0);
- await r.tick(true);assert.equal(imports,0);f.approve();await r.tick(true);assert.equal(imports,0);
- f.branches.advance();await r.tick(true);if(mode==='sync')assert.equal(imports,0,'fresh sync invocation coverage still required');
+ await r.tick(true);assert.equal(imports,0);
+ let parentValidations=0;
+ const currentSavedMatches=f.branches.unitSaver.currentSavedMatches.bind(f.branches.unitSaver);
+ f.branches.unitSaver.currentSavedMatches=(id,...args)=>{
+  if(id===f.pe.id)parentValidations++;
+  return currentSavedMatches(id,...args);
+ };
+ for(let poll=0;poll<3;poll++)f.branches.advance();
+ assert.equal(parentValidations,0,'An open gate needs no checkpoint reconstruction on a scheduler poll');
+ f.approve();await r.tick(true);assert.equal(imports,0);
+ parentValidations=0;
+ f.branches.advance();
+ assert.ok(parentValidations>0,'A newly eligible saved invocation requires checkpoint validation');
+ await r.tick(true);if(mode==='sync')assert.equal(imports,0,'fresh sync invocation coverage still required');
  if(imports)assert.notEqual(f.branches.execution(f.pe.id).checkpointInvocation.id,closing.id);
  for(let n=0;n<30&&!imports;n++){await f.step();await r.tick(true);}
  assert.equal(imports,1);assert.notEqual(f.branches.execution(f.pe.id).checkpointInvocation.id,closing.id);
@@ -381,3 +394,95 @@ test('failed durable Chat release marker cannot invoke an effect or turn unrelea
  assert.match(r.errors()[0].message,/release marker failed/);
  assert.equal(f.store.sqlite.prepare("SELECT COUNT(*) n FROM branch_commands WHERE command_key LIKE 'resource-release:%'").get().n,0);
 });
+
+test('a typed Chat model rejection releases shutdown and retries only after the cooldown', {timeout:15000}, async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const stepId = f.resource.step_execution_id;
+  const beforeRequests = f.store.sqlite.prepare('SELECT COUNT(*) AS n FROM coordination_requests').get().n;
+  let opens = 0;
+  let imports = 0;
+  const r = f.service(async (...args) => {
+    if (++opens === 1) throw new ChatCreationModelUnavailableError();
+    return f.create(...args);
+  });
+  r.setImporter(async (provision, hooks) => {
+    imports++;
+    const plan = await f.importPlan(provision, hooks);
+    f.importCommit(provision, hooks, plan);
+  });
+
+  await r.tick(true);
+  const rejection = f.branches.resourceOperation(stepId, 'chat');
+  assert.equal(rejection.state, 'rolled_back');
+  assert.equal(rejection.modelRejection, CHAT_CREATION_MODEL_UNAVAILABLE);
+  assert.deepEqual(await r.shutdownErrors(), []);
+  await r.tick(true);
+  assert.equal(opens, 1);
+  assert.equal(imports, 0);
+  assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) AS n FROM coordination_requests').get().n, beforeRequests);
+
+  t.mock.timers.tick(30_001);
+  for (let n = 0; n < 10 && imports === 0; n++) {
+    await f.step();
+    await r.tick(true);
+  }
+  assert.equal(opens, 2);
+  assert.equal(imports, 1);
+  assert.equal(f.branches.resourceOperation(stepId, 'chat').state, 'completed');
+});
+
+for (const footprint of ['none', 'project', 'managed receipt']) {
+  test(`legacy model rejection reconciliation with ${footprint} footprint`, {timeout:15000}, async t => {
+    const f = await fixture(t);
+    const {step_execution_id:stepId, creation_key:creationKey, execution_id:executionId} = f.resource;
+    const token = f.branches.beginResourceOperation(stepId, creationKey, 'chat');
+    await f.branches.waitResourceCheckpoint(stepId);
+    assert.equal(f.branches.releaseResourceChat(stepId, creationKey, token), true);
+    f.branches.finishResourceOperation(stepId, 'chat', token, Error(CHAT_CREATION_MODEL_UNAVAILABLE));
+    await f.branches.unitSaver.drain();
+    const creationId = `branch-resource-${createHash('sha256').update(creationKey).digest('hex')}`;
+    if (footprint === 'project') {
+      await f.create({label:'Existing temporary Chat',defaultEngine:'codex'}, creationId,
+        {branchId:f.child.id,executionId});
+    } else if (footprint === 'managed receipt') {
+      const workspaces = join(f.dir,'workspaces');
+      mkdirSync(workspaces,{recursive:true});
+      writeFileSync(managedProjectReceiptPath(workspaces,creationId),'staging evidence');
+    }
+    f.store.close();
+    const store = new AgentStore(f.dir);
+    const branches = new BranchStore(store.sqlite, new CoordinationV3Store(store.sqlite));
+    const r = new BranchResourceService(branches,store,
+      async () => assert.fail('reconciliation must not delete Agents'),
+      async () => assert.fail('drained reconciliation must not create Chat'),
+      async () => assert.fail('reconciliation must not delete Chat'));
+    const scripts = new BranchScriptService(branches,store,'inert-reconciliation',{resources:r});
+    const audit = () => store.sqlite.prepare(`
+      SELECT evidence_json FROM branch_checkpoints WHERE execution_id=? AND kind='resource_operation' ORDER BY id
+    `).all(executionId);
+    const prior = audit();
+
+    try {
+      assert.equal(branches.resourceOperation(stepId,'chat').state,'unknown');
+      assert.deepEqual((await r.shutdownErrors()).map(error=>error.message), [CHAT_CREATION_MODEL_UNAVAILABLE]);
+      if (footprint !== 'none') {
+        await assert.rejects(scripts.tick(false), /checkpoint durability failed/);
+        assert.equal(branches.resourceOperation(stepId,'chat').state,'unknown');
+        assert.deepEqual(audit(), prior);
+        return;
+      }
+      await scripts.tick(false);
+      await branches.unitSaver.drain();
+      assert.equal(branches.resourceOperation(stepId,'chat').state,'rolled_back');
+      assert.equal(branches.resourceOperation(stepId,'chat').token,token);
+      assert.deepEqual(audit().slice(0,-1), prior);
+      await scripts.tick(false);
+      assert.equal(audit().length,prior.length+1);
+      await scripts.stop();
+    } finally {
+      await r.stop();
+      store.close();
+    }
+  });
+}

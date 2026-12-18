@@ -16,7 +16,7 @@ export { AgentEventProjectionError, projectAgentEvent, projectReplyToolEvent } f
 export { mapClaudeEvent } from "./claude-events.js";
 export type { CodexMapContext } from "./events.js";
 export { streamProcess } from "./process.js";
-export { processBirthMarker, processGroupAlive, recoveredRuntimeProcessHandle, runtimeProcessHandle, runtimeProcessIdentity, terminateProcessGroup } from "./process-termination.js";
+export { observeRetainedDiagnosticExit, processBirthMarker, processGroupAlive, recoveredRuntimeProcessHandle, runtimeProcessHandle, runtimeProcessIdentity, terminateProcessGroup } from "./process-termination.js";
 export { spawnWindowsContainedProcess } from "./windows-job-process.js";
 export type { NativeProcessTreeAuthority } from "./process-termination.js";
 export { JSONL_MAX_RECORD_BYTES, JsonlRecordLimitError, LineBuffer, parseJsonLine, parseJsonlChunks } from "./jsonl.js";

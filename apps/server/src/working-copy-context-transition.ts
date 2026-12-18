@@ -9,7 +9,7 @@ import type {EngineAuthStatusCache} from './engine-auth-cache.js';
 import type {LocalMemoryService} from './local-memory.js';
 import {evaluateContextRolloverPressure,contextRecoveryRequired} from './context-rollover-pressure.js';
 import {workingCopyDiagnostic} from './working-copy-diagnostic.js';
-import {assertRetainedNativeAuthentication,communicationV3SessionPrompt,providerDynamicTools,providerRuntimeSessionContractHash,providerSessionContractHash,providerToolContractHash} from './runtime-selection.js';
+import {assertRetainedNativeAuthentication,communicationV3SessionPrompt,providerDynamicTools, computerUseToolEnabled,assistantToolsEnabled,providerRuntimeSessionContractHash,providerSessionContractHash,providerToolContractHash} from './runtime-selection.js';
 
 type Context={memory?:LocalMemoryService;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
  engines:ReadonlyMap<string,EngineRegistration>;engineAuthStatuses:Pick<EngineAuthStatusCache,"snapshot">;workingCopies:AgentWorkingCopyService;
@@ -65,7 +65,7 @@ export async function requestWorkingCopyChange(ctx:Context,agent:AgentDto,mode:A
   throw Error('The saved provider context cannot be verified; the working folder and history were retained.');
  assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(agent.activeEngine));
  const policy=new CapabilityPolicyStore(ctx.store.sqlite).resolveForAgent(agent.id),restrictions=runtimeRestrictions(policy,agent.activeEngine);
- const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory)),PONDEROSA_HISTORY_TOOL],policy);
+ const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory), computerUseToolEnabled(ctx.workspace.getPreferences(), agent.activeEngine), assistantToolsEnabled(ctx.workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],policy);
  const ordinary=providerToolContractHash(tools,communicationV3SessionPrompt());
  const toolHash=policy.restrictedCapabilityIds.length?hash({tools:ordinary,restrictions}):ordinary;
  const scopeKey=ctx.coordinationV3.runScopeKey(boundary.executionId,agent.id);

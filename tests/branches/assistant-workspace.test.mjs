@@ -2,6 +2,7 @@ import '../shared/workspace-resolution.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
@@ -18,6 +19,34 @@ async function run(f,store,agent,work){
 }
 async function restrict(f,path,ids){const current=f.ok(await f.api('GET',path));return f.ok(await f.api('PUT',path,{revision:current.policy.revision,restrictedCapabilityIds:ids}));}
 const options={timeout:60000};
+
+test('Assistant Chat status uses native health and returns only scoped pending Decisions',options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Photo Culler fixture');
+  const worker=await f.createIdleAgent(chat,'Export worker');
+  const running=await f.createIdleAgent(chat,'Review worker');
+  const session=await f.hold(worker.id);
+  const decision=f.ok(await f.tool(session,'ponderosa_decision',{question:'Which export format?',mode:'choice',
+    options:[{id:'jpeg',label:'JPEG'},{id:'original',label:'Original'}]}));
+  await f.hold(running.id);
+  await run(f,store,app,async assistantRun=>{
+   const report=f.ok(await f.tool(assistantRun,'ponderosa_workspace_chat_status',{title:'Photo Culler fixture'}));
+   const health=f.ok(await f.api('GET',`/api/conversations/${chat.id}/agent-health`));
+   assert.equal(report.chat.id,chat.id);
+   assert.equal(report.partial,false);
+   assert.deepEqual(report.agents.map(item=>[item.id,item.status]).sort(),health.agents.map(item=>[item.agentId,item.status]).sort());
+   assert.equal(report.decisions.length,1);
+   assert.equal(report.decisions[0].question,'Which export format?');
+   assert.match(report.decisions[0].href,/decision/);
+   if(decision.decisionId) assert.equal(report.decisions[0].id,decision.decisionId);
+  });
+  await restrict(f,`/api/conversations/${chat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  await run(f,store,app,async assistantRun=>{
+   assert.equal((await f.tool(assistantRun,'ponderosa_workspace_chat_status',{chatId:chat.id})).status,403);
+  });
+ },{storeFactory:directory=>store=new AgentStore(directory)});
+});
 
 test('Assistant waits for provider setup and provisions once when the provider becomes usable',options,async t=>{
  let installed=false;
@@ -169,6 +198,170 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
  },{storeFactory:dir=>(store=new AgentStore(dir))});
 });
 
+test('direct milestone links exact outcomes, survives interrupted publication and deduplicates the mixed digest',options,t=>{
+ let store, interrupt=false, interrupted=false;
+ const webDist=process.env.PONDEROSA_TEST_ASSISTANT_SUMMARY_WEB_DIST;
+ return withFixture(t,async f=>{
+  const app=await assistant(f), chat=await f.createChat('Summary evidence');
+  const restrictedChat=await f.createChat('Private summary evidence');
+  const makeResult=async (chat,label,text,apiPrefix='/api')=>{
+   const coordination=new CoordinationV3Store(store.sqlite);
+   const worker=f.ok(await f.api('POST',`${apiPrefix}/projects/${chat.projectId}/agents`,{
+    title:label,engine:'codex',conversationId:chat.id,idempotencyKey:randomUUID(),
+   }));
+   f.plans.set(worker.id,[{output:false,run:async session=>{
+    f.ok(await f.tool(session,'ponderosa_update_request',{text}));
+   }}]);
+   const {requestIds:[requestId]}=coordination.coordinate({projectId:chat.projectId,conversationId:chat.id,
+    actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:worker.id,
+      lifetime:{kind:'indefinite'},payload:{text:label}}]});
+   await f.settled(worker.id,[],apiPrefix);
+   const row=coordination.getRequest(requestId);
+   assert.equal(row?.state,'completed');
+   return {requestId,version:row.version};
+  };
+  const exactInline='First source exact outcome\n~~~\n![Inactive image](https://example.invalid/image)';
+  const exactDownload=('Second source exact outcome\n'+'Extended verification. '.repeat(500)).trimEnd();
+  const [first,second,fresh,restricted]=await Promise.all([
+   makeResult(chat,'First source',exactInline),
+   makeResult(chat,'Second source',exactDownload),
+   makeResult(chat,'Fresh source','Fresh source terminal result'),
+   makeResult(restrictedChat,'Restricted source','Private outcome must stay in its Chat'),
+  ]);
+  const branchResult=await makeResult({id:app.chatId,projectId:app.projectId},'Branch source','Branch source exact outcome','/api/branches/engine');
+  await restrict(f,`/api/conversations/${restrictedChat.id}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  const ledger=()=>store.sqlite.prepare('SELECT source_key key, communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? ORDER BY source_key').all(app.agentId);
+  const summary=await run(f,store,app,async session=>{
+   const message={intent:'direct_to_user',text:'Summary evidence · Compared both outputs and verified the sample.',terminalResults:[first,second,branchResult],idempotencyKey:'exact-summary'};
+   const invalid=await f.tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:first.version+1}]});
+   assert.equal(invalid.status,409);
+   assert.equal((await f.tool(session,'ponderosa_message',{...message,terminalResults:[first,restricted]})).status,409);
+   store.sqlite.exec("CREATE TEMP TRIGGER interrupt_summary BEFORE INSERT ON assistant_report_sources BEGIN SELECT RAISE(ABORT,'fixture interrupted coverage'); END");
+   try {
+    assert.equal((await f.tool(session,'ponderosa_message',message)).status,409);
+    assert.equal(store.sqlite.prepare("SELECT count(*) n FROM runtime_communications WHERE json_type(payload_json,'$.terminalResults')='array'").get().n,0);
+    assert.deepEqual(ledger(),[]);
+   } finally {
+    store.sqlite.exec('DROP TRIGGER interrupt_summary');
+   }
+   interrupt=true;
+   let firstReply;
+   try {
+    firstReply=f.ok(await f.tool(session,'ponderosa_message',message));
+    assert.equal(firstReply.recovering,true);
+    assert.equal(ledger().length,3);
+    assert.equal(store.getCommunicationEvent(app.projectId,firstReply.eventId),undefined);
+   } finally {
+    interrupt=false;
+   }
+   const retry=f.ok(await f.tool(session,'ponderosa_message',message));
+   assert.equal(retry.eventId,firstReply.eventId);
+   assert.equal(retry.replayed,true);
+   assert.equal((await f.tool(session,'ponderosa_message',{...message,terminalResults:[first,fresh]})).status,409);
+   assert.equal((await f.tool(session,'ponderosa_message',{...message,idempotencyKey:'duplicate-summary'})).status,409);
+   return firstReply.eventId;
+  });
+  assert(interrupted);
+  const covered=ledger();
+  assert.equal(covered.length,3);
+  assert(covered.every(row=>row.id===summary));
+  await f.reopen();
+  assert.deepEqual(ledger(),covered);
+  const digest=await run(f,store,app,async session=>f.ok(await f.tool(session,'ponderosa_assistant_check',{})));
+  assert.deepEqual(digest.sources,[`request:${fresh.requestId}:${fresh.version}`]);
+  const messages=(await f.detail(app.agentId,'/api/branches/engine')).messages;
+  const direct=messages.filter(item=>item.communicationEventId===summary);
+  assert.equal(direct.length,1);
+  assert(!direct[0].text.includes(exactInline));
+  assert.match(direct[0].text,/Summary evidence · Compared both outputs and verified the sample/);
+  assert.match(direct[0].text,/focus=request%3A/);
+  const href=direct[0].text.match(/\[Verified result \d+\]\(([^)]*\/download)\)/)?.[1];
+  assert(href);
+  assert.equal(f.ok(await f.api('GET',href)),exactDownload);
+  const digestNotice=messages.filter(item=>item.communicationEventId===digest.communicationId);
+  assert.equal(digestNotice.length,1);
+  assert.match(digestNotice[0].text,/Fresh source terminal result/);
+  assert.doesNotMatch(JSON.stringify(messages),/Private outcome must stay in its Chat/);
+  assert.equal(ledger().length,4);
+
+  if(webDist){
+   const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+   const origin=await f.listen();
+   const browser=await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true});
+   try {
+    const context=await browser.newContext({serviceWorkers:'block'});
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const page=await context.newPage();
+    const previews=[];
+    context.on('request',request=>{
+     const url=new URL(request.url());
+     if(url.pathname.endsWith('/files/view') || url.pathname.includes('/workspace-files/') || url.searchParams.get('workspace')?.includes('/files/view')) previews.push(request.url());
+    });
+    await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
+    const frames=page.locator('[data-assistant-layout] .chat-message-frame');
+    const report=frames.filter({hasText:'Compared both outputs and verified the sample'});
+    await report.waitFor();
+    assert.equal(await report.count(),1);
+    assert.equal(await report.locator('pre').count(),0);
+    assert.equal(await report.getByRole('img',{name:'Inactive image'}).count(),0);
+    const link=report.getByRole('link',{name:/Verified result/}).and(report.locator('a[href$="/download"]'));
+    assert.equal(await link.getAttribute('href'),href);
+    const [download]=await Promise.all([page.waitForEvent('download'),link.click()]);
+    assert.equal(await download.failure(),null);
+    const requestTrace=direct[0].text.match(/\[Verified result \d+\]\((\/projects\/[^)]*)\)/)?.[1];
+    assert(requestTrace,direct[0].text);
+    const traceLink=report.getByRole('link',{name:/Verified result/}).and(report.locator('a[href^="/projects/"]'));
+    await Promise.all([page.waitForURL(origin+requestTrace),traceLink.click()]);
+    assert.equal(new URL(page.url()).searchParams.get('focus'),`request:${first.requestId}`);
+    await page.goBack();
+    await report.waitFor();
+    const [,branchLabel,branchTrace]=direct[0].text.match(/\[(Verified result \d+)\]\((\/branches\?[^)]*)\)/)??[];
+    assert(branchTrace);
+    const branchLink=report.getByRole('link',{name:branchLabel,exact:true});
+    await Promise.all([page.waitForURL(origin+branchTrace),branchLink.click()]);
+    const branchDestination=new URL(page.url());
+    assert.equal(branchDestination.searchParams.get('branch'),app.branchId);
+    assert.equal(branchDestination.searchParams.get('chat'),app.chatId);
+    const branchWorkspace=new URL(branchDestination.searchParams.get('workspace'),origin);
+    assert.equal(branchWorkspace.searchParams.get('focus'),`request:${branchResult.requestId}`);
+    assert.deepEqual(previews,[]);
+    await page.goBack();
+    await report.waitFor();
+    assert.equal(await frames.filter({hasText:'Fresh source terminal result'}).count(),1);
+    assert.equal(await frames.filter({hasText:'Private outcome must stay in its Chat'}).count(),0);
+    console.log('Mounted Assistant opened both exact Request traces without file previews and downloaded the verified result.');
+   } finally {
+    await browser.close();
+   }
+  }
+  const backedResult=await makeResult(chat,'Artifact-backed summary source','Outcome preserved in the inline document');
+  const backedId=await run(f,store,app,async session=>{
+   const message={intent:'direct_to_user',text:'Detailed summary. '.repeat(640),terminalResults:[backedResult],idempotencyKey:'backed-summary'};
+   const conflict=await f.tool(session,'ponderosa_message',{...message,document:{title:'Separate file',content:'Separate file contents'}});
+   assert.equal(conflict.status,400);
+   assert.equal(ledger().length,4);
+   return f.ok(await f.tool(session,'ponderosa_message',message)).eventId;
+  });
+  const backed=(await f.detail(app.agentId,'/api/branches/engine')).messages.find(row=>row.communicationEventId===backedId);
+  assert.equal(backed.document.presentation,'inline');
+  const contents=f.ok(await f.api('GET',backed.document.downloadUrl));
+  assert.match(contents,/Verified result 1[\s\S]*Detailed summary/);
+  assert.doesNotMatch(contents,/Outcome preserved in the inline document/);
+  assert.equal(ledger().filter(row=>row.id===backedId).length,1);
+ },{webDist,storeFactory:dir=>{
+  store=new AgentStore(dir);
+  const append=store.appendCommunicationEvent.bind(store);
+  store.appendCommunicationEvent=event=>{
+   if(interrupt && event.text.includes('Compared both outputs and verified the sample')){
+    interrupted=true;
+    throw Error('fixture interrupted summary publication');
+   }
+   return append(event);
+  };
+  return store;
+ }});
+});
+
 test('default ten-minute automation skips the provider without changes, and its interval is configurable',options,t=>{
  let store;return withFixture(t,async f=>{
   const app=await assistant(f);
@@ -218,7 +411,7 @@ test('bundled MCP forwards every workspace tool through the dedicated Run-capabi
   const rpc=(id,method,params)=>new Promise(resolve=>{pending.set(id,resolve);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
   const list=await rpc('list','tools/list');assert.deepEqual(list.result.tools.map(t=>t.name),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name.replace('ponderosa_','')));
   for(const tool of PONDEROSA_WORKSPACE_TOOLS){const response=await rpc(tool.name,'tools/call',{name:tool.name.replace('ponderosa_',''),arguments:{fixtureMarker:tool.name}});assert.notEqual(response.result.isError,true);}
-  assert.deepEqual(requests.map(r=>r.body.operation),['projects','create_chat','start_work','check']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name));assert.equal(errors,'');
+  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name));assert.equal(errors,'');
   child.stdin.end();await exited;child=undefined;
  }finally{if(child){child.kill();await exited;}server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
@@ -252,3 +445,65 @@ test('Assistant Name uses canonical validation, exact independent conflict check
  assert.equal((await assistant(f)).title,'Pine Partner');await f.reopen();
  const reopened=await assistant(f);assert.equal(reopened.title,'Pine Partner');assert.equal(reopened.agentId,app.agentId);assert.equal(reopened.chatId,app.chatId);
 }));
+
+test('normal Assistant reply covers the exact result before a native replay and restart', options, async t => {
+  let store, rootId, completeWorker, terminal, nativeReplay;
+  const waitForEditorial = new Promise(resolve => { completeWorker = resolve; });
+  const workerText = 'Worker-only trace: verified the Friday fare and fare rules.';
+  const editorialText = 'Flights · Verified the Friday fare and checked the fare rules.';
+  await withFixture(t, async f => {
+    const app = await assistant(f);
+    rootId = app.agentId;
+    f.plans.set(rootId, [{hold:true, output:false}]);
+    f.ok(await f.api('POST', `/api/branches/engine/agents/${rootId}/messages`,
+      {text:'Please report the checked itinerary here.',idempotencyKey:'flights-milestone-root'}));
+    const josh = await until(() => f.sessions.get(rootId) && f.turns.some(turn=>turn.agentId===rootId) &&
+      f.sessions.get(rootId), 'foreground Assistant held');
+    try {
+      f.ok(await f.api('POST','/api/branches/assistant/tasks',
+        {text:'Verify the Friday itinerary',idempotencyKey:'flights-milestone-task'},
+        {'x-ponderosa-assistant':rootId}));
+      const reference = await until(() => terminal, 'terminal result saved before native publication');
+      const reply = f.ok(await f.tool(josh,'ponderosa_message',{text:editorialText,terminalResults:[reference]}));
+      const key = `request:${reference.requestId}:${reference.version}`;
+      const coverage = () => store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?').get(rootId,key);
+      assert.deepEqual(coverage(), {id:reply.eventId});
+      completeWorker();
+      await until(() => nativeReplay, 'identical native result replay reached its adapter');
+      assert(nativeReplay.success,nativeReplay.text);
+      assert.equal(JSON.parse(nativeReplay.text).replayed,true);
+      const verify = async () => {
+        const entries = (await f.detail(rootId,'/api/branches/engine')).messages;
+        assert.equal(entries.filter(row=>row.text.includes(editorialText)).length,1);
+        assert(!entries.some(row=>row.text.includes(workerText)));
+        assert.deepEqual(coverage(), {id:reply.eventId});
+      };
+      await verify();
+      josh.finish();
+      await f.settled(rootId,[], '/api/branches/engine');
+      await f.reopen();
+      await verify();
+    } finally {
+      completeWorker();
+    }
+  }, {
+    storeFactory:directory => store = new AgentStore(directory),
+    providerRunPlan:({agentId,input}) => agentId !== rootId && input.prompt.includes('Verify the Friday itinerary')
+      ? {output:false,run:async session => {
+        const coordination = new CoordinationV3Store(store.sqlite);
+        await until(() => coordination.activeAgentRun(agentId)?.promptInjectionState === 'injected',
+          'worker provider input acknowledged');
+        const run = store.sqlite.prepare(`SELECT r.id,r.fencing_token fence,p.execution_id executionId
+          FROM scheduler_runs r JOIN provider_inputs p ON p.scheduler_run_id=r.id
+          WHERE r.agent_id=? AND r.status='running'`).get(agentId);
+        const [requestId] = coordination.requestIdsAttachedToRun(run.id,agentId);
+        const updateId = randomUUID();
+        const {version} = coordination.updateRequest({requestId,updateId,kind:'completed',actor:{kind:'agent',id:agentId},
+          runAuthorization:{runId:run.id,agentId,fencingToken:run.fence},
+          payload:{text:workerText,executionId:run.executionId,canonicalHandoff:true}});
+        terminal = {requestId,version};
+        await waitForEditorial;
+        nativeReplay = await session.tool('ponderosa_update_request',{requestId,updateId,text:workerText});
+      }} : undefined,
+  });
+});

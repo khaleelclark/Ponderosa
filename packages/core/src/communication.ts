@@ -43,6 +43,8 @@ export interface CommunicationDocumentRecord {
   title: string;
   mediaType: "text/markdown";
   artifactId: string;
+  /** Distinguishes explicitly authored documents that share the long-text artifact. */
+  presentation?: "attachment" | "inline";
   byteLength: number;
   authorAgentId?: string;
   authorUserId?: string;

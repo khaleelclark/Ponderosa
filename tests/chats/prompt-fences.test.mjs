@@ -153,6 +153,8 @@ for (const activeTurnRefusedSteering of [false, true]) test(
   if (!activeTurnRefusedSteering) {
     assert.equal(f.store.steerPendingActivation({...proof, idempotencyKey:randomUUID(), now:now(elapsed)}).steered, true);
     assert.equal(f.store.settingsTransitionUnsubmittedActivation(proof), true, 'Steer from the queue preserves refusal evidence');
+    assert.deepEqual(state(), {dispatch_policy:'steer_or_run',available_at:now(elapsed),steering_deferrals:0,state:'retry_pending'});
+    assert.equal(f.sqlite.prepare("SELECT priority FROM agent_activations WHERE id=?").get(activationId).priority,120);
   }
   assert.ok(f.store.leaseNextRun({workerId:'fixture',now:now(elapsed)}).activationIds.includes(activationId));
 });
@@ -321,11 +323,18 @@ test('cancelled Run and replaced session cannot use their old message capability
   const original=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run.id),packet=JSON.stringify(store.getProviderInput(run.id,true));
   const status=f.ok(await f.api('GET',`/api/agents/${agent.id}/context-recoveries`)),boundary=status.boundary;
   assert.equal(boundary.sourceRunId,run.id);assert.equal(status.sourceEvidence.sourceRunStatus,'cancelled');
+  assert.equal(status.operationState,'idle');
+  assert.equal(status.request,null,'reading the cancelled boundary does not initiate recovery');
+  assert.equal(f.commands.length,0);
   const commandsBefore=f.commands.length,turnsBefore=f.turns.length,previous=(await f.detail(agent.id)).runs.map(x=>x.id),task='Controlled replacement task';
   f.plans.set(agent.id,[{hold:true}]);const independent=await f.send(agent.id,task);
   const queued=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND kind='human_message' AND json_extract(payload_json,'$.communication.eventId')=?").get(agent.id,independent.communicationEventId);assert.ok(queued);
   const recovered=await until(()=>store.sqlite.prepare("SELECT progress_json FROM provider_context_recovery_requests WHERE agent_id=? AND source_run_id=? AND state='dismissed'").get(agent.id,run.id),'automatic measured recovery');
-  assert.equal(JSON.parse(recovered.progress_json).phase,'context_accepted');assert.equal(f.commands.length,commandsBefore+1);assert.equal(f.commands.at(-1).name,'compact');assert.equal(f.commands.at(-1).sessionId,boundary.providerSessionId);
+  const progress=JSON.parse(recovered.progress_json);
+  assert.equal(progress.phase,'context_accepted');
+  assert.equal(progress.sourceWork,'held_unknown','context acceptance cannot settle unknown prior effects');
+  assert.ok(progress.contextUsageEventSequence);
+  assert.equal(f.commands.length,commandsBefore+1);assert.equal(f.commands.at(-1).name,'compact');assert.equal(f.commands.at(-1).sessionId,boundary.providerSessionId);
   await until(()=>f.turns.some(x=>x.agentId===agent.id&&x.input.prompt.includes(task)),'same independent replacement task admitted automatically');
   const replacement=f.sessions.get(agent.id);
   assert.notEqual(replacement,session);
@@ -340,4 +349,35 @@ test('cancelled Run and replaced session cannot use their old message capability
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
   providerCommandResult:({sessionId})=>({outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}})});
+});
+
+test('interrupted required-reply recovery yields to a separately authored turn', providerOptions, async t => {
+ let store;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Interrupted follow-through');
+  const agent=await f.createIdleAgent(chat,'Controlled Agent');
+  const session=await f.hold(agent.id);
+  const original=(await f.detail(agent.id)).runs.find(run=>run.status==='running');
+  const packet=JSON.stringify(store.getProviderInput(original.id,true));
+  await session.exitWithDetail({reason:'Controlled root exit after acknowledgement'});
+  const oldRun=()=>store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(original.id);
+  await until(()=>oldRun()?.status==='outcome_unknown','interrupted Run recorded');
+  const originalRecovery=()=>store.sqlite.prepare(`SELECT a.id,a.state FROM agent_activations a
+    WHERE a.kind='required_reply_recovery' AND a.agent_id=?
+      AND json_extract(a.payload_json,'$.requiredReplyRecovery.sourceRunId')=?`).get(agent.id,original.id);
+  const recovery=await until(originalRecovery,'recoverable reply receipt');
+  const before=f.turns.length;
+  const next=await f.send(agent.id,'Independent synthetic request after disconnect',{activeRunDelivery:'queue'});
+  await until(()=>f.turns.length>before,'independent turn reaches the provider');
+  assert.equal(f.turns.length,before+1);
+  assert(f.turns.at(-1).input.prompt.includes('Independent synthetic request after disconnect'));
+  assert.notEqual(f.sessions.get(agent.id),session);
+  assert.equal(originalRecovery()?.id,recovery.id);
+  assert.equal(originalRecovery()?.state,'pending');
+  assert.equal(oldRun().status,'outcome_unknown');
+  assert.equal(JSON.stringify(store.getProviderInput(original.id,true)),packet);
+  assert.equal(store.sqlite.prepare(`SELECT COUNT(*) n FROM scheduler_run_activations attached JOIN agent_activations a
+    ON a.id=attached.activation_id WHERE json_extract(a.payload_json,'$.communication.eventId')=?`).get(next.communicationEventId).n,1);
+ },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
 });

@@ -1,3 +1,4 @@
+import { assistantEditorialRequest, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import {
   PONDEROSA_UPDATE_REQUEST_TOOL,
@@ -51,6 +52,7 @@ interface AgentRequestCommandRoutesContext {
   stageCommunicationArtifact: CommunicationArtifactAuthority["stageCommunicationArtifact"];
   removeRuntimeArtifactReservation(projectId: string, artifactId: string): void;
   recordCommunication(event: CommunicationEvent): CommunicationEvent;
+  assistantSpeaker(): string | null | undefined;
   scheduleCommunicationReconciliation(projectId: string): void;
   projectCommunicationToAgentAudit(
     agentId: string,
@@ -310,7 +312,32 @@ export function registerAgentRequestCommandRoutes(
         cleanupArtifact();
         return reply.code(409).send({error:"Reply context or steering changed before Request publication"});
       }
-      const result = durableResult ?? coordinationV3.updateRequest(updateInput);
+      const speaker = context.assistantSpeaker();
+      const nativeOwner = speaker && currentRequest.requesterAgentId === speaker && currentRequest.recipientAgentId === capability.agentId;
+      const result = durableResult ?? (nativeOwner && !assistantEditorialRequest(store, speaker, requestId) ? store.sqlite.transaction(() => {
+        const updated = coordinationV3.updateRequest(updateInput);
+        const source = requestResultVersion(store, requestId, updated.version);
+        if (!source?.text?.trim() || !source.chatId || store.getAgent(speaker)?.conversationId !== source.chatId) return updated;
+        const key = requestResultKey(requestId, updated.version);
+        if (reportedAssistantResult(store, speaker, key)) return updated;
+        const event: CommunicationEvent = {
+          eventId: requestUpdateCommunicationEventId(source.projectId, requestId, source.updateId),
+          schemaVersion: 2, projectId: source.projectId, conversationId: source.chatId,
+          sender: {kind: "agent", agentId: source.agentId},
+          intent: "collaboration", audience: {kind: "agents", agentIds: [speaker]},
+          text: source.text.trim(), createdAt: source.createdAt, correlationId: requestId,
+          ...(source.sourceId ? {causationId: source.sourceId} : {}),
+          idempotencyKey: `request-update:${requestId}:${source.updateId}`,
+        };
+        // The terminal row, its recoverable publication, and coverage commit together.
+        coordinationV3.recordRuntimeCommunication({
+          id: event.eventId, projectId: event.projectId, sender: event.sender,
+          intent: event.intent, audience: event.audience, payload: {communication: event, assistantNativeHandoff: true},
+          scopeKey: `conversation:${source.chatId}`, now: event.createdAt,
+        });
+        recordAssistantResult(store, speaker, key, event.eventId, event.createdAt);
+        return updated;
+      }).immediate() : coordinationV3.updateRequest(updateInput));
       durableResult = result;
       const changedRequest = coordinationV3.getRequest(requestId);
       if (artifact && changedRequest) projectCommunicationArtifact(

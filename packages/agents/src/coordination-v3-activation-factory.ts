@@ -36,6 +36,9 @@ export class CoordinationV3ActivationFactory {
       `).run(existing.id, input.sourceKind, input.sourceId);
       return existing.id;
     }
+    if (this.sqlite.prepare("SELECT 1 FROM assistant_worker_retirements WHERE agent_id=?").get(input.agentId)) {
+      throw new Error("This Assistant worker is retired.");
+    }
     if (input.externalIntake) {
       const maximum = Math.max(
         1,

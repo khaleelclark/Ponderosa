@@ -494,6 +494,8 @@ export class AgentChatFeedProjection {
         createdAt: message.createdAt,
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         ...(message.artifactIds?.length ? { artifactIds: message.artifactIds } : {}),
+        ...(message.document ? { document: message.document } : {}),
+        ...(message.citations?.length ? { citations: message.citations } : {}),
         ...(directMessageAgent ? {
           directMessageAgent: { id: directMessageAgent.id, title: directMessageAgent.title, handle: directMessageAgent.handle },
         } : {}),

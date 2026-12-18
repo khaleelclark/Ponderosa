@@ -1,6 +1,7 @@
+import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_TOOLS,type CommunicationEvent} from '@ponderosa/core';
+import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_TOOLS,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
@@ -15,6 +16,7 @@ interface Context {
  recordCommunication(event:CommunicationEvent):CommunicationEvent;
  reconcile(filter:{projectId:string;communicationEventId:string}):Promise<unknown>;
  notify():void;providerEnabled(id:string):boolean;
+ agentHealth(scope:AgentHealthProjectionDto['scope'],agents:AgentDto[]):AgentHealthProjectionDto;
 }
 const failure=(message:string,statusCode=403)=>Object.assign(new Error(message),{statusCode});
 const hash=(value:unknown)=>createHash('sha256').update(stableJson(value)).digest('hex');
@@ -23,10 +25,10 @@ const required=(body:Record<string,unknown>,key:string,max=200)=>{const v=body[k
 
 /** Scheduled admission and the manual tool share the same bounded source scan. */
 export function scanAssistantReport(store:AgentStore,agentId:string,everyMs:number,policies:CapabilityPolicyStore) {
-    const last=store.sqlite.prepare('SELECT MAX(reported_at) at FROM assistant_report_sources WHERE speaker_agent_id=?').get(agentId) as {at:string|null};
+    const last=store.sqlite.prepare("SELECT MAX(reported_at) at FROM assistant_report_sources WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-report:%'").get(agentId) as {at:string|null};
     if(last.at&&Date.now()-Date.parse(last.at)<everyMs)return undefined;
     const cursor=store.sqlite.prepare('SELECT after_sequence sequence FROM assistant_report_scan WHERE speaker_agent_id=?').get(agentId) as {sequence:number}|undefined;
-    const rows=store.sqlite.prepare(`SELECT s.sequence,s.source_key sourceKey,s.project_id projectId,s.chat_id chatId,s.agent_id agentId,
+    const rows=store.sqlite.prepare(`SELECT s.sequence,s.kind,s.source_key sourceKey,s.source_id sourceId,s.project_id projectId,s.chat_id chatId,s.agent_id agentId,
       CASE s.kind WHEN 'communication' THEN substr(json_extract(c.payload_json,'$.communication.text'),1,300)
        WHEN 'request' THEN substr(json_extract(u.payload_json,'$.text'),1,300) ELSE substr(r.title,1,300) END text,
       CASE WHEN s.kind='communication' OR u.resulting_state='completed' THEN 'completed' ELSE 'issue' END state
@@ -34,15 +36,15 @@ export function scanAssistantReport(store:AgentStore,agentId:string,everyMs:numb
       LEFT JOIN runtime_communications c ON s.kind='communication' AND c.id=s.source_id
       LEFT JOIN coordination_request_updates u ON s.kind='request' AND u.id=(SELECT update_row.id FROM coordination_request_updates update_row WHERE update_row.request_id=s.source_id AND update_row.resulting_version=s.source_version ORDER BY update_row.rowid DESC LIMIT 1)
       LEFT JOIN runs r ON s.kind='run' AND r.id=s.source_id AND r.agent_id=s.agent_id
-      WHERE s.sequence>? AND s.agent_id<>? ORDER BY s.sequence LIMIT 201`).all(cursor?.sequence??0,agentId) as Array<{sequence:number;sourceKey:string;projectId:string;chatId:string;agentId:string;text:string;state:string}>;
-    const seen=store.sqlite.prepare('SELECT 1 FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?');
+      WHERE s.sequence>? AND s.agent_id<>? ORDER BY s.sequence LIMIT 201`).all(cursor?.sequence??0,agentId) as Array<{sequence:number;kind:string;sourceKey:string;sourceId:string;projectId:string;chatId:string;agentId:string;text:string;state:string}>;
     const fresh:typeof rows=[];let scanned:typeof rows[number]|undefined,scanCount=0;
     for(const row of rows.slice(0,200)){
       scanned=row;scanCount++;
       const owner=activeChatResourceOwner(store,'chat',row.chatId);
       if(owner&&!owner.executionId&&!policies.resolveForChat(row.chatId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)&&
           activeChatResourceOwner(store,'agent',row.agentId)&&!policies.resolveForAgent(row.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)&&
-          !seen.get(agentId,row.sourceKey))fresh.push(row);
+          !reportedAssistantResult(store,agentId,row.sourceKey)&&
+          !(row.kind==='request'&&previouslyProjectedRequestResult(store,agentId,row.sourceKey)))fresh.push(row);
       if(fresh.length===50)break;
     }
     const sequence=scanned?.sequence??(store.sqlite.prepare('SELECT COALESCE(MAX(sequence),0) sequence FROM assistant_status_sources').get() as {sequence:number}).sequence;
@@ -87,22 +89,77 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     });
     return {items,hasMore:rows.length>50,...(rows.length>50?{afterId:rows[49]!.id}:{})};
    }
+   if(operation==='chat_status'){
+    exactObjectFields(body,['operation','chatId','title'],'Chat status');
+    if ((body.chatId===undefined)===(body.title===undefined)) throw failure('Choose one exact Chat ID or title',400);
+    const choices=(body.chatId!==undefined
+      ? [store.getConversation(required(body,'chatId'))].flatMap(chat=>chat?[chat]:[])
+      : (store.sqlite.prepare('SELECT id FROM conversations WHERE title=? COLLATE NOCASE ORDER BY id LIMIT 51')
+        .all(required(body,'title',240)) as Array<{id:string}>).flatMap(row=>{
+          const chat=store.getConversation(row.id);return chat?[chat]:[];
+        }));
+    const visible=choices.filter(chat=>chatAllowed(chat.id,CAPABILITY_IDS.workspaceRead));
+    const locator=(chat:typeof visible[number])=>{
+      const target='/projects/'+encodeURIComponent(chat.projectId)+'?chat='+encodeURIComponent(chat.id);
+      const href=chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id}):target;
+      return {id:chat.id,title:chat.title,projectId:chat.projectId,href};
+    };
+    if(visible.length!==1 || choices.length===51){
+      if(!visible.length) throw failure('Chat is unavailable or restricted');
+      return {needsSelection:true,choices:visible.slice(0,50).map(locator),partial:choices.length===51};
+    }
+    const chat=visible[0]!;
+    const chatAgents=store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id);
+    const authorized=chatAgents.filter(agent=>activeChatResourceOwner(store,'agent',agent.id)&&
+      !denied(policies.resolveForAgent(agent.id).restrictedCapabilityIds,CAPABILITY_IDS.workspaceRead));
+    const projected=authorized.slice(0,100);
+    const health=context.agentHealth({type:'conversation',id:chat.id},projected);
+    const ids=new Set(projected.map(agent=>agent.id));
+    const counts:Record<string,number>={};
+    for(const item of health.agents) counts[item.status]=(counts[item.status]??0)+1;
+    const decisions=context.workspace.listDecisions({projectId:chat.projectId,conversationId:chat.id,status:'pending'})
+      .filter(decision=>ids.has(decision.agentId));
+    return {chat:locator(chat),asOf:health.generatedAt,counts,
+      partial:chatAgents.length!==projected.length||decisions.length>50,
+      agents:health.agents.map(item=>({
+        id:item.agentId,title:projected.find(agent=>agent.id===item.agentId)?.title,
+        status:item.status,reason:item.reason,runId:item.schedulerRunId,latestOutcome:item.assignedWorkOutcome,
+        blocker:item.admissionBlocker,
+      })),
+      decisions:decisions.slice(0,50).map(decision=>{
+        const focus=`/projects/${encodeURIComponent(chat.projectId)}/agents/${encodeURIComponent(decision.agentId)}?`+
+          new URLSearchParams({view:'technical',focus:'decision:'+decision.id});
+        return {id:decision.id,agentId:decision.agentId,mode:decision.mode,question:decision.question,
+          options:decision.options,updatedAt:decision.updatedAt,
+          href:chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id,workspace:focus}):focus};
+      })};
+   }
    if(operation==='check'){
     exactObjectFields(body,['operation','steeringInjectionId'],'Assistant check');
     if(context.outputApps.status().app?.agentId!==author.id)throw failure('Only the current Ponderosa speaker can publish an Assistant check');
-    const scan=scanAssistantReport(store,author.id,context.outputApps.get(author.id).everyMs??600000,policies);
-    if(!scan)return {published:false,deferred:true};
-    const {fresh,advance,hasMore}=scan;
-    if(!fresh.length){store.sqlite.transaction(()=>{fence();advance();})();return {published:false,changes:0,hasMore};}
-    const event:CommunicationEvent={eventId:`assistant-report:${randomUUID()}`,schemaVersion:2,projectId:author.projectId,conversationId:author.conversationId!,sender:{kind:'agent',agentId:author.id,executionId:cap.runId},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:author.id},createdAt:new Date().toISOString(),text:fresh.map(r=>`${r.state==='completed'?'Completed':'Issue'} — ${store.getConversation(r.chatId)?.title??'Chat'} / ${store.getAgent(r.agentId)?.title??'Agent'}: ${String(r.text??'Work requires attention').slice(0,300)}`).join('\n')};
-    store.sqlite.transaction(()=>{
-     fence();
-     coordinationV3.recordRuntimeCommunication({id:event.eventId,projectId:event.projectId,sender:event.sender,intent:event.intent,audience:event.audience,payload:{communication:event,assistantSources:fresh.map(r=>({key:r.sourceKey,projectId:r.projectId,chatId:r.chatId,agentId:r.agentId}))},scopeKey:`conversation:${author.conversationId}`,runAuthorization:authorization});
-     advance();
-     for(const row of fresh)store.sqlite.prepare('INSERT INTO assistant_report_sources VALUES(?,?,?,?)').run(author.id,row.sourceKey,event.eventId,event.createdAt);
-    })();
-    await context.reconcile({projectId:event.projectId,communicationEventId:event.eventId});
-    return {published:true,hasMore,communicationId:event.eventId,sources:fresh.map(r=>r.sourceKey)};
+    const delivery=store.sqlite.transaction(()=>{
+      fence();
+      const scan=scanAssistantReport(store,author.id,context.outputApps.get(author.id).everyMs??600000,policies);
+      if(!scan)return {published:false as const,deferred:true};
+      const {fresh,advance,hasMore}=scan;
+      advance();
+      if(!fresh.length)return {published:false as const,changes:0,hasMore};
+      const text = fresh.map(row => {
+        const task = row.kind === 'request' ? assistantEditorialRequest(store,author.id,row.sourceId) : undefined;
+        const chat = store.getConversation(row.chatId);
+        const label = task ? assistantProjectTitle(task.title) : `${chat?.title ?? 'Chat'} / ${store.getAgent(row.agentId)?.title ?? 'Agent'}`;
+        const line = `${row.state === 'completed' ? 'Completed' : 'Issue'} — ${label}: ${String(row.text ?? 'Work requires attention').slice(0,300)}`
+          .replace(/\s+/gu,' ').replace(/[\\`*_[\]{}<>!#|]/gu,"\\$&");
+        const href = row.kind === 'request' && chat && assistantWorkLink(chat,row.agentId,`request:${row.sourceId}`);
+        return href ? `${line} · [Request result](${href})` : line;
+      }).join('\n\n');
+      const event:CommunicationEvent={eventId:`assistant-report:${randomUUID()}`,schemaVersion:2,projectId:author.projectId,conversationId:author.conversationId!,sender:{kind:'agent',agentId:author.id,executionId:cap.runId},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:author.id},createdAt:new Date().toISOString(),text};
+      coordinationV3.recordRuntimeCommunication({id:event.eventId,projectId:event.projectId,sender:event.sender,intent:event.intent,audience:event.audience,payload:{communication:event,assistantSources:fresh.map(r=>({key:r.sourceKey,projectId:r.projectId,chatId:r.chatId,agentId:r.agentId}))},scopeKey:`conversation:${author.conversationId}`,runAuthorization:authorization});
+      for(const row of fresh)recordAssistantResult(store,author.id,row.sourceKey,event.eventId,event.createdAt);
+      return {published:true as const,hasMore,communicationId:event.eventId,sources:fresh.map(r=>r.sourceKey)};
+    }).immediate();
+    if(delivery.published)await context.reconcile({projectId:author.projectId,communicationEventId:delivery.communicationId});
+    return delivery;
    }
    const idempotencyKey=required(body,'idempotencyKey',128),payloadHash=hash({...body,steeringInjectionId:undefined});
    const id=`workspace:${hash([author.id,operation,idempotencyKey])}`;

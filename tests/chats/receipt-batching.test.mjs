@@ -6,6 +6,39 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admission.js';
+import '../shared/web-typescript-loader.mjs';
+import { createRequire } from 'node:module';
+const {QueryClient,QueryObserver}=createRequire(new URL('../../apps/web/package.json',import.meta.url))('@tanstack/react-query');
+
+test('a receipt invalidation burst leaves one exact batch in flight and cools down after failure', async t=>{
+ const {invalidateForBrowserPage}=await import('../../apps/web/src/queryVisibility.ts');
+ const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+ const key=['active-delivery-receipts','chat','message',''];
+ const began=Promise.withResolvers(), failure=Promise.withResolvers();
+ let reads=0, aborted=0;
+ const observer=new QueryObserver(client,{
+  queryKey:key,initialData:{items:[]},staleTime:Infinity,
+  async queryFn({signal}) {
+   reads++;
+   signal.addEventListener('abort',()=>aborted++,{once:true});
+   began.resolve();
+   await failure.promise;
+   throw Error('Controlled receipt failure');
+  },
+ });
+ const off=observer.subscribe(()=>{});
+ t.after(()=>{off();client.clear();});
+ invalidateForBrowserPage(client,['active-delivery-receipts'],true);
+ await began.promise;
+ for(let i=0;i<5;i++) invalidateForBrowserPage(client,['active-delivery-receipts','chat'],true);
+ assert.equal(reads,1);
+ assert.equal(aborted,0);
+ failure.resolve();
+ await client.refetchQueries({queryKey:key},{cancelRefetch:false});
+ assert.equal(client.getQueryState(key).status,'error');
+ for(let i=0;i<5;i++) invalidateForBrowserPage(client,['active-delivery-receipts'],true);
+ assert.equal(reads,1);
+});
 
 test('queue deletion proof survives restart and outbox pruning, preserving races and other recipients', t => {
  const dir=mkdtempSync(path.join(tmpdir(),'queue-delete-'));
@@ -405,6 +438,11 @@ test('uncertain retry-pending hold survives database reopen without blocking ano
  assert.equal(v3.holdSettingsTransitionReservation(input),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation({...input,scopeKey:'agent:wrong'}),false);
  assert.equal(v3.holdUncertainSettingsTransitionReservation(input),true);
+ const prepare = t.mock.method(db,'prepare');
+ assert.equal(v3.settingsTransitionReservationHeld(input),true);
+ assert.equal(prepare.mock.calls.some(call=>String(call.arguments[0]).includes('WITH attempts AS')),false,
+   'an unchanged reservation never scans historical prompt injections');
+ prepare.mock.restore();
  assert.equal(v3.deliveryReceiptsForCommunication(project.id,held.id)[0].settingsTransitionHold,'review_required');
  const prior=db.prepare('SELECT run_id,activation_id,attached_at,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(held.activationId);
  store.close();store=new AgentStore(root);db=store.sqlite;v3=new CoordinationV3Store(db);
@@ -539,20 +577,34 @@ test('uncertain settings handoff holds its source reply recovery across reopen w
  assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(recovery).state,'pending');
 });
 
-test('unsupported-steer proof is lazy for ordinary receipt rows and retains the old predicate results',async t=>{
+test('ordinary receipt reads skip steering proof and retry rows use the fixture truth table',async t=>{
  const {transitionUnsubmittedActivationSql}=await import('../../packages/agents/dist/coordination-v3-transition-unsubmitted.js');
  const db=openCurrentMemoryDatabase();t.after(()=>db.close());
- const guarded=transitionUnsubmittedActivationSql('a');
- const legacy=guarded.replace('OR (CASE WHEN','OR (').replace('THEN NOT EXISTS','AND NOT EXISTS').replace('ELSE 0 END))','))');
- // Ordinary rows cannot qualify for unsupported-steer recovery. Instrument the
- // expensive branch itself to prove SQLite never evaluates it for these rows.
- let evaluations=0;db.function('unsupported_probe',()=>{evaluations++;return 1;});
- const instrumented=guarded.replace('THEN NOT EXISTS','THEN unsupported_probe() AND NOT EXISTS');
  const now=new Date().toISOString(),project=randomUUID(),agent=randomUUID();
  db.prepare('INSERT INTO projects(id,label,host_path,created_at) VALUES(?,?,?,?)').run(project,'Lazy receipts','/unused',now);
  db.prepare('INSERT INTO agents(id,project_id,title,handle,active_engine,created_at,updated_at,working_copy_json) VALUES(?,?,?,?,?,?,?,?)').run(agent,project,'Receipt','receipt','codex',now,now,'{}');
- const v3=new CoordinationV3Store(db);
- for(let i=0;i<35;i++)v3.recordRuntimeCommunication({id:randomUUID(),projectId:project,scopeKey:'agent:'+agent,sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:agent},payload:{text:'receipt '+i},activation:{agentId:agent,kind:'human_message',priority:100,promptClass:'human'},now});
- const select=predicate=>db.prepare(`SELECT a.id,${predicate} eligible FROM agent_activations a ORDER BY a.id`).all();
- assert.deepEqual(select(instrumented),select(legacy));assert.equal(evaluations,0,'Ordinary receipt rows do not enter unsupported-steer history scans');
+ const v3=new CoordinationV3Store(db), messages=[];
+ for(let i=0;i<35;i++){
+  const id=randomUUID();
+  v3.recordRuntimeCommunication({id,projectId:project,scopeKey:'agent:'+agent,sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:agent},payload:{text:'receipt '+i},activation:{agentId:agent,kind:'human_message',priority:100,promptClass:'human'},now});
+  messages.push(id);
+ }
+ // Shadow the coverage read that selects the steering history branch. Use the
+ // same production SQL and receipt path for both the ordinary and retry rows.
+ let probes=0;
+ db.function('observed_membership_coverage',complete=>{probes++;return complete;});
+ db.exec(`CREATE TEMP VIEW prompt_injection_backfill AS
+   SELECT singleton,observed_membership_coverage(complete) AS complete
+   FROM main.prompt_injection_backfill`);
+ const eligibility=()=>db.prepare(`SELECT ${transitionUnsubmittedActivationSql('a')}
+   FROM agent_activations a ORDER BY a.id`).pluck().all();
+ assert.equal(v3.deliveryReceiptsForCommunications(project,messages).size,messages.length);
+ assert.deepEqual(eligibility(),Array(messages.length).fill(1),'pending, unattached ordinary work is eligible');
+ assert.equal(probes,0,'ordinary receipts do not enter the steering history branch');
+ db.exec("UPDATE agent_activations SET state='retry_pending' WHERE id=(SELECT max(id) FROM agent_activations)");
+ const expected=[...Array(messages.length-1).fill(1),0];
+ assert.deepEqual(eligibility(),expected,'a retry without refusal evidence stays held under the legacy proof');
+ assert.ok(probes>0,'the retry row reaches the same coverage lookup skipped by ordinary receipts');
+ db.exec('UPDATE main.prompt_injection_backfill SET complete=1');
+ assert.deepEqual(eligibility(),expected,'the indexed proof agrees with the same truth table');
 });

@@ -13,6 +13,10 @@ import { browserResidueCleanupBlockers, browserResidueCleanupStatus } from "./br
 interface DeploymentControlContext {
   dataDir: string;
   startDrained?: boolean;
+  browserBrokerHold(): ReadinessDto["deploymentDrain"]["browserBrokerHold"];
+  browserRecoveryIncomplete(): boolean;
+  desktopStatus?(): { active: boolean; closing: boolean; failed: boolean };
+  closeDesktop?(): Promise<void>;
   workflowStatus?():{authorities:number;pendingCleanupOperations:number;retainedTeardownFailures:number;blockers:ReadinessDto['deploymentDrain']['blockers']}|undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -81,15 +85,20 @@ export function createDeploymentControl(
       Number(Boolean(authority.opening?.lastError)) + Number(Boolean(authority.closing?.lastError)) +
       [...authority.oneShots.values()].filter((state) => Boolean(state.lastError)).length, 0);
     const browser = [browserSessions.authorityStatus(), projectBrowserSessions.authorityStatus(deploymentDraining)];
+    const desktop = context.desktopStatus?.();
     const browserAuthorities = browser.reduce((total, status) =>
-      total + status.openings + status.active + status.pendingCleanup, 0);
-    const browserCleanupOperations = browser.reduce((total, status) => total + status.pendingCleanup, 0);
-    const browserFailures = browser.reduce((total, status) => total + status.retainedFailures, 0);
+      total + status.openings + status.active + status.pendingCleanup, Number(Boolean(desktop?.active)));
+    const browserCleanupOperations = browser.reduce((total, status) => total + status.pendingCleanup, Number(Boolean(desktop?.closing)));
+    const browserFailures = browser.reduce((total, status) => total + status.retainedFailures, Number(Boolean(desktop?.failed)));
     const projectCleanup = store.listPendingProjectDeletions();
     const committedProjectCleanup = store.listPendingProjectDeletionReceipts();
     const agentCleanup = store.listPendingAgentDeletionReceipts();
+    const retainedBrowserCustody = projectBrowserSessions.unresolvedRetainedCustody(browserSessions);
+    const browserBrokerHold = context.browserBrokerHold();
+    const browserRecoveryIncomplete = context.browserRecoveryIncomplete();
+    const browserBrokerUnverified = Boolean(browserBrokerHold && !browserBrokerHold.recoveredAt);
     const browserResidue = browserResidueCleanupStatus(dataDir);
-    const pendingCleanupOperations = runtimeCleanupOperations + browserCleanupOperations + browserResidue.pending +
+    const pendingCleanupOperations = runtimeCleanupOperations + browserCleanupOperations + browserResidue.pending + retainedBrowserCustody +
       projectCleanup.length + committedProjectCleanup.length + agentCleanup.length + workflow.pendingCleanupOperations;
     const retainedTeardownFailures = runtimeFailures + browserFailures + browserResidue.failed +
       projectCleanup.filter((entry) => Boolean(entry.lastError)).length +
@@ -124,8 +133,23 @@ export function createDeploymentControl(
     });
     blockers.push(
       ...workflow.blockers,
+      ...(desktop?.active ? [{
+        kind: "run_browser" as const,
+        reason: desktop.failed ? "Computer Use desktop cleanup failed" : desktop.closing
+          ? "Computer Use desktop cleanup pending" : "Computer Use desktop in use",
+      }] : []),
       ...browserSessions.authorityBlockers("run_browser"),
       ...projectBrowserSessions.authorityBlockers("project_browser", deploymentDraining),
+      ...(browserBrokerUnverified || browserRecoveryIncomplete ? [{
+        kind: "browser_broker" as const,
+        status: "unverified",
+        reason: browserBrokerHold?.reason ?? "Browser startup recovery is incomplete.",
+      }] : []),
+      ...(retainedBrowserCustody ? [{
+        kind: "browser_custody" as const,
+        status: "unresolved",
+        reason: `${retainedBrowserCustody} retained browser checkpoint(s) lack confirmed process custody`,
+      }] : []),
       ...browserResidueCleanupBlockers(dataDir).map((reason) => ({ kind: "browser_residue" as const, reason })),
       ...projectCleanup.map((entry) => ({ kind: "project_cleanup" as const, reason: entry.lastError ? `cleanup failed: ${entry.lastError}` : "cleanup pending", projectId: entry.projectId })),
       ...committedProjectCleanup.map((entry) => ({ kind: "project_cleanup" as const, reason: entry.lastError ? `cleanup failed: ${entry.lastError}` : "cleanup receipt pending", projectId: entry.projectId })),
@@ -133,7 +157,7 @@ export function createDeploymentControl(
     );
     return {
       state: deploymentDraining ? "draining" as const : "accepting" as const,
-      readyForRestart: deploymentDraining && activeRunsCount === 0 && workflow.authorities === 0 && providerAuthorities === 0 &&
+      readyForRestart: deploymentDraining && !browserBrokerUnverified && !browserRecoveryIncomplete && activeRunsCount === 0 && workflow.authorities === 0 && providerAuthorities === 0 &&
         browserAuthorities === 0 && pendingCleanupOperations === 0 && retainedTeardownFailures === 0,
       activeRuns: activeRunsCount,
       schedulerRuns,
@@ -141,6 +165,8 @@ export function createDeploymentControl(
       workflowAuthorities:workflow.authorities,
       providerAuthorities,
       browserAuthorities,
+      retainedBrowserCustody,
+      ...(browserBrokerHold ? { browserBrokerHold } : {}),
       pendingCleanupOperations,
       retainedTeardownFailures,
       blockers: blockers.slice(0, 50),
@@ -152,6 +178,7 @@ export function createDeploymentControl(
       if (authority.reusable) teardownPersistentRuntimeInBackground(agentId, authority.reusable, "deployment drain");
     }
     projectBrowserGrants.clear();
+    void context.closeDesktop?.().catch(() => app.log.warn("Computer Use desktop deployment cleanup remains pending"));
     void browserSessions.closeAll("deployment_drain").catch((error) => {
       app.log.error({ err: error }, "Run browser deployment cleanup remains pending");
     });

@@ -2,6 +2,149 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/browser-preflight-fence.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server; controlled browser action queue",
+      "origin": "Exact browser grant handoff fences queued input"
+    },
+    {
+      "path": "tests/browser/inspected-application-button.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, hosted Chrome and loopback form",
+      "origin": "Hosted inspection binds the exact visible application control"
+    },
+    {
+      "path": "tests/browser/hosted-submission-fence.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, hosted Chrome for the synthetic loopback integration",
+      "origin": "One durable hosted final click through concurrent calls, lost acknowledgement and restart"
+    },
+    {
+      "path": "tests/browser/guarded-hosted-response.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, synthetic browser receipt fixtures"
+    },
+    {
+      "path": "tests/browser/guarded-hosted-submit.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, delegated cgroup, hosted Chrome and disposable loopback state",
+      "origin": "Approved ordinary hosted form dispatch with managed artifact and durable replay refusal"
+    },
+    {
+      "path": "tests/browser/guarded-fixture.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, delegated cgroup, hosted Chrome and disposable loopback state",
+      "origin": "Guarded form identity, durable attempt and sanitized evidence"
+    },
+    {
+      "path": "tests/browser/guarded-runtime-form.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, Node24, built server, hosted Chrome, PONDEROSA_TEST_RUNTIME_FORM=1 and disposable loopback state; PONDEROSA_TEST_TLS_DIR enables the TLS fixture",
+      "origin": "Guarded runtime form preparation, exact release, and replay fencing"
+    },
+    {
+      "path": "tests/context-recovery/prompt-injection-membership.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; isolated SQLite state",
+      "origin": "Retained prompt membership backfill, refusal proof parity, and scoped transition wakes"
+    },
+    {
+      "path": "tests/context-recovery/settings-transition-scheduler.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; controlled state and providers",
+      "origin": "Settings transition scheduler reservations and exact activation lookups"
+    },
+    {
+      "path": "tests/chats/cold-cache-admission.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; controlled resource observations and scheduler",
+      "origin": "Cold cache credit, hard-limit and pressure holds, and automatic queued recovery"
+    },
+    {
+      "path": "tests/chats/assistant-foreground-waits.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; disposable scheduler and controlled provider",
+      "origin": "Assistant foreground receipt tracks actual admission waits without starting another Run"
+    },
+    {
+      "path": "tests/browser/linux-browser-package.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, Python3, disposable Debian staging tree"
+    },
+    {
+      "path": "tests/browser/linux-browser-relay.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux, built server, disposable local Unix socket"
+    },
+    {
+      "path": "tests/browser/linux-computer-driver.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Linux host desktop dependencies when installed; disposable app and profile"
+    },
+    {
+      "path": "tests/computer-use/engine.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in Linux host desktop driver and built server; controlled provider"
+    },
+    {
+      "path": "tests/computer-use/entry-points.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; Linux or macOS; built server; inert desktop and provider"
+    },
+    {
+      "path": "tests/computer-use/mac-browser-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Opt-in macOS host with Chrome; disposable profile and synthetic sign-in"
+    },
+    {
+      "path": "tests/computer-use/mac-desktop-driver.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable native transport and private child pipes"
+    },
+    {
+      "path": "tests/computer-use/session.test.mjs",
+      "feature": "computer-use",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24; built server; disposable driver"
+    },
+    {
       "path": "tests/branches/deployment-effects.test.mjs",
       "feature": "branches",
       "lane": "web",
@@ -184,6 +327,20 @@
       "origin": "Regression for drained Windows Job false liveness after close"
     },
     {
+      "path": "tests/browser/legacy-browser-recovery.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Linux native state-directory lease, synthetic boot observations"
+    },
+    {
+      "path": "tests/browser/retained-custody.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Unix socket, owned inert process group"
+    },
+    {
       "oldPath": "apps/server/test/browser-control.test.mjs",
       "path": "tests/browser/browser-control.test.mjs",
       "feature": "browser",
@@ -198,6 +355,13 @@
       "testBodiesSha256": "9eb186a253aa13d24cc14c834f77b2d9d4a1c51aecc6d26bc86e26ffc8f891bc",
       "beforeSha256": "d3a7e0dbb677ce95f292b50f3417346ca7a5f205a06fe5b7c4e9e8bf151f1791",
       "afterSha256": "e80626e6382ad3ab0ae0ff5694fb1f95a4e1cb7b58ca7ffafecceb448b897091"
+    },
+    {
+      "path": "tests/browser/local-browser-engine-claim.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, synthetic Core and Branches browser scopes"
     },
     {
       "oldPath": "apps/server/test/local-browser-transport.test.mjs",
@@ -1257,6 +1421,22 @@
       "origin": "Host-scoped Branch admission, global resume and durable queue preservation"
     },
     {
+      "path": "tests/branches/assistant-native-checkpoint.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; disposable state; no provider account",
+      "origin": "Assistant native deadlines, replacement fencing, restart and result deduplication"
+    },
+    {
+      "path": "tests/branches/assistant-task-storage.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; no provider account",
+      "origin": "Assistant task and watch persistence, wake recovery and authority"
+    },
+    {
       "path": "tests/branches/home.test.mjs",
       "feature": "branches",
       "lane": "server",
@@ -1415,6 +1595,14 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24; built native server; synthetic package; no provider Run",
       "origin": "Private V6 qualification: reproduce staged resource rejection during publication"
+    },
+    {
+      "path": "tests/speech/pocket-voice.test.mjs",
+      "feature": "speech",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built workspace packages, local inference fixture; optional private Pocket assets",
+      "origin": "Pocket playback access, sequencing and bounded worker admission"
     },
     {
       "path": "tests/speech/call-attempt.test.mjs",
@@ -1635,6 +1823,13 @@
       "requirements": "Node24; pure canonical draft/layout behavioral checks; no providers or live data"
     },
     {
+      "path": "tests/chats/tool-activity-correlation.test.mjs",
+      "feature": "chats",
+      "lane": "web",
+      "moduleBase": "apps/web/package.json",
+      "requirements": "Node24 and built engines; synthetic Activity correlation and provider normalization"
+    },
+    {
       "path": "tests/chats/transcript-copy-feedback.test.mjs",
       "feature": "chats",
       "lane": "web",
@@ -1808,6 +2003,14 @@
       "origin": "Verified and legacy handoff source evidence survives a memory-disabled reopen"
     },
     {
+      "path": "tests/context-recovery/interrupted-retained-memory.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, inert Codex and disposable Chroma with the pinned memory model",
+      "origin": "An exact interrupted recovery with witnessed no-use memory admits subsequent native turns"
+    },
+    {
       "path": "tests/context-recovery/retained-memory-admission.test.mjs",
       "feature": "context-recovery",
       "lane": "server",
@@ -1848,6 +2051,14 @@
       "origin": "Managed settings and voice transitions preserve accepted work and guard live authorization"
     },
     {
+      "path": "tests/context-recovery/direct-message-tool-change.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server and isolated inert Codex",
+      "origin": "Branches direct-message provider evidence and restart-safe tool-contract recovery"
+    },
+    {
       "path": "tests/context-recovery/native-model-context.test.mjs",
       "feature": "context-recovery",
       "lane": "server",
@@ -1871,12 +2082,20 @@
       "requirements": "Node24, built DEV workspaces; owned inert provider, no provider account"
     },
     {
+      "path": "tests/branches/assistant-branches.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, current built native workspaces; no provider account",
+      "origin": "Assistant-managed Branches authorization and durable authoring/execution receipts"
+    },
+    {
       "path": "tests/branches/assistant-workspace.test.mjs",
       "feature": "branches",
       "lane": "server",
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, current built native workspaces, inert provider fixture; no provider account",
-      "origin": "Current-master Branch API ownership, Chat lifecycle reuse and favorite/folder persistence"
+      "origin": "Assistant workspace and editorial result coverage through native replay and restart"
     },
     {
       "path": "tests/chats/chat-input-evidence.test.mjs",
@@ -3150,6 +3369,29 @@
   "alignedConsolidationHead": "43372a05f211917051f877bce2ed12cea373e03b",
   "helpers": [
     {
+      "path": "tests/chats/new-chat-local-draft.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, local Chromium, disposable controlled data",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/chats/assistant-foreground-load.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, local Chrome; three controlled running Assistant projects with mounted normal Send",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/chats/assistant-audit-chat.browser.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium or WebKit, disposable Assistant data"
+    },
+    {
       "oldPath": "apps/server/test/fixture.mjs",
       "path": "tests/shared/fixture.mjs",
       "moduleBase": "apps/server/package.json",
@@ -3324,6 +3566,11 @@
       "path": "tests/memory/workflow-additive-fixture.mjs",
       "moduleBase": "apps/server/package.json",
       "classification": "shared-controlled-fixture"
+    },
+    {
+      "path": "tests/branches/assistant-draft-lifecycle.browser.mjs",
+      "moduleBase": "apps/server/package.json",
+      "classification": "manual-qualification-entrypoint"
     },
     {
       "path": "tests/branches/additive-memory-mounted.browser.mjs",

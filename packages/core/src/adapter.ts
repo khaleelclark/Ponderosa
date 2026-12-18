@@ -195,6 +195,8 @@ export interface RuntimeTurnInput {
   nativeAction?: import("./native-turn.js").NativeTurnAction;
   /** Host callback rechecks the exact current Run after asynchronous admission. */
   assertCurrent?: () => void;
+  /** Synchronous host commit immediately before writing a guarded fresh prompt. */
+  beforeSubmit?: () => void;
 }
 
 /** A host-owned tool exposed inside an engine runtime. */
@@ -217,6 +219,8 @@ export interface RuntimeDynamicToolResult {
   success: boolean;
   /** Plain text returned to the engine after the host finishes the call. */
   text: string;
+  /** Current Run image returned directly to the provider. Never audit the data URL. */
+  imageUrl?: string;
 }
 
 export type RuntimeDynamicToolHandler = (
@@ -274,7 +278,7 @@ export type RuntimeElicitationHandler = (
 
 export type RuntimeSteerResult =
   | { status: "accepted"; turnId?: string }
-  | { status: "not_active" | "not_steerable"; reason?: string }
+  | { status: "not_active" | "not_steerable" | "turn_ended"; reason?: string }
   /** The adapter confirms that no steering input was submitted and no effects
    * from it can have started. If submission or effects are uncertain, throw
    * instead so the host preserves the unknown outcome rather than retrying. */
@@ -403,6 +407,7 @@ export interface OpenRuntimeSessionOptions {
   dynamicTools?: RuntimeDynamicToolSpec[];
   /** Resolved restriction-only controls translated by the provider adapter. */
   capabilityRestrictions?:RuntimeCapabilityRestrictions;
+  connectedToolApprovals?: import("./capability-policy.js").ConnectedToolApproval[];
   handleDynamicToolCall?: RuntimeDynamicToolHandler;
   /** User-facing provider requests are handled by the host without exposing
    * engine-specific request methods outside packages/engines. */
@@ -583,7 +588,23 @@ export interface ProviderUsageSnapshot {
  * The engine adapter. Adding an engine = implementing this, nothing else.
  * Both methods return a live stream of normalized {@link AgentEvent}s.
  */
+/** Read-only handling proposal for a single already-saved Assistant message. */
+export interface AssistantIntakeInput {
+  agentId: string;
+  prompt: string;
+  systemPrompt: string;
+  assertCurrent(): void;
+  /** Host admission at the synchronous process-launch boundary. */
+  beforeRuntimeSpawn?(): void;
+  model?: string;
+  effort?: string;
+  speed?: string;
+  signal: AbortSignal;
+  onRuntimeSpawned(handle: RuntimeProcessHandle): void;
+}
+
 export interface Adapter {
+  interpretAssistantIntake?(input: AssistantIntakeInput): Promise<string>;
   readonly nativeTurnActions?: ReadonlyArray<import("./native-turn.js").NativeTurnAction["kind"]>;
   /** Static support only; reading it must not launch a provider or run a probe. */
   readonly contextRecoverySupport?: Readonly<ProviderContextRecoverySupport>;

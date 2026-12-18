@@ -84,6 +84,7 @@ function ConversationMessageComponent({
   projectRoot,
   activeRunId,
   provisional=false,
+  scrollAnchorKey,
   replyFeedback,
   operatorProfile,
 }: {
@@ -104,6 +105,7 @@ function ConversationMessageComponent({
   projectRoot?: string;
   activeRunId?: string;
   provisional?:boolean;
+  scrollAnchorKey?:string;
   replyFeedback?:JSX.Element;
   operatorProfile?: OperatorProfileDto;
 }): JSX.Element {
@@ -144,6 +146,7 @@ function ConversationMessageComponent({
       message={{
         id: `master-message-${message.id}`,
         historyOrderKey: message.canonicalOrderKey,
+        scrollAnchorKey,
         author: fromManager
           ? message.role === "user"
             ? { kind: "operator", profile: operatorProfile }
@@ -164,7 +167,8 @@ function ConversationMessageComponent({
         onVisible: !provisional&&onVisible ? reportVisibility : undefined,
         body: (
           <ChatMessageBody
-                  artifactSource={message}
+            artifactSource={message}
+            document={message.document}
             text={visibleText}
             collaborationRecipients={collaborationRecipients}
             agentMentions={message.agentMentions}
@@ -240,6 +244,7 @@ function ConversationMessageComponent({
             {message.authorAgentId ? (
               <ReadAloudControls
                 text={readAloudText}
+                source={message.conversationId ? { conversationId: message.conversationId, messageId: message.communicationEventId ?? message.id, collaboration: conversation === "collaboration" } : undefined}
               />
             ) : null}
             {conversation === "main" && message.authorAgentId && onMentionAgent ? (
@@ -306,24 +311,17 @@ function ConversationHeader({
   const browserAction = <Tooltip title="Open Browser">
     <span><IconButton aria-label="Open Browser" disabled={actionsDisabled} onClick={() => onAction("browser")}><LanguageIcon /></IconButton></span>
   </Tooltip>;
-  const renderCollapsedMenu = (openUsage:(anchor:HTMLElement)=>void,fullTrigger?:ReactNode)=><Stack direction="row" spacing={0.5} sx={{alignItems:"center",flexWrap:"nowrap"}}>
-    {fullTrigger}
-    {fullTrigger && !auditOnly ? browserAction : null}
-    {!auditOnly || !fullTrigger ? <ChatOverflowMenu
-      label={menuLabel} transcriptMarkdown={transcriptMarkdown}
-      transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
-      actions={[
-        ...(auditOnly ? [] : chatActions),
-        ...(!fullTrigger ? [
-          {label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage},
-          ...(!auditOnly ? [{label:"Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}] : []),
-        ] : []),
-      ]}
-    /> : null}
-  </Stack>;
+  const renderCompactMenu = (openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
+    label={menuLabel} transcriptMarkdown={transcriptMarkdown}
+    transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
+    actions={[
+      ...(!auditOnly ? [{label:"Open Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}, ...chatActions] : []),
+      ...(openUsage ? [{label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage}] : []),
+    ]}
+  />;
   return (
     <TabbedWorkspaceFrame
-      collapsedActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCollapsedMenu}/>}
+      compactActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCompactMenu} fallback={renderCompactMenu()}/>}
       icon={<ChatBubbleOutlineIcon />}
       title={title}
       titleControl={titleControl}
@@ -438,7 +436,7 @@ function MainConversationTimeline({
         if (entry.kind === "decision") {
           const notification = notifications.find((item) =>
             item.decision?.id === entry.event.decision.id && (item.status ?? "open") === "open");
-          const card = <Box key={entry.id} sx={{ py: 1 }}>
+          const card = <Box key={entry.id} id={entry.id} data-chat-scroll-row sx={{ py: 1 }}>
           <DecisionCard decision={entry.event.decision} title={entry.event.decision.question} context={entry.event.decision.context} />
           </Box>;
           return notification ? <Box key={entry.id} data-notification-id={notification.id}>{card}</Box> : card;
@@ -451,6 +449,7 @@ function MainConversationTimeline({
         return <ConversationMessage
           key={entry.id}
           message={message}
+          scrollAnchorKey={entry.id}
           conversation="main"
           provisional={entry.provisional}
           replyFeedback={entry.feedback?.length?<ReplyReadFeedback entry={entry.feedback} agentTitle={agentTitle}/>:undefined}

@@ -8,6 +8,15 @@ import type { HistoryWindowDto } from "./common.js";
 import type { ProjectDto, ProjectSort } from "./projects.js";
 import type { AssetDto } from "./artifacts.js";
 
+/** First observed failure of one continuous browser broker admission hold. */
+export interface BrowserBrokerHoldDto {
+  failedAt: string;
+  phase: "startup" | "lease" | "custody";
+  code: "timeout" | "lease_rejected" | "unresolved_custody" | "unknown";
+  reason: string;
+  recoveredAt?: string;
+}
+
 /** Durable switches for the two operator-visible communication scopes. */
 export interface NotificationPreferencesDto {
   directResponses: boolean;
@@ -39,7 +48,18 @@ export interface BranchFolderDto {
   starred?:boolean;
 }
 
+export type PocketVoiceStatus =
+  | { state: "checking" | "ready" }
+  | { state: "unavailable"; reason: "missing_assets" | "worker_failed" };
+
 export interface WorkspacePreferencesDto {
+  assistantTimeZone?: string;
+  /** Operator opt-in for Computer Use on this Engine host. */
+  computerUseEnabled?: boolean;
+  /** Explicit operator consent to capture and control the signed-in Mac desktop. */
+  computerUseMacDesktopAllowed?: boolean;
+  /** Installation-wide, operator-set Codex MCP approvals. */
+  connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
   notificationScopes?: Record<string, "all" | "attention" | "muted">;
   /** Presentation-only, single-level Project groups in the navigation rail. */
@@ -49,7 +69,10 @@ export interface WorkspacePreferencesDto {
   branchFolders?:BranchFolderDto[];
   branchOrder?:string[];
   branchSort?:ProjectSort;
-  /** Absent on pre-local-voice workspaces; resolves to browser speech. */
+  /** Current Engine asset availability, projected independently of the account choice. */
+  pocketVoiceAvailable?: boolean;
+  pocketVoiceStatus?: PocketVoiceStatus;
+  /** Absent voice choice follows the current Engine default. */
   speech?: SpeechPreferencesDto;
   /** Output designations are local installation roles, never imported Agent authority. */
   outputApps?: { agentIds: string[]; speakerAgentId: string | null; initialized: boolean;
@@ -241,7 +264,7 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;
@@ -318,6 +341,7 @@ export interface DraftPendingSubmissionDto {
     broadcastAttachmentOwnerAgentId?: string;
     runtime: {
       activeRunDelivery: "steer" | "queue";
+      assistantTask?: true;
       engine?: string;
       model?: string;
       effort?: string;
@@ -403,9 +427,10 @@ export function draftPendingSubmissionError(value: unknown, maxAttachmentsPerMes
             !route.runtime || typeof route.runtime !== "object" || Array.isArray(route.runtime)) return true;
         const runtime = route.runtime as Record<string, unknown>;
         if (Object.keys(runtime).some(key => ![
-          "activeRunDelivery", "engine", "model", "effort", "speed",
+          "activeRunDelivery", "engine", "model", "effort", "speed", "assistantTask",
         ].includes(key)) ||
             (runtime.activeRunDelivery !== "steer" && runtime.activeRunDelivery !== "queue") ||
+            (runtime.assistantTask !== undefined && runtime.assistantTask !== true) ||
             [runtime.engine, runtime.model, runtime.effort, runtime.speed].some(value =>
               value !== undefined && (typeof value !== "string" || value.length > 200))) return true;
         if (route.mentionBindings === undefined) return false;
@@ -692,6 +717,7 @@ export interface DecisionDto {
    * runtime bridge. Sensitive URLs and submitted fields are never persisted. */
   runtimeAction?: {
     kind: "mcp_elicitation";
+    approval?: boolean;
     mode: "url" | "form" | "openai/form";
     serverName: string;
   };
@@ -831,6 +857,7 @@ export interface WorkspaceFileViewDto {
 
 export interface BrowserPageDto {
   id: string;
+  windowId?: string;
   loading?: boolean;
   title?: string;
   url?: string;
@@ -880,6 +907,10 @@ export interface BrowserCapabilitiesDto {
   retainedAcrossAppRestart?: boolean;
   /** Responsive native window display, independent of the agent connection. */
   nativeDisplay?: boolean;
+  /** The connected local extension acknowledges a single submission click. */
+  submissionClick?: boolean;
+  /** This driver can bind a final selector click to the exact approved tab and URL. */
+  boundSubmissionClick?: boolean;
 }
 
 export type BrowserProfileMode = "disposable" | "trusted";
@@ -943,6 +974,9 @@ export interface BrowserSessionDto {
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   /** Explicit private sign-in pause; viewers must not reconnect automatically. */
   privateSignIn?: boolean;
@@ -976,11 +1010,16 @@ export interface BrowserSessionDto {
 
 /** An operator browser owned by one Chat, or the explicitly shared saved singleton. */
 export interface ProjectBrowserSessionDto {
+  /** Routing policy on the current or pending Chrome grant. */
+  browser?: ChromeBrowserGrantMode;
   owner?: BrowserOwner;
   profileMode?: BrowserProfileMode;
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   privateSignIn?: boolean;
   id: string;
@@ -1013,7 +1052,31 @@ export interface SavedBrowserDto {
   promotedAt: string;
 }
 
+export type ChromeBrowserGrantMode = "chrome" | "chrome_with_pine_fallback";
+
+export interface HostedBrowserSubmissionGrant {
+  attemptId: string;
+  approvalId: string;
+  packetSha256: string;
+  sessionId: string;
+  pageId: string;
+  runId: string;
+  url: string;
+}
+
+export interface FinalBrowserSubmissionGrant extends HostedBrowserSubmissionGrant {
+  location: "hosted" | "local";
+}
+
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Trusted operator authority for one final action in the specified browser. */
+  finalSubmission?: FinalBrowserSubmissionGrant;
+  /** Trusted operator authority for one declared final action on the current hosted tab. */
+  hostedSubmission?: HostedBrowserSubmissionGrant;
+  /** Return an exact Agent grant to the operator and report whether it issued any browser input. */
+  preflight?: { sessionId: string; pageId: string; agentId: string; runId: string };
+  /** Chrome routing policy for the current or next exact Run grant. */
+  browser?: ChromeBrowserGrantMode;
   /** Required when granting the instance-wide saved browser to a chat's Agent. */
   controllerProjectId?: string;
   nextRun?: boolean;
@@ -1140,11 +1203,14 @@ export interface ReadinessDto {
     workflowAuthorities:number;
     providerAuthorities: number;
     browserAuthorities: number;
+    /** Durable checkpoints without an exact live authority or observed termination. */
+    retainedBrowserCustody: number;
+    browserBrokerHold?: BrowserBrokerHoldDto;
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */
     blockers: Array<{
-      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "project_cleanup" | "agent_cleanup";
+      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "browser_custody" | "browser_broker" | "project_cleanup" | "agent_cleanup";
       reason: string;
       id?: string;
       projectId?: string;
@@ -1164,6 +1230,7 @@ export interface ReadinessDto {
     processContainment: ReadinessCheckDto;
     /** Browser profile/upload residue awaiting durable cleanup. Diagnostic only. */
     browserResidueCleanup: ReadinessCheckDto;
+    retainedBrowserCustody: ReadinessCheckDto;
     runtimes: ReadinessCheckDto;
     communicationMigration: ReadinessCheckDto;
   };

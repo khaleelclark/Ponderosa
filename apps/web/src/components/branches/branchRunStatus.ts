@@ -15,6 +15,7 @@ export function branchExecutionStatusValue(run:BranchExecutionDto):BranchRunStat
 }
 
 export function branchExecutionStatus(run:BranchExecutionDto):{status:SemanticStatusKind;label:string} {
+ if(run.deploymentPaused)return {status:'waiting',label:'Deployment paused'};
  const value=branchExecutionStatusValue(run);
  return {status:value==='needs_attention'?'needs_attention':value==='running'?'running':['queued','waiting','retrying','stopping'].includes(value)?'waiting':semanticAgentStatus(value),label:label.get(value)??value};
 }

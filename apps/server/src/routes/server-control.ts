@@ -46,6 +46,7 @@ interface ServerControlRoutesContext {
   coordinationV3Scheduler: CoordinationV3Scheduler;
   isClosed(): boolean;
   setDeploymentDraining(value: boolean): void;
+  verifyBrowserBrokerForResume(): Promise<boolean>;
   deploymentDrainSnapshot(): ReadinessDto["deploymentDrain"];
   drainDeploymentIdleAuthorities(): void;
   runtimeStatus(
@@ -135,6 +136,7 @@ export function registerServerControlRoutes(
     isClosed,
     setDeploymentDraining,
     deploymentDrainSnapshot,
+    verifyBrowserBrokerForResume,
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,
@@ -278,16 +280,21 @@ app.post<{ Body: { generation?: unknown; requestedAt?: unknown } }>(
   ),
 );
 
+let deploymentTransition = 0;
+let deploymentDrainPending = false;
 app.post("/api/deployment/drain", async (_request, reply) => {
   if (isClosed()) return reply.code(409).send({ error: "daemon is shutting down" });
+  if (deploymentDrainPending) return reply.code(409).send({ error: "deployment drain is in progress" });
+  deploymentTransition++;
+  deploymentDrainPending = true;
   setDeploymentDraining(true);
   try {
     await coordinationV3Scheduler.pauseLeasing();
     drainDeploymentIdleAuthorities();
   } catch (error) {
-    setDeploymentDraining(false);
-    if (!isClosed()) coordinationV3Scheduler.resumeLeasing();
     return reply.code(409).send({ error: error instanceof Error ? error.message : "deployment drain failed" });
+  } finally {
+    deploymentDrainPending = false;
   }
   return {
     acceptingDurableIntake: artifactFilesystem.ok && processContainment.ok,
@@ -301,8 +308,23 @@ app.post("/api/deployment/resume", async (_request, reply) => {
   if (!artifactFilesystem.ok || !processContainment.ok) {
     return reply.code(409).send({ error: artifactFilesystemError() });
   }
+  if (deploymentDrainPending) return reply.code(409).send({ error: "deployment drain is in progress" });
+  const transition = ++deploymentTransition;
+  const brokerVerified = await verifyBrowserBrokerForResume();
+  if (isClosed()) return reply.code(409).send({ error: "daemon is shutting down" });
+  if (transition !== deploymentTransition) return reply.code(409).send({ error: "deployment state changed during browser custody verification" });
+  const retainedBrowserCustody = deploymentDrainSnapshot().retainedBrowserCustody;
+  if (!brokerVerified || retainedBrowserCustody) {
+    setDeploymentDraining(true);
+    await coordinationV3Scheduler.pauseLeasing();
+    return reply.code(409).send({
+      code: "browser_recovery_required",
+      error: deploymentDrainSnapshot().browserBrokerHold?.reason ?? "Retained browser custody is unresolved.",
+      retainedBrowserCustody,
+    });
+  }
   setDeploymentDraining(false);
-  coordinationV3Scheduler.resumeLeasing();
+  coordinationV3Scheduler.resumeLeasing(true);
   return {
     acceptingDurableIntake: true,
     leasingRuns: true,
@@ -456,8 +478,13 @@ app.get("/api/ready", async (_request, reply): Promise<ReadinessDto> => {
   };
   const acceptingDurableIntake = !isClosed() && dataDirectory.ok && projections.ok &&
     artifactFilesystem.ok && processContainment.ok;
+  const deploymentDrain = deploymentDrainSnapshot();
+  const retainedBrowserCustody = {
+    ok: deploymentDrain.retainedBrowserCustody === 0,
+    detail: `${deploymentDrain.retainedBrowserCustody} retained browser checkpoint(s) unresolved`,
+  };
   const leasingRuns = coordinationV3Scheduler.isLeasingRuns();
-  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok;
+  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok && retainedBrowserCustody.ok;
   const body: ReadinessDto = {
     status: canAcceptWork ? "ready" : "not_ready",
     service: "ponderosa",
@@ -468,10 +495,9 @@ app.get("/api/ready", async (_request, reply): Promise<ReadinessDto> => {
     acceptingDurableIntake,
     leasingRuns,
     deploymentDrain: (() => {
-      const snapshot = deploymentDrainSnapshot();
       return {
-        ...snapshot,
-        blockers: snapshot.blockers.map(({ kind, status }) => {
+        ...deploymentDrain,
+        blockers: deploymentDrain.blockers.map(({ kind, status }) => {
           const publicStatus = status && /^[a-z0-9_-]{1,40}$/iu.test(status)
             ? status.toLowerCase()
             : undefined;
@@ -490,6 +516,7 @@ app.get("/api/ready", async (_request, reply): Promise<ReadinessDto> => {
       artifactFilesystem,
       processContainment,
       browserResidueCleanup,
+      retainedBrowserCustody,
       runtimes,
       communicationMigration,
     },
@@ -592,8 +619,13 @@ app.get("/api/diagnostics/ready", async (_request, reply): Promise<ReadinessDto>
   };
   const acceptingDurableIntake = !isClosed() && dataDirectory.ok && projections.ok &&
     artifactFilesystem.ok && processContainment.ok;
+  const deploymentDrain = deploymentDrainSnapshot();
+  const retainedBrowserCustody = {
+    ok: deploymentDrain.retainedBrowserCustody === 0,
+    detail: `${deploymentDrain.retainedBrowserCustody} retained browser checkpoint(s) unresolved`,
+  };
   const leasingRuns = coordinationV3Scheduler.isLeasingRuns();
-  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok;
+  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok && retainedBrowserCustody.ok;
   const body: ReadinessDto = {
     status: canAcceptWork ? "ready" : "not_ready",
     service: "ponderosa",
@@ -603,7 +635,7 @@ app.get("/api/diagnostics/ready", async (_request, reply): Promise<ReadinessDto>
     networkSecurity,
     acceptingDurableIntake,
     leasingRuns,
-    deploymentDrain: deploymentDrainSnapshot(),
+    deploymentDrain,
     checks: {
       daemon: { ok: !isClosed(), detail: isClosed() ? "daemon is shutting down" : "daemon request loop is running" },
       dataDirectory,
@@ -611,6 +643,7 @@ app.get("/api/diagnostics/ready", async (_request, reply): Promise<ReadinessDto>
       artifactFilesystem,
       processContainment,
       browserResidueCleanup,
+      retainedBrowserCustody,
       runtimes,
       communicationMigration,
     },

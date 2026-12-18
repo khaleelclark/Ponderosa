@@ -1,4 +1,10 @@
+import { createAssistantMessageIntake } from "./assistant-message-intake.js";
+import { BrowserSessionError } from "./browser-security.js";
+import { registerGuardedFormRoute } from "./guarded-browser-form.js";
+import { verifyRuntimeFormApproval } from "./app-approval.js";
 import { configureBranchAdmissionHold } from "@ponderosa/agents";
+import { registerGuardedHostedSubmit } from "./guarded-hosted-submit.js";
+import { registerGuardedFixtureRoute } from "./guarded-browser-fixture.js";
 import {createActiveAccessRevocation} from './active-access-revocation.js';
 import {sealProviderNeverStarted} from '@ponderosa/agents';
 import {ProviderStartAuthority} from './provider-start-authority.js';
@@ -6,19 +12,24 @@ import {registerAgentWorkspaceActions,scanAssistantReport} from './routes/agent-
 import {registerLocalMemory,localMemoryFor} from "./local-memory.js";
 import {isMemoryCleanupHold} from "./local-memory-authority.js";
 import {BranchScriptService} from "./branch-script-service.js";
-import {BranchTriggerSourceService} from "./branch-trigger-service.js";
+import {BranchTriggerSourceService,normalizeTriggerSourceConfig} from "./branch-trigger-service.js";
 import {freshFailureDiagnostic} from "./working-copy-diagnostic.js";
 import {registerCapabilityRoutes} from './routes/capabilities.js';
 import {OutputAgentApps} from './output-agent-apps.js';
+import {createAssistantGmailArrival} from './assistant-gmail-arrival.js';
+import {assistantExternalTargetGranted} from './assistant-host-access.js';
+import {registerAssistantTaskRoutes} from './routes/assistant-tasks.js';
+import {registerAgentBranchesActions} from './routes/agent-branches.js';
 import {registerBranchRoutes} from './routes/branches.js';
-import {registerProductScope,rewriteProductUrl} from './product-scope.js';
+import {activeChatResourceOwner,registerProductScope,rewriteProductUrl} from './product-scope.js';
 import {BranchResourceService} from "./branch-resource-service.js";
 import {BranchInstallationService} from "./branch-installation-service.js";
 import {BranchStore} from "@ponderosa/agents";
 import { CAPABILITY_IDS, chatBrowserOwnerId, browserOwnerId } from "@ponderosa/core";
-import { AgentStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
+import { AgentStore, AssistantTaskStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
 import { windowsJobObjectsSupported } from "@ponderosa/native-host";
 import type {
+  BrowserBrokerHoldDto,
   DecisionDto,
   RuntimeProcessHandle,
   TokenUsageRangeDto,
@@ -46,14 +57,18 @@ import {
 } from "./app-contracts.js";
 import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
+import { ComputerUseSessions } from "./computer-use/session.js";
+import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
+import { macDesktopAvailable } from "./computer-use/mac-desktop-driver.js";
+import { computerUseBrowserAvailable, registerComputerUseRoutes } from "./routes/computer-use.js";
 import { createCommunicationArtifactAuthority } from "./communication-artifacts.js";
 import { createCommunicationJournal } from "./communication-journal.js";
 import { createCommunicationProjectionReconciler } from "./communication-projection-reconciler.js";
 import { ContextCursorStore } from "./context-cursors.js";
-import { reconcileSettingsTransitionReservations } from "./context-transition-admission.js";
+import { pollSettingsTransitionReservations } from "./context-transition-admission.js";
 import { createCoordinationScheduler } from "./coordination-scheduler-service.js";
 import { createDeploymentControl } from "./deployment-control.js";
-import { EngineAuthStatusCache } from "./engine-auth-cache.js";
+import { AUTH_RETRY_BACKOFF_MS, EngineAuthStatusCache } from "./engine-auth-cache.js";
 import { EngineAvailabilityStore } from "./engine-availability-store.js";
 import { ResourceAdmission } from "./resource-admission.js";
 import { providerProcessHandleFacade } from "./provider-session-facade.js";
@@ -71,6 +86,7 @@ import { ProviderUsageCache } from "./provider-usage-cache.js";
 import { providerUnavailableNotificationBody } from "./provider-availability-detail.js";
 import { restrictedProviderExceptionLogDetail } from "./provider-exception-properties.js";
 import { ProviderProcessAuthority } from "./provider-process-authority.js";
+import { PocketVoice } from "./pocket-voice.js";
 import { registerAgentSurface } from "./routes/agent-surface.js";
 import { registerApplicationRoutes } from "./routes/application-routes.js";
 import { DraftService } from "./routes/drafts.js";
@@ -168,7 +184,9 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   startupDisposers.push(() => workspace.close());
   store.configureCommunicationAttachmentMetadataAuthority((projectId, artifact) =>
     assets.managedProjectArtifactMetadataIsAuthoritative(projectId, artifact));
+  let dispatchSettledAssistantEvidence = (_agentId?: string): void => {};
   const coordinationV3 = new CoordinationV3Store(store.sqlite, {
+    onRunSettled: agentId => dispatchSettledAssistantEvidence(agentId),
     canonicalTaskDecisions: runIds => workspace.decisionsForRuns(runIds),
     attachmentAuthority: {
       resolve: (projectId, agentId, attachmentId) =>
@@ -258,8 +276,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   }
   const workspaceSubscribers = new Set<(event: WorkspaceEventEnvelope) => void>();
   const liveSseClosures = new Set<() => void>();
+  let assistantTasks: AssistantTaskStore | undefined;
+  let gmailArrival: ReturnType<typeof createAssistantGmailArrival> | undefined;
+  let reconcileAssistantTasks: (event?: WorkspaceEventEnvelope["event"], includeDue?: boolean) => void = () => {};
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
+    reconcileAssistantTasks(change);
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
       void scheduleCoordinationAttentionNotifications(change.projectId);
@@ -291,12 +313,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const { vapid, webPushConfiguration, webPushConfigurationDetail, webPushConfigured, webPushDelivery } =
     createWebPushConfiguration(opts.dataDir, workspace, publishWorkspaceSince, store, () => {
       reconcileCommunicationFailureNotifications();
-      reconcileSettingsTransitionReservations({ app, store, coordinationV3, workspace, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
+      pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
     }, error => app.log.error({ err: error }, "notification reconciliation before push failed"));
   store.recoverInterruptedExecutions();
   let closed = false;
-  const diagnosticOperations = new Set<Promise<unknown>>();
-  const runningAuthRefreshes = new Map<string, string>();
+  const diagnosticOperations = new Map<Promise<unknown>, string>();
+  const trackDiagnostic = (operation: Promise<unknown>, purpose: string): void => {
+    diagnosticOperations.set(operation, purpose);
+    void operation.then(() => diagnosticOperations.delete(operation), () => diagnosticOperations.delete(operation));
+  };
   const engines = new Map(opts.engines.map((engine) => {
     const diagnostic = <T>(kind: string, probe: (options?: import("@ponderosa/core").EngineProbeOptions) => Promise<T>) => (options?: import("@ponderosa/core").EngineProbeOptions): Promise<T> => {
       if (closed) return Promise.reject(new Error("Server is shutting down"));
@@ -305,13 +330,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
         await providerProcessAuthority.terminatePurpose(purpose);
         if (closed) throw new Error("Server is shutting down");
         try {
-          return await probe({ ...options, onRuntimeTeardown: () => runningAuthRefreshes.delete(engine.adapter.id), onRuntimeSpawned: (raw: RuntimeProcessHandle) => {
-            const receipt = providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
-            if (receipt && kind === "authentication" && options?.proactiveAuthRefresh) runningAuthRefreshes.set(engine.adapter.id, receipt);
+          return await probe({ ...options, onRuntimeSpawned: (raw: RuntimeProcessHandle) => {
+            providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
             if (closed) throw new Error("Server is shutting down");
           } });
         } finally {
-          if (kind === "authentication") runningAuthRefreshes.delete(engine.adapter.id);
           // A probe admitted before shutdown may register its native child after
           // an await. Keep storage/cleanup authority until that probe settles.
           if (closed) await providerProcessAuthority.terminatePurpose(purpose);
@@ -321,8 +344,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
           catch { app.log.warn({ engineId: engine.adapter.id, purpose }, "provider diagnostic exit could not be confirmed"); }
         }
       })();
-      diagnosticOperations.add(operation);
-      void operation.then(() => diagnosticOperations.delete(operation), () => diagnosticOperations.delete(operation));
+      trackDiagnostic(operation, purpose);
       return operation;
     };
     return [engine.adapter.id, { ...engine, adapter:providerStarts.wrap(engine.adapter),
@@ -331,7 +353,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }];
   }));
   const drainEngineDiagnostics = async (): Promise<void> => {
-    await Promise.allSettled([...diagnosticOperations]);
+    await Promise.allSettled(diagnosticOperations.keys());
     await providerProcessAuthority.terminateDiagnostics();
   };
   const applyOperatorModelOptions = (): void => {
@@ -511,13 +533,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     browserProfiles,
     browserSessions,
     closeAgentBrowsers,
-    closeRunBrowser,
-    closeRunBrowserAfterRun,
+    closeRunBrowser: closeRunBrowserOnly,
+    closeRunBrowserAfterRun: closeRunBrowserOnlyAfterRun,
     projectBrowserDto,
     projectBrowserGrants,
     projectBrowserScope,
     projectBrowserSessions,
     restoreSharedBrowsers,
+    verifyRetainedBrowserCustody,
+    verifyBrowserBrokerLease,
   } = createBrowserAuthority({
     assets,
     dataDir: opts.dataDir,
@@ -545,10 +569,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       if (!actorChat || actorChat.deletedAt || actorChat.projectId !== actor.projectId || deletingConversationIds.has(actorChat.id)) return false;
       if (scope.owner.kind === "chat" && actor.conversationId !== scope.owner.conversationId) return false;
       if (scope.owner.kind === "saved" && !browserProfiles.hasSavedBrowserAccess(actor.projectId, actor.id)) return false;
-      if (shared) {
-        const grant = projectBrowserGrants.get(browserOwnerId(scope.owner));
-        if (!grant || grant.agentId !== actorId || grant.runId !== run.runId) return false;
-      }
+      if (!shared) return !run.finalSubmissionGrant;
+      const grant = projectBrowserGrants.get(browserOwnerId(scope.owner));
+      if (!grant || grant.agentId !== actorId || grant.runId !== run.runId ||
+          (run.finalSubmissionGrant && grant !== run.finalSubmissionGrant)) return false;
       return true;
     },
   });
@@ -570,6 +594,17 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     allowedBrowseRoots: opts.allowedBrowseRoots,
   });
   const drafts = new DraftService(opts.dataDir, store, workspace, assets);
+  const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
+    () => app.log.warn("Computer Use desktop cleanup is pending"));
+  const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
+    (linuxComputerUseAvailable() || macDesktopAvailable() || computerUseBrowserAvailable());
+  const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
+  };
+  const closeRunBrowserAfterRun: typeof closeRunBrowserOnlyAfterRun = async (agentId, run, reason) => {
+    await Promise.all([closeRunBrowserOnlyAfterRun(agentId, run, reason),
+      desktopSessions.closeForRun(run.runId).catch(() => app.log.warn("Computer Use desktop cleanup is pending"))]);
+  };
   const agentMessageCapabilities = new Map<string, AgentMessageCapability>();
   // An agent can request rollover while its capability is live. The reset is
   // applied only after the turn ends, so it never destroys an in-flight session.
@@ -664,6 +699,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     teardownPersistentRuntime,
     teardownPersistentRuntimeInBackground,
   } = createRuntimeAuthority({
+    providerProcessAuthority,
     runtimeAuthorities,
     activeRuns,
     agentMessageCapabilities,
@@ -773,6 +809,10 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       const registration = engines.get(agent.activeEngine);
       return registration ? runtimeAdmissionBlocker(agent.activeEngine, registration) : { kind: "provider_unavailable", providerId: agent.activeEngine.slice(0, 128) };
     },
+    schedulerWait: () => {
+      if (!coordinationV3Scheduler.isLeasingRuns()) return "deployment_drain";
+      if (coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "scheduler_capacity";
+    },
     store,
     coordinationV3,
     workspace,
@@ -804,7 +844,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     pluginTimeout: 10 * 60_000,
     logger: opts.logger === false ? false : {
       redact: {
-        paths: ["req.headers.authorization", "req.headers.x-ponderosa-prompt-access"],
+        paths: ["req.headers.authorization", "req.headers.x-ponderosa-prompt-access", "req.headers.x-ponderosa-computer-use-dispatch"],
         censor: "[REDACTED]",
       },
     },
@@ -821,9 +861,116 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     }
     return undefined;
   });
+  const guardedBrowserScope = (agentId: string, runId: string, conversationId: string, discovery = false) => {
+    const run = activeRuns.get(agentId);
+    if (!run || run.runId !== runId || run.conversationId !== conversationId || !ownsActiveRun(agentId, run)) return undefined;
+    const owner = chatBrowserOwnerId(conversationId);
+    if (discovery) return projectBrowserScope(owner, { agentId, runId });
+    const grant = projectBrowserGrants.get(owner);
+    if (grant?.agentId !== agentId || grant.runId !== runId) return undefined;
+    const runtimeForm = run.runtimeFormBrowserGrant;
+    if (runtimeForm) {
+      const session = projectBrowserSessions.get(owner);
+      if (runtimeForm.grant !== grant || runtimeForm.sessionId !== session?.id ||
+          runtimeForm.controlEpoch !== session.controlEpoch || session.controlOwner !== "agent") return undefined;
+    }
+    return projectBrowserScope(owner, grant);
+  };
+  registerGuardedFormRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope,
+    (owner, packet, packetHash) => verifyRuntimeFormApproval(store, workspace, owner, packet, packetHash),
+    async (scope, session) => {
+      const agentId = scope.actorAgentId!, runId = scope.actorRunId!;
+      const key = chatBrowserOwnerId(scope.conversationId!);
+      const previous = projectBrowserGrants.get(key);
+      const run = activeRuns.get(agentId);
+      if (!run || run.runId !== runId || run.finalSubmissionGrant || !ownsActiveRun(agentId, run) ||
+          (previous && (previous.agentId !== agentId || previous.runId !== runId)) ||
+          projectBrowserGrants.get("saved-browser")?.agentId === agentId) {
+        throw new BrowserSessionError("The active Run cannot claim the guarded Chat browser.", 409);
+      }
+      const grant = { agentId, runId };
+      projectBrowserGrants.set(key, grant);
+      // Keep the Run pinned even if claiming or later revoking the Chat browser
+      // fails. Its tool route must not fall back to an ordinary browser.
+      run.runtimeFormBrowserGrant = { sessionId: session.id, controlEpoch: -1, grant };
+      try {
+        const privateScope = browserScopeForRun(agentId, run);
+        if (privateScope) await browserSessions.closeRun(privateScope, "guarded_form_browser_granted");
+        if (projectBrowserGrants.get(key) !== grant || !ownsActiveRun(agentId, run) ||
+            projectBrowserSessions.get(scope.agentId)?.id !== session.id) {
+          throw new BrowserSessionError("The exact Run or guarded session changed.", 409);
+        }
+        const controlled = await projectBrowserSessions.setControl(projectBrowserScope(key, grant), "agent", session.controlEpoch);
+        run.runtimeFormBrowserGrant = { sessionId: session.id, controlEpoch: controlled.controlEpoch, grant };
+        return controlled;
+      } catch (error) {
+        if (projectBrowserGrants.get(key) === grant) {
+          if (previous) projectBrowserGrants.set(key, previous);
+          else projectBrowserGrants.delete(key);
+        }
+        throw error;
+      }
+    });
+  registerGuardedFixtureRoute(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
+  registerGuardedHostedSubmit(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
-  app.addHook("onReady", restoreSharedBrowsers);
+  let browserRecoveryIncomplete = false;
+  let brokerHold: BrowserBrokerHoldDto | undefined;
+  function holdBrowserBroker(phase: BrowserBrokerHoldDto["phase"], code: BrowserBrokerHoldDto["code"], reason: string): false {
+    if (!brokerHold || brokerHold.recoveredAt) {
+      brokerHold = { failedAt: new Date().toISOString(), phase, code, reason };
+      app.log.warn(brokerHold, "Browser broker admission paused");
+    }
+    return false;
+  }
+  function recoverBrowserBroker(): void {
+    if (!brokerHold || brokerHold.recoveredAt) return;
+    brokerHold = { ...brokerHold, recoveredAt: new Date().toISOString() };
+    app.log.info(brokerHold, "Browser broker admission recovered");
+  }
+  async function checkBrowserAdmission(requireCustody: boolean): Promise<boolean> {
+    if (browserRecoveryIncomplete)
+      return holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
+    let phase: BrowserBrokerHoldDto["phase"] = "lease";
+    try {
+      if (verifyBrowserBrokerLease && !await verifyBrowserBrokerLease())
+        return holdBrowserBroker(phase, "lease_rejected", "The current browser broker lease could not be verified.");
+      if (requireCustody) {
+        phase = "custody";
+        if (!await verifyRetainedBrowserCustody())
+          return holdBrowserBroker(phase, "unresolved_custody", "Retained browser custody could not be verified.");
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "";
+      switch (detail) {
+        case "Browser service did not respond. No replacement was opened.":
+          return holdBrowserBroker(phase, "timeout", "The browser broker verification timed out.");
+        case "Browser application lease expired.":
+        case "Browser service has no confirmed application lease.":
+          return holdBrowserBroker(phase, "lease_rejected", "The browser broker rejected the current application lease.");
+        case "Browser service has unresolved custody.":
+          return holdBrowserBroker(phase, "unresolved_custody", "The broker reports unresolved browser custody.");
+        default:
+          return holdBrowserBroker(phase, "unknown", "The browser broker verification failed.");
+      }
+    }
+    recoverBrowserBroker();
+    return true;
+  }
+  app.addHook("onReady", async () => {
+    try { await restoreSharedBrowsers(); }
+    catch (error) {
+      browserRecoveryIncomplete = true;
+      app.log.warn({ err: error }, "Retained browser startup recovery is incomplete.");
+    }
+    if (browserRecoveryIncomplete || projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
+      if (browserRecoveryIncomplete) holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
+      else holdBrowserBroker("startup", "unresolved_custody", "Retained browser custody could not be verified.");
+      deploymentControl.setDraining(true);
+      await coordinationV3Scheduler.pauseLeasing();
+    }
+  });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ProjectDeletionInProgressError) {
       return reply.code(409).send({ error: error.message });
@@ -882,7 +1029,6 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     runtimeAdmissionBlocker,
     validateEngineModel,
   } = createEngineControlPlane({
-    runningAuthRefreshes,
     resourceAdmission,
     engines,
     store,
@@ -945,9 +1091,48 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let branchScripts:BranchScriptService|undefined;
   let branchSources:BranchTriggerSourceService|undefined;
   let sourceAdmission:boolean|undefined;
+  const nextDiagnosticRecheck = new Map<string, number>();
+  let reconcileNativeAssistantDeadlines = (_force = false) => 0;
+  let beginAssistantIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
+    beginAssistantIntake: signal => beginAssistantIntake?.(signal),
+    reconcileAssistantDeadlines: () => { reconcileNativeAssistantDeadlines(); },
+    checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
+        for (const [id, engine] of engines) {
+          const purposes = [`${id} authentication diagnostic`, `${id} availability diagnostic`];
+          const cleanup = `${id} diagnostic cleanup`;
+          if (closed || Date.now() < (nextDiagnosticRecheck.get(id) ?? 0) ||
+              [...diagnosticOperations.values()].some(purpose => purpose === cleanup || purposes.includes(purpose)) ||
+              !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) continue;
+          const operation = (async () => {
+            const authBeforeCleanup = engineAuthStatuses.snapshot(id);
+            const [authenticationRetired, availabilityRetired] = await Promise.all(purposes.map(purpose => providerProcessAuthority.recheckDiagnostic(purpose, error => {
+              app.log.warn({ engineId: id, purpose, cleanupDetail: restrictedProviderExceptionLogDetail(error) },
+                "provider diagnostic exit could not be confirmed");
+            })));
+            if (!closed && (authenticationRetired || availabilityRetired) && !purposes.some(purpose => providerProcessAuthority.count({ purpose }))) {
+              if (authenticationRetired && authBeforeCleanup.diagnosticFailure && authBeforeCleanup.observedAt &&
+                  ![...diagnosticOperations.values()].some(purpose => purposes.includes(purpose)) &&
+                  engineAuthStatuses.confirmDiagnosticExit(id, authBeforeCleanup.observedAt)) return;
+              const auth = engineAuthStatuses.snapshot(id);
+              // A valid result can outlive the cleanup hold. Refreshing it here would create another hold.
+              if (admit && engine.authStatus && providerEnabled(id) &&
+                  (auth.state === "unknown" || auth.diagnosticFailure) &&
+                  resourceAdmission?.snapshot(activeRuns.size).state !== "held") {
+                await engineAuthStatuses.refresh(id, engine.authStatus);
+              } else {
+                providerStatusChanged(id);
+              }
+            }
+          })().catch(error => {
+            app.log.warn({ engineId: id, cleanupDetail: restrictedProviderExceptionLogDetail(error) }, "provider diagnostic recheck failed");
+          }).finally(() => {
+            nextDiagnosticRecheck.set(id, Date.now() + AUTH_RETRY_BACKOFF_MS);
+          });
+          trackDiagnostic(operation, cleanup);
+        }
         const codex = engines.get("codex");
         if (admit && codex?.authStatus && providerEnabled("codex") && codex.isInstalled?.() !== false
           && resourceAdmission?.snapshot(activeRuns.size).state !== "held") {
@@ -955,10 +1140,12 @@ app.server.on("upgrade", linkPreviewUpgrade);
         }
         if(sourceAdmission!==admit){await branchSources?.refresh();sourceAdmission=admit;}
         await branchScripts?.tick(admit);
+        // Already committed native changes, including a settled Run releasing a coalesced task wake.
+        if (admit) reconcileAssistantTasks();
       },
-      requestStop:()=>{branchSources?.requestStop();branchScripts?.requestStop();},
+      requestStop:()=>{branchSources?.requestStop();branchScripts?.requestStop();gmailArrival?.requestStop();},
       stop:async()=>{
-        const results=await Promise.allSettled([branchSources?.stop(),branchScripts?.stop()]);
+        const results=await Promise.allSettled([branchSources?.stop(),branchScripts?.stop(),gmailArrival?.stop()]);
         const failures=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
         if(failures.length)throw new AggregateError(failures,'Branch shutdown remains pending');
       },
@@ -1010,6 +1197,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
   deploymentControl = createDeploymentControl(app, {
     dataDir: opts.dataDir,
     startDrained: opts.startDrained,
+    browserBrokerHold: () => brokerHold,
+    browserRecoveryIncomplete: () => browserRecoveryIncomplete,
+    desktopStatus: () => desktopSessions.authorityStatus(),
+    closeDesktop: () => desktopSessions.shutdown(),
     workflowStatus:()=>{
       const scripts=branchScripts?.authorityStatus();
       if(!scripts)return undefined;
@@ -1090,9 +1281,26 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
   const activeAccessRevocation=createActiveAccessRevocation({store,coordinationV3,activeRuns,ownsRun:ownsActiveRun,
     wakeScheduler:()=>coordinationV3Scheduler.notify(),publishPause:publishMessageDeliveryChanged,
+    publishVoiceInvalidation:(agentId,reply)=>publish(agentId,store.appendEvent(agentId,{type:"voice_reply",reply})),
     logError:(error,operation)=>app.log.error({err:error,operation},'access revocation notification failed')});
   // Stop new scheduler/resource admissions before the existing memory fence.
-  app.addHook('preClose',async()=>{app.prepareForShutdown();coordinationV3Scheduler.requestStop();});
+  app.addHook("preClose", async () => {
+    app.prepareForShutdown();
+    coordinationV3Scheduler.requestStop();
+    await desktopSessions.shutdown();
+  });
+  registerComputerUseRoutes(app, {
+    store, workspace, activeRuns, capabilities: agentMessageCapabilities, sessions: desktopSessions,
+    browserProfiles, browserProfileRoot: path.join(opts.dataDir, "browser-profiles"),
+    available: desktopAvailable, ownsRun: capabilityOwnsAuthoritativeRun,
+    report: (agentId, run, event) => {
+      void persistRuntimeEvent(agentId, run, event).catch(() => app.log.warn("Computer Use activity could not be recorded"));
+    },
+    liveOwner: (projectId, agentId, conversationId) => !closed && !deletingProjectIds.has(projectId) &&
+      !deletingAgentIds.has(agentId) && !deletingConversationIds.has(conversationId),
+    publishWorkspaceSince,
+    notifyScheduler: () => coordinationV3Scheduler.notify(),
+  });
   registerLocalMemory(app,{opts,store,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
@@ -1167,6 +1375,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     providerProcessAuthority,
   });
 
+  const pocketVoice = new PocketVoice();
   const {
     notifyManagerOfChildFailure,
     projectBroadcastToAgentAudits,
@@ -1177,6 +1386,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     authoritativeCommunicationDocument,
     managedProjectArtifactAgreesWithRuntime,
   } = registerAgentSurface(app, {
+    pocketVoice,
     providerEnabled,
     opts,
     store,
@@ -1238,12 +1448,32 @@ app.server.on("upgrade", linkPreviewUpgrade);
     isClosed: () => closed,
     setDeploymentDraining: deploymentControl.setDraining,
     deploymentDrainSnapshot,
+    verifyBrowserBrokerForResume: () => checkBrowserAdmission(true),
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,
   });
 
+  const assignmentProviderAvailable = (id: string): boolean => {
+    const provider = engines.get(id);
+    return Boolean(provider && providerEnabled(id) && provider.isInstalled?.() !== false &&
+      (!provider.authStatus || engineAuthStatuses.snapshot(id).authenticated !== false));
+  };
+  const assistantAssignmentWait = (id: string, agentId: string): "capacity" | "provider" | "access" | undefined => {
+    const denied = assistantCheckPolicies.resolveForAgent(agentId).restrictedCapabilityIds;
+    if ([CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate].some(capability => denied.includes(capability))) return "access";
+    if (!assignmentProviderAvailable(id)) return "provider";
+    if (!coordinationV3Scheduler.isLeasingRuns() || coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "capacity";
+  };
+
   const application=registerApplicationRoutes(app, {
+    pocketVoice,
+    assistantTaskStore: () => assistantTasks,
+    assistantAssignmentWait,
+    isAssistantChatAgent:(agentId, conversationId)=>{
+      const assistant = outputApps.status().app;
+      return assistant?.agentId === agentId && assistant.chatId === conversationId;
+    },
     custodyOwner:()=>branches.custodyLifecycle,
     // Conservative live-host barrier also covers opening/closing native sessions without SQL rows.
     destinationRuntimeIdle:()=>activeRuns.size===0&&providerProcessAuthority.count()===0&&[...runtimeAuthorities.values()].every(authority=>pendingRuntimeAuthorityCount(authority)===0&&!authority.retryTimer&&!authority.retryInProgress&&authority.retryAttempt===0),
@@ -1300,6 +1530,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     contextCursors,
     browserScopeForRun,
     browserProfiles,
+    onSavedBrowserAccessRevoked: () => desktopSessions.invalidateIfRestricted(),
     browserSessions,
     closeRunBrowser: closeRunBrowserAfterRun,
     projectBrowserDto,
@@ -1496,6 +1727,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     });
   };
   branchScripts=new BranchScriptService(branches,store,coordinationV3WorkerId,{...opts.branches,resources:branchResources,installations:branchInstallations,appendAudit:appendWorkspace,
+    canAdmit:()=>coordinationV3Scheduler.isLeasingRuns(),
     reconcileScheduleHolds: () => {
       try { reconcileScheduleHolds(); }
       catch (error) { app.log.error(freshFailureDiagnostic(error, "Schedule hold notices could not be refreshed")); }
@@ -1507,10 +1739,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let scheduleDiagnosticCursor: {createdAt:string;id:string}|undefined;
   const assistantCheckPolicies=new CapabilityPolicyStore(store.sqlite);
   branchSources=new BranchTriggerSourceService({store,triggers:branches.triggers,
-    sourceAvailable:()=>!closed&&!deploymentControl.isDraining(),
+    sourceAvailable:()=>!closed&&coordinationV3Scheduler.isLeasingRuns(),
     logDiagnosticFailure:()=>app.log.error({code:'branch_source_diagnostic_write_failed'},'Branch source diagnostic could not be persisted'),
     notify:()=>coordinationV3Scheduler.notify(),
     assistantSchedule:trigger=>{
+      if (outputApps.status().app?.branchId === trigger.branchId) reconcileAssistantTasks(undefined,true);
       const assistant=outputApps.defaultScheduledCheck(trigger.branchId);
       if(!assistant)return;
       try{
@@ -1570,7 +1803,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
       } else resolveOperationalNotification(key);
     },
   });
-  registerCapabilityRoutes(app,{store,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,policyChange:activeAccessRevocation.policyChange});
+  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,computerUseAvailable: desktopAvailable, policyChange: apply => {
+    const result = activeAccessRevocation.policyChange(apply);
+    desktopSessions.invalidateIfRestricted();
+    return result;
+  }});
   const outputApps=new OutputAgentApps(store,branches,workspace,application.createChat,application.packageEngine,async preferred=>{
     for(const [id,registration] of engines){
       if((preferred&&id!==preferred)||!providerEnabled(id))continue;
@@ -1584,15 +1821,136 @@ app.server.on("upgrade", linkPreviewUpgrade);
     }
     return undefined;
   },publishWorkspaceSince);
+  const assistantWorkspaceRead = (agentId: string) =>
+    !assistantCheckPolicies.resolveForAgent(agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
+  const assistantMayReadBranch = (owner: {agentId:string},branchId: string) => Boolean(branches.getBranch(branchId)) &&
+    assistantWorkspaceRead(owner.agentId) &&
+    !assistantCheckPolicies.resolveForBranch(branchId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead);
+  store.setAssistantWorkerManagement(ownerId => outputApps.status().app?.agentId === ownerId &&
+    !assistantCheckPolicies.resolveForAgent(ownerId).restrictedCapabilityIds.includes(CAPABILITY_IDS.managedAgentCreate));
+  const isAssistant = (owner: import("@ponderosa/core").AssistantTaskOwner) => {
+    const speaker = outputApps.status().app;
+    return speaker?.agentId === owner.agentId && speaker.projectId === owner.projectId &&
+      speaker.chatId === owner.conversationId;
+  };
+  if (!opts.assistantGmailArrival && process.env.PONDEROSA_ASSISTANT_HOST_CONFIG) {
+    gmailArrival = createAssistantGmailArrival(store, owner => !closed && isAssistant(owner) && assistantWorkspaceRead(owner.agentId),
+      message => app.log.warn(message));
+  }
+  assistantTasks = new AssistantTaskStore(store,coordinationV3,workspace,{
+    gmailArrival: opts.assistantGmailArrival ?? gmailArrival,
+    isAssistant,
+    canFollowTask: owner => assistantWorkspaceRead(owner.agentId),
+    canReadDelegation: (_owner,target) => {
+      const agent = store.getAgent(target.agentId);
+      const chat = store.getConversation(target.conversationId);
+      return agent?.projectId === target.projectId && agent.conversationId === target.conversationId &&
+        chat?.projectId === target.projectId && !chat.executionId && Boolean(activeChatResourceOwner(store,"agent",target.agentId)) &&
+        assistantWorkspaceRead(agent.id);
+    },
+    canReadBranch: assistantMayReadBranch,
+    canReadExecution: (owner,target) => assistantMayReadBranch(owner,target.branchId),
+    nextExternalCron: (recurrence,after) => normalizeTriggerSourceConfig("schedule",{scheduleKind:"cron",...recurrence},new Date(after)).nextFireAt,
+    canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
+  });
+  beginAssistantIntake = createAssistantMessageIntake({
+    store, coordination:coordinationV3, workerId:coordinationV3WorkerId, tasks:() => assistantTasks,
+    owner:() => {
+      const speaker = outputApps.status().app;
+      return speaker && {agentId:speaker.agentId, projectId:speaker.projectId, conversationId:speaker.chatId};
+    },
+    permitted: owner => !closed && !deletingAgentIds.has(owner.agentId) &&
+      !deletingProjectIds.has(owner.projectId) && !deletingConversationIds.has(owner.conversationId) &&
+      !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.some(
+        id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate),
+    interpret: async (engineId, input) => {
+      if (!assignmentProviderAvailable(engineId) || (await resourceAdmission.observe()).state === "held" ||
+          closed || !coordinationV3Scheduler.isLeasingRuns()) return;
+      input.assertCurrent();
+      return engines.get(engineId)?.adapter.interpretAssistantIntake?.({...input, onRuntimeSpawned:() => {}});
+    },
+    changed: agentId => {
+      publishMessageDeliveryChanged(agentId);
+      publishCoordinationV3Changed(agentId);
+      reconcileAssistantTasks();
+      coordinationV3Scheduler.notify();
+    },
+  });
+  let dispatchAssistantAssignment: (() => boolean) | undefined;
+  let nextNativeAssistantReconciliation = 0;
+  reconcileNativeAssistantDeadlines = (force = false) => {
+    const now = Date.now();
+    if (closed || (!force && now < nextNativeAssistantReconciliation)) return 0;
+    nextNativeAssistantReconciliation = now + 1000;
+    try { return assistantTasks?.reconcileNativeCheckpoints(new Date(now).toISOString()) ?? 0; }
+    catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Native Assistant checkpoint reconciliation failed"));
+      return 0;
+    }
+  };
+  dispatchSettledAssistantEvidence = agentId => {
+    if (closed) return;
+    try {
+      const speaker = outputApps.status().app;
+      if (!speaker) return;
+      const due = reconcileNativeAssistantDeadlines();
+      if (agentId && agentId !== speaker.agentId) {
+        if (due) coordinationV3Scheduler.notify();
+        return;
+      }
+      if (assistantTasks?.dispatchPendingEvidence({
+        agentId: speaker.agentId, projectId: speaker.projectId, conversationId: speaker.chatId,
+      }) || due) coordinationV3Scheduler.notify();
+    } catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Deferred Assistant evidence could not be dispatched"));
+    }
+  };
+  let nextAssistantReconciliation = 0;
+  reconcileAssistantTasks = (event,includeDue=false) => {
+    const now = Date.now();
+    if (event && event.type !== "branch_checkpoint" && event.type !== "coordination_changed" &&
+        !(event.type === "notification_changed" && event.decisionId)) return;
+    if (!event && !includeDue) {
+      try { dispatchAssistantAssignment?.(); }
+      catch (error) { app.log.warn(freshFailureDiagnostic(error,"Assistant assignments could not be dispatched")); }
+      if (now < nextAssistantReconciliation) return;
+      nextAssistantReconciliation = now + 5000;
+    }
+    const target = event?.type === "branch_checkpoint" ? {kind:"execution" as const,id:event.executionId}
+      : event?.type === "notification_changed" && event.decisionId ? {kind:"decision" as const,id:event.decisionId} : undefined;
+    try {
+      if (!event && includeDue) dispatchAssistantAssignment?.();
+      const due = !event && reconcileNativeAssistantDeadlines(includeDue);
+      if (assistantTasks?.reconcile({target,includeDue,includeArrivals: !event && !includeDue}) || due) coordinationV3Scheduler.notify();
+      if (!event && !includeDue && gmailArrival) {
+        const speaker = outputApps.status().app;
+        gmailArrival.tick(speaker && {agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId});
+      }
+    } catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Assistant task watches could not be reconciled"));
+    }
+  };
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
-  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id)});
-  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
+  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
+  dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
+    availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
+    readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),
+    assignmentWait:assistantAssignmentWait,
+    reconcile:reconcileRuntimeCommunicationProjections,
+    capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
+    notify:()=>coordinationV3Scheduler.notify()});
+  registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,
+    capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
+    engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
+  registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,assistantTasks,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
+    deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns(), brokerHold }),
     providerStatus:async id=>{const registration=engines.get(id);return registration?{...await runtimeStatus(id,registration),enabled:providerEnabled(id)}:{authentication:'error',intakeReady:false,availabilityDetail:'Provider is not configured'};},
 notify:()=>coordinationV3Scheduler.notify(),
   });
   app.addHook('onReady',async()=>{
+    reconcileAssistantTasks();
     await branchSources!.start();
     wakeAssistantSetup=()=>{
       const status=outputApps.status();

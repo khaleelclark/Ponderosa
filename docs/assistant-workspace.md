@@ -98,6 +98,98 @@ no notification/tag; enabling relevant alerts creates the chosen notification.
 Opening/marking the report read clears its unread projection. The tool's returned
 publication receipt must not be echoed through another message tool.
 
+## Tasks and host grants
+
+Open **Tasks** in Assistant chat to see the requested outcome, acceptance criteria,
+progress, next action and evidence. Pause or cancel from the task panel. Native
+Branches, Request and Decision updates wake owned watches even with the Assistant
+schedule paused. The configured interval also checks open tasks and due external
+watches.
+
+For additional file locations, named SSH targets or external watches, set
+`PONDEROSA_ASSISTANT_HOST_CONFIG` in the Engine service environment to the
+absolute path of an operator-managed JSON file. Bind the grants to the current
+Assistant speaker's Agent ID. The Engine account or root must own the file, and
+group and other users must have no write access. For example:
+
+```json
+{
+  "agentId": "assistant-agent-id",
+  "files": {
+    "samples": {"root": "/srv/assistant/samples", "create": true}
+  },
+  "ssh": {
+    "render": {"alias": "render-test", "workingDirectory": "/srv/render"}
+  },
+  "external": {
+    "render-queue": "Read the render queue with the authorized connector"
+  }
+}
+```
+
+The Assistant discovers these grants from its owned task. File grants allow
+listing and reading text under the named root. Set `create` to allow creating
+new text files. File operations refuse symlink escapes. The provider's native
+file and shell permissions still come from its own runtime and OS account.
+Use an OS account or provider sandbox with the boundary you want to enforce.
+
+Set up the SSH alias, trusted host key and identity using OpenSSH under the
+Engine account. An SSH grant may specify an absolute `configFile` for a
+separate operator-managed OpenSSH configuration. The Engine uses noninteractive
+authentication and runs the requested executable and arguments in the configured
+remote directory. The task records the attempted action and its result. An
+interrupted connection can leave an unknown outcome. Inspect that attempt before
+starting another.
+
+An external entry names a source the Assistant may check through a tool it
+already has permission to use. The watch stores the check cadence and the next
+check. Add, change or remove grants by atomically replacing the JSON file. The
+Engine rechecks grants on subsequent managed calls, including in an active Run.
+
+### Gmail arrival watches
+
+The Gmail arrival source is opt-in. It needs the Gmail and Pub/Sub APIs, a
+topic in the Gmail OAuth client's Google Cloud project, and a dedicated pull
+subscription to that topic. Give `gmail-api-push@system.gserviceaccount.com`
+permission to publish to the topic. Give the pull identity permission to consume
+from the subscription. The Engine connects outbound and needs no public webhook.
+[Gmail push setup](https://developers.google.com/workspace/gmail/api/guides/push)
+
+Add `gmailArrival` to the Assistant host grant file.
+
+```json
+{
+  "agentId": "assistant-agent-id",
+  "gmailArrival": {
+    "id": "gmail-arrival-v1",
+    "mailboxId": "assistant-mailbox",
+    "email": "operator@example.com",
+    "topic": "projects/example-project/topics/assistant-gmail",
+    "subscription": "projects/example-project/subscriptions/assistant-gmail-pull",
+    "gmailCredentialFile": "/srv/assistant/private/gmail-oauth.json",
+    "pubsubCredentialFile": "/srv/assistant/private/pubsub-oauth.json"
+  }
+}
+```
+
+Each externally managed credential file contains `client_id`, `client_secret`,
+and `refresh_token`. On Unix, keep it at mode `0600` or stricter, owned by the
+Engine account or root. Use separate OAuth grants with exactly
+`https://www.googleapis.com/auth/gmail.readonly` and
+`https://www.googleapis.com/auth/pubsub`. The Gmail account must match
+`email`. Keep credential files outside shared workspaces. Use a new grant ID
+when changing the mailbox or subscription binding.
+
+An available source lets the Assistant start a task watch for a Gmail search
+query. Each watch covers matching inbox arrivals from its own creation time.
+Notification hints and task checkpoints survive restart and lease renewal.
+When Gmail expires a history cursor, the Engine rescans the matching inbox
+from that watch's start and deduplicates against its saved receipts. Recovery
+covers mail still in the inbox. Removing the grant stops Engine reads and
+renewals. The existing Google-side lease expires separately. A disconnected
+watch shows **Needs connection** and keeps its checkpoint.
+[Gmail history recovery](https://developers.google.com/workspace/gmail/api/guides/sync)
+
 ## Verification and limits
 
 `tests/branches/assistant-workspace.test.mjs` uses inert controlled adapters and the

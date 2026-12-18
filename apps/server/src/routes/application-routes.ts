@@ -151,6 +151,7 @@ type ApplicationRoutesContext =
     notifyScheduler(): void;
     runtimeElicitations: RuntimeElicitationBroker;
     setMaxConcurrentRuns: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["setMaxConcurrentRuns"];
+    pocketVoice: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["pocketVoice"];
   };
 
 export function registerApplicationRoutes(
@@ -702,6 +703,9 @@ registerAttachmentRoutes(app, {
 
 registerAgentMessageRunRoute(app, {
   opts, store, workspace, coordinationV3, assets, drafts, engines, engineAvailability, engineAuthStatuses,
+  isAssistantChatAgent: context.isAssistantChatAgent,
+  assistantTaskStore: context.assistantTaskStore,
+  assistantAssignmentWait: context.assistantAssignmentWait,
   contextCursors, activeRuns, agentMessageCapabilities, runtimeAuthorities,
   organizationEnvelopeStates, scheduledSessionRollovers, contextRolloverPending,
   engineModelCatalogCache, deletingProjectIds, deletingAgentIds,
@@ -736,6 +740,7 @@ registerAgentMessageRunRoute(app, {
 });
 
 registerWorkspacePreferenceRoutes(app, {
+  pocketVoice: context.pocketVoice,
   opts, store, coordinationV3, workspace, engines, activeRuns, scheduledSessionRollovers,
   organizationEnvelopeStates, engineModelCatalogCache, cachedModelOptions,
   applyOperatorModelOptions, publishWorkspaceSince,
@@ -1045,6 +1050,7 @@ registerStreamRoutes(app, {
 });
 
 registerBrowserRoutes(app, {
+  onSavedBrowserAccessRevoked: context.onSavedBrowserAccessRevoked,
   browserOwnerForAgent: (projectId, agentId) => {
     const agent = store.getAgent(agentId);
     if (!agent || agent.projectId !== projectId) throw new BrowserSessionError("Browser Agent owner is unavailable.", 404);
@@ -1098,10 +1104,11 @@ registerBrowserRoutes(app, {
     const agent = agentId ? store.getAgent(agentId) : undefined;
     const run = agent ? activeRuns.get(agent.id) : undefined;
     if (!agent || agent.projectId !== projectId || agent.conversationId !== scope.conversationId || deletingProjectIds.has(projectId) ||
-        deletingConversationIds.has(agent.conversationId) || deletingAgentIds.has(agent.id) || !run || run.conversationId !== agent.conversationId || !ownsActiveRun(agent.id, run)) return undefined;
+        deletingConversationIds.has(agent.conversationId) || deletingAgentIds.has(agent.id) || !run || run.finalSubmissionGrant || run.conversationId !== agent.conversationId || !ownsActiveRun(agent.id, run)) return undefined;
     return {
       grant: { agentId: agent.id, runId: run.runId },
       privateScope: () => browserScopeForRun(agent.id, run),
+      sealBrowserGrant: grant => { run.finalSubmissionGrant = grant; },
     };
   },
 });

@@ -144,6 +144,10 @@ function directAgentDeliveryNotice(
     SendMessageRequest["activeRunDelivery"]
   > = "steer",
 ): string | undefined {
+  if ("assistantTask" in response) {
+    const waits = {capacity: "Waiting for a worker slot.", provider: "Waiting for the selected provider.", access: "Waiting for Assistant assignment access."};
+    return "Message saved. Task registered." + (response.assistantTask.wait ? " " + waits[response.assistantTask.wait] : "");
+  }
   if (response.queued) return undefined;
   return "steered" in response && response.steered
     ? "Steered into the active turn."

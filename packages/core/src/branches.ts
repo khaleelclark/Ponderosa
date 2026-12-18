@@ -1,7 +1,7 @@
 import type { ConversationDto } from "./dto/conversations.js";
 import type { AgentPortablePackageDto } from "./dto/agents.js";
 import type { TriggerBudgetPeriod, TriggerSourceConfig, TriggerSourceKind, TriggerScheduleConfig } from "./dto/branch-triggers.js";
-import type { DecisionDto, WorkspaceNotificationDto } from "./dto/workspace.js";
+import type { BrowserBrokerHoldDto, DecisionDto, WorkspaceNotificationDto } from "./dto/workspace.js";
 /** Branch definitions are desired structure. Runtime records never live in a package. */
 /** Local operational policy; never part of portable definitions or execution snapshots. */
 export interface BranchExecutionBudgetPolicy { limit: number; period: TriggerBudgetPeriod }
@@ -118,6 +118,7 @@ export interface BranchDto {
   /** Canonical last use, supplied by directory reads. Creation is the fallback. */
   lastUsedAt?: string;
  id: string; chatId: string; enabled?: boolean; name: string; versionId: string; bindingRevisionId: string;
+ assistantDraftRevision?: number;
  triggerId?: string; triggerEnabled?: boolean; triggerKind?: TriggerSourceKind; nextFireAt?: string; activeExecutions?: number; runCounts?:BranchRunCountsDto; createdAt: string;
 }
 export interface BranchCheckpointInvocationDto {
@@ -126,6 +127,7 @@ export interface BranchCheckpointInvocationDto {
   requiredWatermark?:number; savedSnapshotId?:number; savedContentHash?:string; lastSavedSnapshotId?:number;
 }
 export interface BranchExecutionDto {
+  deploymentPaused?: boolean;
   runtimeData?:{planId:string;sourceExecutionId:string;manifestSha256:string;held:true;currentAuthority:false};
   checkpointInvocation?:BranchCheckpointInvocationDto;
   id: string; branchId: string; versionId: string; bindingRevisionId: string;
@@ -213,7 +215,7 @@ export interface BranchStepEvidenceDto {
 export type BranchExecutionActionDto =
   | { kind: 'schedule_update'; occurrenceId: string; injectionId: string; eventCount: number; lastScheduledAt: string }
   | { kind: 'guidance_review'; attemptId: string; injectionId: string }
-  | { kind: 'decision'; decision: DecisionDto }
+  | { kind: 'decision'; decision: DecisionDto; stepExecutionIds?: string[] }
   | { kind: 'gate'; gate: BranchGateDto; step: BranchStepExecutionDto }
   | { kind: 'attempt'; attempt: BranchAttemptDto; step: BranchStepExecutionDto; current: boolean };
 export interface BranchExecutionActionsDto {
@@ -237,6 +239,8 @@ export interface BranchOperationalSummaryDto {
   revision: number;
   state: "queued" | "running" | "waiting_agent" | "waiting_human" | "retrying" | "provider_unavailable" | "provider_attention" | "needs_reconciliation" | "blocked" | "completed" | "failed" | "canceled" | "skipped" | "merged";
   label: string; observedAt: string;
+  deploymentPaused?: boolean;
+  browserBrokerHold?: BrowserBrokerHoldDto;
   counts: { completed:number; running:number; retrying:number; failed:number; waitingAgent:number; waitingHuman:number; needsReconciliation:number; mapItems:number; mapSettled:number };
   agentWaits: Array<{requestId:string;stepId:string;stepExecutionId:string;agentId:string;agentName:string;engineId?:string;state:"waiting_agent"|"agent_busy"|"agent_running"|"waiting_dependency"|"waiting_human"|"provider_retry"|"retry_pending"|"provider_unavailable"|"provider_attention"|"needs_reconciliation"|"context_blocked"|"context_recovering"|"context_uncertain";label:string;since:string;reason?:string;nextRetryAt?:string;contextRetryActivationId?:string;contextRetryKey?:string}>;
   additionalAgentWaits: number;
@@ -259,7 +263,29 @@ export interface BranchDecisionDto { id:string; kind:string; nodeId?:string; fai
 export type CreateBranchRequest =
   | {name:string;idempotencyKey:string;example?:never}
   | {example:'approval';idempotencyKey:string};
+export interface AssistantBranchDraftDto {
+  revision: number;
+  definition?: BranchDefinition;
+  bindings?: BranchBindings;
+}
+
+export interface BranchActivationReviewDto {
+  reviewHash: string;
+  versionId: string;
+  bindingRevisionId: string;
+  sourceKind: 'manual' | TriggerSourceKind;
+  sourceConfig?: TriggerSourceConfig;
+  automatic: boolean;
+  actions: string[];
+  grants: string[];
+  restrictions: string[];
+  results: string[];
+}
+
+export interface AssistantBranchTestTaskDto { id: string; outcome: string }
+
 export interface DeployBranchRequest {
+  expectedDraftRevision?: number;
   chatId: string; branchId?: string; expectedVersionId?: string;
   idempotencyKey: string; definition: BranchDefinition; bindings: BranchBindings;
 }
@@ -382,7 +408,13 @@ export interface OutputAgentAppDto {
   runtimeSettings: import('./dto/agents.js').AgentRuntimeSettingsSnapshot;
   pauseOnSpeakerRemoval?: boolean; automatic: boolean; triggerKind: 'manual' | TriggerSourceKind; schedule?: TriggerScheduleConfig; everyMs?: number;
 }
-export interface AssistantStatusDto { enabled: boolean; initialized: boolean; app?: OutputAgentAppDto; waitingForProvider?:boolean; setupError?:{message:string;at:string} }
+export function normalizeAssistantTimeZone(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value || value.length > 100 || !/^[A-Za-z][A-Za-z0-9_+/-]*$/u.test(value)) return;
+  try { return new Intl.DateTimeFormat("en", { timeZone: value }).resolvedOptions().timeZone; }
+  catch { return undefined; }
+}
+
+export interface AssistantStatusDto { timeZone?: string; enabled: boolean; initialized: boolean; app?: OutputAgentAppDto; waitingForProvider?:boolean; setupError?:{message:string;at:string} }
 
 /** Before-entry checkpoint; saved historical frontiers use the separate continuation contract. */
 export interface BranchInitialCheckpointDto {

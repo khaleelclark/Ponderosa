@@ -1,3 +1,5 @@
+import {useQueryClient} from '@tanstack/react-query';
+import {queryKeys} from '../../queryKeys';
 import {Typography} from '@mui/material';
 import {useEffect,useReducer,useRef,useState} from 'react';
 import {TERMINAL_REQUEST_STATES,type CoordinationRequestState,type CoordinationRequestUpdateDto,type VoiceReplySnapshot,type VoiceReplyStatus,type ReplyStreamCorrelation,type WorkspaceEvent} from '@ponderosa/core';
@@ -10,7 +12,7 @@ import {matchesTextReplyRoute,matchesRequestTextReplyRoute,type ReplySource} fro
 
 type Source={agentId:string;conversationId:string;sourceId:string;sent?:ReplySource;request?:{id:string;state:CoordinationRequestState}};
 type Canonical={replyStream?:ReplyStreamCorrelation;authorAgentId?:string;actorId?:string;executionId?:string;conversationId?:string;communicationIntent?:string;collaborationRecipients?:Array<{id:string}>};
-type Observed={owner:string;source:Source;reply?:VoiceReplySnapshot;exposure?:VoiceReplyStatus['memoryExposure'];blocked?:'authority'|'access';error?:unknown;success:boolean;authorityRun?:string;attempt?:ReturnType<typeof sourceAttempt>;refresh():Promise<void>;retry():Promise<void>;close():void};
+type Observed={owner:string;source:Source;reply?:VoiceReplySnapshot;exposure?:VoiceReplyStatus['memoryExposure'];blocked?:'authority'|'access';error?:unknown;success:boolean;settled?:boolean;authorityRun?:string;attempt?:ReturnType<typeof sourceAttempt>;refresh():Promise<void>;retry():Promise<void>;close():void};
 export const replyPresentationKey=(binding:ReplyStreamCorrelation,agentId:string)=>`reply:${JSON.stringify([binding.streamId,binding.sourceId,binding.runId,binding.fence,agentId,binding.steeringInjectionId])}`;
 const snapshotBinding=(reply:VoiceReplySnapshot):ReplyStreamCorrelation=>({streamId:reply.streamId,sourceId:reply.messageId,runId:reply.runId,fence:reply.fence,...(reply.steeringInjectionId?{steeringInjectionId:reply.steeringInjectionId}:{})});
 const sourceKey=(source:Source)=>JSON.stringify([source.conversationId,source.sourceId,source.agentId,Boolean(source.request)]);
@@ -37,7 +39,12 @@ function settledSource(source:Source,item:Canonical){
 
 /** One view-local projection of the existing authorized stream, never Communication.
  * Receipt changes update the read fence without replacing the stream owner. */
+const HINT_DELAY_MS = 300;
+const FIRST_STALL_MS = 1500;
+const MAX_STALL_MS = 8000;
+
 function useReplyStreams(projectId:string,owner:string,sources:Source[],canonical:Canonical[],active=true){
+ const queryClient=useQueryClient();
  const [,render]=useReducer((n:number)=>n+1,0);
  const entries=useRef(new Map<string,Observed>());
  const current=useRef({sources,canonical,projectId,owner,active});current.current={sources,canonical,projectId,owner,active};
@@ -56,13 +63,25 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
    entry.authorityRun=run??entry.authorityRun;entry.attempt=attempt;
    entry.source=source;entries.current.set(key,entry);owned.push(entry);
    if(!sourceAllowed(source,Boolean(entry.reply))){if(entry.reply){entry.reply=undefined;entry.blocked='authority';render();}continue;}
-   if(entry.blocked||current.current.canonical.some(item=>entry.reply?sameCanonical(item,entry.reply):settledSource(source,item)))continue;
-   let disposed=false,busy=false;
+   if(entry.blocked||entry.settled||current.current.canonical.some(item=>entry.reply?sameCanonical(item,entry.reply):settledSource(source,item)))continue;
+   let disposed=false,busy=false,pendingHint=false;
+   let scheduled: ReturnType<typeof setTimeout> | undefined;
+   let hintScheduled=false, stall=FIRST_STALL_MS, canonicalPending=false, liveRun=false;
+   // Active Runs can stall indefinitely, but unconfirmed or completed reads
+   // use a finite catch-up burst until an explicit wake or a fresh view.
+   let idleRetries=3;
+   const stop=()=>{entry.settled=true;entry.close();};
+   const refetchCanonical=async()=>{
+    const keys=entry.source.request
+     ? [queryKeys.agentWork.detail(projectId,source.conversationId,'request:'+source.sourceId)]
+     : [queryKeys.conversations.detailPrefix(source.conversationId),queryKeys.agents.detailPrefix(source.agentId)];
+    await Promise.all(keys.map(queryKey=>queryClient.invalidateQueries({queryKey,refetchType:'active'},{cancelRefetch:false})));
+   };
    const controller=new AbortController();
    const invalidate=(reason:'authority'|'access'='authority')=>{entry.reply=undefined;entry.blocked=reason;entry.close();render();};
    const rejectSnapshot=()=>{if(entry.reply)invalidate();else render();};
    const refresh=async()=>{
-    if(disposed||busy||entry.blocked||!browserPageIsVisible())return;
+    if(disposed||busy||entry.blocked||entry.settled||!browserPageIsVisible())return;
     const latest=current.current;
     if(latest.owner!==owner||!latest.active)return;
     const source=latest.sources.find(item=>sourceKey(item)===key);
@@ -70,6 +89,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     if(entry.reply&&latest.canonical.some(item=>sameCanonical(item,entry.reply!))){entry.close();return;}
     entry.source=source;busy=true;
     try{
+     if(canonicalPending){await refetchCanonical();return;}
      const status=await api.getTextReplyStatus(source.conversationId,source.sourceId,source.agentId,controller.signal);
      if(disposed||current.current.owner!==owner||!current.current.active)return;
      const liveSource=current.current.sources.find(item=>sourceKey(item)===key);
@@ -81,6 +101,9 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
      if(entry.reply && (status.runId && status.runId!==entry.reply.runId || context?.runId && context.runId!==entry.reply.runId ||
        next && ['projectId','conversationId','agentId','messageId','runId','fence','streamId','steeringInjectionId'].some(k=>next[k as keyof typeof next]!==undefined && next[k as keyof typeof next]!==entry.reply![k as keyof typeof next]) ||
        context && ['sessionResetSeq','projectGeneration','globalGeneration'].some(k=>context[k as keyof typeof context]!==undefined && context[k as keyof typeof context]!==entry.exposure?.[k as keyof typeof context]))){invalidate();return;}
+     liveRun=status.runStatus==='leased'||status.runStatus==='running';
+     const terminal=status.runStatus&&!liveRun;
+     if(terminal&&!next&&!entry.reply){stop();render();return;}
      // Pending/missing evidence cannot authorize new text or revoke an already
      // verified snapshot. Explicit invalidation above still fences immediately.
      if(!status.runId||!context||!['valid','disabled'].includes(context.state)){render();return;}
@@ -95,11 +118,29 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
        next.projectId!==projectId||next.conversationId!==source.conversationId||next.messageId!==source.sourceId||next.agentId!==source.agentId||next.runId!==status.runId||context.runId&&context.runId!==next.runId||run&&run!==next.runId||steering&&steering!==next.steeringInjectionId){rejectSnapshot();return;}
      if(entry.reply&&(replyPresentationKey(snapshotBinding(entry.reply),source.agentId)!==replyPresentationKey(snapshotBinding(next),source.agentId)||entry.reply.steeringInjectionId!==next.steeringInjectionId)){invalidate();return;}
      if(entry.reply&&next.sequence===entry.reply.sequence&&next.text!==entry.reply.text){invalidate();return;}
-     if((status.runStatus==='completed'||next.state==='completed')&&!(liveSource.request?next.canonicalRequestUpdateId:next.canonicalReplyEventId)){if(entry.reply)render();else invalidate();return;}
+     if((status.runStatus==='completed'||next.state==='completed')&&!(liveSource.request?next.canonicalRequestUpdateId:next.canonicalReplyEventId)){
+      if(entry.reply)render();else invalidate();
+      return;
+     }
+     if(!entry.reply||next.sequence>entry.reply.sequence)stall=FIRST_STALL_MS;
      if(!entry.reply||next.sequence>=entry.reply.sequence){entry.reply=next;entry.authorityRun=next.runId;}
      render();
+     if(next.state==='completed'){
+      canonicalPending=true;
+      liveRun=false;
+      idleRetries=3;
+      await refetchCanonical();
+     }
     }catch(error){if(!disposed&&current.current.owner===owner){entry.error=error;entry.success=false;if(error instanceof ApiRequestError&&[401,403,404].includes(error.status))invalidate('access');else render();}}
-    finally{busy=false;}
+    finally{
+     busy=false;
+     if(pendingHint){pendingHint=false;scheduleRead(HINT_DELAY_MS,true);}
+     else if(liveRun||idleRetries>0){
+      if(!liveRun)idleRetries--;
+      scheduleRead(stall,false);
+      stall=Math.min(stall*2,MAX_STALL_MS);
+     }
+    }
    };
    entry.refresh=refresh;
    entry.retry=async()=>{
@@ -107,15 +148,21 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     if(entry.blocked==='access'){entry.blocked=undefined;entry.error=undefined;render();}
     else if(!entry.blocked)await refresh();
    };
-   let scheduled: ReturnType<typeof setTimeout> | undefined;
-   const wake = () => {
-    if (disposed || scheduled) return;
-    scheduled = setTimeout(() => {
-     scheduled = undefined;
-     if (busy) wake();
-     else void refresh();
-    }, 300);
-   };
+   function scheduleRead(delay:number,hint:boolean){
+    if(disposed||entry.settled||!browserPageIsVisible())return;
+    if(busy){pendingHint||=hint;return;}
+    if(scheduled!==undefined){
+     if(!hint||hintScheduled)return;
+     clearTimeout(scheduled);
+    }
+    hintScheduled=hint;
+    scheduled=setTimeout(()=>{
+     scheduled=undefined;
+     if(busy){pendingHint||=hint;return;}
+     void refresh();
+    },Math.max(delay,entry.error instanceof ApiRequestError ? entry.error.retryAfterMs??0 : 0));
+   }
+   const wake=()=>{idleRetries=3;scheduleRead(HINT_DELAY_MS,true);};
    const onHint = (raw: Event) => {
     const hint = (raw as CustomEvent<Extract<WorkspaceEvent, { type: 'agent_event' }>>).detail;
     if (!hint) return wake();
@@ -129,7 +176,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
   }
   for(const [key,entry]of entries.current)if(entry.owner!==owner||!current.current.sources.some(source=>sourceKey(source)===key)){entry.close();entries.current.delete(key);}
   return()=>{for(const entry of owned)entry.close();};
- },[owner,projectId,active,visible,keys]);
+ },[owner,projectId,active,visible,keys,queryClient]);
  const projected=[...entries.current.values()].filter(entry=>entry.owner===owner&&active&&sources.some(source=>sourceKey(source)===sourceKey(entry.source)&&sourceAllowed(source,Boolean(entry.reply))&&!changedAttempt(entry.attempt,sourceAttempt(source),entry.reply)&&(!entry.reply||!expectedRun(source)||expectedRun(source)===entry.reply.runId)));
  return projected;
 }

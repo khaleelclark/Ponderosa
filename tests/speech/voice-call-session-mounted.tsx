@@ -4,10 +4,13 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {ThemeProvider} from '@mui/material/styles';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
-import {DEFAULT_SPEECH_PREFERENCES, type AgentEvent} from '@ponderosa/core';
+import {DEFAULT_SPEECH_PREFERENCES, type AgentEvent, type PocketVoiceStatus} from '@ponderosa/core';
 import {api} from '../../apps/web/src/api';
 import {queryKeys} from '../../apps/web/src/queryKeys';
 import {VoiceConversation} from '../../apps/web/src/components/speech/VoiceConversation';
+import { preparePocketFromGesture } from "../../apps/web/src/components/speech/pocketPlayer";
+import { ReadAloudControls } from "../../apps/web/src/components/speech/ReadAloudControls";
+import { BrowserVoiceSettings } from "../../apps/web/src/components/speech/BrowserVoiceSettings";
 import {claimPageCapture} from '../../apps/web/src/components/speech/captureCoordinator';
 import {createPonderosaTheme} from '../../apps/web/src/theme';
 
@@ -28,8 +31,20 @@ async function fixture(run:(f:{
  status:(patch:Record<string,unknown>)=>void;receipt:(index:number,patch:Record<string,unknown>)=>void;tracks:Array<{readyState:string}>;recovery:string[];
  recoveryDetails:Array<{messageId?:string;draft?:string}>;
  emit:(event:AgentEvent)=>boolean;observing:()=>boolean;
- button:(name:string)=>Promise<HTMLButtonElement>;client:QueryClient;host:HTMLDivElement;
-})=>Promise<void>,steeringOnly=false,options:{loseFirstResponse?:boolean;holdAcknowledgement?:boolean;android?:boolean}={}):Promise<void>{
+ button:(name:string)=>Promise<HTMLButtonElement>;client:QueryClient;host:HTMLDivElement;pcm:Array<Record<string,unknown>>;
+})=>Promise<void>,steeringOnly=false,options:{loseFirstResponse?:boolean;holdAcknowledgement?:boolean;android?:boolean;pocket?:boolean}={}):Promise<void>{
+ const nativeFetch = window.fetch;
+ const pcm:Array<Record<string,unknown>> = [];
+ window.fetch = async (input, init) => {
+   const pathname = new URL(String(input), window.location.href).pathname;
+   if (pathname.endsWith("/api/speech/pocket")) return Response.json({ available: Boolean(options.pocket) });
+   if (pathname.endsWith("/api/speech/pocket/warm")) return new Response(null, { status: 204 });
+   if (pathname.endsWith("/api/speech/pocket/play") && options.pocket) {
+     pcm.push(JSON.parse(String(init?.body)));
+     return new Response(pcmFixture());
+   }
+   return nativeFetch(input, init);
+ };
  const speechWindow=window as unknown as {SpeechRecognition?:typeof Recognition;SpeechSynthesisUtterance?:typeof Utterance};
  const nativeRecognition=speechWindow.SpeechRecognition,nativeUtterance=speechWindow.SpeechSynthesisUtterance;
  const tracks:Array<{readyState:string}>=[],recovery:string[]=[];
@@ -67,7 +82,7 @@ async function fixture(run:(f:{
  const detail=()=>({conversation:{id:agent.conversationId,projectId:agent.projectId},agents:[agent],messages:messages.map(message=>({...message,deliveryReceipts:(message.deliveryReceipts as unknown[]|undefined)?.map(receipt=>({...receipt}))}))});
  const currentStatus=()=>{const last=options.loseFirstResponse?0:calls.length-1,reply=messages.find(message=>message.id==='answer-'+last);return {messageId:'input-'+last,runId:'run-one',runStatus:'running',memoryExposure:{state:'disabled',runId:'run-one'},...(reply?{canonicalReplyEventId:reply.id}:{}),...statusPatch};};
  Object.assign(api,{
-  getConversation:async()=>detail(),getWorkspacePreferences:async()=>({speech:DEFAULT_SPEECH_PREFERENCES}),
+  getConversation:async()=>detail(),getWorkspacePreferences:async()=>({pocketVoiceAvailable:Boolean(options.pocket),speech:options.pocket ? {speed:1,voice:"pocket-bria"} : DEFAULT_SPEECH_PREFERENCES}),
   sendMultiAgentDirectMessage:async(conversationId:string,request:Record<string,unknown>)=>{
    calls.push({conversationId,request});await until(()=>accepted?true:undefined,'Synthetic accepted POST was not released',20000);
    const retry=options.loseFirstResponse&&calls.length===2;
@@ -98,10 +113,10 @@ async function fixture(run:(f:{
   root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><VoiceConversation {...agent} steeringOnly={steeringOnly} agents={[agent as never]} selectedAgentId={agent.id} lockAgent open startOnOpen onOpenRecovery={(id,messageId,draft)=>{recovery.push(id);recoveryDetails.push({messageId,draft:draft?.text});}} onClose={()=>root.render(null)}/></QueryClientProvider></ThemeProvider></StrictMode>);
   if(options.android)await until(()=>document.querySelector('[data-ponderosa-call] textarea')??undefined,'Android typed fallback did not open immediately');
   else await until(()=>recognitions.length===1?true:undefined,'Opening Call did not start one real dictation cycle');
-  await run({recognitions,utterances,calls,tracks,recovery,recoveryDetails,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
+  await run({recognitions,utterances,calls,pcm,tracks,recovery,recoveryDetails,status:patch=>{Object.assign(statusPatch,patch);for(const handlers of subscribers)handlers.onOpen?.();},receipt:(index,patch)=>{const message=messages.find(m=>m.id==='input-'+index);assert(message,'Receipt requires accepted message');Object.assign((message.deliveryReceipts as Array<Record<string,unknown>>)[0]!,patch);void client.invalidateQueries({queryKey:queryKeys.conversations.detailPrefix(agent.conversationId)});},accepted:()=>{accepted=true;},setAccepted:value=>{accepted=value;},publish,button,client,host,
    observing:()=>subscribers.size>0,emit:event=>{for(const handlers of subscribers)handlers.onEvent?.({agentId:agent.id,seq:1,ts:new Date().toISOString(),event});return subscribers.size>0;}});
  }catch(error){throw new Error(String(error)+' '+JSON.stringify({recognitions:recognitions.map(r=>({stopped:r.stopped,aborted:r.aborted})),calls:calls.length,utterances:utterances.map(u=>u.text),surface:document.querySelector('[data-ponderosa-call]')?.textContent}),{cause:error});}finally{
-  root.unmount();client.clear();host.remove();Object.assign(api,original);
+  root.unmount();client.clear();host.remove();Object.assign(api,original);window.fetch=nativeFetch;
   if(options.android){
    if(userAgentDescriptor)Object.defineProperty(navigator,'userAgent',userAgentDescriptor);
    else Reflect.deleteProperty(navigator,'userAgent');
@@ -497,4 +512,84 @@ export async function voiceCallAnswerPriorityRegression():Promise<void>{
   assert(f.utterances[2]!.text==='Details follow','Canonical reply repeated an already spoken prefix');
   (await f.button('End Call')).click();
  },false,{holdAcknowledgement:true});
+}
+
+function pcmFixture(): ArrayBuffer {
+  const size = 4800;
+  const bytes = new DataView(new ArrayBuffer(size + 12));
+  bytes.setUint32(0, size, true);
+  for (let i = 0; i < size / 2; i++) bytes.setInt16(4 + i * 2, Math.round(100 * Math.sin(i * .05)), true);
+  bytes.setUint32(size + 8, 0xffffffff, true);
+  return bytes.buffer;
+}
+export async function pocketCallMountedRegression(): Promise<void> {
+  await fixture(async f => {
+    preparePocketFromGesture();
+    f.accepted();
+    const mic = f.recognitions[0]!;
+    mic.result("Synthetic Pocket question"); mic.onspeechend?.(); mic.end();
+    await until(() => f.calls.length === 1 && f.observing() ? true : undefined, "Pocket turn never started");
+    f.publish(0, "First Pocket phrase. Second Pocket phrase.");
+    await until(() => f.pcm.length === 2 ? true : undefined, "Pocket did not request both phrases", 5000);
+    assert(f.pcm.every((item, index) => item.kind === "call" && item.conversationId === agent.conversationId &&
+      item.agentId === agent.id && item.runId === "run-one" && item.sequence === index), "Pocket changed the Call route or ordering");
+    await until(() => f.recognitions.length === 2 ? true : undefined, "Pocket audio did not return microphone ownership");
+    assert(f.utterances.length === 0 && f.calls.length === 1, "Pocket duplicated the speech or submitted a second turn");
+    (await f.button("End Call")).click();
+  }, false, { pocket: true });
+}
+export async function pocketReadAndPreviewMountedRegression(): Promise<void> {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const native = window.fetch;
+  const preferences = { pocketVoiceAvailable: true, speech: { speed: 1.1, voice: "pocket-bria" as const } };
+  const posted: Array<Record<string, unknown>> = [];
+  client.setQueryData(queryKeys.workspacePreferences.all, preferences);
+  const originalPreferences = api.getWorkspacePreferences;
+  Object.assign(api, { getWorkspacePreferences: async () => preferences });
+  window.fetch = async (input, init) => {
+    const pathname = new URL(String(input), window.location.href).pathname;
+    if (pathname.endsWith("/api/speech/pocket")) return Response.json({ available: true });
+    if (pathname.endsWith("/api/speech/pocket/play")) {
+      posted.push(JSON.parse(String(init?.body)));
+      return new Response(pcmFixture());
+    }
+    return native(input, init);
+  };
+  try {
+    root.render(<ThemeProvider theme={createPonderosaTheme("light")}><QueryClientProvider client={client}>
+      <ReadAloudControls source={{ conversationId: "chat", messageId: "message" }} text="Read this phrase."/>
+      <BrowserVoiceSettings preferences={preferences as never} onPreferences={() => {}}/>
+    </QueryClientProvider></ThemeProvider>);
+    const read = await until(() => host.querySelector<HTMLButtonElement>('[aria-label="Read message aloud"]') ?? undefined, "Read Aloud control did not mount");
+    const nativeClick = (window as unknown as { pocketVoiceClick?: (name:string) => Promise<void> }).pocketVoiceClick;
+    if (nativeClick) await nativeClick("Read message aloud"); else read.click();
+    await until(() => posted.length === 1 ? true : undefined, "Read Aloud did not open Pocket speech");
+    assert(posted[0]?.kind === "message" && posted[0]?.messageId === "message" && !("text" in posted[0]), "Read Aloud must submit only the message identity");
+    const preview = await until(() => [...host.querySelectorAll("button")].find(button => button.textContent === "Preview"), "Preview did not mount");
+    if (nativeClick) await nativeClick("Preview"); else preview.click();
+    await until(() => posted.length === 2 ? true : undefined, "Voice Preview did not open Pocket speech");
+    assert(posted[1]?.kind === "preview" && !("text" in posted[1]), "Preview must use the fixed server sentence");
+    const updates: unknown[] = [];
+    const renderStatus = (pocketVoiceStatus: PocketVoiceStatus) => root.render(
+      <ThemeProvider theme={createPonderosaTheme("light")}><QueryClientProvider client={client}>
+        <BrowserVoiceSettings preferences={{
+          ...preferences, pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready",
+        } as never} onPreferences={patch => updates.push(patch)}/>
+      </QueryClientProvider></ThemeProvider>);
+    renderStatus({ state: "unavailable", reason: "worker_failed" });
+    await until(() => host.textContent?.includes("The Engine could not start Bria.") ? true : undefined, "Worker failure was not shown");
+    assert(host.querySelector('[role="combobox"]')?.textContent?.includes("Bria"), "A worker failure replaced the saved voice choice");
+    renderStatus({ state: "checking" });
+    await until(() => host.textContent?.includes("Checking Bria…") ? true : undefined, "Voice probe was not shown");
+    renderStatus({ state: "ready" });
+    await until(() => host.textContent?.includes("Bria is ready.") ? true : undefined, "Available voice was not restored");
+    assert(updates.length === 0, "Engine capability changed the saved voice");
+
+  } finally {
+    root.unmount(); client.clear(); host.remove(); window.fetch = native;
+    Object.assign(api, { getWorkspacePreferences: originalPreferences });
+  }
 }

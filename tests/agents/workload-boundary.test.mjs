@@ -2,12 +2,20 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { AgentStore, CoordinationV3Store } from '@ponderosa/agents';
-import { containedCliInvocation } from '../../packages/engines/dist/contained-spawn.js';
+import { containedCliInvocation, spawnContainedCli } from '../../packages/engines/dist/contained-spawn.js';
 import { runtimeEnvironment } from '../../packages/engines/dist/runtime-environment.js';
 import { withFixture, fixtureTestOptions as options } from '../shared/fixture.mjs';
 
 const input = { bin: '/owned/provider', args: ['literal ${HOME}', 'two words'], cwd: '/', env: {}, stdin: 'pipe' };
 const host = { PONDEROSA_AGENT_SCOPE_MODE: 'systemd', PONDEROSA_AGENT_PARENT_UNIT: 'owned-parent.service' };
+
+test('missing systemd launcher fails before native start admission', {skip:process.platform !== 'linux'}, () => {
+  let admitted = false;
+  assert.throws(() => spawnContainedCli({...input, bin:process.execPath, env:{PATH:process.execPath},
+    beforeRuntimeSpawn(){admitted = true;},
+  },host), /requires systemd-run/);
+  assert.equal(admitted,false);
+});
 
 test('opt-in Linux scopes enforce validated host memory limits without changing provider arguments', () => {
   for (const [setting, mib] of [[undefined, 8192], ['1', 1], ['192', 192], ['1048576', 1048576]]) {

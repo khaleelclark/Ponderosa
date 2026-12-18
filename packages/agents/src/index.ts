@@ -4,6 +4,9 @@
 
 export { AgentEventPersistenceError } from "./store-event-projection.js";
 export { AgentStore, AgentDeletionConflictError } from "./store.js";
+export { directMessageSource, retainedDirectMessageHistory } from "./direct-message-history.js";
+export type { DirectMessageHistoryProof } from "./direct-message-history.js";
+export type { SettingsTransition } from "./coordination-v3-context-rollover-authority.js";
 export { communicationMentionBindings } from "./store-mention-bindings.js";
 export { readRetainedChatAttachment, retainedChatAttachmentContent, retainChatAttachment, presentRetainedChatAttachment } from "./chat-attachment-retention.js";
 export { CommunicationRevisionValidationError } from "./store-communication-journal-authority.js";
@@ -14,11 +17,11 @@ export type {
   AgentCreationOperationStatus,
 } from "./store.js";
 export { normalizeAgentTitle } from "./agent-identity.js";
-export { workspaceRecencyCte, WorkspaceStore, draftRevisionConflicts } from "./workspace-store.js";
+export { workspaceRecencyCte, WorkspaceStore } from "./workspace-store.js";
 export type { PushDeliveryRecord } from "./workspace-store.js";
 export { highlightedSearchSnippet, searchProjectedChatMessages } from "./chat-search.js";
 export type { ProjectedChatSearchCandidate, ProjectedChatSearchOptions } from "./chat-search.js";
-export { managedWorkspacePath } from "./managed-workspaces.js";
+export { managedWorkspacePath, managedProjectReceiptPath } from "./managed-workspaces.js";
 export {
   CompactionHistoryQueryError,
   MAX_HISTORY_EXCERPT_UTF8_BYTES,
@@ -111,6 +114,10 @@ export {
   type DataDirectoryBackupManifest,
   type WebDeploymentBackupManifest,
 } from "./data-directory-backup.js";
+export {
+  canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256,
+  canonicalRefreshRetirementPending, pendingCanonicalRefreshRetirements,
+} from "./coordination-v3-canonical-refresh.js";
 export { stableJson } from "./coordination-v3-canonical-json.js";
 export {
   artifactContentPath, artifactsDir, managedArtifactsDir, managedArtifactsLogPath, managedArtifactContentPath, managedArtifactStorageFilename, managedArtifactStorageFilenames, attachmentPath, attachmentsDir,
@@ -165,7 +172,7 @@ export { admitDataDirectory, shareStateAdmission, requireAdmittedDatabase, readC
 
 export { inspectCurrentState } from "./state-admission.js";
 
-export { BranchStore, branchDeletionErrorResourceId } from "./branch-store.js";
+export { BranchStore, branchDeletionErrorResourceId, CHAT_CREATION_MODEL_UNAVAILABLE } from "./branch-store.js";
 export { validateBranchTemplate } from "./branch-template.js";
 export { branchRequirements, exportBranchPackage, importBranchPackage } from "./branch-package.js";
 export * from "./branch-parameters.js";
@@ -177,6 +184,7 @@ export { BranchTriggerStore } from "./branch-trigger-store.js";
 export type * from "./branch-trigger-types.js";
 export { CapabilityPolicyStore, CapabilityPolicyRevisionConflictError } from "./capability-policy-store.js";
 
+export {failedSettingsHandoffUnsubmittedSql,runExitUnprovenSql,transitionUnsubmittedActivationSql} from "./coordination-v3-transition-unsubmitted.js";
 export {settingsTransitionActivationHoldSql,settingsTransitionRecoveryInProgressSql,unsettledSettingsTransitionPredecessor} from "./coordination-v3-settings-transition-hold.js";
 export {REQUEST_SOURCE_LINEAGE_CTE,requestSourceLineageBody} from "./coordination-v3-request-lineage.js";
 
@@ -251,3 +259,4 @@ export { safeWorkingCopyFailure, safeWorkingCopyFailureCode, safeStoredWorkingCo
 export { chatArchiveBlocksAgent, chatArchiveBlocksChat, chatArchiveActivationSql } from "./chat-archive.js";
 
 export { configureBranchAdmissionHold, branchAdmissionHeld, branchAdmissionHoldsAgent, branchAdmissionHoldActivationSql, branchAdmissionHoldsRun } from "./branch-admission-hold.js";
+export { AssistantTaskStore, type AssistantGmailArrivalSource } from "./assistant-task-store.js";

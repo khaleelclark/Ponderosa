@@ -1,3 +1,5 @@
+import type {BrowserNetworkQuery, BrowserNetworkResult} from "./browser-network.js";
+
 /** Browser observations belong to the already-authorized owned session. */
 export interface BrowserConsoleQuery {
   after?: number;
@@ -48,6 +50,7 @@ export interface BrowserRecordingArtifact {
 export class BrowserObservationClient {
   constructor(private readonly call: <T>(operation: string, input: object) => Promise<T>) {}
   console(query: BrowserConsoleQuery = {}) { return this.call<BrowserConsoleResult>('console', {query}); }
+  network({pageId, ...query}: BrowserNetworkQuery) { return this.call<BrowserNetworkResult>('network', {page_id: pageId, ...query}); }
   startRecording(pageId: string) { return this.call<BrowserRecordingStatus>('recording_start', {page_id: pageId}); }
   stopRecording(recordingId: string) { return this.call<BrowserRecordingArtifact>('recording_stop', {recording_id: recordingId}); }
 }

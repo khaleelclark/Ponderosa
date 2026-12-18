@@ -21,6 +21,7 @@ import type {
 import { publicProviderFailure, runtimeRestrictions } from "@ponderosa/core";
 import {
   CapabilityPolicyStore,
+  canonicalRefreshPolicySha256,
   CoordinationIdempotencyConflictError,
   ContextRecoveryConflictError,
   MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES,
@@ -659,17 +660,32 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
   if(isClosed())return;
   let candidates:{agent_id:string}[];
   const deferFailedRead=()=>new Promise<void>(resolve=>{const timer=setTimeout(resolve,5000);timer.unref?.();});
-  try { candidates=store.sqlite.prepare(`SELECT DISTINCT agent_id FROM provider_context_recovery_requests WHERE state='unsupported_fenced' LIMIT 1000`).all() as {agent_id:string}[]; }
+  try { candidates=store.sqlite.prepare(`SELECT agent_id FROM provider_context_recovery_requests WHERE state='unsupported_fenced'
+    UNION SELECT a.agent_id FROM agent_activations a
+    JOIN activation_sources held ON held.activation_id=a.id AND held.source_kind='settings_transition_reservation_wait'
+    WHERE a.kind='human_message' AND a.state IN ('pending','retry_pending') LIMIT 1000`).all() as {agent_id:string}[]; }
   catch(error){app.log.error({exception:restrictedInternalExceptionDiagnostic(error)},"Context maintenance read unavailable");await deferFailedRead();return;}
   let failedRead=false;
+  let startedNativeMaintenance=false;
   for(const {agent_id:agentId} of candidates) {
     if(isClosed())return;
     let recovery:ReturnType<typeof coordinationV3.contextRecovery.active>;
     try {
     const agent=store.getAgent(agentId);
     recovery=coordinationV3.contextRecovery.active(agentId);
-    if(!agent||!recovery||chatArchiveBlocksAgent(store.sqlite, agentId)||deletingAgentIds.has(agentId)||deletingProjectIds.has(agent.projectId)||
+    if(!agent||chatArchiveBlocksAgent(store.sqlite, agentId)||deletingAgentIds.has(agentId)||deletingProjectIds.has(agent.projectId)||
         activeContextRecoveries.has(agentId)||recoveryContext.unavailable(agentId,agent.projectId))continue;
+    const stopped=store.stoppedProviderSessionBoundary(agentId);
+    const canStartStoppedMaintenance=stopped?.cleanupConfirmed && !startedNativeMaintenance &&
+      engines.get(agent.activeEngine)?.adapter.contextRecoverySupport?.status==='managed_compaction' &&
+      coordinationV3.activeRunCount()<workspace.getPreferences().maxConcurrentAgentRuns &&
+      !recoveryContext.blocker?.(agentId) && !workspace.listDecisions({projectId:agent.projectId,agentId,status:'pending'}).length;
+    if(!recovery&&canStartStoppedMaintenance&&stopped){
+      const boundary={...stopped,sourceRunId:stopped.executionId,sourceFence:stopped.fencingToken};
+      if(coordinationV3.contextRecovery.hasPendingMaintenanceInput(boundary))
+        recovery=coordinationV3.contextRecovery.requestMaintenance(boundary).request;
+    }
+    if(!recovery||recovery.state!=='unsupported_fenced')continue;
     const progress=recovery.progress;
     if(progress?.nextMaintenanceAt&&Date.parse(progress.nextMaintenanceAt)>Date.now())continue;
     const pendingInput=coordinationV3.contextRecovery.hasPendingMaintenanceInput(recovery);
@@ -682,8 +698,14 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
     if(!pendingInput&&!progress?.automaticMaintenance&&!progress?.reconstructionRolloverId&&providerProcessAuthority.count({agentId})===0)continue;
     if(!pendingInput&&!progress?.nativeInvoked)continue;
     if(recoveryContext.blocker?.(agentId)||workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
-    if(!progress?.nativeInvoked && !progress?.reconstructionRolloverId && progress?.phase!=='context_accepted')continue;
-      if(progress?.nativeInvoked) {
+    const canCompact=pendingInput && canStartStoppedMaintenance && recovery.sourceRunId===stopped?.executionId &&
+      recovery.id===coordinationV3.contextRecovery.byKey(agentId,`maintenance:${recovery.sourceRunId}:${recovery.sourceFence}`)?.id &&
+      (!progress || ['reserved','drained'].includes(progress.phase)) && (progress?.maintenanceAttempts??0)<3;
+    if(!canCompact && !progress?.nativeInvoked && !progress?.reconstructionRolloverId && progress?.phase!=='context_accepted')continue;
+      if(canCompact) {
+        startedNativeMaintenance=true;
+        await recoveryContext.recover?.(recovery,'automatic');
+      } else if(progress?.nativeInvoked) {
         // Prefer exact recorded evidence; missing telemetry never authorizes another compact.
         if(!progress.reconstructionRolloverId&&providerProcessAuthority.count({agentId})>0)await recoveryContext.stopRecovery?.(agentId,recovery.id);
         coordinationV3.contextRecovery.reconcileRecordedCompletion(agentId,recovery.id);
@@ -1267,7 +1289,28 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
   },
 );
 
-app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, reply) => {
+app.post<{ Params: { id: string }; Body: {
+  mode?: string;
+  expectedSessionId?: string;
+  expectedSourceRunId?: string;
+  expectedSourceFence?: number;
+  failedRolloverId?: string;
+  continuationActivationId?: string;
+  expectedDeliverySha256?: string;
+  expectedPolicySha256?: string;
+} }>("/api/agents/:id/compact", async (request, reply) => {
+  const body = request.body;
+  const explicitRefresh = body?.mode === "canonical_refresh";
+  if (body?.mode !== undefined && (!explicitRefresh ||
+      Object.keys(body).some(key => !["mode", "expectedSessionId", "expectedSourceRunId", "expectedSourceFence",
+        "failedRolloverId", "continuationActivationId", "expectedDeliverySha256", "expectedPolicySha256"].includes(key)) ||
+      [body.expectedDeliverySha256, body.expectedPolicySha256]
+        .some(hash => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) ||
+      [body.expectedSessionId, body.expectedSourceRunId, body.failedRolloverId, body.continuationActivationId]
+        .some(value => typeof value !== "string" || !value.trim() || value.length > 200) ||
+      !Number.isSafeInteger(body.expectedSourceFence) || body.expectedSourceFence! < 1)) {
+    return reply.code(400).send({ error: "Canonical refresh requires the exact session, source Run and fence, failed rollover, queued delivery and review hashes" });
+  }
   const agent = store.getAgent(request.params.id);
   if (!agent) return reply.code(404).send({ error: "agent not found" });
   if (branchAdmissionHoldsAgent(store.sqlite, agent.id)) return reply.code(409).send({ error: "Branch admission is held by the host" });
@@ -1282,7 +1325,7 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
     return reply.code(409).send({ error: "cannot compact an agent with an active run", retryable: true });
   }
   try {
-    await retireCompletedContextRolloverSession({
+    if (!explicitRefresh) await retireCompletedContextRolloverSession({
       agentId: agent.id,
       projectId: agent.projectId,
     });
@@ -1296,16 +1339,20 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
   }
   const commandBoundary = store.providerCommandContextBoundary(agent.id);
   const unmeasuredContext = !store.acceptedProviderSessionContextUsage(agent.id) && !store.acceptedProviderSessionInputEstimate(agent.id);
-  if (unmeasuredContext && (!commandBoundary || commandBoundary.providerSessionId !== persisted.sessionId ||
+  const canonicalRefresh = unmeasuredContext || explicitRefresh;
+  if (canonicalRefresh && (!commandBoundary || commandBoundary.providerSessionId !== persisted.sessionId ||
       workspace.listDecisions({ projectId: agent.projectId, agentId: agent.id, status: "pending" }).length)) {
     return reply.code(409).send({ error: "Context Refresh is waiting for unfinished work, a Decision or an uncertain outcome. Resolve the existing recovery before refreshing.", retryable: false });
+  }
+  if (explicitRefresh && (unmeasuredContext || body.expectedSessionId !== persisted.sessionId ||
+      body.expectedSourceRunId !== commandBoundary!.executionId || body.expectedSourceFence !== commandBoundary!.fencingToken)) {
+    return reply.code(409).send({ error: "The exact measured context source changed or is unavailable", retryable: false });
   }
   const runtime = persistentRuntimeForTermination(request.params.id);
   let usage: ReturnType<typeof readProviderContextUsage>;
   try {
-    // An opaque native mutation invalidated the old getter as well as durable
-    // occupancy. Explicit idle recovery must not manufacture a new measure.
-    usage = unmeasuredContext ? undefined : readProviderContextUsage(runtime?.session);
+    // Canonical retirement never uses live provider telemetry.
+    usage = canonicalRefresh ? undefined : readProviderContextUsage(runtime?.session);
   } catch {
     return reply.code(409).send({
       error: "Provider returned invalid structured data.",
@@ -1324,7 +1371,7 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
       retryable: false,
     });
   }
-  const sourceRun = unmeasuredContext ? store.getLatestRun(agent.id, commandBoundary!.executionId) : latestRun;
+  const sourceRun = canonicalRefresh ? store.getLatestRun(agent.id, commandBoundary!.executionId) : latestRun;
   if (!sourceRun) return reply.code(409).send({ error: "The exact accepted source Run is unavailable; context was retained.", retryable: false });
   const sourceCommunication = sourceRun.communicationEventId
     ? store.getCommunicationEvent(agent.projectId, sourceRun.communicationEventId)
@@ -1334,6 +1381,35 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
     sourceCommunication?.conversationId,
     Boolean(sourceRun.communicationEventId),
   );
+  if (explicitRefresh) {
+    const memory = localMemoryFor(app);
+    const originRunId = store.providerSessionOriginRunId(agent.id, persisted.sessionId);
+    const policyHash = () => canonicalRefreshPolicySha256(store.sqlite, agent.id, agent.activeEngine);
+    if (policyHash() !== body.expectedPolicySha256) {
+      return reply.code(409).send({ error: "The reviewed reduced capability policy changed.", retryable: false });
+    }
+    const sourceScope = store.sqlite.prepare("SELECT scope_key FROM scheduler_runs WHERE id=? AND agent_id=? AND project_id=?")
+      .get(sourceRun.id, agent.id, agent.projectId) as { scope_key: string } | undefined;
+    if (!memory || !originRunId || rolloverConversationId !== agent.conversationId ||
+        sourceScope?.scope_key !== `conversation:${agent.conversationId}`) {
+      return reply.code(409).send({ error: "Exact Chat and earlier memory proof are required for canonical refresh", retryable: false });
+    }
+    const proof = await memory.prepareRetainedInputProof({
+      agentId: agent.id, chatId: agent.conversationId, sessionId: persisted.sessionId,
+      originRunId, sourceRunId: sourceRun.id, currentRunId: sourceRun.id,
+    });
+    const current = store.getAgent(agent.id);
+    if (proof.status !== "valid" || !proof.isCurrent() || policyHash() !== body.expectedPolicySha256 ||
+        !current || current.activeEngine !== agent.activeEngine ||
+        current.workingCopy.id !== agent.workingCopy.id || current.workingCopy.rootPath !== agent.workingCopy.rootPath ||
+        JSON.stringify(store.providerCommandContextBoundary(agent.id)) !== JSON.stringify(commandBoundary) ||
+        isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(agent.projectId) ||
+        nativeControlActive(agent.id) || chatArchiveBlocksAgent(store.sqlite, agent.id) ||
+        coordinationV3.contextRecovery.active(agent.id) ||
+        workspace.listDecisions({ projectId: agent.projectId, agentId: agent.id, status: "pending" }).length) {
+      return reply.code(409).send({ error: "Earlier memory, access or the exact source changed. The accepted context was retained.", retryable: false });
+    }
+  }
   let rolloverBoundary: ReturnType<typeof store.bindContextRolloverBoundary>;
   try {
     rolloverBoundary = store.bindContextRolloverBoundary({
@@ -1363,12 +1439,18 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
       ...(usage?.windowTokens !== undefined ? { contextWindow: usage.windowTokens } : {}),
       lowWaterMark: pressure.lowWaterMark,
       triggerKind: "human",
-      ...(unmeasuredContext ? { canonicalOnlyRefresh: { fencingToken: commandBoundary!.fencingToken } } : {}),
+      ...(canonicalRefresh ? { canonicalOnlyRefresh: {
+        fencingToken: commandBoundary!.fencingToken,
+        ...(explicitRefresh ? { afterFailedHandoff: {
+          rolloverId: body.failedRolloverId!, continuationActivationId: body.continuationActivationId!,
+          deliverySha256: body.expectedDeliverySha256!, policySha256: body.expectedPolicySha256!, engineId: agent.activeEngine,
+        } } : {}),
+      } } : {}),
       compactionCutoffOrdinal: rolloverBoundary.canonicalOrdinal,
       compactionCutoffEventId: rolloverBoundary.communicationEventId,
       recentTail: rolloverBoundary.recentTail,
-      sourceRunId: unmeasuredContext ? commandBoundary!.executionId : latestRun.id,
-      sourceActivationIds: unmeasuredContext ? coordinationV3.activationIdsAttachedToRun(commandBoundary!.executionId, agent.id) : [],
+      sourceRunId: sourceRun.id,
+      sourceActivationIds: canonicalRefresh ? coordinationV3.activationIdsAttachedToRun(sourceRun.id, agent.id) : [],
       // Scheduler authorization accepts only canonical conversation or Agent
       // scopes. The rollover ID and provider generation already provide durable
       // dedupe; inventing a command-specific scope makes the handoff Activation
@@ -1382,28 +1464,39 @@ app.post<{ Params: { id: string } }>("/api/agents/:id/compact", async (request, 
     });
   } catch (error) {
     return reply.code(409).send({
-      error: unmeasuredContext
+      error: canonicalRefresh
         ? "Context Refresh is waiting for unfinished work or an uncertain outcome. Resolve its existing Request, Decision or recovery before refreshing."
         : error instanceof Error && error.message === "context_refresh_already_underway"
         ? "An automatic context refresh is already underway. Wait for it to finish before requesting a manual refresh."
         : "Context refresh conflicts with an existing durable boundary.",
       code: error instanceof Error && error.message === "context_refresh_already_underway"
         ? "context_refresh_already_underway" : "context_refresh_conflict",
-      retryable: !unmeasuredContext,
+      retryable: !canonicalRefresh,
     });
   }
-  if (unmeasuredContext) {
+  if (canonicalRefresh) {
     try {
-      await retireCompletedContextRolloverSession({ agentId: agent.id, projectId: agent.projectId,
+      const retired = await retireCompletedContextRolloverSession({ agentId: agent.id, projectId: agent.projectId,
         rolloverId: requested.rollover.id, providerSessionGeneration: persisted.sessionId });
+      if (!retired) throw new Error("Canonical refresh retirement was not confirmed");
     } catch {
       return reply.code(409).send({ error: "Context Refresh is recorded, but the old runtime cleanup is still pending. New work remains blocked until cleanup succeeds.", retryable: false });
+    }
+  }
+  if (explicitRefresh) {
+    try {
+      coordinationV3.assertCanonicalRefreshDispatch({
+        agentId: agent.id, projectId: agent.projectId, scopeKey: `conversation:${rolloverConversationId}`,
+        activationIds: [body.continuationActivationId!],
+      });
+    } catch {
+      return reply.code(409).send({ error: "The reviewed continuation changed during retirement and remains held.", retryable: false });
     }
   }
   notifyScheduler();
   return {
     compacted: true,
-    mode: unmeasuredContext ? "canonical_refresh" as const : "durable_rollover" as const,
+    mode: canonicalRefresh ? "canonical_refresh" as const : "durable_rollover" as const,
     rolloverId: requested.rollover.id,
     replayed: !requested.created,
   };

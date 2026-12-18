@@ -1,4 +1,5 @@
 import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
+import { canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import { settingsTransitionActivationHoldSql } from "./coordination-v3-settings-transition-hold.js";
 import {branchInstallationHoldSql,branchInstallationTables} from './branch-installation-hold.js';
@@ -172,6 +173,7 @@ export class CoordinationV3SteeringAuthority {
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
+          AND ${canonicalRefreshLeaseSql('a')}
           ${installationFence}
           AND a.available_at <= ?
           AND a.dispatch_policy = 'steer_or_run'
@@ -415,6 +417,7 @@ export class CoordinationV3SteeringAuthority {
     retryDelayMs?: number;
     preserveSteering?: boolean;
     activeTurnRefusedSteering?: boolean;
+    providerTurnEnded?: boolean;
     waitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
     now?: string;
   }): void {
@@ -453,8 +456,7 @@ export class CoordinationV3SteeringAuthority {
           const unsupportedPeer = input.waitReason === "provider_unsupported" &&
             (activation.kind === "coordination_request" || activation.kind === "ordinary_message" ||
               (activation.kind === "urgent_message" && activation.prompt_class !== "human"));
-          const retryActiveTurn = input.activeTurnRefusedSteering === true &&
-            activation.kind === "human_message" && activation.prompt_class === "human";
+          const retryActiveTurn = input.activeTurnRefusedSteering === true;
           const exhausted = activation.steering_deferrals >= 5 && !retryActiveTurn;
           const keepSteering = !activation.scheduled && !unsupportedPeer && !exhausted && input.preserveSteering === true;
           const delay = keepSteering
@@ -479,7 +481,7 @@ export class CoordinationV3SteeringAuthority {
           }
           // This no-write refusal cannot settle the queued input when the old Run
           // ends. Its refused injection remains in the audit trail.
-          if (unsupportedPeer || exhausted) this.sqlite.prepare(`
+          if (input.providerTurnEnded || unsupportedPeer || exhausted) this.sqlite.prepare(`
             DELETE FROM scheduler_run_activations WHERE run_id = ? AND activation_id = ? AND consumed_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections prior,
                 json_each(prior.activation_ids_json) member

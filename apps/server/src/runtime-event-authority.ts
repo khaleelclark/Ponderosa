@@ -119,7 +119,7 @@ export function createRuntimeEventAuthority(context: RuntimeEventAuthorityContex
     const stored = store.appendEvent(agentId, canonicalEvent);
     const at = new Date().toISOString();
     run.lastEventPersistedAt = at;
-    if (["text", "tool_call", "tool_result", "file_change", "command", "usage", "native_plan", "native_diff", "native_review"].includes(canonicalEvent.type)) {
+    if (["text", "computer_use_control", "tool_call", "tool_result", "file_change", "command", "usage", "native_plan", "native_diff", "native_review"].includes(canonicalEvent.type)) {
       run.lastMeaningfulActivityAt = at;
     }
     const recovered = run.ownershipState === "stalled";
@@ -283,7 +283,7 @@ export function createRuntimeEventAuthority(context: RuntimeEventAuthorityContex
       try { alive = run.runtimeSession?.isAlive() === true; } catch { /* failed liveness checks do not renew */ }
       if (!alive) return;
       const now = executionLeaseNow();
-      if (backgroundTasksPending(run, now)) {
+      if (run.pendingRuntimeApprovals?.size || backgroundTasksPending(run, now)) {
         if (run.ownershipState === "stalled") {
           transitionRun(agentId, run, "running");
           resolveSilenceNotice(run);

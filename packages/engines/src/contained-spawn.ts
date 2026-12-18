@@ -19,6 +19,8 @@ interface ContainedSpawnInput {
   stdin: "ignore" | "pipe";
   /** POSIX authorization pipe; never shares the Windows Job startup gate. */
   controlPipe?: boolean;
+  /** Called after preflight and immediately before creating a process. */
+  beforeRuntimeSpawn?: () => void;
 }
 
 /**
@@ -146,16 +148,20 @@ export function spawnContainedCli(
   if (invocation.bin !== input.bin && !executableAvailable({ ...input, bin: invocation.bin })) {
     throw new Error("Agent memory isolation requires systemd-run on PATH");
   }
-  const contained = process.platform === "win32"
-    ? spawnWindowsContainedProcess(input)
-    : {
-    child: nodeSpawn(invocation.bin, invocation.args, {
-      cwd: input.cwd,
-      env: input.env,
-      stdio: input.controlPipe ? [input.stdin, "pipe", "pipe", "pipe"] : [input.stdin, "pipe", "pipe"],
-      detached: true,
-    }),
-  };
+  let contained: ContainedSpawn;
+  if (process.platform === "win32") {
+    contained = spawnWindowsContainedProcess(input, input.beforeRuntimeSpawn);
+  } else {
+    input.beforeRuntimeSpawn?.();
+    contained = {
+      child: nodeSpawn(invocation.bin, invocation.args, {
+        cwd: input.cwd,
+        env: input.env,
+        stdio: input.controlPipe ? [input.stdin, "pipe", "pipe", "pipe"] : [input.stdin, "pipe", "pipe"],
+        detached: true,
+      }),
+    };
+  }
   // Provider executables are optional host dependencies. Always keep a
   // baseline observer installed so a missing Claude or Codex binary can be
   // reported by the calling discovery/auth/runtime boundary without Node

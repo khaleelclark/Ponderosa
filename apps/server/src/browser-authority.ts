@@ -7,7 +7,8 @@ import {
   type BrowserScope,
   type BrowserOperatorRecordingAuthority,
 } from "./browser-session-manager.js";
-import { playwrightBrowserDriverFactory, type BrowserDriverFactory } from "./chrome-cdp-driver.js";
+import { chromeBrowserDriverFactory, type BrowserDriverFactory } from "./chrome-cdp-driver.js";
+import type { ProjectBrowserGrant } from "./routes/browsers.js";
 import type { ActiveRun } from "./app-contracts.js";
 import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import { BrowserProfileAuthority } from "./browser-profile-authority.js";
@@ -65,7 +66,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   finally { admission.close(); }
 
   const browserFactory = durableBrowserDriverFactory(
-    driverFactory ?? playwrightBrowserDriverFactory(dataDir),
+    driverFactory ?? chromeBrowserDriverFactory(dataDir),
     (handle, sessionId) => providerProcessAuthority.register(handle, {
       purpose: `browser session ${sessionId}`,
     }),
@@ -164,7 +165,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     browserProfiles,
     browserAdmissionAllowed,
   );
-  const projectBrowserGrants = new Map<string, { agentId: string; runId: string }>();
+  const projectBrowserGrants = new Map<string, ProjectBrowserGrant>();
   const service = !driverFactory && browserServiceSocket ? new BrowserServiceClient(browserServiceSocket) : undefined;
   // Project browsers remain broker-owned on every platform. macOS and Windows
   // use the ordinary CDP view, but must still survive an application restart.
@@ -192,13 +193,15 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
         size: artifact.size, sha256: artifact.sha256, visibility: "project", pinned: false});
     },
   };
+  const reservingSubmissions = new Set<string>();
   const projectBrowserSessions = new BrowserSessionManager(
     dataDir,
     sharedFactory,
     (scope, event) => {
+      const sharedSubmission = event.type === "browser_action" && event.consequence === "submission" && event.pageId !== undefined;
       const grant = scope.owner ? projectBrowserGrants.get(browserOwnerId(scope.owner)) : undefined;
       if (!grant || scope.actorAgentId !== grant.agentId || scope.actorRunId !== grant.runId) {
-        if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (sharedSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
@@ -206,10 +209,33 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       const run = activeRuns.get(grant.agentId);
       if (!run || run.runId !== grant.runId || store.getAgent(grant.agentId)?.conversationId !== run.conversationId ||
           (scope.owner?.kind === "chat" && run.conversationId !== scope.owner.conversationId)) {
-        if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
+        if (sharedSubmission || event.type === "browser_screenshot" || event.type === "generated_artifact") {
           throw new Error("Project browser artifact lost exact Run authority before publication");
         }
         return;
+      }
+      if (sharedSubmission) {
+        const persist = async () => {
+          const stored = await persistRuntimeEvent(grant.agentId, run, { ...event, executionId: grant.runId });
+          if (!stored) throw new BrowserSessionError("Submission lost its Run authority. Inspect the result without clicking again.", 409);
+        };
+        if (event.action !== "submission_dispatch") return persist();
+        const key = JSON.stringify([run.conversationId, event.attemptId]);
+        if (reservingSubmissions.has(key)) throw new BrowserSessionError("Submission attempt is already being dispatched.", 409, "submission_attempt_consumed");
+        reservingSubmissions.add(key);
+        return (async () => {
+          try {
+            const agents = store.listAgents(scope.projectId).filter(agent => agent.conversationId === run.conversationId);
+            if (agents.some(agent => store.readEvents(agent.id).some(({ event: prior }) =>
+              prior.type === "browser_action" && prior.consequence === "submission" &&
+              (prior.action === "submission_dispatch" || prior.action === "click") && prior.attemptId === event.attemptId))) {
+              throw new BrowserSessionError("Submission attempt was already used. Inspect the result without clicking again.", 409, "submission_attempt_consumed");
+            }
+            await persist();
+          } finally {
+            reservingSubmissions.delete(key);
+          }
+        })();
       }
       if (event.type === "browser_screenshot" || event.type === "generated_artifact") {
         return persistRuntimeEvent(
@@ -372,12 +398,17 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   const projectBrowserDto = (projectId: string, session: BrowserSessionDto): ProjectBrowserSessionDto => {
     const grant = projectBrowserGrants.get(projectId);
     const ready = session.status === "ready";
+    const controlled = ready && session.controlOwner === "agent";
     return {
       id: session.id,
       nextRunAgentId: session.nextRunAgentId,
+      browser: controlled ? grant?.browser : session.nextRunAgentId ? projectBrowserSessions.nextRunBrowser(session) : undefined,
       profileMode: session.profileMode,
       location: session.location,
       localPaused: session.localPaused,
+      localDisconnectReason: session.localDisconnectReason,
+      localFallbackEligible: session.localFallbackEligible,
+      localActionUncertain: session.localActionUncertain,
       manualControl: session.manualControl,
       privateSignIn: session.privateSignIn,
       projectId: session.projectId,
@@ -387,8 +418,8 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       // persisted session projection instead of asking every client to
       // reinterpret stale control metadata after a reload.
       controlOwner: ready ? session.controlOwner : "operator",
-      ...(ready && grant ? { controllerAgentId: grant.agentId, controllerRunId: grant.runId } : {}),
-      ...(ready && grant ? { controllerAgentTitle: store.getAgent(grant.agentId)?.title, controllerProjectId: store.getAgent(grant.agentId)?.projectId } : {}),
+      ...(controlled && grant ? { controllerAgentId: grant.agentId, controllerRunId: grant.runId } : {}),
+      ...(controlled && grant ? { controllerAgentTitle: store.getAgent(grant.agentId)?.title, controllerProjectId: store.getAgent(grant.agentId)?.projectId } : {}),
       controlEpoch: session.controlEpoch,
       capabilities: session.capabilities,
       ...(session.url ? { url: session.url } : {}),
@@ -405,6 +436,11 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   };
 
   return {
+    verifyBrowserBrokerLease: service ? () => service.verifyLease() : undefined,
+    async verifyRetainedBrowserCustody(): Promise<boolean> {
+      const generations = await service?.checkCustody();
+      return projectBrowserSessions.unresolvedRetainedCustody(browserSessions, generations) === 0;
+    },
     restoreSharedBrowsers: async () => {
       // Recovery is an awaited startup obligation. Starting it from each
       // manager constructor allowed it to recreate residue directories after

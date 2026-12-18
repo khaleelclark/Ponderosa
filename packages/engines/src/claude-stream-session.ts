@@ -318,6 +318,7 @@ export class ClaudeStreamSession implements RuntimeSession {
     }
     try {
       const pending=this.verifiedInput;
+      input.beforeSubmit?.();
       const writing=this.writeInputFrame(frame,Boolean(receipt));
       if(receipt && deadline)await Promise.race([Promise.all([writing,receipt]),deadline]);
       else await writing;

@@ -1,6 +1,7 @@
 import {attachmentsOutsideVisualizations} from "./messageMarkdown";
 import { OutgoingMessageRow } from "./OutgoingMessage";
 import {ConversationChromeContext} from "../ConversationChromeContext";
+import {AssistantActivity} from "../AssistantActivity";
 import {AssistantIcon} from "../AssistantIcon";
 import {ChatDecisionPanel} from "../decisions/ChatDecisionPanel";
 import { Alert, Box, Button, ButtonBase, Chip, Typography } from "@mui/material";
@@ -19,8 +20,7 @@ import { Fragment, memo, useMemo, useContext, useRef } from "react";
 import { CopyMessageButton } from "../CopyMessageButton";
 import { MessageDeliveryStatus } from "../MessageDeliveryStatus";
 import { MessageRequestAction } from "../MessageRequestAction";
-import { buildActivityStream } from "../activity/activityStream";
-import type { ActivityStreamEntry } from "../activity/activityStream";
+import { buildActivityStream, groupActivityByRun } from "../activity/activityStream";
 import { AgentWorkReceipt } from "./AgentWorkReceipt";
 import { hasVisibleReceiptActivity } from "./receiptActivityEntries";
 import { ChatMessageFrame } from "./ChatMessageFrame";
@@ -132,6 +132,8 @@ function ChatPaneComponent({
   runOutput = [],
   runs = [],
   activeExecutionId,
+  replyQueued,
+  replyPreparationRunId,
   pausedRunId,
   projectRoot,
   onOpenFile,
@@ -165,6 +167,8 @@ function ChatPaneComponent({
   runOutput?: RunOutputDto[];
   runs?: AgentRunDto[];
   activeExecutionId?: string;
+  replyQueued?: boolean;
+  replyPreparationRunId?: string;
   pausedRunId?: string;
   projectRoot?: string;
   onOpenFile?(file: ResponseFileActivityDto): void;
@@ -182,6 +186,29 @@ function ChatPaneComponent({
   );
   const chatMessages = agentChat.messages;
   const replyRows=useTextReplyProjection(chatMessages,projectId??'',JSON.stringify([projectId,fileOwnerAgentId,scrollStorageKey]),{active:active!==false&&Boolean(projectId),agentId:fileOwnerAgentId});
+  const foregroundStatus = (() => {
+    if (!assistantMessages || !active || pausedRunId) return;
+    if (replyPreparationRunId) {
+      if (pendingDecisions.some(decision => decision.runId === replyPreparationRunId || decision.coordinationRunId === replyPreparationRunId) ||
+          runs.some(run => run.id === replyPreparationRunId && run.status !== "running") ||
+          replyRows.some(row => row.message.role === "assistant" && row.message.executionId === replyPreparationRunId)) return;
+      let latest: AgentActivityDto | undefined;
+      for (const item of activity) {
+        if (item.executionId !== replyPreparationRunId || item.agentId !== fileOwnerAgentId ||
+            !["command", "tool_call", "tool_result", "browser_action"].includes(item.event.type)) continue;
+        if (!latest || item.seq > latest.seq) latest = item;
+      }
+      if (latest?.event.type === "command") return `${agentName} is running a command`;
+      if (latest?.event.type === "tool_call") {
+        return /^(?:read|search|web)(?:[ _-]|$)/iu.test(latest.event.name)
+          ? `${agentName} is checking a source` : `${agentName} is using a tool`;
+      }
+      if (latest?.event.type === "browser_action") return `${agentName} is using the browser`;
+      if (latest) return `${agentName} is working on your reply`;
+      return "Preparing reply";
+    }
+    if (replyQueued) return "Reply queued";
+  })();
   const visibleRunIds = useMemo(
     () => new Set(agentChat.runs.map(run => run.id)),
     [agentChat.runs],
@@ -218,21 +245,7 @@ function ChatPaneComponent({
       visibleRunOutput,
     ],
   );
-  const activityByRun = useMemo(() => {
-    const grouped = new Map<string, ActivityStreamEntry[]>();
-    let groupKey: string | undefined;
-    for (const entry of activityEntries) {
-      if (entry.kind === "run_header") {
-        groupKey = entry.executionId ?? "unscoped";
-        continue;
-      }
-      if (!groupKey) continue;
-      const entries = grouped.get(groupKey);
-      if (entries) entries.push(entry);
-      else grouped.set(groupKey, [entry]);
-    }
-    return grouped;
-  }, [activityEntries]);
+  const activityByRun = useMemo(() => groupActivityByRun(activityEntries), [activityEntries]);
   const unscopedActivity = activityByRun.get("unscoped") ?? [];
   const messageByCommunicationId = useMemo(
     () =>
@@ -355,10 +368,16 @@ function ChatPaneComponent({
     latestTimelineItem?.id ?? "none",
     latestActivity?.id ?? "none",
     latestRunOutputSeq,
+    foregroundStatus ? "reply-indicator" : "",
   ].join(":");
 
   return (
     <ChatSurface
+      overlay={assistantMessages && conversationChrome?.activityOpen && conversationChrome.closeActivity && fileOwnerAgentId ?
+        <AssistantActivity agentId={fileOwnerAgentId} agentName={agentName} projectId={projectId} conversationId={conversationId}
+          runs={agentChat.runs} activityByRun={activityByRun} chatMessages={chatMessages} pendingDecisions={pendingDecisions.length}
+          pausedRunId={pausedRunId} focusRunId={conversationChrome.activityRunId} projectRoot={projectRoot} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent}
+          onClose={conversationChrome.closeActivity} /> : undefined}
       bottomPanel={projectId && conversationId && fileOwnerAgentId ? <ChatDecisionPanel projectId={projectId} conversationId={conversationId} agentId={fileOwnerAgentId} decisions={pendingDecisions}
         active={active} focusDecisionId={focusId?.startsWith('decision:') ? focusId.slice(9) : undefined} agentTitle={id => agentNameForId?.(id) ?? agentName} /> : undefined}
       showOutgoingMessage
@@ -397,7 +416,7 @@ function ChatPaneComponent({
         id:item.id,createdAt:item.createdAt,
         ...(item.kind === "message" ? {communicationEventId:item.message.communicationEventId,creationIdempotencyKey:item.message.creationIdempotencyKey,projectId:projectId??previewScope?.projectId} : {}),
         render:createdAt => {
-        if (item.kind === "decision") return <Box key={item.id} id={item.id} tabIndex={-1}
+        if (item.kind === "decision") return <Box key={item.id} id={item.id} data-chat-scroll-row tabIndex={-1}
           sx={{ minWidth: 0, mb: 1.5, outlineOffset: 2 }}><DecisionCard decision={item.decision} /></Box>;
         if (item.kind === "decision-response") return <DecisionResponseMessage key={item.id}
           event={item.event} operatorProfile={operatorProfile} onOpenAgent={onOpenAgent} />;
@@ -472,6 +491,7 @@ function ChatPaneComponent({
               assistantMessages={assistantMessages}
               message={{
               id: `message-${message.id}`,
+              scrollAnchorKey: item.id,
               author: fromUser
                 ? { kind: "operator", profile: operatorProfile }
                 : receivedFromAgent
@@ -514,11 +534,12 @@ function ChatPaneComponent({
               body: (
                 <ChatMessageBody
                   artifactSource={message}
+                  document={message.document}
                   text={visibleText}
                   collaborationRecipients={message.communicationIntent === "collaboration" ? message.collaborationRecipients ?? [] : undefined}
                   agentMentions={message.agentMentions}
                   citations={message.citations}
-                  collapseLongMessage={receivedInput}
+                  collapseLongMessage={receivedInput || message.role === "assistant"}
                   compactMarkdown
                   agentIdForHandle={agentIdForHandle}
                   agentMentionForHandle={handle =>
@@ -545,10 +566,10 @@ function ChatPaneComponent({
                 </>
               ),
               attachments: attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
-              belowBody: <>{assistantMessages?workReceipt:null}{message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{item.feedback?.length?<ReplyReadFeedback entry={item.feedback} agentTitle={id=>agentNameForId?.(id)??agentName}/>:null}</>,
+              belowBody: <>{assistantMessages&&focusId?workReceipt:null}{!assistantMessages && message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{item.feedback?.length?<ReplyReadFeedback entry={item.feedback} agentTitle={id=>agentNameForId?.(id)??agentName}/>:null}</>,
               attachmentDensity: "compact",
               status:
-                (message.role === "user" || message.communicationIntent === "collaboration") && message.deliveryReceipts?.length ? (
+                (message.role === "user" || message.communicationIntent === "collaboration") && (assistantMessages || message.deliveryReceipts?.length) ? (
                   <MessageDeliveryStatus
                     projectId={projectId ?? previewScope?.projectId}
                     receipts={message.deliveryReceipts}
@@ -557,6 +578,7 @@ function ChatPaneComponent({
                       agentNameForId?.(agentId) ?? agentName
                     }
                     onOpenAgent={onOpenAgent}
+                    assistantTranscript={assistantMessages}
                     compactSuccess={message.communicationIntent === "user_dm"}
                     compactSuccessTooltip={false}
                   />
@@ -573,7 +595,11 @@ function ChatPaneComponent({
                     agentTitle={agentId => agentId ? agentNameForId?.(agentId) ?? "Deleted Agent" : "You"}
                   />
                   {message.role === "assistant" || message.authorAgentId ? (
-                    <ReadAloudControls text={readAloudText} />
+                    <ReadAloudControls text={readAloudText} source={message.conversationId ?? conversationId ? {
+                      conversationId: (message.conversationId ?? conversationId)!,
+                      messageId: message.communicationEventId ?? message.id,
+                      agentId: fileOwnerAgentId,
+                    } : undefined} />
                   ) : null}
                 </>
               ),
@@ -582,6 +608,14 @@ function ChatPaneComponent({
           </Fragment>
         );
       }}))}/>
+      {foregroundStatus && <Box component="div" role="status" aria-label={foregroundStatus} aria-atomic="true"
+        data-chat-scroll-row data-assistant-reply-activity id="assistant-reply-indicator" sx={{alignSelf:"flex-start",minWidth:0,maxWidth:"calc(100% - 32px)",mx:2,my:1}}>
+        <ButtonBase aria-haspopup="dialog" onClick={() => conversationChrome?.openActivity?.(replyPreparationRunId)}
+          sx={{display:"block",maxWidth:"100%",height:32,px:1.25,borderRadius:2,bgcolor:"action.hover",color:"text.secondary",
+            textOverflow:"ellipsis",whiteSpace:"nowrap",overflow:"hidden",typography:"caption"}}>
+          {foregroundStatus}
+        </ButtonBase>
+      </Box>}
     </ChatSurface>
   );
 }

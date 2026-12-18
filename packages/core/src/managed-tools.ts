@@ -20,6 +20,7 @@ const REQUEST_LIFETIME_SCHEMA = {
 /** Installation workspace actions retain their source Run and recheck human policy. */
 export const PONDEROSA_WORKSPACE_TOOLS: RuntimeDynamicToolSpec[] = [
  {name:'ponderosa_workspace_projects',description:"List readable Chats/Projects and Agents, with stable IDs and pagination (up to 50 each); no private history. For Chats pass afterId while hasMore. For a Chat with hasMoreAgents pass chatId and afterAgentId; omit afterAgentId to restart. Never combine chatId with afterId.",inputSchema:{type:'object',additionalProperties:false,properties:{afterId:{type:'string'},chatId:{type:'string'},afterAgentId:{type:'string'}}}},
+ {name:'ponderosa_workspace_chat_status',description:"Read current Agent health and pending Decisions in an authorized Chat. Pass an exact chatId or title. Ambiguous titles return candidate Chats. This is an on-demand read.",inputSchema:{type:'object',additionalProperties:false,oneOf:[{required:['chatId']},{required:['title']}],properties:{chatId:{type:'string'},title:{type:'string'}}}},
  {name:'ponderosa_workspace_create_chat',description:"Create an empty managed Chat using the user's workspace/provider settings; access stays unchanged. Use the same idempotencyKey after uncertainty. Returns Chat/Project and source receipt.",inputSchema:{type:'object',additionalProperties:false,required:['label','engine','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},label:{type:'string'},engine:{type:'string'},idempotencyKey:{type:'string'}}}},
  {name:'ponderosa_workspace_start_work',description:"Start ordinary next-Run work in a registered Chat, including another Project, under human source and destination settings; never interrupts. Supply chatId, text, idempotencyKey, and either agentId or title/engine. Returns task/activation and source provenance; reuse the key after uncertainty.",inputSchema:{type:'object',additionalProperties:false,required:['chatId','text','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},chatId:{type:'string'},agentId:{type:'string'},title:{type:'string'},engine:{type:'string'},text:{type:'string'},idempotencyKey:{type:'string'}}}},
  {name:'ponderosa_assistant_check',description:"Current Assistant speaker: check granted Projects for explicit completed work and issues. Publish at most one bounded, deduplicated digest per interval under quiet/unread and notification settings; no changes means no message. Do not repeat it via ponderosa_message. Returns evidence IDs and publication status.",inputSchema:{type:'object',additionalProperties:false,properties:{steeringInjectionId:{type:'string'}}}},
@@ -261,6 +262,7 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
             { required: ["document"] },
             { required: ["citations"] },
             { required: ["taskDelivery"] },
+            { required: ["terminalResults"] },
           ],
         },
       },
@@ -275,6 +277,12 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         description: "Omit for immediate communication.",
       },
       text: { type: "string", minLength: 1, description: `Complete message text. Content above 10,000 Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
+      terminalResults: {
+        type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
+        description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. Write a concise milestone with the project name, change and verification. The server adds exact result links and records coverage atomically. Keep raw worker output in its trace. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
+        items: { type: "object", additionalProperties: false, required: ["requestId", "version"],
+          properties: { requestId: {type: "string", minLength: 1, maxLength: 200}, version: {type: "integer", minimum: 1} } },
+      },
       taskDelivery: { type: "string", enum: ["final", "blocked"], description: "Operator-task outcome: final requires the whole human objective complete and all tracked results integrated. blocked requires an actionable blocking Decision; the task waits for its answer. Batch completion or remaining implementation is progress: continue. Grants no permissions and cancels no delegated work." },
       artifactIds: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
@@ -405,10 +413,10 @@ export const PONDEROSA_MANAGE_TOOL: RuntimeDynamicToolSpec = {
 export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   {
     name: "ponderosa_browser_open",
-    description: "Open a temporary browser by default unless this Run has an operator-granted chat browser. Temporary local edits vanish at Run end/failure; for multi-Run editing ask for the persistent operator browser and save/publish before ending work. browser:saved selects the signed-in saved browser only with prior Agent authorization; it persists until revoked and is not replaced. Close the active temporary/chat browser before switching. Open saved without a URL, inspect tabs, then navigate/open a tab deliberately. Only http(s) URLs; returns a bounded semantic snapshot.",
+    description: "Open a temporary browser by default unless this Run has an operator-granted chat browser. Temporary local edits vanish at Run end/failure; for multi-Run editing ask for the persistent operator browser and save/publish before ending work. browser:saved selects the signed-in saved browser only with prior Agent authorization; it persists until revoked and is not replaced. Chrome requires an exact operator grant. Pine selects a previously authorized saved hosted browser. chrome_with_pine_fallback permits a handoff from explicitly offline Chrome to authorized Pine and requires inspection before further action. Close the active temporary/chat browser before switching. Open saved without a URL, inspect tabs, then navigate/open a tab deliberately. Only http(s) URLs; returns a bounded semantic snapshot.",
     inputSchema: {
       type: "object", additionalProperties: false,
-      properties: { url: { type: "string", minLength: 1, maxLength: 2048 }, browser: { type: "string", enum: ["temporary", "saved"] } },
+      properties: { url: { type: "string", minLength: 1, maxLength: 2048 }, browser: { type: "string", enum: ["temporary", "saved", "chrome", "pine", "chrome_with_pine_fallback"] } },
     },
   },
   {
@@ -421,7 +429,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_inspect",
-    description: "Inspect the owned browser's current URL, title, and a bounded semantic snapshot of visible controls and text. Optionally request one additional region by a stable selector when the visible snapshot is insufficient.",
+    description: "Inspect the owned browser's current URL, title, and a bounded semantic snapshot of visible controls and text. Optionally request one additional region by a stable selector when the visible snapshot is insufficient. For an ordinary preparation failure, inspect again and use current controls. Prefer the original tab, then select an admitted tab or reopen the authorized destination if needed. Recheck the page before reconstructing missing, unsubmitted fields from the authorized draft. If the grant is gone, request reconnection. Pause for site restrictions or operator control, and reconcile any uncertain irreversible action before another attempt.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: { selector: { type: "string", minLength: 1, maxLength: 500 } },
@@ -461,7 +469,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_act",
-    description: "Act on an inspected selector (including frames), key, pointer coordinate or scroll. Coordinates require current inspected page_id; omitted scroll axis is zero. Inspect after switching tabs. Fails while the operator controls input. Fill verifies the immediate value, not later site validation; fill text is excluded from activity summaries. Before an action that may submit, purchase, send or change an account, declare consequence and stable attempt_id so retries are distinguishable in the audit.",
+    description: "Act on an inspected selector (including frames), key, pointer coordinate or scroll. Coordinates require current inspected page_id; omitted scroll axis is zero. Inspect after switching tabs. Fails while the operator controls input. Fill verifies the immediate value, not later site validation; fill text is excluded from activity summaries. Before an action that may submit, purchase, send or change an account, declare consequence and stable attempt_id for attribution in the audit. For local submission use one click with the inspected page_id and selector. Inspect the result separately. Never repeat a potentially dispatched submission.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["action"],
       properties: {
@@ -487,6 +495,15 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
     }}}},
   },
   {
+    name: "ponderosa_browser_network",
+    description: "Observe bounded HTTP metadata for an inspected page under current Agent control. Call before the action with page_id, then read incrementally with the returned cursor. Report coverage gaps. HTTP evidence alone cannot prove a business outcome or authorize a retry.",
+    inputSchema: {type:"object", additionalProperties:false, required:["page_id"], properties:{
+      page_id:{type:"string",minLength:1,maxLength:200},
+      cursor:{type:"string",minLength:1,maxLength:60},
+      limit:{type:"integer",minimum:1,maximum:100},
+    }},
+  },
+  {
     name: "ponderosa_browser_recording_start",
     description: "Explicitly record an inspected owned page using CDP JPEG frames. Stops collecting after 60 seconds, 120 frames or 8 MiB encoded frames. No audio. Call recording_stop to publish the JSON frame recording. Visible page pixels may contain sensitive user data.",
     inputSchema: {type: "object", additionalProperties: false, required: ["page_id"], properties: {page_id: {type: "string", minLength: 1, maxLength: 200}}},
@@ -503,7 +520,7 @@ export const PONDEROSA_BROWSER_TOOLS: RuntimeDynamicToolSpec[] = [
   },
   {
     name: "ponderosa_browser_take_control",
-    description: "Return browser input control to the agent. Control ownership is explicit so agent and operator input cannot race.",
+    description: "Return input control of the Run’s private browser to the Agent. Shared browsers require an operator handoff.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
   },
   {
@@ -525,6 +542,59 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
         type: "string",
         minLength: 1,
         maxLength: 4096,
+      },
+    },
+  },
+};
+
+export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
+  name: "ponderosa_computer_use",
+  description: [
+    "Use Desktop for authorized Mac app tasks and @Computer. @Computer requests the capability and grants no permissions.",
+    "For a plain website request prefer the Browser tools when authorized. Use Desktop for native Chrome (com.google.Chrome) or Safari (com.apple.Safari).",
+    "List windows with list_windows, app=desktop and the app bundleId. Choose using the titles and opaque IDs. Ask the operator only when the intended window cannot be determined.",
+    "Open Desktop with the bundleId and selected windowId. With no windows, open the app itself. A native URL open cannot be combined with a windowId; navigate within the selected window using authorized foreground input.",
+    "Use foreground=true when the task authorizes taking foreground control. Use foreground=false for side-by-side work. Never switch a background Run to foreground without viewer approval.",
+    "If a background action needs foreground, call wait_for_operator with waitFor=foreground. The existing viewer offers the handoff. A quiet keyboard is not a handoff.",
+    "Switch windows in the same app with select_window and windowId. To change apps, close the previous session before opening the next target.",
+    "After opening or switching, inspect the window. For an authorized foreground session, input kind=focus can raise the selected window. After genuine local intervention, use wait_for_operator with waitFor=window or control when needed and inspect the result.",
+    "Use the current view revision for each input. Mac supports ordinary foreground input and limited verified background Accessibility controls. Inspect the exact intended field or target before typing or submitting.",
+    "Set observe=true on open, select_window and input for a fresh frame. On observationError or input_uncertain, inspect the result before considering another action. Never replay an uncertain native URL open or input blindly.",
+    "Verify the intended effect in the view. A dispatch receipt and a changed image are evidence of dispatch and change, not proof of the intended outcome.",
+    "For Mac typing, textStatus=sent requires checking the intended field in a fresh view before another input. textStatus=verified means the native driver confirmed the resulting text.",
+    "Open Editor on Linux for plain text or Browser with an approved saved browser and URL. The desktop closes at Run end.",
+    "In Codex Code Mode, send screenshots through image(), never text() or notify(). Split joined metadata and image strings at the first newline and forward the data:image/png;base64, suffix only to image().",
+  ].join(" "),
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["operation"],
+    properties: {
+      operation: { type: "string", enum: ["open", "list_windows", "select_window", "inspect", "wait_for_operator", "input", "close"] },
+      app: { type: "string", enum: ["editor", "browser", "desktop"], description: "Required for open and list_windows." },
+      url: { type: "string", maxLength: 2048, description: "Required when opening Browser." },
+      bundleId: { type: "string", maxLength: 160, description: "Target for Mac Desktop open (for example com.apple.calculator or com.apple.TextEdit)." },
+      windowId: { type: "string", maxLength: 128, description: "Opaque window ID from list_windows for open or select_window." },
+      foreground: { type: "boolean", description: "Bring the named Mac app forward as part of Desktop open." },
+      waitFor: { type: "string", enum: ["window", "control", "foreground"], description: "Observe local window or editable focus, or wait for explicit foreground approval in the viewer." },
+      observe: { type: "boolean", description: "Return a fresh frame after opening or applying input." },
+      revision: { type: "integer", minimum: 1, description: "Current observation revision, required for input." },
+      input: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind"],
+        properties: {
+          kind: { type: "string", enum: ["click", "move", "scroll", "drag", "key", "type", "menu", "focus"] },
+          x: { type: "integer", minimum: 0 },
+          y: { type: "integer", minimum: 0 },
+          toX: { type: "integer", minimum: 0 },
+          toY: { type: "integer", minimum: 0 },
+          deltaX: { type: "integer", minimum: -1000, maximum: 1000 },
+          deltaY: { type: "integer", minimum: -1000, maximum: 1000 },
+          path: { type: "array", minItems: 2, maxItems: 4, items: { type: "string", maxLength: 100 }, description: "Exact Mac menu titles in order." },
+          key: { type: "string", maxLength: 64, description: "A supported key or shortcut in the selected app." },
+          text: { type: "string", maxLength: 1024 },
+        },
       },
     },
   },

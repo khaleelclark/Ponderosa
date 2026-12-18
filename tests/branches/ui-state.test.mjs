@@ -1110,7 +1110,7 @@ async function discardActionFixture(){
  };
  vm.createContext(scope);
  const load=name=>{let statement=declarations.get(name);assert.ok(statement,`Actual owner ${name} exists`);if(statement.startsWith('async function'))statement=statement.replace(`async function ${name}`,`globalThis.${name}=async function`);else statement=statement.replace(`const ${name}=`,`globalThis.${name}=`);vm.runInContext(ts.transpileModule(statement,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope)};
- for(const name of ['readWorkflowDraft','setDraft','resetWorkflowBaseline','finishWorkflowLeave','ownsDiscard','discard','requestDiscard','needsFirstStep','reviewChanges','publishChanges','saveDisabled','saveBeforeLeaving','discardBeforeLeaving'])load(name);
+ for(const name of ['readWorkflowDraft','deploymentPayload','setDraft','resetWorkflowBaseline','finishWorkflowLeave','ownsDiscard','discard','requestDiscard','needsFirstStep','reviewChanges','publishChanges','saveDisabled','saveBeforeLeaving','discardBeforeLeaving'])load(name);
  return {scope,requests,resets,cache,notices,baseline,load,source,file,ts,vm};
 }
 
@@ -1624,16 +1624,16 @@ async function workflowRunFixture(t,submit=async()=>({id:'accepted-run',branchId
  const f=await discardActionFixture(),s=f.scope,{createRequire}=await import('node:module'),require=createRequire(new URL('../../apps/web/package.json',import.meta.url));
  const React=require('react'),{renderToStaticMarkup}=require('react-dom/server'),{QueryClient,MutationObserver}=require('@tanstack/react-query'),{readFileSync}=await import('node:fs');
  const {INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength}=await import('../../packages/core/dist/index.js'),navigations=[],buttons=[],fields=[],dialogs=[];
- Object.assign(s,{React,INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength,selectedBranch:{error:null},lifecycle:{data:{deleting:false}},runOpen:false,runVersion:undefined,setRunVersion:value=>{s.runVersion=value},availability:{isPending:false},rerunVersion:undefined,setRerunVersion:value=>{s.rerunVersion=value},input:'  First line\r\nSecond line 😀  ',occurrenceKey:'original-run-intent',navigate:next=>{navigations.push(next);return true},isCurrentWorkflowResponse:(a,b)=>a.branchId===b.branchId&&a.selection===b.selection});
+ Object.assign(s,{React,INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength,selectedBranch:{error:null},lifecycle:{data:{deleting:false}},testBinding:undefined,setTestBinding:value=>{s.testBinding=value},testTaskId:"",setTestTaskId:value=>{s.testTaskId=value},testTasks:{data:[]},runOpen:false,runVersion:undefined,setRunVersion:value=>{s.runVersion=value},availability:{isPending:false},rerunVersion:undefined,setRerunVersion:value=>{s.rerunVersion=value},input:'  First line\r\nSecond line 😀  ',occurrenceKey:'original-run-intent',navigate:next=>{navigations.push(next);return true},isCurrentWorkflowResponse:(a,b)=>a.branchId===b.branchId&&a.selection===b.selection});
  let intent=0;s.createClientId=()=>`new-run-intent-${++intent}`;const readWorkflow=s.requestJson;s.currentDraft.current=s.draft;s.requestJson=async(path,init)=>{if(!init?.body)return readWorkflow(path,init);f.requests.push({path,body:JSON.parse(init.body)});return submit()};
  const client=new QueryClient({defaultOptions:{mutations:{retry:false,gcTime:Infinity}}});let observer;
  s.useMutation=options=>{observer=new MutationObserver(client,options);return observer.getCurrentResult()};f.load('run');const unsubscribe=observer.subscribe(()=>{});t.after(()=>{unsubscribe();client.clear()});
- const primitive=({children})=>React.createElement('div',null,children),mui=Object.fromEntries(['Alert','Box','DialogActions','DialogContent','DialogTitle','Stack','Typography'].map(name=>[name,primitive]));
+ const primitive=({children})=>React.createElement('div',null,children),mui=Object.fromEntries(['Alert','Box','DialogActions','DialogContent','DialogTitle','MenuItem','Stack','Typography'].map(name=>[name,primitive]));
  mui.Alert=props=>React.createElement('div',null,props.children,props.action);mui.Dialog=props=>{dialogs.push(props);return props.open?React.createElement('section',null,props.children):null};mui.Button=props=>{buttons.push(props);return React.createElement('button',{disabled:props.disabled},props.children)};mui.TextField=props=>{fields.push(props);return null};
  const exports={};f.vm.runInNewContext(f.ts.transpile(readFileSync(new URL('../../apps/web/src/components/ConfirmationDialogs.tsx',import.meta.url),'utf8'),{module:f.ts.ModuleKind.CommonJS,target:f.ts.ScriptTarget.ES2022,jsx:f.ts.JsxEmit.React}),{exports,React,require:name=>name==='@mui/material'?mui:name.endsWith('/WorkflowInspectorPage')?{WorkflowInspectorPage:props=>{dialogs.push({...props,onClose:props.onBack});return React.createElement('section',null,props.children,props.actions)}}:require(name)});
  Object.assign(s,mui,{ConfirmDialog:exports.ConfirmDialog});let dialog;
  function find(node){if(f.ts.isJsxElement(node)&&node.openingElement.tagName.getText(f.file)==='ConfirmDialog'&&node.openingElement.attributes.properties.some(a=>a.name?.getText(f.file)==='onConfirm'&&a.initializer?.expression?.getText(f.file)==='submitRun'))dialog=node.getText(f.file);f.ts.forEachChild(node,find)}find(f.file);assert.ok(dialog,'Run uses the existing shared confirmation shell');
- const render=()=>{s.route=s.routeOwner.current;s.run={...observer.getCurrentResult(),mutateAsync:observer.mutate.bind(observer)};for(const name of ['once','runAccepted','runUnconfirmed','runInputError','runUnavailable','needsFirstStep','openRun','openRerun','submitRun'])f.load(name);buttons.length=0;fields.length=0;dialogs.length=0;return renderToStaticMarkup(f.vm.runInContext(f.ts.transpile('('+dialog+')',{target:f.ts.ScriptTarget.ES2022,jsx:f.ts.JsxEmit.React}),s))};
+ const render=()=>{s.route=s.routeOwner.current;s.run={...observer.getCurrentResult(),mutateAsync:observer.mutate.bind(observer)};for(const name of ['once','runAccepted','runUnconfirmed','runInputError','inactiveDraft','runUnavailable','needsFirstStep','openRun','openRerun','submitRun'])f.load(name);buttons.length=0;fields.length=0;dialogs.length=0;return renderToStaticMarkup(f.vm.runInContext(f.ts.transpile('('+dialog+')',{target:f.ts.ScriptTarget.ES2022,jsx:f.ts.JsxEmit.React}),s))};
  return {...f,navigations,render,dialogs,button:label=>buttons.find(button=>button.children===label),field:()=>fields.find(field=>field.label==='Run Input'),observer};
 }
 
@@ -1645,6 +1645,24 @@ test('header Run uses the published workflow without changing its schedule, fenc
  assert.deepEqual(JSON.parse(JSON.stringify(f.requests[0])),{path:'/api/branches/owner/executions',body:{occurrenceKey:key,input:'  First line\r\nSecond line 😀  ',expectedVersionId:s.current.versionId}});assert.equal(JSON.stringify(s.draft.definition.trigger),trigger,'Run never changes the saved trigger or publishes the draft');
  finish({id:'accepted-run',branchId:'owner',state:'queued'});await pending;f.render();assert.deepEqual(JSON.parse(JSON.stringify(f.navigations)),[{branchId:'owner',tab:'executions',executionId:'accepted-run'}]);assert.equal(s.runOpen,false);assert.equal(f.notices.length,0,'The selected run confirms acceptance without a transient notice');assert.equal(s.occurrenceKey,key,'Feedback settlement does not rotate or reset mutation identity');
  s.openRun();f.render();assert.notEqual(s.occurrenceKey,key);assert.equal(f.button('Run Published Workflow').disabled,false,'Another run intent is available while the accepted run remains queued');
+});
+
+test('Run input stays raw for Test once, which requires a published inactive draft and an active Assistant task',async t=>{
+ const f=await workflowRunFixture(t),s=f.scope;
+ s.current={...s.current,enabled:false,assistantDraftRevision:1};
+ s.testTasks={data:[{id:'task-1',outcome:'Verify this draft'}]};
+ f.render();s.openRun();f.render();
+ assert.equal(f.button('Test once').disabled,true,'Unpublished changes block testing');
+ s.dirty=false;f.render();
+ assert.equal(f.button('Test once').disabled,true,'An active task must be selected');
+ s.setTestTaskId('task-1');f.render();
+ assert.equal(f.button('Test once').disabled,false);
+ const versionId=s.current.versionId,bindingRevisionId=s.current.bindingRevisionId;
+ await f.button('Test once').onClick();
+ assert.deepEqual(f.requests,[{path:'/api/branches/owner/test-once',body:{
+  occurrenceKey:s.occurrenceKey,input:s.input,versionId,bindingRevisionId,taskId:'task-1',
+ }}]);
+ assert.equal(s.current.enabled,false);
 });
 
 test('Run confirmation keeps the reviewed version when a newer workflow is published',async t=>{

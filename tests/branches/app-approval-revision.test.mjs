@@ -9,7 +9,7 @@ import test from "node:test";
 import { AgentStore, BranchStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 import { createServer } from "../../apps/server/dist/app.js";
 
-test("app approval uses one revision-conditional commit across app and Decision surfaces", { timeout: 20_000 }, async t => {
+for (const fixture of [false, true]) test(`app approval uses one revision-conditional commit (${fixture ? "isolated" : "ordinary"} authority)`, { timeout: 20_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "branches-app-decision-"));
   const dataDir = join(root, "engine");
   let store = new AgentStore(dataDir);
@@ -92,6 +92,16 @@ test("app approval uses one revision-conditional commit across app and Decision 
     PONDEROSA_JOB_RADAR_APPROVAL_ORIGIN: `http://127.0.0.1:${peer.address().port}`,
     PONDEROSA_JOB_RADAR_APPROVAL_TOKEN: "loopback-fixture",
   };
+  if (fixture) {
+    Object.assign(env, {
+      PONDEROSA_GUARDED_FIXTURE_SCOPE: [owner.projectId, owner.chatId, owner.agentId].join(":"),
+      PONDEROSA_GUARDED_FIXTURE_APPROVAL_BRANCH_ID: branch.id,
+      PONDEROSA_GUARDED_FIXTURE_APPROVAL_ORIGIN: env.PONDEROSA_JOB_RADAR_APPROVAL_ORIGIN,
+      PONDEROSA_GUARDED_FIXTURE_APPROVAL_TOKEN: env.PONDEROSA_JOB_RADAR_APPROVAL_TOKEN,
+      PONDEROSA_JOB_RADAR_BRANCH_ID: "other-live-branch",
+      PONDEROSA_JOB_RADAR_APPROVAL_TOKEN: "wrong-for-fixture",
+    });
+  }
   const previous = Object.keys(env).map(key => [key, process.env[key]]);
   Object.assign(process.env, env);
   let app;
@@ -125,6 +135,12 @@ test("app approval uses one revision-conditional commit across app and Decision 
   const wakes = row => store.sqlite.prepare("SELECT COUNT(*) n FROM activation_sources WHERE source_id=?")
     .get(`decision:${row.id}:response`).n;
 
+  if (fixture) {
+    process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = [owner.projectId, owner.chatId, "foreign-agent"].join(":");
+    assert.equal((await view(old)).appApproval, undefined);
+    assert.equal(approvalCalls, 0);
+    process.env.PONDEROSA_GUARDED_FIXTURE_SCOPE = env.PONDEROSA_GUARDED_FIXTURE_SCOPE;
+  }
   const oldReview = await view(old);
   assert.equal(oldReview.appApproval.state, "current");
   assert.equal(oldReview.appApproval.artifacts[0].name, "Fixture revision 1");

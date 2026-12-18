@@ -5,6 +5,11 @@ import type {AgentMessageCapability} from "./app-contracts.js";
 
 /** Recheck mutable restrictions at the server boundary as well as at session creation. */
 export function runtimeCapabilityAllows(store:AgentStore,capability:Pick<AgentMessageCapability,'agentId'|'runId'>,toolName:string):boolean {
+  if (toolName.startsWith('ponderosa_browser_') &&
+      !['ponderosa_browser_inspect','ponderosa_browser_screenshot','ponderosa_browser_console','ponderosa_browser_network'].includes(toolName) &&
+      store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+        JOIN activation_sources source ON source.activation_id=attached.activation_id
+          AND source.source_kind='incompatible_handoff_recovery' WHERE attached.run_id=?`).get(capability.runId)) return false;
   const policy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(capability.agentId,capability.runId);
   return !BUILT_IN_CAPABILITIES.some(descriptor=>descriptor.runtimeToolNames?.includes(toolName)&&policy.restrictedCapabilityIds.includes(descriptor.id));
 }

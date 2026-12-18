@@ -4,7 +4,7 @@ import '../shared/web-typescript-loader.mjs';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { parseRichMessageBlock, RICH_MESSAGE_FORMAT_INSTRUCTIONS } from '@ponderosa/core';
-const { ChatMessageBody, collapsedLongMessagePreview } = await import('../../apps/web/src/components/chat/ChatMessages.tsx');
+const { ChatMessageBody } = await import('../../apps/web/src/components/chat/ChatMessages.tsx');
 const { MutationNotificationProvider } = await import('../../apps/web/src/components/MutationNotifications.tsx');
 const render = (text, props = {}) => renderToStaticMarkup(React.createElement(MutationNotificationProvider, null, React.createElement(ChatMessageBody, { text, collapseLongMessage: false, ...props })));
 const metric = { version: 1, type: 'metrics', items: [{ label: 'Physical RAM', value: '16', unit: 'GB' }] };
@@ -148,7 +148,7 @@ test('collapsed previews never promote a cut or hidden rich fence', () => {
   assert.equal(richCount(render(hidden, { collapseLongMessage: true })), 0);
   assert.equal(richCount(render(hidden)), 1);
   const cut = 'x'.repeat(3150) + '\n\n' + fence({ ...metric, title: 'x'.repeat(100) }) + '\n' + 'tail'.repeat(1000);
-  assert.equal(richCount(render(collapsedLongMessagePreview(cut))), 0);
+  assert.equal(richCount(render(cut, { collapseLongMessage: true })), 0);
   assert.equal(richCount(render(cut)), 1);
 });
 
@@ -168,9 +168,9 @@ test('visualizations accept only a closed typed immutable identity, never embedd
 test('long interactive messages keep complete stable controls instead of a truncated prose preview',()=>{
  const panel=fence({version:1,type:'visualization',title:'Long Panel',artifactId:'import_123'});
  for(const text of [panel+'\n\n'+'prose\n'.repeat(100),'prose\n'.repeat(100)+panel]){
-  const html=render(text,{collapseLongMessage:true});assert.equal(richCount(html),1);assert.doesNotMatch(html,/chat-message-content-collapsed|Show Full Message/);
+  const html=render(text,{collapseLongMessage:true});assert.equal(richCount(html),1);assert.doesNotMatch(html,/See more/);
  }
- assert.match(render('prose\n'.repeat(100),{collapseLongMessage:true}),/Show Full Message/,'Ordinary long prose still collapses');
+ assert.match(render('prose\n\n'.repeat(100),{collapseLongMessage:true}),/See more/,'Ordinary long prose still collapses');
  assert.equal(richCount(render('prose\n'.repeat(100)+fence({version:1,type:'visualization',title:'Bad',artifactId:'../escape'}),{collapseLongMessage:true})),0,'Invalid or hidden fences retain ordinary text behavior');
 });
 
@@ -185,4 +185,18 @@ test('inline visualization attachments are suppressed only by exact canonical ma
  assert.deepEqual(attachmentsOutsideVisualizations({...source,attachments:[{...html,unavailable:true}]}),[{...html,unavailable:true}]);
  assert.deepEqual(attachmentsOutsideVisualizations({...source,attachments:[{...html,artifactKind:'document'}]}),[{...html,artifactKind:'document'}]);
  assert.deepEqual(attachmentsOutsideVisualizations({...source,text:Array(8).fill(fence(metric)).join('\n\n')+'\n\n'+fence(block)}),source.attachments,'A ninth unrendered block cannot hide any attachment');
+});
+
+test('long Markdown excerpts preserve full blocks and definitions from later in the reply', () => {
+  const code = '~~~js\n' + 'const x = true;\n'.repeat(120) + '~~~';
+  const src = '## Summary\n\n**First** [source][ref].\n\n- Whole list item\n- Second list item\n\n'
+    + code + '\n\nHidden ending.\n\n[ref]: https://example.com/source';
+  const excerpt = render(src, { collapseLongMessage: true });
+  assert.match(excerpt, /<h2>Summary<\/h2>/);
+  assert.match(excerpt, /<strong>First<\/strong>/);
+  assert.match(excerpt, /href="https:\/\/example\.com\/source"/);
+  assert.match(excerpt, /<li>Second list item<\/li>/);
+  assert.match(excerpt, /aria-expanded="false" aria-controls=/);
+  assert.doesNotMatch(excerpt, /const x|Hidden ending/);
+  assert.match(render(src), /Hidden ending/);
 });

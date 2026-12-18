@@ -10,12 +10,12 @@ import type {OutputAgentApps} from '../output-agent-apps.js';
 import {BRANCH_INSTALLATION_HOLD_UNTIL,BRANCH_INSTALLATION_RETRY_READY_SQL,describeBranchDeletionFailure,BranchImportFolderError,type BranchInstallationService} from '../branch-installation-service.js';
 import type {ChatCreator} from './projects.js';
 import { normalizeTriggerSourceConfig, type BranchTriggerSourceService } from '../branch-trigger-service.js';
-import { triggerSourceConfig } from '../branch-trigger-config.js';
-import { realpathSync, statSync } from 'node:fs';
+import { activateAssistantBranch, reviewedAssistantBranch, testAssistantBranch } from '../assistant-branch-draft.js';
+import { assertBranchEditable, validateLocalBranchDeployment } from '../branch-deployment-validation.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {validatedObject,exactObjectFields} from '../object-validation.js';
-import { branchDeletionErrorResourceId, readBranchRunCounts, workspaceRecencyCte, exportBranchPackage, importBranchPackage, stableJson, validateBranchDefinition, validateBranchBindings, validateBranchConfiguration, resolveBranchParameterReferences, interpolateBranchText, type CoordinationV3Store, type AgentStore, type BranchStore, type WorkspaceStore } from '@ponderosa/agents';
+import { branchDeletionErrorResourceId, readBranchRunCounts, workspaceRecencyCte, exportBranchPackage, importBranchPackage, stableJson, validateBranchConfiguration, type CoordinationV3Store, type AgentStore, type BranchStore, type WorkspaceStore } from '@ponderosa/agents';
 import { BranchValidationError, FULL_PACKAGE_EXPORT_WARNING, AGENT_PACKAGE_MAX_BYTES,AGENT_PACKAGE_METADATA_MAX_BYTES,type BranchGateResolution, type BranchHomeDto, type BranchIntervention, type CreateBranchRequest, type DeployBranchRequest, type WorkspacePreferencesDto } from '@ponderosa/core';
 import {activeChatResourceOwner} from '../branch-resource-owner.js';
 import {previewBranchExecutionActions,previewBranchExecutionDetail} from '../branch-detail-preview.js';
@@ -29,7 +29,7 @@ import {jobRadarOperatorOrigin} from '../job-radar-service.js';
 import {resolveBranchDiagnostic} from '../branch-diagnostic.js';
 import {workspaceNotificationPage} from './notifications.js';
 
-export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
+export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:string; coordination:CoordinationV3Store;resources:BranchResourceService;outputApps:OutputAgentApps; assistantTasks?:import('@ponderosa/agents').AssistantTaskStore; branches: BranchStore; installations:BranchInstallationService; store: AgentStore; workspace:WorkspaceStore; sources: BranchTriggerSourceService;createChat:ChatCreator; engineAvailable?(id:string):boolean; providerStatus?(id:string):Promise<ProviderIntakeStatus|undefined>; deploymentAdmission?: Parameters<typeof branchOperationalSummary>[6]; preferences?():WorkspacePreferencesDto; refreshAppApproval?(decision:DecisionDto):Promise<DecisionDto>; notify(): void }): void {
   const { branches, store, sources, notify } = context;
   // These routes inherit the existing operator-only request hook. Agent capability
   // tokens cannot turn Branch read access into private historical Request access.
@@ -143,62 +143,14 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       const input=request.body;return branches.custodyLifecycle.retireCheckpoints(input.source,{commandKey:input.commandKey,expectedRevision:input.expectedRevision,checkpoints:input.checkpoints});
     }catch(error){return reply.code(409).send({error:(error as Error).message});}
   });
-  const assertEditable=(id:string)=>{
-    if(store.sqlite.prepare("SELECT 1 FROM branch_installation_plans WHERE branch_id=? AND state IN ('applying','canceling')").get(id))throw new Error('An installation update is applying; wait for it to finish');
-  };
+  const assertEditable = (id: string) => assertBranchEditable(store, id);
+  const validateLocal = (input: DeployBranchRequest, configuration?: import('@ponderosa/core').BranchConfiguration, allowPackagedOnce = false) =>
+    validateLocalBranchDeployment(context, input, configuration, allowPackagedOnce);
   const publicSettings=(id:string)=>{
     const {secretBindings,...configuration}=branches.configuration(id);
     const row=store.sqlite.prepare('SELECT configuration_revision revision FROM branches WHERE id=?').get(id) as {revision:number};
     return {...row,configuration,secretStatus:Object.fromEntries(Object.keys(secretBindings??{}).map(key=>[key,'configured']))};
   };
-  function validateLocal(input:DeployBranchRequest,configuration?:import('@ponderosa/core').BranchConfiguration,allowPackagedOnce=false){
-    input={...input,definition:validateBranchDefinition(input.definition)};
-    input.bindings=validateBranchBindings(input.bindings,input.definition);
-    if(input.chatId)throw new Error('Branch ownership is independent of a working Chat');
-    if(!input.branchId || !branches.getBranch(input.branchId))throw new Error('Create a Branch before publishing its definition');
-    const previousConfiguration=branches.configuration(input.branchId);
-    configuration??=validateBranchConfiguration({parameters:Object.fromEntries(Object.entries(previousConfiguration.parameters).filter(([key])=>input.definition.parameters?.[key]?.type!=='secret'&&input.definition.parameters?.[key])),limits:previousConfiguration.limits,checkpointMode:previousConfiguration.checkpointMode,secretBindings:Object.fromEntries(Object.entries(previousConfiguration.secretBindings??{}).filter(([key])=>input.definition.parameters?.[key]?.type==='secret'))},input.definition);
-    for(const step of input.definition.steps)if(step.kind==='script') {
-      const directory=input.bindings.directories[step.cwdRef];
-      const prefix=`Branch "${input.definition.name}" · Script "${step.label??step.id}": `;
-      if(!directory?.trim())throw new BranchValidationError(prefix+'Working directory is required. Choose an existing directory or use "." for the Engine’s current directory.', {nodeId:step.id,section:'advanced',field:'cwdRef'});
-      try {if(!statSync(realpathSync(interpolateBranchText(directory,input.definition,configuration))).isDirectory())throw new Error();}
-      catch {throw new BranchValidationError(prefix+'Working directory does not resolve to an accessible directory on this Engine. Check the path and permissions.', {nodeId:step.id,section:'advanced',field:'cwdRef'});}
-    }
-    for(const agentId of Object.values(input.bindings.agents)){
-      const agent=store.getAgent(agentId),chat=agent?.conversationId?store.getConversation(agent.conversationId):undefined;
-      if(!chat || chat.branchId!==input.branchId || chat.executionId){
-        const step=input.definition.steps.find(step=>step.kind==='agent'&&'ref'in step.target&&input.bindings.agents[step.target.ref]===agentId);
-        const recovery=input.definition.steps.find(step=>step.failure?.action==='recover'&&input.bindings.agents[step.failure.agentRef]===agentId);
-        throw new BranchValidationError('Persistent Agents must belong to a persistent Chat in this Branch', {nodeId:step?.id??recovery?.id,section:step?'task':recovery?'failure':'settings',field:step?'target':'failure.agentRef'});
-      }
-    }
-    for(const step of input.definition.steps)if(step.kind==='branch_call' && !branches.getBranch(input.bindings.branches?.[step.branchRef]??''))throw new BranchValidationError(`Branch "${input.definition.name}" · Step "${step.label??step.id}": Called Branch is missing or unavailable. Choose an existing Branch.`, {nodeId:step.id,section:'task',field:'branchRef'});
-    for(const template of Object.values(input.definition.templates??{}))for(const member of template.agents){const engine=input.bindings.engines?.[member.engine];if(!engine||(context.engineAvailable&&!context.engineAvailable(engine))){const step=input.definition.steps.find(step=>step.kind==='agent'&&'templateRef'in step.target&&input.definition.templates?.[step.target.templateRef]===template);throw new BranchValidationError('Template engine is unavailable',{nodeId:step?.id,section:'agent_setup',field:'engine',templateMemberRef:member.ref});}}
-    if(input.definition.trigger.kind==='manual')return undefined;
-    const local=input.bindings.triggers?.[input.definition.trigger.configRef];if(!local)throw new Error('Local trigger configuration is required');
-        const parsed = triggerSourceConfig(input.definition.trigger.kind, resolveBranchParameterReferences(local.sourceConfig,input.definition,configuration));
-        const current = input.branchId ? branches.trigger(input.branchId) : undefined;
-        const previous = input.branchId ? branches.localConfiguration(input.branchId)?.triggers?.[input.definition.trigger.configRef] : undefined;
-        if(input.definition.trigger.kind==='schedule'&&'scheduleKind'in parsed&&parsed.scheduleKind==='once'){
-          const saved=current?.sourceConfig;
-          if(current?.sourceKind!=='schedule'||!saved||!('scheduleKind'in saved)||saved.scheduleKind!=='once'||Date.parse(saved.at)!==Date.parse(parsed.at)){
-            if(allowPackagedOnce){
-              const normalized=normalizeTriggerSourceConfig('schedule',parsed);
-              return {sourceConfig:normalized.config,nextFireAt:normalized.nextFireAt,resetSchedule:true};
-            }
-            throw new BranchValidationError('Choose Start manually or a recurring schedule before publishing.',{section:'settings',field:'trigger'});
-          }
-          return {sourceConfig:saved,nextFireAt:current.nextFireAt,resetSchedule:false,enabledOverride:local.enabled&&current.enabled};
-        }
-        const same = current?.sourceKind === input.definition.trigger.kind && previous && stableJson(previous.sourceConfig) === stableJson(local.sourceConfig) && stableJson(current.sourceConfig)===stableJson(parsed);
-        const cadence=(value:import('@ponderosa/core').TriggerSourceConfig)=>{const {whenRunning,...timing}=value as import('@ponderosa/core').TriggerSourceConfig & {whenRunning?:string};return timing};
-        const sameCadence=current?.sourceKind==='schedule'&&input.definition.trigger.kind==='schedule'&&previous&&
-          stableJson(cadence(previous.sourceConfig))===stableJson(cadence(local.sourceConfig))&&stableJson(cadence(current.sourceConfig))===stableJson(cadence(parsed));
-        const keepSchedule = (same||sameCadence) && previous && (previous.enabled === local.enabled || !local.enabled);
-        const normalized = keepSchedule ? { config: same?current!.sourceConfig:parsed, nextFireAt: current!.nextFireAt } : normalizeTriggerSourceConfig(input.definition.trigger.kind, parsed);
-    return {sourceConfig:normalized.config,nextFireAt:normalized.nextFireAt,resetSchedule:!keepSchedule,...(keepSchedule?{enabledOverride:local.enabled?current!.enabled:false}:{})};
-  }
   context.installations.setPublisher((input,configuration)=>{
     const trigger=validateLocal(input,configuration,true);
     return branches.deploy(input,new Date().toISOString(),trigger,configuration);
@@ -210,6 +162,14 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     catch(error){app.log.error({err:error},'Assistant setup failed; see Assistant settings');}
   });
   app.get('/api/branches/assistant',async()=>context.outputApps.status());
+  app.put('/api/branches/assistant/time-zone',async(request,reply)=>{
+    try {
+      const body=validatedObject(request.body,'Assistant time zone');
+      exactObjectFields(body,['timeZone','initialize'],'Assistant time zone');
+      if(body.initialize!==undefined&&typeof body.initialize!=='boolean')throw new Error('Invalid initialization flag');
+      return context.outputApps.saveTimeZone(body.timeZone,body.initialize===true);
+    } catch(error){return reply.code(400).send({error:(error as Error).message});}
+  });
   app.post<{Body:{agentId:string;expectedSpeakerId:string|null}}>('/api/branches/assistant/speaker',async(request,reply)=>{
     try{
       const body=validatedObject(request.body,'Ponderosa speaker');exactObjectFields(body,['agentId','expectedSpeakerId'],'Ponderosa speaker');
@@ -482,7 +442,7 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       return providers.get(id)!;
     };
     const project=async(items:typeof executions.activeExecutions.items)=>Promise.all(items.map(async({budgetWait,...item})=>{
-      const summary=await branchOperationalSummary(store.sqlite,{id:item.id,state:item.state,...(budgetWait?{budgetWait}:{})},providerStatus,false);
+      const summary=await branchOperationalSummary(store.sqlite,{id:item.id,state:item.state,...(budgetWait?{budgetWait}:{})},providerStatus,false,undefined,undefined,context.deploymentAdmission);
       return {...item,operational:{state:summary.state,label:summary.label}};
     }));
     const branchIds=[...new Set(attention.items.flatMap(item=>item.branchId?[item.branchId]:[]))];
@@ -537,6 +497,8 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       const body=validatedObject(request.body,'Branch trigger');exactObjectFields(body,['enabled','reviewedTrigger'],'Branch trigger');
       if(typeof body.enabled!=='boolean'||!body.reviewedTrigger)throw new Error('An enabled switch and reviewed trigger snapshot are required');
       assertEditable(request.params.id);
+      const branch=branches.getBranch(request.params.id);
+      if(branch?.assistantDraftRevision!==undefined&&!branch.enabled)throw new Error('Review and enable the workflow before resuming automatic runs.');
       const current=branches.trigger(request.params.id);if(!current)return reply.code(404).send({error:'Trigger not found'});
       const reviewed=validatedObject(body.reviewedTrigger,'Reviewed Branch trigger');
       const config=current.sourceConfig;
@@ -566,9 +528,13 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     try {
       const input=request.body,projected=validateLocal(input),preview=branches.preview(input);
       const live=branches.trigger(input.branchId!);
+      const previewBranch=branches.getBranch(input.branchId!);
+      if(previewBranch?.assistantDraftRevision!==undefined&&previewBranch.assistantDraftRevision!==input.expectedDraftRevision)
+        return reply.code(409).send({error:'The draft changed. Reload the workflow before reviewing.'});
       const before=live?{sourceKind:live.sourceKind,sourceConfig:live.sourceConfig,enabled:live.enabled}:null;
       const source=input.definition.trigger;
-      const after=source.kind!=='manual'&&projected?{sourceKind:source.kind,sourceConfig:projected.sourceConfig,enabled:projected.enabledOverride??input.bindings.triggers![source.configRef]!.enabled}:null;
+      const after=source.kind!=='manual'&&projected?{sourceKind:source.kind,sourceConfig:projected.sourceConfig,enabled:input.bindings.triggers![source.configRef]!.enabled}:null;
+      if(after&&previewBranch?.assistantDraftRevision===undefined)after.enabled=projected?.enabledOverride??after.enabled;
       if(stableJson(before)!==stableJson(after))return {...preview,triggerChange:{before,after}};
       if(after?.sourceKind==='schedule'&&'scheduleKind' in after.sourceConfig&&after.sourceConfig.scheduleKind!=='once'){
         return {...preview,unchangedScheduleEnabled:after.enabled};
@@ -612,6 +578,71 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       notify();
       return result;
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : 'Invalid Branch deployment', ...(error instanceof BranchValidationError?{issues:[error.issue]}:{}) }); }
+  });
+  const assistantDraftOwner=(branchId:string)=>{
+    const draft=branches.assistantDraft(branchId),speaker=context.outputApps.status().app;
+    if(!draft||!speaker||draft.assistantAgentId!==speaker.agentId)throw new Error('The draft Assistant is unavailable.');
+    return {agentId:speaker.agentId,projectId:speaker.projectId,conversationId:speaker.chatId};
+  };
+  const readPins=(id:string,body:Record<string,unknown>)=>{
+    if(typeof body.versionId!=='string'||typeof body.bindingRevisionId!=='string')throw new Error('The reviewed version and binding are required.');
+    return {branchId:id,versionId:body.versionId,bindingRevisionId:body.bindingRevisionId};
+  };
+  app.get<{Params:{id:string}}>('/api/branches/:id/draft',async(request,reply)=>{
+    const draft=branches.assistantDraft(request.params.id);
+    if(!draft||!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(request.params.id))
+      return reply.code(404).send({error:'Draft unavailable'});
+    reply.header('cache-control','private, no-store');
+    return {revision:draft.revision,definition:draft.definition,bindings:draft.bindings};
+  });
+  app.put<{Params:{id:string};Body:DeployBranchRequest}>('/api/branches/:id/draft',async(request,reply)=>{
+    try {
+      const id=request.params.id,input={...request.body,branchId:id};
+      assertEditable(id);
+      if(input.chatId!=='')throw new Error('The workflow draft is independent of a working Chat.');
+      const draft=branches.saveAssistantDraft(input);
+      notify();
+      return draft;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.get<{Params:{id:string}}>('/api/branches/:id/activation-review',async(request,reply)=>{
+    try{
+      const id=request.params.id,owner=assistantDraftOwner(id),branch=branches.getBranch(id)!;
+      const {review}=reviewedAssistantBranch(context,readPins(id,{...branch}),owner.agentId);
+      reply.header('cache-control','private, no-store');
+      return review;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.post<{Params:{id:string};Body:unknown}>('/api/branches/:id/activate-draft',async(request,reply)=>{
+    try{
+      const id=request.params.id,body=validatedObject(request.body,'Reviewed workflow activation');
+      exactObjectFields(body,['versionId','bindingRevisionId','reviewHash'],'Reviewed workflow activation');
+      if(typeof body.reviewHash!=='string')throw new Error('Review the current workflow before enabling.');
+      const prior=branches.trigger(id);
+      const branch=activateAssistantBranch(context,readPins(id,body),assistantDraftOwner(id).agentId,body.reviewHash);
+      try{await sources.applyDefinitionChange(prior,branches.trigger(id));await sources.refresh();}
+      catch{notify();return reply.code(202).send({...branch,triggerSync:'pending'});}
+      notify();return branch;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.get<{Params:{id:string}}>('/api/branches/:id/test-tasks',async(request,reply)=>{
+    try{
+      const owner=assistantDraftOwner(request.params.id);
+      const tasks=context.assistantTasks?.list(owner).filter(task=>task.state==='open'||task.state==='waiting')??[];
+      reply.header('cache-control','private, no-store');
+      return tasks.map(({id,outcome})=>({id,outcome}));
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
+  });
+  app.post<{Params:{id:string};Body:unknown}>('/api/branches/:id/test-once',async(request,reply)=>{
+    try{
+      const id=request.params.id,body=validatedObject(request.body,'Workflow test');
+      exactObjectFields(body,['versionId','bindingRevisionId','taskId','occurrenceKey','input'],'Workflow test');
+      if(!context.assistantTasks||typeof body.taskId!=='string'||typeof body.occurrenceKey!=='string'||
+        !body.occurrenceKey.trim()||body.occurrenceKey.length>128||typeof body.input!=='string')throw new Error('A test key, input and active Assistant task are required.');
+      const {execution}=testAssistantBranch(context,context.assistantTasks,assistantDraftOwner(id),readPins(id,body),body.taskId,
+        'operator:'+body.occurrenceKey,body.input);
+      notify();return execution;
+    }catch(error){return reply.code(409).send({error:(error as Error).message});}
   });
   app.post<{ Params: { id: string }; Body: { occurrenceKey: string; input: string; expectedVersionId?: string } }>('/api/branches/:id/executions', async (request, reply) => {
     try { const execution = branches.accept(request.params.id, request.body.occurrenceKey, request.body.input, undefined, request.body.expectedVersionId); notify(); return execution; }
@@ -830,7 +861,12 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
   });
   app.get<{ Params: { id: string; versionId: string } }>('/api/branches/:id/versions/:versionId', async (request, reply) => branches.version(request.params.id, request.params.versionId) ?? reply.code(404).send({ error: 'Branch version not found' }));
   app.get<{ Params: { id: string }; Querystring: { before?: string; state?: string | string[]; mergeFor?:string } }>('/api/branches/:id/executions', async (request, reply) => {
-    try { return branches.listExecutions(request.params.id, request.query.before, request.query.state,request.query.mergeFor); }
+    try {
+      const items=branches.listExecutions(request.params.id,request.query.before,request.query.state,request.query.mergeFor);
+      return context.deploymentAdmission?.().paused
+        ? items.map(item=>item.state==='queued'&&!item.stopping?{...item,deploymentPaused:true}:item)
+        : items;
+    }
     catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : 'Invalid history cursor' }); }
   });
   app.get<{ Params: { id: string; digest: string } }>('/api/branches/:id/results/:digest', (request, reply) => {
@@ -846,7 +882,8 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       (activationId,projectId,agentId)=>context.workspace?.findNotification(notice=>
         notice.projectId===projectId&&notice.agentId===agentId&&notice.status==='open'&&!notice.recoveredAt&&
         ['blocked','contract_evidence_pending'].includes(notice.workContext?.state??'')&&
-        Boolean(notice.workContext?.activationIds?.includes(activationId)),true)?.body
+        Boolean(notice.workContext?.activationIds?.includes(activationId)),true)?.body,
+      context.deploymentAdmission
     ):reply.code(404).send({error:"Execution not found"});
   });
   app.get<{Params:{id:string};Querystring:{cursor?:string;gate?:string}}>('/api/branch-executions/:id/actions',async(request,reply)=>{

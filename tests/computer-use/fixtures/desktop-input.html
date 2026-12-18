@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Ponderosa Desktop Input Fixture</title>
+<style>
+  body { font: 18px system-ui; max-width: 40rem; margin: 2rem auto; }
+  label, textarea, input, output { display: block; margin: .5rem 0; }
+  button, input, textarea { font: inherit; padding: .4rem; }
+  #overlay { position: absolute; inset: 0; z-index: 1; background: #eee; }
+  #draft-row { position: relative; }
+</style>
+<h1>Desktop input fixture</h1>
+<label>Plain input <input id="plain" autofocus></label>
+<label>Airport <input id="airport" role="combobox" aria-controls="airports" aria-expanded="false"></label>
+<div id="airports" role="listbox" hidden><button role="option" id="smf">Sacramento (SMF)</button></div>
+<button id="calendar" aria-controls="dates" aria-expanded="false">Choose date</button>
+<div id="dates" hidden><button id="date">January 6</button></div>
+<label>Disabled field <input id="disabled" disabled></label>
+<button id="cover">Toggle overlay</button>
+<div id="draft-row">
+  <label>Message <textarea id="draft"></textarea></label>
+  <button id="overlay" hidden>Dismiss overlay</button>
+</div>
+<button id="send">Send synthetic message</button>
+<output id="reply" aria-live="polite"></output>
+<script>
+  const get = id => document.getElementById(id);
+  const events = [];
+  let receipts = 0;
+  window.desktopFixture = { events, get receipts() { return receipts; } };
+  for (const type of ["pointerdown", "click", "focusin", "input", "keydown"]) {
+    document.addEventListener(type, event => {
+      events.push({ type, target: event.target.id, active: document.activeElement.id });
+    }, true);
+  }
+  function show(control, popup, visible) {
+    get(popup).hidden = !visible;
+    get(control).setAttribute("aria-expanded", String(visible));
+  }
+  get("airport").addEventListener("input", () => show("airport", "airports", true));
+  get("smf").onclick = () => {
+    get("airport").value = "Sacramento (SMF)";
+    show("airport", "airports", false);
+  };
+  get("calendar").onclick = () => setTimeout(() => show("calendar", "dates", true), 160);
+  get("date").onclick = () => {
+    get("calendar").textContent = get("date").textContent;
+    show("calendar", "dates", false);
+  };
+  get("cover").onclick = () => { get("overlay").hidden = !get("overlay").hidden; };
+  get("overlay").onclick = () => { get("overlay").hidden = true; };
+  function send() {
+    if (!get("draft").value.trim()) return;
+    receipts += 1;
+    get("draft").value = "";
+    const receipt = receipts;
+    setTimeout(() => { get("reply").textContent = "Synthetic reply " + receipt; }, 160);
+  }
+  get("send").onclick = send;
+  get("draft").onkeydown = event => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    send();
+  };
+</script>

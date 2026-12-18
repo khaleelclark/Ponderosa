@@ -1,3 +1,4 @@
+import { ChatCreationModelUnavailableError } from './runtime-selection.js';
 import {ExpertCaptureHeldBeforeStart} from './expert-source-capture-outcome.js';
 import {decodePortableArtifactData} from "./agent-package-codec.js";
 import {EXECUTION_ARCHIVE_MEDIA_TYPE,validateExecutionArchive} from "./portable-execution-archive.js";
@@ -9,7 +10,7 @@ import type {ChatCreator} from "./routes/projects.js";
 import {createHash} from 'node:crypto';
 import {realpathSync,statSync} from 'node:fs';
 import {resolve} from 'node:path';
-import {retainedResourceCapture,receiptMatchesSource,resourceCaptureFrontierHash,stableJson,type AgentStore,type BranchStore,type BranchResourceProvision } from '@ponderosa/agents';
+import {CHAT_CREATION_MODEL_UNAVAILABLE,retainedResourceCapture,receiptMatchesSource,resourceCaptureFrontierHash,stableJson,type AgentStore,type BranchStore,type BranchResourceProvision } from '@ponderosa/agents';
 import { BRANCH_RESOURCE_RETIREMENT_ACTION_PROVENANCE, type ImportAgentPackageResponse } from '@ponderosa/core';
 export type BranchTemplateImporter = (input: BranchResourceProvision, hooks: {
   plan(agentIds: string[],creationOperationId?:string): void | Promise<void>; commit(result: ImportAgentPackageResponse): void;
@@ -370,7 +371,27 @@ export class BranchResourceService {
       && !this.store.sqlite.prepare(`SELECT 1 FROM agent_activations WHERE agent_id=? AND state IN ('pending','attached','retry_pending')`).get(id)
       && !this.store.sqlite.prepare(`SELECT 1 FROM coordination_requests WHERE recipient_agent_id=? AND state NOT IN ('completed','failed','blocked','cancelled','expired','recipient_unavailable','superseded','outcome_unknown')`).get(id));
   }
+  private resourceChatCreationKey(creationKey: string): string {
+    return `branch-resource-${createHash('sha256').update(creationKey).digest('hex')}`;
+  }
+
+  private readonly chatCreationAbsent = (creationKey: string): boolean =>
+    this.store.chatCreationFootprintAbsent(this.resourceChatCreationKey(creationKey));
+
+  private reconcileLegacyChatModelRejections(): void {
+    const rows = this.store.sqlite.prepare(`
+      SELECT r.step_execution_id AS stepId, json_extract(c.result_json,'$.token') AS token
+      FROM branch_resources r JOIN branch_commands c
+        ON c.execution_id=r.execution_id AND c.command_key='resource-operation:'||r.creation_key||':chat'
+      WHERE r.state='reserved' AND r.error=? AND json_extract(c.result_json,'$.state')='unknown'
+    `).all(CHAT_CREATION_MODEL_UNAVAILABLE) as Array<{ stepId: string; token: string }>;
+    for (const { stepId, token } of rows) {
+      this.branches.settleResourceChatModelRejection(stepId, token, 'legacy', this.chatCreationAbsent);
+    }
+  }
+
   private async work(admit: boolean): Promise<void> {
+    this.reconcileLegacyChatModelRejections();
     if (admit && this.importer) for (let provision of this.branches.resourceProvisions().slice(0, 1)) {
       this.provisioningStepId = provision.stepExecutionId;
       const controller = new AbortController();
@@ -436,7 +457,7 @@ export class BranchResourceService {
             token=undefined;phase=undefined;continue;
           }
           const chat=await this.createChat({label:'Temporary workflow organization',hostPath,defaultEngine:provision.defaultEngine},
-            'branch-resource-'+createHash('sha256').update(provision.creationKey).digest('hex'),{branchId:provision.branchId,executionId:provision.executionId},controller.signal,
+            this.resourceChatCreationKey(provision.creationKey),{branchId:provision.branchId,executionId:provision.executionId},controller.signal,
             provision.expertCopy?chatId=>this.branches.reserveExpertChat(provision.executionId,provision.stepExecutionId,chatId):undefined);
           this.branches.completeResourceOperation(provision.stepExecutionId,phase,token,{chatId:chat.id});
           token=undefined;phase=undefined;
@@ -521,6 +542,8 @@ export class BranchResourceService {
           }catch(retryError){error=retryError;}
         }
         const message=error instanceof Error ? error.message : 'Template creation failed';
+        if (phase === 'chat' && token && error instanceof ChatCreationModelUnavailableError &&
+          this.branches.settleResourceChatModelRejection(provision.stepExecutionId, token, 'preflight', this.chatCreationAbsent)) continue;
         if(phase&&token)this.branches.finishResourceOperation(provision.stepExecutionId,phase,token,error);
         else if(this.branches.resourceCaptureJournal(provision.stepExecutionId))this.branches.resourceCaptureError(provision.stepExecutionId,message);
         else this.branches.resourceError(provision.stepExecutionId,message);

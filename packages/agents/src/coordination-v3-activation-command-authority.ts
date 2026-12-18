@@ -1,7 +1,8 @@
 import { settingsTransitionDeliveryHolds, retrySettingsTransitionHold, unsettledSettingsTransitionPredecessor } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import type Database from "better-sqlite3";
-import type { RetryMessageDeliveryResponse } from "@ponderosa/core";
+import type { CommunicationEvent, RetryMessageDeliveryResponse } from "@ponderosa/core";
+import { runExitUnprovenSql } from "./coordination-v3-transition-unsubmitted.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import {heldHumanRollover,canRetryHeldHumanRollover} from "./coordination-v3-rollover-held-task.js";
 import { payloadHash, stableJson } from "./coordination-v3-canonical-json.js";
@@ -568,7 +569,15 @@ export class CoordinationV3ActivationCommandAuthority {
         UPDATE agent_activations SET state = 'cancelled', updated_at = ?
         WHERE id = ? AND project_id = ? AND state IN ('pending', 'retry_pending')
       `).run(now, input.activationId, input.projectId).changes;
-      const result = changed === 1
+      const alreadyCancelled = changed === 0 && Boolean(this.sqlite.prepare(`
+        SELECT 1 FROM agent_activations activation
+        JOIN coordination_idempotency command ON command.project_id = activation.project_id AND command.payload_hash = ?
+        WHERE activation.id = ? AND activation.project_id = ? AND activation.state = 'cancelled'
+          AND command.actor_scope = 'user:local-operator' AND command.operation = 'cancel_activation'
+          AND CASE WHEN json_valid(command.result_json) THEN json_type(command.result_json, '$.cancelled') = 'true'
+            AND json_extract(command.result_json, '$.status') = 'cancelled' ELSE 0 END
+      `).get(hash, input.activationId, input.projectId));
+      const result = changed === 1 || alreadyCancelled
         ? { cancelled: true, status: "cancelled" as const }
         : { cancelled: false, status: "delivery_started" as const };
       this.recordIdempotency(
@@ -698,6 +707,8 @@ export class CoordinationV3ActivationCommandAuthority {
             UPDATE agent_activations SET payload_json = ?, updated_at = ?
             WHERE id = ? AND project_id = ? AND state IN ('pending', 'retry_pending')
           `);
+          const clearRevision = this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='queued_message_revision'");
+          const recordRevision = this.sqlite.prepare("INSERT INTO activation_sources(activation_id,source_kind,source_id) VALUES(?,'queued_message_revision',?)");
           for (const update of updates) {
             if (updateActivation.run(
               update!.payload,
@@ -707,6 +718,8 @@ export class CoordinationV3ActivationCommandAuthority {
             ).changes !== 1) {
               throw new Error("queued-message sibling changed during edit");
             }
+            clearRevision.run(update!.id);
+            recordRevision.run(update!.id, input.revisionOwnerId);
           }
           edited = true;
           if (resolvedArtifact) {
@@ -773,10 +786,11 @@ export class CoordinationV3ActivationCommandAuthority {
       if (replay) return { ...replay, replayed: true };
       const changed = this.sqlite.prepare(`
         UPDATE agent_activations
-        SET dispatch_policy = 'steer_or_run', priority = CASE WHEN priority < 100 THEN 100 ELSE priority END,
-          updated_at = ?
+        SET dispatch_policy = 'steer_or_run', priority = MAX(priority, 120),
+          available_at = CASE WHEN steering_wait_reason IS NOT NULL THEN MIN(available_at, ?) ELSE available_at END,
+          steering_deferrals = 0, steering_wait_reason = NULL, updated_at = ?
         WHERE id = ? AND project_id = ? AND state IN ('pending', 'retry_pending')
-      `).run(now, input.activationId, input.projectId).changes;
+      `).run(now, now, input.activationId, input.projectId).changes;
       const result = changed === 1
         ? { steered: true, status: "steered" as const }
         : { steered: false, status: "delivery_started" as const };
@@ -818,6 +832,30 @@ export class CoordinationV3ActivationCommandAuthority {
   ): void {
     const change = this.queuedMessageCancellationChange(activationId);
     if (!change || change.projectId !== projectId) return;
+    // Cancelling queued work also ends its retry obligation when every
+    // failed attempt is proven unsubmitted and drained.
+    this.sqlite.prepare(`UPDATE required_reply_obligations AS obligation
+      SET state='cancelled', updated_at=?, terminal_at=?
+      WHERE source_activation_id=? AND project_id=? AND agent_id=? AND scope_key=?
+        AND state='retried' AND recovery_activation_id IS NULL
+        AND EXISTS(SELECT 1 FROM agent_activations source WHERE source.id=obligation.source_activation_id
+          AND source.kind='human_message' AND source.scope_key=obligation.scope_key)
+        AND EXISTS(SELECT 1 FROM scheduler_run_activations attached
+          WHERE attached.activation_id=obligation.source_activation_id AND attached.run_id=obligation.run_id)
+        AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations attached
+          LEFT JOIN scheduler_runs run ON run.id=attached.run_id
+          WHERE attached.activation_id=obligation.source_activation_id AND (
+            run.id IS NULL OR run.agent_id<>obligation.agent_id OR run.project_id<>obligation.project_id
+            OR run.scope_key<>obligation.scope_key OR run.status<>'failed' OR run.terminal_at IS NULL
+            OR attached.consumed_at IS NOT NULL OR run.provider_session_id IS NOT NULL
+            OR run.prompt_injection_state<>'not_injected' OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}
+            OR EXISTS(SELECT 1 FROM provider_operation_outbox operation WHERE operation.run_id=run.id AND operation.state<>'completed')))
+        AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection
+          WHERE (injection.run_id IN (SELECT run_id FROM scheduler_run_activations WHERE activation_id=obligation.source_activation_id)
+              OR EXISTS(SELECT 1 FROM json_each(injection.activation_ids_json) member WHERE member.value=obligation.source_activation_id))
+            AND (injection.state<>'cancelled' OR injection.submitted_at IS NOT NULL
+              OR injection.acknowledged_at IS NOT NULL OR injection.provider_turn_id IS NOT NULL))`)
+      .run(now, now, activationId, projectId, change.agentId, `conversation:${change.conversationId}`);
     const canonicalPayload = stableJson({
       activationId: change.activationId,
       projectId: change.projectId,
@@ -855,69 +893,61 @@ export class CoordinationV3ActivationCommandAuthority {
     );
   }
 
-  queuedMessageCancellationChange(activationId: string): {
-    activationId: string;
-    projectId: string;
-    agentId: string;
-    conversationId: string;
-    action: "cancelled";
-  } | undefined {
-    const activation = this.sqlite.prepare(`
-      SELECT id, project_id, agent_id, dispatch_policy, state, payload_json
-      FROM agent_activations
-      WHERE id = ?
-    `).get(activationId) as {
-      id: string;
-      project_id: string;
-      agent_id: string;
-      dispatch_policy: ActivationDispatchPolicy;
-      state: string;
-      payload_json: string;
-    } | undefined;
-    if (!activation || activation.dispatch_policy !== "next_run" ||
-        activation.state !== "cancelled") return undefined;
-    let payload: {
-      communication?: {
-        conversationId?: unknown;
-        sender?: { kind?: unknown; userId?: unknown };
-      };
-      dispatch?: { conversationId?: unknown; sourceConversationId?: unknown };
+  /** The saved Communication and its source binding identify the queued Chat, including historical dispatches. */
+  queuedOperatorMessage(activationId: string, projectId: string) {
+    const sources = this.sqlite.prepare(`
+      SELECT activation.agent_id, activation.scope_key, activation.state, activation.payload_json AS activation_payload,
+        runtime.sender_json, runtime.audience_json, runtime.intent, runtime.payload_json
+      FROM agent_activations activation
+      JOIN activation_sources source ON source.activation_id = activation.id AND source.source_kind = 'communication'
+      JOIN runtime_communications runtime ON runtime.id = source.source_id AND runtime.project_id = activation.project_id
+      WHERE activation.id = ? AND activation.project_id = ?
+        AND activation.kind = 'human_message' AND activation.dispatch_policy = 'next_run'
+    `).all(activationId, projectId) as Array<{
+      agent_id: string; scope_key: string; state: string; activation_payload: string;
+      sender_json: string; audience_json: string; intent: string; payload_json: string;
+    }>;
+    if (sources.length !== 1) return undefined;
+    const source = sources[0]!;
+    type SavedMessage = {
+      communication?: CommunicationEvent;
+      dispatch?: { conversationId?: string; sourceConversationId?: string; text?: string; attachments?: unknown[] };
     };
     try {
-      payload = JSON.parse(activation.payload_json) as typeof payload;
+      const sender = JSON.parse(source.sender_json) as CommunicationEvent["sender"];
+      if (sender.kind !== "user" || sender.userId !== "local-operator") return undefined;
+      const payload = JSON.parse(source.payload_json) as SavedMessage;
+      const communication = payload.communication;
+      if (!communication?.eventId || !this.runtimeScopeAuthority.runtimeCommunicationAuthorityAgrees({
+        projectId, sender, intent: source.intent, audience: JSON.parse(source.audience_json),
+        payload, activations: [{ agentId: source.agent_id, kind: "human_message", scopeKey: source.scope_key }],
+      }, false)) return undefined;
+      const { dispatch } = payload;
+      const conversationId = communication.conversationId ?? dispatch?.sourceConversationId ?? dispatch?.conversationId ??
+        (source.scope_key.startsWith("conversation:") ? source.scope_key.slice("conversation:".length) : undefined);
+      if (!conversationId) return undefined;
+      const current = JSON.parse(source.activation_payload) as SavedMessage;
+      if (current.communication?.eventId !== communication.eventId) return undefined;
+      return {
+        activationId, projectId, agentId: source.agent_id, conversationId, communicationEventId: communication.eventId,
+        text: current.dispatch?.text ?? communication.text,
+        attachmentCount: current.dispatch?.attachments?.length ??
+          communication.attachments?.filter(attachment => attachment.agentId === source.agent_id).length ?? 0,
+        state: source.state,
+      };
     } catch {
       return undefined;
     }
-    if (payload.communication?.sender?.kind !== "user" ||
-        payload.communication.sender.userId !== "local-operator") return undefined;
-    const conversationId = payload.dispatch?.sourceConversationId ??
-      payload.dispatch?.conversationId ?? payload.communication.conversationId;
-    if (typeof conversationId !== "string" || !conversationId) return undefined;
-    const canonicalOwners = this.sqlite.prepare(`
-      SELECT
-        EXISTS (
-          SELECT 1 FROM agents
-          WHERE id = ? AND project_id = ?
-        ) AS owns_agent,
-        EXISTS (
-          SELECT 1 FROM conversations
-          WHERE id = ? AND project_id = ?
-        ) AS owns_conversation
-    `).get(
-      activation.agent_id,
-      activation.project_id,
-      conversationId,
-      activation.project_id,
-    ) as { owns_agent: number; owns_conversation: number };
-    if (!canonicalOwners.owns_agent || !canonicalOwners.owns_conversation) {
-      return undefined;
-    }
+  }
+
+  queuedMessageCancellationChange(activationId: string) {
+    const row = this.sqlite.prepare("SELECT project_id FROM agent_activations WHERE id = ?")
+      .get(activationId) as { project_id: string } | undefined;
+    const queued = row && this.queuedOperatorMessage(activationId, row.project_id);
+    if (queued?.state !== "cancelled") return undefined;
     return {
-      activationId: activation.id,
-      projectId: activation.project_id,
-      agentId: activation.agent_id,
-      conversationId,
-      action: "cancelled",
+      activationId, projectId: queued.projectId, agentId: queued.agentId,
+      conversationId: queued.conversationId, action: "cancelled" as const,
     };
   }
 

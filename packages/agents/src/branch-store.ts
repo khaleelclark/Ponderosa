@@ -33,7 +33,7 @@ import {selectBranchUnit} from './branch-unit-selection.js';
 import {TREE_SCHEMA,replayedTreeCallInput,scriptTreeLatestSupported,portableScriptTreeSupported,scriptTreeSnapshotSupported,treeIds,treeIdMapSupported,treeCoordinationLineageSupported,childTreeLineage} from './branch-tree-continuation.js';
 import {manualSerialTreeDefinitionSupported,automaticSerialTreeDefinitionSupported,scriptTreeRetryDefinitionSupported,resourceReservationSupported,scriptDefinitionSupported,scriptCutSupported,scriptFrontierSupported,portableScriptCutSupported,portableScriptSnapshotSupported,scriptLatestSupported,portableScriptDefinitionSupported,SCRIPT_CONTINUATION_COMPATIBILITY,type Selected} from './branch-script-continuation.js';
 import {BranchUnitSaver, type BranchUnitContext} from "./branch-unit-saver.js";
-import {readBranchRunCounts,readBranchLiveOutputs,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql} from './branch-run-status.js';
+import {readBranchRunCounts,readBranchLiveOutputs,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql,BRANCH_LIVE_REQUEST_LINEAGE_CTE,branchStartedRequestRunsSql} from './branch-run-status.js';
 import {workspaceRecencyCte,type WorkspaceStore} from './workspace-store.js';
 import {REQUEST_SOURCE_LINEAGE_CTE} from './coordination-v3-request-lineage.js';
 import { BranchTriggerStore } from "./branch-trigger-store.js";
@@ -73,6 +73,8 @@ export interface BranchScriptLease {
   attemptId: string; executionId: string; fence: number; workerId: string;
   state?:import('@ponderosa/core').BranchSharedStateDto; input: string; inputBundleId?:string; inputBundleHash?:string; parameters: Record<string,string|number|boolean>; source: string; cwd: string; timeoutMs: number;
 }
+export const CHAT_CREATION_MODEL_UNAVAILABLE = "an advertised model is required for Chat creation";
+
 /** The same SQLite transaction owns a workflow boundary and its Agent Request. */
 export class BranchStore {
   readonly triggers: BranchTriggerStore;
@@ -82,6 +84,7 @@ export class BranchStore {
   private unit?: BranchUnitContext;
   private unitGeneration = 0;
   private readonly functionalCursors = new Map<string, {preferAttempt:boolean; path:number}>();
+  private readonly approvalParked = new Set<string>();
   private advanceCursor = 0;
   private capacityMemo?: {generation:number; branches:Map<string,string[]>};
   private advanceCeiling = 0;
@@ -141,7 +144,11 @@ export class BranchStore {
   private selectedWrite(executionId: string): void {
     if(!this.unit)return;
     // A descendant write changes the executable owner-tree cut in the same transaction.
-    for(const owner of this.ancestors(executionId)){this.ensureCheckpointInvocation(owner.id);this.unit.written.add(owner.id);}
+    for (const owner of this.ancestors(executionId)) {
+      this.approvalParked.delete(owner.id);
+      this.ensureCheckpointInvocation(owner.id);
+      this.unit.written.add(owner.id);
+    }
   }
   private ensureCheckpointInvocation(executionId:string):void {
     if(this.checkpointInvocationRow(executionId))return;
@@ -225,12 +232,12 @@ export class BranchStore {
     if(branchAdmissionHoldsExecution(this.sqlite, executionId))return false;
     const invocation=this.checkpointInvocationRow(executionId);
     if(!invocation||invocation.interruptionId&&invocation.interruptionId!==interruptionId||!['interrupted','terminal'].includes(invocation.state)||invocation.durability!=='saved')return false;
+    if(this.row("SELECT g.id FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id WHERE s.execution_id=? AND g.state='waiting'",executionId))return false;
     const lastHold=this.row("SELECT kind FROM branch_checkpoints WHERE execution_id=? AND kind IN ('checkpoint_restore_held','checkpoint_interrupt_requested','checkpoint_interrupt_resumed') ORDER BY id DESC LIMIT 1",executionId);
     if(invocation.mode==='exit'&&(invocation.interruptionId||lastHold&&lastHold.kind!=='checkpoint_interrupt_resumed')&&!this.checkpointHoldIdentitySupported(executionId,invocation))return false;
     const ticket=this.unitSaver.status(executionId);
     if(ticket&&(ticket.invocationId!==invocation.id||ticket.state!=='saved'))return false;
     if(!this.unitSaver.currentSavedMatches(executionId,invocation.id,ticket?.savedId??invocation.saved_snapshot_id))return false;
-    if(this.row("SELECT g.id FROM branch_gates g JOIN branch_step_executions s ON s.id=g.step_execution_id WHERE s.execution_id=? AND g.state='waiting'",executionId))return false;
     this.run('UPDATE branch_executions SET checkpoint_invocation_json=? WHERE id=?',stableJson({id:randomUUID(),ordinal:invocation.ordinal+1,mode:invocation.mode,state:'active',durability:'pending'}),executionId);
     this.selectedWrite(executionId);return true;
   }
@@ -449,22 +456,45 @@ export class BranchStore {
     const now=new Date().toISOString();
     this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,enabled,created_at,updated_at) VALUES(?,'',?,'','',0,?,?)",id,name,now,now);
   }
-  create(name: string, idempotencyKey: string): BranchDto {
+  create(name: string, idempotencyKey: string, assistantAgentId?: string): BranchDto {
     branchKey(idempotencyKey); name=branchText(name).trim();
     if(!name || name.length>240)throw new Error('A Branch name is required');
     return this.unitTransaction(()=>{
-      const key=`create:${idempotencyKey}`,hash=payloadHash({name});
+      const key=`create:${idempotencyKey}`,hash=payloadHash({name,assistantAgentId});
       const prior=this.row("SELECT * FROM branch_deployments WHERE chat_id='' AND idempotency_key=?",key);
       if(prior){if(prior.input_hash!==hash)throw new Error('Creation idempotency conflict');return this.getBranch(JSON.parse(prior.result_json).id)!;}
       const id=randomUUID(),now=new Date().toISOString();
-      this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,created_at,updated_at) VALUES(?,'',?,'','',?,?)",id,name,now,now);
+      this.run("INSERT INTO branches(id,chat_id,name,active_version_id,binding_revision_id,enabled,created_at,updated_at,assistant_author_id,assistant_draft_revision) VALUES(?,'',?,'','',?,?,?,?,?)",
+        id,name,assistantAgentId?0:1,now,now,assistantAgentId??null,assistantAgentId?0:null);
       const result=this.getBranch(id)!;
       this.run("INSERT INTO branch_deployments VALUES('',?,?,?)",key,hash,stableJson(result));return result;
     })();
   }
+  assistantDraft(id:string): (import('@ponderosa/core').AssistantBranchDraftDto & {assistantAgentId:string}) | undefined {
+    const row=this.row('SELECT assistant_author_id,assistant_draft_revision,assistant_draft_json FROM branches WHERE id=? AND assistant_author_id IS NOT NULL',id);
+    if(!row)return undefined;
+    return {
+      assistantAgentId:row.assistant_author_id,
+      revision:row.assistant_draft_revision,
+      ...(row.assistant_draft_json ? JSON.parse(row.assistant_draft_json) : {}),
+    };
+  }
+  saveAssistantDraft(input:DeployBranchRequest): import('@ponderosa/core').AssistantBranchDraftDto {
+    const definition=validateBranchDefinition(input.definition),bindings=validateBranchBindings(input.bindings,definition);
+    return this.unitTransaction(()=>{
+      const id=input.branchId!,branch=this.getBranch(id);
+      if(!branch||branch.enabled||branch.versionId!==input.expectedVersionId||branch.assistantDraftRevision!==input.expectedDraftRevision||
+        branch.assistantDraftRevision===undefined||this.row('SELECT deleting FROM branches WHERE id=?',id)?.deleting)
+        throw new Error('The inactive draft changed. Reload before saving.');
+      const revision=branch.assistantDraftRevision+1;
+      this.run('UPDATE branches SET assistant_draft_revision=?,assistant_draft_json=? WHERE id=?',revision,stableJson({definition,bindings}),id);
+      return {revision,definition,bindings};
+    }).immediate();
+  }
   getBranch(id: string): BranchDto | undefined {
-    const r = this.row('SELECT b.*,t.enabled trigger_enabled,t.source_kind trigger_kind,t.next_fire_at FROM branches b LEFT JOIN trigger_definitions t ON t.id=b.trigger_id WHERE b.id=?', id);
+    const r = this.row('SELECT b.id,b.chat_id,b.enabled,b.name,b.active_version_id,b.binding_revision_id,b.assistant_draft_revision,b.trigger_id,b.created_at,t.enabled trigger_enabled,t.source_kind trigger_kind,t.next_fire_at FROM branches b LEFT JOIN trigger_definitions t ON t.id=b.trigger_id WHERE b.id=?', id);
     return r && { id: r.id, chatId: r.chat_id, enabled: Boolean(r.enabled), name: r.name, versionId: r.active_version_id, bindingRevisionId: r.binding_revision_id,
+      ...(r.assistant_draft_revision!==null?{assistantDraftRevision:r.assistant_draft_revision}:{}),
       ...(r.trigger_id ? { triggerId: r.trigger_id, triggerEnabled: Boolean(r.trigger_enabled), triggerKind:r.trigger_kind??undefined, nextFireAt:r.next_fire_at??undefined } : {}), createdAt: r.created_at };
   }
   version(branchId: string, versionId: string): BranchVersionDto | undefined {
@@ -489,7 +519,7 @@ export class BranchStore {
         CASE WHEN ? IN ('alphabetical','custom') THEN lower(b.name) END,
         CASE WHEN ?='last_used' THEN COALESCE(recent_use.last_used_at,b.created_at) END DESC,
         CASE WHEN ?='last_used' THEN b.id END ASC,
-        b.rowid DESC) navigation_rank,b.*,recent_use.last_used_at
+        b.rowid DESC) navigation_rank,b.id,b.chat_id,b.enabled,b.name,b.active_version_id,b.binding_revision_id,b.assistant_draft_revision,b.trigger_id,b.created_at,recent_use.last_used_at
       FROM branches b LEFT JOIN preferred ON preferred.id=b.id LEFT JOIN recent_use ON recent_use.id=b.id
       WHERE b.deleting=0 AND (? IS NULL OR b.chat_id=?) AND instr(lower(b.name),lower(?))>0
         AND (? IS NULL OR b.id IN (SELECT value FROM json_each(?)))
@@ -504,6 +534,7 @@ export class BranchStore {
       ORDER BY page.navigation_rank`,options.recency??'[]',JSON.stringify(sort==='custom'?options.order??[]:[]),sort,sort,sort,sort,chatId??null,chatId??null,search.trim().slice(0,240),ids,ids??'[]',beforeId??null,options.completeOrganized&&options.ids?-1:options.limit??100);
     const runCounts=readBranchRunCounts(this.sqlite,rows.map(row=>row.id));
     return rows.map(r=>({runCounts:runCounts.get(r.id)!,id:r.id,chatId:r.chat_id,enabled:Boolean(r.enabled),name:r.name,versionId:r.active_version_id,bindingRevisionId:r.binding_revision_id,
+      ...(r.assistant_draft_revision!==null?{assistantDraftRevision:r.assistant_draft_revision}:{}),
       ...(r.trigger_id?{triggerId:r.trigger_id,triggerEnabled:Boolean(r.trigger_enabled),triggerKind:r.trigger_kind??undefined,nextFireAt:r.next_fire_at??undefined}:{}),activeExecutions:Number(r.active_executions),createdAt:r.created_at,...(r.last_used_at?{lastUsedAt:r.last_used_at}:{})}));
   }
   preview(input: DeployBranchRequest): BranchDeploymentPreviewDto {
@@ -592,6 +623,9 @@ export class BranchStore {
       }
       const existing = input.branchId ? this.getBranch(input.branchId) : undefined;
       if (input.branchId && (!existing || existing.chatId !== input.chatId || existing.versionId !== input.expectedVersionId)) throw new Error("Branch deployment revision conflict");
+      if(existing?.assistantDraftRevision!==undefined && existing.assistantDraftRevision!==input.expectedDraftRevision)
+        throw new Error('The draft changed. Review the current edits before publishing.');
+      const inactiveDraft=existing?.assistantDraftRevision!==undefined && !existing.enabled;
       // Durable file events accepted before an edit belong to the previous
       // immutable definition/binding. Seal them before switching that owner.
       if(existing?.triggerId&&this.triggers.getTriggerDefinition(existing.triggerId)?.sourceKind==='filesystem')this.triggers.flushFilesystemTriggerBurst(existing.triggerId,now);
@@ -627,14 +661,14 @@ export class BranchStore {
         let triggerId: string;
         if (currentTrigger?.sourceKind === definition.trigger.kind) {
           const changed = stableJson(currentTrigger.sourceConfig) !== stableJson(trigger.sourceConfig);
-          const updated = this.triggers.updateTriggerDefinition(currentTrigger.id, { name: definition.name.slice(0,120), enabled: trigger.enabledOverride ?? local.enabled,
+          const updated = this.triggers.updateTriggerDefinition(currentTrigger.id, { name: definition.name.slice(0,120), enabled: !inactiveDraft && (trigger.enabledOverride ?? local.enabled),
             ...(changed || trigger.resetSchedule ? { sourceConfig: trigger.sourceConfig, nextFireAt: trigger.nextFireAt ?? null } : {}), now });
           triggerId = updated!.id;
         } else {
           if (currentTrigger) this.triggers.updateTriggerDefinition(currentTrigger.id, { enabled: false, now });
           triggerId = this.triggers.createTriggerDefinition({ projectId: input.chatId ? this.chat(input.chatId).project_id : "", conversationId: input.chatId, branchId,
             name: definition.name.slice(0,120), instructions: "Accept untrusted event data into this Branch", sourceKind: definition.trigger.kind,
-            sourceConfig: trigger.sourceConfig, enabled: trigger.enabledOverride ?? local.enabled, nextFireAt: trigger.nextFireAt,
+            sourceConfig: trigger.sourceConfig, enabled: !inactiveDraft && (trigger.enabledOverride ?? local.enabled), nextFireAt: trigger.nextFireAt,
             now }).id;
         }
         this.run("UPDATE branches SET trigger_id = ? WHERE id = ?", triggerId, branchId);
@@ -644,16 +678,23 @@ export class BranchStore {
         const target=bindings.branches?.[step.branchRef];
         if(target){if(!this.row("SELECT 1 FROM branches WHERE id=? AND deleting=0",target))throw new Error('Called Branch is unavailable');this.run("INSERT OR IGNORE INTO branch_dependencies VALUES(?,?,?)",branchId,target,step.branchRef);}
       }
+      if(existing?.assistantDraftRevision!==undefined)
+        this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1,assistant_draft_json=NULL WHERE id=?',branchId);
       const result = this.getBranch(branchId)!;
       this.run("INSERT INTO branch_deployments VALUES(?,?,?,?)", input.chatId, input.idempotencyKey, hash, stableJson(result));
       return result;
     })();
   }
-  accept(branchId: string, occurrenceKey: string, value: string, now = new Date().toISOString(), expectedVersionId?: string): BranchExecutionDto {
+  accept(branchId: string, occurrenceKey: string, value: string, now = new Date().toISOString(), expectedVersionId?: string, assistant?: { agentId: string; runId: string }): BranchExecutionDto {
     branchKey(occurrenceKey);
     if(expectedVersionId!==undefined)branchKey(expectedVersionId);
     const input = branchText(value), hash = payloadHash({ input, source: "manual" });
-    return this.acceptInput(branchId, occurrenceKey, input, hash, { source: "manual", operator: "local-operator" }, now, "manual", undefined, expectedVersionId);
+    return this.acceptInput(branchId, occurrenceKey, input, hash, { source: "manual", ...(assistant ? { assistant } : { operator: "local-operator" }) }, now, "manual", undefined, expectedVersionId);
+  }
+  testAssistantDraft(branchId:string,occurrenceKey:string,value:string,versionId:string,bindingRevisionId:string,owner:{agentId:string;taskId:string;runId?:string},now=new Date().toISOString()):BranchExecutionDto {
+    const input=branchText(value);
+    return this.acceptInput(branchId,'test:'+payloadHash(occurrenceKey),input,payloadHash({input,versionId,bindingRevisionId,owner:{agentId:owner.agentId,taskId:owner.taskId}}),
+      {source:'manual',assistant:owner,testOnce:true},now,'manual',undefined,versionId,bindingRevisionId);
   }
   /** Recreate private data owners without an acceptance, budget debit or dispatchable frontier. */
   importRuntimeTree(planId:string,data:import('@ponderosa/core').BranchPortableExecutionTree,plan:import('@ponderosa/core').BranchRuntimeTreePlan,branchMap:Record<string,string>,chatMap:Record<string,string>,agentMap:Record<string,string>,now=new Date().toISOString()) {
@@ -1800,7 +1841,7 @@ export class BranchStore {
     validateHistoricalRequest(request,host.updates.filter(update=>update.row.request_id===request.id).map(update=>update.row).sort((a,b)=>a.resulting_version-b.resulting_version),host);
     return true;
   }
-  private acceptInput(branchId: string, occurrenceKey: string, input: string, hash: string, provenance: Record<string, unknown>, now: string, admissionSource: "manual" | "automatic" | "call", reservedId?:string, expectedVersionId?:string): BranchExecutionDto {
+  private acceptInput(branchId: string, occurrenceKey: string, input: string, hash: string, provenance: Record<string, unknown>, now: string, admissionSource: "manual" | "automatic" | "call", reservedId?:string, expectedVersionId?:string, testBindingRevisionId?:string): BranchExecutionDto {
     return this.unitTransaction(() => {
       const prior = this.row("SELECT id, input_hash, admission_source, version_id FROM branch_executions WHERE branch_id = ? AND occurrence_key = ?", branchId, occurrenceKey);
       if (prior) {
@@ -1811,7 +1852,13 @@ export class BranchStore {
       const branch = this.getBranch(branchId);
       if (!branch) throw new Error("Branch not found");
       if (branchAdmissionHeld(this.sqlite, branchId)) throw new Error("Branch admission is held by the host");
-      if(!branch.enabled || this.row("SELECT deleting FROM branches WHERE id=?",branchId)?.deleting) throw new Error("Branch is disabled");
+      if(this.row("SELECT deleting FROM branches WHERE id=?",branchId)?.deleting)throw new Error("Branch is unavailable");
+      if(testBindingRevisionId!==undefined){
+        const draft=this.assistantDraft(branchId);
+        if(branch.enabled||!draft||draft.definition||this.trigger(branchId)?.enabled||
+          branch.bindingRevisionId!==testBindingRevisionId)
+          throw new Error('Test once requires the current published, inactive workflow and binding.');
+      }else if(!branch.enabled)throw new Error("Branch is disabled");
       if(!branch.versionId)throw new Error('Publish the Branch definition before running it');
       if(expectedVersionId!==undefined&&branch.versionId!==expectedVersionId)throw new Error('The published workflow version changed. Review the current version before starting a new run.');
       if(branch.chatId)this.chat(branch.chatId);
@@ -1872,8 +1919,13 @@ export class BranchStore {
     })();
   }
   resourceProvisions(): BranchResourceProvision[] {
+    const now = new Date().toISOString();
     const rows=this.rows(`SELECT r.rowid position,r.* FROM branch_resources r JOIN branch_executions e ON e.id=r.execution_id JOIN branches b ON b.id=e.branch_id
-      WHERE r.state='reserved' AND e.cancel_requested=0 AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, new Date().toISOString(),this.provisionCursor);
+      WHERE r.state='reserved' AND e.cancel_requested=0
+        AND NOT EXISTS(SELECT 1 FROM branch_commands c WHERE c.execution_id=r.execution_id
+          AND c.command_key='resource-operation:'||r.creation_key||':chat'
+          AND json_extract(c.result_json,'$.retryAt')>?)
+        AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, now, now, this.provisionCursor);
     if(rows.length)this.provisionCursor=rows[0]!.position;
     return rows.filter(r=>!branchAdmissionHoldsExecution(this.sqlite, r.execution_id)).filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceRelease(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
       const execution = this.execution(r.execution_id)!;
@@ -2187,7 +2239,7 @@ export class BranchStore {
     return this.unitTransaction(()=>{
       if(this.resourceRelease(stepExecutionId,creationKey)!=='ready')return;
       const previous=this.resourceOperation(stepExecutionId,phase);
-      if(previous&&previous.state!=='rolled_back')return;
+      if(previous&&(previous.state!=='rolled_back'||previous.retryAt>new Date().toISOString()))return;
       const r=this.row('SELECT * FROM branch_resources WHERE step_execution_id=?',stepExecutionId)!,token=randomUUID();
       this.writeResourceOperation(r,phase,{schema:'branch-resource-operation.v1',phase,token,state:'running',...(phase==='chat'?{releaseRequired:true,generation:r.generation}:{})});return token;
     }).immediate();
@@ -2242,6 +2294,40 @@ export class BranchStore {
         try{this.reserveResourceCapture(stepExecutionId);}catch(error){this.resourceError(stepExecutionId,error instanceof Error?error.message:'Resource capture intent unavailable');}
       }
     })();
+  }
+  /** Settle a host-observed model preflight refusal, including the old ambiguous receipt. */
+  settleResourceChatModelRejection(
+    stepExecutionId: string, token: string, source: 'preflight' | 'legacy',
+    creationAbsent: (creationKey: string) => boolean,
+  ): boolean {
+    return this.unitTransaction(() => {
+      const resource = this.row('SELECT * FROM branch_resources WHERE step_execution_id=?', stepExecutionId);
+      const operation = this.resourceOperation(stepExecutionId, 'chat');
+      if (!resource || resource.state !== 'reserved' || resource.chat_id || resource.root_agent_id ||
+          !operation || operation.token !== token || operation.generation !== resource.generation ||
+          operation.releaseRequired !== true || !this.resourceOperationAuditMatches(resource, 'chat', operation)) return false;
+      if (source === 'legacy' ? operation.state !== 'unknown' ||
+        operation.error !== CHAT_CREATION_MODEL_UNAVAILABLE || resource.error !== operation.error :
+        operation.state !== 'running' || resource.error !== null) return false;
+
+      const release = this.row('SELECT input_hash,result_json FROM branch_commands WHERE execution_id=? AND command_key=?',
+        resource.execution_id, `resource-release:${resource.creation_key}:${token}`);
+      if (release?.input_hash !== payloadHash({creationKey:resource.creation_key,token}) ||
+          release?.result_json !== stableJson({phase:'chat',token,generation:resource.generation}) ||
+          this.resourceOperation(stepExecutionId, 'import') ||
+          this.row('SELECT 1 FROM branch_resource_members WHERE step_execution_id=?', stepExecutionId) ||
+          this.row('SELECT 1 FROM branch_ephemeral_contexts WHERE step_execution_id=?', stepExecutionId) ||
+          !creationAbsent(resource.creation_key)) return false;
+
+      // Keep the original dispatch and outcome in the append-only checkpoints.
+      const { error: _error, ...receipt } = operation;
+      this.writeResourceOperation(resource, 'chat', {
+        ...receipt, state: 'rolled_back', modelRejection: CHAT_CREATION_MODEL_UNAVAILABLE,
+        retryAt: new Date(Date.now() + 30_000).toISOString(),
+      });
+      this.run('UPDATE branch_resources SET error=NULL WHERE step_execution_id=?', stepExecutionId);
+      return true;
+    }).immediate();
   }
   finishResourceOperation(stepExecutionId:string,phase:'chat'|'import',token:string,error?:unknown):void {
     this.unitTransaction(()=>{
@@ -2646,9 +2732,13 @@ export class BranchStore {
     })();
   }
   execution(id: string): BranchExecutionDto | undefined {
+    return this.readExecution(id, true);
+  }
+
+  private readExecution(id: string, includeCheckpointEvidence = false): BranchExecutionDto | undefined {
     const r = this.row("SELECT * FROM branch_executions WHERE id = ?", id);
     const origin=r?JSON.parse(r.provenance_json):undefined;
-    return r && { ...(origin?.source==='portable_runtime_data'?{runtimeData:{planId:origin.planId,sourceExecutionId:origin.sourceExecutionId,manifestSha256:origin.manifestSha256,held:true as const,currentAuthority:false as const}}:{}),checkpointInvocation:this.checkpointInvocation(id), id: r.id, branchId: r.branch_id, versionId: r.version_id, bindingRevisionId: r.binding_revision_id, configuration: JSON.parse(r.configuration_json), callDepth: r.call_depth, ...(r.parent_execution_id?{parentExecutionId:r.parent_execution_id,parentAttemptId:r.parent_attempt_id}:{}), occurrenceKey: r.occurrence_key, input: r.input_text, inputHash: r.input_hash, state: r.state, admissionSource:origin?.source==='portable_runtime_data'?undefined:r.admission_source, ...(r.admitted_at?{admittedAt:r.admitted_at}:{}), ...(r.state==="queued"&&r.budget_wait&&!r.cancel_requested?{budgetWait:{kind:"execution_budget" as const,branchId:r.branch_id}}:{}), budgetExhausted:Boolean(r.budget_exhausted), revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, ...(r.wait_reason ? { waitReason: r.wait_reason } : {}), ...(r.output_text !== null ? { output: r.output_text } : {}), ...(r.merged_into ? { mergedInto: r.merged_into } : {}), ...(r.cancel_requested&&['queued','running','waiting'].includes(r.state)?{stopping:{outcome:r.requested_outcome==='skipped'||r.requested_outcome==='merged'?r.requested_outcome as 'skipped'|'merged':'canceled' as const}}:{}) };
+    return r && { ...(origin?.source==='portable_runtime_data'?{runtimeData:{planId:origin.planId,sourceExecutionId:origin.sourceExecutionId,manifestSha256:origin.manifestSha256,held:true as const,currentAuthority:false as const}}:{}),...(includeCheckpointEvidence ? {checkpointInvocation:this.checkpointInvocation(id)} : {}), id: r.id, branchId: r.branch_id, versionId: r.version_id, bindingRevisionId: r.binding_revision_id, configuration: JSON.parse(r.configuration_json), callDepth: r.call_depth, ...(r.parent_execution_id?{parentExecutionId:r.parent_execution_id,parentAttemptId:r.parent_attempt_id}:{}), occurrenceKey: r.occurrence_key, input: r.input_text, inputHash: r.input_hash, state: r.state, admissionSource:origin?.source==='portable_runtime_data'?undefined:r.admission_source, ...(r.admitted_at?{admittedAt:r.admitted_at}:{}), ...(r.state==="queued"&&r.budget_wait&&!r.cancel_requested?{budgetWait:{kind:"execution_budget" as const,branchId:r.branch_id}}:{}), budgetExhausted:Boolean(r.budget_exhausted), revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, ...(r.wait_reason ? { waitReason: r.wait_reason } : {}), ...(r.output_text !== null ? { output: r.output_text } : {}), ...(r.merged_into ? { mergedInto: r.merged_into } : {}), ...(r.cancel_requested&&['queued','running','waiting'].includes(r.state)?{stopping:{outcome:r.requested_outcome==='skipped'||r.requested_outcome==='merged'?r.requested_outcome as 'skipped'|'merged':'canceled' as const}}:{}) };
   }
   private scriptEvidence(attemptId:string):import('@ponderosa/core').BranchAttemptDto['scriptEvidence'] {
     const evidence=this.row("SELECT evidence_json FROM branch_checkpoints WHERE kind='script_process_exit' AND transition_key GLOB ? ORDER BY id DESC LIMIT 1",`process-exit:${attemptId}:*`);
@@ -2830,8 +2920,25 @@ export class BranchStore {
       }
     }
     const pending=[...decisions.values()].sort((a,b)=>a.id.localeCompare(b.id));
+    const stepsByRun=new Map<string,string[]>();
+    if(pending.some(decision=>decision.runtimeAction?.approval)){
+      for(const row of this.sqlite.prepare(`${BRANCH_LIVE_REQUEST_LINEAGE_CTE}
+        SELECT DISTINCT run.id run_id,s.id step_id
+        FROM branch_step_executions s JOIN branch_executions e ON e.id=s.execution_id
+        JOIN branch_paths p ON p.id=s.path_id AND p.step_execution_id=s.id
+        JOIN branch_attempts a ON a.step_execution_id=s.id
+        JOIN coordination_requests r ON r.id=a.request_id
+        JOIN scheduler_runs run ON run.id IN (${branchStartedRequestRunsSql('r')})
+        WHERE s.execution_id=:id AND e.cancel_requested=0 AND a.cancel_requested=0 AND a.state='waiting'
+        ORDER BY s.id`).all({id,now:new Date().toISOString()}) as Row[]){
+        const steps=stepsByRun.get(row.run_id)??[];
+        steps.push(row.step_id);stepsByRun.set(row.run_id,steps);
+      }
+    }
+    const approvalSteps=(decision:import('@ponderosa/core').DecisionDto)=>
+      decision.runtimeAction?.approval?stepsByRun.get(decision.coordinationRunId??decision.runId):undefined;
     const decisionGeneration=createHash('sha256');
-    for(const decision of pending)decisionGeneration.update(JSON.stringify([decision.id,decision.status,decision.updatedAt]));
+    for(const decision of pending)decisionGeneration.update(JSON.stringify([decision.id,decision.status,decision.updatedAt,approvalSteps(decision)]));
     // Gate/path/attempt additions checkpoint atomically. Script uncertainty
     // advances existing fences; Request count/versions also cover cleanup and
     // outcomes observed before the next Branch turn.
@@ -2886,7 +2993,10 @@ export class BranchStore {
       id,JSON.stringify(pending.map(decision=>decision.id)),focusGateId??null,id,id,after?.rank??null,after?.rank??null,after?.rank??null,after?.position??null);
     const definition=this.definition(execution),page=rows.slice(0,100);
     const items:BranchExecutionActionsDto['items']=page.map(row=>{
-      if(row.kind==='decision')return {kind:'decision',decision:decisions.get(row.id)!};
+      if(row.kind==='decision'){
+        const decision=decisions.get(row.id)!,stepExecutionIds=approvalSteps(decision);
+        return {kind:'decision',decision,...(stepExecutionIds?.length?{stepExecutionIds}:{})};
+      }
       if(row.kind==='schedule_update'){const occurrence=this.triggers.getTriggerOccurrence(row.id)!,status=this.coordination.branchScheduleUpdateStatus(row.id);return {kind:'schedule_update',occurrenceId:row.id,injectionId:status.injectionId!,eventCount:occurrence.schedule!.eventCount,lastScheduledAt:occurrence.schedule!.lastScheduledAt};}
       const step=this.stepDto(this.row('SELECT * FROM branch_step_executions WHERE id=? AND execution_id=?',row.step_id,id)!);
       if(row.kind==='attempt'){
@@ -3091,20 +3201,50 @@ export class BranchStore {
     return id;
   }
   /** Only the existing scheduler calls this reducer. A bounded scan is not runtime authority. */
-  advance(now = new Date().toISOString()): void {
+  advance(now = new Date().toISOString(), admit = true): void {
     for (const id of this.functionalCursors.keys()) {
       if (!this.row("SELECT 1 FROM branch_executions WHERE id=? AND state IN ('queued','running','waiting')", id)) this.functionalCursors.delete(id);
     }
-    this.advanceScheduledChecks(now);
+    if (admit) this.advanceScheduledChecks(now);
     this.capacityMemo={generation:this.unitGeneration,branches:new Map()};
-    try { this.advanceExecutions(now); } finally { this.capacityMemo=undefined; }
+    try { this.advanceExecutions(now, admit); } finally { this.capacityMemo=undefined; }
   }
-  private advanceExecutions(now:string):void {
-    let batch = this.rows("SELECT rowid AS position, id FROM branch_executions WHERE state IN ('queued','running','waiting') AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 100", this.advanceCursor, this.advanceCeiling);
+  private isApprovalParked(id: string): boolean {
+    // A gate resolution is a selected write. Other runnable or independently
+    // changing work must remain visible to the reducer.
+    return Boolean(this.row(`SELECT 1 FROM branch_executions e
+      WHERE e.id=? AND e.state='waiting' AND e.cancel_requested=0
+        AND EXISTS(SELECT 1 FROM branch_step_executions s JOIN branch_gates g ON g.step_execution_id=s.id
+          WHERE s.execution_id=e.id AND g.state='waiting')
+        AND NOT EXISTS(SELECT 1 FROM branch_paths p WHERE p.execution_id=e.id AND (
+          p.state IN ('active','canceling') OR p.state='waiting' AND NOT EXISTS(
+            SELECT 1 FROM branch_gates g WHERE g.step_execution_id=p.step_execution_id AND g.state='waiting')))
+        AND NOT EXISTS(SELECT 1 FROM branch_step_executions s JOIN branch_attempts a ON a.step_execution_id=s.id
+          WHERE s.execution_id=e.id AND a.state IN ('prepared','waiting') AND a.cancel_requested=0
+            AND NOT EXISTS(SELECT 1 FROM branch_gates g WHERE g.step_execution_id=s.id AND g.attempt_id=a.id AND g.state='waiting'))
+        AND NOT EXISTS(SELECT 1 FROM branch_map_invocations m WHERE m.execution_id=e.id AND m.state='open')
+        AND NOT EXISTS(SELECT 1 FROM branch_executions child WHERE child.parent_execution_id=e.id
+          AND child.state IN ('queued','running','waiting'))`, id));
+  }
+
+  private advanceExecutions(now:string, admit:boolean):void {
+    // A raw transaction can roll back changes after this call. Use only its
+    // current visible state, without consulting or populating the parked set.
+    const parked = JSON.stringify(this.sqlite.inTransaction ? [] : [...this.approvalParked]);
+    // Chat deletion can start outside a Branch unit, so always admit it for cancellation.
+    const select = `SELECT e.rowid AS position, e.id FROM branch_executions e
+      WHERE e.state IN ('queued','running','waiting') AND e.rowid > ? AND e.rowid <= ?
+        AND (e.state!='waiting' OR e.cancel_requested!=0 OR e.id NOT IN (SELECT value FROM json_each(?))
+          OR EXISTS(SELECT 1 FROM branches b WHERE b.id=e.branch_id AND b.chat_id!=''
+            AND NOT EXISTS(SELECT 1 FROM conversations c WHERE c.id=b.chat_id
+              AND NOT EXISTS(SELECT 1 FROM project_deletion_pending p WHERE p.project_id=c.project_id)
+              AND NOT EXISTS(SELECT 1 FROM conversation_deletion_receipts d WHERE d.conversation_id=c.id))))
+      ORDER BY e.rowid LIMIT 100`;
+    let batch = this.rows(select, this.advanceCursor, this.advanceCeiling, parked);
     if (!batch.length) {
       this.advanceCursor = 0;
       this.advanceCeiling = this.row("SELECT COALESCE(MAX(rowid), 0) AS last FROM branch_executions")!.last;
-      batch = this.rows("SELECT rowid AS position, id FROM branch_executions WHERE state IN ('queued','running','waiting') ORDER BY rowid LIMIT 100");
+      batch = this.rows(select, this.advanceCursor, this.advanceCeiling, parked);
     }
     for (const row of batch) {
       this.advanceCursor = row.position;
@@ -3113,7 +3253,7 @@ export class BranchStore {
       for (let turn = 0; turn < 250; turn++) {
         const generation = this.unitGeneration;
         this.unitTransaction(() => {
-          let execution = this.execution(row.id)!;
+          let execution = this.readExecution(row.id)!;
           if(!['queued','running','waiting'].includes(execution.state))return;
           if(this.row("SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key='portable-runtime-data'",execution.id))return;
           const branch = this.getBranch(execution.branchId)!;
@@ -3127,8 +3267,8 @@ export class BranchStore {
             JOIN branch_step_executions s ON s.id=a.step_execution_id
             WHERE s.execution_id=? AND a.state IN ('prepared','waiting') AND a.cancel_requested=0
               AND NOT EXISTS(SELECT 1 FROM branch_gates g WHERE g.attempt_id=a.id AND g.state='waiting')`,execution.id)){
-            if(observed.request_id)this.reduceObservedRequest(execution,observed,now);
-            else {
+            if(observed.request_id)this.reduceObservedRequest(execution,observed,now,admit);
+            else if(admit) {
               const selected=this.definition(execution).steps.find(s=>s.id===observed.step_id);
               if(selected?.kind==='agent' && selected.jobHandling==='steer')this.reduceBranchGuidance(execution,observed,now);
               const step=this.definition(execution).steps.find(s=>s.id===observed.step_id)!;
@@ -3136,11 +3276,12 @@ export class BranchStore {
             }
             if(this.unit?.written.size){this.aggregate(execution.id,now);return;}
           }
-          if(this.resumeCheckpointInvocation(execution.id))return;
+          if(!admit)return;
+          if(this.resumeObservedFailure(execution,now) || this.resumeCheckpointInvocation(execution.id))return;
           // A full Branch admits no queued sibling either; yield before readiness and FIFO scans.
           if(execution.state==='queued'&&!this.hasRunnableCapacity(execution.id))return;
           if (!this.functionalReady(execution.id)) return;
-          if(execution.state==='queued')execution=this.execution(this.executionBudgets.selectForStart(execution,now,id=>this.hasRunnableCapacity(id)))!;
+          if(execution.state==='queued')execution=this.readExecution(this.executionBudgets.selectForStart(execution,now,id=>this.hasRunnableCapacity(id)))!;
           if (!this.functionalReady(execution.id)) return;
           const definition = this.definition(execution);
           if (execution.state === "queued") {
@@ -3257,7 +3398,13 @@ export class BranchStore {
           else if (this.drivePaths(execution.id, now)) cursor.preferAttempt = true;
           this.aggregate(execution.id, now);
         }).immediate();
-        if (generation === this.unitGeneration) break;
+        if (generation === this.unitGeneration) {
+          if (!this.sqlite.inTransaction && this.isApprovalParked(row.id)) {
+            this.approvalParked.add(row.id);
+            this.functionalCursors.delete(row.id);
+          }
+          break;
+        }
         // Ambient raw transactions cannot expose intermediate committed frontiers.
         if (this.sqlite.inTransaction) break;
       }
@@ -3307,7 +3454,7 @@ export class BranchStore {
     }
   }
   /** Already-observed outcomes bypass functional checkpoint permits and ready controls. */
-  private reduceObservedRequest(execution:BranchExecutionDto,attempt:Row,now:string):void {
+  private reduceObservedRequest(execution:BranchExecutionDto,attempt:Row,now:string,admit:boolean):void {
     const step=this.definition(execution).steps.find(s=>s.id===attempt.step_id)!;
     if(step.kind!=='agent'&&attempt.purpose!=='recovery')return;
 
@@ -3337,7 +3484,7 @@ export class BranchStore {
           JOIN provider_inputs submitted ON submitted.scheduler_run_id=attached.run_id
           WHERE source.request_id=? AND submitted.execution_id=? AND submitted.agent_id=?`,
           attempt.request_id,event.sender.executionId,request.recipient_agent_id));
-      if(!authored){this.run("UPDATE branch_attempts SET error='Required user Communication is missing or belongs to another Request Run' WHERE id=?",attempt.id);this.finish(attempt.id,{failed:true},now);return;}
+      if(!authored){this.run("UPDATE branch_attempts SET error='Required user Communication is missing or belongs to another Request Run' WHERE id=?",attempt.id);this.finish(attempt.id,{failed:true},now,"failure",admit);return;}
       this.checkpoint(execution.id,`communication:${attempt.id}`,'user_communication_verified',{attemptId:attempt.id,requestId:attempt.request_id,communicationEventId:event!.eventId},now);
     }
     let output: string | undefined;
@@ -3354,8 +3501,23 @@ export class BranchStore {
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);}
       catch(error){this.waitPath(attempt.path_id);this.run('UPDATE branch_attempts SET error=? WHERE id=?',`State update rejected: ${(error as Error).message}; explicit reconciliation required`,attempt.id);return;}
     }
-    this.finish(attempt.id,result,now);
-
+    this.finish(attempt.id,result,now,undefined,admit);
+  }
+  /** Apply a failure policy only after admission resumes; the earlier result is already saved. */
+  private resumeObservedFailure(execution:BranchExecutionDto,now:string):boolean {
+    const attempt=this.row(`SELECT a.*,s.step_id,s.input_text,s.path_id FROM branch_attempts a
+      JOIN branch_step_executions s ON s.id=a.step_execution_id
+      JOIN branch_paths p ON p.id=s.path_id AND p.step_execution_id=s.id AND p.state='waiting'
+      JOIN branch_checkpoints c ON c.execution_id=s.execution_id AND c.transition_key='failure-held:'||a.id
+      WHERE s.execution_id=? AND a.state='failed' AND a.cancel_requested=0
+        AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=s.id AND newer.number>a.number)
+        AND NOT EXISTS(SELECT 1 FROM branch_checkpoints released
+          WHERE released.execution_id=s.execution_id AND released.transition_key='failure-released:'||a.id)
+      ORDER BY c.id LIMIT 1`,execution.id);
+    if(!attempt)return false;
+    this.checkpoint(execution.id,`failure-released:${attempt.id}`,'failure_policy_released',{attemptId:attempt.id},now);
+    this.routeSettledResult(execution,attempt,JSON.parse(attempt.result_json),"failure",now,true);
+    return true;
   }
   /** Reuse occurrence admission and exact scheduler steering; held checks are not executions. */
   private advanceScheduledChecks(now:string):void {
@@ -3412,9 +3574,9 @@ export class BranchStore {
       }
     }
   }
-  private finish(attemptId: string, result: BranchResult, now: string, outcome = result.failed ? "failure" : "success"): void {
+  private finish(attemptId: string, result: BranchResult, now: string, outcome = result.failed ? "failure" : "success", admit = true): void {
     const attempt = this.row("SELECT a.*, s.execution_id, s.step_id, s.path_id, s.input_text FROM branch_attempts a JOIN branch_step_executions s ON s.id = a.step_execution_id WHERE a.id = ?", attemptId)!;
-    const execution = this.execution(attempt.execution_id)!;
+    const execution = this.readExecution(attempt.execution_id)!;
     if (!["running", "waiting"].includes(execution.state) || attempt.cancel_requested) throw new Error("Execution no longer accepts results");
     const definition = this.definition(execution), step = definition.steps.find(s => s.id === attempt.step_id)!;
     result=branchStateResult(definition,this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);
@@ -3423,15 +3585,27 @@ export class BranchStore {
     this.run("UPDATE branch_step_executions SET state = ?, result_json = ? WHERE id = ?", state, stableJson(result), attempt.step_execution_id);
     this.selectedWrite(execution.id);
     this.checkpoint(execution.id, `settled:${attemptId}`, "step_settled", { attemptId, result }, now);
+    this.routeSettledResult(execution,attempt,result,outcome,now,admit);
+  }
+  private routeSettledResult(execution:BranchExecutionDto,attempt:Row,result:BranchResult,outcome:string,now:string,admit:boolean):void {
+    const definition=this.definition(execution),step=definition.steps.find(s=>s.id===attempt.step_id)!;
     const edge = definition.edges.find(e => e.from === step.id && e.on === outcome);
     const policy = step.failure ?? definition.policy.failure;
     if (result.failed && !edge && outcome === "failure") {
-      if (policy.action === "retry" && attempt.number < policy.maxAttempts && !attempt.runtime_outcome_json) {
+      const willRetry=policy.action==="retry" && attempt.number<policy.maxAttempts && !attempt.runtime_outcome_json;
+      const willRecover=policy.action==="recover" && attempt.number<=policy.maxAttempts;
+      if(!admit&&(willRetry||willRecover||policy.action==="ask_human")){
+        this.checkpoint(execution.id,`failure-held:${attempt.id}`,'failure_policy_held',{attemptId:attempt.id},now);
+        this.waitPath(attempt.path_id);
+        this.aggregate(execution.id,now);
+        return;
+      }
+      if (policy.action === "retry" && willRetry) {
         const id = this.newAttempt(attempt.step_execution_id, attempt.input_text, now, policy.delayMs);
         if(policy.freshContext)this.run("UPDATE branch_resources SET retry_draining=1 WHERE step_execution_id=? AND state='active'",attempt.step_execution_id);
         this.checkpoint(execution.id, `retry:${id}`, "retry_scheduled", { attemptId: id, delayMs: policy.delayMs }, now); this.aggregate(execution.id, now); return;
       }
-      if (policy.action === "recover" && attempt.number <= policy.maxAttempts) {
+      if (policy.action === "recover" && willRecover) {
         const id = this.newAttempt(attempt.step_execution_id, attempt.input_text, now, 0, "recovery");
         this.checkpoint(execution.id, `recovery:${id}`, "recovery_requested", { attemptId: id }, now); this.aggregate(execution.id, now); return;
       }
@@ -3495,7 +3669,7 @@ export class BranchStore {
   /** Admit pending items without reserving provider/Script capacity for the full list. */
   private dispatchMaps(executionId:string,now:string):void {
     if(this.row('SELECT cancel_requested FROM branch_executions WHERE id=?',executionId)?.cancel_requested)return;
-    const execution=this.execution(executionId)!;
+    const execution=this.readExecution(executionId)!;
     if(!this.hasRunnableCapacity(executionId))return;
     const definition=this.definition(execution);
     for(const map of this.rows("SELECT * FROM branch_map_invocations WHERE execution_id=? AND state='open'",executionId)){
@@ -3515,7 +3689,7 @@ export class BranchStore {
     }
   }
   private drivePaths(executionId: string, now: string): boolean {
-    const execution = this.execution(executionId)!, definition = this.definition(execution);
+    const execution = this.readExecution(executionId)!, definition = this.definition(execution);
     const cursor = this.functionalCursors.get(executionId)!;
     this.dispatchMaps(executionId,now);
     if(this.unit?.written.size)return true;
@@ -3606,7 +3780,7 @@ export class BranchStore {
     if(mapItem)this.checkpoint(path.execution_id,`map-settled:${mapItem.id}`,outcome==='completed'?'map_item_completed':'map_item_failed',{mapInvocationId:fork.id,itemId:mapItem.id,index:mapItem.item_index,pathId:path.id,outcome},now);
     this.updateMapState(fork.id);
     if (fork.state !== "open") return;
-    const execution = this.execution(path.execution_id)!, definition = this.definition(execution);
+    const execution = this.readExecution(path.execution_id)!, definition = this.definition(execution);
     const join = definition.controls.find(c => c.id === fork.join_id);
     if (join?.kind !== "join") throw new Error("Missing paired join");
     const childCount=this.row('SELECT COUNT(*) n FROM branch_paths WHERE fork_invocation_id=?',fork.id)!.n;
@@ -3668,7 +3842,7 @@ export class BranchStore {
     this.followEdge(fork.parent_path_id, edge, result.output ?? "", result, now);
   }
   private aggregate(id: string, now: string): void {
-    const execution = this.execution(id)!;
+    const execution = this.readExecution(id)!;
     const row = this.row("SELECT cancel_requested, requested_outcome FROM branch_executions WHERE id = ?", id)!;
     const paths = this.rows("SELECT * FROM branch_paths WHERE execution_id = ?", id);
     if (!paths.length && execution.state === "queued" && !row.cancel_requested) return;
@@ -3694,7 +3868,7 @@ export class BranchStore {
     }
     if (execution.state !== state || (execution.waitReason ?? null) !== reason) {
       this.state(id, state, now, reason);
-      if (!["queued", "running", "waiting"].includes(state)) this.checkpoint(id, `terminal:${execution.revision + 1}`, state, { output: this.execution(id)?.output }, now);
+      if (!["queued", "running", "waiting"].includes(state)) this.checkpoint(id, `terminal:${execution.revision + 1}`, state, { output: this.readExecution(id)?.output }, now);
     }
   }
   private openGate(attempt: Row, executionId: string, prompt: string, proposal: string, choices: string[] | undefined, purpose: string, now: string): void {
@@ -4407,11 +4581,32 @@ export class BranchStore {
     this.unitTransaction(()=>{
       const branch=this.getBranch(branchId);
       if(typeof enabled!=='boolean'||!branch)throw new Error('Invalid Branch availability');
+      if(enabled&&!branch.enabled&&branch.assistantDraftRevision!==undefined)throw new Error('Review and enable this workflow explicitly.');
       // Accepted file events retain their original binding and configuration.
       // Seal before pausing admission; later edits must not reinterpret them.
       if(!enabled&&branch.enabled&&branch.triggerId&&this.triggers.getTriggerDefinition(branch.triggerId)?.sourceKind==='filesystem')this.triggers.flushFilesystemTriggerBurst(branch.triggerId);
       this.run("UPDATE branches SET enabled=? WHERE id=? AND deleting=0",enabled?1:0,branchId);
+      if(!enabled&&branch.enabled&&branch.assistantDraftRevision!==undefined){
+        if(branch.triggerId)this.triggers.updateTriggerDefinition(branch.triggerId,{enabled:false});
+        this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1 WHERE id=?',branchId);
+      }
     })();
+  }
+  activateAssistantDraft(branchId:string,expected:Pick<BranchDto,'versionId'|'bindingRevisionId'|'assistantDraftRevision'>,automatic:boolean,schedule?:{sourceConfig:TriggerSourceConfig;nextFireAt?:string}):BranchDto {
+    return this.unitTransaction(()=>{
+      const branch=this.getBranch(branchId),draft=this.assistantDraft(branchId);
+      if(!branch||branch.enabled||!draft||draft.definition||branch.versionId!==expected.versionId||!branch.versionId||
+        branch.bindingRevisionId!==expected.bindingRevisionId||draft.revision!==expected.assistantDraftRevision||
+        this.row('SELECT deleting FROM branches WHERE id=?',branchId)?.deleting)
+        throw new Error('The reviewed workflow changed. Review it again before enabling.');
+      if(automatic){
+        if(!branch.triggerId||!schedule)throw new Error('The reviewed trigger is unavailable.');
+        this.triggers.updateTriggerDefinition(branch.triggerId,{enabled:true,...schedule,nextFireAt:schedule.nextFireAt??null});
+      }
+      this.run('UPDATE branches SET enabled=1 WHERE id=?',branchId);
+      this.run('UPDATE branches SET assistant_draft_revision=assistant_draft_revision+1 WHERE id=?',branchId);
+      return this.getBranch(branchId)!;
+    }).immediate();
   }
   private text(execution:BranchExecutionDto,value:string):string { return interpolateBranchText(value,this.definition(execution),execution.configuration!); }
   private ancestors(id:string):Row[] {

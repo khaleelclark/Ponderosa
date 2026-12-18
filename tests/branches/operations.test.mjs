@@ -11,6 +11,7 @@ import {CoordinationV3Scheduler} from '../../apps/server/dist/coordination-v3-sc
 import {branchOperationalSummary} from '../../apps/server/dist/branch-operations.js';
 import {previewBranchExecutionActions} from '../../apps/server/dist/branch-detail-preview.js';
 import {registerBranchRoutes} from '../../apps/server/dist/routes/branches.js';
+import {reconcileSettingsTransitionReservations,transitionFingerprint} from '../../apps/server/dist/context-transition-admission.js';
 
 const healthy={authentication:'authenticated',intakeReady:true};
 function fixture(t,width=1){
@@ -410,6 +411,57 @@ test('a held overdue retry reports its exact step and resumes the same Request a
  f.pass();
 });
 
+test('a versioned preflight rechecks a held Branch Request after an already accepted Resume',t=>{
+ const f=fixture(t);f.branches.advance();
+ const {requestId}=f.branches.detail(f.execution.id).attempts[0];
+ const {activationId}=f.coordination.peekNextRunnable();
+ const projectId=f.project.id,agentId=f.agent.id,expectedHold='a'.repeat(64);
+ const target={projectId,agentId,activationId};
+ const command={projectId,requestId,expectedActivationId:activationId,expectedHold,idempotencyKey:'already-accepted'};
+ const held=()=>f.coordination.holdSettingsTransitionReservation({...target,fingerprint:expectedHold});
+
+ assert.equal(held(),true);
+ assert.deepEqual(f.coordination.retryHeldSettingsTransitionRequest(command),{
+  accepted:true,replayed:false,activationId,targetAgentId:agentId,
+ });
+ assert.equal(held(),true,'the old preflight returned to the same hold');
+
+ const store=new AgentStore(f.root);
+ try{
+  const coordinationV3=new CoordinationV3Store(store.sqlite);
+  const branches=new BranchStore(store.sqlite,coordinationV3);
+  const ctx={app:{},store,coordinationV3,workspace:{
+   getPreferences:()=>({}),getNotificationByDedupeKey:()=>undefined,forEachNotification(){},
+  }};
+  assert.equal(coordinationV3.retryHeldSettingsTransitionRequest(command).replayed,true);
+  assert.equal(coordinationV3.peekNextRunnable(),undefined,'the saved receipt does not mutate the new hold');
+  assert.equal(coordinationV3.settingsTransitionReservationHeld({...target,fingerprint:expectedHold}),true);
+  assert.notEqual(transitionFingerprint(ctx,projectId,agentId,activationId),expectedHold);
+
+  reconcileSettingsTransitionReservations(ctx);
+  assert.equal(coordinationV3.settingsTransitionRequestHold({projectId,requestId}),undefined);
+  assert.ok(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending' AND source_id='preflight'").get(activationId));
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs').get().n,0,'reconciliation only permits admission checks');
+
+  const resumed=coordinationV3.leaseNextRun({workerId:'resumed-original-request'});
+  assert.deepEqual(resumed.activationIds,[activationId]);
+  coordinationV3.markRunStarted(resumed.runId,resumed.fencingToken);
+  coordinationV3.preparePromptInjection({...resumed,prompt:'Run the original step'});
+  coordinationV3.markPromptSubmitted(resumed);
+  coordinationV3.acknowledgePromptInjection(resumed);
+  coordinationV3.updateRequest({requestId,updateId:'verified-result',kind:'completed',actor:{kind:'agent',id:agentId},payload:{text:'Original request completed'}});
+  coordinationV3.completeRun(resumed.runId,resumed.fencingToken);
+  branches.advance();
+
+  assert.equal(coordinationV3.retryHeldSettingsTransitionRequest(command).replayed,true);
+  reconcileSettingsTransitionReservations(ctx);
+  assert.equal(coordinationV3.leaseNextRun({workerId:'replay'}),undefined);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=? AND consumed_at IS NOT NULL').get(activationId).n,1);
+  assert.equal(branches.detail(f.execution.id).steps[0].result.output,'Original request completed');
+ }finally{store.close();}
+ f.pass();
+});
+
 test('an unacknowledged provider send does not make a held Branch Request retryable',async t=>{
  const f=fixture(t);f.branches.advance();
  const attempt=f.branches.detail(f.execution.id).attempts[0];
@@ -536,6 +588,82 @@ test('Branch provider admission rechecks after async preflight and leases the sa
  await scheduler.drainOnce();
  assert.equal(dispatches,1);
  assert.equal(f.store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs').get().n,1);
+ f.pass();
+});
+
+test('a scope revoked after scheduler preflight cannot lease or dispatch', async t => {
+ const f=fixture(t);f.branches.advance();
+ const candidate=f.coordination.peekNextRunnable();
+ assert.equal(candidate.scopeKey,`conversation:${f.chat.id}`);
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async()=>assert.fail('revoked scope ran'),{
+  workerId:'scope-race',
+  maintainRunAdmission:()=>f.coordination.maintainRunAdmission(),
+  blockedAgentIds:()=>f.coordination.peekNextRunnable()?[]:null,
+  prepareRunAdmission:async()=>{
+   await Promise.resolve();
+   f.store.sqlite.prepare('DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?')
+    .run(f.agent.id,f.chat.id);
+   return candidate.activationId;
+  },
+ });
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs').get().n,0);
+ assert.equal(f.store.sqlite.prepare('SELECT terminal_outcome FROM agent_activations WHERE id=?').get(candidate.activationId).terminal_outcome,'recipient_unavailable');
+ f.pass();
+});
+
+for (const revoked of ['scope', 'expiry']) test(`provider submission refuses a changed ${revoked} after lease`, t => {
+ const f=fixture(t);f.branches.advance();
+ const now=new Date().toISOString();
+ const lease=f.coordination.leaseNextRun({workerId:'submission-race',now,leaseMs:1_000});
+ assert.ok(lease);
+ f.coordination.preparePromptInjection({...lease,prompt:'Still unsent',now});
+ if (revoked==='scope') f.store.sqlite.prepare(
+  'DELETE FROM agent_conversation_memberships WHERE agent_id=? AND conversation_id=?',
+ ).run(f.agent.id,f.chat.id);
+ const submissionTime=revoked==='expiry'?new Date(Date.parse(now)+1_000).toISOString():now;
+ assert.throws(()=>f.coordination.markPromptSubmitted({...lease,now:submissionTime}),/no longer authorized/);
+ const row=f.store.sqlite.prepare('SELECT state, submitted_at FROM scheduler_prompt_injections WHERE id=?').get(lease.injectionId);
+ assert.deepEqual(row,{state:'pending',submitted_at:null});
+ f.pass();
+});
+
+test('maintenance can make a candidate eligible before empty-pass selection', async t => {
+ const f=fixture(t);
+ let dispatches=0;
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async lease=>{
+  dispatches++;
+  f.coordination.markPromptSubmitted(lease);
+  f.coordination.acknowledgePromptInjection(lease);
+  return {accepted:true};
+ },{workerId:'maintenance-wake',maintainRunAdmission:()=>{
+  f.coordination.maintainRunAdmission();
+  f.branches.advance();
+ },blockedAgentIds:()=>f.coordination.peekNextRunnable()?[]:null,
+ prepareRunAdmission:async()=>f.coordination.peekNextRunnable()?.activationId??null});
+ assert.equal(f.coordination.peekNextRunnable(),undefined);
+ assert.equal(await scheduler.drainOnce(),1);
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(dispatches,1);
+ f.pass();
+});
+
+test('negative preflight preserves maintenance without repeating the Run lease path', async t => {
+ const f=fixture(t);f.branches.advance();
+ let maintenancePasses=0;
+ const lease=f.coordination.leaseNextRun.bind(f.coordination);
+ f.coordination.leaseNextRun=()=>assert.fail('empty preflight repeated the lease path');
+ const scheduler=new CoordinationV3Scheduler(f.coordination,async()=>assert.fail('unexpected dispatch'),{
+  workerId:'empty-pass',maintainRunAdmission:()=>{
+   maintenancePasses++;
+   f.coordination.maintainRunAdmission();
+  },blockedAgentIds:()=>[],prepareRunAdmission:async()=>null,
+ });
+ assert.equal(await scheduler.drainOnce(),0);
+ assert.equal(maintenancePasses,1);
+ f.coordination.leaseNextRun=lease;
+ assert.ok(f.coordination.peekNextRunnable(),'held work stays queued');
  f.pass();
 });
 

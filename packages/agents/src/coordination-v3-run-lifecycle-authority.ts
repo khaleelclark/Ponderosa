@@ -1,3 +1,5 @@
+import { assertCanonicalRefreshDispatch } from "./coordination-v3-canonical-refresh.js";
+import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
 import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js";
 import { currentRequestAttachmentSql } from "./coordination-v3-request-lineage.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
@@ -51,6 +53,7 @@ export class CoordinationV3RunLifecycleAuthority {
   constructor(
     private readonly sqlite: Database.Database,
     private readonly support: CoordinationV3StoreSupport,
+    private readonly scopeAuthority: CoordinationV3RuntimeScopeAuthority,
     private readonly questionAuthority: CoordinationV3QuestionAuthority,
     private readonly activationLifecycle: CoordinationV3ActivationLifecycleAuthority,
     private readonly updateRequest: (input: UpdateRequestV3Input) => unknown,
@@ -262,6 +265,11 @@ export class CoordinationV3RunLifecycleAuthority {
         input.runId,
         input.fencingToken,
       );
+      assertCanonicalRefreshDispatch(this.sqlite, this.scopeAuthority, {
+        agentId: String(run.agent_id), projectId: String(run.project_id), scopeKey: String(run.scope_key),
+        activationIds: this.activationIdsForInjection(input.injectionId, input.runId),
+        runId: input.runId, providerSessionId: input.providerSessionId,
+      });
       const changed = this.sqlite.prepare(`
         UPDATE scheduler_prompt_injections
         SET state = 'submitted',
@@ -398,7 +406,7 @@ export class CoordinationV3RunLifecycleAuthority {
       this.sqlite.prepare(`
         UPDATE agent_activations AS a SET available_at = ?, updated_at = ?
         WHERE a.id IN (SELECT activation_id FROM scheduler_run_activations WHERE run_id = ?)
-          AND a.state = 'retry_pending' AND a.kind = 'human_message' AND a.prompt_class = 'human'
+          AND a.state = 'retry_pending'
           AND a.dispatch_policy = 'steer_or_run' AND a.steering_wait_reason = 'provider_not_ready'
           AND a.available_at > ? AND ${transitionUnsubmittedActivationSql('a')}
       `).run(now, now, runId, now);

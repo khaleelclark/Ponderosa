@@ -1,4 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { queryKeys } from "./queryKeys";
 
 export function browserPageIsVisible(): boolean {
   return typeof document === "undefined" || document.visibilityState === "visible";
@@ -31,8 +32,11 @@ export function invalidateForBrowserPage(
   queryKey: readonly unknown[],
   visible = browserPageIsVisible(),
 ): void {
+  const receiptRead = queryKey[0] === queryKeys.conversations.activeDeliveryReceiptsAll[0];
   void queryClient.invalidateQueries({
     queryKey,
+    ...(receiptRead ? {predicate: (query: {state:{errorUpdatedAt:number}}) =>
+      Date.now()-query.state.errorUpdatedAt>=5_000} : {}),
     ...(visible ? {} : { refetchType: "none" as const }),
-  });
+  }, receiptRead ? {cancelRefetch:false} : undefined);
 }

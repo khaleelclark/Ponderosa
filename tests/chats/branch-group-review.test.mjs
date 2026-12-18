@@ -1,7 +1,7 @@
 import '../shared/web-typescript-loader.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {groupPreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal} from '../../apps/web/src/components/branches/branchGroupReview.ts';
+import {groupPreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal} from '../../apps/web/src/components/branches/branchGroupReviewState.ts';
 import {BranchGroupClient} from '../../packages/core/src/branch-group-client.ts';
 const hash='a'.repeat(64),input={commandKey:'prepare',checkpointId:4,expectedHash:hash,reconcileEffects:true};
 const command={kind:'capture',body:{commandKey:'capture',reviewHash:hash,versionId:'version'},resourceStepIds:['step0','step1']};

@@ -6,12 +6,12 @@ import {once} from 'node:events';
 import net from 'node:net';
 import {CapabilityPolicyStore} from '../../packages/agents/dist/index.js';
 import {CAPABILITY_IDS} from '../../packages/core/dist/index.js';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {createRequire} from 'node:module';
 const {PonderosaMemory}=await import(createRequire(new URL('../../apps/server/package.json',import.meta.url)).resolve('@local-memory/mcp-node-private/ponderosa'));
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { AgentStore, CoordinationV3Store, BranchStore } from '../../packages/agents/dist/index.js';
 import { createServer } from '../../apps/server/dist/app.js';
 import { isAgentStreamEvent } from '../../apps/server/dist/sse.js';
@@ -131,7 +131,7 @@ async function fixture(options={},runCheck){
     reached=true;await gate;
     const result=await app.inject({method:'POST',url:'/api/agent-messages',headers:memoryHeaders,payload:{text:options.retainedMemory&&starts>1?(fresh?'Fresh canonical context.':'Remembered revoked memory.'):'Canonical fallback.',...(fence?{steeringInjectionId:fence}:{})}});
     fallbackResult={statusCode:result.statusCode,body:result.body};
-    if(options.cancelled)assert.ok([401,409].includes(result.statusCode),result.body);else assert.equal(result.statusCode,200,result.body);
+    if(options.cancelled||options.grantRevocation)assert.ok([401,409].includes(result.statusCode),result.body);else assert.equal(result.statusCode,200,result.body);
     // The retained-session voice fixture supplies an exact completed-turn
     // checkpoint; it must not assume an unmeasured session has zero occupancy.
     if(generation)yield {type:'context_usage',providerSessionId:generation,providerSessionGeneration:generation,usedTokens:1000,windowTokens:200000,requestOutputIncluded:true};
@@ -171,6 +171,7 @@ async function fixture(options={},runCheck){
     yield* mapCodexAppServerNotification({method:'item/completed',params:{item:{type:'dynamicToolCall',id:'voice-authorize',tool:replyTool.name,success:true,contentItems:[{text:authorization.text,type:'inputText'}]}}},dir);
    }
    if(options.overflow)yield candidate('delta','x'.repeat(10001));
+   if(options.workAt==='afterOverflow')yield* work();
    reached=true; await gate;
    // Deliberately yield late bytes even after abort; host must fence them.
    yield* responseEvents('delta','Second phrase.');yield* responseEvents('complete','First stable phrase. Second phrase.');
@@ -181,7 +182,25 @@ async function fixture(options={},runCheck){
  try{
  // This inert voice fixture exercises voice authority, not the live CI
  // host's pressure. Admission holds/recovery are tested with explicit samples.
+ const previousPocketAssets=process.env.PONDEROSA_POCKET_ASSETS;
+ if(options.pocketAudio){
+  const assets=path.join(dir,'pocket-fixture');
+  await mkdir(path.join(assets,'model','test_wavs'),{recursive:true});
+  await mkdir(path.join(assets,'node_modules','sherpa-onnx-node'),{recursive:true});
+  await writeFile(path.join(assets,'model','test_wavs','bria.wav'),'fixture');
+  await writeFile(path.join(assets,'node_modules','sherpa-onnx-node','index.js'),`
+   exports.readWave = () => ({samples: new Float32Array(8), sampleRate: 24000});
+   exports.GenerationConfig = class {};
+   exports.OfflineTts = class {generate(){return {samples:new Float32Array(6000).fill(.2),sampleRate:24000};}};
+  `);
+  process.env.PONDEROSA_POCKET_ASSETS=assets;
+ }
+ try{
  app=createServer({resourceAdmissionObservation:{sample:async()=>({availableBytes:8*1024**3,memoryFullPercent:0,ioFullPercent:0,source:'linux_host'})},dataDir:path.join(dir,'data'),store,authToken:token,engines:[{adapter,authStatus:async()=>({authenticated:true})}],logger:false,...(options.memory?{localMemory:{chromaUrl:await isolatedChroma(),collectionPrefix:'voice_'+branch.id.replaceAll('-',''),modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR ?? path.join(tmpdir(),'unconfigured-memory-models'),stateDirectory:path.join(dir,'memory-policy'),provision:true}}:{}),communicationV3:{pollMs:10}});
+ }finally{
+  if(previousPocketAssets===undefined)delete process.env.PONDEROSA_POCKET_ASSETS;
+  else process.env.PONDEROSA_POCKET_ASSETS=previousPocketAssets;
+ }
  app.addHook('onSend',async(request,reply,payload)=>{if(request.url===replyUrl)armed={statusCode:reply.statusCode,body:typeof payload==='string'?payload:JSON.stringify(payload)};return payload;});
  if(options.observePublication)app.addHook('onSend',async(request,reply,payload)=>{if(request.url==='/api/agent-messages'&&reply.statusCode===200)await options.observePublication({app,store,coord,payload:typeof payload==='string'?JSON.parse(payload):payload});return payload;});
  const memoryUrl='/api/agent-local-memory';
@@ -426,14 +445,94 @@ for(const operation of ['update','forget'])test(`memory ${operation} invalidates
  console.log('MEMORY STREAM ORACLE',JSON.stringify({operation,runId:early.runId,failedSequence:failure.seq,originalCanonicalReplies:original.length}));
 }));
 
-for(const mode of ['policy','grant'])test(`memory ${mode} invalidates the paused stream without another provider chunk`,async()=>fixture({memory:true,global:mode==='grant'},async f=>{
+test('memory policy invalidates the paused stream without another provider chunk',async()=>fixture({memory:true},async f=>{
  const early=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();assert.equal(early.reply.state,'streaming');
- if(mode==='grant'){
-  const revoke=await f.app.inject({method:'PUT',url:'/api/branches/engine/local-memory/grants/'+f.chat.id,headers:f.headers,payload:{readGlobal:false,expectedRevision:1}});assert.equal(revoke.statusCode,200,revoke.body);
- }
- if(mode==='policy')new CapabilityPolicyStore(f.store.sqlite).put({scopeKind:'agent',scopeId:f.agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.memoryRead]});
- await boundedWait(()=>f.store.readEvents(f.agent.id).some(e=>e.event.type==='voice_reply'&&e.event.reply.failureReason==='context_changed'),`paused stream ${mode} notice`);
+ new CapabilityPolicyStore(f.store.sqlite).put({scopeKind:'agent',scopeId:f.agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.memoryRead]});
+ await boundedWait(()=>f.store.readEvents(f.agent.id).some(e=>e.event.type==='voice_reply'&&e.event.reply.failureReason==='context_changed'),'paused stream policy notice');
  f.release();await f.done;await boundedWait(()=>f.coord.activeAgentRun(f.agent.id)===undefined,'invalid context Run released');
+ assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&x.payload.communication.sender.executionId===early.runId).length,0);
+}));
+
+test('memory grant invalidates the paused stream without another provider chunk',async()=>fixture({memory:true,global:true,pocketAudio:true},async f=>{
+ const status=(url=f.url)=>f.app.inject({method:'GET',url,headers:f.headers}).then(r=>r.json());
+ const play=(messageId,runId)=>f.app.inject({method:'POST',url:'/api/branches/engine/speech/pocket/play',headers:f.headers,payload:{
+  kind:'call',conversationId:f.chat.id,agentId:f.agent.id,messageId,runId,purpose:'answer',playbackId:randomUUID(),sequence:0,text:'First stable phrase.',
+ }});
+ const grant=async(readGlobal,expectedRevision)=>{
+  const result=await f.app.inject({method:'PUT',url:'/api/branches/engine/local-memory/grants/'+f.chat.id,headers:f.headers,payload:{readGlobal,expectedRevision}});
+  assert.equal(result.statusCode,200,result.body);
+  assert.deepEqual(result.json(),{chatId:f.chat.id,readGlobal,revision:expectedRevision+1});
+ };
+ const assertAudio=response=>{
+  assert.equal(response.statusCode,200,response.body.slice(0,100));
+  const frameBytes=response.rawPayload.readUInt32LE(0);
+  assert.ok(frameBytes>0&&frameBytes<=9600&&response.rawPayload.length>frameBytes);
+ };
+ const early=await status();
+ assert.equal(early.reply.state,'streaming');
+ assert.equal(early.memoryExposure.state,'valid');
+ const warm=await f.app.inject({method:'POST',url:'/api/branches/engine/speech/pocket/warm',headers:f.headers});
+ assert.equal(warm.statusCode,204,warm.body);
+ assertAudio(await play(f.messageId,early.runId));
+
+ await f.app.listen({host:'127.0.0.1',port:0});
+ const streamUrl=`http://127.0.0.1:${f.app.server.address().port}/api/branches/engine/agents/${f.agent.id}/stream`;
+ const events=await fetch(streamUrl,{headers:f.headers,signal:AbortSignal.timeout(5000)});
+ assert.equal(events.status,200);
+ const reader=events.body.getReader();
+ try{
+  await grant(false,1);
+  const decoder=new TextDecoder();
+  let pending='', notice;
+  while(!notice){
+   const chunk=await reader.read();
+   assert.equal(chunk.done,false);
+   pending+=decoder.decode(chunk.value,{stream:true});
+   let lineEnd;
+   while((lineEnd=pending.indexOf('\n'))>=0){
+    const line=pending.slice(0,lineEnd);
+    pending=pending.slice(lineEnd+1);
+    if(!line.startsWith('data: '))continue;
+    const envelope=JSON.parse(line.slice(6));
+    if(envelope.event?.type==='voice_reply'&&envelope.event.reply.failureReason==='context_changed')notice=envelope;
+   }
+  }
+  assert.equal(notice.agentId,f.agent.id);
+  assert.equal(notice.event.reply.runId,early.runId);
+  assert.equal(notice.event.reply.streamId,early.reply.streamId);
+ }finally{await reader.cancel().catch(()=>{});}
+ const invalid=await status();
+ assert.equal(invalid.runId,early.runId);
+ assert.equal(invalid.memoryExposure.state,'invalid');
+ assert.equal(invalid.reply.failureReason,'context_changed');
+ const notices=()=>f.store.readEvents(f.agent.id).filter(({event})=>event.type==='voice_reply'&&event.reply.runId===early.runId&&event.reply.failureReason==='context_changed');
+ assert.equal(notices().length,1,'the committed fence emits one notice before the grant response');
+ const denied=await play(f.messageId,early.runId);
+ assert.equal(denied.statusCode,404);
+ assert.equal(denied.json().error,'Speech source is unavailable.');
+ await grant(true,2);
+ assert.equal((await status()).memoryExposure.state,'invalid');
+ const regrantDenied=await play(f.messageId,early.runId);
+ assert.equal(regrantDenied.statusCode,404);
+ assert.equal(regrantDenied.json().error,'Speech source is unavailable.');
+
+ f.release();await f.done;
+ const stopped=await f.app.inject({method:'POST',url:`/api/branches/engine/agents/${f.agent.id}/cancel`,headers:f.headers,
+  payload:{targetRunId:early.runId,idempotencyKey:'clear-revoked-hold'}});
+ assert.equal(stopped.statusCode,200,stopped.body);
+ const sent=await f.app.inject({method:'POST',url:`/api/branches/engine/conversations/${f.chat.id}/direct-messages`,headers:f.headers,
+  payload:{text:'Fresh synthetic voice input',idempotencyKey:'post-grant-voice',recipients:[{agentId:f.agent.id}],activeRunDelivery:'steer',voiceReply:true}});
+ assert.equal(sent.statusCode,200,sent.body);
+ const messageId=sent.json().message.communicationEventId;
+ await boundedWait(()=>f.starts===2&&f.coord.activeAgentRun(f.agent.id)===undefined,'fresh authorized Run finished');
+ const fresh=await status(f.url.replace(f.messageId,messageId));
+ assert.notEqual(fresh.runId,early.runId);
+ assert.equal(fresh.memoryExposure.state,'valid');
+ const freshAudio=await play(messageId,fresh.runId);
+ assertAudio(freshAudio);
+ assert.equal(notices().length,1);
+ console.log('GRANT STREAM ORACLE',JSON.stringify({revisions:[1,2,3],readiness:[early.memoryExposure.state,invalid.memoryExposure.state,fresh.memoryExposure.state],
+  nativeNotices:notices().length,sseNotice:true,oldAudioHttp:[denied.statusCode,regrantDenied.statusCode],freshFirstFrameBytes:freshAudio.rawPayload.readUInt32LE(0)}));
  assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&x.payload.communication.sender.executionId===early.runId).length,0);
 }));
 
@@ -487,7 +586,7 @@ test('completed fallback with missing ephemeral exposure cannot be reconstructed
 }));
 
 for(const mode of ['policy','grant','reset','expiry','fence','lease'])
- test(`fallback ${mode} change cannot reauthorize stale speech`,async()=>fixture({memory:true,unsupported:true,noVoiceTool:true,global:mode==='grant'},async f=>{
+ test(`fallback ${mode} change cannot reauthorize stale speech`,async()=>fixture({memory:true,unsupported:true,noVoiceTool:true,global:mode==='grant',grantRevocation:mode==='grant'},async f=>{
   const memory=localMemoryFor(f.app),run=f.coord.activeAgentRun(f.agent.id),token=f.memoryHeaders.authorization.slice(7);
   const policy=new CapabilityPolicyStore(f.store.sqlite);
   const grant=async(readGlobal,expectedRevision)=>{const result=await f.app.inject({method:'PUT',url:'/api/branches/engine/local-memory/grants/'+f.chat.id,headers:f.headers,payload:{readGlobal,expectedRevision}});assert.equal(result.statusCode,200,result.body);};
@@ -503,7 +602,15 @@ for(const mode of ['policy','grant','reset','expiry','fence','lease'])
   if(mode==='fence')f.store.sqlite.prepare('UPDATE scheduler_runs SET fencing_token=? WHERE id=?').run(run.fencingToken,run.id);
   if(mode==='lease')f.store.sqlite.prepare('UPDATE scheduler_runs SET lease_expires_at=? WHERE id=?').run(run.leaseExpiresAt,run.id);
   assert.throws(()=>memory.beginSpeech(token),/Memory changed|Invalid speech Run/);
-  const after=await completeFallback(f);assert.equal(after.memoryExposure.state,'invalid');
+  if(mode==='grant'){
+   f.release();await f.done;
+   assert.equal(f.fallbackResult?.statusCode,401,f.fallbackResult?.body);
+   console.log('GRANT FALLBACK ORACLE',JSON.stringify({runStatus:invalid.runStatus,readiness:invalid.memoryExposure.state,providerHttp:f.fallbackResult.statusCode}));
+   assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent').length,0);
+   assert.equal((await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json().memoryExposure.state,'invalid');
+  }else{
+   const after=await completeFallback(f);assert.equal(after.memoryExposure.state,'invalid');
+  }
  }));
 
 test('cancelled fallback rejects retained provider publication and cannot rearm audio',async()=>fixture({memory:true,readMemory:false,unsupported:true,noVoiceTool:true,cancelled:true},async f=>{
@@ -785,10 +892,66 @@ test('text streaming selects canonical shared/private/peer routes and refuses co
 }));
 
 
-test('first public Chat opening streams and publishes exactly one canonical shared reply', async () => {
+test('frozen text preview still loses canonical publication on native work invalidation',async()=>fixture({
+ textStream:true,overflow:true,work:{type:'work_start',kind:'command',callId:'native'},workAt:'afterOverflow',
+},async f=>{
+ const early=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();
+ assert.equal(early.reply.state,'failed');
+ assert.equal([...early.reply.text].length,10000);
+ f.release();await f.done;
+ await boundedWait(()=>f.coord.activeAgentRun(f.agent.id)===undefined,'invalidated text Run completed');
+ assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&
+   x.payload.communication.sender.executionId===early.runId).length,0);
+}));
+
+test('text preview freezes at a Unicode-safe cap and publishes only the complete native item', () => {
+ const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
+ stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
+ const send=(kind,text='',patch={})=>stream.accept(candidate(kind,text,patch),'now');
+ assert.equal(send('start','',{phase:'commentary'}),false);
+ assert.equal(send('delta','private progress',{phase:'commentary'}),false);
+ send('start');
+ assert.equal(send('delta','x'.repeat(9999)+'\uD83D'),true);
+ assert.equal(initial.text,'x'.repeat(9999));
+ assert.equal(send('delta','\uDE00'),true);
+ assert.equal(initial.text,'x'.repeat(9999)+'😀');
+ const frozen={...initial};
+ assert.equal(send('delta','ignore'),false);
+ assert.equal(send('complete','different item',{itemId:'other'}),false);
+ const final='😀'.repeat(10102)+' authoritative final.';
+ assert.ok(final.length>20191);
+ assert.equal(send('complete',final),false);
+ assert.deepEqual(initial,frozen);
+ assert.equal(stream.finalText(),final);
+ stream.invalidate('context_changed');
+ assert.equal(stream.finalText(),undefined);
+ assert.equal(initial.state,'failed');
+});
+
+test('small text deltas change snapshots only on emitted sequence and the 255th update freezes the preview',()=>{
+ const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
+ stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
+ stream.accept(candidate('start'),'now');
+ assert.equal(stream.accept(candidate('delta','First.'),'now'),true);
+ assert.equal(stream.accept(candidate('delta',' short'),'now'),false);
+ assert.equal(initial.text,'First.');
+ for(let i=1;i<300;i++)stream.accept(candidate('delta','.'),'now');
+ assert.equal(initial.sequence,255);
+ const frozen={...initial};
+ stream.accept(candidate('complete','Exact canonical replacement.'),'now');
+ assert.deepEqual(initial,frozen);
+ assert.equal(stream.finalText(),'Exact canonical replacement.');
+ stream.complete('settled',{eventId:'canonical-id'});
+ assert.equal(initial.canonicalReplyEventId,'canonical-id');
+ assert.equal(initial.state,'completed');
+ assert.equal(initial.sequence,256);
+});
+
+for(const lostAck of [false,true])test('first public Chat opening streams and publishes exactly one canonical shared reply'+(lostAck?' after lost ACK':''), async () => {
  const root=await realpath(await mkdtemp(path.join(tmpdir(),'first-chat-stream-'))),dataDir=path.join(root,'data');
  const store=new AgentStore(dataDir),coord=new CoordinationV3Store(store.sqlite);
- const answer='A controlled first Chat reply.';let app,authorization,providerError,capability,runId,starts=0,release,completed;
+ const answer=lostAck?'A controlled first Chat '+('😀'.repeat(10101))+' final.':'A controlled first Chat reply.';
+ let publicationAttempts=0,app,authorization,providerError,capability,runId,starts=0,release,completed;
  const gate=new Promise(resolve=>release=resolve),done=new Promise(resolve=>completed=resolve);
  const adapter={id:'codex',displayName:'Controlled opening',trustedSystemPromptChannel:'developer',supportsVoiceReplyStream:true,
   listModels:()=>[{id:'fixture',label:'Fixture'}],listEfforts:()=>[],defaultModel:()=> 'fixture',
@@ -799,13 +962,22 @@ test('first public Chat opening streams and publishes exactly one canonical shar
    assert.equal(authorization.success,true,authorization.text);
    yield* mapCodexAppServerNotification({method:'item/completed',params:{item:{type:'dynamicToolCall',id:'opening-authorize',tool:'ponderosa_reply_stream',success:true,contentItems:[{type:'inputText',text:authorization.text}]}}},root);
    yield candidate('start');yield candidate('delta','A controlled first Chat ');await gate;
-   yield candidate('delta','reply.');yield candidate('complete',answer);yield {type:'turn_done'};
+   yield candidate('delta',lostAck?answer.slice('A controlled first Chat '.length):'reply.');
+   yield candidate('complete',answer);yield {type:'turn_done'};
   }catch(error){providerError=error;throw error;}finally{completed();}},
   async *continue(){throw Error('Opening must not require a second provider turn');}};
  try{
   app=createServer({dataDir,store,logger:false,engines:[{adapter,isInstalled:()=>true,authStatus:async()=>({authenticated:true,billingMode:'subscription',source:'cli_status',detail:'Controlled observation; no provider account'}),availabilityProbe:async()=>({available:true})}],
    resourceAdmissionObservation:{sample:async()=>({availableBytes:8*1024**3,memoryFullPercent:0,ioFullPercent:0,source:'linux_host'})},communicationV3:{pollMs:10}});
   await app.ready();
+  const inject=app.inject.bind(app);
+  app.inject=async(options)=>{
+   if(!options.headers?.['x-ponderosa-text-publication'])return inject(options);
+   publicationAttempts++;
+   const result=await inject(options);
+   if(lostAck)throw Error('Synthetic loss after durable publication');
+   return result;
+  };
   const created=await app.inject({method:'POST',url:'/api/chats',headers:{'idempotency-key':'opening-chat'},payload:{label:'First public Chat',defaultEngine:'codex'}});assert.equal(created.statusCode,200,created.body);const chat=created.json();
   const body={title:'First Agent',engine:'codex',conversationId:chat.id,initialMessage:'Reply in this Chat.',idempotencyKey:'opening-agent'};
   const admitted=await app.inject({method:'POST',url:`/api/projects/${chat.projectId}/agents`,payload:body});assert.equal(admitted.statusCode,200,admitted.body);const agent=admitted.json(),eventId=`agent-opening:${agent.id}`;
@@ -819,7 +991,21 @@ test('first public Chat opening streams and publishes exactly one canonical shar
   assert.equal(coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent').length,0,'no work output substitutes for committed reply');
   release();await done;await boundedWait(()=>coord.activeAgentRun(agent.id)===undefined,'opening Run completed');if(providerError)throw providerError;
   const visible=await app.inject({method:'GET',url:`/api/conversations/${chat.id}`});assert.equal(visible.statusCode,200,visible.body);
-  const messages=visible.json().messages.filter(message=>message.role==='assistant'&&message.authorAgentId===agent.id);assert.equal(messages.length,1);assert.equal(messages[0].text,answer);
+  const messages=visible.json().messages.filter(message=>message.role==='assistant'&&message.authorAgentId===agent.id);
+  assert.equal(messages.length,1);
+  if(!lostAck)assert.equal(messages[0].text,answer);
+  else {
+   const backing=messages[0].document;
+   assert.ok(backing,JSON.stringify(messages[0]).slice(0,500));
+   const artifact=await app.inject({method:'GET',url:'/api/projects/'+chat.projectId+'/artifacts/'+encodeURIComponent(backing.artifactId)+'/download'});
+   assert.equal(artifact.statusCode,200,artifact.body.slice(0,150));
+   assert.equal(artifact.body,answer);
+  }
+  assert.equal(publicationAttempts,1);
+  const settled=(await app.inject({method:'GET',url:statusUrl})).json().reply;
+  assert.equal(settled.state,'completed');
+  assert.equal(settled.canonicalReplyEventId,messages[0].communicationEventId);
+  if(lostAck)assert.equal([...settled.text].length,10000);
   const replies=coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent');assert.equal(replies.length,1);assert.equal(replies[0].payload.communication.conversationId,chat.id);assert.equal(replies[0].payload.communication.sender.executionId,runId);
   const replay=await app.inject({method:'POST',url:`/api/projects/${chat.projectId}/agents`,payload:body});assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().id,agent.id);assert.equal(starts,1);
   const late=await app.inject({method:'POST',url:'/api/agent-reply-stream',headers:{authorization:`Bearer ${capability}`},payload:{}});assert.equal(late.statusCode,401,late.body);assert.equal(coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent').length,1);

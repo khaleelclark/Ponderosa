@@ -657,8 +657,8 @@ for(const [label,restriction] of [['workflow-only','workflow.scripts'],['other-p
 });
 
 
-for (const interruption of ['pause','stop','restart','peer request']) {
- test(`Codex retains the native thread after ${interruption}`,{timeout:30000},async t=>{
+for (const interruption of ['pause','stop','restart','peer request','changed access']) {
+ test(interruption==='changed access' ? 'Codex reconstructs authorized context after changed access' : `Codex retains the native thread after ${interruption}`,{timeout:30000},async t=>{
   let store,native;
   await withFixture(t,async f=>{
    const chat=await f.createChat('Interrupted native generation');
@@ -674,7 +674,7 @@ for (const interruption of ['pause','stop','restart','peer request']) {
    const active=await until(()=>store.sqlite.prepare(`SELECT r.id FROM scheduler_runs r
       JOIN scheduler_prompt_injections i ON i.run_id=r.id WHERE r.agent_id=? AND r.status='running'
       AND i.kind='turn' AND i.state='acknowledged'`).get(agent.id),'acknowledged interrupted input');
-   if(interruption==='restart') {
+   if(interruption==='restart'||interruption==='changed access') {
     await f.reopen();
     await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND status='outcome_unknown'").get(active.id),'restart fences prior Run');
    } else {
@@ -683,6 +683,9 @@ for (const interruption of ['pause','stop','restart','peer request']) {
     await until(()=>store.sqlite.prepare("SELECT 1 FROM provider_operation_outbox WHERE run_id=? AND operation='interrupt' AND state='completed'").get(active.id),'exact cleanup');
     if(interruption==='pause') f.ok(await f.api('POST',`/api/agents/${agent.id}/resume`,{pauseId:result.pauseId,idempotencyKey:randomUUID()}));
    }
+   if(interruption==='changed access') new CapabilityPolicyStore(store.sqlite).put({
+    scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserRead],
+   });
    if(interruption==='peer request'){
     const peer=await f.createIdleAgent(chat,'Peer');
     new CoordinationV3Store(store.sqlite).coordinate({projectId:chat.projectId,conversationId:chat.id,
@@ -690,10 +693,19 @@ for (const interruption of ['pause','stop','restart','peer request']) {
      requests:[{recipientAgentId:agent.id,lifetime:{kind:'indefinite'},payload:{text:'Independent objective after interruption.'}}]});
    }else if(interruption!=='pause') await f.send(agent.id,'Independent objective after interruption.');
    const next=await until(async()=>(await turns())[2],'native continuation',10000);
-   assert.equal(next.params.threadId,accepted.sessionId);
+   if (interruption==='changed access') {
+    assert.notEqual(next.params.threadId,accepted.sessionId);
+    assert.match(JSON.stringify(next), /First objective complete/);
+    assert.equal(store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(active.id).status,'outcome_unknown');
+   } else assert.equal(next.params.threadId,accepted.sessionId);
    assert.match(JSON.stringify(next),interruption==='pause'?/human resumed/:/Independent objective after interruption/);
-   assert.doesNotMatch(JSON.stringify(next),/Interrupted task with an unverified effect/);
-   assert.equal((await native.requests()).filter(x=>x.method==='thread/start').length,1);
+   if (interruption==='changed access') {
+    const prompt=next.params.input[0].text;
+    const current=prompt.slice(prompt.indexOf('Current request:'));
+    assert.match(current,/Do not resume, repeat or claim completion/);
+    assert.doesNotMatch(current,/Interrupted task with an unverified effect/);
+   } else assert.doesNotMatch(JSON.stringify(next),/Interrupted task with an unverified effect/);
+   assert.equal((await native.requests()).filter(x=>x.method==='thread/start').length,interruption==='changed access'?2:1);
    assert.equal((await native.requests()).filter(x=>x.method==='thread/compact/start').length,0);
    if(interruption==='peer request')await native.sendTool('ponderosa_update_request',{text:'Synthetic continuation complete.'});
    else await native.sendTool('ponderosa_message',{text:'Synthetic continuation complete.'});
@@ -701,3 +713,125 @@ for (const interruption of ['pause','stop','restart','peer request']) {
   },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine: async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
  });
 }
+
+test('workflow-only Codex refresh admits the existing request in a fresh session', {timeout:30000}, async t=>{
+ let store,native;
+ await withFixture(t,async f=>{
+  const owner=f.ok(await f.api('POST','/api/branches',{name:'Profile workflow',idempotencyKey:randomUUID()}));
+  const chat=f.ok(await f.api('POST',`/api/branches/${owner.id}/chats`,{label:'Workflow-only context',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
+  const agent=f.ok(await f.api('POST',`/api/branches/engine/projects/${chat.projectId}/agents`,{
+   title:'Profile worker',engine:'codex',conversationId:chat.id,idempotencyKey:randomUUID(),
+  }));
+  const definition={
+   schema:'ponderosa.branch.v1',name:'Profile workflow',trigger:{kind:'manual'},entry:'qualify',controls:[],
+   steps:[{id:'qualify',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Apply the workflow qualification criteria.'}],
+   edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}},
+  };
+  const branch=f.ok(await f.api('POST','/api/branches/deploy',{
+   chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:randomUUID(),definition,bindings:{agents:{worker:agent.id},directories:{}},
+  }));
+  const start=input=>f.api('POST',`/api/branches/${branch.id}/executions`,{occurrenceKey:randomUUID(),input}).then(f.ok);
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  const settled=execution=>until(()=>store.sqlite.prepare("SELECT 1 FROM branch_executions WHERE id=? AND state='completed'").get(execution.id),'workflow completed');
+  const first=await start('Initial profile record');
+  const initial=await until(async()=>(await turns())[0],'first workflow task');
+  assert.match(JSON.stringify(initial),/Initial profile record/);
+  await native.sendTool('ponderosa_update_request',{text:'Initial profile verified'});
+  await settled(first);
+  await f.settled(agent.id,[],'/api/branches/engine');
+  assert.deepEqual(store.acceptedProviderSessionCommunicationEventIds(agent.id),[]);
+  const oldSession=store.resumeSessionId(agent.id);
+  f.ok(await f.api('PATCH',`/api/branches/engine/agents/${agent.id}`,{model:'fixture-next'}));
+  const second=await start('Current profile input from the workflow');
+  const task=await until(async()=>(await turns())[1],'current workflow task');
+  assert.notEqual(task.params.threadId,oldSession);
+  assert.equal(task.params.model,'fixture-next');
+  assert.match(JSON.stringify(task),/Current profile input from the workflow/);
+  assert.match(JSON.stringify(task),/Apply the workflow qualification criteria/);
+  assert.doesNotMatch(JSON.stringify(task),/Initial profile record|continuation handoff/i);
+  await native.sendTool('ponderosa_update_request',{text:'Current profile verified'});
+  await settled(second);
+  for(const {id} of [first,second]){
+   const result=store.sqlite.prepare(`SELECT attempt.request_id, attempt.state FROM branch_attempts attempt
+    JOIN branch_step_executions step ON step.id=attempt.step_execution_id WHERE step.execution_id=?`).all(id);
+   assert.equal(result.length,1);
+   assert.equal(result[0].state,'completed');
+  }
+  assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND provider_session_id=? AND status='completed'").get(agent.id,oldSession).n,1);
+  assert.equal(store.resumeSessionId(agent.id),task.params.threadId);
+  assert.equal((await turns()).length,2);
+ },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});
+
+test('incompatible native refresh recovers saved messages without carrying forward employer work', {timeout:45000}, async t=>{
+ let store,native;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Submission reconciliation'),agent=await f.createIdleAgent(chat,'Worker');
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  await f.send(agent.id,'Original employer action.');
+  const original=await until(async()=>(await turns())[0],'original task');
+  await native.sendTool('ponderosa_message',{text:'The result of the original action is uncertain.'});
+  await f.settled(agent.id);
+  const source=store.providerCommandContextBoundary(agent.id);
+  const originalRun=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId);
+  const delivered=store.sqlite.prepare('SELECT activation_id FROM scheduler_run_activations WHERE run_id=?').get(source.executionId).activation_id;
+  f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'Reconcile uncertain results using current permissions.'}));
+  new CapabilityPolicyStore(store.sqlite).put({
+   scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserInteract],
+  });
+
+  // Save both messages with their existing reservation holds before the scheduler runs.
+  const peek=CoordinationV3Store.prototype.peekNextRunnable;
+  CoordinationV3Store.prototype.peekNextRunnable=()=>undefined;
+  const saved=[];
+  let rollover,ambiguous;
+  try {
+   rollover=f.ok(await f.api('POST',`/api/agents/${agent.id}/compact`,{}));
+   const authority=new CoordinationV3Store(store.sqlite);
+   for(const message of ['Try again.','What evidence is available?']){
+    await f.send(agent.id,message);
+    const row=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND json_extract(payload_json,'$.dispatch.text')=?").get(agent.id,message);
+    assert.ok(row);
+    assert.ok(authority.holdSettingsTransitionReservation({projectId:chat.projectId,agentId:agent.id,activationId:row.id,fingerprint:'a'.repeat(64)}));
+    saved.push({id:row.id,message});
+   }
+   await f.send(agent.id,'Already dispatched input.');
+   ambiguous=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND json_extract(payload_json,'$.dispatch.text')='Already dispatched input.'").get(agent.id).id;
+   store.sqlite.prepare("INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)")
+    .run(source.executionId,ambiguous,new Date().toISOString());
+   assert.ok(authority.holdUncertainSettingsTransitionReservation({
+    projectId:chat.projectId,agentId:agent.id,activationId:ambiguous,scopeKey:originalRun.scope_key,fingerprint:'a'.repeat(64),
+   }));
+  } finally { CoordinationV3Store.prototype.peekNextRunnable=peek; }
+  await f.reopen();
+  const failed=await until(()=>store.sqlite.prepare("SELECT last_error FROM context_rollovers WHERE id=? AND state='failed'").get(rollover.rolloverId),'native preflight failure');
+  assert.match(failed.last_error,/handoff contract is incompatible/);
+  const {runtimeCapabilityAllows}=await import('../../apps/server/dist/runtime-capability-policy.js');
+  for(const [index,item] of saved.entries()){
+   const next=await until(async()=>(await turns())[index+1],'saved reconciliation message');
+   assert.notEqual(next.params.threadId,original.params.threadId);
+   const prompt=next.params.input[0].text;
+   assert.match(prompt,/CONTEXT RECOVERY/);
+   assert.equal(prompt.split(item.message).length-1,1,'saved input appears exactly once in its provider turn');
+   assert.match(JSON.stringify(next),/result of the original action is uncertain/);
+   const attached=store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(item.id);
+   assert.equal(attached.length,1);
+   const capability={agentId:agent.id,runId:attached[0].run_id};
+   assert.ok(runtimeCapabilityAllows(store,capability,'ponderosa_browser_inspect'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_act'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_open'));
+   assert.ok(!runtimeCapabilityAllows(store,capability,'ponderosa_browser_upload'));
+   await native.sendTool('ponderosa_message',{text:'The earlier outcome remains uncertain.'});
+   await until(()=>store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(item.id),'saved message answered');
+  }
+  assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(source.executionId),originalRun);
+  assert.equal((await turns()).length,3,'no native handoff or earlier task was submitted again');
+  assert.equal(store.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(delivered).state,'consumed');
+  assert.equal(store.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(ambiguous).state,'pending');
+  assert.ok(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").get(ambiguous));
+  for(const id of [delivered,ambiguous]){
+   assert.deepEqual(store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id),[{run_id:originalRun.id}]);
+   assert.equal(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(id),undefined);
+  }
+ },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});

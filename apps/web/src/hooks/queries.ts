@@ -38,6 +38,7 @@ export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter) {
   if (writer) workspacePreferenceWriters.set(queryClient, writer);
   return useQuery({
     queryKey: queryKeys.workspacePreferences.all,
+    refetchInterval: query => query.state.data?.pocketVoiceStatus?.state === "checking" ? 1_500 : false,
     queryFn: () => {
       const activeWriter = workspacePreferenceWriters.get(queryClient);
       return activeWriter
@@ -185,7 +186,7 @@ export function useConversations(projectId: string | undefined, enabled = true) 
 export function useAgentHealth(projectId: string | undefined, enabled = true) {
   return useQuery({
     queryKey: queryKeys.agents.health(projectId),
-    queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", signal),
+    queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(projectId) && enabled,
     refetchInterval: (query) => {
       const agents = query.state.data?.agents ?? [];
@@ -239,11 +240,18 @@ export function useAgentPresets(projectId: string | undefined) {
 export function useAgent(
   agentId: string | undefined,
   limit = AGENT_DETAIL_PAGE_SIZE,
+  reconcileTranscript = false,
 ) {
   return useQuery({
     queryKey: queryKeys.agents.detail(agentId, limit),
     queryFn: () => api.getAgent(agentId ?? "", limit),
     enabled: Boolean(agentId),
+    // An open SSE connection can still miss the event that invalidates the transcript.
+    refetchInterval: query => {
+      if (!reconcileTranscript) return false;
+      const newest = query.state.data?.messages.at(-1);
+      return newest && Date.now() - Date.parse(newest.createdAt) < 120_000 ? 5_000 : 15_000;
+    },
   });
 }
 

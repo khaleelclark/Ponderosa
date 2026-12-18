@@ -52,6 +52,7 @@ import {
 import type { Route } from "../routing";
 import {
   ChatMessageBody,
+  CommunicationDocumentCard,
   fileOwnerForMessage,
   authoredAgentMentionForHandle,
   communicationVisibleText,
@@ -1503,6 +1504,8 @@ export function InboxView({
                   selectLabel: inboxSourceAccessibleName(item),
                   body: (
                     <ChatMessageBody
+                      document={item.document}
+                      citations={item.citations}
                       artifactSource={{communicationEventId:item.communicationEventId,conversationId:item.source.conversationId,artifactIds:item.artifactIds}}
                       collaborationRecipients={item.communicationIntent === "collaboration" ? item.collaborationRecipients ?? [] : undefined}
                       agentMentions={item.agentMentions}
@@ -1541,6 +1544,8 @@ export function InboxView({
                     />
                   ),
                   afterBody: (
+                    <>
+                      {item.document ? <CommunicationDocumentCard document={item.document} projectId={item.project.id} /> : null}
                     <Stack
                       direction="row"
                       spacing={0.65}
@@ -1573,6 +1578,7 @@ export function InboxView({
                         {item.source.title}
                       </ButtonBase>
                     </Stack>
+                    </>
                   ),
                   belowBody: fromUser ? <LiveAgentProgress receipts={item.deliveryReceipts} onOpenAgent={agentId =>
                     onNavigate({ kind: "agent", projectId: item.project.id, agentId })} /> : undefined,
@@ -1613,6 +1619,8 @@ export function InboxView({
                         recipients={item.collaborationRecipients} receipts={item.deliveryReceipts} requests={item.coordinationRequests} agentTitle={inboxAgentTitle} />
                       {item.author.kind === "agent" ? (
                         <ReadAloudControls
+                          source={item.source.conversationId ? { conversationId: item.source.conversationId, messageId: item.communicationEventId,
+                            collaboration: item.communicationIntent === "collaboration", agentId: item.communicationIntent === "user_dm" ? item.directMessageAgent?.id : undefined } : undefined}
                           text={resolveMessageMentionText(
                             communicationVisibleText({
                               text: item.text,

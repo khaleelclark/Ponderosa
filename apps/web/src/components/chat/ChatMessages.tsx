@@ -7,10 +7,10 @@ import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutl
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, Stack, Tooltip, Typography } from "@mui/material";
 import { parseRichMessageBlock, messageTagTokens, missingCollaborationRecipients, unicodeCodePointLength } from "@ponderosa/core";
 import type { AgentMentionBindingDto, CollaborationRecipientDto, CommunicationDocumentReference, CommunicationIntent, MessageDto, VerifiedCitationDto, WorkspaceFileOwnerDto } from "@ponderosa/core";
-import { type ReactNode, type ComponentPropsWithoutRef, useState, useCallback, memo,createContext,useContext,useMemo } from "react";
+import { type ReactNode, type ComponentPropsWithoutRef, useState, useCallback, memo,createContext,useContext,useMemo,useId } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { remarkMessageFormatting, hasMessageVisualization } from "./messageMarkdown";
+import { remarkMessageFormatting, hasMessageVisualization, messageExcerptBlocks, remarkMessageExcerpt } from "./messageMarkdown";
 import type {VisualizationScope} from "./VisualizationDisplay";
 import { RichMessageDisplay } from "./RichMessageDisplay";
 import { ScrollableMessageTable } from "./ScrollableMessageTable";
@@ -19,6 +19,8 @@ import { MESSAGE_TAG_PREFIX, messageTagHandle } from "../../mentions";
 import { LazySyntaxHighlightedCode } from "../LazySyntaxHighlightedCode";
 import { useMutationNotification } from "../MutationNotifications";
 import { useProjectBrowser } from "../ProjectBrowserContext";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../api";
 import { ChatDocumentCard } from "./ChatDocumentCard";
 import {
   chatMarkdownUrlTransform,
@@ -187,14 +189,41 @@ export function linkPreviewScopeForMessage(
   return activeScope;
 }
 
+/** Branch records and scoped Request traces are application destinations. */
+function applicationLinkHref(href: string): string | undefined {
+  if (typeof window === "undefined" || (!href.includes("branches") && !href.includes("/agents/"))) return;
+  const origin = window.location.origin;
+  let url: URL;
+  try { url = new URL(href, window.location.href); } catch { return; }
+  if (url.origin !== origin || url.username || url.password) return;
+  if (/^\/projects\/[a-z\d_-]+\/agents\/[a-z\d_-]+$/iu.test(url.pathname)) {
+    const views = url.searchParams.getAll("view");
+    const focuses = url.searchParams.getAll("focus");
+    if (url.searchParams.size === 2 && views.length === 1 && views[0] === "technical" &&
+        focuses.length === 1 && /^request:[a-z\d_.:-]{1,255}$/iu.test(focuses[0] ?? "") && !url.hash) {
+      return url.pathname + url.search;
+    }
+    return;
+  }
+  if (!/^\/branches\/?$/u.test(url.pathname)) return;
+  if (!url.searchParams.has("branch") && !url.searchParams.has("execution")) return;
+  for (const key of ["branch", "execution", "step", "chat"]) {
+    const ids = url.searchParams.getAll(key);
+    if (ids.length > 1 || ids.some(id => !/^[a-z\d_-]+$/iu.test(id))) return;
+  }
+  return url.pathname + url.search + url.hash;
+}
+
 function ChatLink({ href, children, previewScope, projectId, fileScope, openWebLinksExternally = false }: { href: string; children: ReactNode; previewScope?: LinkPreviewScope; projectId?: string; fileScope?: WorkspaceFileOwnerDto; openWebLinksExternally?: boolean }): JSX.Element {
   const projectBrowser = useProjectBrowser();
-  const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
-  const link = linkPresentation(href);
   const [chooserOpen, setChooserOpen] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
 
+  const applicationHref = applicationLinkHref(href);
+  if (applicationHref) return <a className="chat-text-navigation" href={applicationHref}>{children}</a>;
+  const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
+  const link = linkPresentation(href);
   if (projectFilePreview) return <a className="chat-text-navigation" href={projectFilePreview} target="_blank" rel="noreferrer">{children}</a>;
   if (isLocalWorkspaceHref(href)) return <Box component="span">{children}</Box>;
   if (!link) return <a className="chat-text-navigation" href={href} download={/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/artifacts\/[^/?#]+\/download$/u.test(href) || undefined}>{children}</a>;
@@ -261,20 +290,6 @@ function isLongChatMessage(text: string): boolean {
   // Display-only progressive disclosure. Provider input and artifact limits
   // remain governed by the canonical constants imported above.
   return unicodeCodePointLength(text) > 6_400 || text.split("\n").length > 72;
-}
-
-const COLLAPSED_MESSAGE_PREVIEW_CODE_POINTS = 3_200;
-const COLLAPSED_MESSAGE_PREVIEW_LINES = 36;
-
-/** Bound the Markdown source before parsing so a collapsed long response does
- * not retain the complete rich-render tree in the DOM. */
-export function collapsedLongMessagePreview(text: string): string {
-  const lineBounded = text.split("\n").slice(0, COLLAPSED_MESSAGE_PREVIEW_LINES).join("\n");
-  const codePoints = [...lineBounded];
-  const preview = codePoints.length > COLLAPSED_MESSAGE_PREVIEW_CODE_POINTS
-    ? codePoints.slice(0, COLLAPSED_MESSAGE_PREVIEW_CODE_POINTS).join("")
-    : lineBounded;
-  return preview.length < text.length ? `${preview.trimEnd()}\n\n…` : preview;
 }
 
 export function individualChatSenderLabel(
@@ -459,6 +474,7 @@ const ChatMarkdown = memo(function ChatMarkdown({
   openWebLinksExternally,
   compact = false,
   small = false,
+  excerptBlocks,
 }: {
   children: string;
   collaborationRecipients?: readonly CollaborationRecipientDto[];
@@ -474,6 +490,7 @@ const ChatMarkdown = memo(function ChatMarkdown({
   openWebLinksExternally?: boolean;
   compact?: boolean;
   small?: boolean;
+  excerptBlocks?: number;
 }): JSX.Element {
   // An unbound, unreserved hash is rendered as ordinary Markdown text. Avoid
   // an extra AST parse when no raw handle can affect that presentation. Keep
@@ -496,7 +513,7 @@ const ChatMarkdown = memo(function ChatMarkdown({
   return (
     <div className={`chat-prose${compact ? " chat-prose-compact" : ""}${small ? " chat-prose-small" : ""}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMessageFormatting, [remarkMessageTags, { tokens, recipients: collaborationRecipients, mentions: agentMentions }]]}
+        remarkPlugins={[remarkGfm, [remarkMessageExcerpt, { blocks: excerptBlocks }], remarkMessageFormatting, [remarkMessageTags, { tokens, recipients: collaborationRecipients, mentions: agentMentions }]]}
         urlTransform={(url, key) => chatMarkdownUrlTransform(url, key, projectId)}
         components={{
           table: ScrollableMessageTable,
@@ -604,10 +621,11 @@ const ChatMarkdown = memo(function ChatMarkdown({
 });
 
 export function CommunicationDocumentCard({ document, projectId, fileScope }: { document: CommunicationDocumentReference; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
+  if (document.presentation === "inline") return <></>;
   return <ChatDocumentCard document={document} renderMarkdown={(content) => <ChatMarkdown projectId={projectId} fileScope={fileScope}>{content}</ChatMarkdown>} />;
 }
 
-export function ChatMessageBody({ text, citations, collaborationRecipients, agentMentions, collapseLongMessage = true, agentIdForHandle, agentMentionForHandle, onOpenAgent, onOpenBroadcast, previewScope, fileScope, projectId, operatorHandle, openWebLinksExternally, compactMarkdown = false, smallText = false, artifactSource }: {
+type ChatMessageBodyProps = {
   text: string;
   artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds">;
   collaborationRecipients?: readonly CollaborationRecipientDto[];
@@ -625,7 +643,35 @@ export function ChatMessageBody({ text, citations, collaborationRecipients, agen
   openWebLinksExternally?: boolean;
   compactMarkdown?: boolean;
   smallText?: boolean;
-}): JSX.Element {
+  document?: CommunicationDocumentReference;
+};
+
+export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
+  const document = props.document;
+  return document?.presentation === "inline"
+    ? <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />
+    : <MarkdownMessageBody {...props} />;
+}
+
+function StoredMarkdownMessage({ document, body }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps }): JSX.Element {
+  const query = useQuery({
+    queryKey: ["inline-communication-text", document.previewUrl],
+    queryFn: async () => {
+      const result = await api.getCommunicationDocument(document.previewUrl);
+      if (result.id !== document.id || result.artifactId !== document.artifactId) {
+        throw new Error("Reply content does not match this message.");
+      }
+      return result.content;
+    },
+  });
+  if (query.isPending) return <Typography role="status" variant="body2">Loading reply…</Typography>;
+  if (query.isError) return <Alert severity="error" action={<Button onClick={() => void query.refetch()}>Try again</Button>}>
+    Reply text is unavailable.
+  </Alert>;
+  return <MarkdownMessageBody {...body} text={query.data} collapseLongMessage />;
+}
+
+function MarkdownMessageBody({ text, citations, collaborationRecipients, agentMentions, collapseLongMessage = true, agentIdForHandle, agentMentionForHandle, onOpenAgent, onOpenBroadcast, previewScope, fileScope, projectId, operatorHandle, openWebLinksExternally, compactMarkdown = false, smallText = false, artifactSource }: ChatMessageBodyProps): JSX.Element {
   const collaborationMention = useCallback((handle: string) => {
     const matches = agentMentions?.filter(mention => mention.handle === handle) ?? [];
     if (matches.length !== 1) return undefined;
@@ -633,14 +679,18 @@ export function ChatMessageBody({ text, citations, collaborationRecipients, agen
     return { agentId: binding.agentId, label: handle, available: binding.available,
       title: binding.available === false ? "Agent no longer available" : binding.currentHandle !== handle ? `Currently ${binding.currentTitle}` : undefined };
   }, [agentMentions]);
-  const collapsible = useMemo(() => collapseLongMessage && isLongChatMessage(text) && !hasMessageVisualization(text), [collapseLongMessage, text]);
+  const excerptBlocks = useMemo(() =>
+    collapseLongMessage && isLongChatMessage(text) && !hasMessageVisualization(text) ? messageExcerptBlocks(text) : undefined,
+  [collapseLongMessage, text]);
+  const collapsible = excerptBlocks !== undefined;
+  const bodyId = useId();
   const [expanded, setExpanded] = useState(false);
   return (
     <div className="MuiBox-root chat-message-content">
-      <div className={`MuiBox-root chat-message-content${collapsible && !expanded ? " chat-message-content-collapsed" : ""}`}>
+      <div id={bodyId} className="MuiBox-root chat-message-content">
         <VisualizationContext.Provider value={projectId&&artifactSource?.conversationId&&artifactSource.communicationEventId?{projectId,conversationId:artifactSource.conversationId,communicationEventId:artifactSource.communicationEventId,artifactIds:artifactSource.artifactIds??[]}:undefined}>
-        <ChatMarkdown collaborationRecipients={collaborationRecipients} agentMentions={agentMentions} agentIdForHandle={collaborationRecipients ? undefined : agentIdForHandle} agentMentionForHandle={collaborationRecipients ? collaborationMention : agentMentionForHandle} onOpenAgent={onOpenAgent} onOpenBroadcast={onOpenBroadcast} previewScope={previewScope} fileScope={fileScope} projectId={projectId} operatorHandle={operatorHandle} openWebLinksExternally={openWebLinksExternally} compact={compactMarkdown} small={smallText}>
-          {collapsible && !expanded ? collapsedLongMessagePreview(text) : text}
+        <ChatMarkdown collaborationRecipients={collaborationRecipients} agentMentions={agentMentions} agentIdForHandle={collaborationRecipients ? undefined : agentIdForHandle} agentMentionForHandle={collaborationRecipients ? collaborationMention : agentMentionForHandle} onOpenAgent={onOpenAgent} onOpenBroadcast={onOpenBroadcast} previewScope={previewScope} fileScope={fileScope} projectId={projectId} operatorHandle={operatorHandle} openWebLinksExternally={openWebLinksExternally} compact={compactMarkdown} small={smallText} excerptBlocks={expanded ? undefined : excerptBlocks}>
+          {text}
         </ChatMarkdown>
         </VisualizationContext.Provider>
       </div>
@@ -652,9 +702,10 @@ export function ChatMessageBody({ text, citations, collaborationRecipients, agen
           startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
+          aria-controls={bodyId}
           sx={{ mt: 0.5 }}
         >
-          {expanded ? "Show Less" : "Show Full Message"}
+          {expanded ? "See less" : "See more"}
         </Button>
       ) : null}
       {citations?.length ? <Box component="aside" aria-label="Sources" sx={{ mt: 1, pt: 1, borderTop: 1, borderColor: "divider" }}><Typography variant="caption" sx={{ display: "block", fontWeight: 700, mb: .5 }}>Sources</Typography>{citations.map((citation) => <Typography key={citation.url} variant="caption" component="div"><ChatLink href={citation.url} projectId={projectId} fileScope={fileScope} previewScope={previewScope}>{citation.title}</ChatLink></Typography>)}</Box> : null}

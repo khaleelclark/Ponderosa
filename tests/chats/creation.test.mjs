@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {randomUUID} from 'node:crypto';
+import '../shared/web-typescript-loader.mjs';
+import {createHash, randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {mkdir, readFile, symlink, writeFile} from 'node:fs/promises';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
@@ -265,3 +266,305 @@ test('archive leaves a Chat available if idle provider cleanup fails and preserv
     beforeRuntimeClose: () => { if (refuseClose) throw Error('Controlled idle provider close refusal'); },
   });
 });
+
+/** Use the real web transport and server with an in-memory browser journal. */
+function useCreationClient(t, f) {
+  const originals = { window: globalThis.window, indexedDB: globalThis.indexedDB, fetch: globalThis.fetch };
+  const journal = new Map(), captures = new Map();
+  const storage = {
+    getItem: key => journal.get(key) ?? null,
+    setItem(key, value) { assert.ok(value.length < 24_000, 'the journal must never contain clipboard-sized text'); journal.set(key, value); },
+  };
+  globalThis.window = { location: new URL("http://localhost/"), sessionStorage: storage, localStorage: storage };
+  globalThis.indexedDB = {
+    open() {
+      const request = { result: {
+        close() {},
+        transaction() {
+          const tx = {};
+          const schedule = run => {
+            const item = {};
+            queueMicrotask(() => { item.result = run(); tx.oncomplete(); });
+            return item;
+          };
+          tx.objectStore = () => ({
+            add: (value, key) => schedule(() => captures.set(key, structuredClone(value))),
+            get: key => schedule(() => captures.get(key)),
+            delete: key => schedule(() => captures.delete(key)),
+          });
+          return tx;
+        },
+      } };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  const requests = [];
+  let drop;
+  globalThis.fetch = async (url, init = {}) => {
+    const request = { url, method: init.method ?? 'GET', body: init.body };
+    const payload = request.body instanceof File ? Buffer.from(await request.body.arrayBuffer()) : request.body;
+    const response = await f.api(request.method, url, payload, Object.fromEntries(new Headers(init.headers).entries()));
+    requests.push({ ...request, response });
+    if (drop?.(request, response)) {
+      drop = undefined;
+      throw new Error('Fixture lost the acknowledgement');
+    }
+    return new Response(response.status === 204 ? undefined : response.rawBody, { status: response.status });
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  return { requests, captures, dropNext: predicate => { drop = predicate; } };
+}
+
+test('New Chat replays exact create, attachment and canonical opening after lost acknowledgements', t => withFixture(t, async f => {
+  const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
+  const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
+  const browser = useCreationClient(t, f);
+  const paste = 'BEGIN PASTE 🦊\n' + 'Long plaintext line.\n'.repeat(7000) + 'END PASTE';
+  const text = 'Opening caption\n\n' + paste;
+  const input = {label:'Recovered opening', defaultEngine:'codex', defaultModel:'alternative', defaultEffort:'high', hostPath:f.root};
+  const attemptKey = randomUUID(), fileKey = randomUUID(), ownerId = randomUUID();
+  const file = name => new File(['Body of ' + name], name, {type:'text/plain'});
+  await chatCreationFiles('write', fileKey, [file('one.txt'), file('two.txt')]);
+  const original = await j.prepareCreationAttempt({
+    key:attemptKey, input, opening:{text, title:'Exact recipient'},
+    draft:{rawText:'Opening caption', ownerId, files:{key:fileKey,count:2}},
+  }, paste);
+  assert.equal(j.ensureCreationAttemptPersisted(original), true);
+  const recover = () => j.readDurableChatAttempts().find(row => row.key === attemptKey);
+  browser.dropNext(req => req.url === '/api/chats');
+  await assert.rejects(j.submitCreationAttempt(original), /lost the acknowledgement/);
+  const first = browser.requests[0].response.body;
+  assert.equal(first.defaultModel, 'alternative');
+  assert.equal(first.defaultEffort, 'high');
+  f.ok(await f.api('PATCH', '/api/conversations/' + first.id, {defaultModel:'fixture'}));
+  const chat = await j.submitCreationAttempt(recover());
+  assert.deepEqual(browser.requests.slice(0,2).map(entry => entry.response.body.id), [chat.id, chat.id]);
+  assert.equal(chat.defaultModel, 'fixture');
+  assert.equal(j.saveCreationAttempts([j.withChatCreationReceipt(recover(), chat)]), true);
+  browser.dropNext(req => req.url.endsWith('/draft-attachments') && req.body.name === 'two.txt');
+  await assert.rejects(j.submitChatOpening(recover(), chat), /lost the acknowledgement/);
+  await f.reopen();
+  browser.dropNext(req => req.method === 'POST' && req.url.endsWith('/agents'));
+  await assert.rejects(j.submitChatOpening(recover(), chat), /lost the acknowledgement/);
+  await j.submitChatOpening(recover(), chat);
+  const uploads = browser.requests.filter(entry => entry.url.endsWith('/draft-attachments'));
+  assert.equal(uploads.length, 4);
+  assert.deepEqual(uploads.slice(2).map(entry => entry.response.body.id), uploads.slice(0,2).map(entry => entry.response.body.id));
+  const openings = browser.requests.filter(entry => entry.method === 'POST' && entry.url.endsWith('/agents'));
+  assert.equal(openings.length, 2);
+  assert.equal(openings[0].body, openings[1].body);
+  const opening = JSON.parse(openings[0].body);
+  assert.equal(opening.initialMessage, text);
+  assert.equal(opening.title, 'Exact recipient');
+  assert.equal(opening.model, 'alternative');
+  assert.equal(opening.effort, 'high');
+  await until(() => f.turns.length === 1, 'one opening activation');
+  const detail = f.ok(await f.api('GET', '/api/conversations/' + chat.id));
+  const opened = detail.messages.filter(message => message.document);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].attachments.length, 2);
+  assert.equal(f.ok(await f.api('GET', opened[0].document.previewUrl)).content, text);
+  await until(() => browser.captures.size === 0 && !recover().cleanup, 'retired browser staging copies');
+  assert.equal(recover().draft, undefined);
+  assert.equal(recover().opening, undefined);
+}, { modelCatalog: async () => ({
+  models: ['fixture', 'alternative'].map(id => ({
+    id, label:id, kind:'alias', source:'provider-probe', efforts:[{id:'high',label:'High'}], defaultEffort:'high',
+  })),
+  cliVersion:'controlled', configurationKey:'controlled',
+}) }));
+
+test('New Chat opens an expired mixed opening as a split draft and replays draft-save acknowledgement', t => withFixture(t, async f => {
+  const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
+  const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
+  const browser = useCreationClient(t, f);
+  const paste = '#broadcast inside the document\n' + '🦊'.repeat(10_001);
+  const text = 'Keep inline';
+  const attemptKey = randomUUID(), fileKey = randomUUID(), ownerId = randomUUID();
+  await chatCreationFiles('write', fileKey, [
+    new File(['Ordinary file with the same name'], 'Pasted Text.txt', {type:'text/plain'}),
+    new File([paste], 'Pasted Text.txt', {type:'text/plain'}),
+  ]);
+  const original = await j.prepareCreationAttempt({
+    key:attemptKey, input:{label:'Keep draft',defaultEngine:'codex'},
+    opening:{text,title:'Do not open'}, draft:{rawText:text,ownerId,files:{key:fileKey,count:2,pastedTextIndex:1}},
+  });
+  j.ensureCreationAttemptPersisted(original);
+  const chat = await j.submitCreationAttempt(original);
+  j.saveCreationAttempts([j.withChatCreationReceipt(original, chat)]);
+  const recover = () => j.readDurableChatAttempts().find(row => row.key === attemptKey);
+  // Withhold the first request after staging, then expire the orphan from the real server.
+  const fixtureFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'POST' && url.endsWith('/agents')) {
+      const opening = JSON.parse(init.body);
+      assert.equal(opening.initialMessage, text);
+      assert.equal(opening.draftAttachmentIds.length, 2);
+      throw new Error('Fixture interrupted before dispatch');
+    }
+    return fixtureFetch(url, init);
+  };
+  await assert.rejects(j.submitChatOpening(recover(), chat), /interrupted before dispatch/);
+  globalThis.fetch = fixtureFetch;
+  const [unaffected, expired] = recover().draft.files.ids;
+  const expiredUrl = `/api/conversations/${chat.id}/draft-attachments/${expired}?ownerId=${ownerId}`;
+  assert.equal((await f.api('DELETE', expiredUrl)).status, 204);
+  await assert.rejects(j.submitChatOpening(recover(), chat), /A staged attachment is unavailable/);
+  assert.equal(recover().opening.attachmentsExpired, true);
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'PUT' && url.endsWith('/draft')) {
+      const pending = JSON.parse(init.body);
+      assert.deepEqual(pending.attachmentIds, [unaffected]);
+      const stagedUrl = `/api/conversations/${chat.id}/draft-attachments/${pending.pastedTextAttachmentId}?ownerId=${ownerId}`;
+      assert.equal((await f.api('DELETE', stagedUrl)).status, 204);
+    }
+    return fixtureFetch(url, init);
+  };
+  await assert.rejects(j.keepChatOpeningAsDraft(recover(), chat), /draft conflict attachment is unavailable/);
+  globalThis.fetch = fixtureFetch;
+  assert.equal(recover().opening, undefined);
+  assert.deepEqual(recover().draft.files.reuploadIds, [expired]);
+  assert.equal(recover().draft.pastedTextAttachmentId, undefined);
+  browser.dropNext(req => req.method === 'PUT' && req.url.endsWith('/draft'));
+  await assert.rejects(j.moveCreationDraft(recover(), chat), /lost the acknowledgement/);
+  await f.reopen();
+  const restored = await j.moveCreationDraft(recover(), chat);
+  assert.equal(restored.draft, undefined);
+  const draft = f.ok(await f.api('GET', `/api/conversations/${chat.id}/draft?ownerId=${ownerId}`));
+  assert.equal(draft.text, 'Keep inline');
+  assert.equal(draft.revision, 1);
+  assert.deepEqual(draft.attachmentIds, [unaffected]);
+  assert.notEqual(draft.pastedTextAttachmentId, unaffected);
+  assert.equal((await f.api('GET', draft.attachments[0].downloadUrl)).rawBody.toString(), 'Ordinary file with the same name');
+  assert.equal((await f.api('GET', draft.pastedTextAttachment.downloadUrl)).rawBody.toString(), paste);
+  assert.equal(f.turns.length, 0);
+  await until(() => browser.captures.size === 0 && !recover().cleanup, 'retired captured draft');
+}));
+
+test('New Chat draft initialization cannot overwrite concurrent typing, including attachment-only handoff', t => withFixture(t, async f => {
+  const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
+  const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
+  useCreationClient(t, f);
+  const ownerId = randomUUID(), fileKey = randomUUID();
+  await chatCreationFiles('write', fileKey, [new File(['Just a file'], 'draft.txt', {type:'text/plain'})]);
+  const original = {
+    key:randomUUID(), input:{label:'Competing draft',defaultEngine:'codex'},
+    draft:{text:'',ownerId,files:{key:fileKey,count:1}},
+  };
+  j.ensureCreationAttemptPersisted(original);
+  const chat = await j.submitCreationAttempt(original);
+  const attempt = j.withChatCreationReceipt(original, chat);
+  j.saveCreationAttempts([attempt]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'PUT' && url.endsWith('/draft')) {
+      assert.equal(new Headers(init.headers).get('if-none-match'), '*');
+      f.ok(await f.api('PUT', url, {ownerId, expectedRevision:0, text:'Newer typing', attachmentIds:[], clientId:'another-tab'}));
+    }
+    return realFetch(url, init);
+  };
+  await assert.rejects(j.moveCreationDraft(attempt, chat), /already has a draft/);
+  const saved = f.ok(await f.api('GET', `/api/conversations/${chat.id}/draft?ownerId=${ownerId}`));
+  assert.equal(saved.text, 'Newer typing');
+  assert.equal(saved.revision, 1);
+  assert.equal(j.readDurableChatAttempts()[0].draft.files.ids.length, 1);
+  assert.equal(f.turns.length, 0);
+}));
+
+test('New Chat puts exactly 10,000 Unicode code points inline and stores larger unsplit text once', t => withFixture(t, async f => {
+  const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
+  const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
+  const browser = useCreationClient(t, f);
+  const boundary = '🦊'.repeat(10_000);
+  const long = boundary + '🦊';
+  for (const [inline, paste, input] of [
+    [boundary, "", {text: boundary}],
+    ["", long, {text: long}],
+    ["Typed caption", long, {text: 'Typed caption\n\n' + long, rawText: 'Typed caption', pastedText: long}],
+    ["", long, {text: long, document: "🦊".repeat(2 * 1024 * 1024)}],
+  ]) {
+    const ownerId = randomUUID();
+    const {text, rawText, pastedText, document} = input;
+    const fileKey = randomUUID();
+    if (document) await chatCreationFiles('write', fileKey, [new File([document], "Pasted Text.txt", {type:"text/plain"})]);
+    const attempt = await j.prepareCreationAttempt({
+      key:randomUUID(), input:{label:'Unicode boundary',defaultEngine:'codex'}, draft:{
+        text, rawText, ownerId,
+        ...(document ? {files:{key:fileKey,count:1,pastedTextIndex:0}} : {}),
+      },
+    }, pastedText);
+    assert.equal(j.ensureCreationAttemptPersisted(attempt), true);
+    const chat = await j.submitCreationAttempt(attempt);
+    const complete = j.withChatCreationReceipt(attempt, chat);
+    j.saveCreationAttempts(j.readDurableChatAttempts().map(row => row.key === attempt.key ? complete : row));
+    await j.moveCreationDraft(complete, chat);
+    const draft = f.ok(await f.api('GET', `/api/conversations/${chat.id}/draft?ownerId=${ownerId}`));
+    const attached = draft.pastedTextAttachment
+      ? (await f.api('GET', draft.pastedTextAttachment.downloadUrl)).rawBody.toString()
+      : '';
+    assert.equal(draft.text, inline);
+    assert.equal(attached, paste);
+    if (document) {
+      assert.equal(draft.attachmentIds.length, 1);
+      const body = (await f.api('GET', draft.attachments[0].downloadUrl)).rawBody;
+      assert.equal(body.length, 8 * 1024 * 1024);
+      assert.equal(createHash('sha256').update(body).digest('hex'), createHash('sha256').update(document).digest('hex'));
+    } else {
+      assert.deepEqual(draft.attachmentIds, []);
+    }
+  }
+  assert.equal(f.turns.length, 0);
+  await until(() => browser.captures.size === 0, 'released oversized text capture');
+}));
+
+test('New Chat attachment-only Broadcast recovers expired staging under its original delivery identity', t => withFixture(t, async f => {
+  const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
+  const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
+  const browser = useCreationClient(t, f);
+  const fileKey = randomUUID();
+  await chatCreationFiles('write', fileKey, [new File(['Attachment only'], 'the file.txt', {type:'text/plain'})]);
+  const original = {
+    key:randomUUID(), input:{label:'File Broadcast',defaultEngine:'codex'}, opening:{text:'#broadcast',title:'Unused'},
+    draft:{ownerId:randomUUID(),files:{key:fileKey,count:1}},
+  };
+  j.ensureCreationAttemptPersisted(original);
+  const chat = await j.submitCreationAttempt(original);
+  j.saveCreationAttempts([j.withChatCreationReceipt(original, chat)]);
+  const recover = () => j.readDurableChatAttempts()[0];
+  const fixtureFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'POST' && url.endsWith('/messages')) throw new Error('Fixture interrupted before dispatch');
+    return fixtureFetch(url, init);
+  };
+  browser.dropNext(req => req.url.endsWith('/attachments'));
+  await assert.rejects(j.submitChatOpening(recover(), chat), /lost the acknowledgement/);
+  await assert.rejects(j.submitChatOpening(recover(), chat), /interrupted before dispatch/);
+  globalThis.fetch = fixtureFetch;
+  const uploads = browser.requests.filter(entry => entry.url.endsWith('/attachments'));
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0].response.body.id, uploads[1].response.body.id);
+  const [first] = recover().draft.files.ids;
+  assert.equal((await f.api('DELETE', `/api/conversations/${chat.id}/attachments/${first}`)).status, 204);
+  await assert.rejects(j.submitChatOpening(recover(), chat), /asset not found/);
+  browser.dropNext(req => req.url.endsWith('/messages'));
+  await assert.rejects(j.submitChatOpening(recover(), chat), /lost the acknowledgement/);
+  await j.submitChatOpening(recover(), chat);
+  const deliveries = browser.requests.filter(entry => entry.url.endsWith('/messages')).map(entry => JSON.parse(entry.body));
+  assert.equal(deliveries.length, 3);
+  assert.equal(deliveries[0].idempotencyKey, deliveries[1].idempotencyKey);
+  assert.notEqual(deliveries[0].attachments[0].id, deliveries[1].attachments[0].id);
+  assert.deepEqual(deliveries[1], deliveries[2]);
+  const messages = f.ok(await f.api('GET', '/api/conversations/' + chat.id)).messages.filter(message => message.attachments.length);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].attachments[0].name, 'the file.txt');
+  const usage = f.ok(await f.api('GET', `/api/conversations/${chat.id}/attachments/usage`));
+  assert.deepEqual(usage.unsent, []);
+  assert.equal(f.turns.length, 0);
+  await until(() => browser.captures.size === 0 && !recover().cleanup, 'released Broadcast capture');
+}));

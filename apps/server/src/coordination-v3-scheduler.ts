@@ -7,6 +7,7 @@ export interface CoordinationV3DispatchResult {
   /** Keep steer-or-run semantics instead of silently converting to Queue. */
   retrySteering?: boolean;
   activeTurnRefusedSteering?: boolean;
+  providerTurnEnded?: boolean;
   steeringWaitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   terminalOutcome?: Exclude<ActivationTerminalOutcome, "retry_exhausted">;
   outcomeUnknown?: boolean;
@@ -99,9 +100,13 @@ export class CoordinationV3Scheduler {
   private draining = false;
   private readonly dispatchJobs = new Set<Promise<void>>();
   private workflowJob?: Promise<void>;
+  private assistantIntakeJob?: Promise<void>;
+  private readonly assistantIntakeShutdown = new AbortController();
   private contextRecoveryJob?: Promise<void>;
   private stopped = false;
+  private started = false;
   private leasingPaused = false;
+  private admissionHeld = false;
   private maintenanceDrains = 0;
   private passFailures = 0;
   private nextFailureLogAt = 0;
@@ -135,6 +140,7 @@ export class CoordinationV3Scheduler {
       workerId: string;
       maxConcurrentRuns?: number;
       pollMs?: number;
+      holdUntilStart?: boolean;
       leaseMs?: number;
       coalesceLimit?: number;
       maxDeliveryFailures?: number;
@@ -163,12 +169,16 @@ export class CoordinationV3Scheduler {
       }) => void | Promise<void>;
       onMessageDeliveryChanged?: (agentId: string) => void;
       onRunLeased?: (lease: SchedulerLease) => void;
-      /** Keep durable work queued while its provider is known unavailable. */
-      blockedAgentIds?: () => readonly string[] | Promise<readonly string[]>;
+      maintainRunAdmission?: () => void;
+      /** Null indicates maintenance found no candidate, even before provider exclusions. */
+      blockedAgentIds?: () => readonly string[] | null | Promise<readonly string[] | null>;
+      /** Fresh supervision check before new Run, steering or workflow admission. */
+      checkAdmission?: () => Promise<boolean>;
       /** Preflight exactly the candidate that the subsequent claim may lease. */
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
       workflowOperations?: WorkflowOperations;
+      beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
       onPassError?: (error: unknown) => void;
       onPassHealthChanged?: (healthy: boolean) => void;
       reconcileContextRecoveries?: () => Promise<void>;
@@ -179,17 +189,19 @@ export class CoordinationV3Scheduler {
 
   start(): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (this.started) return;
     this.store.pruneSettledOutboxes();
     this.store.maintainCommunicationV4NextRunDeliveries();
+    this.started = true;
     this.schedule(0);
   }
 
   notify(): void {
-    if (!this.stopped) this.schedule(0);
+    this.schedule(0);
   }
 
   isLeasingRuns(): boolean {
-    return !this.stopped && !this.leasingPaused;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused && !this.admissionHeld;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -218,14 +230,16 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
   }
 
-  resumeLeasing(): void {
+  resumeLeasing(browserLeaseVerified = false): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (browserLeaseVerified) this.admissionHeld = false;
     this.leasingPaused = false;
     this.schedule(0);
   }
 
   requestStop(): void {
     this.stopped = true;
+    this.assistantIntakeShutdown.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.options.workflowOperations?.requestStop?.();
@@ -301,6 +315,7 @@ export class CoordinationV3Scheduler {
           if (typeof agentId === "string") this.options.onMessageDeliveryChanged?.(agentId);
         }
       }
+      if (this.options.checkAdmission) await this.checkAdmission();
       if (this.isLeasingRuns() && this.options.reconcileContextRecoveries && !this.contextRecoveryJob) {
         const job=this.trackDispatch(async()=>{
           try { await this.options.reconcileContextRecoveries!(); }
@@ -323,21 +338,26 @@ export class CoordinationV3Scheduler {
         this.workflowJob = job;
         void job.then(() => { if (this.workflowJob === job) this.workflowJob = undefined; });
       }
-      if (this.isLeasingRuns() && this.options.dispatchSteering) {
+      if (this.isLeasingRuns()) this.options.maintainRunAdmission?.();
+      if (this.isLeasingRuns() && this.options.dispatchSteering && this.store.activeRunCount() > 0) {
         while (this.isLeasingRuns()) {
           const steering = this.store.leaseNextSteering({ workerId: this.options.workerId, now });
           if (!steering) break;
           jobs.push(this.trackDispatch(() => this.dispatchSteeringLease(steering)));
         }
       }
-      while (this.isLeasingRuns() && this.store.activeRunCount() < this.maxConcurrentRuns) {
+      const usedCapacity = () => this.store.activeRunCount() + Number(Boolean(this.assistantIntakeJob));
+      while (this.isLeasingRuns() && usedCapacity() < this.maxConcurrentRuns) {
         // Dispatching yields to request handlers. Re-read quarantine before
         // each lease so newly creating/deleting Agents cannot cross this gate.
         const excludedAgentIds = await this.options.blockedAgentIds?.();
-        if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (excludedAgentIds === null) break;
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
-        if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
+        if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
           workerId: this.options.workerId,
@@ -352,6 +372,20 @@ export class CoordinationV3Scheduler {
         dispatched += 1;
         this.metrics.claimedRuns += 1;
         jobs.push(this.trackDispatch(() => this.dispatchRunLease(lease)));
+      }
+      // Interpretation uses spare capacity after normal scheduler leases.
+      if (this.isLeasingRuns() && !this.assistantIntakeJob && this.store.activeRunCount() < this.maxConcurrentRuns) {
+        const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal);
+        if (work) {
+          const job = this.trackDispatch(() => work.catch(() => {
+            // If an intake cannot settle, its activation becomes normal work at the saved deadline.
+          }));
+          this.assistantIntakeJob = job;
+          void job.then(() => {
+            if (this.assistantIntakeJob === job) this.assistantIntakeJob = undefined;
+            this.notify();
+          });
+        }
       }
       this.maintenanceDrains += 1;
       if (this.maintenanceDrains % 256 === 0) {
@@ -369,6 +403,14 @@ export class CoordinationV3Scheduler {
     // Callers may await this pass's work, but the admission lock is already free.
     await Promise.all(jobs);
     return dispatched;
+  }
+
+  private async checkAdmission(): Promise<void> {
+    if (!this.options.checkAdmission || this.stopped || (this.options.holdUntilStart && !this.started) ||
+        (this.leasingPaused && !this.admissionHeld)) return;
+    // Updating the automatic hold cannot release a manual pause, including one
+    // set while this probe is in flight.
+    this.admissionHeld = !await this.options.checkAdmission();
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {
@@ -456,7 +498,8 @@ export class CoordinationV3Scheduler {
           injectionId: steering.injectionId,
           runId: steering.runId,
           fencingToken: steering.fencingToken,
-          retryDelayMs: result.retryable === false ? 30_000 : 500,
+          retryDelayMs: result.providerTurnEnded ? 0 : result.retryable === false ? 30_000 : 500,
+          providerTurnEnded: result.providerTurnEnded,
           preserveSteering: result.retrySteering === true,
           activeTurnRefusedSteering: result.activeTurnRefusedSteering,
           waitReason: result.steeringWaitReason,
@@ -593,7 +636,7 @@ export class CoordinationV3Scheduler {
   }
 
   private schedule(delayMs: number): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || (this.options.holdUntilStart && !this.started)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Poll admission independently of slow preparation/provider startup.
@@ -716,7 +759,9 @@ export function compileActivationPrompt(
     const payload = activation.payload && typeof activation.payload === "object"
       ? activation.payload as Record<string, unknown>
       : {};
-    const activationInstruction = activation.kind === "coordination_request" && payload.resultRepair && typeof payload.resultRepair === "object"
+    const activationInstruction = activation.kind === "human_message" && payload.assistantCorrectionNeedsTarget === 1
+      ? "An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running."
+      : activation.kind === "coordination_request" && payload.resultRepair && typeof payload.resultRepair === "object"
       ? String((payload.resultRepair as { instruction?: unknown }).instruction ?? "")
       : activation.kind === "coordination_join_progress"
       ? "This is an intermediate aggregate result. Act on it now, but do not terminally update a continuation while the Join remains open; end the Run to return to durable waiting when no independent work remains."

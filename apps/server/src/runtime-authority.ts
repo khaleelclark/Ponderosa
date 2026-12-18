@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderRootExitDetail } from "@ponderosa/core";
-import { AgentEventPersistenceError, type AgentStore, type CoordinationV3Store, type StoredLogEvent } from "@ponderosa/agents";
+import { AgentEventPersistenceError, canonicalRefreshRetirementPending, type AgentStore, type CoordinationV3Store, type StoredLogEvent } from "@ponderosa/agents";
 import type {
   ActiveRun,
   AgentMessageCapability,
@@ -11,6 +11,7 @@ import type {
   PersistentRuntimeTeardown,
   RuntimeOwnershipState,
 } from "./app-contracts.js";
+import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import { readProviderSessionIdentifier } from "./provider-session-success.js";
 import { runtimeObservation } from "./runtime-observation.js";
@@ -26,6 +27,7 @@ interface RuntimeAuthorityContext {
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   coordinationV3WorkerId: string;
+  providerProcessAuthority: ProviderProcessAuthority;
   runtimeAuthorityRetryBaseMs: number;
   runtimeAuthorityRetryMaxMs: number;
   runtimeAuthorityRetryRandom(): number;
@@ -76,6 +78,7 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
     store,
     coordinationV3,
     coordinationV3WorkerId,
+    providerProcessAuthority,
     runtimeAuthorityRetryBaseMs,
     runtimeAuthorityRetryMaxMs,
     runtimeAuthorityRetryRandom,
@@ -367,7 +370,10 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
     }
 
     const notificationKey = `context-rollover:${rollover.id}:session-retirement`;
+    const guardedRefresh = canonicalRefreshRetirementPending(store.sqlite, input.agentId, rollover.id);
     try {
+      if (guardedRefresh && [...(pendingRetirements.get(input.agentId) ?? [])].some(id => id !== rollover.id))
+        throw new Error("Unrelated provider retirement cleanup is still pending");
       if (rollover.handoffEventId && !rollover.continuityWaiting) {
         const consumed = store.consumeContinuationHandoff(
           input.agentId,
@@ -402,6 +408,20 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
           "completed context rollover retirement",
           input.projectId,
         );
+      }
+      if (guardedRefresh) {
+        // A saved generation can outlive its in-memory session wrapper. Drain
+        // the exact source Run's registered process before marking it retired.
+        await providerProcessAuthority.terminateRun(rollover.sourceRunId);
+        const authority = runtimeAuthority(input.agentId);
+        providerProcessAuthority.pruneExited();
+        if ((authority && pendingRuntimeAuthorityCount(authority)) ||
+            store.resumeSessionState(input.agentId) ||
+            providerProcessAuthority.count({agentId: input.agentId})) {
+          throw new Error("Guarded canonical refresh is waiting for exact runtime exit");
+        }
+        store.sqlite.prepare(`UPDATE context_rollovers SET continuation_ready_at=COALESCE(continuation_ready_at,?)
+          WHERE id=? AND agent_id=?`).run(new Date().toISOString(), rollover.id, input.agentId);
       }
       pendingRetirements.get(input.agentId)?.delete(rollover.id);
       if (!pendingRetirements.get(input.agentId)?.size) pendingRetirements.delete(input.agentId);

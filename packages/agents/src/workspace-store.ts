@@ -125,14 +125,15 @@ const DEFAULT_PREFERENCES: WorkspacePreferencesDto = {
   updatedAt: new Date(0).toISOString(),
 };
 
-export function draftRevisionConflicts(
-  current: Pick<ConversationDraftDto, "revision" | "clientId">,
-  input: { expectedRevision: number; clientId: string; captureMetadataOnly?: boolean },
+function sameDraftContent(
+  current: Pick<ConversationDraftDto, "text" | "decisionAnswers" | "attachmentIds" | "pastedTextAttachmentId" | "mentionBindings">,
+  input: typeof current,
 ): boolean {
-  const provenSameIncarnation =
-    /^page:[^:]+:draft:[^:]+$/u.test(input.clientId)
-    && current.clientId === input.clientId;
-  return current.revision !== input.expectedRevision && (input.captureMetadataOnly === true || !provenSameIncarnation);
+  return current.text === input.text &&
+    stableJson(current.decisionAnswers ?? []) === stableJson(input.decisionAnswers ?? []) &&
+    stableJson(current.attachmentIds) === stableJson(input.attachmentIds) &&
+    current.pastedTextAttachmentId === input.pastedTextAttachmentId &&
+    stableJson(current.mentionBindings ?? []) === stableJson(input.mentionBindings ?? []);
 }
 
 /** Coordination traces regroup; the canonical Request/Join owns its notice. */
@@ -245,6 +246,7 @@ export class WorkspaceStore {
   private readonly instance: string;
   private readonly events: CanonicalWorkspaceEvent[] = [];
   private readonly drafts = new Map<string, ConversationDraftDto>();
+  private readonly draftContentRevisions = new Map<string, number>();
   private readonly conversationMutationHistory = new Map<string, ConversationMutationDto[]>();
   private readonly importedTitleHistoryReceipts = new Map<string,string>();
   private readonly draftConflicts = new Map<string, ConversationDraftConflictDto[]>();
@@ -536,7 +538,7 @@ export class WorkspaceStore {
       }
       }
     }
-    if (record.mutation?.kind === "draft") this.drafts.set(this.draftKey(record.mutation.draft.conversationId, record.mutation.draft.ownerId), record.mutation.draft);
+    if (record.mutation?.kind === "draft") this.applyDraft(record.mutation.draft);
     if (record.mutation?.kind === "draft_conflict") {
       const raw = record.mutation.conflict as ConversationDraftConflictDto & { id?: string };
       const conflict: ConversationDraftConflictDto = {
@@ -577,12 +579,15 @@ export class WorkspaceStore {
           conflict => conflict.id !== resolution.conflictId,
         ),
       );
-      if (resolution.draft) this.drafts.set(key, resolution.draft);
+      if (resolution.draft) this.applyDraft(resolution.draft);
     }
     if (record.mutation?.kind === "draft_deleted") {
       const draftId = record.mutation.draftId;
       const prefix = `${draftId}\u0000`;
-      for (const key of [...this.drafts.keys()]) if (key.startsWith(prefix)) this.drafts.delete(key);
+      for (const key of this.drafts.keys()) if (key.startsWith(prefix)) {
+        this.drafts.delete(key);
+        this.draftContentRevisions.delete(key);
+      }
       for (const key of [...this.draftConflicts.keys()]) if (key.startsWith(prefix)) this.draftConflicts.delete(key);
       for (const [id, resolution] of this.draftConflictResolutions) {
         if (resolution.conversationId === record.mutation.draftId) {
@@ -1204,6 +1209,15 @@ export class WorkspaceStore {
     return preferences;
   }
 
+  private applyDraft(draft: ConversationDraftDto): void {
+    const key = this.draftKey(draft.conversationId, draft.ownerId);
+    const previous = this.drafts.get(key);
+    if (!sameDraftContent(previous ?? { text: "", attachmentIds: [] }, draft)) {
+      this.draftContentRevisions.set(key, draft.revision);
+    }
+    this.drafts.set(key, draft);
+  }
+
   getDraft(conversationId: string, ownerId = "legacy"): ConversationDraftDto {
     return structuredClone(this.drafts.get(this.draftKey(conversationId, ownerId)) ?? { conversationId, ownerId, text: "", attachmentIds: [], revision: 0, updatedAt: new Date(0).toISOString(), clientId: "" });
   }
@@ -1373,6 +1387,14 @@ export class WorkspaceStore {
     };
   }
 
+  wouldDisplaceDraft(current: ConversationDraftDto, input: PutConversationDraftRequest): boolean {
+    if (input.captureMetadataOnly) return false;
+    const contentRevision = this.draftContentRevisions.get(this.draftKey(current.conversationId, current.ownerId)) ?? 0;
+    // Capture bookkeeping can advance the revision without invalidating an edit.
+    return (input.expectedRevision < contentRevision || input.expectedRevision > current.revision) &&
+      !sameDraftContent(current, { ...input, attachmentIds: [...new Set(input.attachmentIds)] });
+  }
+
   putDraft(conversationId: string, input: PutConversationDraftRequest): ConversationDraftDto {
     const ownerId = input.ownerId ?? "legacy";
     const current = this.getDraft(conversationId, ownerId);
@@ -1398,12 +1420,8 @@ export class WorkspaceStore {
     const captured = this.mergeDraftSubmissions(conversationId, ownerId, input);
     const attachmentIds = [...new Set(input.attachmentIds)];
     const mentionBindings = input.mentionBindings ?? [];
-    // A draft-surface incarnation can lose a successful response while its
-    // serialized write chain continues. New clients rotate the identity when
-    // leaving a surface, so exact equality proves that incarnation. Legacy
-    // page IDs remain valid stored data but intentionally get no revision
-    // bypass because they identified a whole page rather than one visit.
-    if (draftRevisionConflicts(current, input)) {
+    const sameContent = sameDraftContent(current, { ...input, attachmentIds, mentionBindings });
+    if (this.wouldDisplaceDraft(current, input)) {
       const displaced: ConversationDraftConflictDto["displaced"] = {
         conversationId,
         text: input.text,
@@ -1455,15 +1473,15 @@ export class WorkspaceStore {
         supersededConflicts,
       });
     }
-    if (current.text === input.text &&
-        stableJson(current.decisionAnswers ?? []) === stableJson(input.decisionAnswers ?? []) &&
-        JSON.stringify(current.attachmentIds) === JSON.stringify(attachmentIds) &&
-        current.pastedTextAttachmentId === input.pastedTextAttachmentId &&
-        JSON.stringify(current.mentionBindings ?? []) === JSON.stringify(mentionBindings) &&
-        JSON.stringify(current.pendingSubmission ?? null) === JSON.stringify(pendingSubmission ?? null) &&
+    // A stale identical editor can acknowledge the body and merge durable
+    // captures, but cannot roll back the current legacy pending submission.
+    const savedPending = sameContent && current.revision !== input.expectedRevision
+      ? current.pendingSubmission : pendingSubmission;
+    if (sameContent &&
+        JSON.stringify(current.pendingSubmission ?? null) === JSON.stringify(savedPending ?? null) &&
         stableJson(current.pendingSubmissions ?? []) === stableJson(captured.pendingSubmissions ?? []) &&
         stableJson(current.retiredPendingSubmissionIds ?? []) === stableJson(captured.retiredPendingSubmissionIds ?? [])) return current;
-    const draft: ConversationDraftDto = { ...captured, conversationId, ownerId, text: input.text, ...(input.decisionAnswers ? { decisionAnswers: structuredClone(input.decisionAnswers) } : {}), attachmentIds, ...(input.pastedTextAttachmentId ? { pastedTextAttachmentId: input.pastedTextAttachmentId } : {}), mentionBindings, ...(pendingSubmission ? { pendingSubmission } : {}), revision: current.revision + 1, updatedAt: new Date().toISOString(), clientId: input.clientId };
+    const draft: ConversationDraftDto = { ...captured, conversationId, ownerId, text: input.text, ...(input.decisionAnswers ? { decisionAnswers: structuredClone(input.decisionAnswers) } : {}), attachmentIds, ...(input.pastedTextAttachmentId ? { pastedTextAttachmentId: input.pastedTextAttachmentId } : {}), mentionBindings, ...(savedPending ? { pendingSubmission: savedPending } : {}), revision: current.revision + 1, updatedAt: new Date().toISOString(), clientId: sameContent && current.clientId ? current.clientId : input.clientId };
     this.append({ type: "draft_changed", conversationId, revision: draft.revision, cleared: !draft.text && !draft.decisionAnswers?.length && draft.attachmentIds.length === 0 && !draft.pastedTextAttachmentId }, { kind: "draft", draft: structuredClone(draft) });
     return structuredClone(draft);
   }

@@ -442,14 +442,12 @@ export function durableDraftContentReady(input: {
   pastedTextAttachmentId?: string;
   pastedTextUploading: boolean;
   failedRestoreCount: number;
+  localDraft?: boolean;
 }): boolean {
-  return input.failedRestoreCount === 0 &&
-    (!input.conversationDraftId || input.filesReady) &&
-    (!input.pastedTextPresent || Boolean(
-      input.conversationDraftId &&
-      input.pastedTextAttachmentId &&
-      !input.pastedTextUploading
-    ));
+  if (input.failedRestoreCount > 0) return false;
+  if (!input.conversationDraftId) return !input.pastedTextPresent || input.localDraft === true;
+  return input.filesReady && (!input.pastedTextPresent ||
+    Boolean(input.pastedTextAttachmentId && !input.pastedTextUploading));
 }
 
 export function matchingEngineCommands(

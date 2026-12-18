@@ -1,4 +1,5 @@
 import type { RuntimeDynamicToolSpec } from "./adapter.js";
+import { PONDEROSA_COMPUTER_USE_TOOL } from "./managed-tools.js";
 
 export type CapabilityScopeKind = "global" | "product" | "branch" | "chat" | "agent" | "run";
 
@@ -75,6 +76,15 @@ export interface ConnectedToolsResponse {
   discoveryFailed?: boolean;
 }
 
+/** Installation-wide approval overrides for exact Codex MCP actions. */
+export interface ConnectedToolApproval { server: string; tool: string }
+export function validConnectedToolApproval(value: unknown): value is ConnectedToolApproval {
+  if (!value || typeof value !== "object") return false;
+  const { server, tool } = value as Partial<ConnectedToolApproval>;
+  return typeof server === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(server) &&
+    typeof tool === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(tool);
+}
+
 export interface RuntimeCapabilityRestrictions {
   restrictedCapabilityIds: string[];
   restrictedConnectorNames: string[];
@@ -87,6 +97,7 @@ export const CAPABILITY_IDS = {
   workspaceStartWork:'workspace.start_work',
   memoryRead:"memory.read",
   memoryWrite:"memory.write",
+  computerUse: "computer.use",
   browserRead: "browser.read",
   browserInteract: "browser.interact",
   managedAgentCreate: "agents.create_managed",
@@ -98,18 +109,26 @@ export const CAPABILITY_IDS = {
 } as const;
 
 export const BUILT_IN_CAPABILITIES: CapabilityDescriptor[] = [
- {id:CAPABILITY_IDS.workspaceRead,categoryId:'agents',categoryLabel:'Agent actions',label:'Read project status',description:'Inspect registered Chats and explicit completed work or issues across Projects. Human restrictions on destination Chats also apply.',runtimeToolNames:['ponderosa_workspace_projects','ponderosa_assistant_check']},
+ {id:CAPABILITY_IDS.workspaceRead,categoryId:'agents',categoryLabel:'Agent actions',label:'Read project status',description:'Inspect registered Chats and explicit completed work or issues across Projects. Human restrictions on destination Chats also apply.',runtimeToolNames:['ponderosa_workspace_projects','ponderosa_workspace_chat_status','ponderosa_assistant_check','ponderosa_branches','ponderosa_assistant_task']},
  {id:CAPABILITY_IDS.workspaceCreateChat,categoryId:'agents',categoryLabel:'Agent actions',label:'Create Chats',description:'Create managed empty Chats across the installation on the user’s behalf.',runtimeToolNames:['ponderosa_workspace_create_chat']},
  {id:CAPABILITY_IDS.workspaceStartWork,categoryId:'agents',categoryLabel:'Agent actions',label:'Start work across Projects',description:'Create or ask an Agent to work in another registered Chat. Human source and destination restrictions both apply.',runtimeToolNames:['ponderosa_workspace_start_work']},
   {id:CAPABILITY_IDS.memoryRead,categoryId:"files",categoryLabel:"Files",label:"Read memory",description:"Read explicitly published Chat memory and granted installation-global memory.",runtimeToolNames:["ponderosa_local_memory_get","ponderosa_local_memory_search","ponderosa_local_memory_history"]},
   {id:CAPABILITY_IDS.memoryWrite,categoryId:"files",categoryLabel:"Files",label:"Write memory",description:"Publish supplied facts to Chat or installation-global memory, subject to human capability settings.",runtimeToolNames:["ponderosa_local_memory_save","ponderosa_local_memory_update","ponderosa_local_memory_forget"]},
+  {
+    id: CAPABILITY_IDS.computerUse,
+    categoryId: "browser",
+    categoryLabel: "Browser",
+    label: "Use the host desktop",
+    description: "View and control permitted apps while Computer Use is enabled. On Mac, the operator can enable control of the signed-in desktop.",
+    runtimeToolNames: [PONDEROSA_COMPUTER_USE_TOOL.name],
+  },
   {
     id: CAPABILITY_IDS.browserRead,
     categoryId: "browser",
     categoryLabel: "Browser",
     label: "Read pages",
     description: "Open, inspect, and capture pages with the Ponderosa browser.",
-    runtimeToolNames: ["ponderosa_browser_open", "ponderosa_browser_inspect", "ponderosa_browser_screenshot", "ponderosa_browser_console", "ponderosa_browser_recording_start", "ponderosa_browser_recording_stop"],
+    runtimeToolNames: ["ponderosa_browser_open", "ponderosa_browser_inspect", "ponderosa_browser_screenshot", "ponderosa_browser_console", "ponderosa_browser_network", "ponderosa_browser_recording_start", "ponderosa_browser_recording_stop"],
   },
   {
     id: CAPABILITY_IDS.browserInteract,
@@ -247,6 +266,9 @@ export function filterRuntimeToolsForCapabilities(
   policy: EffectiveCapabilityPolicy,
 ): RuntimeDynamicToolSpec[] {
   const blockedTools = new Set<string>();
+  if (policy.restrictedCapabilityIds.includes(CAPABILITY_IDS.filesystemWrite)) {
+    blockedTools.add(PONDEROSA_COMPUTER_USE_TOOL.name);
+  }
   for (const descriptor of BUILT_IN_CAPABILITIES) {
     if (!policy.restrictedCapabilityIds.includes(descriptor.id)) continue;
     for (const toolName of descriptor.runtimeToolNames ?? []) blockedTools.add(toolName);

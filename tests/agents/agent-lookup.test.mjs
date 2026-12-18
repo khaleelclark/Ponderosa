@@ -3,9 +3,10 @@ import test from 'node:test';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { AgentStore, CoordinationV3Store } from '@ponderosa/agents';
+import { AgentStore, CapabilityPolicyStore, CoordinationV3Store } from '@ponderosa/agents';
+import { runtimeRestrictions } from '@ponderosa/core';
 import { boundedFrozenSeedHistory, communicationSeedProvenance, renderSeedHistoryMessage } from '@ponderosa/core/seed-history';
 
 async function withStores(t, run) {
@@ -310,6 +311,59 @@ test('settings transition preserves pending work and isolates replacement confir
 
   assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(pending).state,'pending');
   db.prepare("UPDATE context_rollovers SET state='session_retiring', handoff_event_id='synthetic-handoff' WHERE id=?").run(first.rollover.id);
+  db.exec('SAVEPOINT decision_rollover');
+  try {
+    const decision = randomUUID();
+    db.prepare(`INSERT INTO required_reply_obligations
+      (run_id,source_activation_id,project_id,agent_id,scope_key,reply_authority_json,attempt_count,state,created_at,updated_at,delivery_phase,blocking_decision_id)
+      VALUES(?,?,?,?,?, '{"intent":"direct_to_user"}',0,'pending',?,?,'initial',?)`)
+      .run(run,priorTask,agent.projectId,agent.id,scope,now,now,decision);
+    const prepare = () => coordination.prepareContextRolloverContinuation({id:first.rollover.id});
+    assert.equal(prepare().state,'session_retiring','An unanswered Decision still holds the transition');
+    db.prepare("INSERT INTO activation_sources VALUES(?,'task_decision',?)").run(competing,decision);
+    db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({decision:{id:decision}}),competing);
+    assert.equal(prepare().state,'session_retiring','An unrelated activation cannot release the reserved transition');
+    db.prepare("INSERT INTO activation_sources VALUES(?,'task_decision',?)").run(pending,decision);
+    db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({decision:{id:decision}}),pending);
+    const capability = new CapabilityPolicyStore(db);
+    const expanded = runtimeRestrictions(capability.resolveForAgent(agent.id),'codex');
+    capability.put({scopeKind:'chat',scopeId:agent.conversationId,expectedRevision:0,restrictedCapabilityIds:['browser.interact']});
+    const restored = runtimeRestrictions(capability.resolveForAgent(agent.id),'codex');
+    const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const promptHash = 'e'.repeat(64);
+    const expired = { ...transition, targetModel:transition.model, targetEffort:transition.effort,
+      targetRestrictionsHash:sha(expanded), targetSystemPromptHash:promptHash };
+    db.prepare(`UPDATE provider_inputs SET source_manifest_json=?,system_prompt_hash=? WHERE execution_id=?`).run(
+      JSON.stringify({schemaVersion:3,normalRuntimeContract:{contractHash,engineId:'codex',capabilityRestrictions:restored}}),promptHash,run);
+    db.prepare("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.settingsTransition',json(?)) WHERE kind='context_rollover_handoff'")
+      .run(JSON.stringify(expired));
+    const confirmed = prepare();
+    assert.equal(confirmed.state,'continuation_ready');
+    assert.equal(prepare().continuationActivationId,confirmed.continuationActivationId,'Reconciliation is idempotent');
+    const confirmation = JSON.parse(db.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(confirmed.continuationActivationId).payload_json);
+    assert.deepEqual(confirmation.settingsTransition,{...expired,targetRestrictionsHash:sha(restored),restoredDecisionGrant:true});
+    assert.deepEqual(confirmation.sourceActivationIds,[]);
+    const refused = randomUUID();
+    db.prepare(`INSERT INTO scheduler_runs(id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,prompt_injection_state,
+      heartbeat_at,created_at,updated_at,terminal_at,scope_key) VALUES(?,?,?,'failed','fixture',?,2,'not_injected',?,?,?,?,?)`)
+      .run(refused,agent.projectId,agent.id,now,now,now,now,now,scope);
+    db.prepare('INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)')
+      .run(refused,confirmed.continuationActivationId,now);
+    db.prepare("UPDATE agent_activations SET state='failed' WHERE id=?").run(confirmed.continuationActivationId);
+    db.prepare("UPDATE context_rollovers SET state='failed',terminal_at=? WHERE id=?").run(now,first.rollover.id);
+    db.exec('SAVEPOINT may_have_submitted');
+    try {
+      db.prepare("UPDATE scheduler_runs SET prompt_injection_state='injecting' WHERE id=?").run(refused);
+      assert.equal(prepare().state,'failed','Ambiguous provider submission is never retried');
+    } finally { db.exec('ROLLBACK TO may_have_submitted; RELEASE may_have_submitted'); }
+    const recovered = prepare();
+    assert.equal(recovered.state,'continuation_ready','Only the unsubmitted confirmation can be retried');
+    assert.notEqual(recovered.continuationActivationId,confirmed.continuationActivationId);
+    assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(confirmed.continuationActivationId).state,'failed');
+    assert.equal(db.prepare('SELECT blocking_decision_id FROM required_reply_obligations WHERE run_id=?').get(run).blocking_decision_id,decision);
+    assert.equal(db.prepare('SELECT state FROM agent_activations WHERE id=?').get(pending).state,'pending');
+    assert.deepEqual(JSON.parse(db.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(handoff.id).payload_json).settingsTransition,expired);
+  } finally { db.exec('ROLLBACK TO decision_rollover; RELEASE decision_rollover'); }
   const ready=coordination.prepareContextRolloverContinuation({id:first.rollover.id});
   assert.equal(ready.state,'continuation_ready');
   const confirm=db.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(ready.continuationActivationId);

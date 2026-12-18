@@ -1,6 +1,7 @@
+import { assistantAssignmentSource } from "./assistant-assignment-source.js";
 import { freshFailureDiagnostic } from "./working-copy-diagnostic.js";
 import { pauseOwnedNativeGoal } from "./native-goal-stop.js";
-import { reconcileSettingsTransitionReservations, requestSettingsTransition, settingsTransitionTarget } from "./context-transition-admission.js";
+import { pollSettingsTransitionReservations, requestSettingsTransition, settingsTransitionTarget } from "./context-transition-admission.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import type { EngineAuthStatusCache } from "./engine-auth-cache.js";
 import { SteeringAuthorityChangedError } from "@ponderosa/engines";
@@ -215,6 +216,8 @@ export async function resolveCoordinationResultArtifacts(input: {
 }
 
 interface CoordinationSchedulerContext {
+  checkAdmission?: () => Promise<boolean>;
+  reconcileAssistantDeadlines?(): void;
   contextRecoveryMaintenance: {reconcile():Promise<void>;recovering(agentId:string):boolean};
   contextRecoveryRunning?(agentId:string):boolean;
   resourceAdmission?: import("./resource-admission.js").ResourceAdmission;
@@ -266,6 +269,7 @@ interface CoordinationSchedulerContext {
   providerProcessAuthority: ProviderProcessAuthority;
   runtimeAdmissionBlocker: ReturnType<typeof import("./engine-control-plane.js").createEngineControlPlane>["runtimeAdmissionBlocker"];
   workflowOperations?: WorkflowOperations;
+  beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
 }
 
 export function createCoordinationScheduler(
@@ -335,7 +339,7 @@ export function createCoordinationScheduler(
   // Stop retires runtime authority, not the persistent Agent's accepted context.
   // Later independent input must pass the existing measurable-context recovery gate.
 
-return new CoordinationV3Scheduler(
+  return new CoordinationV3Scheduler(
   coordinationV3,
   async (lease, prompt) => {
     const activationPayloads = lease.activations
@@ -344,12 +348,7 @@ return new CoordinationV3Scheduler(
     // A leased delivery is preparing and no longer editable queue state.
     // Started is reserved for the durable provider-submission boundary.
     for (const activation of lease.activations) {
-      const payload = activation.payload && typeof activation.payload === "object"
-        ? activation.payload as { communication?: CommunicationEvent; dispatch?: { conversationId?: string; sourceConversationId?: string } }
-        : undefined;
-      const communication = payload?.communication;
-      if (communication?.sender.kind !== "user" || communication.sender.userId !== "local-operator") continue;
-      const conversationId = payload?.dispatch?.sourceConversationId ?? payload?.dispatch?.conversationId ?? communication.conversationId;
+      const conversationId = coordinationV3.queuedOperatorMessage(activation.id, lease.projectId)?.conversationId;
       if (conversationId) appendWorkspace({
         type: "queued_message_changed", conversationId, deliveryId: activation.id, action: "preparing",
       });
@@ -375,6 +374,10 @@ return new CoordinationV3Scheduler(
       typeof managedOpeningRequest.runtimeSelection === "object"
         ? managedOpeningRequest.runtimeSelection as Record<string, unknown>
         : undefined;
+    const assignmentWorker = lease.activations.some(activation => activation.kind === "coordination_request")
+      ? store.getAgent(lease.agentId) : undefined;
+    const assignment = assignmentWorker && assistantAssignmentSource(store, assignmentWorker, lease.runId);
+    const assignmentRuntime = assignment?.authorized ? assignment.runtime : undefined;
     const steeringRecovery = activationPayloads
       .map((payload) => payload.steeringRecovery)
       .find((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object");
@@ -395,6 +398,9 @@ return new CoordinationV3Scheduler(
       ? dispatch.sourceConversationId
       : typeof dispatch?.conversationId === "string" ? dispatch.conversationId : leaseConversationId;
     const sourceChannel = dispatch?.sourceChannel === "main" ? "main" : undefined;
+    const recoveredDecision = Boolean(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='decision_ack_recovery'
+      WHERE attached.run_id=? LIMIT 1`).get(lease.runId));
     const response = await app.inject({
       method: "POST",
       url: `/api/agents/${encodeURIComponent(lease.agentId)}/messages`,
@@ -403,11 +409,11 @@ return new CoordinationV3Scheduler(
       },
       payload: {
         text: dispatchText,
-        ...(typeof dispatch?.engine === "string" ? { engine: dispatch.engine } : {}),
-        ...(typeof dispatch?.model === "string" ? { model: dispatch.model } : {}),
-        ...(typeof dispatch?.effort === "string" ? { effort: dispatch.effort }
+        ...(assignmentRuntime ? {engine: assignmentRuntime.engine} : typeof dispatch?.engine === "string" ? { engine: dispatch.engine } : {}),
+        ...(assignmentRuntime?.model !== undefined ? {model: assignmentRuntime.model} : typeof dispatch?.model === "string" ? { model: dispatch.model } : {}),
+        ...(assignmentRuntime ? {effort: assignmentRuntime.effort ?? ""} : typeof dispatch?.effort === "string" ? { effort: dispatch.effort }
           : exactTransition ? { effort: "" } : {}),
-        ...(typeof dispatch?.speed === "string"
+        ...(assignmentRuntime ? {speed: assignmentRuntime.speed ?? ""} : typeof dispatch?.speed === "string"
           ? { speed: dispatch.speed }
           : typeof managedOpeningRuntimeSelection?.speed === "string"
             ? { speed: managedOpeningRuntimeSelection.speed }
@@ -421,7 +427,7 @@ return new CoordinationV3Scheduler(
         v3InjectionId: lease.injectionId,
         // A human-reviewed continuation starts from canonical history, not
         // the prior provider's opaque session or unconfirmed steering input.
-        v3FreshProviderSession: coordinationV3.isReviewedSteeringRun(lease.runId)
+        v3FreshProviderSession: recoveredDecision || coordinationV3.isReviewedSteeringRun(lease.runId)
           || coordinationV3.runChangesScope(lease.runId, lease.agentId),
         v3ActivationPrompt: prompt,
         ...(communication?.eventId ? { v3CommunicationEventId: communication.eventId } : {}),
@@ -453,8 +459,10 @@ return new CoordinationV3Scheduler(
       });
     },
     workflowOperations: context.workflowOperations,
+    beginAssistantIntake: context.beginAssistantIntake,
     maxConcurrentRuns: opts.communicationV3?.maxConcurrentRuns ?? workspace.getPreferences().maxConcurrentAgentRuns,
     pollMs: opts.communicationV3?.pollMs,
+    holdUntilStart: true,
     leaseMs: coordinationV3LeaseMs,
     maxDeliveryFailures: opts.communicationV3?.maxDeliveryFailures,
     dispatchSteering: async (lease, prompt, compilation) => {
@@ -483,7 +491,7 @@ return new CoordinationV3Scheduler(
         return { accepted: false, retryable: true, error: "Model changed; queued for a fresh provider session" };
       }
       const inputFiles = compilation.inputFiles ?? [];
-      requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: lease.projectId, agentId: lease.agentId, store, assets });
+      requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
       const session = run.runtimeSession;
       const providerSessionId = readProviderSessionIdentifier(session);
       const assertCurrent = () => {
@@ -501,7 +509,7 @@ return new CoordinationV3Scheduler(
             AND p.state IN ('paused','resume_requested'))`)
           .get(lease.runId, lease.agentId, lease.fencingToken, providerSessionId, new Date().toISOString(), lease.injectionId);
         if (!owned || !renewExecutionLease(lease.agentId, run)) throw new SteeringAuthorityChangedError("Steering lost current leased authority");
-        requireCurrentRuntimeInputAccess({ files: inputFiles, projectId: lease.projectId, agentId: lease.agentId, store, assets });
+        requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
         coordinationV3.assertBranchGuidanceSubmission(lease.injectionId,lease.runId);
       };
       try {
@@ -525,13 +533,20 @@ return new CoordinationV3Scheduler(
           clientMessageId: lease.injectionId,
         });
         if (result.status !== "accepted") {
+          // A retained provider session can still remember the previous Run's
+          // completion while this Run is starting its own turn.
+          const providerTurnEnded = result.status === "turn_ended" && Boolean(store.sqlite.prepare(
+            "SELECT 1 FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state='acknowledged'",
+          ).get(lease.runId));
           return {
             accepted: false,
             retryable: true,
-            retrySteering: true,
+            retrySteering: !providerTurnEnded,
+            providerTurnEnded,
             activeTurnRefusedSteering: result.status === "not_steerable",
             error: result.status,
-            steeringWaitReason: result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
+            steeringWaitReason: providerTurnEnded ? undefined
+              : result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
           };
         }
         coordinationV3.acknowledgePromptInjection({
@@ -741,9 +756,24 @@ return new CoordinationV3Scheduler(
         conversationIds: [payload.conversationId],
       });
     },
+    maintainRunAdmission: () => {
+      coordinationV3.maintainRunAdmission();
+      context.reconcileAssistantDeadlines?.();
+    },
     blockedAgentIds: async () => {
-      if (!coordinationV3.peekNextRunnable()) return store.listAgentEngineAssignments().map(agent => agent.id);
+      const notices = {app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,
+        createOperationalNotification:context.createOperationalNotification,resolveOperationalNotification:context.resolveOperationalNotification};
+      pollSettingsTransitionReservations(notices);
+      const atHostCapacity = () => context.resourceAdmission &&
+        coordinationV3.activeRunCount() >= context.resourceAdmission.capacity();
+      if (atHostCapacity()) {
+        await context.resourceAdmission?.observe();
+        if (atHostCapacity()) return null;
+      }
+      if (!coordinationV3.peekNextRunnable()) return null;
+
       await context.resourceAdmission?.observe();
+      if (atHostCapacity()) return null;
       const intake = new Map(await Promise.all([...engines.entries()].map(async ([id, registration]) => {
         let timer: NodeJS.Timeout | undefined;
         try {
@@ -762,10 +792,10 @@ return new CoordinationV3Scheduler(
           if (timer) clearTimeout(timer);
         }
       })));
+      if (atHostCapacity() || ![...intake.values()].includes(true)) return null;
       const blocked = [...new Set([
         ...store.listAgentEngineAssignments()
           .filter((candidate) => intake.get(candidate.activeEngine) !== true)
-          .concat(context.resourceAdmission && coordinationV3.activeRunCount() >= context.resourceAdmission.capacity() ? store.listAgentEngineAssignments() : [])
           .map((candidate) => candidate.id),
         ...[...runtimeAuthorities].flatMap(([agentId, authority]) =>
           authority.opening || authority.closing || authority.oneShots.size > 0 ? [agentId] : []),
@@ -775,12 +805,12 @@ return new CoordinationV3Scheduler(
       return blocked;
     },
     reconcileContextRecoveries: () => context.contextRecoveryMaintenance.reconcile(),
+    checkAdmission: context.checkAdmission,
     prepareRunAdmission: async excludedAgentIds => {
       const notices={app,store,coordinationV3,workspace,contextRecoveryRunning:context.contextRecoveryRunning,createOperationalNotification:context.createOperationalNotification,
         resolveOperationalNotification:context.resolveOperationalNotification};
-      reconcileSettingsTransitionReservations(notices);
       const candidate=coordinationV3.peekNextRunnable({excludedAgentIds});
-      const safe=await requestSettingsTransition({...notices,opts,engines,
+      const safe=await requestSettingsTransition({...notices,opts,engines,assets,
         engineAuthStatuses:context.engineAuthStatuses,cachedModelOptions:context.cachedModelOptions,excludedAgentIds,candidate});
       return safe?(candidate?.activationId??null):null;
     },

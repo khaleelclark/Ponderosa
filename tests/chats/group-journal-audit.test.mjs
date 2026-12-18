@@ -2,7 +2,7 @@
 import '../shared/web-typescript-loader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {groupAuditSelectionMatches,groupAuditMatches,groupAuditProjection} from '../../apps/web/src/components/branches/groupJournalAudit.ts';
+import {groupAuditSelectionMatches,groupAuditMatches,groupAuditProjection} from '../../apps/web/src/components/branches/groupJournalAuditEvidence.ts';
 import {BranchGroupClient} from '../../packages/core/src/branch-group-client.ts';
 const hash='a'.repeat(64),selection={kind:'captures',branchId:'branch',executionId:'missing source',journalKey:'actual original raw key',journalSha256:hash,custodySha256:hash};
 const row={kind:'captures',branchId:'branch',executionId:'missing source',discovery:'unsupported_legacy_key',state:'capturing',ownerPresent:false,resourceCount:2,auditSelection:selection};

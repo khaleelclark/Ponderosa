@@ -49,8 +49,8 @@ import {WorkspaceConnectionProvider} from './WorkspaceConnectionContext';
 import {useWorkspaceStream} from '../hooks/useWorkspaceStream';
 import {useCallback,useEffect,useLayoutEffect,useRef,useState,type ComponentProps,type ReactNode} from 'react';
 import {QueryObserver,replaceEqualDeep,type InfiniteData,useInfiniteQuery,useMutation,useQuery,useQueryClient} from '@tanstack/react-query';
-import {Accordion,AccordionSummary,AccordionDetails,Alert,Box,Button,Chip,Paper,Stack,SwipeableDrawer,TextField,Typography,useMediaQuery,useTheme} from '@mui/material';
-import type {BranchBindings,BranchContextDto,BranchDefinition,BranchDeploymentPreviewDto,BranchDto,BranchExecutionDetailDto,BranchExecutionDto,BranchLifecycleDto,BranchVersionDto,BranchVersionSummaryDto,BranchValidationIssue,CreateBranchRequest,DeployBranchRequest,DeployBranchResponse,TriggerDefinitionDto} from '@ponderosa/core';
+import {Accordion,AccordionSummary,AccordionDetails,Alert,Box,Button,Chip,MenuItem,Paper,Stack,SwipeableDrawer,TextField,Typography,useMediaQuery,useTheme} from '@mui/material';
+import type {AssistantBranchDraftDto,AssistantBranchTestTaskDto,BranchActivationReviewDto,BranchBindings,BranchContextDto,BranchDefinition,BranchDeploymentPreviewDto,BranchDto,BranchExecutionDetailDto,BranchExecutionDto,BranchLifecycleDto,BranchVersionDto,BranchVersionSummaryDto,BranchValidationIssue,CreateBranchRequest,DeployBranchRequest,DeployBranchResponse,TriggerDefinitionDto} from '@ponderosa/core';
 import {ApiRequestError} from '../api/types';
 import {realApi,requestJson,requestCollectionPage} from '../api/real';
 import type {WorkflowEditor,WorkflowExecutionSettings} from './branches/WorkflowEditor';
@@ -66,14 +66,19 @@ import {BranchesSidebar} from './branches/BranchesSidebar';
 import {restoreWorkspaceSidebarState,serializeWorkspaceSidebarState} from '../workspaceSidebarState';
 import {GlobalChatSearch,isGlobalSearchShortcut,routeForGlobalSearchSelection,type GlobalSearchSelection} from './GlobalChatSearch';
 type Context=BranchContextDto;
-type Draft={definition:BranchDefinition;bindings:BranchBindings;chatId:string;branchId?:string;expectedVersionId?:string};
+type Draft={definition:BranchDefinition;bindings:BranchBindings;chatId:string;branchId?:string;expectedVersionId?:string;expectedDraftRevision?:number;persistedDraft?:boolean};
 type DeploymentReview={draftRevision:string;input:DeployBranchRequest;result:BranchDeploymentPreviewDto};
 const validateWorkflowName=(value:string)=>!value.trim()?'Enter a workflow name.':value.trim().length>240?'Use 240 characters or fewer.':undefined;
 type DiscardIntent={branchId:string;selection:number;revision:string;edits:number};
-type RunIntent={branchId:string;selection:number;route:BranchRoute;input:string;occurrenceKey:string;expectedVersionId:string};
+type RunIntent={branchId:string;selection:number;route:BranchRoute;input:string;occurrenceKey:string;expectedVersionId:string;test?:{bindingRevisionId:string;taskId:string}};
 async function readWorkflowDraft(branch:BranchDto):Promise<Draft>{
+ const saved=branch.assistantDraftRevision===undefined?undefined:
+  await requestJson<AssistantBranchDraftDto>(`/api/branches/${branch.id}/draft`,{cache:'no-store'});
+ if(saved&&saved.revision!==branch.assistantDraftRevision)throw new Error('The workflow draft changed while loading. Retry opening it.');
+ if(saved?.definition&&saved.bindings)return {branchId:branch.id,expectedVersionId:branch.versionId,chatId:branch.chatId,
+  expectedDraftRevision:saved.revision,persistedDraft:true,definition:saved.definition,bindings:saved.bindings};
  const [version,bindings]=await Promise.all([branch.versionId?requestJson<BranchVersionDto>(`/api/branches/${branch.id}/versions/${branch.versionId}`,{cache:'no-store'}):Promise.resolve({definition:{...newDefinition(),name:branch.name}}),requestJson<BranchBindings>(`/api/branches/${branch.id}/configuration${branch.bindingRevisionId?'?revisionId='+encodeURIComponent(branch.bindingRevisionId):''}`,{cache:'no-store'})]);
- return {branchId:branch.id,expectedVersionId:branch.versionId,chatId:branch.chatId,definition:version.definition,bindings};
+ return {branchId:branch.id,expectedVersionId:branch.versionId,chatId:branch.chatId,definition:version.definition,bindings,...(saved?{expectedDraftRevision:saved.revision}:{})};
 }
 const emptyDraft=():Draft=>({definition:newDefinition(),bindings:{agents:{},directories:{}},chatId:''});
 const BRANCHES_SIDEBAR_STORAGE_KEY='ponderosa.branchesSidebar.v1';
@@ -242,6 +247,21 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const versions=useInfiniteQuery({queryKey:['branch-versions',draft.branchId],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestJson<BranchVersionSummaryDto[]>(`/api/branches/${draft.branchId}/versions${pageParam?'?before='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId)&&historyBranch===draft.branchId});
  const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:()=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`),enabled:Boolean(draft.branchId),refetchInterval:5000});
  const current=selectedBranch.data;
+ const inactiveDraft=current?.assistantDraftRevision!==undefined&&current.enabled===false;
+ const [activationOpen,setActivationOpen]=useState(false);
+ const [testTaskId,setTestTaskId]=useState('');
+ const [testBinding,setTestBinding]=useState<string>();
+ const activationReview=useQuery({
+  queryKey:['branch-activation-review',current?.id,current?.assistantDraftRevision],
+  queryFn:()=>requestJson<BranchActivationReviewDto>(`/api/branches/${current!.id}/activation-review`,{cache:'no-store'}),
+  enabled:activationOpen&&inactiveDraft,staleTime:0,
+ });
+ const testTasks=useQuery({
+  queryKey:['branch-test-tasks',current?.id],
+  queryFn:()=>requestJson<AssistantBranchTestTaskDto[]>(`/api/branches/${current!.id}/test-tasks`),
+  enabled:Boolean(runOpen&&testBinding&&inactiveDraft),staleTime:0,
+ });
+ useEffect(()=>{setActivationOpen(false);setTestBinding(undefined);setTestTaskId('')},[draft.branchId]);
  const availability=useBranchAvailability(current?.id);
  useEffect(()=>{if(current)void client.invalidateQueries({queryKey:['branch-settings',current.id]})},[current?.id,current?.versionId,client]);
  const publishedVersion=useQuery({queryKey:['branch-version',current?.versionId],queryFn:()=>requestJson<BranchVersionDto>(`/api/branches/${current!.id}/versions/${current!.versionId}`),enabled:Boolean((preview||tab==='settings')&&current?.versionId)});
@@ -319,7 +339,43 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   }catch(e){stopOwner?.();if(!cancelled){setLoading(false);setWorkflowReadError({owner:route.branchId??`execution:${route.executionId??''}`,error:e});setOpeningLink(false)}}})();
   return()=>{cancelled=true;stopOwner?.();selection.current++};
  },[route.branchId,route.executionId,openingAttempt,diagnosticId]);
- const review=useMutation({mutationFn:async(startedDraft:Draft)=>{const sequence=selection.current,payload={...startedDraft,bindings:bindDefinitionDirectories(startedDraft.definition,startedDraft.bindings,contexts.data?.find(c=>c.id===startedDraft.chatId)?.workingDirectory),idempotencyKey:createClientId()};return {sequence,draftRevision:branchDraftRevision(startedDraft),input:payload,result:await requestJson<BranchDeploymentPreviewDto>('/api/branches/preview',{method:'POST',body:JSON.stringify(payload)})}},onSuccess:(result,startedDraft)=>{const leaving=workflowLeave.current?.kind==='save'&&workflowLeave.current.draft===startedDraft?workflowLeave.current:undefined;if(result.sequence===selection.current&&result.draftRevision===draftRevision.current&&!pendingAdvanced.current){if(leaving)leaving.attempt=result;setPreview(result)}else if(leaving)finishWorkflowLeave(false,leaving)},onError:(_error,startedDraft)=>{if(workflowLeave.current?.draft===startedDraft)finishWorkflowLeave()},onSettled:()=>actionLocks.current.delete('review')});
+ const deploymentPayload=(startedDraft:Draft):DeployBranchRequest=>{
+  const {persistedDraft,...input}=startedDraft;
+  return {...input,bindings:bindDefinitionDirectories(startedDraft.definition,startedDraft.bindings,contexts.data?.find(c=>c.id===startedDraft.chatId)?.workingDirectory),idempotencyKey:createClientId()};
+ };
+ const savedAssistantDraft=useMutation({
+  mutationFn:async(started:Draft)=>({started,saved:await requestJson<AssistantBranchDraftDto>(`/api/branches/${started.branchId}/draft`,{
+   method:'PUT',body:JSON.stringify(deploymentPayload(started)),
+  })}),
+  onSuccess:({started,saved})=>{
+   const present=currentDraft.current;
+   if(routeOwner.current.branchId===started.branchId&&present.branchId===started.branchId&&
+    present.expectedDraftRevision===started.expectedDraftRevision){
+    const next={...started,definition:saved.definition!,bindings:saved.bindings!,expectedDraftRevision:saved.revision,persistedDraft:true};
+    if(present===started)resetWorkflowBaseline(next,true);
+    else {
+     savedDraft.current=branchDraftRevision(next);
+     setDraft({...present,expectedDraftRevision:saved.revision,persistedDraft:true},false);
+    }
+    notify({message:'Draft saved',key:`assistant-branch-draft:${started.branchId}`});
+   }
+   void client.invalidateQueries({queryKey:['branch',started.branchId],exact:true});
+  },
+ });
+ const activateDraft=useMutation({
+  mutationFn:({id,review}:{id:string;review:BranchActivationReviewDto})=>requestJson<BranchDto>(`/api/branches/${id}/activate-draft`,{
+   method:'POST',body:JSON.stringify({versionId:review.versionId,bindingRevisionId:review.bindingRevisionId,reviewHash:review.reviewHash}),
+  }),
+  onSuccess:branch=>{
+   client.setQueryData(['branch',branch.id],branch);
+   if(routeOwner.current.branchId===branch.id){setActivationOpen(false);resetWorkflowBaseline({...currentDraft.current,expectedDraftRevision:branch.assistantDraftRevision},true);}
+   void client.invalidateQueries({queryKey:['branches']});
+   void client.invalidateQueries({queryKey:['branch-trigger',branch.triggerId]});
+  },
+  onError:()=>{void activationReview.refetch()},
+ });
+ useBranchDraftGuard(`assistant-draft-mutation:${draft.branchId}`,savedAssistantDraft.isPending||activateDraft.isPending);
+ const review=useMutation({mutationFn:async(startedDraft:Draft)=>{const sequence=selection.current,payload=deploymentPayload(startedDraft);return {sequence,draftRevision:branchDraftRevision(startedDraft),input:payload,result:await requestJson<BranchDeploymentPreviewDto>('/api/branches/preview',{method:'POST',body:JSON.stringify(payload)})}},onSuccess:(result,startedDraft)=>{const leaving=workflowLeave.current?.kind==='save'&&workflowLeave.current.draft===startedDraft?workflowLeave.current:undefined;if(result.sequence===selection.current&&result.draftRevision===draftRevision.current&&!pendingAdvanced.current){if(leaving)leaving.attempt=result;setPreview(result)}else if(leaving)finishWorkflowLeave(false,leaving)},onError:(_error,startedDraft)=>{if(workflowLeave.current?.draft===startedDraft)finishWorkflowLeave()},onSettled:()=>actionLocks.current.delete('review')});
  const deploy=useMutation({mutationFn:(attempt:NonNullable<typeof preview>)=>requestJson<DeployBranchResponse>('/api/branches/deploy',{method:'POST',body:JSON.stringify(attempt.input)}),onSuccess:async(branch,attempt)=>{
   const leaving=workflowLeave.current?.attempt===attempt?workflowLeave.current:undefined;let synchronized=false;
   const publicationRoute=routeOwner.current;
@@ -356,8 +412,9 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  useEffect(()=>{if(discardIntent&&(discardIntent.branchId!==route.branchId||route.global))setDiscardIntent(undefined)},[discardIntent,route.branchId,route.global]);
 
  const run=useMutation({
-  mutationFn:(start:RunIntent)=>requestJson<BranchExecutionDto>(`/api/branches/${start.branchId}/executions`,{
-   method:'POST',body:JSON.stringify({occurrenceKey:start.occurrenceKey,input:start.input,expectedVersionId:start.expectedVersionId})
+  mutationFn:(start:RunIntent)=>requestJson<BranchExecutionDto>(`/api/branches/${start.branchId}/${start.test?'test-once':'executions'}`,{
+   method:'POST',body:JSON.stringify({occurrenceKey:start.occurrenceKey,input:start.input,
+    ...(start.test?{versionId:start.expectedVersionId,...start.test}:{expectedVersionId:start.expectedVersionId})})
   }),
   onSuccess:(execution,start)=>{
    if(routeOwner.current===start.route&&!routeOwner.current.global&&execution.branchId===start.branchId&&
@@ -375,7 +432,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const runAccepted=Boolean(run.isSuccess&&run.data?.branchId===draft.branchId);
  const runUnconfirmed=Boolean(run.isError&&run.variables?.branchId===draft.branchId&&!(run.error instanceof ApiRequestError&&run.error.status>=400&&run.error.status<500));
  const runInputError=unicodeCodePointLength(normalizeCanonicalText(input))>INLINE_TEXT_MAX_CODE_POINTS?'Run Input · maximum 10,000 characters · larger input: managed artifact reference':undefined;
- const runUnavailable=!current&&selectedBranch.isPending?'Checking workflow availability…':selectedBranch.error?'Workflow availability could not be verified. Retry loading the workflow.':availability.isPending?'Workflow availability is changing.':!current?.versionId?'Publish the workflow before running it.':current.enabled===false?'Enable the workflow to run it.':lifecycle.data?.deleting?'This workflow is being deleted.':undefined;
+ const runUnavailable=!current&&selectedBranch.isPending?'Checking workflow availability…':selectedBranch.error?'Workflow availability could not be verified. Retry loading the workflow.':availability.isPending?'Workflow availability is changing.':!current?.versionId?'Publish the workflow before running it.':inactiveDraft&&(dirty||draft.persistedDraft)?'Publish the current draft before testing.':current.enabled===false&&!inactiveDraft?'Enable the workflow to run it.':lifecycle.data?.deleting?'This workflow is being deleted.':undefined;
  const needsFirstStep=!draft.definition.steps.length&&!draft.definition.controls.length;
  const requestFirstStep=()=>setFirstStepRequest(previous=>({selection:selection.current,count:previous.count+1}));
  const openRun=()=>{
@@ -396,15 +453,16 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    }
    setOccurrenceKey(createClientId());
    setRunVersion(current.versionId);
+   setTestBinding(inactiveDraft?current.bindingRevisionId:undefined);setTestTaskId('');
   }
   setRunOpen(true);
  };
  const openRerun=(execution:BranchExecutionDto,priorInput:string)=>{
   if(runOpen||run.isPending||runUnconfirmed||routeOwner.current.global||routeOwner.current.executionId!==execution.id||
      routeOwner.current.branchId!==execution.branchId||currentDraft.current.branchId!==execution.branchId||
-     current?.id!==execution.branchId||!current.versionId)return;
+     current?.id!==execution.branchId||!current.versionId||inactiveDraft)return;
   run.reset();setOccurrenceKey(createClientId());setInput(priorInput);setRunVersion(current.versionId);
-  setRerunVersion(execution.versionId);setRunOpen(true);
+  setTestBinding(undefined);setRerunVersion(execution.versionId);setRunOpen(true);
  };
  const submitRun=()=>{
   if(!runOpen||run.isPending||loading||openingLink||routeOwner.current.global||routeOwner.current.branchId!==draft.branchId||
@@ -417,8 +475,8 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   }
   const owner={selection:selection.current,route:routeOwner.current};
   if(runUnconfirmed)return once('run',()=>run.mutateAsync({...run.variables!,...owner}));
-  if(runUnavailable||runInputError||!runVersion)return;
-  const start={...owner,branchId:draft.branchId!,input,occurrenceKey,expectedVersionId:runVersion};
+  if(runUnavailable||runInputError||!runVersion||testBinding&&!(inactiveDraft&&testTasks.data?.some(task=>task.id===testTaskId)))return;
+  const start={...owner,branchId:draft.branchId!,input,occurrenceKey,expectedVersionId:runVersion,...(testBinding?{test:{bindingRevisionId:testBinding,taskId:testTaskId}}:{})};
   return once('run',()=>run.mutateAsync(start));
  };
  const automatic=useMutation({
@@ -467,7 +525,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   once('review',()=>{review.reset();deploy.reset();review.mutate(draft)});
  };
  const publishChanges=()=>{if(!preview||discard.isPending)return;if(!(publicationUnconfirmed&&preview===deploy.variables)&&(preview.draftRevision!==draftRevision.current||pendingAdvanced.current)){setError('The draft changed. Review the current edits before publishing.');return;}once('deploy',()=>deploy.mutate(preview))};
- const saveDisabled=!current||Boolean(current.versionId&&!dirty)||advancedDirty||loading||openingLink||review.isPending||deploy.isPending||discard.isPending;
+ const saveDisabled=!current||Boolean(current.versionId&&!dirty&&!draft.persistedDraft)||advancedDirty||loading||openingLink||review.isPending||deploy.isPending||discard.isPending;
  const saveBeforeLeaving=(complete:(success:boolean)=>void)=>{
   if(saveDisabled||workflowLeave.current||routeOwner.current.branchId!==draft.branchId||routeOwner.current.global){complete(false);return;}
   workflowLeave.current={kind:'save',branchId:draft.branchId!,draft,revision:draftRevision.current,complete,...(publicationUnconfirmed?{attempt:deploy.variables}:{})};
@@ -515,7 +573,8 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  useEffect(()=>{
   if(!loading&&!openingLink&&createdWorkflowFocus.current&&createdWorkflowFocus.current===draft.branchId&&draft.branchId===route.branchId){
    createdWorkflowFocus.current=undefined;
-   document.getElementById('branch-workflow-tab')?.focus({preventScroll:true});
+   const viewControl=document.getElementById('branch-workflow-tab')??document.getElementById('branch-view-picker');
+   viewControl?.focus({preventScroll:true});
   }
  },[draft.branchId,route.branchId,loading,openingLink]);
  useEffect(()=>{setPreview(undefined)},[draft,advancedDirty]);
@@ -628,6 +687,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const externalPane=
   discardIntent&&discardIntent.branchId===route.branchId?'discard':
   preview?'review':
+  activationOpen&&inactiveDraft?'activate':
   runOpen?'run':
   disableId&&disableId===current?.id?'disable':
   renameId&&renameId===draft.branchId?'rename':
@@ -643,7 +703,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   // After readback commits, promote the inspector's automatic return on first publish.
   const focused=document.activeElement;
   if(focused!==document.body&&(!intent.first||focused!==restoredInspectorFocus.current))return;
-  const workflowTab=document.getElementById('branch-workflow-tab');
+  const workflowTab=document.getElementById('branch-workflow-tab')??document.getElementById('branch-view-picker');
   const target=intent.first&&runButton.current&&!runButton.current.disabled?runButton.current:workflowTab;
   target?.focus({preventScroll:true});
  },[deploy.isSuccess,activePane,route,draft.expectedVersionId]);
@@ -662,7 +722,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     {onceFired?'This one-time schedule already fired.':'This one-time schedule expired before it fired.'} Change the trigger below to schedule future runs.
    </Typography>:<Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
     <Typography variant="body2" role="status">{!trigger.data.enabled?'Automatic runs paused':current.enabled===false?'Automatic runs off while the workflow is disabled':'Automatic runs on'}</Typography>
-    <Button disabled={automatic.isPending||Boolean(trigger.error)||availabilityLocked} aria-busy={automatic.isPending||undefined} onClick={()=>{if(trigger.data)once('trigger',()=>automatic.mutateAsync({branchId:current.id,reviewedTrigger:trigger.data}).catch(()=>{}).finally(()=>actionLocks.current.delete('trigger')))}}>{automatic.isPending?'Saving…':`${trigger.data.enabled?'Pause':'Resume'} ${trigger.data.sourceKind==='schedule'?'schedule':'automatic runs'}`}</Button>
+    {!inactiveDraft&&<Button disabled={automatic.isPending||Boolean(trigger.error)||availabilityLocked} aria-busy={automatic.isPending||undefined} onClick={()=>{if(trigger.data)once('trigger',()=>automatic.mutateAsync({branchId:current.id,reviewedTrigger:trigger.data}).catch(()=>{}).finally(()=>actionLocks.current.delete('trigger')))}}>{automatic.isPending?'Saving…':`${trigger.data.enabled?'Pause':'Resume'} ${trigger.data.sourceKind==='schedule'?'schedule':'automatic runs'}`}</Button>}
    </Stack>}
    {automatic.error&&automatic.variables?.branchId===current.id&&<Alert severity="error">{automatic.error.message}</Alert>}
    {liveOverlap&&liveOverlap!==draftOverlap&&<Typography variant="body2" color="text.secondary">When already running · {liveOverlap}</Typography>}
@@ -678,7 +738,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   return `${workflowTriggerSummary(source.sourceKind,source.sourceConfig)} · Automatic runs ${source.enabled?(current?.enabled===false?'on when workflow is enabled':'on'):'paused'}${overlap?' · '+overlap:''}`;
  };
  const discardForm=<ConfirmDialog inWorkflowInspector open title={`Discard changes to “${draft.definition.name}”?`} confirmLabel="Discard Changes" pendingLabel="Discarding Changes…" pending={discard.isPending} error={discard.error?.message} onCancel={()=>setDiscardIntent(undefined)} onConfirm={()=>{if(discardIntent)once('discard',()=>discard.mutate(discardIntent))}}>Discard all unpublished workflow edits? Published work and independent settings are kept.</ConfirmDialog>;
- const noPublicationChanges=Boolean(current?.versionId)&&!reviewedTriggerChange&&preview?.result.operations.every(op=>op.kind==='unchanged');
+ const noPublicationChanges=Boolean(current?.versionId)&&!draft.persistedDraft&&!reviewedTriggerChange&&preview?.result.operations.every(op=>op.kind==='unchanged');
  const reviewForm=preview&&<WorkflowInspectorPage title="Review changes" pending={deploy.isPending||discard.isPending}
   onBack={()=>{finishWorkflowLeave();setPreview(undefined)}}
   actions={<>
@@ -690,7 +750,8 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    {error&&<Alert severity="error">{error}</Alert>}
    {deploy.error&&<Alert severity="error">{deploy.error.message}</Alert>}
    <Typography>{preview.input.definition.name}</Typography>
-   {preview.input.definition.trigger.kind==='manual'&&!reviewedTriggerChange&&<Typography color="text.secondary">{current?.versionId?'This workflow starts only when you choose Run once.':'Publishing makes this workflow ready to run. It starts only when you choose Run once.'}</Typography>}
+   {inactiveDraft&&<Alert severity="info">Publishing saves this version with automatic runs disabled.</Alert>}
+   {!inactiveDraft&&preview.input.definition.trigger.kind==='manual'&&!reviewedTriggerChange&&<Typography color="text.secondary">{current?.versionId?'This workflow starts only when you choose Run once.':'Publishing makes this workflow ready to run. It starts only when you choose Run once.'}</Typography>}
    {reviewedTriggerChange&&<Alert severity="info">
     <Typography>Published · {triggerReviewLabel(reviewedTriggerChange.before)}</Typography>
     <Typography>After publishing · {triggerReviewLabel(reviewedTriggerChange.after)}</Typography>
@@ -720,8 +781,16 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    <PublishingEffects notes={preview.result.notes}/>
   </Stack>
  </WorkflowInspectorPage>;
- const runForm=<ConfirmDialog inWorkflowInspector open={runOpen} title={rerunVersion?'Run again with edited input':dirty&&current?.versionId?'Run Published Workflow':'Run once'} confirmLabel={runAccepted?'View Run':runUnconfirmed?'Retry Run Submission':rerunVersion?'Start new run':dirty&&current?.versionId?'Run Published Workflow':'Run once'} pendingLabel="Submitting…" pending={run.isPending} error={run.error?.message} confirmDisabled={!runAccepted&&!runUnconfirmed&&Boolean(runUnavailable||runInputError)} onCancel={()=>setRunOpen(false)} onConfirm={submitRun}>
+ const runForm=<ConfirmDialog inWorkflowInspector open={runOpen} title={testBinding?'Test once':rerunVersion?'Run again with edited input':dirty&&current?.versionId?'Run Published Workflow':'Run once'} confirmLabel={runAccepted?'View Run':runUnconfirmed?'Retry Run Submission':testBinding?'Test once':rerunVersion?'Start new run':dirty&&current?.versionId?'Run Published Workflow':'Run once'} pendingLabel="Submitting…" pending={run.isPending} error={run.error?.message} confirmDisabled={!runAccepted&&!runUnconfirmed&&Boolean(runUnavailable||runInputError||testBinding&&!(inactiveDraft&&testTasks.data?.some(task=>task.id===testTaskId)))} onCancel={()=>setRunOpen(false)} onConfirm={submitRun}>
    <Stack spacing={2} sx={{pt:1}}>
+    {testBinding&&<>
+     <Typography variant="body2">Test the published version and bindings once. Automatic runs stay disabled. Results are tracked in the selected Assistant task.</Typography>
+     {testTasks.error&&<Alert severity="error" action={<Button onClick={()=>void testTasks.refetch()}>Try again</Button>}>{testTasks.error.message}</Alert>}
+     <TextField select label="Assistant task" value={testTaskId} disabled={run.isPending||runUnconfirmed||runAccepted||!testTasks.data?.length}
+      onChange={event=>setTestTaskId(event.target.value)} helperText={testTasks.isPending?'Loading active tasks…':testTasks.data?.length?'Select the task that owns this test.':'Create an Assistant task to own this test.'}>
+      <MenuItem value="">Choose a task</MenuItem>{testTasks.data?.map(task=><MenuItem key={task.id} value={task.id}>{task.outcome}</MenuItem>)}
+     </TextField>
+    </>}
     {dirty&&runVersion&&<Alert severity="info">This run uses the last published version. Your edits are still a draft.</Alert>}
     {rerunVersion&&runVersion&&rerunVersion!==runVersion&&!runAccepted&&<Alert severity="info">
      The new run will use the last published version, which differs from the canceled run’s version.
@@ -733,12 +802,13 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     {runVersion&&<Box component="details" sx={{overflowWrap:'anywhere','& > summary':{cursor:'pointer',py:1}}}>
      <Typography component="summary" variant="body2">Technical Details</Typography>
      <Typography variant="body2">Published version: {runVersion}</Typography>
+     {testBinding&&<Typography variant="body2">Binding revision: {testBinding}</Typography>}
      {rerunVersion&&rerunVersion!==runVersion&&<Typography variant="body2">Canceled run version: {rerunVersion}</Typography>}
     </Box>}
    </Stack>
   </ConfirmDialog>;
  const disableForm=(
-  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow" confirmDisabled={availabilityLocked||current?.enabled===false} onCancel={()=>setDisableId(undefined)} onConfirm={()=>{if(!current||availabilityLocked||current.enabled===false||availability.isPending)return;setDisableId(undefined);availability.mutate({id:current.id,enabled:false})}}>
+  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow" confirmDisabled={availabilityLocked||current?.enabled===false} onCancel={()=>setDisableId(undefined)} onConfirm={()=>{if(!current||availabilityLocked||current.enabled===false||availability.isPending)return;setDisableId(undefined);availability.mutate({id:current.id,enabled:false},{onSuccess:branch=>{if(routeOwner.current.branchId===branch.id&&branch.assistantDraftRevision!==undefined){const next={...currentDraft.current,expectedDraftRevision:branch.assistantDraftRevision};if(dirty)setDraft(next,false);else resetWorkflowBaseline(next,true)}}})}}>
    <Typography>Disabling blocks new manual and automatic runs. Runs already in progress continue.</Typography>
   </ConfirmDialog>);
  const renameForm=<TextInputDialog inWorkflowInspector key={renameId} open title="Rename Workflow" label="Workflow Name" confirmLabel="Apply To Draft" initialValue={draft.definition.name} pending={review.isPending||deploy.isPending} validate={validateWorkflowName} helperText="Review and publish to apply this name." onCancel={()=>setRenameId(undefined)} onConfirm={applyRename}/>;
@@ -755,13 +825,39 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
         <Button onClick={()=>void versionDefinition(version,true)}>Use As Draft</Button>
        </Stack>
       </Stack></Paper>)}{versions.hasNextPage&&<Button onClick={()=>void versions.fetchNextPage()}>Load Older Versions</Button>}</Stack></WorkflowInspectorPage>;
- const inspectorContent=activePane&&externalPane?{discard:discardForm,review:reviewForm,run:runForm,disable:disableForm,rename:renameForm,history:historyForm,delete:null}[externalPane]:null;
+ const consent=activationReview.data;
+ const matchingConsent=consent&&consent.versionId===current?.versionId&&consent.bindingRevisionId===current?.bindingRevisionId;
+ const activationForm=<ConfirmDialog inWorkflowInspector open title="Review workflow activation" confirmLabel="Enable" pendingLabel="Enabling…"
+  pending={activateDraft.isPending} error={activateDraft.error?.message} confirmDisabled={!current||!matchingConsent||activationReview.isFetching||Boolean(activationReview.error)||dirty}
+  onCancel={()=>setActivationOpen(false)} onConfirm={()=>{if(current&&matchingConsent)activateDraft.mutate({id:current.id,review:consent})}}>
+  {activationReview.isPending?<Typography role="status">Reading current workflow and access…</Typography>:
+   activationReview.error?<Alert severity="error" action={<Button onClick={()=>void activationReview.refetch()}>Try again</Button>}>{activationReview.error.message}</Alert>:
+   matchingConsent&&<Stack spacing={1} sx={{overflowWrap:'anywhere',pt:1}}>
+    <Typography>{workflowTriggerSummary(consent.sourceKind,consent.sourceConfig)} · {consent.automatic?'Automatic runs on after Enable':'Manual runs only'}</Typography>
+    {consent.sourceConfig&&'startsAt' in consent.sourceConfig&&<Typography>Starts {scheduleTimestamp(consent.sourceConfig.startsAt,consent.sourceConfig)}</Typography>}
+    {consent.sourceConfig&&'include' in consent.sourceConfig&&<Typography>Watch {consent.sourceConfig.include.join(', ')}{consent.sourceConfig.exclude.length?` · Exclude ${consent.sourceConfig.exclude.join(', ')}`:''}</Typography>}
+    <Typography>Allowed actions · {consent.actions.join(', ')||'Workflow controls'}</Typography>
+    <Typography>Grants · {consent.grants.join(' · ')||'No additional bindings'}</Typography>
+    {consent.restrictions.length>0&&<Typography>Restricted · {consent.restrictions.join(', ')}</Typography>}
+    <Typography>Results · {consent.results.join(' · ')}</Typography>
+    <Typography variant="caption">Version {consent.versionId} · Binding {consent.bindingRevisionId}</Typography>
+   </Stack>}
+ </ConfirmDialog>;
+ const inspectorContent=activePane&&externalPane?{discard:discardForm,review:reviewForm,run:runForm,activate:activationForm,disable:disableForm,rename:renameForm,history:historyForm,delete:null}[externalPane]:null;
  return <WorkspaceRefreshProvider connection={connection}><WorkspaceConnectionProvider value={connection}><BranchNotificationsProvider route={route} navigate={navigate} onDestination={closeMobileNavigation}><Box sx={{height:'var(--ponderosa-app-viewport-block-size, 100dvh)',minHeight:0}}><PrimaryHeaderActionsProvider onOpenProviderSettings={()=>onGlobal('providers')} workspaceStatus={<WorkspaceConnectionNotice connection={connection} hasSavedData={noticeHasSavedData}/>}><MobileNavigationProvider buttonRef={sharedNavigationButton} desktopVisible={sidebarPresentation.collapsed} onOpen={()=>mobileWorkspace?setMobileNavOpen(true):setSidebarPresentation(state=>({...state,collapsed:false}))}><Box sx={{height:'100%',display:'grid',gridTemplateColumns:{xs:'minmax(0,1fr)',md:'auto minmax(0,1fr)'},overflow:'hidden',bgcolor:'background.default'}}>
   <Box sx={{display:{xs:'none',md:'block'},height:'100%',minHeight:0}}>{(!mobileWorkspace||desktopNavigationMounted)&&<BranchesSidebar profile={preferences.data?.profile} onGlobal={onGlobal} onHome={()=>navigate({tab:'workflow'})} onSearch={openGlobalSearch} panel={sidebarPanel(false)} notifications={!mobileWorkspace?<BranchNotifications/>:undefined} collapsed={sidebarPresentation.collapsed} width={sidebarPresentation.width} onCollapsedChange={collapsed=>{setSidebarPresentation(state=>({...state,collapsed}));if(collapsed)requestAnimationFrame(()=>sharedNavigationButton.current?.focus())}} onWidthChange={width=>setSidebarPresentation(state=>({...state,width}))}/>}</Box>
   <input ref={workflowImportInput} hidden type="file" accept=".json,application/json" onChange={e=>{if(mobileNavOpen)closeMobileNavigation();void importFile(e.target.files?.[0]);e.target.value=''}}/>
   <Box component="a" href="#main-content" sx={{position:'absolute',left:8,top:-80,zIndex:1500,p:1,bgcolor:'background.paper','&:focus':{top:8}}}>Skip to main content</Box>
   <Box component="main" id="main-content" tabIndex={-1} sx={{position:'relative',minWidth:0,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',...(dirty&&!route.global&&route.branchId===draft.branchId?{'&::after':{content:'""',position:'absolute',inset:0,border:'1px solid',borderColor:'warning.main',pointerEvents:'none',zIndex:1}}:{})}}>
-   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={current?.versionId?<BranchAvailability branch={trigger.data?.id===current.triggerId&&trigger.data?{...current,triggerEnabled:trigger.data.enabled}:current} mutation={availability} disabled={availabilityLocked} onDisable={()=>setDisableId(current.id)}/>:current&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
+   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={!inactiveDraft&&current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={!inactiveDraft&&current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&(inactiveDraft||runUnconfirmed&&run.variables?.test)?'Test once':current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={inactiveDraft?undefined:current?.versionId?<BranchAvailability branch={trigger.data?.id===current.triggerId&&trigger.data?{...current,triggerEnabled:trigger.data.enabled}:current} mutation={availability} disabled={availabilityLocked} onDisable={()=>setDisableId(current.id)}/>:current&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
+   {inactiveDraft&&!diagnosticId&&!route.global&&route.branchId===current.id&&!openingWorkspace&&<Stack direction="row" gap={.5} useFlexGap flexWrap="wrap" alignItems="center" sx={{px:1.5,py:.5,borderBottom:1,borderColor:"divider",flexShrink:0}}>
+    <Chip size="small" label={current.versionId&&!draft.persistedDraft&&!dirty?'Published · inactive':'Draft'}/>
+    {tab==='workflow'&&dirty&&<Button size="small" disabled={advancedDirty||savedAssistantDraft.isPending||review.isPending||deploy.isPending||discard.isPending||loading}
+     onClick={()=>savedAssistantDraft.mutate(draft)}>Save draft</Button>}
+    {tab==='workflow'&&(!current.versionId||draft.persistedDraft||dirty)&&<Button size="small" disabled={saveDisabled||savedAssistantDraft.isPending} onClick={reviewChanges}>Review and publish</Button>}
+    {current.versionId&&<Button ref={runButton} size="small" disabled={run.isPending||!runUnconfirmed&&Boolean(runUnavailable)} onClick={openRun}>Test once</Button>}
+    {current.versionId&&!draft.persistedDraft&&!dirty&&<Button size="small" disabled={availabilityLocked} onClick={()=>{activateDraft.reset();setActivationOpen(true)}}>Enable</Button>}
+   </Stack>}
    {!route.global&&!home&&(openingWorkspace||failedOpening||!draft.branchId||route.branchId!==draft.branchId)&&<CompactWorkspaceHeader icon={<AccountTreeOutlinedIcon/>} title={failedOpening?'Workflow Unavailable':'Opening Workflow…'}/>}
    {diagnosticId&&<BranchDiagnosticReason id={diagnosticId} diagnostic={diagnostic} onClose={()=>navigate({tab:'workflow'})}/>}
    {route.attentionId&&!route.global&&<BranchAttentionReason attention={attention} navigate={navigate}/>}
@@ -770,10 +866,11 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    <WorkspaceQueryError initial={failedOpening} read={{owner:`workflow:${workflowReadOwner}`,resource:"Workflow",error:workflowReadError&&workflowReadError.owner===workflowReadOwner?workflowReadError.error:undefined,hasData:Boolean(route.branchId&&draft.branchId===route.branchId),success:Boolean(route.branchId&&draft.branchId===route.branchId&&!workflowReadError),retry:()=>{if(failedOpening){setOpeningLink(true);setOpeningAttempt(value=>value+1);return;}return reloadWorkflow(route.branchId!)}}}/>
 
 
-   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)}
+   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)??document.getElementById('branch-view-picker')}
     content={<><Box ref={setInspectorTarget} hidden={!localInspector} sx={{height:'100%',minHeight:0}}/>{externalPane&&<Box key={externalPane} sx={{height:'100%',minHeight:0}}>{inspectorContent}</Box>}</>}>
    {route.global&&(preferences.data?<LazyBranchGlobalSettings view={route.global} preferences={preferences.data} engines={engines.data??[]} colorMode={colorMode} onToggleColorMode={onToggleColorMode} onClose={()=>navigate({...route,global:undefined})} returnToStep={Boolean(providerReturn&&providerReturn===draft.branchId)}/>:preferences.error?<WorkspaceQueryError initial read={workspaceRead("workspace","Preferences",preferences,false)}/>:<Typography role="status">Loading settings…</Typography>)}
    {(!route.global||Boolean(providerReturn&&providerReturn===draft.branchId))&&<Stack hidden={Boolean(route.global)} spacing={home||tab==='workflow'||tab==='executions'?0:{xs:1.5,md:2}} sx={{display:route.global?'none':undefined,p:home||tab==='workflow'||tab==='executions'?0:tab==='chats'?1:{xs:1.5,sm:2,md:3},flex:1,minWidth:0,minHeight:0,overflowY:home||tab==='workflow'||tab==='chats'||tab==='executions'?'hidden':'auto',overflowX:'hidden'}}>
+    {savedAssistantDraft.error&&savedAssistantDraft.variables?.branchId===draft.branchId&&<Alert severity="error" onClose={()=>savedAssistantDraft.reset()}>{savedAssistantDraft.error.message}</Alert>}
     {importProblem?.owner===route&&<Alert severity="error" onClose={()=>setImportProblem(undefined)} sx={{flexShrink:0}}>
      <Typography sx={{overflowWrap:'anywhere'}}>Workflow file · {importProblem.name}</Typography>
      <Typography>{importProblem.message}</Typography>
@@ -781,11 +878,11 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     </Alert>}
     {tab==='workflow'?<Box data-workflow-feedback sx={{maxHeight:'40%',flexShrink:0,overflowY:'auto','&:empty':{display:'none'},'& > * + *':{mt:1.5}}}>{workflowFeedback}</Box>:workflowFeedback}
     {(route.attentionId&&!attention.target||diagnosticId&&!diagnostic.destination)?null:openingWorkspace?<Typography role="status">Opening workflow…</Typography>:failedOpening?<Typography role="status">Workflow unavailable · retry loading</Typography>:deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===draft.branchId&&!(tab==='executions'&&detailOwned)?<Typography role="status">The published workflow is waiting to be loaded.</Typography>:!draft.branchId?<BranchHome engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} enginesError={engines.error?.message} onRetryEngines={()=>void engines.refetch()} onNavigate={navigate} onCreate={requestNewWorkflow} onCreateVisibility={setHomeCreateVisible} onExample={()=>void createBranch('approval')} onImport={()=>workflowImportInput.current?.click()} creating={creating}/>:<>
-     <Box role="tabpanel" id="branch-workflow-panel" aria-labelledby="branch-workflow-tab" hidden={tab!=='workflow'} sx={{display:tab==='workflow'?'flex':'none',flex:1,minHeight:0,minWidth:0}}><RetainedBranchWorkflow editing={dirty} saveControl={<Stack spacing={.5} sx={{alignItems:'flex-end',maxWidth:'min(340px, 100%)'}}>
+     <Box role="tabpanel" id="branch-workflow-panel" aria-label="Workflow" hidden={tab!=='workflow'} sx={{display:tab==='workflow'?'flex':'none',flex:1,minHeight:0,minWidth:0}}><RetainedBranchWorkflow editing={dirty} saveControl={<Stack spacing={.5} sx={{alignItems:'flex-end',maxWidth:'min(340px, 100%)'}}>
       <Button variant="contained" disabled={saveDisabled} aria-busy={review.isPending||deploy.isPending||discard.isPending||undefined} onClick={reviewChanges}>Review changes</Button>
       {(reviewFailure||missingAgent||advancedDirty)&&<Typography role="alert" variant="caption" color="error.main" sx={{textAlign:'right'}}>{agentSetupPending?'Wait for Agent creation to finish.':reviewFailure??(missingAgent?'Assign an Agent to each Agent step before publishing.':'Apply JSON edits or correct the invalid fields before review.')}</Typography>}
      </Stack>} canvasViews={canvasViews.current} undoRedo={undoRedo} onDraft={(edit:WorkflowDraftEdit)=>{if(editorGeneration===selection.current)setDraft(d=>{const definition=edit.definition??d.definition,bindings=edit.bindings??d.bindings;return {...d,definition,bindings:edit.definition?bindDefinitionDirectories(definition,bindings,contexts.data?.find(c=>c.id===d.chatId)?.workingDirectory):bindings}})}} branchId={draft.branchId??''} onSettingsIssue={field=>{if(field==='trigger')setInspectorPane('trigger');else setTab('settings')}} validationIssues={publicationIssues} active={tab==='workflow'&&!route.global&&editorAvailable} onInvalidStep={()=>setTab('workflow')} firstStepRequest={firstStepRequest.selection===editorGeneration?firstStepRequest.count:0} variablesSettingsHref={branchRoutePath(variablesSettingsRoute)} onVariablesSettings={()=>navigate(variablesSettingsRoute)} onProviderSetup={()=>navigate({...route,global:'providers'},false,()=>setProviderReturn(draft.branchId))} inspectorPane={inspectorPane} onInspectorPane={setInspectorPane} inspectorTarget={inspectorTarget} inspectorActive={localInspector} validationRequest={validationRequest} triggerDirty={triggerDirty} intake={publishedIntake} onPendingEdits={reportPendingEdits} onAgentSetupPending={reportAgentSetupPending} key={editorKey} definition={draft.definition} bindings={draft.bindings} chatId={draft.chatId} contexts={contexts.data??[]} agents={agents.data?.items??[]} engines={engines.data??[]} existing={Boolean(draft.branchId)} onDefinition={definition=>{if(editorGeneration===selection.current)setDraft(d=>({...d,definition,bindings:bindDefinitionDirectories(definition,d.bindings,contexts.data?.find(c=>c.id===d.chatId)?.workingDirectory)}))}} onBindings={bindings=>{if(editorGeneration===selection.current)setDraft(d=>({...d,bindings}))}} onChat={changeChat}/></Box>
-     <Box role="tabpanel" id="branch-executions-panel" aria-labelledby="branch-executions-tab" hidden={tab!=='executions'} sx={{display:tab==='executions'?'flex':'none',flex:1,minHeight:0,minWidth:0}}>
+     <Box role="tabpanel" id="branch-executions-panel" aria-label="Executions" hidden={tab!=='executions'} sx={{display:tab==='executions'?'flex':'none',flex:1,minHeight:0,minWidth:0}}>
       <RetainedBranchRunHistory key={draft.branchId} active={tab==='executions'&&!route.global&&!loading&&!openingLink&&route.branchId===draft.branchId} runs={executions} rememberedId={rememberedRuns.current.get(draft.branchId)} selectedId={executionId} selectedRun={selectedExecution} filters={route.executionFilters} onFilter={value=>navigate({...route,executionFilters:value.length?value:undefined})} onSelect={(id,replace)=>navigate({...route,tab:'executions',executionId:id,stepExecutionId:undefined,attentionId:undefined,chatId:undefined,workspace:undefined},replace)} read={workspaceRead(`branch:${draft.branchId}`,"Executions",histories)} loading={histories.isPending} error={histories.error} onRetry={()=>void histories.refetch()} hasMore={histories.hasNextPage} loadingMore={histories.isFetchingNextPage} onMore={()=>void histories.fetchNextPage()} triggerEvents={(open,onClose,onViewRun,onExited)=>draft.branchId&&<BranchTriggerAudit open={open} onClose={onClose} onExited={onExited} branchId={draft.branchId} hasAutomaticTrigger={current?.id===draft.branchId&&current?.versionId?Boolean(current.triggerId):undefined} onViewRun={onViewRun} diagnostics={lifecycle.data?.sourceDiagnostics}/>}>
        <Stack spacing={2}>
         <WorkspaceQueryError initial={!detailOwned} read={workspaceRead(`execution:${executionId}`,"Run",detail,detailOwned)}/>{!detail.error&&executionId&&!detailOwned?<Typography role="status">Loading this Run…</Typography>:null}
@@ -803,10 +900,10 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
        </Stack>
       </RetainedBranchRunHistory>
      </Box>
-     <Box role="tabpanel" id="branch-chats-panel" aria-labelledby="branch-chats-tab" hidden={tab!=='chats'} sx={{display:tab==='chats'?'flex':'none',flex:1,minHeight:0}}>{tab==='chats'&&draft.branchId&&<BranchChats key={draft.branchId} diagnostic={Boolean(diagnosticId)} branchId={draft.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} executionId={route.executionId} branchRoute={route} onNavigate={navigate}/>}</Box>
+     <Box role="tabpanel" id="branch-chats-panel" aria-label="Chats" hidden={tab!=='chats'} sx={{display:tab==='chats'?'flex':'none',flex:1,minHeight:0}}>{tab==='chats'&&draft.branchId&&<BranchChats key={draft.branchId} diagnostic={Boolean(diagnosticId)} branchId={draft.branchId} engines={engines.data??[]} enginesLoaded={Boolean(engines.data)} executionId={route.executionId} branchRoute={route} onNavigate={navigate}/>}</Box>
 
     </>}
-    {current&&route.branchId===draft.branchId&&current.id===draft.branchId&&<Box role="tabpanel" id="branch-settings-panel" aria-labelledby="branch-settings-tab" hidden={tab!=='settings'||loading||openingLink||deployedUpdate?.reason==='failed'}><RetainedBranchSettings executionSettingsError={executionSettingsIssue?.message} executionSettings={<LazyWorkflowExecutionSettings validationIssue={settingsActive?executionSettingsIssue:undefined} definition={draft.definition} bindings={draft.bindings} agents={agents.data?.items??[]} contexts={contexts.data??[]} onDefinition={definition=>{if(editorGeneration===selection.current)setDraft(d=>({...d,definition}))}} onBindings={bindings=>{if(editorGeneration===selection.current)setDraft(d=>({...d,bindings}))}}/>} key={current.id} branch={current} definition={!publishedVersion.error&&publishedVersion.data&&publishedVersion.data.id===current.versionId&&publishedVersion.data.branchId===current.id?publishedVersion.data.definition:undefined} active={settingsActive} focusVariables={route.settingsSection==='variables'} focusExecutionControls={route.settingsSection==='execution-controls'} variablesFeedback={current.versionId&&(publishedVersion.error?<WorkspaceQueryError active={tab==='settings'} read={workspaceRead(`branch:${draft.branchId}`,"Published Variables",publishedVersion)}/>:publishedVersion.isPending?<Typography role="status">Loading published variables…</Typography>:undefined)} onDeleted={()=>branchDeleted(current.id,editorGeneration)}/></Box>}
+    {current&&route.branchId===draft.branchId&&current.id===draft.branchId&&<Box role="tabpanel" id="branch-settings-panel" aria-label="Settings" hidden={tab!=='settings'||loading||openingLink||deployedUpdate?.reason==='failed'}><RetainedBranchSettings executionSettingsError={executionSettingsIssue?.message} executionSettings={<LazyWorkflowExecutionSettings validationIssue={settingsActive?executionSettingsIssue:undefined} definition={draft.definition} bindings={draft.bindings} agents={agents.data?.items??[]} contexts={contexts.data??[]} onDefinition={definition=>{if(editorGeneration===selection.current)setDraft(d=>({...d,definition}))}} onBindings={bindings=>{if(editorGeneration===selection.current)setDraft(d=>({...d,bindings}))}}/>} key={current.id} branch={current} definition={!publishedVersion.error&&publishedVersion.data&&publishedVersion.data.id===current.versionId&&publishedVersion.data.branchId===current.id?publishedVersion.data.definition:undefined} active={settingsActive} focusVariables={route.settingsSection==='variables'} focusExecutionControls={route.settingsSection==='execution-controls'} variablesFeedback={current.versionId&&(publishedVersion.error?<WorkspaceQueryError active={tab==='settings'} read={workspaceRead(`branch:${draft.branchId}`,"Published Variables",publishedVersion)}/>:publishedVersion.isPending?<Typography role="status">Loading published variables…</Typography>:undefined)} onDeleted={()=>branchDeleted(current.id,editorGeneration)}/></Box>}
    </Stack>}
    </WorkflowInspector>
   </Box>

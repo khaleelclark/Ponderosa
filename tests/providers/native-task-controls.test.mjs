@@ -1,6 +1,8 @@
 // Deferred: no tests execute until whole-implementation testing is authorized.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { CodexBackgroundTasks } from '../../packages/engines/dist/codex-background-tasks.js';
 import { ClaudeTaskStop } from '../../packages/engines/dist/claude-task-stop.js';
 import { ClaudeTaskLifetime } from '../../packages/engines/dist/claude-task-lifetime.js';
@@ -71,14 +73,22 @@ test('Claude wrong-session, write failure and close return unknown without repla
   assert.equal(await pending,'unknown');assert.equal(writes,3);
 });
 
-test('Codex native registry holds source completion and reports removal without claiming process drain',async()=>{
+test('Codex native registry holds source completion and reports removal without claiming process drain', {timeout:5000}, async t=>{
+  const fixtureServer = createServer(socket => socket.end());
+  t.after(() => fixtureServer.close());
+  fixtureServer.listen(0, '127.0.0.1');
+  await once(fixtureServer, 'listening');
   const runtime=Object.create(CodexAppServerSession.prototype);let rows=[{taskKey:'key',taskId:'opaque'}];
-  Object.assign(runtime,{listNativeTasks:async()=>rows,rpc:{isAlive:()=>true},closingNativeTasks:false});
+  Object.assign(runtime,{listNativeTasks:async()=>rows,rpc:{isAlive:()=>true},closingNativeTasks:false,lastCompletedTurnId:"completed"});
   const iterator=runtime.retainBackgroundTasks()[Symbol.asyncIterator]();
   assert.equal((await iterator.next()).value.status,'running');
   assert.equal(runtime.nativeTaskHold,true);
+  assert.deepEqual(await runtime.steer({prompt:"preserved follow-up"}), {status:"turn_ended"});
   assert.ok(Date.now()-runtime.backgroundTasksObservedAt()<1000);
   await assert.rejects(runtime.startTurn({prompt:'new source'}),/owns the source Run/);
+  const closed = once(fixtureServer, 'close');
+  fixtureServer.close();
+  await closed;
   rows=[];
   assert.equal((await iterator.next()).value.status,'done');
   assert.equal((await iterator.next()).done,true);

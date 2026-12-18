@@ -44,6 +44,7 @@ interface CommunicationProjectionReconcilerContext {
 interface CommunicationProjectionReconciliationOptions {
   yieldEvery?: number;
   shouldContinue?(): boolean;
+  onProgress?(phase: 'passive_requests' | 'runtime_delivery', scanned: number, repaired: number): void;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -159,9 +160,11 @@ export function createCommunicationProjectionReconciler(
       }
     }
     const rebuiltProjects = new Set<string>();
+    options.onProgress?.('passive_requests', scanned, repaired);
     for (const event of passiveRequestUpdates()) {
       if (options.shouldContinue && !options.shouldContinue()) break;
       scanned += 1;
+      options.onProgress?.('passive_requests', scanned, repaired);
       if (options.yieldEvery && scanned > 1 && (scanned - 1) % options.yieldEvery === 0) {
         await yieldToEventLoop();
         if (options.shouldContinue && !options.shouldContinue()) break;
@@ -194,11 +197,13 @@ export function createCommunicationProjectionReconciler(
       }
     }
     if (options.shouldContinue && !options.shouldContinue()) return repaired;
+    options.onProgress?.('runtime_delivery', scanned, repaired);
     const sources = readSources();
     for (const row of sources) {
       if (filter?.projectId && row.projectId !== filter.projectId) continue;
       if (options.shouldContinue && !options.shouldContinue()) break;
       scanned += 1;
+      options.onProgress?.('runtime_delivery', scanned, repaired);
       if (options.yieldEvery && scanned > 1 && (scanned - 1) % options.yieldEvery === 0) {
         await yieldToEventLoop();
         if (options.shouldContinue && !options.shouldContinue()) break;
@@ -220,6 +225,22 @@ export function createCommunicationProjectionReconciler(
       if (filter?.communicationEventId && communicationEventId !== filter.communicationEventId) continue;
       if (filter?.conversationId && event.conversationId !== filter.conversationId) continue;
       if (exactScope) exactCommunicationEventIds.add(communicationEventId);
+      if (payload?.assistantNativeHandoff === true) {
+        if (!event.conversationId || projectDeletionInProgress(row.projectId) ||
+            conversationDeletionInProgress(event.conversationId) || !store.getConversation(event.conversationId)) continue;
+        // This host-authored passive handoff was committed with its Request.
+        try {
+          const canonical = store.getCommunicationEvent(row.projectId,communicationEventId) ?? recordCommunication(event as CommunicationEvent);
+          const count = materializeRequestUpdateCommunication(context, canonical);
+          repaired += count;
+          if (count) repairedProjectIds.add(canonical.projectId);
+          if (exactScope) exactCanonicalEvents.set(canonical.eventId, canonical);
+        } catch (error) {
+          if (exactScope) exactRecoveryError = error;
+          logError({err: error, communicationEventId}, "Assistant Request handoff recovery failed");
+        }
+        continue;
+      }
       // Completed authored messages no longer depend on their original runtime
       // upload reservation. Deleted targets are not resurrected during replay.
       const existingCanonical = store.getCommunicationEvent(row.projectId, communicationEventId);
@@ -731,6 +752,15 @@ export function createCommunicationProjectionReconciler(
         const receiptMessage = canonical?.conversationId && canonical.idempotencyKey
           ? store.getConversationMessageByReceiptKey(canonical.conversationId, canonical.idempotencyKey)
           : undefined;
+        const passive = canonical && requestUpdateCommunicationProjection(context,canonical);
+        if (passive) {
+          const missing = passive.targets.some(agentId => !store.getCommunicationProjection(
+            canonical!.projectId, communicationEventId, "direct_agent_audit", agentId)?.message);
+          const missingRoom = passive.roomAllowed && !store.getProjectedConversationMessageById(
+            passive.conversationId, "collaboration", communicationEventId);
+          if (missing || missingRoom) throw new Error("passive Request projection recovery is incomplete; exact retry remains safe");
+          continue;
+        }
         const incompleteTargets = canonical
             ? runtimeProjectionTargets(
               canonical,

@@ -68,6 +68,9 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
         AND json_extract(${activation}.payload_json,'$.requiredReplyRecovery.sourceRunId')=rollover.source_run_id
         AND NOT EXISTS(SELECT 1 FROM activation_sources released
           WHERE released.source_kind='settings_transition_release' AND released.source_id=rollover.id
+            AND NOT EXISTS(SELECT 1 FROM activation_sources recovery
+              WHERE recovery.activation_id=released.activation_id AND recovery.source_kind='incompatible_handoff_recovery'
+                AND recovery.source_id=rollover.id)
             AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery
               WHERE recovery.agent_id=rollover.agent_id
                 AND json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId')=rollover.id

@@ -2,7 +2,7 @@
 import '../shared/web-typescript-loader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generationOnePreviewMatches,generationOneCaptureMatches,generationOneReceiptProjection} from '../../apps/web/src/components/branches/branchGenerationOne.ts';
+import {generationOnePreviewMatches,generationOneCaptureMatches,generationOneReceiptProjection} from '../../apps/web/src/components/branches/branchGenerationOneState.ts';
 const hash='a'.repeat(64),selection={executionId:'run',stepId:'step',generation:0,checkpointId:1,checkpointHash:hash,envelopeSha256:hash,intakeFence:{identity:'fence',sha256:hash},discloseTo:['current-ref']};
 const preview={generation:1,reviewHash:hash,historicalReviewHash:hash,historicalPartition:[selection]};
 const capture={commandKey:'original key',state:'retained',checkpointId:2,checkpointHash:hash,restoreSupported:false,reviewHash:hash,historicalReviewHash:hash,historicalPartition:[selection]};
@@ -12,7 +12,7 @@ test('only exact server generation-one selection and complete retained cut reach
  assert.equal(generationOneCaptureMatches(capture,preview,'original key'),true);
  for(const change of [{commandKey:'guessed'},{state:'not_found'},{historicalReviewHash:'changed'},{historicalPartition:[{...selection,discloseTo:['old-agent']}]},{checkpointId:undefined},{restoreSupported:true},{reviewHash:'new cut'}])assert.equal(generationOneCaptureMatches({...capture,...change},preview,'original key'),false);
 });
-import {disclosureReviewMatches} from '../../apps/web/src/components/branches/branchDisclosureReview.ts';
+import {disclosureReviewMatches} from '../../apps/web/src/components/branches/branchDisclosureReviewEvidence.ts';
 test('all retired facts retain actor/audience metadata and current package recipient refs',()=>{
  const destination={projectId:'fresh-project',conversationId:'fresh-chat',executionId:'fresh-run',resourceStepId:'fresh-step',resourceGeneration:1};
  const target={admissionId:'admission',checkpointId:2,checkpointHash:hash,destination,historicalPartition:[selection]};

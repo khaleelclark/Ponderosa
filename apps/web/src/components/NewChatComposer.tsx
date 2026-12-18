@@ -11,6 +11,10 @@ import { ChatComposerDock } from "./chat/ChatComposerDock";
 import { ChatSurface } from "./chat/ChatSurface";
 import { composerSurfaceWidth } from "./chat/Composer.styles";
 import { ComposerRuntimeSelector } from "./ComposerRuntimeSelector";
+import { useNewChatDraft } from "./useNewChatDraft";
+import { ConfirmDialog } from "./ConfirmationDialogs";
+import { selectComposerFiles } from "./chat/composerUtils";
+import { useReloadBlocker } from "../reloadSafety";
 import { ConversationHeader, EmptyChatMessage } from "./ConversationView.parts";
 import type { ComposerDraftSnapshot } from "./chat/Composer.types";
 import { NEW_AGENT_DESTINATION_HANDLE, removeComposerDestinations } from "./chat/composerDestination";
@@ -22,7 +26,24 @@ import { ApiRequestError } from "../api/types";
 import { definitiveSubmissionStatus } from "./idempotentAttempt";
 import { engineIsAvailable, engineUnavailableReason, resolveConversationEngine, resolveRuntimeSelection, type RuntimeSelection } from "../conversationEngine";
 import { queryKeys } from "../queryKeys";
-import { ensureCreationAttemptPersisted, mayRecordCreationReceipt, mayRetryCreationAttempt, readDurableChatAttempts, saveCreationAttempts, sameCreationOwner, sameCreationAttempt, keepChatOpeningAsDraft, moveCreationDraft, settleCreationContinuation, settleCreationDraft, submitChatOpening, submitCreationAttempt, withChatCreationReceipt, type ChatCreationAttempt, type ChatCreationContinuation, type ChatCreationOwner } from "./chatCreationAttempts";
+import { discardCreationCapture, ensureCreationAttemptPersisted, prepareCreationAttempt, mayRecordCreationReceipt, mayRetryCreationAttempt, readDurableChatAttempts, saveCreationAttempts, sameCreationOwner, sameCreationAttempt, keepChatOpeningAsDraft, moveCreationDraft, settleCreationContinuation, settleCreationDraft, submitChatOpening, submitCreationAttempt, withChatCreationReceipt, type ChatCreationAttempt, type ChatCreationContinuation, type ChatCreationOwner } from "./chatCreationAttempts";
+
+type NewChatSettings = { folder?: string; runtime?: { engineId: string; selection: RuntimeSelection } };
+
+function readNewChatSettings(key: string | undefined): NewChatSettings {
+  try {
+    const settings = JSON.parse((key && readChatState(key)) || "{}");
+    const runtime = settings?.runtime;
+    return {
+      folder: typeof settings?.folder === "string" ? settings.folder : undefined,
+      runtime: typeof runtime?.engineId === "string" &&
+        typeof runtime.selection?.model === "string" &&
+        typeof runtime.selection?.effort === "string" &&
+        (runtime.selection.speed === undefined || typeof runtime.selection.speed === "string")
+        ? runtime : undefined,
+    };
+  } catch { return {}; }
+}
 
 /** Ordinary Chats choose their working folder before the first saved action. */
 export function NewChatComposer({ creationKey, engines, enginesLoaded = true, onCreated, onCancel, onConfigureProvider, onPendingChange, owner, preferences, inline = false }: {
@@ -40,7 +61,30 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   const [retryNeeded, setRetryNeeded] = useState(false);
   const [rejectedOpening, setRejectedOpening] = useState<ChatCreationAttempt>();
   const snapshotRef = useRef<() => ComposerDraftSnapshot>(null);
-  const [runtimeChoice, setRuntimeChoice] = useState<{ engineId: string; selection: RuntimeSelection }>();
+  const draftKey = creationKey ? chatStateKey("draft", `new-chat.${creationKey}`) : undefined;
+  const settingsKey = !owner && draftKey ? `${draftKey}.settings` : undefined;
+  const [initialSettings] = useState(() => readNewChatSettings(settingsKey));
+  const [runtimeChoice, setRuntimeChoice] = useState(initialSettings.runtime);
+  const [folder, setFolder] = useState(initialSettings.folder);
+  const [settingsError, setSettingsError] = useState<string>();
+  const localDraft = useNewChatDraft(owner ? undefined : draftKey);
+  const [discarding, setDiscarding] = useState(false);
+  const [showDiscard, setShowDiscard] = useState(false);
+  const [discardError, setDiscardError] = useState<string>();
+  const [draftIncarnation, setDraftIncarnation] = useState(0);
+  useReloadBlocker(`new-chat-draft.${creationKey}`, localDraft.saving);
+  const saveSettings = (settings: NewChatSettings) => {
+    setSettingsError(settingsKey && !writeChatState(settingsKey, JSON.stringify(settings))
+      ? "New Chat settings could not be saved. Keep this page open and retry." : undefined);
+  };
+  const changeRuntime = (next: NonNullable<NewChatSettings["runtime"]>) => {
+    setRuntimeChoice(next);
+    saveSettings({ runtime: next, folder });
+  };
+  const chooseFolder = (next?: string) => {
+    setFolder(next);
+    saveSettings({ runtime: runtimeChoice, folder: next });
+  };
   const selectedEngineId = runtimeChoice?.engineId ?? resolveConversationEngine(undefined, engines);
   const selectedEngine = engines.find(engine => engine.id === selectedEngineId);
   const runtime = useRuntimeControls({
@@ -48,17 +92,15 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     preferences,
     selection: runtimeChoice?.selection ?? resolveRuntimeSelection(selectedEngine, preferences),
     onChange: selection => {
-      if (selectedEngineId) setRuntimeChoice({ engineId: selectedEngineId, selection });
+      if (selectedEngineId) changeRuntime({ engineId: selectedEngineId, selection });
     },
   });
-  const chooseEngine = (engineId: string) => setRuntimeChoice({
+  const chooseEngine = (engineId: string) => changeRuntime({
     engineId,
     selection: resolveRuntimeSelection(engines.find(engine => engine.id === engineId), preferences),
   });
-  const draftKey = creationKey ? chatStateKey("draft", `new-chat.${creationKey}`) : undefined;
   const [folderAnchor, setFolderAnchor] = useState<HTMLElement | null>(null);
   const [browsePath, setBrowsePath] = useState<string>();
-  const [folder, setFolder] = useState<string>();
   const folders = useQuery({
     queryKey: ["new-chat-working-folders", browsePath],
     queryFn: () => api.browseProjectFolders(browsePath),
@@ -113,11 +155,25 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       return;
     }
     const snapshot = !saved && request ? snapshotRef.current?.() : undefined;
-    const fileCapture = snapshot?.files.length
-      ? { key: createClientId(), count: snapshot.files.length }
+    if (!saved && request && (!snapshot || localDraft.saving || localDraft.error || settingsError)) return;
+    const capturedFiles = snapshot ? [
+      ...snapshot.files,
+      ...(snapshot.pastedText ? [new File([snapshot.pastedText], "Pasted Text.txt", { type: "text/plain" })] : []),
+    ] : [];
+    const invalidAttachments = capturedFiles.length
+      ? selectComposerFiles([], capturedFiles, queryClient.getQueryData(queryKeys.assetLimits.all)).error
       : undefined;
+    if (invalidAttachments) {
+      setError(invalidAttachments);
+      return;
+    }
+    const fileCapture = capturedFiles.length ? {
+      key: createClientId(),
+      count: capturedFiles.length,
+      ...(snapshot?.pastedText ? { pastedTextIndex: snapshot.files.length } : {}),
+    } : undefined;
     const openingText = request && "text" in request ? request.text : undefined;
-    const current: ChatCreationAttempt = saved ?? {
+    let current: ChatCreationAttempt = saved ?? {
       key: creationKey, ...(owner ? {owner} : {}),
       input: {
         label: "New Chat",
@@ -145,9 +201,13 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     let completed: ChatCreationAttempt | undefined;
     let persisted = Boolean(saved);
     try {
-      if (fileCapture && snapshot) await chatCreationFiles("write", fileCapture.key, snapshot.files);
+      if (snapshot && current.draft) {
+        current.draft.sourceRevision = await localDraft.captureRevision();
+        current = await prepareCreationAttempt(current);
+      }
+      if (fileCapture) await chatCreationFiles("write", fileCapture.key, capturedFiles);
       if (!ensureCreationAttemptPersisted(current)) {
-        if (fileCapture) void chatCreationFiles("remove", fileCapture.key).catch(() => {});
+        if (snapshot) await discardCreationCapture(current).catch(() => {});
         setRetryNeeded(Boolean(saved));
         setError("Browser storage is unavailable. Enable it so an unconfirmed Chat creation can be retried safely.");
         return;
@@ -173,12 +233,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       completed = receipt;
       if (completed.opening) await submitChatOpening(completed, chat);
       else if (completed.draft) completed = await moveCreationDraft(completed, chat);
-      else if (mounted.current && draftKey && !completed.continuation) {
-        // An earlier text-only attempt may predate captured handoff drafts.
-        const text = readChatState(draftKey);
-        moveLocalDraft(chat, text);
-        if (text) writeChatState(draftKey, "");
-      }
+      if (!owner) localDraft.markTransferred();
       open(chat, completed);
       return true;
     } catch (failure) {
@@ -187,7 +242,9 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       const retired = definite && !completed && !current.chat &&
         // On reload the captured copy may be the only copy of the files.
         (!current.draft?.files || Boolean(snapshot)) && retire(current);
-      if (retired && fileCapture) void chatCreationFiles("remove", fileCapture.key).catch(() => {});
+      if ((retired && current.draft) || (snapshot && !persisted)) {
+        await discardCreationCapture(current).catch(() => {});
+      }
       if (mounted.current) {
         setRetryNeeded(!retired && persisted);
         let expired = false;
@@ -243,7 +300,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   </Stack>;
 
   const canCreate = Boolean(creationKey && enginesLoaded && engineIsAvailable(selectedEngine));
-  const actionsDisabled = busy || retryNeeded || !canCreate;
+  const actionsDisabled = busy || retryNeeded || !canCreate || !localDraft.initial || localDraft.saving || Boolean(localDraft.error || localDraft.conflict || settingsError) || discarding;
   const closeFolder = () => setFolderAnchor(null);
   const recoverDraft = async (attempt: ChatCreationAttempt) => {
     if (!attempt.chat || locked.current) return;
@@ -256,12 +313,35 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
         moveLocalDraft(attempt.chat, attempt.opening?.text);
         settleCreationDraft(attempt, attempt.chat);
       }
+      localDraft.markTransferred();
       open(attempt.chat);
     } catch (failure) {
       if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       locked.current = false;
       if (mounted.current) setBusy(false);
+    }
+  };
+  const discardDraft = async () => {
+    if (locked.current || retryNeeded) return;
+    locked.current = true;
+    setDiscarding(true);
+    setDiscardError(undefined);
+    try {
+      if (readDurableChatAttempts().some(attempt => attempt.key === creationKey && sameCreationOwner(attempt.owner, owner))) {
+        setDiscardError("A Chat creation request is already saved. Recover that request before clearing the draft.");
+        return;
+      }
+      const cleared = await localDraft.clear();
+      setShowDiscard(false);
+      if (!cleared) return;
+      setDraftIncarnation(value => value + 1);
+      setError(undefined);
+    } catch {
+      setDiscardError("The New Chat draft could not be discarded. Retry to clear the saved draft.");
+    } finally {
+      locked.current = false;
+      setDiscarding(false);
     }
   };
   return <Box sx={{
@@ -284,6 +364,20 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     <ChatComposerDock>
       <Stack spacing={0.5} alignItems="center" sx={{ mx: "auto", width: composerSurfaceWidth, mb: 0.5 }}>
         {error && <Alert severity="error" sx={{ alignSelf: "stretch" }}>{error}</Alert>}
+        {localDraft.conflict && <Alert severity="warning" sx={{ alignSelf: "stretch" }}
+          action={<Button disabled={localDraft.saving || Boolean(localDraft.error)} onClick={() => window.location.reload()}>Reload Draft</Button>}>
+          {localDraft.conflict}
+        </Alert>}
+        {(localDraft.error || settingsError) && <Alert severity="error" sx={{ alignSelf: "stretch" }}
+          action={<Button onClick={() => {
+            localDraft.retry();
+            if (settingsError) saveSettings({ runtime: runtimeChoice, folder });
+          }}>Retry Saving Draft</Button>}>
+          {localDraft.error ?? settingsError}
+        </Alert>}
+        {!retryNeeded && !localDraft.conflict && (localDraft.hasContent || localDraft.error) &&
+          <Button size="small" color="inherit" disabled={busy || localDraft.saving || discarding}
+            onClick={() => { setDiscardError(undefined); setShowDiscard(true); }}>Discard Draft</Button>}
         {enginesLoaded && !canCreate && onConfigureProvider &&
           <Button size="small" onClick={onConfigureProvider}>Provider Settings</Button>}
         {retryNeeded && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
@@ -303,8 +397,15 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
           </Box>
         </Button>
       </Stack>
-      <Composer
-        disabled={false}
+      {!localDraft.initial && !localDraft.error && <CircularProgress size={20} aria-label="Restoring New Chat draft" />}
+      {localDraft.initial && <Composer
+        key={draftIncarnation}
+        disabled={discarding || busy || retryNeeded}
+        localDraft={{
+          ...localDraft.initial,
+          onChange: localDraft.updateAttachments,
+          onTextChange: localDraft.updateText,
+        }}
         running={busy || retryNeeded}
         submissionDisabled={actionsDisabled}
         destinationMode="project-chat"
@@ -335,19 +436,24 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
             : text;
           if (!await create(undefined, { text: opening })) throw new ComposerSubmissionReported("Your message is still here.");
         }}
-      />
+      />}
     </ChatComposerDock>
+    <ConfirmDialog open={showDiscard} title="Discard this New Chat draft?"
+      confirmLabel="Discard Draft" pending={discarding} error={discardError}
+      onConfirm={discardDraft} onCancel={() => setShowDiscard(false)}>
+      <Typography>Remove the message, pasted text, and files from this draft.</Typography>
+    </ConfirmDialog>
     <Popover open={Boolean(folderAnchor)} anchorEl={folderAnchor} onClose={closeFolder}
       anchorOrigin={{ vertical: "top", horizontal: "center" }} transformOrigin={{ vertical: "bottom", horizontal: "center" }}
       slotProps={{ paper: { role: "dialog", "aria-label": "Choose working folder", sx: { p: 1.5, width: 360, maxWidth: "calc(100vw - 32px)" } } }}>
       <Stack spacing={1} alignItems="flex-start">
-        <Button size="small" onClick={() => { setFolder(undefined); closeFolder(); }}>Use automatic folder</Button>
+        <Button size="small" onClick={() => { chooseFolder(); closeFolder(); }}>Use automatic folder</Button>
         {folders.isPending && <CircularProgress size={20} aria-label="Loading host folders" />}
         {folders.error && <Alert severity="error" action={<Button onClick={() => void folders.refetch()}>Retry</Button>}>{folders.error.message}</Alert>}
         {folders.data && <>
           <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{folders.data.path}</Typography>
           <Stack direction="row" useFlexGap flexWrap="wrap">
-            <Button onClick={() => { setFolder(folders.data.path); closeFolder(); }}>Use this folder</Button>
+            <Button onClick={() => { chooseFolder(folders.data.path); closeFolder(); }}>Use this folder</Button>
             {folders.data.parentPath && <Button color="inherit" variant="text" onClick={() => setBrowsePath(folders.data.parentPath)}>Parent folder</Button>}
           </Stack>
           <Stack sx={{ maxHeight: "min(240px, 34dvh)", overflow: "auto", width: "100%" }} alignItems="flex-start">

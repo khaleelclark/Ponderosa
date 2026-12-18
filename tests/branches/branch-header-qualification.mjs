@@ -48,7 +48,11 @@ try {
   assert.equal(await page.getByRole('listbox').count(),0,'Escape dismisses the picker');assert.equal(await picker().evaluate(element=>document.activeElement===element),true,'Escape retains picker keyboard focus');row.pickerCancelFocus=true;
   await picker().click();await page.getByRole('option',{name:empty.title,exact:true}).click();await picker().blur();await capture('empty',empty);
   await page.goBack();await page.getByText('A short synthetic briefing for this week.',{exact:false}).waitFor();await capture('back',filled);row.switchAndBack=true;
-  for(const name of ['Chat','Team Chat','Files & Results','Agents'])assert.equal(await page.getByRole('tab',{name,exact:true}).count(),1,'Chat views remain reachable');
+  const views=page.getByRole('button',{name:/^Chat Views:/});
+  const role=await views.isVisible()?'menuitem':'tab';
+  if(role==='menuitem')await views.click();
+  for(const name of ['Chat','Team Chat','Files & Results','Agents'])assert.equal(await page.getByRole(role,{name,exact:true}).count(),1,'Chat views remain reachable');
+  if(role==='menuitem')await page.keyboard.press('Escape');
   const editor=page.getByLabel('Message',{exact:true});await editor.fill('Retain this Branch draft');
   let heldRequest;const creationPattern='**/api/branches/'+branch.id+'/chats';
   await page.route(creationPattern,route=>{if(route.request().method()==='POST'){heldRequest=route;return;}return route.continue();});
@@ -66,8 +70,10 @@ try {
   assert.equal(await page.getByRole('combobox',{name:'Chat',exact:true}).inputValue(),filled.title,'Nested Agent retains its original Chat selector');assert.equal(await page.getByRole('combobox',{name:'Current Chat',exact:true}).count(),0);
   await page.screenshot({path:path.join(output,label+'-nested-agent.png')});
   const returnChat=page.getByRole('button',{name:'Open Chat '+filled.title,exact:true});
-  if(!await returnChat.isVisible())await page.getByRole('button',{name:'Expand Workspace Header',exact:true}).last().click();
-  await returnChat.click();await page.getByLabel('Message',{exact:true}).waitFor();await capture('agent-return',filled);row.agentReturn=true;
+  if(!await returnChat.isVisible()) {
+   await page.getByRole('button',{name:'Agent Chat Actions',exact:true}).click();
+   await page.getByRole('menuitem',{name:'Open Chat '+filled.title,exact:true}).click();
+  } else await returnChat.click();await page.getByLabel('Message',{exact:true}).waitFor();await capture('agent-return',filled);row.agentReturn=true;
   await page.goto(origin+'/assistant');await page.getByRole('heading',{name:'Assistant',exact:true}).waitFor();await page.getByLabel('Message',{exact:true}).waitFor();assert.equal(await page.getByRole('combobox',{name:'Current Chat',exact:true}).count(),0);row.assistantUnchanged=true;
   assert.deepEqual(row.errors,[]);assert.deepEqual(row.failedApi,[]);await context.close();
  }

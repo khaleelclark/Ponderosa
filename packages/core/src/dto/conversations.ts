@@ -211,6 +211,8 @@ export interface MessageDeliveryReceiptDto {
   /** Every recipient of this operator message was explicitly removed from the
    * next-Run queue before any provider submission. Canonical records remain. */
   queueDeletionConfirmed?: true;
+  /** This recipient’s queued delivery was deleted before provider submission. */
+  queueDeliveryCancelled?: true;
   updatedAt: string;
   /** Number of durable attempts for this message/recipient pair. */
   attemptCount: number;
@@ -218,6 +220,8 @@ export interface MessageDeliveryReceiptDto {
   providerAcknowledged?: true;
   /** Observed scheduler evidence; cancelling a delivery alone does not prove a Run stopped. */
   runStopState?: "stopping" | "stopped" | "unconfirmed";
+  /** The operator closed an exhausted reply recovery, independently of prior Run work. */
+  replyRecoveryCancelled?: true;
   /** Only the latest terminal attempt may be retried. */
   canRetry?: true;
   /** The previous attempt may already have completed; a retry can duplicate work. */
@@ -230,7 +234,7 @@ export interface MessageDeliveryReceiptDto {
     "provider_not_ready" | "provider_unsupported" | "preparation_retry" | "run_starting" | "scheduler_pending";
   /** Current shared health/admission projection for an unstarted delivery;
    * never evidence that this message reached an earlier Run. */
-  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry";
+  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry" | "deployment_drain" | "scheduler_capacity";
   /** Temporary, bounded public commentary for this exact acknowledged delivery.
    * Not authored Communication, completion, or proof of semantic understanding. */
   liveProgress?: { text: string; createdAt: string; seq: number; truncated?: true; recipientHandle: string;
@@ -709,6 +713,9 @@ export interface MultiAgentDirectMessageResponse {
 }
 
 export interface QueuedConversationMessageDto {
+  /** Exact review pins returned by the owning Agent queue. */
+  canonicalRefreshDeliverySha256?: string;
+  canonicalRefreshPolicySha256?: string;
   /** Canonical accepted per-recipient attachment count, independent of history hydration. */
   attachmentCount?: number;
   /** Exact authored source; presentation correlation, never dispatch authority. */
@@ -735,7 +742,7 @@ export interface CancelQueuedMessageResponse {
   replayed: boolean;
   status: "cancelled" | "delivery_started";
   /** Current canonical evidence, including on an idempotent replay. */
-  message?: { conversationId: string; communicationEventId: string; deliveryReceipts: MessageDeliveryReceiptDto[] };
+  message?: { conversationId: string; communicationEventId: string; agentId?: string; deliveryReceipts: MessageDeliveryReceiptDto[] };
 }
 
 export interface EditQueuedMessageRequest {
@@ -756,9 +763,9 @@ export interface SteerQueuedMessageRequest {
 }
 
 export interface SteerQueuedMessageResponse {
-  steered: boolean;
+  prioritized: boolean;
   replayed: boolean;
-  status: "steered" | "delivery_started";
+  status: "prioritized" | "delivery_started";
 }
 
 // ─── Messages / Runs / Work items / Artifacts ────────────────────────────────
@@ -808,6 +815,8 @@ export interface MessageDto {
 /** POST /api/agents/:id/messages body — send a user turn. */
 export interface SendMessageRequest {
   text: string;
+  /** Explicitly delegate a separate task from the Assistant composer. */
+  assistantTask?: true;
   /** Stable across an exact transport retry so long-text artifact publication is idempotent. */
   idempotencyKey?: string;
   attachmentIds?: string[];
@@ -881,7 +890,8 @@ export type SendMessageResponse =
   | StartedMessageResponse
   | QueuedMessageResponse
   | RecoveringMessageResponse
-  | SettledMessageResponse;
+  | SettledMessageResponse
+  | { queued: false; communicationEventId: string; assistantTask: { id: string; wait?: "capacity" | "provider" | "access" } };
 
 /** Internal source/projection channel after the server has routed an intent. */
 export type AgentMessageChannel = "individual" | "main" | "collaboration";
@@ -901,9 +911,9 @@ interface AgentMessageRequestBase {
 }
 
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
-  | { intent?: undefined; recipientAgentIds?: never }
+  | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | { intent: "broadcast"; recipientAgentIds?: never }
-  | { intent: "direct_to_user"; recipientAgentIds?: never }
+  | { intent: "direct_to_user"; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | {
       intent: "collaboration";
       /** Stable agent IDs; display handles are presentation only. Must be non-empty. */
@@ -1032,6 +1042,8 @@ export interface InboxItemDto {
   createdAt: string;
   attachments?: CommunicationAttachmentDto[];
   artifactIds?: string[];
+  document?: CommunicationDocumentReference;
+  citations?: VerifiedCitationDto[];
   /** Durable per-recipient execution evidence for this authored Communication. */
   deliveryReceipts?: MessageDeliveryReceiptDto[];
   /** Present only when this source item determines one exact active DM target. */

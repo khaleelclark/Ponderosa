@@ -53,6 +53,7 @@ export class AgentCommunicationProjectionLedger {
     artifact: ArtifactDto,
   ) => boolean;
   private suppressReplaySearchRefresh = false;
+  private longTextArtifact?: Database.Statement;
 
   constructor(
     private readonly dataDir: string,
@@ -258,6 +259,34 @@ export class AgentCommunicationProjectionLedger {
       : undefined;
   }
 
+  getConversationAttachmentIds(conversationId: string): Set<string> {
+    const conversation = this.getConversation(conversationId);
+    const ids = new Set<string>();
+    if (!conversation) return ids;
+    const { projectId } = conversation;
+    const events = this.communicationIndex(projectId).byId;
+    const room = (id: string) => id === conversationId ? conversation : undefined;
+    for (const projection of this.projectionIndex(projectId).projections) {
+      if (projection.projectionKey !== conversationId ||
+          (projection.surface !== "conversation" && projection.surface !== "collaboration_view") ||
+          !projection.message) continue;
+      const artifactIds = events.get(projection.eventId)?.artifactIds;
+      if (!projection.message.attachments?.length && !artifactIds?.length) continue;
+      if (!this.communicationProjectionAllowed(projectId, projection, room)) continue;
+      for (const attachment of projection.message.attachments ?? []) {
+        if (attachment.agentId === conversationId) ids.add(attachment.id);
+      }
+      if (artifactIds?.length) {
+        for (const attachment of this.resolveManagedArtifactAttachments(
+          projectId, artifactIds, this.managedArtifactAttachmentMetadataAuthority,
+        )) {
+          if (attachment.agentId === conversationId) ids.add(attachment.id);
+        }
+      }
+    }
+    return ids;
+  }
+
   readProjectedCommunicationMessages(
     projectId: string,
     surface: CommunicationProjection["surface"],
@@ -318,11 +347,32 @@ export class AgentCommunicationProjectionLedger {
               ] }
             : {}),
           ...(event.artifactIds?.length ? { artifactIds: event.artifactIds } : {}),
-          ...(!latestRevision && event.document ? { document: communicationDocumentReference(projectId, event.document) } : {}),
+          ...(!latestRevision && event.document ? { document: this.documentReference(event, event.document) } : {}),
           ...(event.citations?.length ? { citations: event.citations } : {}),
         }];
       })
       .sort((a, b) => (a.orderKey ?? a.createdAt).localeCompare(b.orderKey ?? b.createdAt) || a.eventId.localeCompare(b.eventId));
+  }
+
+  private documentReference(event: CommunicationEvent, document: NonNullable<CommunicationEvent["document"]>) {
+    if (document.presentation || event.sender.kind !== "agent") {
+      return communicationDocumentReference(event.projectId, document);
+    }
+    // Older explicit documents that repeated the reply could share its
+    // long_text artifact. Keep an authored title when the send-time label
+    // proves it differs from the generated title.
+    if (event.identity && document.title !== `${event.identity.senderLabel} response`) {
+      return communicationDocumentReference(event.projectId, document);
+    }
+    this.longTextArtifact ??= this.client.prepare(`
+      SELECT 1 FROM runtime_artifacts
+      WHERE id = ? AND project_id = ? AND owner_kind = 'communication' AND owner_id = ?
+        AND role = 'long_text' AND origin_agent_id = ? AND execution_id IS ?
+    `);
+    const inline = this.longTextArtifact.get(
+      document.artifactId, event.projectId, event.eventId, event.sender.agentId, event.sender.executionId ?? null,
+    );
+    return communicationDocumentReference(event.projectId, inline ? { ...document, presentation: "inline" } : document);
   }
 
   private encodeChatHistoryCursor(input: { chatKind: string; chatId: string; orderKey: string; rowKey: string }): string {

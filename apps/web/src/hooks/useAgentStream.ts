@@ -34,6 +34,7 @@ const executionTypes: ReadonlySet<string> = new Set([
   "tool_call",
   "tool_result",
   "error",
+  "computer_use_control",
   "browser_session",
   "browser_action",
   "browser_console",

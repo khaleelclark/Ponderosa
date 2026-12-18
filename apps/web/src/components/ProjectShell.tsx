@@ -12,6 +12,7 @@ import type {
   ResponseFileActivityDto,
   WorkspacePreferencesDto,
 } from "@ponderosa/core";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useRef, type ReactNode } from "react";
 import { api } from "../api";
@@ -51,6 +52,9 @@ export function ProjectShell({
   onPreferences,
   navigate,
   browserRequest,
+  browserOverlay,
+  browserOverlayHost,
+  onCloseBrowserOverlay,
   onBrowserRequestHandled,
   decisionReviewAction,
   onResourceDeleted,
@@ -67,6 +71,9 @@ export function ProjectShell({
   onPreferences(patch: Partial<WorkspacePreferencesDto>): void;
   navigate(route: Route, options?: { replace?: boolean }): boolean | void;
   browserRequest?: ProjectBrowserRequest;
+  browserOverlayHost?: HTMLElement | null;
+  browserOverlay?: Extract<ProjectRoute, { kind: "browser" }>;
+  onCloseBrowserOverlay?(): void;
   onBrowserRequestHandled?(requestId: number): void;
   onResourceDeleted?(route: RemovableWorkspaceResourceRoute): void;
   onCreate(
@@ -248,6 +255,25 @@ export function ProjectShell({
     return <WorkspaceQueryError initial read={workspaceRead(`project:${project.id}`,conversationsQuery.error?"Chats":"Agents",conversationsQuery.error?conversationsQuery:agentsQuery)}/>;
   }
 
+  const renderBrowser = (browserRoute: Extract<ProjectRoute, { kind: "browser" }>, assistant = false) => {
+    const browserAgent = browserRoute.agentId ? agents.find(agent => agent.id === browserRoute.agentId) : undefined;
+    const backLabel = assistant ? "Back to Assistant chat" : browserRoute.conversationId ? "Back To Chat" : "Back To Agent";
+    const onClose = assistant ? onCloseBrowserOverlay! : () => navigate(browserRoute.conversationId
+      ? { kind: "conversation", projectId, conversationId: browserRoute.conversationId }
+      : browserRoute.agentId ? { kind: "agent", projectId, agentId: browserRoute.agentId } : { kind: "home" });
+    return browserRoute.agentId && browserRoute.runId ? (
+      <RecoverableLazyRoute key={`agent-browser:${browserRoute.agentId}:${browserRoute.runId}`} load={loadAgentBrowserDialog}
+        componentProps={{ projectId, conversationId: browserRoute.conversationId ?? browserAgent?.conversationId,
+          agentId: browserRoute.agentId, runId: browserRoute.runId, agentTitle: browserAgent?.title ?? "Agent",
+          backLabel, assistant, onClose }} />
+    ) : (
+      <RecoverableLazyRoute key="project-browser" load={loadProjectBrowserDialog}
+        componentProps={{ projectId, conversationId: browserRoute.conversationId ?? browserAgent?.conversationId,
+          open: true, embedded: true, request: browserRequest, onRequestHandled: onBrowserRequestHandled,
+          backLabel: assistant ? backLabel : "Back To Chats", assistant, onClose }} />
+    );
+  };
+
   let main: JSX.Element;
   if (route.kind === "conversation") {
     main = (
@@ -328,6 +354,7 @@ export function ProjectShell({
           onRefreshCapabilities: refreshCapabilities,
           projectedStatus: statusByAgentId.get(route.agentId),
           projectedHealth: healthByAgentId.get(route.agentId),
+          statusLoading: healthQuery.data === undefined,
           statusByAgentId: statusByAgentId,
           healthByAgentId: healthByAgentId,
           agents: agents,
@@ -368,26 +395,7 @@ export function ProjectShell({
       />
     );
 } else if (route.kind === "browser") {
-  const browserAgent = route.agentId ? agents.find(agent => agent.id === route.agentId) : undefined;
-  main = route.agentId && route.runId ? (
-    <RecoverableLazyRoute key={"agent-browser:" + (`${route.agentId}:${route.runId}`)} load={loadAgentBrowserDialog} componentProps={{projectId: projectId,
-agentId: route.agentId,
-runId: route.runId,
-agentTitle: browserAgent?.title ?? "Agent",
-backLabel: route.conversationId ? "Back To Chat" : "Back To Agent",
-onClose: () => navigate(route.conversationId
-        ? { kind: "conversation", projectId, conversationId: route.conversationId }
-        : { kind: "agent", projectId, agentId: route.agentId! })}} />
-  ) : (
-    <RecoverableLazyRoute key="project-browser" load={loadProjectBrowserDialog} componentProps={{conversationId: route.conversationId ?? browserAgent?.conversationId,
-projectId: projectId,
-open: true,
-embedded: true,
-request: browserRequest,
-onRequestHandled: onBrowserRequestHandled,
-backLabel: "Back To Chats",
-onClose: () => navigate({ kind: "home" })}} />
-  );
+    main = renderBrowser(route);
   } else if (route.kind === "review") {
     const detail = reviewAgentQuery.data;
     const running = Boolean(detail?.runs?.some((run) => run.status === "running" || run.status === "compacting"));
@@ -420,6 +428,15 @@ onClose: () => navigate(route.conversationId ? { kind: "conversation", projectId
   }
 
 
+  const view = (
+    <Box sx={{position: "relative", height: "100%", minHeight: 0, minWidth: 0}}>
+      <Box aria-hidden={browserOverlay ? true : undefined} sx={{height: "100%", minHeight: 0, visibility: browserOverlay ? "hidden" : "visible"}}>
+        <WorkspaceErrorBoundary resetKey={routeToPath(route)} title="This Project view could not be displayed.">{main}</WorkspaceErrorBoundary>
+      </Box>
+      {browserOverlay && browserOverlayHost && createPortal(renderBrowser(browserOverlay, true), browserOverlayHost)}
+    </Box>
+  );
+
   // Workspace navigation is owned by App on every viewport. Mobile opens the
   // same project hierarchy in an AppBar drawer, so the former per-project list
   // and its title/engine chat-creation form must never become a second flow.
@@ -428,7 +445,7 @@ onClose: () => navigate(route.conversationId ? { kind: "conversation", projectId
       <Box sx={{ width: "100%", maxWidth: "100%", height: "100%", maxHeight: "100%", minHeight: 0, minWidth: 0, overflow: "hidden", display: "grid", gridTemplateRows: "auto auto minmax(0, 1fr)" }}>
         {loading ? <LinearProgress /> : <Box />}
         <Box><WorkspaceQueryErrors reads={[workspaceRead(`project:${project.id}`,"Chats",conversationsQuery),workspaceRead(`project:${project.id}`,"Agents",agentsQuery)]}/></Box>
-        <Box sx={{ height: "100%", minHeight: 0, minWidth: 0, display: "grid", gridTemplateRows: "minmax(0, 1fr)" }}><WorkspaceErrorBoundary resetKey={routeToPath(route)} title="This Project view could not be displayed.">{main}</WorkspaceErrorBoundary></Box>
+        <Box sx={{ height: "100%", minHeight: 0, minWidth: 0, display: "grid", gridTemplateRows: "minmax(0, 1fr)" }}>{view}</Box>
       </Box>
     );
   }
@@ -436,7 +453,7 @@ onClose: () => navigate(route.conversationId ? { kind: "conversation", projectId
   return (
     <Box sx={{ width: "100%", maxWidth: "100%", height: "100%", maxHeight: "100%", minHeight: 0, minWidth: 0, overflow: "hidden", display: "grid", gridTemplateRows: "auto minmax(0, 1fr)" }}>
       <Box><WorkspaceQueryErrors reads={[workspaceRead(`project:${project.id}`,"Chats",conversationsQuery),workspaceRead(`project:${project.id}`,"Agents",agentsQuery)]}/></Box>
-      <Box component="section" aria-label="Project Workspace" sx={{ height: "100%", minHeight: 0, minWidth: 0, display: "grid", gridTemplateRows: "minmax(0, 1fr)", bgcolor: "background.default" }}><WorkspaceErrorBoundary resetKey={routeToPath(route)} title="This Project view could not be displayed.">{main}</WorkspaceErrorBoundary></Box>
+      <Box component="section" aria-label="Project Workspace" sx={{ height: "100%", minHeight: 0, minWidth: 0, display: "grid", gridTemplateRows: "minmax(0, 1fr)", bgcolor: "background.default" }}>{view}</Box>
     </Box>
   );
 }
