@@ -42,6 +42,7 @@ for await (const line of rl) {
           _meta: { antigravity: { systemPrompt: { append: mode === "vendor-true" ? true : "true" } } },
           promptCapabilities: { image: mode !== "no-image" },
           sessionCapabilities: {
+            ...(mode === "auth-no-close" ? {} : { close: {} }),
             ...(mode === "load" ? {} : { resume: {} }),
             ...(mode === "no-system" ? {} : { systemPrompt: {} }),
           },
@@ -59,7 +60,25 @@ for await (const line of rl) {
       else reply(catalog());
       break;
     case "session/new":
-      reply({ sessionId: "exact-session", ...catalog() });
+      if (mode === "auth-required" || mode === "auth-ambiguous" || mode === "auth-wrong-code") {
+        send({ id, error: {
+          code: mode === "auth-wrong-code" ? -32001 : -32000,
+          message: mode === "auth-ambiguous" ? "Authentication required: private account" : "Authentication required",
+          data: { private: "never publish" },
+        } });
+      } else if (mode === "auth-malformed") reply({ sessionId: "bad\nidentifier" });
+      else if (mode === "auth-ok") reply({
+        sessionId: "native-probe-session", internal: "fixture account email",
+        configOptions: [{ type: "select", id: "model", currentValue: "gemini-fixture", options: [
+          { value: "gemini-fixture", name: "private-user@example.invalid" },
+          { value: "malicious\x1b[31m", name: "discard" },
+        ] }],
+      });
+      else reply({ sessionId: "exact-session", ...catalog() });
+      break;
+    case "session/close":
+      if (mode === "auth-close-error") send({ id, error: { code: -32001, message: "fixture close error" } });
+      else reply({});
       break;
     case "session/set_config_option":
       if (params.configId === "model") model = params.value;

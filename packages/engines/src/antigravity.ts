@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants } from "node:fs";
+import { lstat, mkdtemp, open, readdir, realpath, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import type {
   Adapter, AgentEvent, ContinueOptions, EffortOption, EngineModelCatalog,
   EngineModelDiscoveryOptions, EngineModelOption, OpenRuntimeSessionOptions, RuntimeContextUsage,
@@ -58,15 +59,14 @@ async function initializeAcp(rpc: JsonRpcProcess, timeoutMs?: number): Promise<R
   return result;
 }
 
-type AntigravityProbeOptions = EngineModelDiscoveryOptions & {
+export type AntigravityProbeOptions = EngineModelDiscoveryOptions & {
   bin?: string;
   environment?: NodeJS.ProcessEnv;
 };
 
-type AntigravityProbeResult = {
+type AntigravityWireStatus = {
   installed: boolean;
   wireAvailable: boolean;
-  authenticatedReadiness: "unknown";
   cliVersion?: string;
   capabilities?: {
     resume: boolean;
@@ -77,21 +77,67 @@ type AntigravityProbeResult = {
   };
 };
 
-/** Initialization is diagnostic only. Do not open a session or infer account state. */
-export async function probeAntigravityAvailability(options: AntigravityProbeOptions): Promise<AntigravityProbeResult> {
+type AntigravityAuthenticationStatus = "authenticated" | "authentication_required" | "unknown";
+
+export interface AntigravityAuthenticationProbeResult extends AntigravityWireStatus {
+  authenticatedReadiness: AntigravityAuthenticationStatus;
+  reason?: "profile_configuration" | "alternate_credentials" | "close_unavailable" | "session_unconfirmed";
+  models?: EngineModelOption[];
+}
+
+/** Resolve only from an absolute operator path, absolute host PATH entries, or the host user bin. */
+export function resolveAntigravityBinary(options: Pick<AntigravityProbeOptions, "bin" | "environment"> = {}): string | undefined {
+  const env = antigravityRuntimeEnvironment(options.environment);
+  const bin = (options.bin ?? env.PONDEROSA_ANTIGRAVITY_BIN)?.trim() || "agy";
+  if (!isAbsolute(bin) && /[/\\]/u.test(bin)) return undefined;
+  const path = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1];
+  const safePath = (path ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
+  // Empty PATH entries are relative to the cwd in the shared executable resolver.
+  const resolved = isAbsolute(bin) || safePath ? executablePath({
+    bin, cwd: homedir(), env: { PATH: safePath, PATHEXT: env.PATHEXT },
+  }) : undefined;
+  return resolved ?? (bin === "agy" && isAbsolute(homedir()) ? executablePath({
+    bin: join(homedir(), ".local", "bin", "agy"), cwd: homedir(), env,
+  }) : undefined);
+}
+
+/** Initialization is diagnostic only. It never opens a session or inspects auth state. */
+export async function probeAntigravityAvailability(options: AntigravityProbeOptions):
+Promise<AntigravityWireStatus & { authenticatedReadiness: "unknown" }> {
+  return { ...await probeAntigravity(options, false), authenticatedReadiness: "unknown" };
+}
+
+/** Explicit native-account diagnostic. This can create an empty provider-owned session. */
+export function probeAntigravityAuthentication(options: AntigravityProbeOptions): Promise<AntigravityAuthenticationProbeResult> {
+  return probeAntigravity(options, true);
+}
+
+async function probeAntigravity(options: AntigravityProbeOptions, verifyAuth: boolean): Promise<AntigravityAuthenticationProbeResult> {
   options.signal.throwIfAborted();
   const environment = antigravityRuntimeEnvironment(options.environment);
-  const bin = executablePath({ bin: options.bin ?? "agy", cwd: process.cwd(), env: environment });
-  const result: AntigravityProbeResult = { installed: bin !== undefined, wireAvailable: false, authenticatedReadiness: "unknown" };
+  const bin = resolveAntigravityBinary(options);
+  const result: AntigravityAuthenticationProbeResult = {
+    installed: bin !== undefined, wireAvailable: false, authenticatedReadiness: "unknown",
+  };
   if (!bin) return result;
+  if (verifyAuth) {
+    if (Object.entries(environment).some(([key, value]) => value?.trim() &&
+      /^(?:GEMINI_API_KEY|GOOGLE_API_KEY|AGY_ADC_AUTH|GOOGLE_APPLICATION_CREDENTIALS|GEMINI_CLI_HOME|AGY_HOME)$/iu.test(key))) {
+      return { ...result, reason: "alternate_credentials" };
+    }
+    if (!await hasPlainAcpProfile(environment)) return { ...result, reason: "profile_configuration" };
+  }
 
-  const cwd = await mkdtemp(join(tmpdir(), "ponderosa-agy-probe-"));
+  const scratch = verifyAuth && process.platform !== "win32" ? "/tmp" : tmpdir();
+  const cwd = await mkdtemp(join(scratch, "ponderosa-agy-probe-"));
   let rpc: JsonRpcProcess | undefined;
   try {
     options.signal.throwIfAborted();
+    if (verifyAuth && !await plainProbeWorkspace(cwd)) return { ...result, reason: "profile_configuration" };
+    options.signal.throwIfAborted();
     rpc = new JsonRpcProcess({
-      bin, args: ["acp"], protocolVersion: "2.0", cwd, environment, signal: options.signal,
-      maxOutputBytes: 512 * 1024,
+      bin, args: verifyAuth ? ["acp", "--log-file", join(cwd, "acp.log"), "--disable-telemetry"] : ["acp"],
+      protocolVersion: "2.0", cwd, environment, signal: options.signal, maxOutputBytes: 512 * 1024,
       onRuntimeSpawned: options.onRuntimeSpawned,
       onRuntimeRootExit() {},
       onNotification: () => false,
@@ -101,23 +147,109 @@ export async function probeAntigravityAvailability(options: AntigravityProbeOpti
     const session = object(agent?.sessionCapabilities);
     const vendor = object(object(agent?._meta)?.antigravity);
     const version = object(init.agentInfo)?.version;
-    return {
-      ...result, wireAvailable: true, ...(identity(version) ? { cliVersion: version } : {}),
-      capabilities: {
-        resume: !!object(session?.resume),
-        load: agent?.loadSession === true,
-        image: object(agent?.promptCapabilities)?.image === true,
-        standardSystemPrompt: !!object(session?.systemPrompt),
-        vendorSystemPromptAppendAdvertised: object(vendor?.systemPrompt)?.append === true,
-      },
+    result.wireAvailable = true;
+    if (identity(version) && (!verifyAuth || /^[0-9][0-9A-Za-z.+-]{0,63}$/u.test(version))) result.cliVersion = version;
+    result.capabilities = {
+      resume: !!object(session?.resume), load: agent?.loadSession === true,
+      image: object(agent?.promptCapabilities)?.image === true,
+      standardSystemPrompt: !!object(session?.systemPrompt),
+      vendorSystemPromptAppendAdvertised: object(vendor?.systemPrompt)?.append === true,
     };
+    if (!verifyAuth) return result;
+    if (!object(session?.close)) return { ...result, reason: "close_unavailable" };
+
+    options.signal.throwIfAborted();
+    let opened: RecordValue | undefined;
+    try {
+      opened = object(await rpc.request("session/new", { cwd, mcpServers: [] }, 8_000));
+    } catch (error) {
+      options.signal.throwIfAborted();
+      const rpcError = object(object(error)?.rpcError);
+      if (rpcError?.code === -32000 && rpcError.message === "Authentication required") {
+        return { ...result, authenticatedReadiness: "authentication_required" };
+      }
+      return { ...result, reason: "session_unconfirmed" };
+    }
+    const sessionId = opened?.sessionId;
+    if (!identity(sessionId) || /[\p{Cc}\p{Cf}]/u.test(sessionId)) {
+      return { ...result, reason: "session_unconfirmed" };
+    }
+    if (!object(await rpc.request("session/close", { sessionId }, 3_000))) {
+      return { ...result, reason: "session_unconfirmed" };
+    }
+    options.signal.throwIfAborted();
+    const models = diagnosticModels(opened?.configOptions);
+    return { ...result, authenticatedReadiness: "authenticated", ...(models.length ? { models } : {}) };
   } catch {
     options.signal.throwIfAborted();
-    return result;
+    return verifyAuth && result.wireAvailable ? { ...result, reason: "session_unconfirmed" } : result;
   } finally {
     await rpc?.close();
     await rm(cwd, { recursive: true });
   }
+}
+
+function diagnosticModels(value: unknown): EngineModelOption[] {
+  const setting = configOptions(value).find(option => option.id === "model");
+  const models = new Map<string, EngineModelOption>();
+  for (const { id } of setting?.options.slice(0, 128) ?? []) {
+    if (/^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,95}$/u.test(id) && id === id.trim()) {
+      models.set(id, { id, label: id, kind: "exact", source: "provider-probe", isDefault: id === setting?.currentValue });
+    }
+  }
+  return [...models.values()];
+}
+
+function missing(error: unknown): boolean { return object(error)?.code === "ENOENT"; }
+
+async function plainProbeWorkspace(cwd: string): Promise<boolean> {
+  let directory = await realpath(cwd);
+  while (true) {
+    for (const entry of [".git", ".agents", ".gemini"]) {
+      try { await lstat(join(directory, entry)); return false; }
+      catch (error) { if (!missing(error)) return false; }
+    }
+    const parent = dirname(directory);
+    if (directory === parent) return true;
+    directory = parent;
+  }
+}
+
+async function hasPlainAcpProfile(environment: NodeJS.ProcessEnv): Promise<boolean> {
+  // Session setup may activate native global hooks/connectors even with mcpServers: [].
+  // This is a diagnostic preflight for the host-owned profile, not a runtime sandbox.
+  const homes = new Set([environment.HOME, environment.USERPROFILE].filter((path): path is string => !!path));
+  if (!homes.size) homes.add(homedir());
+  try {
+    for (const home of homes) {
+      if (!isAbsolute(home)) return false;
+      const config = join(await realpath(home), ".gemini", "config");
+      for (const dir of [join(config, ".."), config]) {
+        const info = await lstat(dir).catch(error => { if (!missing(error)) throw error; });
+        if (info && !info.isDirectory()) return false;
+      }
+      for (const name of ["hooks.json", "plugins.json", "agents.json", "agents", "plugins"]) {
+        const path = join(config, name);
+        const info = await lstat(path).catch(error => { if (!missing(error)) throw error; });
+        if (info && (!(name === "agents" || name === "plugins") || !info.isDirectory() || (await readdir(path)).length)) return false;
+      }
+      const path = join(config, "mcp_config.json");
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        .catch(error => { if (!missing(error)) throw error; });
+      if (!handle) continue;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > 8192) return false;
+        const buffer = Buffer.alloc(8193);
+        const { bytesRead } = await handle.read(buffer);
+        const config = object(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
+        const servers = object(config?.mcpServers);
+        if (bytesRead > 8192 || !config || Object.keys(config).some(key => key !== "$schema" && key !== "mcpServers") ||
+          (Object.hasOwn(config, "mcpServers") && (!servers || Object.keys(servers).length))) return false;
+      } finally { await handle.close(); }
+    }
+    return true;
+  } catch { return false; }
 }
 
 export interface AntigravityAdapterOptions {
