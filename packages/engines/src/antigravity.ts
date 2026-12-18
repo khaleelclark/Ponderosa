@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   Adapter, AgentEvent, ContinueOptions, EffortOption, EngineModelCatalog,
   EngineModelDiscoveryOptions, EngineModelOption, OpenRuntimeSessionOptions, RuntimeContextUsage,
   RuntimeSession, RuntimeSteerResult, RuntimeTurnInput, SeedOptions,
 } from "@ponderosa/core";
 import { AsyncQueue, JsonRpcProcess, type JsonRpcNotification } from "./json-rpc-process.js";
-import { runtimeEnvironment } from "./runtime-environment.js";
+import { antigravityRuntimeEnvironment } from "./runtime-environment.js";
+import { executablePath } from "./contained-spawn.js";
 import { renderSeedPrompt } from "./seed-history.js";
 import { acpTurnContent } from "./typed-input.js";
 
@@ -44,6 +48,78 @@ function configOptions(value: unknown): AcpConfig[] {
   return result;
 }
 
+async function initializeAcp(rpc: JsonRpcProcess, timeoutMs?: number): Promise<RecordValue> {
+  const result = object(await rpc.request("initialize", {
+    protocolVersion: 1,
+    clientInfo: { name: "ponderosa", version: "1.0.0" },
+    clientCapabilities: {},
+  }, timeoutMs));
+  if (result?.protocolVersion !== 1) throw new Error("Antigravity did not negotiate ACP v1");
+  return result;
+}
+
+type AntigravityProbeOptions = EngineModelDiscoveryOptions & {
+  bin?: string;
+  environment?: NodeJS.ProcessEnv;
+};
+
+type AntigravityProbeResult = {
+  installed: boolean;
+  wireAvailable: boolean;
+  authenticatedReadiness: "unknown";
+  cliVersion?: string;
+  capabilities?: {
+    resume: boolean;
+    load: boolean;
+    image: boolean;
+    standardSystemPrompt: boolean;
+    vendorSystemPromptAppendAdvertised: boolean;
+  };
+};
+
+/** Initialization is diagnostic only. Do not open a session or infer account state. */
+export async function probeAntigravityAvailability(options: AntigravityProbeOptions): Promise<AntigravityProbeResult> {
+  options.signal.throwIfAborted();
+  const environment = antigravityRuntimeEnvironment(options.environment);
+  const bin = executablePath({ bin: options.bin ?? "agy", cwd: process.cwd(), env: environment });
+  const result: AntigravityProbeResult = { installed: bin !== undefined, wireAvailable: false, authenticatedReadiness: "unknown" };
+  if (!bin) return result;
+
+  const cwd = await mkdtemp(join(tmpdir(), "ponderosa-agy-probe-"));
+  let rpc: JsonRpcProcess | undefined;
+  try {
+    options.signal.throwIfAborted();
+    rpc = new JsonRpcProcess({
+      bin, args: ["acp"], protocolVersion: "2.0", cwd, environment, signal: options.signal,
+      maxOutputBytes: 512 * 1024,
+      onRuntimeSpawned: options.onRuntimeSpawned,
+      onRuntimeRootExit() {},
+      onNotification: () => false,
+    });
+    const init = await initializeAcp(rpc, 5_000);
+    const agent = object(init.agentCapabilities);
+    const session = object(agent?.sessionCapabilities);
+    const vendor = object(object(agent?._meta)?.antigravity);
+    const version = object(init.agentInfo)?.version;
+    return {
+      ...result, wireAvailable: true, ...(identity(version) ? { cliVersion: version } : {}),
+      capabilities: {
+        resume: !!object(session?.resume),
+        load: agent?.loadSession === true,
+        image: object(agent?.promptCapabilities)?.image === true,
+        standardSystemPrompt: !!object(session?.systemPrompt),
+        vendorSystemPromptAppendAdvertised: object(vendor?.systemPrompt)?.append === true,
+      },
+    };
+  } catch {
+    options.signal.throwIfAborted();
+    return result;
+  } finally {
+    await rpc?.close();
+    await rm(cwd, { recursive: true });
+  }
+}
+
 export interface AntigravityAdapterOptions {
   bin?: string;
 }
@@ -74,40 +150,8 @@ export class AntigravityAdapter implements Adapter {
     return this.open(options);
   }
 
-  private async open(options: OpenRuntimeSessionOptions): Promise<AntigravitySession> {
-    options.signal.throwIfAborted();
-    options.assertRuntimeCurrent?.();
-    if (options.transcriptFork || options.fileCheckpointTracking || (options.speed && options.speed !== "standard")) {
-      throw new Error("Antigravity does not support the requested native session controls");
-    }
-    if (options.capabilityRestrictions?.filesystemWriteRestricted || options.capabilityRestrictions?.restrictedConnectorNames.length ||
-        options.capabilityRestrictions?.restrictedCapabilityIds.length ||
-        options.connectedToolApprovals?.length || options.dynamicTools?.length) {
-      throw new Error("Antigravity cannot enforce the requested scoped tool contract");
-    }
-    const environment = runtimeEnvironment(options.environment);
-    // Stock agy can act on inherited native grants without issuing an ACP callback.
-    if (options.providerRun) {
-      throw new Error("Antigravity managed Runs require a verified native permission and MCP boundary");
-    }
-    if (options.expectedBillingMode) {
-      throw new Error("Antigravity ACP does not verify the selected billing mode");
-    }
-    // No Ponderosa Run bearer is usable through an unqualified native MCP transport.
-    for (const name of Object.keys(environment)) {
-      if (name.startsWith("PONDEROSA_AGENT_")) environment[name] = undefined;
-    }
-    for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"]) {
-      environment[name] = undefined;
-    }
-    const session = new AntigravitySession(this.options.bin ?? "agy", options, environment);
-    try {
-      await session.initialize();
-      return session;
-    } catch (error) {
-      await session.close();
-      throw error;
-    }
+  private open(options: OpenRuntimeSessionOptions): Promise<AntigravitySession> {
+    return AntigravitySession.open(this.options.bin ?? "agy", options);
   }
 
   seed(options: SeedOptions): AsyncIterable<AgentEvent> { return this.run(options, options.history); }
@@ -127,7 +171,7 @@ export class AntigravityAdapter implements Adapter {
   }
 }
 
-class AntigravitySession implements RuntimeSession {
+export class AntigravitySession implements RuntimeSession {
   readonly validatesResumeBeforeTurn = true;
   readonly events = new AsyncQueue<AgentEvent>();
   readonly rpc: JsonRpcProcess;
@@ -148,7 +192,36 @@ class AntigravitySession implements RuntimeSession {
     tools: Map<string, boolean>;
   };
 
-  constructor(bin: string, private readonly options: OpenRuntimeSessionOptions, environment: NodeJS.ProcessEnv) {
+  static async open(bin: string, options: OpenRuntimeSessionOptions): Promise<AntigravitySession> {
+    options.signal.throwIfAborted();
+    options.assertRuntimeCurrent?.();
+    if (options.transcriptFork || options.fileCheckpointTracking || (options.speed && options.speed !== "standard")) {
+      throw new Error("Antigravity does not support the requested native session controls");
+    }
+    if (options.capabilityRestrictions?.filesystemWriteRestricted || options.capabilityRestrictions?.restrictedConnectorNames.length ||
+        options.capabilityRestrictions?.restrictedCapabilityIds.length ||
+        options.connectedToolApprovals?.length || options.dynamicTools?.length) {
+      throw new Error("Antigravity cannot enforce the requested scoped tool contract");
+    }
+    // Stock agy can act on inherited native grants without issuing an ACP callback.
+    if (options.providerRun) {
+      throw new Error("Antigravity managed Runs require a verified native permission and MCP boundary");
+    }
+    if (options.expectedBillingMode) {
+      throw new Error("Antigravity ACP does not verify the selected billing mode");
+    }
+    const environment = antigravityRuntimeEnvironment(options.environment);
+    const session = new AntigravitySession(bin, options, environment);
+    try {
+      await session.initialize();
+      return session;
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
+  }
+
+  private constructor(bin: string, private readonly options: OpenRuntimeSessionOptions, environment: NodeJS.ProcessEnv) {
     this.history = options.resumeSessionId ? [] : options.history;
     this.rpc = new JsonRpcProcess({
       bin, args: ["acp"], protocolVersion: "2.0", cwd: options.cwd, environment, signal: options.signal,
@@ -177,12 +250,7 @@ class AntigravitySession implements RuntimeSession {
   }
 
   async initialize(): Promise<void> {
-    const result = object(await this.rpc.request("initialize", {
-      protocolVersion: 1,
-      clientInfo: { name: "ponderosa", version: "1.0.0" },
-      clientCapabilities: {},
-    }));
-    if (result?.protocolVersion !== 1) throw new Error("Antigravity did not negotiate ACP v1");
+    const result = await initializeAcp(this.rpc);
     const capabilities = object(result.agentCapabilities);
     const sessionCapabilities = object(capabilities?.sessionCapabilities);
     this.imageInput = object(capabilities?.promptCapabilities)?.image === true;

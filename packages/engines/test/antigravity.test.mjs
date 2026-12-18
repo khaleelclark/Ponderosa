@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { AntigravityAdapter } from "../dist/index.js";
+import { AntigravityAdapter, AntigravitySession, inheritedProviderCredentialValues, probeAntigravityAvailability } from "../dist/index.js";
 
 function fixture(t, mode = "") {
   const directory = mkdtempSync(join(tmpdir(), "ponderosa-acp-test-"));
@@ -26,7 +26,8 @@ function fixture(t, mode = "") {
       history: [],
       environment: {
         ACP_TEST_LOG: log, ACP_TEST_MODE: mode, PONDEROSA_AGENT_MESSAGE_TOKEN: "fixture-only-bearer",
-        OPENAI_API_KEY: "fixture-codex-key", ANTHROPIC_API_KEY: "fixture-claude-key", GEMINI_API_KEY: "fixture-gemini-key",
+        OPENAI_API_KEY: "fixture-codex-key", ANTHROPIC_API_KEY: "fixture-claude-key",
+        GEMINI_API_KEY: "fixture-gemini", GOOGLE_API_KEY: "fixture-google", ACP_EXPECT_GOOGLE_TEST_KEYS: "1",
       },
       onRuntimeSpawned(handle) { handles.push(handle); },
       onRuntimeRootExit(detail) { exits.push(detail); },
@@ -171,4 +172,29 @@ test("interruption during asynchronous setup prevents prompt submission", { time
   await session.interrupt();
   await assert.rejects(starting, /stopped before submission/);
   assert.deepEqual(trace().map(value => value.method), ["initialize", "session/new", "session/set_config_option"]);
+});
+
+test("bounded availability sends only initialize and distinguishes real booleans from metadata strings", { timeout: 8_000 }, async t => {
+  const bin = fileURLToPath(new URL("./inert-agy.mjs", import.meta.url));
+  for (const mode of ["vendor-true", "bad-wire", "non-boolean"]) {
+    const { options, trace, handles } = fixture(t, mode);
+    const { environment } = options;
+    const result = await probeAntigravityAvailability({ ...options, bin });
+    assert.equal(result.installed, true);
+    assert.equal(result.wireAvailable, mode !== "bad-wire");
+    assert.equal(result.authenticatedReadiness, "unknown");
+    assert.equal(result.capabilities?.vendorSystemPromptAppendAdvertised, mode === "bad-wire" ? undefined : mode === "vendor-true");
+    assert.deepEqual(trace().map(value => value.method), ["initialize"]);
+    assert.equal(handles[0].isAlive(), false);
+    assert(inheritedProviderCredentialValues(environment).includes(environment.GEMINI_API_KEY));
+    assert(inheritedProviderCredentialValues(environment).includes(environment.GOOGLE_API_KEY));
+  }
+});
+
+test("exported session factory preserves managed admission checks", async t => {
+  const { directory, options, handles } = fixture(t);
+  await assert.rejects(AntigravitySession.open(join(directory, "unavailable"), {
+    ...options, providerRun: { runId: "run", fence: 1 },
+  }), /managed Runs/);
+  assert.equal(handles.length, 0);
 });

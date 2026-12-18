@@ -3,9 +3,10 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 if (process.argv[2] !== "acp") process.exit(2);
-if (process.env.PONDEROSA_AGENT_MESSAGE_TOKEN !== undefined ||
-    process.env.OPENAI_API_KEY !== undefined || process.env.ANTHROPIC_API_KEY !== undefined ||
-    process.env.GEMINI_API_KEY !== "fixture-gemini-key") process.exit(3);
+if (["PONDEROSA_AGENT_MESSAGE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].some(key => process.env[key] !== undefined)) process.exit(3);
+if (process.env.ACP_EXPECT_GOOGLE_TEST_KEYS &&
+    (process.env.GEMINI_API_KEY !== "fixture-gemini" || process.env.GOOGLE_API_KEY !== "fixture-google")) process.exit(6);
 
 const mode = process.env.ACP_TEST_MODE;
 const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(value) + "\n");
@@ -34,10 +35,11 @@ for await (const line of rl) {
   switch (method) {
     case "initialize":
       reply({
-        protocolVersion: 1,
+        protocolVersion: mode === "bad-wire" ? 2 : 1,
         agentInfo: { version: "synthetic" },
         agentCapabilities: {
           loadSession: true,
+          _meta: { antigravity: { systemPrompt: { append: mode === "vendor-true" ? true : "true" } } },
           promptCapabilities: { image: mode !== "no-image" },
           sessionCapabilities: {
             ...(mode === "load" ? {} : { resume: {} }),
