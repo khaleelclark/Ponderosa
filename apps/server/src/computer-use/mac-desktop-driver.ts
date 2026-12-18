@@ -9,7 +9,7 @@ import { ComputerUseError, ComputerUseInputRefusal, type ComputerUseDesktop, typ
 
 type Child = ChildProcessByStdio<Writable, Readable, null>;
 type Packet = Record<string, unknown>;
-type Operation = "frame" | "preview" | "handoff" | "input" | "close";
+type Operation = "frame" | "preview" | "handoff" | "input" | "close" | "selectWindow" | "enterForeground";
 const maxDimension = 1920;
 const maxPixels = 950_000;
 const maxFrameBytes = 4 * 1024 * 1024;
@@ -73,8 +73,66 @@ function protocolError(): ComputerUseError {
   return new ComputerUseError(503, "mac_desktop_protocol", "The Mac Desktop helper returned an invalid response.");
 }
 
-function nativeError(code: unknown): ComputerUseError {
+function rasterSummary(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const { changed, inTargets, alphaOnly, tiles, peakDelta, changedWidth, changedHeight,
+    inWebContent, inFocusedEditable } = value as Record<string, unknown>;
+  const boundedInteger = (number: unknown, min: number, max: number): number is number =>
+    typeof number === "number" && Number.isInteger(number) && number >= min && number <= max;
+  if (!boundedInteger(changed, 1, maxPixels) || !boundedInteger(inTargets, 0, changed) ||
+      !boundedInteger(alphaOnly, 0, changed) || !boundedInteger(tiles, 1, Math.min(changed, 64)) ||
+      !boundedInteger(peakDelta, 1, 255)) return "";
+  let summary = ` Raster check found ${changed} changed pixels, ${inTargets} inside target bounds, ${alphaOnly} alpha-only, across ${tiles} of 64 tiles. Peak channel delta ${peakDelta}/255.`;
+  if (boundedInteger(changedWidth, 1, maxDimension) && boundedInteger(changedHeight, 1, maxDimension) &&
+      changedWidth * changedHeight >= changed && changedWidth * changedHeight <= maxPixels) {
+    summary += ` Changed pixels span ${changedWidth} × ${changedHeight} px.`;
+  }
+  if (boundedInteger(inWebContent, 0, changed)) {
+    summary += ` ${inWebContent} inside the observed web area, ${changed - inWebContent} outside.`;
+  }
+  if (boundedInteger(inFocusedEditable, 0, changed)) {
+    summary += ` ${inFocusedEditable} inside the observed focused editable control.`;
+  }
+  return summary;
+}
+
+const bindingStages = new Set([
+  "observedEditable", "observedWebArea", "areaMissing", "areaAmbiguous", "areaGeometry", "areaLineage",
+  "areaNotObserved", "expired", "windowGeometry", "localInput", "windowFocus", "secureInput", "focusMissing",
+  "focusOutsideSurface", "focusNotEditable", "focusOutsidePoint", "hitUnavailable", "hitProtected", "hitNotEditable",
+  "wrongEditable", "hitChanged", "priorFocusMissing", "focusUnchanged", "areaChanged", "verified",
+  "pointEditableObserved", "pointEditableUnobserved", "pointEditableAmbiguous",
+]);
+
+function bindingSummary(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const { origin, beforeCapture, afterCapture } = value as Record<string, unknown>;
+  const recognized = (stage: unknown): stage is string => typeof stage === "string" && bindingStages.has(stage);
+  if (!recognized(origin)) return "";
+  return ` Chrome binding checks (origin ${origin}` +
+    (recognized(beforeCapture) ? `, before capture ${beforeCapture}` : "") +
+    (recognized(afterCapture) ? `, after capture ${afterCapture}` : "") + ").";
+}
+
+const pointerProofReasons = new Map([
+  ["contextMissing", "the target was missing from the observed accessibility context"],
+  ["contextChanged", "the target accessibility context changed or became unreadable"],
+  ["selectionSnapshotUnavailable", "the observed selection snapshot was unavailable"],
+  ["selectionRecheckFailed", "the observed selection context could no longer be confirmed"],
+]);
+
+const textProgress = new Map([
+  ["textPairsInterrupted", "Text dispatch stopped after posting some key pairs."],
+  ["textReadbackUnchanged", "All text key pairs were posted. The bound field read back unchanged at expiry."],
+  ["textReadbackOther", "All text key pairs were posted. The bound field differed from both expected and initial state at expiry."],
+  ["textReadbackUnreadable", "All text key pairs were posted. The bound field was unreadable at expiry."],
+]);
+
+function nativeError(code: unknown, raster?: unknown, binding?: unknown,
+                     diagnostic?: unknown, pointerProof?: unknown): ComputerUseError {
   switch (code) {
+    case "desktopBusy":
+      return new ComputerUseInputRefusal(409, "desktop_busy", "Another Mac Desktop helper holds the window or foreground control.");
     case "screenRecording":
       return new ComputerUseError(403, "mac_desktop_screen_recording", "Grant Screen Recording in Computer Use settings.");
     case "accessibility":
@@ -85,8 +143,12 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(409, "mac_app_window_not_capturable", "Bring the target window into the current stage or Space, then inspect again.");
     case "targetUnavailable":
       return new ComputerUseError(409, "mac_app_unavailable", "The selected Mac app or window is unavailable.");
-    case "actionUncertain":
-      return new ComputerUseInputRefusal(409, "input_uncertain", "The action was attempted. Inspect the target to reconcile its effect before considering another input.");
+    case "actionUncertain": {
+      const detail = typeof diagnostic === "string" ? textProgress.get(diagnostic) : undefined;
+      return new ComputerUseInputRefusal(409, "input_uncertain",
+        "The action was attempted. Inspect the target to reconcile its effect before considering another input." +
+        (detail ? ` ${detail}` : ""));
+    }
     case "activationFailed":
       return new ComputerUseInputRefusal(409, "mac_app_activation_failed", "macOS could not bring the exact window forward. Select that window and wait for local window focus.");
     case "foregroundRequired":
@@ -103,8 +165,11 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseError(409, "mac_desktop_display_changed", "The Mac display layout changed. Close and reopen Computer Use.");
     case "humanActive":
       return new ComputerUseInputRefusal(409, "operator_active", "Recent local input takes priority. Wait briefly and inspect again. The target app can stay in front.");
+    case "editableStateUnavailable":
+      return new ComputerUseInputRefusal(409, "mac_editable_state_unavailable", "The bound Mac field did not expose a readable value and selection. No text was entered.");
     case "editableTargetRequired":
-      return new ComputerUseInputRefusal(409, "mac_editable_target_required", "Click the intended editable control and verify focus before typing or pressing Return.");
+      return new ComputerUseInputRefusal(409, "mac_editable_target_required",
+        "Click the intended editable control and verify focus before typing or pressing Return." + bindingSummary(binding));
     case "focusUnavailable":
       return new ComputerUseInputRefusal(409, "mac_app_focus_unavailable", "macOS could not identify the focused control. Focus the target control and inspect again.");
     case "focusChanged":
@@ -117,10 +182,43 @@ function nativeError(code: unknown): ComputerUseError {
       return new ComputerUseInputRefusal(409, "mac_click_hit_unavailable", "macOS could not resolve a control at this point. Inspect the window and choose another point.");
     case "clickTargetMismatch":
       return new ComputerUseInputRefusal(409, "mac_click_target_mismatch", "The point resolves outside the pinned app window. Inspect the same window or bring it forward.");
-    case "clickTargetChanged":
-      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The control at this point changed before dispatch. Inspect again.");
+    case "clickTargetChanged": {
+      const reason = typeof pointerProof === "string" ? pointerProofReasons.get(pointerProof) : undefined;
+      const phase = diagnostic === "afterCapture" ? "After recapture" :
+        diagnostic === "finalDispatch" ? "At the final dispatch check" : undefined;
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", phase && reason
+        ? `${phase}, ${reason}. Inspect again.`
+        : "The control at this point changed before dispatch. Inspect again.");
+    }
     case "geometryChanged":
       return new ComputerUseInputRefusal(409, "mac_app_geometry_changed", "The target window moved or resized. Inspect a fresh frame.");
+    case "observedHitBoundsChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The pointer target bounds differ from the observed accessibility inventory. Inspect again.");
+    case "recaptureHitChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The pointer resolved to a different or unavailable accessibility target after recapture. Inspect again.");
+    case "recaptureHitBoundsChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The pointer target bounds changed during recapture. Inspect again.");
+    case "dispatchHitChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The final pointer check resolved to a different or unavailable accessibility target. Inspect again.");
+    case "dispatchHitBoundsChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The pointer target bounds changed before dispatch. Inspect again.");
+    case "pressControlChanged":
+      return new ComputerUseInputRefusal(409, "mac_click_target_changed", "The pressable accessibility control changed before dispatch. Inspect again.");
+    case "pressControlNotObserved":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The pressable accessibility control was missing from the observed inventory. Inspect again.");
+    case "hitObservedWithoutBounds":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The observed accessibility target had no usable window bounds. Inspect a fresh frame before acting.");
+    case "hitInventoryIncomplete":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The pointer target was missing from the bounded accessibility scan. Inspect a fresh frame before acting.");
+    case "hitNotObserved":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The pointer target was missing from the observed accessibility inventory. Inspect a fresh frame before acting.");
+    case "sheetChanged":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The Mac window dialog changed. Inspect a fresh frame before acting.");
+    case "frontmostChanged":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required", "The foreground Mac app changed. Inspect a fresh frame before acting.");
+    case "contentChanged":
+      return new ComputerUseInputRefusal(409, "fresh_screen_required",
+        "The Mac window content changed. Inspect a fresh frame before acting." + rasterSummary(raster));
     case "staleFrame":
       return new ComputerUseInputRefusal(409, "fresh_screen_required", "Inspect a fresh Mac Desktop frame before acting.");
     case "unsupportedInput":
@@ -179,6 +277,9 @@ export function createMacDesktopLauncher(
     const lost = new AbortController();
     let didExit = false;
     let started = false;
+    let mode: "separate" | "background" | "foreground" = "separate";
+    let windowId: string | undefined;
+    let windowTitle: string | undefined;
     let width = 0;
     let height = 0;
     let healthy = true;
@@ -236,9 +337,12 @@ export function createMacDesktopLauncher(
       switch (packet.event) {
         case "ready": {
           const { width: w, height: h } = packet;
-          if (started || closedForCommands || packet.revision !== 0 || packet.mode !== "separate" ||
+          if (started || closedForCommands || packet.revision !== 0 ||
+              (packet.mode !== "separate" && packet.mode !== "background" && packet.mode !== "foreground") ||
               typeof w !== "number" || typeof h !== "number" || !Number.isInteger(w) || !Number.isInteger(h) ||
               w < 1 || h < 1 || w > maxDimension || h > maxDimension || w * h > maxPixels) throw protocolError();
+          if (packet.mode !== "separate") updateWindow(packet);
+          mode = packet.mode;
           width = w;
           height = h;
           started = true;
@@ -268,6 +372,13 @@ export function createMacDesktopLauncher(
       }
     }
 
+    function updateWindow(packet: Packet) {
+      if (typeof packet.windowId !== "string" || !windowIDPattern.test(packet.windowId) ||
+          typeof packet.windowTitle !== "string" || packet.windowTitle.length > 4096) throw protocolError();
+      windowId = packet.windowId;
+      windowTitle = packet.windowTitle;
+    }
+
     function accept(packet: Packet) {
       if (typeof packet.event === "string" && packet.id === undefined) { notify(packet); return; }
       if (!pending || packet.id !== pending.id || typeof packet.ok !== "boolean" ||
@@ -275,8 +386,13 @@ export function createMacDesktopLauncher(
       if ((pending.op === "frame" || pending.op === "preview") && packet.ok &&
           (typeof packet.revision !== "number" || !Number.isSafeInteger(packet.revision) ||
             packet.revision < pending.revision || packet.revision > revision)) throw protocolError();
-      if (pending.op === "input" && packet.ok) {
+      if ((pending.op === "input" || pending.op === "selectWindow" || pending.op === "enterForeground") && packet.ok) {
         if (packet.revision !== pending.revision + 1 || pending.revision !== revision) throw protocolError();
+        if (pending.op !== "input") {
+          if (packet.mode !== "background" && packet.mode !== "foreground") throw protocolError();
+          updateWindow(packet);
+          mode = packet.mode;
+        }
         revision++;
       }
       const request = pending;
@@ -364,8 +480,37 @@ export function createMacDesktopLauncher(
       if (closedForCommands || didExit || !healthy) throw nativeError("closed");
     }
 
+    async function reconfigure(op: "selectWindow" | "enterForeground", signal: AbortSignal, target?: string) {
+      assertOperation(signal);
+      observation = undefined;
+      let response: Packet;
+      try {
+        response = await bounded(send(op, { revision, target }), times.response, AbortSignal.any([options.signal, signal]));
+        assertOperation(signal);
+      } catch (error) {
+        fail(error);
+        terminate();
+        throw error;
+      }
+      if (!response.ok) throw nativeError(response.code);
+      if ((target !== undefined && windowId !== target) || (op === "enterForeground" && mode !== "foreground")) {
+        const error = protocolError();
+        fail(error);
+        terminate();
+        throw error;
+      }
+    }
+
     return {
-      width, height, mode: "separate", lost: lost.signal, close,
+      width, height, lost: lost.signal, close,
+      get mode() { return mode as ComputerUseDesktop["mode"]; },
+      get windowId() { return windowId; },
+      get windowTitle() { return windowTitle; },
+      selectWindow(target: string, signal: AbortSignal) {
+        if (!windowIDPattern.test(target)) return Promise.reject(nativeError("invalidInput"));
+        return reconfigure("selectWindow", signal, target);
+      },
+      enterForeground(signal: AbortSignal) { return reconfigure("enterForeground", signal); },
       async frame(signal, passive) {
         assertOperation(signal);
         if (!passive) observation = undefined;
@@ -393,23 +538,90 @@ export function createMacDesktopLauncher(
         if (observation !== revision) throw nativeError("staleFrame");
         const frame = observation;
         observation = undefined;
-        const response = await bounded(send("input", { revision: frame, input }), times.response,
-          AbortSignal.any([options.signal, signal]));
-        assertOperation(signal);
+        let response: Packet;
+        try {
+          response = await bounded(send("input", { revision: frame, input }), times.response,
+            AbortSignal.any([options.signal, signal]));
+          assertOperation(signal);
+        } catch (error) {
+          if (signal.aborted || options.signal.aborted) throw error;
+          throw nativeError("actionUncertain");
+        }
         if (!response.ok) {
           if (response.code === "humanActive" || response.code === "localInputSinceObservation") options.onOperatorInput();
-          throw nativeError(response.code);
+          throw nativeError(response.code, response.raster, response.binding, response.diagnostic, response.pointerProof);
+        }
+        const { textStatus } = response;
+        if (textStatus !== undefined && (
+            (textStatus !== "sent" && textStatus !== "verified") || input.kind !== "type" ||
+            (response.dispatch !== "foreground" && (textStatus !== "verified" || response.dispatch !== "accessibility")))) {
+          fail(protocolError());
+          throw nativeError("actionUncertain");
+        }
+        if (response.x !== undefined || response.y !== undefined) {
+          const { x, y } = response;
+          const pointer = input as { kind: string; x?: number; y?: number; toX?: number; toY?: number };
+          const expectedX = pointer.kind === "drag" ? pointer.toX : pointer.x;
+          const expectedY = pointer.kind === "drag" ? pointer.toY : pointer.y;
+          const validDispatch = response.dispatch === "foreground" ||
+            (response.dispatch === "accessibility" && pointer.kind === "click") ||
+            (response.dispatch === "virtual" && (pointer.kind === "move" || pointer.kind === "click"));
+          if (!validDispatch || typeof x !== "number" || typeof y !== "number" || x !== expectedX || y !== expectedY ||
+              !Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= width || y >= height) {
+            const error = protocolError();
+            fail(error);
+            throw nativeError("actionUncertain");
+          }
+          (options as DesktopLaunch & { onCursor?(x: number, y: number): void }).onCursor?.(x, y);
         }
         if (response.dispatch === "accessibility" || response.dispatch === "process_targeted" || response.dispatch === "foreground") {
-          return { method: response.dispatch };
+          return { method: response.dispatch, ...(textStatus !== undefined && { textStatus }) };
         }
       },
     };
   };
 }
 
-export function startMacDesktop(options: DesktopLaunch, bundleId: string, foreground = false, url?: string, waitForWindow = false): Promise<ComputerUseDesktop> {
+export interface MacDesktopWindow {
+  id: string;
+  title: string;
+  focused: boolean;
+}
+
+const windowIDPattern = /^[0-9a-f]{64}$/u;
+
+export function parseMacDesktopWindows(value: unknown): MacDesktopWindow[] {
+  if (value && typeof value === "object" && "code" in value) throw nativeError(value.code);
+  if (!Array.isArray(value) || value.length > 64) throw protocolError();
+  const seen = new Set<string>();
+  return value.map(window => {
+    if (!window || typeof window.id !== "string" || !windowIDPattern.test(window.id) || seen.has(window.id) ||
+        typeof window.title !== "string" || window.title.length > 4096 || typeof window.focused !== "boolean") throw protocolError();
+    seen.add(window.id);
+    return { id: window.id, title: window.title, focused: window.focused };
+  });
+}
+
+export async function discoverMacDesktopWindows(bundleId: string, signal?: AbortSignal): Promise<MacDesktopWindow[]> {
+  const helper = installedHelper();
+  if (!helper) throw nativeError("missingHelper");
+  const { stdout } = await run(helper, ["--discover", bundleId], { signal, timeout: 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 });
+  let value: unknown;
+  try { value = JSON.parse(stdout); }
+  catch { throw protocolError(); }
+  return parseMacDesktopWindows(value);
+}
+
+export function startMacDesktop(
+  options: DesktopLaunch, bundleId: string, foreground = false, url?: string, waitForWindow = false, windowId?: string,
+): Promise<ComputerUseDesktop> {
   const helper = installedHelper();
   if (!helper) return Promise.reject(nativeError("missingHelper"));
-  return createMacDesktopLauncher(() => spawn(helper, ["--serve", bundleId, foreground ? "foreground" : waitForWindow ? "wait" : "background", ...(url ? [url] : [])], { stdio: ["pipe", "pipe", "ignore"] }))(options);
+  if (windowId !== undefined && (!windowIDPattern.test(windowId) || url !== undefined)) {
+    return Promise.reject(nativeError("invalidInput"));
+  }
+  const args = ["--serve", bundleId, foreground ? "foreground" : waitForWindow ? "wait" : "background"];
+  if (url) args.push(url);
+  if (windowId) args.push("--window", windowId);
+  return createMacDesktopLauncher(() => spawn(helper, args, { stdio: ["pipe", "pipe", "ignore"] }))(options);
 }

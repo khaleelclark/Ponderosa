@@ -48,6 +48,29 @@ test("the real host desktop is opt-in and images reach only the admitted tool ro
     assert.match(continued.imageUrl, /^data:image\/png;base64,iVBORw0KGgo/u);
     assert.equal(JSON.parse(continued.text).revision, JSON.parse(fresh.text).revision + 1);
 
+    const address = await f.listen();
+    const stream = await fetch(`${address}${endpoint}/cursor?stream=1&sessionId=${lease.id}`, { signal: AbortSignal.timeout(10_000) });
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers.get("content-type"), /^text\/event-stream/u);
+    const events = stream.body.getReader();
+    const decoder = new TextDecoder();
+    const nextCursor = async () => {
+      let data = "";
+      while (!data.endsWith("\n\n")) {
+        const item = await events.read();
+        assert.equal(item.done, false);
+        data += decoder.decode(item.value, { stream: true });
+      }
+      return data;
+    };
+    assert.match(await nextCursor(), /event: cursor\ndata: \{"epoch":1\}/u);
+    const moved = await first.tool(tool, {
+      operation: "input", revision: JSON.parse(continued.text).revision, input: { kind: "move", x: 10, y: 20 },
+    });
+    assert.equal(moved.success, true, moved.text);
+    assert.match(await nextCursor(), /"cursor":\{"x":10,"y":20,/u);
+    await events.cancel();
+
     f.ok(await f.api("POST", endpoint + "/stop", {sessionId:lease.id}));
     assert.equal((await f.tool(first, tool, { operation:"open",app:"editor" })).status, 409);
     const next = f.ok(await f.tool(second, tool, { operation:"open",app:"editor" }));

@@ -1,4 +1,4 @@
-import { PONDEROSA_COMPUTER_USE_TOOL, validConnectedToolApproval } from "@ponderosa/core";
+import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, validConnectedToolApproval } from "@ponderosa/core";
 import { steeringPreflight } from "./steering-preflight.js";
 import { answerCodexNativeQuestions } from "./native-questions.js";
 import { codexTurnContent } from "./typed-input.js";
@@ -130,15 +130,18 @@ interface AppServerSessionOptions extends OpenRuntimeSessionOptions {
 export function codexCapabilityRuntimeOptions(
   sandboxMode: string,
   restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"],
-  managedMacDesktop = false,
+  macHost = process.platform === "darwin",
 ): { sandboxMode: string; config?: {
   features?: { apps?: false; computer_use?: false };
   apps?: Record<string, { enabled: false }>;
   mcp_servers?: Record<string, { enabled: false }>;
 } } {
+  // A missing or filtered Ponderosa tool must never restore unmanaged Mac input.
+  const denyNativeDesktop = macHost || restrictions?.filesystemWriteRestricted ||
+    restrictions?.restrictedCapabilityIds.includes(CAPABILITY_IDS.computerUse);
   const restrictedConnectors = [...new Set([
     ...(restrictions?.restrictedConnectorNames ?? []),
-    ...(managedMacDesktop ? ["cua_repl"] : []),
+    ...(denyNativeDesktop ? ["cua_repl"] : []),
   ])].sort();
   const disableApps = restrictedConnectors.includes("codex_app");
   const disableComputerUse = restrictedConnectors.includes("cua_repl");
@@ -600,11 +603,9 @@ export class CodexAppServerSession implements RuntimeSession {
       throw new Error("persistent runtime opening requires a spawn-time termination registrar");
     }
     let session: CodexAppServerSession | undefined;
-    const managedMacDesktop = process.platform === "darwin" &&
-      opts.dynamicTools?.some(tool => tool.name === PONDEROSA_COMPUTER_USE_TOOL.name);
-    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions,managedMacDesktop);
+    const {sandboxMode:effectiveSandboxMode,config:restrictedConfig}=codexCapabilityRuntimeOptions(opts.sandboxMode,opts.capabilityRestrictions);
     const restrictedConnectors=new Set(opts.capabilityRestrictions?.restrictedConnectorNames??[]);
-    if (managedMacDesktop) restrictedConnectors.add("cua_repl");
+    if (restrictedConfig?.features?.computer_use === false) restrictedConnectors.add("cua_repl");
     const nativeApprovalRequests = new Set<string>();
     const pendingNativeApprovals = new Map<string, { turnId: string; controller: AbortController }>();
     const approvalPolicy = opts.handleElicitation ? "on-request" : "never";
@@ -675,7 +676,7 @@ export class CodexAppServerSession implements RuntimeSession {
         }
         if (session) await session.validateBillingMode();
         const call = params as DynamicToolCallParams;
-        if (call.tool === "ponderosa_computer_use" && (!session || !session.activeTurnId ||
+        if (call.tool === PONDEROSA_COMPUTER_USE_TOOL.name && (!session || !session.activeTurnId ||
             call.threadId !== session.engineAgentId || call.turnId !== session.activeTurnId)) {
           return { success: false, contentItems: [{ type: "inputText", text: "Computer Use requires the current Codex turn." }] };
         }
@@ -1804,7 +1805,7 @@ export function mapCodexAppServerNotification(
       ...scope,
       id: typeof item.id === "string" ? item.id : "dynamic-tool",
       name: `${namespace}${String(item.tool ?? "tool")}`,
-      input: item.tool === "ponderosa_computer_use" ? {} : item.arguments,
+      input: item.tool === PONDEROSA_COMPUTER_USE_TOOL.name ? {} : item.arguments,
     }];
   }
   if (notification.method === "item/completed" && item.type === "dynamicToolCall") {

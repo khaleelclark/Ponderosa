@@ -844,7 +844,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     pluginTimeout: 10 * 60_000,
     logger: opts.logger === false ? false : {
       redact: {
-        paths: ["req.headers.authorization", "req.headers.x-ponderosa-prompt-access"],
+        paths: ["req.headers.authorization", "req.headers.x-ponderosa-prompt-access", "req.headers.x-ponderosa-computer-use-dispatch"],
         censor: "[REDACTED]",
       },
     },

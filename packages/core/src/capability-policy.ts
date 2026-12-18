@@ -1,4 +1,5 @@
 import type { RuntimeDynamicToolSpec } from "./adapter.js";
+import { PONDEROSA_COMPUTER_USE_TOOL } from "./managed-tools.js";
 
 export type CapabilityScopeKind = "global" | "product" | "branch" | "chat" | "agent" | "run";
 
@@ -119,7 +120,7 @@ export const BUILT_IN_CAPABILITIES: CapabilityDescriptor[] = [
     categoryLabel: "Browser",
     label: "Use the host desktop",
     description: "View and control permitted apps while Computer Use is enabled. On Mac, the operator can enable control of the signed-in desktop.",
-    runtimeToolNames: ["ponderosa_computer_use"],
+    runtimeToolNames: [PONDEROSA_COMPUTER_USE_TOOL.name],
   },
   {
     id: CAPABILITY_IDS.browserRead,
@@ -265,6 +266,9 @@ export function filterRuntimeToolsForCapabilities(
   policy: EffectiveCapabilityPolicy,
 ): RuntimeDynamicToolSpec[] {
   const blockedTools = new Set<string>();
+  if (policy.restrictedCapabilityIds.includes(CAPABILITY_IDS.filesystemWrite)) {
+    blockedTools.add(PONDEROSA_COMPUTER_USE_TOOL.name);
+  }
   for (const descriptor of BUILT_IN_CAPABILITIES) {
     if (!policy.restrictedCapabilityIds.includes(descriptor.id)) continue;
     for (const toolName of descriptor.runtimeToolNames ?? []) blockedTools.add(toolName);

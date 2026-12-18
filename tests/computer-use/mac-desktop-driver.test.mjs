@@ -5,7 +5,7 @@ import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
   createMacDesktopLauncher, macDesktopAvailable, macDesktopDiagnostics,
-  MacDesktopStartupCleanupError, startMacDesktop,
+  MacDesktopStartupCleanupError, parseMacDesktopWindows, startMacDesktop,
 } from "../../apps/server/dist/computer-use/mac-desktop-driver.js";
 
 const ready = { event: "ready", revision: 0, mode: "separate", width: 640, height: 360 };
@@ -294,18 +294,28 @@ test("click refusals identify the native guard and a dispatch returns only its m
   const options = desktopOptions();
   const desktop = await f.launch(options);
   const click = { kind: "click", x: 50, y: 50 };
-  for (const [native, code] of [
+  for (const [native, code, message] of [
     ["observationMismatch", "mac_observation_mismatch"],
     ["localInputSinceObservation", "mac_local_input_since_observation"],
     ["geometryChanged", "mac_app_geometry_changed"],
     ["clickHitUnavailable", "mac_click_hit_unavailable"],
     ["clickTargetMismatch", "mac_click_target_mismatch"],
     ["clickTargetChanged", "mac_click_target_changed"],
+    ["hitNotObserved", "fresh_screen_required", /missing from the observed accessibility inventory/],
+    ["hitObservedWithoutBounds", "fresh_screen_required", /no usable window bounds/],
+    ["hitInventoryIncomplete", "fresh_screen_required", /missing from the bounded accessibility scan/],
+    ["observedHitBoundsChanged", "mac_click_target_changed", /bounds differ from the observed/],
+    ["recaptureHitChanged", "mac_click_target_changed", /target after recapture/],
+    ["recaptureHitBoundsChanged", "mac_click_target_changed", /bounds changed during recapture/],
+    ["dispatchHitChanged", "mac_click_target_changed", /final pointer check/],
+    ["dispatchHitBoundsChanged", "mac_click_target_changed", /bounds changed before dispatch/],
+    ["pressControlChanged", "mac_click_target_changed", /pressable accessibility control changed/],
+    ["pressControlNotObserved", "fresh_screen_required", /pressable accessibility control was missing/],
   ]) {
     await takeFrame(f, desktop);
     const input = desktop.input(click, options.signal);
     f.reply({ id: f.requests.at(-1).id, ok: false, code: native });
-    await assert.rejects(input, { code });
+    await assert.rejects(input, message ? { code, message } : { code });
   }
   for (const [index, method] of ["accessibility", "foreground"].entries()) {
     await takeFrame(f, desktop, index);
@@ -325,6 +335,8 @@ test("typing refusals distinguish an unbound field from uncertain delivery", asy
   const desktop = await f.launch(options);
   for (const [native, code] of [
     ["editableTargetRequired", "mac_editable_target_required"],
+    ["editableStateUnavailable", "mac_editable_state_unavailable"],
+    ["secureInput", "mac_desktop_secure_input"],
     ["focusChanged", "mac_app_focus_changed"],
     ["actionUncertain", "input_uncertain"],
   ]) {
@@ -333,6 +345,24 @@ test("typing refusals distinguish an unbound field from uncertain delivery", asy
     f.reply({ id: f.requests.at(-1).id, ok: false, code: native });
     await assert.rejects(input, { code });
     await assert.rejects(desktop.input({kind: "type", text: "marker"}, options.signal), { code: "fresh_screen_required" });
+  }
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("foreground typing distinguishes dispatch from verified readback", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  const action = { kind: "type", text: "marker" };
+  for (const [index, textStatus] of ["sent", "verified"].entries()) {
+    await takeFrame(f, desktop, index);
+    const typing = desktop.input(action, options.signal);
+    responds(f, "input", { revision: index + 1, dispatch: "foreground", textStatus });
+    assert.deepEqual(await typing, { method: "foreground", textStatus });
+    await assert.rejects(desktop.input(action, options.signal), { code: "fresh_screen_required" });
   }
   const closing = desktop.close();
   responds(f, "close", {});
@@ -367,6 +397,199 @@ test("a successor invalidates the transitioning preview and still requires an ac
   assert.equal(changes, 1);
   assert.deepEqual(f.requests.filter(r => r.op === "input").map(r => r.input.kind), ["menu", "click"]);
 
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("discovery normalizes window identities and rejects ambiguous helper payloads", () => {
+  const row = { id: "ab".repeat(32), title: "Document", focused: true };
+  assert.deepEqual(parseMacDesktopWindows([{ ...row, pid: 123 }]), [row]);
+  assert.deepEqual(parseMacDesktopWindows([]), []);
+  assert.throws(() => parseMacDesktopWindows([row, row]), { code: "mac_desktop_protocol" });
+  assert.throws(() => parseMacDesktopWindows([{ ...row, id: "123" }]), { code: "mac_desktop_protocol" });
+  assert.throws(() => parseMacDesktopWindows({ code: "targetAmbiguous" }), { code: "mac_app_window_ambiguous" });
+});
+
+test("a drag round trip binds both endpoints and never replays after a lost acknowledgement", async () => {
+  const f = fixture();
+  const { signal } = desktopOptions();
+  const desktop = await f.launch(desktopOptions());
+  await takeFrame(f, desktop);
+  const drag = { kind: "drag", x: 5, y: 6, toX: 45, toY: 70 };
+  const input = desktop.input(drag, signal);
+  assert.deepEqual(f.requests.at(-1).input, drag);
+  assert.equal(f.requests.at(-1).revision, 0);
+  f.finish();
+  await assert.rejects(input, { code: "input_uncertain" });
+  await assert.rejects(desktop.input(drag, signal), { code: "mac_desktop_unavailable" });
+  assert.equal(f.requests.filter(request => request.op === "input").length, 1);
+  await desktop.close();
+});
+
+test("native selection and foreground upgrade retain the same helper and fence the prior frame", async () => {
+  const first = "a".repeat(64);
+  const second = "b".repeat(64);
+  const f = fixture({ startup: { ...ready, mode: "background", windowId: first, windowTitle: "First" } });
+  const positions = [];
+  const options = { ...desktopOptions(), onCursor: (x, y) => positions.push([x, y]) };
+  const desktop = await f.launch(options);
+  assert.equal(desktop.windowId, first);
+  await takeFrame(f, desktop);
+  const select = desktop.selectWindow(second, options.signal);
+  assert.equal(responds(f, "selectWindow", {
+    revision: 1, mode: "background", windowId: second, windowTitle: "Second",
+  }).target, second);
+  await select;
+  assert.equal(desktop.windowId, second);
+  assert.equal(desktop.windowTitle, "Second");
+  await assert.rejects(desktop.input({ kind: "click", x: 8, y: 9 }, options.signal), { code: "fresh_screen_required" });
+
+  const denied = desktop.enterForeground(options.signal);
+  f.reply({ id: f.requests.at(-1).id, ok: false, code: "desktopBusy" });
+  await assert.rejects(denied, { code: "desktop_busy" });
+  assert.equal(desktop.mode, "background");
+
+  const upgrade = desktop.enterForeground(options.signal);
+  responds(f, "enterForeground", { revision: 2, mode: "foreground", windowId: second, windowTitle: "Second" });
+  await upgrade;
+  assert.equal(desktop.mode, "foreground");
+  await takeFrame(f, desktop, 2);
+  const drag = desktop.input({ kind: "drag", x: 5, y: 6, toX: 45, toY: 70 }, options.signal);
+  responds(f, "input", { revision: 3, dispatch: "foreground", x: 45, y: 70 });
+  await drag;
+  assert.deepEqual(positions, [[45, 70]]);
+
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("background clicks and virtual motion report cursor coordinates on successful native replies", async () => {
+  const f = fixture({
+    startup: { ...ready, mode: "background", windowId: "a".repeat(64), windowTitle: "Background" },
+  });
+  const positions = [];
+  const options = { ...desktopOptions(), onCursor: (x, y) => positions.push([x, y]) };
+  const desktop = await f.launch(options);
+  await takeFrame(f, desktop);
+  const click = desktop.input({ kind: "click", x: 14, y: 15 }, options.signal);
+  responds(f, "input", { revision: 1, dispatch: "accessibility", x: 14, y: 15 });
+  assert.deepEqual(await click, { method: "accessibility" });
+
+  await takeFrame(f, desktop, 1);
+  const move = desktop.input({ kind: "move", x: 36, y: 37 }, options.signal);
+  responds(f, "input", { revision: 2, dispatch: "virtual", x: 36, y: 37 });
+  assert.equal(await move, undefined);
+  assert.deepEqual(positions, [[14, 15], [36, 37]]);
+
+  await takeFrame(f, desktop, 2);
+  const invalid = desktop.input({ kind: "move", x: 36, y: 37 }, options.signal);
+  responds(f, "input", { revision: 3, dispatch: "virtual", x: 640, y: 37 });
+  await assert.rejects(invalid, { code: "input_uncertain" });
+  assert.deepEqual(positions, [[14, 15], [36, 37]]);
+  await desktop.close();
+});
+
+test("a changed native frame refuses a click and requires another active observation", async () => {
+  const f = fixture();
+  const cursor = [];
+  const options = { ...desktopOptions(), onCursor: (x, y) => cursor.push([x, y]) };
+  const desktop = await f.launch(options);
+  const click = { kind: "click", x: 50, y: 60 };
+  await takeFrame(f, desktop);
+  const refused = desktop.input(click, options.signal);
+  f.reply({ id: f.requests.at(-1).id, ok: false, code: "contentChanged",
+    raster: { changed: 20, inTargets: 0, alphaOnly: 3, tiles: 2, peakDelta: 9, changedWidth: 4,
+      changedHeight: 10, inWebContent: 15, inFocusedEditable: 0, label: "private fixture label" },
+  });
+  await assert.rejects(refused, error => error.code === "fresh_screen_required" &&
+    /20 changed pixels, 0 inside target bounds, 3 alpha-only, across 2 of 64 tiles/.test(error.message) &&
+    error.message.includes("Changed pixels span 4 × 10 px.") &&
+    error.message.includes("15 inside the observed web area, 5 outside.") &&
+    error.message.includes("0 inside the observed focused editable control.") &&
+    !error.message.includes("private fixture label"));
+  assert.deepEqual(cursor, []);
+  await assert.rejects(desktop.input(click, options.signal), { code: "fresh_screen_required" });
+  assert.equal(f.requests.filter(request => request.op === "input").length, 1);
+
+  await takeFrame(f, desktop);
+  const malformed = desktop.input(click, options.signal);
+  f.reply({ id: f.requests.at(-1).id, ok: false, code: "contentChanged",
+    raster: { changed: 20, inTargets: 21, alphaOnly: 0, tiles: 2, peakDelta: 9 },
+  });
+  await assert.rejects(malformed, { code: "fresh_screen_required",
+    message: "The Mac window content changed. Inspect a fresh frame before acting.",
+  });
+
+  await takeFrame(f, desktop);
+  const dispatched = desktop.input(click, options.signal);
+  responds(f, "input", { revision: 1, dispatch: "foreground", x: 50, y: 60 });
+  assert.deepEqual(await dispatched, { method: "foreground" });
+  assert.deepEqual(cursor, [[50, 60]]);
+
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("binding refusal exposes only the bounded Chrome decision categories", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  await takeFrame(f, desktop);
+  const input = desktop.input({ kind: "type", text: "synthetic fixture" }, options.signal);
+  f.reply({ id: f.requests.at(-1).id, ok: false, code: "editableTargetRequired",
+    binding: { origin: "observedWebArea", beforeCapture: "hitNotEditable", afterCapture: "private value" },
+  });
+  await assert.rejects(input, error => error.code === "mac_editable_target_required" &&
+    error.message.includes("Chrome binding checks (origin observedWebArea, before capture hitNotEditable).") &&
+    !error.message.includes("private value"));
+  await assert.rejects(desktop.input({ kind: "type", text: "synthetic fixture" }, options.signal),
+    { code: "fresh_screen_required" });
+  await takeFrame(f, desktop);
+  const diagnosed = desktop.input({ kind: "type", text: "synthetic fixture" }, options.signal);
+  f.reply({ id: f.requests.at(-1).id, ok: false, code: "editableTargetRequired",
+    binding: { origin: "areaMissing", beforeCapture: "pointEditableObserved", afterCapture: "hitChanged" },
+  });
+  await assert.rejects(diagnosed, error => error.code === "mac_editable_target_required" &&
+    error.message.includes("origin areaMissing, before capture pointEditableObserved, after capture hitChanged"));
+
+  const closing = desktop.close();
+  responds(f, "close", {});
+  f.finish();
+  await closing;
+});
+
+test("native refusal diagnostics preserve the action outcome and expose only allowlisted stages", async () => {
+  const f = fixture();
+  const options = desktopOptions();
+  const desktop = await f.launch(options);
+  const cases = [
+    ["clickTargetChanged", "afterCapture", "contextMissing", "mac_click_target_changed",
+      /After recapture, the target was missing/],
+    ["clickTargetChanged", "finalDispatch", "selectionRecheckFailed", "mac_click_target_changed",
+      /At the final dispatch check, the observed selection context/],
+    ["clickTargetChanged", "finalDispatch", "private field name", "mac_click_target_changed",
+      /^The control at this point changed before dispatch/],
+    ["actionUncertain", "textPairsInterrupted", undefined, "input_uncertain", /some key pairs/],
+    ["actionUncertain", "textReadbackUnchanged", undefined, "input_uncertain", /read back unchanged at expiry/],
+    ["actionUncertain", "textReadbackOther", undefined, "input_uncertain", /differed from both expected and initial state/],
+    ["actionUncertain", "textReadbackUnreadable", undefined, "input_uncertain", /was unreadable at expiry/],
+  ];
+  for (const [nativeCode, diagnostic, pointerProof, code, message] of cases) {
+    await takeFrame(f, desktop);
+    const action = nativeCode === "actionUncertain" ? { kind: "type", text: "synthetic marker" }
+      : { kind: "scroll", x: 50, y: 60, deltaX: 0, deltaY: 100 };
+    const attempted = desktop.input(action, options.signal);
+    f.reply({ id: f.requests.at(-1).id, ok: false, code: nativeCode, diagnostic, pointerProof });
+    await assert.rejects(attempted, { code, message });
+    await assert.rejects(desktop.input(action, options.signal), { code: "fresh_screen_required" });
+  }
+  assert.equal(f.requests.filter(request => request.op === "input").length, cases.length);
   const closing = desktop.close();
   responds(f, "close", {});
   f.finish();

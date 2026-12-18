@@ -13,6 +13,7 @@ import {
   OPERATOR_AVATAR_MEDIA_TYPES,
 } from "./operator-profile-images.js";
 import { isAgentToolRoute } from "./agent-tool-route-classification.js";
+import { COMPUTER_USE_DISPATCH_HEADER, consumeComputerUseDispatch } from "./routes/provider-dynamic-tool-handler.js";
 import { localBrowserTransportPath } from "./routes/local-browsers.js";
 
 /** Purpose, not method, determines whether a user-authored action gets its
@@ -23,6 +24,7 @@ export function classifyOperatorRequest(method: string, url: string): "stop" | "
   if (method === "GET" && (path === "/api/health" || path === "/api/ready")) return "monitor";
   if (method === "GET" && (
     path === "/api/workspace/stream"
+    || path === "/api/computer-use/cursor"
     || /^\/api\/agents\/[^/]+\/stream$/u.test(path)
     || path === "/api/streams/probe"
   )) return "stream";
@@ -170,6 +172,15 @@ export function registerRequestSecurityHooks(
     }
     if (capability && deletingAgentIds.has(capability.agentId)) {
       return reply.code(409).send({ error: "Agent deletion is already in progress" });
+    }
+  });
+
+  app.addHook("preHandler", async (request, reply) => {
+    if (request.routeOptions.url !== "/api/agent-computer-use") return;
+    const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
+    if (!consumeComputerUseDispatch(request.headers[COMPUTER_USE_DISPATCH_HEADER],
+      token ? agentMessageCapabilities.get(token) : undefined)) {
+      return reply.code(401).send({ error: "Computer Use requires the current Run's provider tool." });
     }
   });
 

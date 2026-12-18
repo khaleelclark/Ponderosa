@@ -70,3 +70,6 @@ app after an action, with capture identity and local-input checks. A fresh frame
 is required before acting in it. An editable control must expose the value and
 selection needed for exact readback. If the effect cannot be read back, inspect
 and reconcile it before considering another input.
+
+The [shared Mac acceptance runbook](shared-acceptance.md) covers the installed
+Chrome and Safari matrix, persona isolation, foreground ownership and takeover.

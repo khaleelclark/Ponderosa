@@ -1,4 +1,5 @@
-import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, SAVED_BROWSER_SCOPE_ID, type AgentEvent, type ComputerUseApp, type ComputerUseStatus } from "@ponderosa/core";
+import { Readable } from "node:stream";
+import { CAPABILITY_IDS, PONDEROSA_COMPUTER_USE_TOOL, SAVED_BROWSER_SCOPE_ID, type AgentEvent, type ComputerUseApp, type ComputerUseCursorState, type ComputerUseStatus } from "@ponderosa/core";
 import { CapabilityPolicyStore, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
@@ -6,7 +7,7 @@ import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { linuxBrowserBrokerAvailable, startLinuxBrokeredBrowser } from "../computer-use/linux-browser-client.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
-import { macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission, startMacDesktop } from "../computer-use/mac-desktop-driver.js";
+import { discoverMacDesktopWindows, macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission, startMacDesktop } from "../computer-use/mac-desktop-driver.js";
 import { ComputerUseError, type ComputerUseSessions, type DesktopLaunch } from "../computer-use/session.js";
 import { findBrowserExecutable } from "../chrome-cdp-driver.js";
 
@@ -77,6 +78,14 @@ function handleError(error: unknown, reply: FastifyReply) {
   return reply.code(503).send({ code: "desktop_unavailable", error: "The Engine desktop is unavailable." });
 }
 
+function isMacBundleId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 160 && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu.test(value);
+}
+
+function isMacWindowId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
+}
+
 async function measure<T>(
   request: FastifyRequest, fields: { stage: string; runId?: string; sessionId?: string; revision?: number },
   action: () => Promise<T>,
@@ -99,10 +108,13 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   const policies = new CapabilityPolicyStore(store.sqlite);
   const enabled = () => workspace.getPreferences().computerUseEnabled === true;
   const macDesktopAllowed = () => workspace.getPreferences().computerUseMacDesktopAllowed === true;
-  const status = (): ComputerUseStatus => ({
-    enabled: enabled(), available: context.available(), session: sessions.status(),
-    ...(macDesktopAvailable() ? { macDesktop: { allowed: macDesktopAllowed() } } : {}),
-  });
+  const status = (): ComputerUseStatus => {
+    const active = sessions.statuses();
+    return {
+      enabled: enabled(), available: context.available(), session: active[0],
+      ...(macDesktopAvailable() ? { macDesktop: { allowed: macDesktopAllowed() }, sessions: active } : {}),
+    };
+  };
 
   app.get("/api/computer-use", async () => status());
   app.get("/api/computer-use/mac-desktop/permission", async () => macDesktopDiagnostics());
@@ -144,17 +156,70 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   app.get<{ Querystring: { sessionId?: string } }>("/api/computer-use/frame", async (request, reply) => {
     try {
       const session = sessions.byOperator(request.query.sessionId);
-      const { png, view } = await measure(request, { stage: "viewer_preview", sessionId: session.id, revision: session.revision },
+      const { png, view, epoch, viewerProof } = await measure(request, { stage: "viewer_preview", sessionId: session.id, revision: session.revision },
         () => sessions.frame(session, true));
-      return reply.type("image/png").header("x-ponderosa-frame-revision", String(view.revision)).send(png);
+      if (viewerProof) reply.header("x-ponderosa-frame-proof", viewerProof);
+      return reply.type("image/png").header("cache-control", "private, no-store")
+        .header("x-ponderosa-frame-revision", String(view.revision))
+        .header("x-ponderosa-frame-epoch", String(epoch)).send(png);
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown } }>("/api/computer-use/input", { bodyLimit: 8 * 1024 }, async (request, reply) => {
+  app.get<{ Querystring: { sessionId?: string; stream?: string } }>("/api/computer-use/cursor", async (request, reply) => {
+    try {
+      const session = sessions.byOperator(request.query.sessionId);
+      reply.header("cache-control", "private, no-store");
+      if (request.query.stream !== "1") return reply.send(sessions.cursor(session));
+      let pending: ComputerUseCursorState | undefined;
+      let canWrite = false;
+      const writePending = () => {
+        if (!canWrite || !pending || cursorEvents.destroyed) return;
+        const view = pending;
+        pending = undefined;
+        canWrite = cursorEvents.push(`event: cursor\ndata: ${JSON.stringify(view)}\n\n`);
+      };
+      const cursorEvents = new Readable({
+        highWaterMark: 1,
+        read() {
+          canWrite = true;
+          writePending();
+        },
+      });
+      const unsubscribe = sessions.watchCursor(session, view => {
+        // A slow viewer needs the current position, not a backlog of mouse moves.
+        pending = view;
+        writePending();
+      });
+      const finish = () => {
+        clearTimeout(timeout);
+        session.controller.signal.removeEventListener("abort", finish);
+        unsubscribe();
+        cursorEvents.push(null);
+      };
+      const timeout = setTimeout(finish, 30_000).unref();
+      session.controller.signal.addEventListener("abort", finish, { once: true });
+      cursorEvents.once("close", () => {
+        clearTimeout(timeout);
+        unsubscribe();
+        session.controller.signal.removeEventListener("abort", finish);
+      });
+      reply.raw.once("close", () => cursorEvents.destroy());
+      return reply.type("text/event-stream; charset=utf-8").header("x-accel-buffering", "no").send(cursorEvents);
+    } catch (error) { return handleError(error, reply); }
+  });
+
+  app.post<{ Body: { sessionId?: unknown; epoch?: unknown } }>("/api/computer-use/foreground", async (request, reply) => {
+    try {
+      await sessions.approveForeground(sessions.byOperator(request.body?.sessionId), request.body?.epoch);
+      return status();
+    } catch (error) { return handleError(error, reply); }
+  });
+
+  app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown; viewerProof?: unknown } }>("/api/computer-use/input", { bodyLimit: 8 * 1024 }, async (request, reply) => {
     try {
       const session = sessions.byOperator(request.body?.sessionId);
       return await measure(request, { stage: "operator_input", sessionId: session.id, revision: session.revision },
-        () => sessions.input(session, true, request.body?.input, request.body?.revision));
+        () => sessions.input(session, true, request.body?.input, request.body?.revision, request.body?.viewerProof));
     } catch (error) { return handleError(error, reply); }
   });
 
@@ -165,7 +230,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
     } catch (error) { return handleError(error, reply); }
   });
 
-  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown; observe?: unknown; foreground?: unknown; waitFor?: unknown } }>(
+  app.post<{ Body: { operation?: unknown; app?: unknown; input?: unknown; revision?: unknown; url?: unknown; bundleId?: unknown; windowId?: unknown; observe?: unknown; foreground?: unknown; waitFor?: unknown } }>(
     "/api/agent-computer-use", { bodyLimit: 8 * 1024 }, async (request, reply) => {
       const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
       const capability = token ? context.capabilities.get(token) : undefined;
@@ -202,7 +267,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
         return reply.type("image/png").header("x-ponderosa-computer-view", JSON.stringify(metadata)).send(png);
       };
       try {
-        const { operation, app: target, input, revision, url, bundleId, observe, foreground, waitFor } = request.body ?? {};
+        const { operation, app: target, input, revision, url, bundleId, windowId, observe, foreground, waitFor } = request.body ?? {};
         const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>, before?: Buffer) => {
           if (observe !== true) return view;
           try {
@@ -223,6 +288,15 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           }
           return { ...view, observationError: "The action completed. Inspect again before the next input." };
         };
+        if (operation === "list_windows") {
+          if (target !== "desktop" || !isMacBundleId(bundleId)) {
+            return reply.code(400).send({ code: "mac_app_required", error: "List Mac windows with the target app’s bundle ID." });
+          }
+          if (!authorized("desktop")) return reply.code(403).send({ code: "desktop_restricted", error: "Desktop access is restricted for this Run." });
+          const windows = await discoverMacDesktopWindows(bundleId, run.controller.signal);
+          if (!authorized("desktop")) return reply.code(403).send({ code: "desktop_restricted", error: "Desktop access is restricted for this Run." });
+          return reply.header("cache-control", "no-store").send({ windows });
+        }
         if (operation === "open") {
           if (target !== "editor" && target !== "browser" && target !== "desktop") {
             return reply.code(400).send({ error: "Choose desktop, editor, or browser." });
@@ -235,9 +309,11 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           if (target === "desktop") {
             if (!macDesktopAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Mac Desktop requires the installed Ponderosa Engine package." });
             if (!macDesktopAllowed()) return reply.code(403).send({ code: "mac_desktop_consent_required", error: "Ask the operator to allow Mac Desktop control in Computer Use settings." });
-            if (typeof bundleId !== "string" || bundleId.length > 160 ||
-                !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu.test(bundleId)) {
+            if (!isMacBundleId(bundleId)) {
               return reply.code(400).send({ code: "mac_app_required", error: "Open Mac Desktop with the target app’s bundle ID." });
+            }
+            if (windowId !== undefined && !isMacWindowId(windowId)) {
+              return reply.code(400).send({ code: "invalid_window", error: "Select a window ID from the Mac window list." });
             }
             let browserUrl: string | undefined;
             if (url !== undefined) {
@@ -247,7 +323,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
               try { browserUrl = validateBrowserUrl(url); }
               catch { return reply.code(400).send({ code: "invalid_url", error: "Open the browser with an HTTP or HTTPS URL." }); }
             }
-            launch = options => startMacDesktop(options, bundleId, foreground === true, browserUrl, waitFor === "window");
+            launch = options => startMacDesktop(options, bundleId, foreground === true, browserUrl, waitFor === "window", windowId as string | undefined);
           }
           if (target === "browser") {
             if (!computerUseBrowserAvailable()) return reply.code(503).send({ code: "app_unavailable", error: "The Computer Use browser is unavailable. Use the existing Browser panel or tools." });
@@ -268,13 +344,19 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             report: (phase, app) => context.report(agent.id, run, {
               type: "computer_use_control", executionId: run.executionId, phase, app,
             }),
-          }, target, launch, target === "desktop" ? bundleId as string : undefined));
+          }, target, launch, target === "desktop" ? (bundleId as string).toLowerCase() : undefined,
+          target === "desktop" ? { foreground: foreground === true, windowId: windowId as string | undefined } : undefined));
         }
         const session = sessions.byAgent(run);
+        if (operation === "select_window") {
+          if (!isMacWindowId(windowId)) return reply.code(400).send({ code: "invalid_window", error: "Select a window ID from the Mac window list." });
+          return await observeCompleted(await sessions.selectWindow(session, windowId));
+        }
         if (operation === "inspect" || operation === "wait_for_operator") {
           return sendObservation(await measure(request, {
             stage: operation, runId: run.runId, sessionId: session.id, revision: session.revision,
-          }, () => operation === "inspect" ? sessions.frame(session, false) : sessions.waitForOperator(session, waitFor === "window" || waitFor === "control" ? waitFor : undefined)));
+          }, () => operation === "inspect" ? sessions.frame(session, false) :
+            sessions.waitForOperator(session, waitFor === "window" || waitFor === "control" || waitFor === "foreground" ? waitFor : undefined)));
         }
         if (operation === "input") {
           const before = session.authorizedFrame;

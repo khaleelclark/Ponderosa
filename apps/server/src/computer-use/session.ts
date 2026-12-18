@@ -1,11 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { AgentEvent, ComputerUseApp, ComputerUseClickReceipt, ComputerUseInput, ComputerUseSession } from "@ponderosa/core";
+import type { AgentEvent, ComputerUseApp, ComputerUseClickReceipt, ComputerUseCursorState, ComputerUseInput, ComputerUseSession } from "@ponderosa/core";
 
 export interface ComputerUseDesktop {
   width: number;
   height: number;
   mode?: ComputerUseSession["mode"];
+  windowId?: string;
+  windowTitle?: string;
+  selectWindow?(windowId: string, signal: AbortSignal): Promise<void>;
+  enterForeground?(signal: AbortSignal): Promise<void>;
   frame(signal: AbortSignal, passive?: boolean): Promise<Buffer>;
   input(input: ComputerUseInput, signal: AbortSignal): Promise<void | ComputerUseClickReceipt>;
   localReady?(target: "window" | "control", signal: AbortSignal): Promise<boolean>;
@@ -20,6 +24,7 @@ export interface DesktopLaunch {
   // The driver fences input locally before reporting an intervention.
   onOperatorInput(): void;
   onScreenChange(): void;
+  onCursor?(x: number, y: number): void;
 }
 
 interface DesktopOwner {
@@ -31,12 +36,23 @@ interface DesktopOwner {
   report?(phase: Extract<AgentEvent, { type: "computer_use_control" }>["phase"], app: ComputerUseApp): void;
 }
 
-type Observation = { png: Buffer; view: ComputerUseSession };
+type Observation = { png: Buffer; view: ComputerUseSession; epoch: number; viewerProof?: string };
+
+function viewerFrameProof(id: string, revision: number, epoch: number, png: Buffer): string {
+  return createHash("sha256").update(`${id}:${revision}:${epoch}:`).update(png).digest("hex");
+}
+
+interface MacDesktopClaim {
+  windowId?: string;
+  foreground: boolean;
+}
 
 interface Session {
   id: string;
   app: ComputerUseApp;
   target?: string;
+  mac?: MacDesktopClaim;
+  switchingWindow?: string;
   owner: DesktopOwner;
   started: Promise<ComputerUseDesktop>;
   desktop?: ComputerUseDesktop;
@@ -56,7 +72,10 @@ interface Session {
   humanActions: number;
   observedHumanActions: number;
   waitingForOperator?: boolean;
+  awaitingForeground?: boolean;
+  epoch: number;
   cursor?: { x: number; y: number };
+  cursorWatchers?: Set<(view: ComputerUseCursorState) => void>;
 }
 
 export class ComputerUseError extends Error {
@@ -75,13 +94,21 @@ function lost(): ComputerUseError {
 }
 
 export function parseComputerInput(value: unknown, width: number, height: number, app?: ComputerUseApp): ComputerUseInput {
-  const obj = value as Partial<Record<"kind" | "x" | "y" | "key" | "text" | "path", unknown>> | null;
+  const obj = value as Partial<Record<"kind" | "x" | "y" | "toX" | "toY" | "deltaX" | "deltaY" | "key" | "text" | "path", unknown>> | null;
   function within(value: unknown, limit: number): value is number {
     return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < limit;
   }
   if (obj && within(obj.x, width) && within(obj.y, height)) {
     const { kind, x, y } = obj;
-    if (kind === "click" || (kind === "move" && app !== "desktop")) return { kind, x, y };
+    if (kind === "click" || kind === "move") return { kind, x, y };
+    if (app === "desktop" && kind === "drag" && within(obj.toX, width) && within(obj.toY, height)) {
+      return { kind, x, y, toX: obj.toX, toY: obj.toY };
+    }
+    if (app === "desktop" && kind === "scroll") {
+      const { deltaX, deltaY } = obj;
+      const validDelta = (delta: unknown): delta is number => typeof delta === "number" && Number.isInteger(delta) && Math.abs(delta) <= 1000;
+      if (validDelta(deltaX) && validDelta(deltaY) && (deltaX !== 0 || deltaY !== 0)) return { kind, x, y, deltaX, deltaY };
+    }
   }
   if (app === "desktop" && obj?.kind === "focus") return { kind: "focus" };
   if (app === "desktop" && obj?.kind === "menu" && Array.isArray(obj.path) &&
@@ -89,7 +116,8 @@ export function parseComputerInput(value: unknown, width: number, height: number
       obj.path.every(item => typeof item === "string" && item.length > 0 && item.length <= 100)) {
     return { kind: "menu", path: obj.path };
   }
-  if (app === "desktop" && obj?.kind === "key" && typeof obj.key === "string" && /^(?:Shift\+)?(?:Enter|Return)$/u.test(obj.key)) {
+  if (app === "desktop" && obj?.kind === "key" && typeof obj.key === "string" &&
+      /^(?:(?:Command|Cmd|Control|Ctrl|Alt|Option|Shift)\+){0,4}[A-Za-z0-9]{1,24}$/iu.test(obj.key)) {
     return { kind: "key", key: obj.key };
   }
   if (app !== "desktop" && obj?.kind === "key" && typeof obj.key === "string" && /^(?:(?:Control|Ctrl|Alt|Shift|Super|control|ctrl|alt|shift|super)\+){0,3}[A-Za-z0-9_]{1,24}$/u.test(obj.key)) {
@@ -102,11 +130,12 @@ export function parseComputerInput(value: unknown, width: number, height: number
   throw new ComputerUseError(400, "invalid_input", "Use a supported action within the current view.");
 }
 
-// A single private desktop seat per Engine. Cancellation invalidates observations
-// immediately and cleanup retains the seat until process exit is confirmed.
+// Legacy desktops share one seat. Native Mac sessions reserve their window and
+// foreground seat until cancellation cleanup has confirmed driver exit.
 export class ComputerUseSessions {
-  private current?: Session;
+  private readonly active = new Map<object, Session>();
   private readonly stopped = new WeakSet<object>();
+  private readonly backgroundRuns = new WeakSet<object>();
 
   constructor(
     private readonly launch: (options: DesktopLaunch) => Promise<ComputerUseDesktop>,
@@ -114,19 +143,22 @@ export class ComputerUseSessions {
   ) {}
 
   status(): ComputerUseSession | undefined {
-    const session = this.current;
-    if (!session?.desktop) return undefined;
-    if (!session.owner.authorized(session.app)) this.invalidate(session);
-    if (session.controller.signal.aborted) return undefined;
-    return this.dto(session);
+    return this.statuses()[0];
+  }
+
+  statuses(): ComputerUseSession[] {
+    const views: ComputerUseSession[] = [];
+    for (const session of this.active.values()) {
+      if (!session.owner.authorized(session.app)) this.invalidate(session);
+      if (session.desktop && !session.controller.signal.aborted) views.push(this.dto(session));
+    }
+    return views;
   }
 
   authorityStatus(): { active: boolean; closing: boolean; failed: boolean } {
-    return {
-      active: Boolean(this.current),
-      closing: this.current?.controller.signal.aborted ?? false,
-      failed: this.current?.cleanupFailed ?? false,
-    };
+    const sessions = [...this.active.values()];
+    return { active: sessions.length > 0, closing: sessions.some(session => session.controller.signal.aborted),
+      failed: sessions.some(session => session.cleanupFailed) };
   }
 
   private dto(session: Session): ComputerUseSession {
@@ -137,37 +169,73 @@ export class ComputerUseSessions {
       agentName: owner.agentName,
       humanActive: Boolean(session.operation?.human || session.humanUntil > Date.now()),
       stopped: session.controller.signal.aborted,
+      ...(session.mac ? { windowId: desktop!.windowId, windowTitle: desktop!.windowTitle, epoch: session.epoch, awaitingForeground: session.awaitingForeground } : {}),
     };
   }
 
-  async open(owner: DesktopOwner, app: ComputerUseApp, launch = this.launch, target?: string): Promise<ComputerUseSession> {
+  private isActive(session: Session): boolean {
+    return this.active.get(session.owner.run) === session;
+  }
+
+  private checkMacClaim(target: string | undefined, claim: MacDesktopClaim, owner?: Session): void {
+    for (const other of this.active.values()) {
+      if (other === owner || !other.mac) continue;
+      if (claim.foreground && other.mac.foreground) {
+        throw new ComputerUseError(409, "mac_foreground_busy", "Another Run holds foreground control of this Mac.");
+      }
+      if (claim.windowId && other.mac.windowId ?
+          claim.windowId === other.mac.windowId || claim.windowId === other.switchingWindow : other.target === target) {
+        throw new ComputerUseError(409, "mac_window_busy", "Another Run controls this Mac window or is selecting a window in this app.");
+      }
+    }
+  }
+
+  async open(owner: DesktopOwner, app: ComputerUseApp, launch = this.launch, target?: string, macClaim?: MacDesktopClaim): Promise<ComputerUseSession> {
     if (this.stopped.has(owner.run)) throw new ComputerUseError(409, "desktop_stopped", "The operator stopped control for this Run.");
     if (!owner.authorized(app) || owner.signal.aborted) throw new ComputerUseError(403, "desktop_restricted", "Desktop access is restricted for this Run.");
-    if (this.current) {
-      const session = this.current;
-      if (session.owner.run !== owner.run || session.app !== app || session.target !== target || session.closing) {
+    const existing = this.active.get(owner.run);
+    if (existing) {
+      if (existing.app !== app || existing.target !== target || existing.closing ||
+          (macClaim?.windowId !== undefined && existing.mac?.windowId !== macClaim.windowId) ||
+          (macClaim?.foreground === true && existing.mac?.foreground !== true)) {
         throw new ComputerUseError(409, "desktop_busy", "The Engine desktop is already in use or closing.");
       }
-      await session.started;
-      this.assertCurrent(session);
-      return this.dto(session);
+      await existing.started;
+      this.assertCurrent(existing);
+      return this.dto(existing);
+    }
+    if (macClaim) {
+      if (macClaim.foreground && this.backgroundRuns.has(owner.run)) {
+        throw new ComputerUseInputRefusal(409, "mac_app_foreground_required",
+          "Open the selected window in background mode and request the operator’s foreground handoff in the viewer.");
+      }
+      this.checkMacClaim(target, macClaim);
+      if (!macClaim.foreground) this.backgroundRuns.add(owner.run);
+    }
+    else if ([...this.active.values()].some(session => !session.mac)) {
+      throw new ComputerUseError(409, "desktop_busy", "The Engine desktop is already in use or closing.");
     }
     const controller = new AbortController();
     const sessionId = randomUUID();
     const started = Promise.resolve().then(
       () => launch({ app, sessionId, signal: controller.signal, onOperatorInput: () => {
-        if (this.current !== session || controller.signal.aborted) return;
-        session.revision++;
-        session.observation = undefined;
-        session.operation?.controller.abort();
-        this.recordOperatorInput(session);
-      }, onScreenChange: () => {
-        if (this.current !== session || controller.signal.aborted) return;
+        if (!this.isActive(session) || controller.signal.aborted) return;
         session.revision++;
         session.observation = undefined;
         session.cursor = undefined;
-        session.authorizedFrame = undefined;
-        session.latestFrame = undefined;
+        this.publishCursor(session);
+        session.operation?.controller.abort();
+        this.recordOperatorInput(session);
+      }, onScreenChange: () => {
+        if (this.isActive(session) && !controller.signal.aborted) this.invalidateFrame(session);
+      }, onCursor: (x, y) => {
+        const desktop = session.desktop;
+        if (desktop && session.operation && !session.operation.human && !session.operation.controller.signal.aborted &&
+            this.isActive(session) && !controller.signal.aborted && owner.authorized(app) &&
+            Number.isFinite(x) && x >= 0 && x < desktop.width && Number.isFinite(y) && y >= 0 && y < desktop.height) {
+          session.cursor = { x, y };
+          this.publishCursor(session);
+        }
       } }),
     ).catch((error: unknown) => {
       if (error && typeof error === "object" && "retryCleanup" in error && typeof error.retryCleanup === "function") {
@@ -177,15 +245,20 @@ export class ComputerUseSessions {
       throw error;
     });
     const session: Session = {
-      id: sessionId, app, target, owner, started, controller, revision: 1, humanUntil: 0,
+      id: sessionId, app, target, owner, started, controller, mac: macClaim && { ...macClaim }, revision: 1, epoch: 1, humanUntil: 0,
       humanActions: 0, observedHumanActions: 0,
     };
-    this.current = session;
+    this.active.set(owner.run, session);
     const abort = () => this.invalidate(session);
     owner.signal.addEventListener("abort", abort, { once: true });
     controller.signal.addEventListener("abort", () => owner.signal.removeEventListener("abort", abort), { once: true });
     try {
       session.desktop = await started;
+      if (session.mac && session.desktop.windowId) {
+        if (session.mac.windowId && session.mac.windowId !== session.desktop.windowId) throw this.refresh();
+        this.checkMacClaim(target, { ...session.mac, windowId: session.desktop.windowId }, session);
+        session.mac.windowId = session.desktop.windowId;
+      }
       session.desktop.lost?.addEventListener("abort", abort, { once: true, signal: controller.signal });
       this.assertCurrent(session);
       owner.report?.("opened", app);
@@ -193,9 +266,9 @@ export class ComputerUseSessions {
     } catch (error) {
       // The driver's launch contract requires reaping partial startups before
       // rejecting. A started desktop still needs confirmed cleanup.
-      if (!session.desktop && this.current === session && !session.closing && !session.retryStartupCleanup) {
+      if (!session.desktop && this.isActive(session) && !session.closing && !session.retryStartupCleanup) {
         controller.abort();
-        this.current = undefined;
+        this.active.delete(owner.run);
       } else this.invalidate(session);
       if (error instanceof ComputerUseError) throw error;
       throw new ComputerUseError(503, "desktop_unavailable", "The desktop could not be started. Check the host and try again.");
@@ -203,28 +276,137 @@ export class ComputerUseSessions {
   }
 
   byAgent(run: object): Session {
-    const session = this.current;
-    if (!session || session.owner.run !== run) throw lost();
+    const session = this.active.get(run);
+    if (!session) throw lost();
     this.assertCurrent(session);
     return session;
   }
 
   byOperator(id: unknown): Session {
-    const session = this.current;
-    if (!session || session.id !== id) throw lost();
+    const session = [...this.active.values()].find(item => item.id === id);
+    if (!session) throw lost();
     this.assertCurrent(session);
     return session;
   }
 
-  async waitForOperator(session: Session, target?: "window" | "control"): Promise<{ png: Buffer; view: ComputerUseSession }> {
+  cursor(session: Session): ComputerUseCursorState {
+    this.assertCurrent(session);
+    return this.cursorState(session);
+  }
+
+  watchCursor(session: Session, publish: (view: ComputerUseCursorState) => void): () => void {
+    this.assertCurrent(session);
+    const watchers = session.cursorWatchers ??= new Set();
+    watchers.add(publish);
+    publish(this.cursorState(session));
+    return () => { watchers.delete(publish); };
+  }
+
+  private cursorState(session: Session): ComputerUseCursorState {
+    const { cursor, epoch, desktop } = session;
+    return { epoch, ...(cursor && { cursor: { ...cursor, width: desktop!.width, height: desktop!.height, epoch } }) };
+  }
+
+  private publishCursor(session: Session): void {
+    if (session.cursorWatchers?.size) {
+      const view = this.cursorState(session);
+      for (const publish of session.cursorWatchers) publish(view);
+    }
+  }
+
+  private async changeDesktop(session: Session, human: boolean, change: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    this.assertCurrent(session);
+    if (session.operation || session.capture || session.handoffProbe) throw this.refresh();
+    const controller = new AbortController();
+    this.invalidateFrame(session);
+    const done = Promise.resolve().then(async () => {
+      await session.viewerCapture?.catch(() => {});
+      this.assertCurrent(session);
+      const signal = AbortSignal.any([session.controller.signal, controller.signal]);
+      signal.throwIfAborted();
+      await change(signal);
+      this.assertCurrent(session);
+      signal.throwIfAborted();
+    });
+    const operation = { human, controller, done };
+    session.operation = operation;
+    try {
+      await done;
+    } finally {
+      if (session.operation === operation) session.operation = undefined;
+    }
+  }
+
+  async selectWindow(session: Session, windowId: string): Promise<ComputerUseSession> {
+    const { desktop, mac } = session;
+    if (!mac || !desktop?.selectWindow) throw new ComputerUseError(400, "window_selection_unavailable", "Open the desired Mac window by its ID.");
+    if (mac.windowId === windowId && !session.switchingWindow) return this.dto(session);
+    if (session.switchingWindow) throw this.refresh();
+    this.checkMacClaim(session.target, { ...mac, windowId }, session);
+    session.switchingWindow = windowId;
+    try {
+      await this.changeDesktop(session, false, signal => desktop.selectWindow!(windowId, signal));
+      if (desktop.windowId !== windowId) {
+        this.invalidate(session);
+        throw lost();
+      }
+      mac.windowId = windowId;
+      session.awaitingForeground = false;
+      return this.dto(session);
+    } catch (error) {
+      // Retain or release only a window identity that the driver can confirm.
+      if (desktop.windowId !== mac.windowId) this.invalidate(session);
+      throw error;
+    } finally {
+      if (!session.controller.signal.aborted) session.switchingWindow = undefined;
+    }
+  }
+
+  async approveForeground(session: Session, epoch: unknown): Promise<void> {
+    this.assertCurrent(session);
+    const { desktop, mac } = session;
+    if (!mac || !desktop?.enterForeground || !session.awaitingForeground || mac.foreground) {
+      throw new ComputerUseError(409, "mac_foreground_not_requested", "This Run has no pending foreground handoff.");
+    }
+    if (epoch !== session.epoch || session.operation || session.capture || session.handoffProbe) throw this.refresh();
+    this.checkMacClaim(session.target, { ...mac, foreground: true }, session);
+    mac.foreground = true;
+    try {
+      await this.changeDesktop(session, true, signal => desktop.enterForeground!(signal));
+      if (desktop.mode !== "foreground") {
+        this.invalidate(session);
+        throw lost();
+      }
+      session.awaitingForeground = false;
+    } catch (error) {
+      if (error instanceof ComputerUseInputRefusal && desktop.mode === "background" && !session.controller.signal.aborted) mac.foreground = false;
+      else this.invalidate(session);
+      throw error;
+    }
+  }
+
+  private requestForeground(session: Session): void {
+    if (session.awaitingForeground) return;
+    session.awaitingForeground = true;
+    this.invalidateFrame(session);
+  }
+
+  async waitForOperator(session: Session, target?: "window" | "control" | "foreground"): Promise<Observation> {
+    this.assertCurrent(session);
     if (session.waitingForOperator) throw new ComputerUseError(409, "operator_wait_pending", "This desktop is already waiting for operator input.");
     session.waitingForOperator = true;
     try {
       session.owner.report?.("waiting", session.app);
       const deadline = Date.now() + 25_000;
+      if (target === "foreground" && session.desktop!.mode !== "foreground") {
+        if (!session.desktop!.enterForeground) throw new ComputerUseError(400, "invalid_input", "Foreground handoff requires a Mac Desktop session.");
+        this.requestForeground(session);
+      }
       while (target || session.humanActions === session.observedHumanActions) {
         this.assertCurrent(session);
-        if (target) {
+        if (target === "foreground") {
+          if (!session.awaitingForeground && !session.operation && session.desktop!.mode === "foreground") break;
+        } else if (target) {
           if (!session.desktop!.localReady) throw new ComputerUseError(400, "invalid_input", "A local target requires a Mac Desktop session.");
           if (!session.operation && !session.capture && !session.viewerCapture) {
             // Reserve the same capture slot so a viewer cannot start a concurrent native command.
@@ -294,13 +476,18 @@ export class ComputerUseSessions {
       return session.latestFrame ? Promise.resolve(session.latestFrame) : session.viewerCapture;
     }
     session.viewerCapture = this.captureFrame(session, true)
-      .then(frame => { session.latestFrame = frame; return frame; })
+      .then(frame => {
+        if (frame.epoch !== session.epoch) throw this.refresh();
+        session.latestFrame = frame;
+        return frame;
+      })
       .finally(() => { session.viewerCapture = undefined; });
     return session.viewerCapture;
   }
 
   private async captureFrame(session: Session, passive: boolean): Promise<Observation> {
     const revision = session.revision;
+    const epoch = session.epoch;
     let png: Buffer;
     try {
       png = await session.desktop!.frame(session.controller.signal, passive);
@@ -313,15 +500,22 @@ export class ComputerUseSessions {
     if (png.length > maxFrameBytes || !png.subarray(0, 8).equals(pngSignature)) {
       throw new ComputerUseError(503, "invalid_frame", "The host returned an invalid screen image.");
     }
-    return { png, view: { ...this.dto(session), revision } };
+    return {
+      png, view: { ...this.dto(session), revision }, epoch,
+      ...(passive && session.mac && { viewerProof: viewerFrameProof(session.id, revision, epoch, png) }),
+    };
   }
 
-  async input(session: Session, human: boolean, value: unknown, revision: unknown): Promise<ComputerUseSession> {
+  async input(session: Session, human: boolean, value: unknown, revision: unknown, viewerProof?: unknown): Promise<ComputerUseSession> {
     this.assertCurrent(session);
     const input = parseComputerInput(value, session.desktop!.width, session.desktop!.height, session.app);
     if (!human && (session.operation || session.waitingForOperator || session.humanUntil > Date.now() ||
         revision !== session.revision || session.observation !== session.revision)) throw this.refresh();
-    const staleHumanFrame = human && revision !== undefined && revision !== session.revision;
+    const macViewerPointer = human && Boolean(session.mac) && "x" in input;
+    const paintedRevision = session.revision;
+    const paintedEpoch = session.epoch;
+    const staleHumanFrame = human && ((revision !== undefined && revision !== paintedRevision) ||
+      (macViewerPointer && (revision !== paintedRevision || typeof viewerProof !== "string" || !/^[0-9a-f]{64}$/u.test(viewerProof))));
 
     if (session.operation?.human) throw new ComputerUseError(409, "operator_busy", "The previous operator input is still finishing.");
     // Invalidate before awaiting earlier input. An Agent cannot queue any more
@@ -331,6 +525,10 @@ export class ComputerUseSessions {
     const preceding = session.operation;
     if (human) {
       session.humanUntil = Date.now() + humanQuietMs;
+      if (session.mac) {
+        session.cursor = undefined;
+        this.publishCursor(session);
+      }
       preceding?.controller.abort();
       if (staleHumanFrame) throw this.refresh();
     }
@@ -345,17 +543,22 @@ export class ComputerUseSessions {
       const signal = AbortSignal.any([session.controller.signal, controller.signal]);
       signal.throwIfAborted();
       if (human && (session.app !== "editor" || session.desktop!.mode === "foreground")) {
-        // A queued keyboard command needs a fresh native observation. It can
-        // never reuse a view consumed by the preceding command.
-        await session.desktop!.frame(signal);
+        // A passive preview never arms the native driver. Take an active
+        // observation and compare positional input to the pixels the Viewer painted.
+        const png = await session.desktop!.frame(signal);
         this.assertCurrent(session);
         signal.throwIfAborted();
+        if (macViewerPointer && (session.revision !== nextRevision || session.epoch !== paintedEpoch ||
+            viewerFrameProof(session.id, paintedRevision, paintedEpoch, png) !== viewerProof)) throw this.refresh();
       }
       dispatched = true;
       const receipt = await session.desktop!.input(input, signal);
       this.assertCurrent(session);
       signal.throwIfAborted();
-      if ("x" in input) session.cursor = { x: input.x, y: input.y };
+      if (!session.mac && "x" in input) {
+        session.cursor = { x: input.x, y: input.y };
+        this.publishCursor(session);
+      }
       return receipt;
     });
     const operation = { human, controller, done };
@@ -366,7 +569,12 @@ export class ComputerUseSessions {
       if (human) this.recordOperatorInput(session);
       return { ...this.dto(session), ...(clickReceipt ? { clickReceipt } : {}) };
     } catch (error) {
-      if (error instanceof ComputerUseInputRefusal) throw error;
+      if (error instanceof ComputerUseInputRefusal) {
+        if (!human && error.code === "mac_app_foreground_required" && session.desktop?.enterForeground && !session.mac?.foreground) {
+          this.requestForeground(session);
+        }
+        throw error;
+      }
       if (!dispatched) {
         if (session.controller.signal.aborted) throw lost();
         if (controller.signal.aborted) throw this.refresh();
@@ -388,9 +596,20 @@ export class ComputerUseSessions {
     session.humanUntil = Date.now() + humanQuietMs;
   }
 
+  private invalidateFrame(session: Session): void {
+    session.revision++;
+    session.epoch++;
+    session.observation = undefined;
+    session.cursor = undefined;
+    session.authorizedFrame = undefined;
+    session.latestFrame = undefined;
+    this.publishCursor(session);
+  }
+
   invalidateIfRestricted(): void {
-    const session = this.current;
-    if (session && !session.owner.authorized(session.app)) this.invalidate(session);
+    for (const session of this.active.values()) {
+      if (!session.owner.authorized(session.app)) this.invalidate(session);
+    }
   }
 
   async stop(session: Session): Promise<void> {
@@ -400,16 +619,17 @@ export class ComputerUseSessions {
   }
 
   async closeForRun(runId: string): Promise<void> {
-    const session = this.current;
-    if (session?.owner.run.runId === runId) await this.close(session);
+    const session = [...this.active.values()].find(item => item.owner.run.runId === runId);
+    if (session) await this.close(session);
   }
 
   async shutdown(app?: ComputerUseApp): Promise<void> {
-    if (this.current && (!app || this.current.app === app)) await this.close(this.current);
+    await Promise.all([...this.active.values()].filter(session => !app || session.app === app).map(session => this.close(session)));
   }
 
   close(session: Session): Promise<void> {
-    if (this.current !== session) return Promise.resolve();
+    if (!this.isActive(session)) return Promise.resolve();
+    if (!session.controller.signal.aborted) this.invalidateFrame(session);
     session.controller.abort();
     if (!session.closing) {
       session.closing = (async () => {
@@ -417,7 +637,7 @@ export class ComputerUseSessions {
         const desktop = await session.started.catch(() => undefined);
         if (desktop) await desktop.close();
         else await session.retryStartupCleanup?.();
-        if (this.current === session) this.current = undefined;
+        if (this.isActive(session)) this.active.delete(session.owner.run);
         if (desktop && !this.stopped.has(session.owner.run)) session.owner.report?.("closed", session.app);
       })().catch(error => {
         session.cleanupFailed = true;
@@ -432,7 +652,7 @@ export class ComputerUseSessions {
   }
 
   private assertCurrent(session: Session): void {
-    if (this.current !== session || session.controller.signal.aborted) throw lost();
+    if (!this.isActive(session) || session.controller.signal.aborted) throw lost();
     if (!session.owner.authorized(session.app) || session.owner.signal.aborted || session.desktop?.lost?.aborted) {
       this.invalidate(session);
       throw lost();

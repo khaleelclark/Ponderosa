@@ -222,13 +222,105 @@ test("a second Mac target requires a new seat even for the same Run", async () =
   await sessions.shutdown();
 });
 
-test("Mac Desktop accepts Return and Shift+Return without enabling global shortcuts", () => {
-  for (const key of ["Return", "Enter", "Shift+Return", "Shift+Enter"]) {
+test("Mac Desktop validates keys and pointer gestures before dispatch", () => {
+  for (const key of ["Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Command+A", "Control+A"]) {
     assert.deepEqual(parseComputerInput({ kind: "key", key }, 100, 60, "desktop"), { kind: "key", key });
   }
-  for (const key of ["Tab", "Super+Return", "Control+A", "Return\n"]) {
+  for (const key of ["Super+Return", "Return\n", "Command+X;whoami"]) {
     assert.throws(() => parseComputerInput({ kind: "key", key }, 100, 60, "desktop"), { code: "invalid_input" });
   }
+  const drag = { kind: "drag", x: 10, y: 10, toX: 30, toY: 35 };
+  const scroll = { kind: "scroll", x: 10, y: 10, deltaX: 0, deltaY: -250 };
+  for (const gesture of [drag, scroll]) {
+    assert.deepEqual(parseComputerInput(gesture, 100, 60, "desktop"), gesture);
+    assert.throws(() => parseComputerInput(gesture, 100, 60, "browser"), { code: "invalid_input" });
+  }
+  assert.throws(() => parseComputerInput({ ...drag, toX: 100 }, 100, 60, "desktop"), { code: "invalid_input" });
+  assert.throws(() => parseComputerInput({ ...scroll, deltaY: 1001 }, 100, 60, "desktop"), { code: "invalid_input" });
+});
+
+test("Mac windows can run in parallel while exact windows and foreground stay exclusive", async () => {
+  const { sessions, owner, desktop } = fixture();
+  const a = owner("window-a");
+  const b = owner("window-b");
+  const conflict = owner("conflict");
+  const make = (windowId, mode) => async () => ({ ...desktop, windowId, mode });
+  const chrome = "com.google.chrome";
+  await sessions.open(a, "desktop", make("pid:10", "foreground"), chrome, { windowId: "pid:10", foreground: true });
+  await assert.rejects(sessions.open(conflict, "desktop", make("pid:20", "foreground"), chrome,
+    { windowId: "pid:20", foreground: true }), { code: "mac_foreground_busy" });
+  await assert.rejects(sessions.open(conflict, "desktop", make("pid:10", "background"), chrome,
+    { windowId: "pid:10", foreground: false }), { code: "mac_window_busy" });
+  await sessions.open(b, "desktop", make("pid:20", "background"), chrome, { windowId: "pid:20", foreground: false });
+  assert.equal(sessions.statuses().length, 2);
+  await sessions.stop(sessions.byAgent(a.run));
+  assert.deepEqual(sessions.statuses().map(view => view.windowId), ["pid:20"]);
+  await sessions.shutdown();
+});
+
+test("Mac viewer coordinates require the painted frame, even when the revision did not change", async () => {
+  const { sessions, owner, desktop, actions } = fixture();
+  const operator = owner("viewer-proof");
+  await sessions.open(operator, "desktop", undefined, "com.google.Chrome", { foreground: false });
+  const session = sessions.byAgent(operator.run);
+  let screen = Buffer.concat([png, Buffer.from("target")]);
+  desktop.frame = async () => screen;
+  const original = await sessions.frame(session, true);
+  screen = Buffer.concat([png, Buffer.from("decoy!")]);
+  const changed = await sessions.frame(session, true);
+  assert.equal(changed.view.revision, original.view.revision);
+  await assert.rejects(sessions.input(session, true, click, original.view.revision, original.viewerProof),
+    { code: "fresh_screen_required" });
+  assert.deepEqual(actions, []);
+  const refreshed = await sessions.frame(session, true);
+  await sessions.input(session, true, click, refreshed.view.revision, refreshed.viewerProof);
+  assert.deepEqual(actions, [click]);
+  await sessions.shutdown();
+});
+
+test("foreground handoff is explicit and cursor moves before an input receipt", async () => {
+  const { sessions, owner, desktop, launched } = fixture();
+  const a = owner("handoff");
+  desktop.windowId = "pid:10";
+  desktop.mode = "background";
+  desktop.enterForeground = async () => { desktop.mode = "foreground"; };
+  await sessions.open(a, "desktop", undefined, "com.apple.Safari", { windowId: desktop.windowId, foreground: false });
+  const session = sessions.byAgent(a.run);
+  const first = await sessions.frame(session, false);
+  await assert.rejects(sessions.approveForeground(session, first.epoch), { code: "mac_foreground_not_requested" });
+  desktop.input = async () => {
+    throw new ComputerUseInputRefusal(409, "mac_app_foreground_required", "Foreground required.");
+  };
+  await assert.rejects(sessions.input(session, false, click, first.view.revision), { code: "mac_app_foreground_required" });
+  assert.equal(sessions.status().awaitingForeground, true);
+  await assert.rejects(sessions.approveForeground(session, first.epoch), { code: "fresh_screen_required" });
+  await sessions.approveForeground(session, sessions.status().epoch);
+  const fresh = await sessions.frame(session, false);
+  assert.equal(fresh.view.mode, "foreground");
+  assert.notEqual(fresh.epoch, first.epoch);
+  const updates = [];
+  const unwatch = sessions.watchCursor(session, view => updates.push(view));
+  const posted = Promise.withResolvers();
+  const receipt = Promise.withResolvers();
+  desktop.input = async () => {
+    launched[0].onCursor(5, 8);
+    posted.resolve();
+    await receipt.promise;
+  };
+  const input = sessions.input(session, false, click, fresh.view.revision);
+  await posted.promise;
+  assert.deepEqual(sessions.cursor(session), { epoch: fresh.epoch, cursor: { x: 5, y: 8, width: 100, height: 60, epoch: fresh.epoch } });
+  assert.deepEqual(updates.at(-1), sessions.cursor(session));
+  receipt.resolve();
+  await input;
+  launched[0].onScreenChange();
+  assert.deepEqual(sessions.cursor(session), { epoch: fresh.epoch + 1 });
+  assert.deepEqual(updates.at(-1), { epoch: fresh.epoch + 1 });
+  unwatch();
+  await sessions.close(session);
+  await assert.rejects(sessions.open(a, "desktop", undefined, "com.apple.Safari",
+    { windowId: desktop.windowId, foreground: true }), { code: "mac_app_foreground_required" });
+  await sessions.shutdown();
 });
 
 for (const order of ["input before preview finishes", "input after preview finishes", "preview fails", "preview is canceled"]) {

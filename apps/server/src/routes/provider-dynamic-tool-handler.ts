@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   PONDEROSA_COMPUTER_USE_TOOL,
   PONDEROSA_BRANCHES_TOOL,
@@ -17,11 +18,23 @@ import {
   type RuntimeDynamicToolSpec,
 } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
+import type { AgentMessageCapability } from "../app-contracts.js";
+
+export const COMPUTER_USE_DISPATCH_HEADER = "x-ponderosa-computer-use-dispatch";
+const computerUseDispatches = new Map<string, AgentMessageCapability>();
+
+export function consumeComputerUseDispatch(
+  ticket: unknown, capability: AgentMessageCapability | undefined,
+): boolean {
+  return typeof ticket === "string" && capability !== undefined &&
+    computerUseDispatches.get(ticket) === capability && computerUseDispatches.delete(ticket);
+}
 
 export function createProviderDynamicToolHandler(
   app: FastifyInstance,
   availableRuntimeTools: RuntimeDynamicToolSpec[],
   messageCapability: string,
+  currentCapability?: () => AgentMessageCapability | undefined,
 ): RuntimeDynamicToolHandler {
   return async (call) => {
     if (!availableRuntimeTools.some((tool) => tool.name === call.name)) {
@@ -63,12 +76,22 @@ export function createProviderDynamicToolHandler(
     if (!url) {
       return { success: false, text: `Unknown Ponderosa tool: ${call.name}` };
     }
-    const response = await app.inject({
+    // The persistent process bearer is shared by other tools. Desktop requests
+    // additionally receive a one-use ticket bound to the current Run object.
+    const capability = computerUse ? currentCapability?.() : undefined;
+    if (computerUse && !capability) {
+      return { success: false, text: JSON.stringify({
+        statusCode: 401, error: "Computer Use requires an authorized active Run.",
+      }) };
+    }
+    const dispatchTicket = capability && randomUUID();
+    const inject = () => app.inject({
       method: isDirectory ? "GET" : "POST",
       url,
       headers: {
         authorization: `Bearer ${messageCapability}`,
         "content-type": "application/json",
+        ...(dispatchTicket ? { [COMPUTER_USE_DISPATCH_HEADER]: dispatchTicket } : {}),
         ...(browserOperation === "screenshot" ? {accept: "image/png"} : {}),
         ...(replyStream ? {"x-ponderosa-voice-operation-id":call.operationId ?? call.id} : {}),
       },
@@ -78,6 +101,13 @@ export function createProviderDynamicToolHandler(
           ? { ...(call.arguments && typeof call.arguments === "object" ? call.arguments : {}), toolCallId: call.id }
           : call.arguments ?? {}) } : {}),
     });
+    if (dispatchTicket && capability) computerUseDispatches.set(dispatchTicket, capability);
+    let response;
+    try {
+      response = await inject();
+    } finally {
+      if (dispatchTicket) computerUseDispatches.delete(dispatchTicket);
+    }
     const success = response.statusCode >= 200 && response.statusCode < 300;
     if (success && (computerUse || browserOperation === "screenshot") && response.headers["content-type"] === "image/png") {
       return {

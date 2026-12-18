@@ -1,7 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper, Stack, Switch, Typography, useMediaQuery } from "@mui/material";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacDesktopPermission, MacDesktopPermissionStatus } from "@ponderosa/core";
+import type { ComputerUseCursorState, ComputerUseInput, ComputerUseSession, ComputerUseStatus, MacDesktopPermission, MacDesktopPermissionStatus } from "@ponderosa/core";
 import { productApiPath } from "../api/productScope";
 import { requestJson } from "../api/real";
 import { createBrowserInputQueue } from "../browserInputQueue";
@@ -124,6 +124,7 @@ export function ComputerUseViewer({ onClose }: { onClose(): void }) {
   const client = useQueryClient();
   const phone = useMediaQuery("(max-width: 599px)");
   const [stopped, setStopped] = useState(false);
+  const [selectedId, setSelectedId] = useState<string>();
   const stop = useMutation({
     mutationFn: (sessionId: string) => requestJson<ComputerUseStatus>(`${endpoint}/stop`, {
       method: "POST", body: JSON.stringify({ sessionId }),
@@ -135,17 +136,45 @@ export function ComputerUseViewer({ onClose }: { onClose(): void }) {
     },
     onSettled: () => client.invalidateQueries({ queryKey: statusKey }),
   });
-  const session = status.data?.session;
-  const active = session && !session.stopped;
+  const foreground = useMutation({
+    mutationFn: (approval: { sessionId: string; epoch: number }) => requestJson<ComputerUseStatus>(`${endpoint}/foreground`, {
+      method: "POST", body: JSON.stringify(approval),
+    }),
+    onSettled: () => client.invalidateQueries({ queryKey: statusKey }),
+  });
+  const sessions = (status.data?.sessions ?? (status.data?.session ? [status.data.session] : []))
+    .filter(session => !session.stopped);
+  const active = sessions.find(session => session.id === selectedId) ?? sessions[0];
+  const epoch = active && "epoch" in active ? active.epoch : undefined;
+  const approval = active?.awaitingForeground && typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0
+    ? { sessionId: active.id, epoch }
+    : undefined;
   return <Dialog open onClose={onClose} fullWidth fullScreen={phone} maxWidth="lg" aria-labelledby="computer-use-title">
     <DialogTitle id="computer-use-title">Computer Use Viewer</DialogTitle>
     {stop.error ? <Alert severity="error">{stop.error.message}</Alert> : null}
-    {active ? <DesktopView key={session.id} session={session} stopping={stop.isPending}
-      onStop={() => stop.mutate(session.id)} onClose={onClose} /> : <>
+    {foreground.error ? <Alert severity="error">{foreground.error.message}</Alert> : null}
+    {sessions.length > 1 ? <Box sx={{ px: 3, pb: 1 }}>
+      <Stack component="label" spacing={0.5}>
+        <Typography variant="body2">Desktop session</Typography>
+        <Box component="select" value={active?.id} disabled={stop.isPending || foreground.isPending}
+          onChange={event => {
+            setSelectedId(event.currentTarget.value);
+            foreground.reset();
+            stop.reset();
+          }} sx={{ maxWidth: "100%", font: "inherit" }}>
+          {sessions.map(session => <option key={session.id} value={session.id}>
+            {session.agentName} · {session.windowTitle || session.windowId || session.app}
+          </option>)}
+        </Box>
+      </Stack>
+    </Box> : null}
+    {active ? <DesktopView key={JSON.stringify([active.id, active.windowId, active.width, active.height])} session={active}
+      stopping={stop.isPending} approving={foreground.isPending}
+      onApprove={approval && (() => foreground.mutate(approval))} onStop={() => stop.mutate(active.id)} onClose={onClose} /> : <>
       <DialogContent>
         {status.isError ? <Alert severity="error">{status.error.message}</Alert> : <Typography role="status">
           {stop.isPending ? "Stopping desktop…" : status.isPending ? "Loading desktop status…" :
-            stopped || session?.stopped ? "Desktop stopped." : status.data?.enabled ? "No Agent desktop is open." : "Computer Use is off."}
+            stopped || status.data?.session?.stopped ? "Desktop stopped." : status.data?.enabled ? "No Agent desktop is open." : "Computer Use is off."}
         </Typography>}
       </DialogContent>
       <DialogActions><Button onClick={onClose}>Close Viewer</Button></DialogActions>
@@ -153,27 +182,75 @@ export function ComputerUseViewer({ onClose }: { onClose(): void }) {
   </Dialog>;
 }
 
-function DesktopView({ session, stopping, onStop, onClose }: {
-  session: ComputerUseSession; stopping: boolean; onStop(): void; onClose(): void;
+function useMacCursor(sessionId: string, enabled: boolean, width: number, height: number) {
+  const [view, setView] = useState<ComputerUseCursorState>();
+  const streamEpoch = useRef<number>();
+  useEffect(() => {
+    streamEpoch.current = undefined;
+    setView(undefined);
+    if (!enabled) return;
+    const url = productApiPath(`${endpoint}/cursor?sessionId=${encodeURIComponent(sessionId)}&stream=1`);
+    const stream = new EventSource(url);
+    let latestEpoch = -1;
+    const clear = () => {
+      streamEpoch.current = undefined;
+      setView(undefined);
+    };
+    stream.onopen = clear;
+    stream.onerror = clear;
+    stream.addEventListener("cursor", event => {
+      try {
+        const { epoch, cursor } = JSON.parse(event.data) as ComputerUseCursorState;
+        if (!Number.isSafeInteger(epoch) || epoch < 0) { clear(); return; }
+        if (epoch < latestEpoch) return;
+        latestEpoch = epoch;
+        streamEpoch.current = epoch;
+        if (cursor?.epoch === epoch && cursor.width === width && cursor.height === height &&
+            Number.isFinite(cursor.x) && cursor.x >= 0 && cursor.x < width &&
+            Number.isFinite(cursor.y) && cursor.y >= 0 && cursor.y < height) {
+          setView({ epoch, cursor });
+        } else setView({ epoch });
+      } catch { clear(); }
+    });
+    return () => {
+      streamEpoch.current = undefined;
+      stream.close();
+    };
+  }, [sessionId, enabled, width, height]);
+  return { view, streamEpoch };
+}
+
+function DesktopView({ session, stopping, approving, onApprove, onStop, onClose }: {
+  session: ComputerUseSession; stopping: boolean; approving: boolean; onApprove?(): void; onStop(): void; onClose(): void;
 }) {
   const { id, width, height } = session;
+  const isMac = session.app === "desktop";
+  const { view: macView, streamEpoch } = useMacCursor(id, isMac && !stopping, width, height);
   const canvas = useRef<HTMLCanvasElement>(null);
   const visibleRevision = useRef<number>();
   const inputRevision = useRef<number>();
   const inputGeneration = useRef(0);
   const [ready, setReady] = useState(false);
   const [paintedRevision, setPaintedRevision] = useState<number>();
+  const [paintedEpoch, setPaintedEpoch] = useState<number>();
+  const frameEpoch = useRef<number>();
+  const frameProof = useRef<string>();
   const [frameError, setFrameError] = useState<string>();
   const [inputError, setInputError] = useState<string>();
-  const queue = useMemo(() => createBrowserInputQueue<{ input: ComputerUseInput; revision?: number }>({
-    context: () => visibleRevision.current === undefined ? undefined : id,
-    dispatch: async ({ input, revision }) => {
+  const queue = useMemo(() => createBrowserInputQueue<{ input: ComputerUseInput; revision?: number; viewerProof?: string }>({
+    context: () => {
+      if (visibleRevision.current === undefined) return;
+      if (!isMac) return id;
+      const epoch = streamEpoch.current;
+      if (epoch !== undefined && epoch === frameEpoch.current) return `${id}:${epoch}`;
+    },
+    dispatch: async ({ input, revision, viewerProof }) => {
       inputGeneration.current++;
       try {
         const current = revision ?? inputRevision.current;
         if (current === undefined) throw new Error("The frame is unavailable.");
         const next = await requestJson<ComputerUseSession>(`${endpoint}/input`, {
-          method: "POST", body: JSON.stringify({ sessionId: id, input, revision: current }),
+          method: "POST", body: JSON.stringify({ sessionId: id, input, revision: current, viewerProof }),
         });
         inputRevision.current = Math.max(inputRevision.current ?? 0, next.revision);
       } catch (error) {
@@ -186,7 +263,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
       }
     },
     onError: error => setInputError(current => current ?? error.message),
-  }), [id]);
+  }), [id, isMac, streamEpoch]);
   useEffect(() => {
     queue.activate();
     return () => queue.dispose();
@@ -204,7 +281,12 @@ function DesktopView({ session, stopping, onStop, onClose }: {
           });
           const header = response.headers.get("x-ponderosa-frame-revision");
           const revision = Number(header);
-          if (response.status === 409) return;
+          if (controller.signal.aborted) return;
+          if (response.status === 409) {
+            visibleRevision.current = undefined;
+            setReady(false);
+            return;
+          }
           if (!response.ok || !header || !Number.isSafeInteger(revision) || revision < 0) throw new Error("The desktop preview is temporarily unavailable.");
           const frame = await decodeBrowserFrameSurface(await response.blob());
           try {
@@ -215,6 +297,11 @@ function DesktopView({ session, stopping, onStop, onClose }: {
             visibleRevision.current = revision;
             inputRevision.current = revision;
             setPaintedRevision(revision);
+            const epochHeader = response.headers.get("x-ponderosa-frame-epoch");
+            const epoch = Number(epochHeader);
+            frameEpoch.current = epochHeader && Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : undefined;
+            frameProof.current = response.headers.get("x-ponderosa-frame-proof") ?? undefined;
+            setPaintedEpoch(frameEpoch.current);
             setReady(true);
             setFrameError(undefined);
           } finally { frame.close(); }
@@ -234,9 +321,10 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [id, width, height, stopping]);
-  const interactive = ready && !inputError && !stopping;
+  const currentFrame = !isMac || (paintedEpoch !== undefined && macView?.epoch === paintedEpoch);
+  const interactive = ready && currentFrame && !inputError && !stopping && !approving;
   const send = (input: ComputerUseInput, revision?: number) => {
-    if (interactive) queue.enqueue({ input, revision });
+    if (interactive) queue.enqueue({ input, revision, viewerProof: isMac && "x" in input ? frameProof.current : undefined });
   };
   function point(element: HTMLCanvasElement, clientX: number, clientY: number) {
     if (!interactive) return;
@@ -245,7 +333,9 @@ function DesktopView({ session, stopping, onStop, onClose }: {
     const y = Math.floor((clientY - box.top) * height / box.height);
     if (x >= 0 && x < width && y >= 0 && y < height) return { x, y };
   }
-  const cursor = paintedRevision === session.revision ? session.cursor : undefined;
+  const cursor = isMac
+    ? currentFrame && !stopping && !approving && !session.humanActive ? macView?.cursor : undefined
+    : paintedRevision === session.revision ? session.cursor : undefined;
   return <>
     <DialogContent dividers>
       <Stack spacing={1}>
@@ -253,11 +343,16 @@ function DesktopView({ session, stopping, onStop, onClose }: {
           {session.app === "desktop" ? "Mac Desktop" : session.app === "editor" ? "Editor" : "Browser"} · {session.agentName}
           {session.humanActive ? " · Operator active" : ""}
         </Typography>
+        <Typography variant="body2" color="text.secondary">
+          {session.mode === "foreground" ? "Foreground control" : session.mode === "background" ? "Background control" : "Separate desktop"}
+          {session.windowTitle ? ` · ${session.windowTitle}` : ""}
+        </Typography>
+        {session.awaitingForeground ? <Alert severity="info">This Agent is waiting for permission to bring its Mac window to the foreground.</Alert> : null}
         <Box sx={{ display: "grid", justifyItems: "center" }}>
-          <Box sx={{ position: "relative", maxWidth: "100%" }}>
+          <Box sx={{ position: "relative", width: `min(100%, ${width}px, ${65 * width / height}dvh)` }}>
             <Box component="canvas" ref={canvas} width={width} height={height}
               tabIndex={interactive ? 0 : -1} aria-label="Desktop screen. Focus to send keyboard input."
-              sx={{ display: "block", width: "auto", maxWidth: "100%", maxHeight: "65dvh", aspectRatio: `${width} / ${height}`, bgcolor: "action.hover", touchAction: "manipulation" }}
+              sx={{ display: "block", width: "100%", height: "auto", bgcolor: "action.hover", touchAction: "manipulation" }}
               onClick={event => {
                 const target = point(event.currentTarget, event.clientX, event.clientY);
                 if (target) {
@@ -280,14 +375,14 @@ function DesktopView({ session, stopping, onStop, onClose }: {
             }} /> : null}
           </Box>
         </Box>
-        {!ready && !frameError && !stopping ? <Typography role="status">Waiting for a desktop frame…</Typography> : null}
+        {(!ready || !currentFrame) && !frameError && !stopping ? <Typography role="status">Waiting for a desktop frame…</Typography> : null}
         {frameError ? <Alert severity="warning">{frameError}</Alert> : null}
         {inputError ? <Alert severity="warning" action={<Button disabled={!ready || stopping} onClick={() => {
           queue.reset(); setInputError(undefined);
         }}>Resume Input</Button>}>{inputError}</Alert> : null}
       </Stack>
     </DialogContent>
-    <DialogActions>
+    <DialogActions sx={{ flexWrap: "wrap", rowGap: 0.5 }}>
       <Box onKeyDown={event => { if (event.key === "Escape" && event.target instanceof HTMLTextAreaElement) event.stopPropagation(); }}>
       <BrowserKeyboard label="Desktop keyboard" disabled={!interactive} onKey={key => {
           if (session.app !== "desktop" || key === "Enter") send({ kind: "key", key: desktopKeys[key] ?? key });
@@ -298,6 +393,12 @@ function DesktopView({ session, stopping, onStop, onClose }: {
           } else send({ kind: "type", text: value });
         }} />
       </Box>
+      {session.awaitingForeground ? <Button disabled={!onApprove || approving || stopping} onClick={() => {
+        queue.reset();
+        onApprove?.();
+      }}>
+        {approving ? "Allowing foreground control…" : "Allow Foreground Control"}
+      </Button> : null}
       <Button onClick={onClose}>Close Viewer</Button>
       <Button color="error" variant="contained" disabled={stopping} onClick={() => {
         visibleRevision.current = undefined;
@@ -305,7 +406,7 @@ function DesktopView({ session, stopping, onStop, onClose }: {
         queue.reset();
         setReady(false);
         onStop();
-      }}>{stopping ? "Stopping…" : "Stop Desktop"}</Button>
+      }}>{stopping ? "Stopping…" : isMac ? "Take Over" : "Stop Desktop"}</Button>
     </DialogActions>
   </>;
 }
