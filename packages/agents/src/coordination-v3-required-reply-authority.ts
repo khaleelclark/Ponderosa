@@ -92,7 +92,6 @@ export function normalizeCoordinationReplyAuthority(value: unknown): Coordinatio
 
 const EXPLICIT_PROTOCOL_REPLY_KINDS = new Set([
   "human_message",
-  "managed_agent_opening",
   "required_reply_recovery",
   "coordination_outcome",
   "coordination_join_satisfied",

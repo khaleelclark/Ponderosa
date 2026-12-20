@@ -561,7 +561,6 @@ export function registerAgentCreationRoutes(
           audience: communication.audience,
           payload: {
             communication,
-            ...(sharedOpening && engines.get(request.body.engine)?.adapter.requiresOpeningReplyObligation ? { replyAuthority: { intent: "broadcast" } } : {}),
             dispatch: {
               conversationId: agent.conversationId ?? null,
               ...(sharedOpening ? {

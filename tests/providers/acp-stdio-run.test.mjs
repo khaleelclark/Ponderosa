@@ -451,6 +451,13 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
         assert.equal(sessions.length, phase);
         await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
         receipts.push(JSON.parse(await readFile(join(workspace, 'inert-checkpoint.json'), 'utf8')));
+        const runId = settled.runs.find(run => run.communicationEventId === checkpoint.inputMessageId).id;
+        const obligations = store.sqlite.prepare(
+          'SELECT state, satisfied_communication_id FROM required_reply_obligations WHERE run_id=?',
+        ).all(runId);
+        assert.deepEqual(obligations, phase === 1 ? [] : [{
+          state:'satisfied', satisfied_communication_id:receipts[1].eventId,
+        }]);
       }
       assert.equal(store.getCommunicationEvent(chat.projectId, receipts[0].eventId).intent, 'broadcast');
       assert.ok(['user_dm', 'direct_to_user'].includes(store.getCommunicationEvent(chat.projectId, receipts[1].eventId).intent));
@@ -490,7 +497,6 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
       storeFactory: root => store = new AgentStore(root),
       nativeAdapterForEngine: () => ({
         id:'antigravity', displayName:'Inert headless qualification', trustedSystemPromptChannel:'system',
-        requiresOpeningReplyObligation:true,
         listModels:() => [{id:'fixture', label:'Inert fixture'}], defaultModel:() => 'fixture',
         listEfforts:() => [{id:'medium', label:'Medium'}], defaultEffort:() => 'medium',
         capabilities:async () => ({persistentSessions:true, steering:false, commands:[], mcpServers:[], composerCapabilities:[]}),
@@ -528,6 +534,20 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
             await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
             await rename(index + '.held', index);
             assert.equal(launches, 1);
+          }
+          if (phase === 3) {
+            const run = nativeOptions.providerRun;
+            const checkpoint = createAntigravityCheckpointStore(store);
+            const owner = {agentId:nativeOptions.agentId, chatId:chat.id, workspace:stageConfig.workspace, profileId:stageConfig.profileId};
+            const rollback = Symbol('restore fixture rollback');
+            assert.throws(() => store.sqlite.transaction(() => {
+              const deleted = store.sqlite.prepare(`
+                DELETE FROM required_reply_obligations WHERE satisfied_communication_id=?
+              `).run(launcher.checkpointFor(owner.agentId).replyId);
+              assert.equal(deleted.changes, 1);
+              assert.throws(() => checkpoint.restore(run, owner, nativeOptions.resumeSessionId), /checkpoint is unverified/);
+              throw rollback;
+            })(), error => error === rollback);
           }
           const session = await launcher.openSession(nativeOptions);
           if (phase === 2) {

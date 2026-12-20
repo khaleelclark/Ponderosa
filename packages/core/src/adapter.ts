@@ -610,8 +610,6 @@ export interface Adapter {
   readonly contextRecoverySupport?: Readonly<ProviderContextRecoverySupport>;
   /** Item-scoped response candidates; explicit host reply authorization remains required. */
   readonly supportsVoiceReplyStream?: boolean;
-  /** Ordinary Chat openings require a persisted canonical reply obligation before submission. */
-  readonly requiresOpeningReplyObligation?: boolean;
   id: EngineId; // "codex" | "claude"
   displayName: string;
   /** Ponderosa-dispatched slash command that opens this adapter's quota reader. */

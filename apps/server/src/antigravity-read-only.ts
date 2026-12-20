@@ -86,7 +86,7 @@ export async function registerReadOnlyAntigravity(
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
-      modelSpecificEfforts: true, requiresOpeningReplyObligation: true,
+      modelSpecificEfforts: true,
       listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
       listEfforts: () => [],
       async *seed() { throw new Error("Antigravity requires a managed read-only Run."); },
