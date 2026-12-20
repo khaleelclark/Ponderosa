@@ -39,3 +39,25 @@ unlock has not been qualified. If the keyring starts locked, unlock it as the
 Engine account before rechecking. The keyring passphrase stays on the host.
 
 See [Google's Antigravity keyring guidance](https://antigravity.google/docs/cli/troubleshooting/#authorize-keyring-permissions).
+
+## Antigravity managed Chat scope
+
+The enrolled Antigravity 1.6.1 lane on Pine and Saguaro supports human
+plain-text Chat with Gemini Hydrogen Medium. The scoped Run broker provides
+Chat status and canonical replies. Restart continuation uses completed
+Ponderosa turns in a fresh native conversation. A stopped or uncertain
+generation cannot supply a recovery checkpoint.
+
+Installed `agy models` probes returned a model inventory. A listed model
+still needs verification in the enrolled launch. Dynamic headless model
+discovery remains gated until its process can be bound to the inspected
+binary, workspace, and profile. ACP sign-in diagnostics report their own
+model choices and effort settings.
+
+| Capability | Current limit |
+| --- | --- |
+| File creation and editing | The enrolled lane is read-only. A Pine native fixture exercised workspace Allow, a matching Deny, and an unapproved Ask. Qualifying normal Chat writes requires a provider-only workspace boundary and revocation through observed process drain. Pine's ordinary workspace shares a filesystem with other paths, and its private dedicated-mount probe could not share the mount with a separately confined provider child. Saguaro has no qualified filesystem boundary for its existing Aqua account. |
+| Terminal | The tested Antigravity sandbox controls do not establish a fail-closed sandbox-only launch for the enrolled accounts. |
+| External MCP, connected plugins, and Computer Use | These require qualified Run-scoped tool and permission bindings. The enrolled broker exposes only Chat status and canonical reply. |
+| Branches and subagents | The enrolled runtime admits human Chat. It cannot execute Branch workflow targets or managed Agent-to-Agent work through that lane. Native Antigravity subagents remain outside the qualified tool set. |
+| Attachments and voice replies | The enrolled lane accepts plain text. Local dictation can still produce text for the composer. |
