@@ -199,7 +199,19 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
       ...options, dynamicTools: binding.tools, handleDynamicToolCall: binding.handle,
     }, run);
     const text = 'Exact Run broker reply';
-    const binding = bindingFor(options.providerRun);
+    const committed = Promise.withResolvers();
+    const releaseReceipt = Promise.withResolvers();
+    const binding = createFreshRunToolBinding({
+      run: options.providerRun, tools: options.dynamicTools, assertCurrent,
+      async handle(call) {
+        const result = await options.handleDynamicToolCall(call);
+        if (call.name === 'ponderosa_message' && result.success) {
+          committed.resolve(JSON.parse(result.text));
+          await releaseReceipt.promise;
+        }
+        return result;
+      },
+    });
     const wrongFence = bindingFor({ ...options.providerRun, fence: options.providerRun.fence + 1 });
     wrongFence.openAfterOrderedInput();
     await bind(wrongFence, async rpc => {
@@ -232,21 +244,32 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
       assert.deepEqual(new Set((await rpc('tools/list')).tools.map(tool => tool.name)),
         new Set(['ponderosa_message', 'ponderosa_workspace_chat_status']));
       denied(await tools.read(chat.id), 401);
+      denied(await tools.message({ text: 'Pre-input reply must not publish' }), 401);
       binding.openAfterOrderedInput();
       assert.equal(successful(await tools.read(chat.id)).chat.id, chat.id);
       assert.equal((await tools.message({ text, intent: 'broadcast' })).isError, true);
-      receipt = successful(await tools.message({ text, idempotencyKey: 'fresh-broker-reply' }));
-      binding.revoke();
+      const lostReceipt = tools.message({ text, idempotencyKey: 'fresh-broker-reply' });
+      try {
+        receipt = await Promise.race([
+          committed.promise,
+          lostReceipt.then(() => assert.fail('Broker returned before the canonical reply was observed')),
+        ]);
+        binding.revoke();
+        f.ok(await f.api('POST', '/api/agents/' + agent.id + '/cancel',
+          { targetRunId: options.providerRun.runId, idempotencyKey: randomUUID() }));
+      } finally {
+        releaseReceipt.resolve();
+      }
+      denied(await lostReceipt, 401);
       assert.throws(binding.openAfterOrderedInput, /cannot reopen/);
       denied(await tools.message({ text: 'Revoked endpoint must not publish' }), 401);
-
-      f.ok(await f.api('POST', '/api/agents/' + agent.id + '/cancel',
-        { targetRunId: options.providerRun.runId, idempotencyKey: randomUUID() }));
       await until(() => !session.isAlive(), 'fresh provider process drained');
     });
     await f.reopen();
     const replies = store.readCommunicationEvents(chat.projectId).filter(event =>
       event.sender.kind === 'agent' && event.sender.agentId === agent.id);
     assert.deepEqual(replies.map(event => [event.eventId, event.text]), [[receipt.eventId, text]]);
+    const row = store.sqlite.prepare('SELECT payload_json FROM runtime_communications WHERE id=?').get(receipt.eventId);
+    assert.equal(JSON.parse(row.payload_json).communication.text, text);
   }, { onProviderOpen: value => options = value, storeFactory: root => store = new AgentStore(root) });
 });

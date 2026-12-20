@@ -9,6 +9,7 @@ import { AntigravityAdapter, AntigravityHeadlessSession } from "../dist/index.js
 const executable = `#!${process.execPath}
 const assert = require("node:assert/strict");
 const { createInterface } = require("node:readline");
+const { writeSync } = require("node:fs");
 assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
 assert.ok(process.argv.includes("--no-server"));
 assert.ok(process.argv.includes("--disable-slash-commands"));
@@ -36,6 +37,13 @@ createInterface({ input: process.stdin }).on("line", line => {
   step((turn - 1) * 2, "user_input");
   step((turn - 1) * 2 + 1, "agent_response", {text_delta:"answer " + turn});
   if (message.content === "hold") return;
+  if (message.content === "exit without result") process.exit(0);
+  if (message.content === "exit after result") {
+    writeSync(1, JSON.stringify({ event:"result", result:{
+      conversation_id:session, status:"SUCCESS", num_turns:turn, response:"final before exit",
+    }}) + "\\n");
+    process.exit(0);
+  }
   if (message.content === "tool activity") step(3, "tool");
   result(turn, message.content === "foreign" ? "foreign-conversation" : session);
 });
@@ -95,7 +103,7 @@ test("headless serial turns retain exact conversation and reject duplicate warm 
 });
 
 test("headless failure and Stop withhold a success receipt and drain the owned process", fixtureOptions, async t => {
-  for (const prompt of ["no acceptance", "foreign", "hold", "tool activity"]) {
+  for (const prompt of ["no acceptance", "foreign", "hold", "tool activity", "exit without result"]) {
     const { bin, options } = fixture(t);
     const session = AntigravityHeadlessSession.open(bin, options);
     const iterator = session.events[Symbol.asyncIterator]();
@@ -144,4 +152,63 @@ test("fresh headless binding opens only on ordered input, revokes on Stop and ne
   assert.deepEqual(lifetime, ["write", "open", "revoke"]);
   assert.equal(session.isAlive(), false);
   await assert.rejects(session.startTurn({ prompt: "second", kind: "user_message" }), /idle, live process/);
+});
+
+test("headless observes immediate root exit before draining its final frame", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const observed = [];
+  let closing;
+  const session = AntigravityHeadlessSession.open(bin, {
+    ...options,
+    onRuntimeRootExit(detail) {
+      observed.push(detail);
+      // The host immediately detaches and begins teardown on root exit.
+      closing = session.close();
+    },
+  });
+  const iterator = session.events[Symbol.asyncIterator]();
+  // Hold reads until Node's exit handling flushes the pipe.
+  session.child.stdout.pause();
+  await session.startFreshTurn({
+    prompt: "exit after result", kind: "user_message",
+    onVerifiedInput() { assert.equal(observed[0]?.outputDraining, true); },
+  }, {
+    openAfterOrderedInput() { assert.fail("An exited root must not release the broker"); },
+    revoke() {},
+  });
+  const events = await throughTerminal(iterator);
+  assert.equal(events.at(-1).type, "turn_done");
+  assert.equal(events.find(event => event.type === "response_text").text, "final before exit");
+  assert.equal(observed[0].exitCode, 0);
+  await closing;
+  assert.equal(session.isAlive(), false);
+  assert.equal((await iterator.next()).done, true);
+});
+
+test("headless acceptance deadline revokes the fresh broker and leaves the outcome unknown", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const session = AntigravityHeadlessSession.open(bin, options);
+  const iterator = session.events[Symbol.asyncIterator]();
+  const lifetime = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await session.startFreshTurn({
+      prompt: "hold", kind: "user_message",
+      onVerifiedInput() { assert.fail("An input step alone is no terminal receipt"); },
+    }, {
+      openAfterOrderedInput: () => lifetime.push("open"),
+      revoke: () => lifetime.push("revoke"),
+    });
+    assert.equal((await iterator.next()).value.type, "text");
+    assert.deepEqual(lifetime, ["open"]);
+    t.mock.timers.tick(5 * 60_000);
+    assert.deepEqual(lifetime, ["open", "revoke"]);
+  } finally {
+    t.mock.timers.reset();
+  }
+  const events = await throughTerminal(iterator);
+  assert.equal(events.at(-1).terminalStatus, "unknown");
+  assert.match(events.at(-1).message, /timed out after native input/);
+  await session.close();
+  assert.equal(session.isAlive(), false);
 });

@@ -23,6 +23,8 @@ interface FreshTurnLifetime {
 }
 
 const startupTimeoutMs = 20_000;
+const acceptedTurnTimeoutMs = 5 * 60_000;
+const rootOutputDrainMs = 1_000;
 const turnOutputLimit = 4 * 1024 * 1024;
 const lockedSettings = {
   permissions: { deny: ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
@@ -40,6 +42,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   private turns = 0;
   private closed = false;
   private freshOnly = false;
+  private rootDrain?: Promise<void>;
+  private finishRootDrain?: () => void;
   private active?: {
     id: string;
     input: RuntimeTurnInput;
@@ -94,11 +98,32 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     this.handle = runtimeProcessHandle(this.child, { label: "Antigravity headless", termGraceMs: 1_000 }, contained.authority);
     this.child.stderr?.resume();
     this.child.stdout?.on("data", (chunk: Buffer) => this.consume(chunk));
-    this.child.stdin?.on("error", () => this.fail("Antigravity headless input transport failed"));
+    this.child.stdout?.on("error", () => this.fail("Antigravity headless output transport failed"));
+    this.child.stdin?.on("error", () => {
+      if (!this.rootDrain) this.fail("Antigravity headless input transport failed");
+    });
     const rootExit = (exitCode?: number | null, signal?: string | null) => {
-      if (this.closed) return;
-      this.fail("Antigravity headless exited before its outcome was confirmed");
-      options.onRuntimeRootExit({ exitCode, signal });
+      if (this.closed || this.rootDrain) return;
+      const stdout = this.child.stdout;
+      this.rootDrain = new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          stdout?.off("end", finish);
+          this.finishRootDrain = undefined;
+          resolve();
+        };
+        const timer = setTimeout(finish, rootOutputDrainMs);
+        this.finishRootDrain = finish;
+        stdout?.once("end", finish);
+        if (!stdout || stdout.readableEnded) finish();
+      });
+      // Host teardown can start immediately. Retain only the bounded output drain.
+      this.revokeTurnLifetime();
+      try {
+        options.onRuntimeRootExit({ exitCode, signal, outputDraining: true });
+      } finally {
+        void this.close().catch(() => undefined);
+      }
     };
     this.child.once("error", () => rootExit());
     this.child.once("exit", rootExit);
@@ -118,9 +143,22 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   isAlive() { return this.handle.isAlive(); }
 
   async close(): Promise<void> {
+    if (this.rootDrain) {
+      await this.rootDrain;
+      if (this.active) {
+        this.events.push({ type: "error", terminalStatus: "unknown",
+          message: "Antigravity headless exited before its outcome was confirmed" });
+      }
+    }
+    await this.closeTransport();
+  }
+
+  private async closeTransport(): Promise<void> {
     this.closed = true;
     this.clearTurn();
     this.events.end();
+    this.finishRootDrain?.();
+    this.child.stdout?.destroy();
     this.options.signal.removeEventListener("abort", this.abort);
     await this.handle.close();
     rmSync(this.capture, { recursive: true, force: true });
@@ -141,7 +179,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   }
 
   private async submit(input: RuntimeTurnInput, lifetime?: FreshTurnLifetime): Promise<{ turnId: string }> {
-    if (this.freshOnly || (lifetime && this.turns !== 0) || this.closed || this.active || !this.child.stdin?.writable) {
+    if (this.freshOnly || (lifetime && this.turns !== 0) || this.closed || this.rootDrain || this.active || !this.child.stdin?.writable) {
       throw new Error("Antigravity headless requires an idle, live process");
     }
     if (input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
@@ -176,20 +214,28 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       this.events.push({ type: "error", terminalStatus: "unknown",
         message: "Antigravity headless was stopped without a native cancellation receipt" });
     }
-    await this.close();
+    await this.closeTransport();
+  }
+
+  private revokeTurnLifetime(): void {
+    const turn = this.active;
+    if (turn?.lifetime) {
+      const lifetime = turn.lifetime;
+      turn.lifetime = undefined;
+      lifetime.revoke();
+    }
   }
 
   private clearTurn(): void {
-    const turn = this.active;
+    clearTimeout(this.active?.timeout);
+    this.revokeTurnLifetime();
     this.active = undefined;
-    clearTimeout(turn?.timeout);
-    turn?.lifetime?.revoke();
   }
 
   private fail(message: string): void {
     if (this.closed) return;
     this.events.push({ type: "error", terminalStatus: "unknown", message });
-    void this.close().catch(() => undefined);
+    void this.closeTransport().catch(() => undefined);
   }
 
   private consume(chunk: Buffer): void {
@@ -241,10 +287,9 @@ export class AntigravityHeadlessSession implements RuntimeSession {
         this.step = index;
         turn.inputStep = index;
         clearTimeout(turn.timeout);
-        if (turn.lifetime) {
-          if (index !== 0) throw new Error("Fresh native input did not start at its first step");
-          turn.lifetime.openAfterOrderedInput();
-        }
+        turn.timeout = setTimeout(() => this.fail("Antigravity headless timed out after native input"), acceptedTurnTimeoutMs);
+        if (this.freshOnly && index !== 0) throw new Error("Fresh native input did not start at its first step");
+        turn.lifetime?.openAfterOrderedInput();
       } else if (turn.inputStep !== undefined && index > turn.inputStep && index >= this.step) {
         this.step = index;
         if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
