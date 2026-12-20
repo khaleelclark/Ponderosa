@@ -43,7 +43,7 @@ jobs:
       - name: Verify Antigravity authentication and admission
         run: >-
           node --import ./tests/shared/workspace-resolution.mjs --test
-          --test-name-pattern='Antigravity|optional providers'
+          --test-name-pattern='Antigravity|optional providers|Agent creation and settings reject a blocked runtime'
           tests/providers/provider-access.test.mjs
       - name: Verify Chat archive and storage custody
         run: |

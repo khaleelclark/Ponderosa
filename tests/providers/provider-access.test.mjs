@@ -161,11 +161,20 @@ test('Antigravity sign-in can be rechecked while managed work remains blocked', 
   let nativeCalls = 0;
   const unexpectedNativeCall = async () => { nativeCalls++; throw new Error('Unexpected native call'); };
   let authenticated = false;
-  registration.authStatus = async () => ({ authenticated });
+  let authChecks = 0;
+  registration.authStatus = async () => {
+    authChecks++;
+    return { authenticated };
+  };
   registration.availabilityProbe = unexpectedNativeCall;
   registration.adapter.discoverModelCatalog = unexpectedNativeCall;
   const app = createServer({ dataDir: root, logger: false, engines: [registration] });
   try {
+    for (let index = 0; index < 2; index++) {
+      const passive = await app.inject({ url: '/api/engines' });
+      assert.equal(passive.json()[0].authentication, 'checking');
+    }
+    assert.equal(authChecks, 0, 'Passive status must never open an auth session on a cache miss');
     for (const request of [
       { url: '/api/engines' },
       { method: 'POST', url: '/api/engines/antigravity/recheck' },

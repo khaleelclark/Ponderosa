@@ -205,8 +205,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       }
       auth = registration.authStatus
         ? await engineAuthStatuses.read(id, registration.authStatus,
-          (providerEnabled(id) || (Boolean(registration.managedRuntimeUnavailableReason)
-            && context.workspace.getPreferences().providerAvailability[id] !== false)) && resources?.state !== "held")
+          !registration.managedRuntimeUnavailableReason && providerEnabled(id) && resources?.state !== "held")
         : { authenticated: true, detail: "runtime registered (authentication status not reported)" };
       resources = context.resourceAdmission?.snapshot(activeRuns.size);
     } catch (error) {
@@ -228,7 +227,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     }
     const unknown = auth.status === "unknown";
     const checking = unknown && auth.reason === "probe_pending";
-    const authDetail = checking ? resources?.state === "held"
+    const authDetail = checking ? registration.managedRuntimeUnavailableReason
+      ? "Use Recheck Sign-In to verify this host’s provider session."
+      : resources?.state === "held"
       ? "Provider sign-in check is deferred while waiting for host resources."
       : "Provider sign-in check is pending."
       : unknown ? "Provider authentication could not be checked."
