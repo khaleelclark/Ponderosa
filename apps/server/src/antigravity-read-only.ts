@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AgentStore } from "@ponderosa/agents";
 import type { Adapter, EngineRegistration } from "@ponderosa/core";
 import { resolveAntigravityBinary } from "@ponderosa/engines";
+import { createAntigravityCheckpointStore } from "./antigravity-checkpoint.js";
 import { createAntigravityStagedRunLauncher } from "./routes/antigravity-staged-run.js";
 
 // Installed Darwin 1.6.1 Aqua qualification with the packaged Swarm inventory.
@@ -99,15 +100,9 @@ export async function registerReadOnlyAntigravity(
         }
         if (!scoped) scoped = { chatId: agent.conversationId, launcher: createAntigravityStagedRunLauncher({
           bin: bin!, workspace, chatId: agent.conversationId, profileId: baseHash!, permissions, verifyNativeInventory,
+          durableCheckpoint: createAntigravityCheckpointStore(store),
         }) };
-        const checkpoint = scoped.launcher.checkpointFor(agent.id);
-        const reply = checkpoint && store.getCommunicationEvent(agent.projectId, checkpoint.replyId);
-        if (checkpoint && (!store.getCommunicationEvent(agent.projectId, checkpoint.inputMessageId) ||
-            reply?.sender.kind !== "agent" || reply.sender.agentId !== agent.id)) {
-          throw new Error("Antigravity could not verify the staged checkpoint's canonical input and reply.");
-        }
-        return scoped.launcher.openSession(options, checkpoint
-          ? { inputId: checkpoint.inputMessageId, replyId: checkpoint.replyId } : undefined);
+        return scoped.launcher.openSession(options);
       },
     };
     return {

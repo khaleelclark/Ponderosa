@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS } from '@ponderosa/core';
+import { createAntigravityCheckpointStore } from "../../apps/server/dist/antigravity-checkpoint.js";
 import { createAntigravityStagedRunLauncher } from '../../apps/server/dist/routes/antigravity-staged-run.js';
 import { createFreshRunToolBinding } from '../../apps/server/dist/routes/fresh-run-tool-binding.js';
 import { fixtureTestOptions, until, withFixture } from '../shared/fixture.mjs';
@@ -349,6 +350,7 @@ async function run() {
     const {event, message:{content}} = JSON.parse(line);
     assert.equal(event, 'user');
     assert.match(content, new RegExp('Fixture input ' + phase));
+    if (phase > 1) assert.equal(content.includes('Fixture input 1'), false);
     assert.equal(content.includes('Host fixture rule ' + phase), false);
     const before = await call(serverUrl, 'tools/call', message('pre-input is forbidden'));
     assert.equal(JSON.parse(before.content[0].text).statusCode, 401);
@@ -388,9 +390,9 @@ async function run() {
 run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack)); process.exit(1); });
 `;
 
-test('staged headless launcher rotates a real server Run broker and enforces exact continuation',
+test('staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
   { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
-    let launcher, chat, store, phase = 0, nativeOptions;
+    let launcher, chat, store, stageConfig, phase = 0, nativeOptions;
     const sessions = [];
     await withFixture(t, async f => {
       const root = await realpath(f.root);
@@ -400,12 +402,12 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       await writeFile(bin, inertHeadless, {mode:0o700});
       chat = f.ok(await f.api('POST', '/api/chats',
         { label:'Staged headless', defaultEngine:'codex', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
-      launcher = createAntigravityStagedRunLauncher({
+      stageConfig = {
         bin, workspace, chatId:chat.id, profileId:'inert-native-profile', permissions: {
           allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
           deny:['command(*)', 'mcp(native/deny_fixture)'],
         },
-      });
+      };
       const agent = await f.createIdleAgent(chat, 'Staged fixture');
       f.ok(await f.api('PUT', '/api/agents/' + agent.id + '/capabilities', {
         revision: 0, restrictedCapabilityIds: [CAPABILITY_IDS.filesystemWrite],
@@ -413,6 +415,13 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       const receipts = [];
       let previous = [];
       for (phase of [1, 2]) {
+        if (phase === 2) {
+          const oldStore = store;
+          launcher = undefined;
+          await f.reopen();
+          assert.notEqual(store, oldStore);
+          assert.equal(store.resumeSessionId(agent.id), '15d81049-e995-4a29-b60c-35c7ae8dba5e');
+        }
         await f.send(agent.id, 'Fixture input ' + phase);
         const settled = await f.settled(agent.id, previous).catch(async error => {
           t.diagnostic(JSON.stringify(store.readEvents(agent.id).map(entry => entry.event).filter(event => event.type === 'error')));
@@ -427,13 +436,10 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
         assert.equal(checkpoint.completedTurns, phase);
         assert.equal(checkpoint.inputMessageId, settled.runs.find(run => run.title === 'Fixture input ' + phase).communicationEventId);
         assert.equal(launcher.sealedCheckpointFor(agent.id).profileId, 'inert-native-profile');
-        await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:checkpoint.sessionId },
-          {inputId:checkpoint.inputMessageId, replyId:'foreign-cursor'}), /exact checkpoint unavailable/);
         assert.equal(sessions[phase - 1].isAlive(), false);
         assert.equal(sessions.length, phase);
         await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
         receipts.push(JSON.parse(await readFile(join(workspace, 'inert-checkpoint.json'), 'utf8')));
-        await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:randomUUID() }), /exact checkpoint unavailable/);
       }
       assert.notEqual(receipts[0].serverUrl, receipts[1].serverUrl);
       assert.notEqual(sessions[0].processIdentity.pid, sessions[1].processIdentity.pid);
@@ -448,8 +454,17 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       await until(() => sessions[2] && !sessions[2].isAlive(), 'wrong-step process drained');
       assert.equal(launcher.checkpointFor(agent.id), undefined);
       assert.deepEqual(launcher.sealedCheckpointFor(agent.id), lastSeal);
-      await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:undefined }), /exact checkpoint unavailable/);
+      launcher = undefined;
       await f.reopen();
+      phase = 4;
+      await f.send(agent.id, 'Fixture input 4');
+      await f.reopen();
+      const next = store.sqlite.prepare(`
+        SELECT state FROM agent_activations WHERE agent_id=? AND json_extract(payload_json,'$.communication.text')=?
+      `).get(agent.id, 'Fixture input 4');
+      assert.equal(next.state, 'pending');
+      assert.equal((await f.detail(agent.id)).runs.some(run => run.title === 'Fixture input 4'), false);
+      assert.equal(sessions.length, 3);
       const events = store.readCommunicationEvents(chat.projectId)
         .filter(event => event.sender.kind === 'agent' && event.sender.agentId === agent.id);
       assert.deepEqual(events.map(event => [event.eventId, event.text]),
@@ -468,12 +483,11 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
         async *seed() { throw new Error('Expected a staged session'); },
         async *continue() { throw new Error('Expected a staged session'); },
         async openSession(options) {
-          // The fixture owns the checkpoint cursor. The product's retained
-          // native-continuation path remains gated.
-          const checkpoint = launcher.checkpointFor(options.agentId);
+          launcher ??= createAntigravityStagedRunLauncher({
+            ...stageConfig, durableCheckpoint: createAntigravityCheckpointStore(store),
+          });
           nativeOptions = {
-            ...options, history:[],
-            resumeSessionId:checkpoint?.sessionId,
+            ...options,
             systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
             capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
@@ -483,8 +497,10 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
             capabilityRestrictions: { ...nativeOptions.capabilityRestrictions,
               restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite, 'unknown.fixture'] },
           }), /cannot enforce a requested capability restriction/);
-          const session = await launcher.openSession(nativeOptions, checkpoint
-            ? {inputId:checkpoint.inputMessageId, replyId:checkpoint.replyId} : undefined);
+          if (phase === 2) await assert.rejects(launcher.openSession({
+            ...nativeOptions, resumeSessionId:randomUUID(),
+          }), /checkpoint is unverified/);
+          const session = await launcher.openSession(nativeOptions);
           sessions.push(session);
           return session;
         },
