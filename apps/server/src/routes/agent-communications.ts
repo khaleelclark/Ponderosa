@@ -1,4 +1,4 @@
-import { matchesFreshRunToolBinding, recordFreshRunReply } from "./fresh-run-tool-binding.js";
+import { freshRunBroadcastKey, matchesFreshRunToolBinding, recordFreshRunReply } from "./fresh-run-tool-binding.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
@@ -550,9 +550,10 @@ export function registerAgentCommunicationRoutes(
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
       return reply.code(400).send({ error: "idempotencyKey must be 200 characters or fewer" });
     }
+    const hostReplyKey = freshRunBroadcastKey(capability, intent);
     // Probe the original inferred-reply receipt even when a retry now names
     // its route explicitly (the Run may have acquired another reply route).
-    const replayIdempotencyKey = requestedIdempotencyKey ?? derivedRunActionKey(capability.runId, "reply", {
+    const replayIdempotencyKey = hostReplyKey ?? requestedIdempotencyKey ?? derivedRunActionKey(capability.runId, "reply", {
       authority: selectedReplyAuthority,
       fingerprint: candidateRequiredReplyFingerprint,
     });
@@ -666,7 +667,7 @@ export function registerAgentCommunicationRoutes(
     if (inferredReplyFingerprint && previousRequiredReplyFingerprint && previousRequiredReplyFingerprint !== inferredReplyFingerprint) {
       return reply.code(409).send({ error: "this request already has its required reply; supply an idempotencyKey for an additional advanced communication" });
     }
-    const idempotencyKey = requestedIdempotencyKey || (inferredReplyFingerprint
+    const idempotencyKey = hostReplyKey || requestedIdempotencyKey || (inferredReplyFingerprint
       ? derivedRunActionKey(capability.runId, "reply", {
           authority: selectedReplyAuthority,
           fingerprint: inferredReplyFingerprint,

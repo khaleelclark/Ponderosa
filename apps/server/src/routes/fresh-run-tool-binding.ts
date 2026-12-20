@@ -20,6 +20,12 @@ export function matchesFreshRunToolBinding(capability: AgentMessageCapability, r
     binding.isCurrent());
 }
 
+// A scoped Broadcast can be the only reply even without a required-reply obligation.
+export function freshRunBroadcastKey(capability: AgentMessageCapability, intent: string): string | undefined {
+  const binding = dispatch.getStore();
+  if (intent === "broadcast" && binding && ownsBinding(binding, capability)) return "fresh-run-broadcast";
+}
+
 /** Capture the durable receipt at the route's commit boundary, before any
  * projection or transport await. It stays in host custody after revocation. */
 export function recordFreshRunReply(capability: AgentMessageCapability, eventId: string): void {

@@ -382,9 +382,19 @@ async function run() {
     assert.equal(read.isError, false);
     assert.equal(JSON.parse(read.content[0].text).chat.id, process.env.STAGED_CHAT);
     const note = 'Durable staged reply ' + phase;
-    const reply = await call(serverUrl, 'tools/call', message(note));
+    const openingReply = {name:'ponderosa_message', arguments:{text:note}};
+    // Discard the first opening receipt, then retry the same unkeyed call.
+    if (phase === 1) await call(serverUrl, 'tools/call', openingReply);
+    const reply = await call(serverUrl, 'tools/call', phase === 1 ? openingReply : message(note));
     assert.equal(reply.isError, false);
-    const eventId = JSON.parse(reply.content[0].text).eventId;
+    const receipt = JSON.parse(reply.content[0].text);
+    if (phase === 1) {
+      assert.equal(receipt.replayed, true);
+      const second = await call(serverUrl, 'tools/call', message('different opening reply'));
+      assert.equal(second.isError, true);
+      assert.equal(JSON.parse(second.content[0].text).statusCode, 409);
+    }
+    const eventId = receipt.eventId;
     fs.writeFileSync('native/conversations/' + session + '.db', 'native conversation at turn ' + phase);
     fs.writeFileSync('native/conversation_summaries.db', 'native index at turn ' + phase);
     fs.writeFileSync('native/presence/' + session + '.lock', 'stable presence fixture');
