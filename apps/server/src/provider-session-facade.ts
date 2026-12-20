@@ -29,6 +29,10 @@ const MAX_RATE_LIMIT_LINE_CHARACTERS = 1_024;
 const UNSAFE_IDENTITY_CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 const stagedIdentityOwners = new WeakMap<RuntimeSession, object>();
 
+export function hasProviderOwnedCheckpoint(session: RuntimeSession): boolean {
+  return stagedIdentityOwners.has(session);
+}
+
 /** Staged headless init may omit the native ID. Resolve it from the exact
  * runtime only when its ordered input frame has supplied it. */
 export function providerInputSessionIdentifier(session: RuntimeSession): string | undefined {

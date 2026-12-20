@@ -12,6 +12,7 @@ import { LauncherRecordAuthority, validateLauncherRecord } from "./launcher-reco
 import { installProcessShutdownHandlers } from "./shutdown.js";
 import { assertProductionBuildIdentity } from "./build-identity.js";
 import { installLauncherRunningLogs } from "./launcher-running-logs.js";
+import { registerReadOnlyAntigravity } from "./antigravity-read-only.js";
 
 // Installed launcher output is capped per write throughout the daemon's life.
 // Source/systemd launches without a launcher root retain their normal streams.
@@ -107,7 +108,12 @@ try {
 if (process.env.PONDEROSA_SHUTDOWN_RECOVERY !== "1") installLauncherRunningLogs(process.env.PONDEROSA_LAUNCHER_DATA_DIR);
 
 let app: ReturnType<typeof createServer>;
-try { app = createServer({
+try {
+const antigravityWorkspace = process.env.PONDEROSA_ANTIGRAVITY_READ_ONLY_WORKSPACE;
+const engines = await Promise.all(defaultEngineRegistrations().map(registration =>
+  antigravityWorkspace && registration.adapter.id === "antigravity" && !shutdownRecovery
+    ? registerReadOnlyAntigravity(registration, store, antigravityWorkspace) : registration));
+app = createServer({
   dataDir: storeRoot,
   ...(localMemory ? {localMemory} : {}),
   reportedDataDir: process.env.PONDEROSA_REPORTED_DATA_DIR ?? config.dataDir,
@@ -118,7 +124,7 @@ try { app = createServer({
   launcherDataDir: process.env.PONDEROSA_LAUNCHER_DATA_DIR,
   launcherGeneration: process.env.PONDEROSA_LAUNCHER_GENERATION,
   launcherRecords,
-  engines: defaultEngineRegistrations(),
+  engines,
   webDist,
   networkSecurity: config.networkSecurity,
   operatorOrigins: config.operatorOrigins,

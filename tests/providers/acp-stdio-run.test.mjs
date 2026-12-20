@@ -307,9 +307,14 @@ const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undef
 assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
 assert.equal(value('--model'), 'fixture');
 assert.equal(value('--effort'), 'medium');
-const { permissions } = JSON.parse(value('--settings'));
+const { permissions, agentMode, toolPermission, allowNonWorkspaceAccess } = JSON.parse(value('--settings'));
+assert.equal(agentMode, '');
+assert.equal(toolPermission, 'request-review');
+assert.equal(allowNonWorkspaceAccess, false);
+assert.equal(value('--agent'), 'ponderosa-read-only');
+assert.match(fs.readFileSync('.agents/agents/ponderosa-read-only.md', 'utf8'), /tools:\\n  - read_file\\nexcludeDefaultComponents: true/);
 assert.deepEqual(permissions.ask, ['mcp(native/ask_fixture)']);
-assert.deepEqual(permissions.deny, ['command(*)', 'mcp(native/deny_fixture)']);
+assert.deepEqual(permissions.deny, ['command(*)', 'mcp(native/deny_fixture)', 'read_url(*)', 'execute_url(*)', 'write_file(*)', 'mcp(dormant_connector/*)']);
 assert.ok(permissions.allow.includes('mcp(native/allow_fixture)'));
 assert.ok(permissions.allow.includes('mcp(ponderosa_run/ponderosa_message)'));
 const rule = fs.readFileSync('.agents/rules/ponderosa.md', 'utf8');
@@ -340,7 +345,7 @@ async function run() {
   assert.equal(await call(serverUrl, 'tools/list', {}, {origin:'https://invalid.example'}), 403);
   const names = (await call(serverUrl, 'tools/list', {})).tools.map(tool => tool.name).sort();
   assert.deepEqual(names, ['ponderosa_message', 'ponderosa_workspace_chat_status']);
-  send({ event:'init', init:{cwd:process.cwd()} });
+  send({ event:'init', init:{cwd:process.cwd(), permission_mode:'request-review', agent:'ponderosa-read-only'} });
   for await (const line of createInterface({input:process.stdin})) {
     const {event, message:{content}} = JSON.parse(line);
     assert.equal(event, 'user');
@@ -403,6 +408,9 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
         },
       });
       const agent = await f.createIdleAgent(chat, 'Staged fixture');
+      f.ok(await f.api('PUT', '/api/agents/' + agent.id + '/capabilities', {
+        revision: 0, restrictedCapabilityIds: [CAPABILITY_IDS.filesystemWrite],
+      }));
       const receipts = [];
       let previous = [];
       for (phase of [1, 2]) {
@@ -469,7 +477,13 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
             resumeSessionId:checkpoint?.sessionId,
             systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
+            capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
           };
+          if (phase === 1) await assert.rejects(launcher.openSession({
+            ...nativeOptions,
+            capabilityRestrictions: { ...nativeOptions.capabilityRestrictions,
+              restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite, 'unknown.fixture'] },
+          }), /cannot enforce a requested capability restriction/);
           const session = await launcher.openSession(nativeOptions, checkpoint
             ? {inputId:checkpoint.inputMessageId, replyId:checkpoint.replyId} : undefined);
           sessions.push(session);

@@ -9,6 +9,7 @@ import { createFreshRunToolBinding } from "./fresh-run-tool-binding.js";
 type Binding = ReturnType<typeof createFreshRunToolBinding>;
 type Permissions = { allow: string[]; ask: string[]; deny: string[] };
 const serverName = "ponderosa_run";
+const nativeAgent = "ponderosa-read-only";
 const bodyLimit = 64 * 1024;
 const protocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -93,6 +94,7 @@ export function createAntigravityStagedRunLauncher(config: {
   chatId: string;
   profileId: string;
   permissions: Permissions;
+  verifyNativeInventory?(workspace: string): Promise<void>;
 }) {
   const permissions = config.permissions;
   if (Object.keys(permissions).sort().join(",") !== "allow,ask,deny" ||
@@ -142,7 +144,9 @@ export function createAntigravityStagedRunLauncher(config: {
       });
       const directory = join(workspace, ".agents");
       const rulesDir = join(directory, "rules");
+      const agentsDir = join(directory, "agents");
       const rules = join(rulesDir, "ponderosa.md");
+      const agentDefinition = join(agentsDir, nativeAgent + ".md");
       const mcp = join(directory, "mcp_config.json");
       let owned: Awaited<ReturnType<typeof lstat>> | undefined;
       const stageEntries = new Map<string, Awaited<ReturnType<typeof lstat>>>();
@@ -174,6 +178,7 @@ export function createAntigravityStagedRunLauncher(config: {
         occupied = false;
       })();
       try {
+        await config.verifyNativeInventory?.(workspace);
         const workspaceStat = await lstat(workspace);
         if (await realpath(workspace) !== workspace || !workspaceStat.isDirectory() ||
             workspaceStat.uid !== process.getuid?.() || (workspaceStat.mode & 0o022) !== 0) {
@@ -185,10 +190,18 @@ export function createAntigravityStagedRunLauncher(config: {
         owned = await lstat(directory);
         await mkdir(rulesDir, { mode: 0o700 });
         stageEntries.set(rulesDir, await lstat(rulesDir));
+        await mkdir(agentsDir, { mode: 0o700 });
+        stageEntries.set(agentsDir, await lstat(agentsDir));
+        await writeFile(agentDefinition, [
+          "---", "name: " + nativeAgent, "description: Read workspace files and use scoped Ponderosa tools",
+          "tools:", "  - read_file", "excludeDefaultComponents: true", "mainAgent: true", "subagent: false",
+          'commandExecutionPolicy: "off"', "---", "Follow the current Ponderosa workspace rule.", "",
+        ].join("\n"), { flag: "wx", mode: 0o600 });
+        stageEntries.set(agentDefinition, await lstat(agentDefinition));
         broker = await openBroker(binding);
         await writeFile(rules, "---\ntrigger: always_on\n---\n" + systemPrompt, { flag: "wx", mode: 0o600 });
         stageEntries.set(rules, await lstat(rules));
-        await writeFile(mcp, JSON.stringify({ mcpServers: { [serverName]: { serverUrl: broker.url } } }), { flag: "wx", mode: 0o600 });
+        await writeFile(mcp, JSON.stringify({ mcpServers: { [serverName]: { serverUrl: broker.url, eager: true } } }), { flag: "wx", mode: 0o600 });
         stageEntries.set(mcp, await lstat(mcp));
         assertRuntimeCurrent();
         const endpoint = broker;
@@ -199,6 +212,7 @@ export function createAntigravityStagedRunLauncher(config: {
             options.onRuntimeSpawned(handle);
           },
         }, {
+          agent: nativeAgent,
           checkpoint,
           settings: { permissions: {
             allow: [...new Set([...allow, ...binding.tools.map(tool => `mcp(${serverName}/${tool.name})`)])],

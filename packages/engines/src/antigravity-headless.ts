@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { ChildProcess } from "node:child_process";
+import { CAPABILITY_IDS, parseConnectorCapabilityId } from "@ponderosa/core";
 import type {
   AgentEvent, OpenRuntimeSessionOptions, RuntimeProcessHandle, RuntimeSession, RuntimeSteerResult, RuntimeTurnInput,
 } from "@ponderosa/core";
@@ -11,6 +12,7 @@ import { AsyncQueue } from "./json-rpc-process.js";
 import { LineBuffer } from "./jsonl.js";
 import { runtimeProcessHandle } from "./process-termination.js";
 import { antigravityRuntimeEnvironment } from "./runtime-environment.js";
+import { renderSeedPrompt } from "./seed-history.js";
 
 type NativeRecord = Record<string, unknown>;
 function record(value: unknown): NativeRecord | undefined {
@@ -31,8 +33,14 @@ export interface AntigravityHeadlessCheckpoint {
 }
 
 interface StagedRun {
+  agent: string;
   lifetime: FreshTurnLifetime;
-  settings: { permissions: { allow: string[]; ask: string[]; deny: string[] } };
+  settings: {
+    agentMode?: "";
+    toolPermission?: "request-review";
+    allowNonWorkspaceAccess?: false;
+    permissions: { allow: string[]; ask: string[]; deny: string[] };
+  };
   checkpoint?: AntigravityHeadlessCheckpoint;
   onDrained(checkpoint?: AntigravityHeadlessCheckpoint): void | Promise<void>;
 }
@@ -46,6 +54,29 @@ const turnOutputLimit = 4 * 1024 * 1024;
 const lockedSettings = {
   permissions: { deny: ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
 };
+
+const stagedCapabilityIds = new Set<string>(Object.values(CAPABILITY_IDS));
+
+function stagedNativeDenies(restrictions: OpenRuntimeSessionOptions["capabilityRestrictions"]): string[] {
+  const denies = ["read_url(*)", "execute_url(*)", "command(*)", "write_file(*)"];
+  if (!restrictions) return denies;
+  const { restrictedCapabilityIds, restrictedConnectorNames } = restrictions;
+  if (restrictedCapabilityIds.some(id => !stagedCapabilityIds.has(id) && !parseConnectorCapabilityId(id))) {
+    throw new Error("Antigravity staged Run cannot enforce a requested capability restriction");
+  }
+  const connectors = new Set(restrictedConnectorNames);
+  for (const id of restrictedCapabilityIds) {
+    const connector = parseConnectorCapabilityId(id);
+    if (connector?.engineId === "antigravity") connectors.add(connector.connectorName);
+  }
+  for (const name of connectors) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/u.test(name)) {
+      throw new Error("Antigravity staged Run cannot enforce a requested connector restriction");
+    }
+    denies.push(`mcp(${name}/*)`);
+  }
+  return denies;
+}
 
 /** Staged headless transport. Default registration stays on the gated ACP adapter. */
 export class AntigravityHeadlessSession implements RuntimeSession {
@@ -101,15 +132,22 @@ export class AntigravityHeadlessSession implements RuntimeSession {
           !Number.isSafeInteger(checkpoint.completedTurns) || checkpoint.completedTurns < 1 ||
           !Number.isSafeInteger(checkpoint.inputStep) || checkpoint.inputStep < 0 ||
           checkpoint.inputStep >= checkpoint.nextStep || !checkpoint.inputMessageId)) ||
-        options.history.length || options.expectedBillingMode ||
+        (checkpoint && options.history.length > 0) || options.expectedBillingMode ||
         (options.model !== undefined && !/^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(options.model)) ||
         (options.effort !== undefined && !/^(low|medium|high|xhigh|max)$/u.test(options.effort)) ||
         options.fileCheckpointTracking || options.transcriptFork || options.connectedToolApprovals?.length ||
-        options.capabilityRestrictions?.filesystemWriteRestricted || options.capabilityRestrictions?.restrictedCapabilityIds.length ||
-        options.capabilityRestrictions?.restrictedConnectorNames.length || (options.speed && options.speed !== "standard")) {
+        (options.speed && options.speed !== "standard")) {
       throw new Error("Antigravity staged Run cannot satisfy the requested session contract");
     }
-    const session = new AntigravityHeadlessSession(bin, options, staged);
+    const { permissions } = staged.settings;
+    const deny = [...new Set([...permissions.deny, ...stagedNativeDenies(options.capabilityRestrictions)])];
+    const session = new AntigravityHeadlessSession(bin, options, {
+      ...staged,
+      settings: {
+        agentMode: "", toolPermission: "request-review", allowNonWorkspaceAccess: false,
+        permissions: { ...permissions, deny },
+      },
+    });
     stagedSessions.add(session);
     return session;
   }
@@ -141,6 +179,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
         args: ["--no-server", "--sandbox", "--disable-slash-commands",
           "--log-file", join(this.capture, "native.log"), "--settings", JSON.stringify(staged?.settings ?? lockedSettings),
           "--input-format", "stream-json", "--output-format", "stream-json",
+          ...(staged ? ["--agent", staged.agent] : []),
           ...(checkpoint ? ["--conversation", checkpoint.sessionId] : []),
           ...(staged && options.model ? ["--model", options.model] : []),
           ...(staged && options.effort ? ["--effort", options.effort] : [])],
@@ -272,7 +311,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       throw new Error("Antigravity headless does not support the requested native turn controls");
     }
 
-    const frame = JSON.stringify({ event: "user", message: { content: input.prompt } }) + "\n";
+    const content = this.staged && !this.staged.checkpoint ? renderSeedPrompt(this.options.history, input.prompt) : input.prompt;
+    const frame = JSON.stringify({ event: "user", message: { content } }) + "\n";
     if (Buffer.byteLength(frame) > turnOutputLimit) throw new Error("Antigravity headless input is too large");
     this.options.signal.throwIfAborted();
     input.assertCurrent?.();
@@ -346,7 +386,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (value?.event === "init") {
       const init = record(value.init);
       const id = value.conversation_id ?? init?.conversation_id;
-      if (this.initialized || init?.cwd !== this.options.cwd || (!this.staged &&
+      if (this.initialized || init?.cwd !== this.options.cwd ||
+          (this.staged && (init.permission_mode !== "request-review" || init.agent !== this.staged.agent)) || (!this.staged &&
           (typeof id !== "string" || !id.trim() || id.length > 128)) ||
           (this.staged && id !== undefined && (typeof id !== "string" || !nativeSessionId.test(id) ||
             (this.engineAgentId && this.engineAgentId !== id)))) {
