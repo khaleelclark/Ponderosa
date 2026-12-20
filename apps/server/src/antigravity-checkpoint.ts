@@ -66,6 +66,7 @@ export function createAntigravityCheckpointStore(store: AgentStore) {
           typeof injection[0].exact_prompt !== "string" || hash(injection[0].exact_prompt) !== injection[0].prompt_hash ||
           packet?.schedulerRunId !== run.runId || packet.exactPrompt !== content || packet.promptHash !== hash(content) ||
           manifest?.schemaVersion !== 3 || manifest.conversationId !== owner.chatId ||
+          manifest.schedulerPromptHash !== injection[0].prompt_hash ||
           manifest.normalRuntimeContract?.cwd !== owner.workspace || manifest.activationIds.length !== 1 ||
           manifest.activationIds[0] !== source.id || !manifest.communicationEventIds.includes(inputMessageId)) throw refuse();
 

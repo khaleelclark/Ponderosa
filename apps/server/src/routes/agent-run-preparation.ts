@@ -1764,6 +1764,9 @@ export async function prepareAgentRun(
     if (exactDirectSource && !clipped.has(exactDirectSource.eventId)) complete.add(exactDirectSource.eventId);
     return {
       schemaVersion: 3,
+      ...(engine.adapter.requiresOpeningReplyObligation && v3ActivationPrompt !== undefined
+        ? { schedulerPromptHash: createHash("sha256").update(v3ActivationPrompt).digest("hex") }
+        : {}),
       inputFiles,
       contextBudget: input.contextBudget,
       historyContext: { boundary: historyRetrievalBoundary, additionalHistory: input.additionalHistory,

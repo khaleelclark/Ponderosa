@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -547,6 +547,14 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
                 assert.throws(() => check(run, randomUUID()), expectRefusal);
                 assert.throws(() => check(run, input.clientMessageId, input.prompt + ' changed'), expectRefusal);
                 const rollback = Symbol('fixture rollback');
+                const replacementPrompt = 'A different but internally consistent scheduler prompt';
+                assert.throws(() => store.sqlite.transaction(() => {
+                  assert.equal(store.sqlite.prepare(`
+                    UPDATE scheduler_prompt_injections SET exact_prompt=?, prompt_hash=? WHERE run_id=?
+                  `).run(replacementPrompt, createHash('sha256').update(replacementPrompt).digest('hex'), run.runId).changes, 1);
+                  assert.throws(() => check(), expectRefusal);
+                  throw rollback;
+                })(), error => error === rollback);
                 for (const sql of [
                   `UPDATE agent_activations SET payload_json=json_set(payload_json,'$.communication.sender.kind','agent')
                       WHERE id=(SELECT activation_id FROM scheduler_run_activations WHERE run_id=?)`,
