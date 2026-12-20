@@ -1638,7 +1638,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
     serverMetrics,
   });
 
-  const branches=new BranchStore(store.sqlite,coordinationV3,(projectId,eventId)=>store.getCommunicationEvent(projectId,eventId));
+  const branches=new BranchStore(store.sqlite,coordinationV3,(projectId,eventId)=>store.getCommunicationEvent(projectId,eventId),
+    id=>Boolean(engines.get(id)?.adapter.canonicalFreshChatProfile));
   const deleteBranchAgents=async(ids:string[])=>{
     const selected=new Set(ids);
     for(const receipt of store.listPendingAgentDeletionReceipts()){

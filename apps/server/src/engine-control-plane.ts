@@ -334,6 +334,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       return {
         id: adapter.id,
         displayName: adapter.displayName,
+        ...(adapter.canonicalFreshChatProfile ? { workflowDispatchBlocked: true } : {}),
         ...(adapter.providerUsageCommand ? { providerUsageCommand: adapter.providerUsageCommand.name } : {}),
         models: models.map((model) => ({
           ...model,

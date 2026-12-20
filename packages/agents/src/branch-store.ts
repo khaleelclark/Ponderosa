@@ -98,7 +98,8 @@ export class BranchStore {
   private contextCleanupCursor = 0;
   private scheduleCursor = 0;
   constructor(readonly sqlite: Database.Database, private readonly coordination: CoordinationV3Store,
-    private readonly communicationEvent?: (projectId:string,eventId:string)=>CommunicationEvent|undefined) {
+    private readonly communicationEvent?: (projectId:string,eventId:string)=>CommunicationEvent|undefined,
+    private readonly workflowDispatchBlocked?: (engineId:string)=>boolean) {
     this.unitSaver = new BranchUnitSaver(sqlite);
     this.executionBudgets = new BranchExecutionBudgetAuthority(sqlite);
     this.capabilityPolicies = new CapabilityPolicyStore(sqlite);
@@ -108,6 +109,12 @@ export class BranchStore {
       return this.acceptInput(input.branchId, `trigger:${input.occurrenceId}`, text, input.inputHash,
         { ...input.provenance, source: "trigger", occurrenceId: input.occurrenceId, contentInjected: false }, input.now, input.admissionSource).id;
     },(id,now)=>this.coordination.cancelUndeliveredBranchScheduleUpdate(id,now),operation=>this.unitTransaction(operation));
+  }
+  workflowDispatchIssue(engineId: string | undefined): string | undefined {
+    if (engineId && this.workflowDispatchBlocked?.(engineId)) return 'This provider is available for Chat only. Choose a provider that supports workflow steps.';
+  }
+  private agentDispatchIssue(agentId: string): string | undefined {
+    return this.workflowDispatchIssue(this.row('SELECT active_engine FROM agents WHERE id=? AND deleted_at IS NULL',agentId)?.active_engine);
   }
   /** Owning transaction for compound domain operations; nested store calls share its unit. */
   unitTransaction<T>(operation: () => T): {():T; deferred:()=>T; immediate:()=>T; exclusive:()=>T} {
@@ -2395,6 +2402,12 @@ export class BranchStore {
       if (attempt.state !== "prepared" || attempt.cancel_requested) throw new Error("Branch resource opening is fenced");
       const step = this.definition(execution).steps.find(s=>s.id===attempt.step_id)!;
       if (step.kind !== "agent") throw new Error("Invalid resource Step");
+      const dispatchIssue=members.map(id=>this.agentDispatchIssue(id)).find(Boolean);
+      if(dispatchIssue){
+        this.finish(attempt.id,{failed:true,output:dispatchIssue},now);
+        this.aggregate(execution.id,now);
+        return;
+      }
       const expert=readBranchExpertCopy(this.sqlite,execution.id,stepExecutionId);
       const opening = this.coordination.coordinate({ projectId: chat.project_id, conversationId: chat.id, actorScope: `branch:${execution.id}`, idempotencyKey: attempt.id,
         requests: [{ requestId: `branch:${attempt.id}`, recipientAgentId: result.rootAgentId, lifetime: { kind: "indefinite" }, payload: {
@@ -3332,12 +3345,18 @@ export class BranchStore {
             if (step.kind !== "agent" && attempt.purpose !== "recovery") continue;
             if (attempt.state === "prepared") {
               if(!this.hasRunnableCapacity(execution.id))continue;
+              const policy = step.failure ?? definition.policy.failure;
+              const ref = attempt.purpose === "recovery" && policy.action === "recover" ? policy.agentRef : step.kind === "agent" && "ref" in step.target ? step.target.ref : undefined;
+              const bindings=this.bindings(execution);
+              let agentId = ref ? bindings.agents[ref] : undefined;
+              const template=attempt.purpose==='step'&&step.kind==='agent'&&'templateRef' in step.target
+                ? definition.templates?.[step.target.templateRef] : undefined;
+              const dispatchIssue=agentId ? this.agentDispatchIssue(agentId) : template?.agents
+                .map(member=>this.workflowDispatchIssue(bindings.engines?.[member.engine])).find(Boolean);
+              if(dispatchIssue){this.finish(attempt.id,{failed:true,output:dispatchIssue},now);continue;}
               if (attempt.purpose === "step" && step.kind === "agent" && step.jobHandling === "steer") {
                 this.queueBranchGuidance(execution,attempt,step,now); continue;
               }
-              const policy = step.failure ?? definition.policy.failure;
-              const ref = attempt.purpose === "recovery" && policy.action === "recover" ? policy.agentRef : step.kind === "agent" && "ref" in step.target ? step.target.ref : undefined;
-              let agentId = ref ? this.bindings(execution).agents[ref] : undefined;
               if(attempt.purpose==="step"&&step.kind==="agent"&&step.jobHandling==="copy"&&step.target.kind==="persistent_agent"){
                 if(!agentId){this.finish(attempt.id,{failed:true,output:"Bound expert is unavailable"},now);continue;}
                 if(this.restricted(execution.branchId,CAPABILITY_IDS.managedAgentCreate)){this.finish(attempt.id,{failed:true,output:"Temporary Agent creation is restricted by capability policy"},now);continue;}
@@ -3366,16 +3385,18 @@ export class BranchStore {
                 if(this.restricted(execution.branchId,CAPABILITY_IDS.managedAgentCreate)){this.finish(attempt.id,{failed:true,output:'Temporary Agent creation is restricted by capability policy'},now);continue;}
                 const resource = this.row("SELECT * FROM branch_resources WHERE step_execution_id = ?", attempt.step_execution_id);
                 if (!resource) {
-                  const template = definition.templates![step.target.templateRef]!;
+                  const agentCount = template!.agents.length;
                   const reserved = this.row("SELECT COALESCE(SUM(requested_count),0) n FROM branch_resources WHERE execution_id = ?", execution.id)!.n;
                   const descendants = this.row("SELECT COUNT(*) n FROM branch_resource_members m JOIN branch_resources r ON r.step_execution_id=m.step_execution_id WHERE r.execution_id=? AND m.origin='descendant'", execution.id)!.n;
-                  if (reserved + descendants + template.agents.length > (definition.policy.maxEphemeralAgents ?? 100)) { this.finish(attempt.id, { failed: true, output: "Ephemeral Agent budget exhausted" }, now); continue; }
-                  this.run("INSERT INTO branch_resources(step_execution_id,execution_id,template_ref,state,requested_count,creation_key) VALUES(?,?,?,'reserved',?,?)", attempt.step_execution_id, execution.id, step.target.templateRef, template.agents.length, `branch-resource:${attempt.step_execution_id}`);
+                  if (reserved + descendants + agentCount > (definition.policy.maxEphemeralAgents ?? 100)) { this.finish(attempt.id, { failed: true, output: "Ephemeral Agent budget exhausted" }, now); continue; }
+                  this.run("INSERT INTO branch_resources(step_execution_id,execution_id,template_ref,state,requested_count,creation_key) VALUES(?,?,?,'reserved',?,?)", attempt.step_execution_id, execution.id, step.target.templateRef, agentCount, `branch-resource:${attempt.step_execution_id}`);
                   this.selectedWrite(execution.id);
-                  this.checkpoint(execution.id, `resource:${attempt.step_execution_id}`, "resource_reserved", { templateRef: step.target.templateRef, count: template.agents.length }, now);
+                  this.checkpoint(execution.id, `resource:${attempt.step_execution_id}`, "resource_reserved", { templateRef: step.target.templateRef, count: agentCount }, now);
                 }
-                if (resource?.state === "active" && !resource.retry_draining) agentId = resource.root_agent_id;
-                else { this.waitPath(attempt.path_id); continue; }
+                if (resource?.state !== "active" || resource.retry_draining) { this.waitPath(attempt.path_id); continue; }
+                agentId = resource.root_agent_id;
+                const currentDispatchIssue=agentId&&this.agentDispatchIssue(agentId);
+                if(currentDispatchIssue){this.finish(attempt.id,{failed:true,output:currentDispatchIssue},now);continue;}
               }
               if (!agentId) throw new Error("Unsupported target");
               try { this.agent(agentId, branch.chatId, attempt.step_execution_id, branch.id); } catch { this.finish(attempt.id, { failed: true, output: "Bound Agent is unavailable" }, now); continue; }

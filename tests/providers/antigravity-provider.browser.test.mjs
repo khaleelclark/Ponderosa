@@ -6,10 +6,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { WorkspaceStore } from '@ponderosa/agents';
+import { AgentStore, BranchStore, CoordinationV3Store, WorkspaceStore } from '@ponderosa/agents';
 import { defaultEngineRegistrations } from '@ponderosa/engines';
 import { createServer } from '../../apps/server/dist/app.js';
-import { fixture } from '../shared/fixture.mjs';
+import { fixture, until } from '../shared/fixture.mjs';
 
 const { chromium } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
 const webDist = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url));
@@ -251,6 +251,87 @@ test('Branch templates use host inventory and disable an unavailable runtime', {
   await openSettings();
   assert.equal(await model.getAttribute('aria-disabled'), 'true');
   assert.equal(f.turns.length, 0);
+});
+
+test('Chat-ready Antigravity cannot dispatch persistent or temporary workflow steps', { timeout: 60_000 }, async t => {
+  let store, providerOpens = 0;
+  const f = await fixture({
+    webDist,
+    diagnosticProvider: true,
+    storeFactory: dir => (store = new AgentStore(dir)),
+    nativeAdapterForEngine: async () => ({
+      id: 'antigravity', displayName: 'Antigravity', trustedSystemPromptChannel: 'system',
+      canonicalFreshChatProfile: 'fixture-profile',
+      listModels: () => [{ id: 'fixture', label: 'Fixture', isDefault: true }], listEfforts: () => [],
+      async openSession() { providerOpens++; throw new Error('A workflow must not open a Chat-only provider'); },
+    }),
+  });
+  t.after(() => f.dispose());
+  const origin = await f.listen();
+  const engines = await until(async () => {
+    const result = f.ok(await f.api('GET', '/api/engines'));
+    return result.every(engine => engine.intakeReady) && result;
+  }, 'both providers ready');
+  assert.equal(engines.find(engine => engine.id === 'antigravity').workflowDispatchBlocked, true);
+  assert.equal(engines.find(engine => engine.id === 'claude').workflowDispatchBlocked, undefined);
+  const page = await browserPage(t);
+  const branch = f.ok(await f.api('POST', '/api/branches', { name: 'Provider eligibility', idempotencyKey: randomUUID() }));
+  const chat = f.ok(await f.api('POST', `/api/branches/${branch.id}/chats`,
+    { label: 'Workflow target Chat', defaultEngine: 'claude' }, { 'idempotency-key': randomUUID() }));
+  const agent = store.createAgent(chat.projectId, { title: 'Chat-only Agent', engine: 'antigravity', conversationId: chat.id });
+  store.createAgent(chat.projectId, { title: 'Workflow-capable Agent', engine: 'claude', conversationId: chat.id });
+  const existing = new BranchStore(store.sqlite, new CoordinationV3Store(store.sqlite));
+  const definition = {
+    schema: 'ponderosa.branch.v1', name: branch.name, trigger: { kind: 'manual' }, entry: 'work',
+    controls: [], edges: [], policy: { maxConcurrentExecutions: 1, failure: { action: 'stop' } },
+  };
+  let expectedVersionId = '';
+  for (const target of [{ kind: 'persistent_agent', ref: 'worker' }, { kind: 'ephemeral_agent', templateRef: 'temp' }]) {
+    const temporary = target.kind === 'ephemeral_agent';
+    const input = {
+      branchId: branch.id, chatId: '', expectedVersionId, idempotencyKey: randomUUID(),
+      definition: {
+        ...definition, steps: [{ id: 'work', kind: 'agent', label: 'Eligibility fixture step', instructions: 'Review the input.', target }],
+        ...(temporary ? { templates: { temp: {
+          schema: 'ponderosa.agent-package.v1', mode: 'template', kind: 'agent', exportedAt: new Date().toISOString(),
+          sourceLabel: 'Fixture', rootRef: 'root', agents: [{ ref: 'root', title: 'Fixture Agent', engine: 'default',
+            managementPermissions: { allowAutomaticDescendantDeletion: false, allowAutomaticDescendantReorganization: false } }],
+        } } } : {}),
+      },
+      bindings: { agents: temporary ? {} : { worker: agent.id }, directories: {},
+        ...(temporary ? { engines: { default: 'antigravity' } } : {}) },
+    };
+    for (const action of ['preview', 'deploy']) {
+      const refused = await f.api('POST', '/api/branches/' + action, input);
+      assert.equal(refused.status, 400);
+      assert.match(refused.body.error, /Chat only/);
+      assert.equal(refused.body.issues[0].field, temporary ? 'engine' : 'target');
+    }
+    // Seed an older saved definition through the storage boundary, then exercise normal Run admission.
+    expectedVersionId = existing.deploy(input).versionId;
+    await page.goto(`${origin}/branches?branch=${branch.id}&tab=workflow`);
+    await page.getByText('Eligibility fixture step', { exact: true }).click();
+    if (temporary) {
+      const engine = page.locator('[data-branch-field="engine"]').getByRole('combobox');
+      await engine.click();
+      assert.equal(await page.getByRole('option', { name: 'Antigravity — Chat only', exact: true }).isDisabled(), true);
+      assert.equal(await page.getByRole('option', { name: 'Controlled diagnostic provider', exact: true }).isEnabled(), true);
+    } else {
+      await page.getByRole('combobox', { name: /^Agent(?: \*|$)/ }).click();
+      assert.equal(await page.getByRole('option', { name: /Chat-only Agent — Chat only/ }).isDisabled(), true);
+      assert.equal(await page.getByRole('option', { name: /Workflow-capable Agent/ }).isEnabled(), true);
+    }
+    const run = f.ok(await f.api('POST', `/api/branches/${branch.id}/executions`, { input: 'Synthetic input', occurrenceKey: randomUUID() }));
+    const result = await until(async () => {
+      const detail = f.ok(await f.api('GET', `/api/branch-executions/${run.id}/full-detail`));
+      return detail.execution.state === 'failed' && detail;
+    }, `refused ${target.kind}`);
+    assert.match(result.steps[0].result.output, /Chat only/);
+    assert.deepEqual(result.resources, []);
+    assert.equal(result.attempts[0].requestId, undefined);
+  }
+  assert.equal(providerOpens, 0);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs').get().n, 0);
 });
 
 test('managed-runtime blocker permits a sign-in diagnostic and the saved provider can be turned off', {

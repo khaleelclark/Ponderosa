@@ -332,7 +332,7 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
 }
 
 /** Definition policy edits use the same draft owner as the canvas. */
-export function WorkflowExecutionSettings({definition,onDefinition,bindings,onBindings,agents,contexts,validationIssue}:Pick<Parameters<typeof WorkflowEditor>[0],'definition'|'onDefinition'|'bindings'|'onBindings'|'agents'|'contexts'>&{validationIssue?:import('@ponderosa/core').BranchValidationIssue}):JSX.Element {
+export function WorkflowExecutionSettings({definition,onDefinition,bindings,onBindings,agents,contexts,engines,validationIssue}:Pick<Parameters<typeof WorkflowEditor>[0],'definition'|'onDefinition'|'bindings'|'onBindings'|'agents'|'contexts'|'engines'>&{validationIssue?:import('@ponderosa/core').BranchValidationIssue}):JSX.Element {
  const section=useRef<HTMLElement>(null);
  useEffect(()=>{
   if(!validationIssue)return;
@@ -358,6 +358,6 @@ export function WorkflowExecutionSettings({definition,onDefinition,bindings,onBi
   <ExecutionControlHelp label="Pause Automatic Runs When Speaker Role Is Removed" help="If this workflow’s designated Speaker Agent loses that role, pause new automatic runs.">
    <FormControlLabel sx={{m:0}} data-branch-field="pauseOnSpeakerRemoval" label="Pause Automatic Runs When Speaker Role Is Removed" control={<Switch checked={definition.policy.pauseOnSpeakerRemoval===true} onChange={(_,pauseOnSpeakerRemoval)=>onDefinition({...definition,policy:{...definition.policy,pauseOnSpeakerRemoval}})}/>}/>
   </ExecutionControlHelp>
-  <FailureEditor selectorHelp="Choose what to do when a step fails and hasn’t set its own behavior." value={definition.policy.failure} onChange={failure=>onDefinition({...definition,policy:{...definition.policy,failure:failure??{action:'stop'}}})} bindings={bindings} onBindings={onBindings} agents={agents} contexts={contexts}/>
+  <FailureEditor selectorHelp="Choose what to do when a step fails and hasn’t set its own behavior." value={definition.policy.failure} onChange={failure=>onDefinition({...definition,policy:{...definition.policy,failure:failure??{action:'stop'}}})} bindings={bindings} onBindings={onBindings} agents={agents} contexts={contexts} engines={engines}/>
  </Stack>;
 }

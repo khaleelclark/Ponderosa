@@ -1320,7 +1320,7 @@ test('execution settings identify invalid concurrency in the draft',async()=>{
  const {WorkflowExecutionSettings}=await import('../../apps/web/src/components/branches/WorkflowEditor.tsx'),{newDefinition,addNode}=await import('../../apps/web/src/components/branches/model.ts');
  const definition=addNode(newDefinition(),'agent').definition;
  const render=maxConcurrentExecutions=>renderToStaticMarkup(React.createElement(WorkflowExecutionSettings,{
-  definition:{...definition,policy:{...definition.policy,maxConcurrentExecutions}},bindings:{agents:{},directories:{}},agents:[],contexts:[],onDefinition(){},onBindings(){}
+  definition:{...definition,policy:{...definition.policy,maxConcurrentExecutions}},bindings:{agents:{},directories:{}},agents:[],contexts:[],engines:[],onDefinition(){},onBindings(){}
  }));
  for(const value of [0,1.5,1001]){
   const html=render(value);

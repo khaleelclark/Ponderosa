@@ -294,6 +294,8 @@ export interface ResourceAdmissionDto {
   ioFullPercent?: number;
 }
 export interface EngineDto {
+  /** The current adapter admits Chat turns only and cannot dispatch workflow steps. */
+  workflowDispatchBlocked?: boolean;
   /** The current host integration cannot admit managed work for this provider. */
   managedRuntimeBlocked?: boolean;
   /** Operator and diagnostic settings while the host blocks managed work. */
