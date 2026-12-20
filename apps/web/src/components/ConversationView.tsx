@@ -1293,6 +1293,9 @@ onClose: () => setAgentWorkOpen(false)}} />
               currentTitle: lastContinuationDestination.agent.title,
             },
             selectionKey: lastContinuationDestination.selectionKey,
+            continueWhenUnaddressed:
+              lastContinuationDestination.agent.activeEngine === "antigravity" &&
+              lastContinuationDestination.agent.conversationId === conversationId,
           } : undefined}
           insertTextRequest={mentionInsertRequest}
           controls={runtimeControls}

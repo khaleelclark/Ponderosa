@@ -956,12 +956,24 @@ export function Composer({
       )
     : normalizedDestinationDraft.text;
   const composedText = composerSubmissionText(visibleSubmissionText, usesLocalDraft ? undefined : pastedText);
-  const renderedDefaultDestination = newAgentSelected || hasBroadcastMention(visibleSubmissionText)
-    ? undefined
-    : destinationMode === "target-required"
-      ? defaultDestination
-      : activeDefaultDestination;
   const durableRequest = pendingSubmissionRef.current?.request;
+  const submissionDestination = (visibleText: string, explicitNewAgent: boolean) => {
+    if (explicitNewAgent || hasBroadcastMention(visibleText)) return undefined;
+    if (destinationMode === "target-required") return defaultDestination;
+    if (destinationMode === "project-chat" && defaultDestination?.continueWhenUnaddressed) {
+      // A recovered submission already owns its exact recipient snapshot.
+      if (pendingSubmissionRef.current?.request) return undefined;
+      const explicitHandles = [
+        "everyone",
+        ...(mentionHandles ?? []),
+        ...knownMentionBindings.flatMap(binding => [binding.handle, binding.currentHandle]),
+      ];
+      if (findMentionedHandles(visibleText, explicitHandles).length) return undefined;
+      return activeDefaultDestination ?? defaultDestination;
+    }
+    return activeDefaultDestination;
+  };
+  const renderedDefaultDestination = submissionDestination(visibleSubmissionText, newAgentSelected);
   const durableRetryAction = composerDurableRetryAction(
     preparedRetryAction,
     durableRequest?.runtime.activeRunDelivery,
@@ -2527,11 +2539,7 @@ export function Composer({
       safeVisibleText,
       usesLocalDraft ? undefined : pastedTextRef.current,
     );
-    const safeDefaultDestination = safeNewAgentSelected || hasBroadcastMention(safeVisibleText)
-      ? undefined
-      : destinationMode === "target-required"
-        ? defaultDestination
-        : activeDefaultDestination;
+    const safeDefaultDestination = submissionDestination(safeVisibleText, safeNewAgentSelected);
     const safeSubmissionText =
       (destinationMode === "project-chat" || destinationMode === "target-required") &&
       safeDefaultDestination
@@ -3914,7 +3922,8 @@ export function Composer({
             menuSuggestions={menuSuggestions}
             destinationMode={destinationMode}
             requiredRecipient={requiredRecipient}
-            inlineDestination={!draftMutationLocked && renderedDefaultDestination
+            inlineDestination={!draftMutationLocked && renderedDefaultDestination &&
+                (destinationMode === "target-required" || renderedDefaultDestination === activeDefaultDestination)
               ? {
                   handle: renderedDefaultDestination.handle,
                   title:

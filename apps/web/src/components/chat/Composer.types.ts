@@ -87,5 +87,7 @@ export interface ComposerProps extends ChatComposerContract {
     binding?: AgentMentionBindingDto;
     /** Changes when a newly committed destination should populate the draft. */
     selectionKey: string;
+    /** Keep following this Agent when a new draft has no explicit destination. */
+    continueWhenUnaddressed?: boolean;
   };
 }
