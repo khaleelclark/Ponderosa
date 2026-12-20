@@ -3401,9 +3401,10 @@ export class BranchStore {
               const dispatchIssue=agentId ? this.agentDispatchIssue(agentId) : template?.agents
                 .map(member=>this.workflowDispatchIssue(bindings.engines?.[member.engine])).find(Boolean);
               if(dispatchIssue){
-                const importState=this.resourceOperation(attempt.step_execution_id,'import')?.state;
+                const resource=this.row('SELECT state FROM branch_resources WHERE step_execution_id=?',attempt.step_execution_id);
+                const importState=resource?.state==='reserved' ? this.resourceOperation(attempt.step_execution_id,'import')?.state : undefined;
                 if(importState==='completed'||importState==='running'||importState==='unknown'){
-                  // The resource worker retains committed import custody before settling the refusal.
+                  // The provisioning worker handles import custody for reservations.
                   this.waitPath(attempt.path_id);continue;
                 }
                 this.finish(attempt.id,{failed:true,output:dispatchIssue},now);continue;
