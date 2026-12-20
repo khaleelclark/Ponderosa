@@ -957,10 +957,27 @@ export function Composer({
     : normalizedDestinationDraft.text;
   const composedText = composerSubmissionText(visibleSubmissionText, usesLocalDraft ? undefined : pastedText);
   const durableRequest = pendingSubmissionRef.current?.request;
+  const continuationDraft = useRef<{ scope: string; destination?: ComposerDefaultDestination }>();
+  const hasDraftContent = Boolean(text.trim() || pastedText || files.length);
+  const liveContinuation = defaultDestination?.continueWhenUnaddressed
+    ? activeDefaultDestination ?? defaultDestination
+    : undefined;
+  const pinnedContinuation = hasDraftContent && continuationDraft.current?.scope === attachmentImportScope
+    ? continuationDraft.current
+    : undefined;
+  useLayoutEffect(() => {
+    if (!hasDraftContent) {
+      continuationDraft.current = undefined;
+    } else if (continuationDraft.current?.scope !== attachmentImportScope) {
+      continuationDraft.current = { scope: attachmentImportScope, destination: liveContinuation };
+    }
+  }, [attachmentImportScope, hasDraftContent, liveContinuation]);
+
   const submissionDestination = (visibleText: string, explicitNewAgent: boolean) => {
     if (explicitNewAgent || hasBroadcastMention(visibleText)) return undefined;
     if (destinationMode === "target-required") return defaultDestination;
-    if (destinationMode === "project-chat" && defaultDestination?.continueWhenUnaddressed) {
+    const continuation = pinnedContinuation ? pinnedContinuation.destination : liveContinuation;
+    if (destinationMode === "project-chat" && continuation) {
       // A recovered submission already owns its exact recipient snapshot.
       if (pendingSubmissionRef.current?.request) return undefined;
       const explicitHandles = [
@@ -969,7 +986,11 @@ export function Composer({
         ...knownMentionBindings.flatMap(binding => [binding.handle, binding.currentHandle]),
       ];
       if (findMentionedHandles(visibleText, explicitHandles).length) return undefined;
-      return activeDefaultDestination ?? defaultDestination;
+      const binding = mentionBindings?.find(item => item.agentId === continuation.binding?.agentId);
+      return binding && (binding.currentHandle !== continuation.handle ||
+        binding.currentTitle !== continuation.binding?.currentTitle)
+        ? { ...continuation, handle: binding.currentHandle, binding }
+        : continuation;
     }
     return activeDefaultDestination;
   };
@@ -3923,7 +3944,8 @@ export function Composer({
             destinationMode={destinationMode}
             requiredRecipient={requiredRecipient}
             inlineDestination={!draftMutationLocked && renderedDefaultDestination &&
-                (destinationMode === "target-required" || renderedDefaultDestination === activeDefaultDestination)
+                (destinationMode === "target-required" ||
+                  renderedDefaultDestination.selectionKey === activeDefaultDestination?.selectionKey)
               ? {
                   handle: renderedDefaultDestination.handle,
                   title:
