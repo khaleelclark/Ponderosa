@@ -186,6 +186,9 @@ export function createAntigravityStagedRunLauncher(config: {
       }
       options.signal.throwIfAborted();
       assertRuntimeCurrent();
+      if (options.capabilityRestrictions?.restrictedConnectorNames.includes(serverName)) {
+        throw new Error("Antigravity Run broker is restricted by capability policy");
+      }
       if (config.canonicalFreshChat && options.resumeSessionId !== undefined) {
         throw new Error("Antigravity canonical Chat requires a fresh native conversation");
       }

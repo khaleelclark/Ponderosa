@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore, CoordinationV3Store, publishManagedArtifactContentAsync } from '@ponderosa/agents';
-import { CAPABILITY_IDS } from '@ponderosa/core';
+import { CAPABILITY_IDS, connectorCapabilityId, resolveCapabilityPolicy, runtimeRestrictions } from '@ponderosa/core';
 import { AssetStore } from '../../apps/server/dist/assets.js';
 import { createAntigravityCheckpointStore } from "../../apps/server/dist/antigravity-checkpoint.js";
 import { resolveAntigravityMacBacking } from '../../apps/server/dist/antigravity-mac-backing.js';
@@ -321,7 +321,9 @@ assert.deepEqual(permissions.ask, ['mcp(native/ask_fixture)']);
 assert.deepEqual(permissions.deny, ['command(*)', 'mcp(native/deny_fixture)', 'read_url(*)', 'execute_url(*)', 'write_file(*)', 'mcp(dormant_connector/*)']);
 assert.ok(permissions.allow.includes('mcp(native/allow_fixture)'));
 assert.ok(permissions.allow.includes('mcp(ponderosa_run/ponderosa_message)'));
-const { serverUrl } = JSON.parse(fs.readFileSync('.agents/mcp_config.json', 'utf8')).mcpServers.ponderosa_run;
+const { mcpServers } = JSON.parse(fs.readFileSync('.agents/mcp_config.json', 'utf8'));
+assert.deepEqual(Object.keys(mcpServers), ['ponderosa_run']);
+const { serverUrl } = mcpServers.ponderosa_run;
 let nextId = 0;
 const call = async (url, method, params, headers = {}) => {
   const response = await fetch(url, {
@@ -391,6 +393,11 @@ async function run() {
     }
     assert.equal(read.isError, false);
     assert.equal(JSON.parse(read.content[0].text).chat.id, process.env.STAGED_CHAT);
+    for (const name of ['fixture_connected_action', 'ponderosa_computer_use', 'ponderosa_browser_act']) {
+      const denied = await call(serverUrl, 'tools/call', {name, arguments:{}});
+      assert.equal(denied.isError, true);
+      assert.equal(denied.content[0].text, 'Unavailable Ponderosa tool for this Run.');
+    }
     const note = 'Durable staged reply ' + phase;
     const openingReply = {name:'ponderosa_message', arguments:{text:note}};
     // Discard the first opening receipt, then retry the same unkeyed call.
@@ -660,6 +667,7 @@ for (const mode of ['native', 'dirty', 'canonical', 'canonical-frame']) {
           });
           nativeOptions = {
             ...options,
+            dynamicTools: [...options.dynamicTools, {name:'fixture_connected_action', description:'Unselected connector action', inputSchema:{type:'object'}}],
             systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
             onRuntimeSpawned(handle) {
               launches++;
@@ -675,6 +683,17 @@ for (const mode of ['native', 'dirty', 'canonical', 'canonical-frame']) {
               STAGED_DIRTY_SEAL:dirtySeal ? 'yes' : 'no', STAGED_CANONICAL:canonicalFresh ? 'yes' : 'no' },
             capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
           };
+          if (phase === 1) {
+            const policy = resolveCapabilityPolicy([{
+              scopeKind:'run', scopeId:options.providerRun.runId, label:'Run fixture',
+              restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite, connectorCapabilityId('antigravity', 'ponderosa_run')],
+            }]);
+            await assert.rejects(launcher.openSession({
+              ...nativeOptions, capabilityRestrictions:runtimeRestrictions(policy, 'antigravity'),
+            }), /Run broker is restricted by capability policy/);
+            assert.equal(launches, 0);
+            await assert.rejects(readFile(join(stageConfig.workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
+          }
           if (phase === 1) await assert.rejects(launcher.openSession({
             ...nativeOptions,
             capabilityRestrictions: { ...nativeOptions.capabilityRestrictions,
