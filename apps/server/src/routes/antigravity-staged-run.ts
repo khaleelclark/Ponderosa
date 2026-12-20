@@ -192,7 +192,7 @@ export function createAntigravityStagedRunLauncher(config: {
           "---", "name: " + nativeAgent, "description: Read workspace files and use scoped Ponderosa tools",
           "tools:", "  - read_file", "excludeDefaultComponents: true", "mainAgent: true", "subagent: false",
           'commandExecutionPolicy: "off"', "---", systemPrompt,
-          "Publish the user-facing answer through the registered ponderosa_message MCP tool. Give it text and use the current Run's default reply route.", "",
+          "The Ponderosa MCP server for this Run is ponderosa_run. To publish the user-facing answer, call its ponderosa_message tool (mcp_ponderosa_run_ponderosa_message when exposed directly). Pass text and omit intent to use the current Run's default reply route.", "",
         ].join("\n"), { flag: "wx", mode: 0o600 });
         stageEntries.set(agentDefinition, await lstat(agentDefinition));
         broker = await openBroker(binding);
