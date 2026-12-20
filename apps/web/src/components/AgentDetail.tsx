@@ -477,6 +477,7 @@ export function AgentDetail({
     agentId,
     projectId: detail?.agent.projectId,
     engine,
+    savedEngine: detail?.agent.activeEngine,
     model,
     effort,
     speed,
@@ -1158,6 +1159,7 @@ export function AgentDetail({
             ? engineCapability?.composerCapabilities
             : [],
           enableVoiceDictation: true,
+          plainTextOnly: () => engine?.id === "antigravity" || detail.agent.activeEngine === "antigravity",
           voiceContext: tab === "chat" && detail.agent.conversationId ? {
             projectId: detail.agent.projectId,
             conversationId: detail.agent.conversationId,

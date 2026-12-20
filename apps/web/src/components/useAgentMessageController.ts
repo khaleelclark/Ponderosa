@@ -8,6 +8,7 @@ import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
 import {
+  antigravityMessageUnavailableReason,
   effortSelectionIsCompatible,
   speedSelectionIsCompatible,
 } from "../conversationEngine";
@@ -40,6 +41,7 @@ interface AgentMessageControllerInput {
   agentId: string;
   projectId?: string;
   engine?: EngineDto;
+  savedEngine?: string;
   model: string;
   effort: string;
   speed: string;
@@ -64,6 +66,7 @@ export function useAgentMessageController({
   agentId,
   projectId,
   engine,
+  savedEngine,
   model,
   effort,
   speed,
@@ -147,6 +150,16 @@ export function useAgentMessageController({
           if (error) throw new Error(error);
         }
         let pendingSubmission = context?.pendingSubmission;
+        if ((pendingSubmission?.request?.runtime.engine ?? engine?.id) === "antigravity" ||
+            savedEngine === "antigravity") {
+          const error = antigravityMessageUnavailableReason(
+            text,
+            files.length > 0 || pendingDraftAttachmentIds(pendingSubmission, draftAttachmentIds).length > 0 ||
+              Boolean(pendingRecipientUploads(pendingSubmission, "direct-agent")?.some(recipient =>
+                recipient.attachments.length > 0)),
+          );
+          if (error) throw new Error(error);
+        }
         if (pendingSubmission && !pendingSubmission.request && context?.persistPendingSubmission) {
           pendingSubmission = withPendingRequest(pendingSubmission, {
             recipientAgentIds: [agentId],

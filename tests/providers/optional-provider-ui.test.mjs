@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { engineCanDiscover, engineIsAvailable, engineCanTestAccess, engineStatusPresentation, engineAvailabilityPresentation, soleAvailableEngineId, enginesWithModelCatalog, runtimeControlState, resolveRuntimeSelection, modelSelectionIsCompatible, effortSelectionIsCompatible } from '../../apps/web/src/conversationEngine.ts';
+import { engineCanDiscover, engineIsAvailable, engineCanTestAccess, engineStatusPresentation, engineAvailabilityPresentation, soleAvailableEngineId, enginesWithModelCatalog, runtimeControlState, resolveRuntimeSelection, modelSelectionIsCompatible, effortSelectionIsCompatible, antigravityMessageUnavailableReason, voiceEligibleAgents } from '../../apps/web/src/conversationEngine.ts';
 import { shouldRetryQuery } from '../../apps/web/src/api/queryRetry.ts';
 import { ApiRequestError } from '../../apps/web/src/api/types.ts';
 
@@ -28,6 +28,16 @@ test('disabled/unauthenticated provider has no automatic catalog request; inacti
   assert.match(engineAvailabilityPresentation([{ ...provider('codex'), enabled: false }]).detail, /Enable a provider/);
 });
 
+
+test('plain-text intake uses the canonical Unicode limit and Voice Call keeps ready Codex and Claude Agents', () => {
+  assert.equal(antigravityMessageUnavailableReason('𐐀'.repeat(10_000), false), undefined);
+  assert.match(antigravityMessageUnavailableReason('𐐀'.repeat(10_001), false), /10,000/);
+  assert.equal(antigravityMessageUnavailableReason('e\u0301'.repeat(10_000), false), undefined);
+  assert.match(antigravityMessageUnavailableReason('short text', true), /Remove attachments/);
+  const engines = ['codex', 'claude', 'antigravity'].map(provider);
+  const agents = engines.map(({ id }) => ({ id, activeEngine: id }));
+  assert.deepEqual(voiceEligibleAgents(agents, engines).map(agent => agent.id), ['codex', 'claude']);
+});
 
 test('Project inventory default replaces a host default even when both models remain advertised', () => {
   const models = [{ id: 'project-default', isDefault: true, label: 'Project', defaultEffort: 'high', efforts: [{ id: 'high', label: 'High' }] }, { id: 'host-default', label: 'Host' }];

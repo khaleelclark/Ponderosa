@@ -10,12 +10,13 @@ import type {
   MultiAgentDirectMessageResponse,
 } from "@ponderosa/core";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { hasBroadcastMention, hasEveryoneMention } from "../mentions";
 import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
 import {
+  antigravityMessageUnavailableReason,
   effortSelectionIsCompatible,
   modelSelectionIsCompatible,
   selectedRunConfig,
@@ -85,6 +86,7 @@ interface ConversationMessagingControllerInput {
   conversation?: ConversationDto;
   agents: AgentDto[];
   detailAgents: AgentDto[];
+  routingAgents: AgentDto[];
   engines: EngineDto[];
   engine: string;
   model: string;
@@ -100,6 +102,7 @@ export function useConversationMessagingController({
   conversation,
   agents,
   detailAgents,
+  routingAgents,
   engines,
   engine,
   model,
@@ -371,6 +374,32 @@ export function useConversationMessagingController({
   const busy =
     spawn.isPending || sendToAgents.isPending || broadcast.isPending;
 
+  const antigravityAgentIds = useMemo(() => new Set(
+    routingAgents.filter(agent => agent.activeEngine === "antigravity").map(agent => agent.id),
+  ), [routingAgents]);
+  const usesAntigravity = (
+    agentIds: string[],
+    broadcast: boolean,
+    newAgentRequested: boolean,
+    selectedEngine: string,
+  ) => {
+    const selectedRuntimeApplies = broadcast
+      ? agentIds.length > 0
+      : newAgentRequested || agentIds.length <= 1;
+    return (selectedRuntimeApplies && selectedEngine === "antigravity") ||
+      agentIds.some(agentId => antigravityAgentIds.has(agentId));
+  };
+
+  const plainTextOnly = (agentIds: string[], routingText: string, newAgentRequested: boolean) => {
+    const broadcast = managerBroadcastText(routingText) !== undefined;
+    return usesAntigravity(
+      !broadcast && hasEveryoneMention(routingText) ? agents.map(agent => agent.id) : agentIds,
+      broadcast,
+      newAgentRequested,
+      engine,
+    );
+  };
+
   const submit = async (
     text: string,
     files: File[],
@@ -483,23 +512,42 @@ export function useConversationMessagingController({
           titles: new Map(),
         }),
       );
-      if (pendingSubmission && !pendingSubmission.request && persistPendingSubmission) {
-        pendingSubmission = withPendingRequest(pendingSubmission, {
-          conversationId,
-          recipientAgentIds: recipientSnapshot.targetAgentIds,
-          ...(exactMentionedAgents.length ? { mentionBindings: exactMentionedAgents } : {}),
-          ...(recipientSnapshot.broadcastAttachmentOwnerAgentId ? {
-            broadcastAttachmentOwnerAgentId:
-              recipientSnapshot.broadcastAttachmentOwnerAgentId,
-          } : {}),
-          runtime: {
-            activeRunDelivery,
-            engine,
-            ...runConfig,
-          },
-        });
-        await persistPendingSubmission(pendingSubmission);
-      }
+    }
+    const requestId = attempt.idempotencyKey;
+    const prepared = attempt.prepared;
+    const submittedText = prepared.text;
+    const submittedBroadcastText = prepared.broadcastText;
+    const {
+      targetAgentIds,
+      broadcastAttachmentOwnerAgentId,
+    } = prepared.recipientSnapshot;
+    if (usesAntigravity(
+      submittedBroadcastText === undefined ? targetAgentIds : prepared.mentionedAgents.map(binding => binding.agentId),
+      submittedBroadcastText !== undefined,
+      prepared.newAgentRequested,
+      prepared.engine,
+    )) {
+      const error = antigravityMessageUnavailableReason(
+        submittedBroadcastText ?? submittedText,
+        prepared.files.length > 0 || prepared.draftAttachmentIds.length > 0 ||
+          Boolean(pendingSubmission?.uploads?.some(upload =>
+            upload.recipients.some(recipient => recipient.attachmentIds.length > 0))),
+      );
+      if (error) throw new Error(error);
+    }
+    if (pendingSubmission && !pendingSubmission.request && persistPendingSubmission) {
+      pendingSubmission = withPendingRequest(pendingSubmission, {
+        conversationId,
+        recipientAgentIds: targetAgentIds,
+        ...(prepared.mentionedAgents.length ? { mentionBindings: prepared.mentionedAgents } : {}),
+        ...(broadcastAttachmentOwnerAgentId ? { broadcastAttachmentOwnerAgentId } : {}),
+        runtime: {
+          activeRunDelivery: prepared.activeRunDelivery,
+          engine: prepared.engine,
+          ...prepared.runConfig,
+        },
+      });
+      await persistPendingSubmission(pendingSubmission);
     }
     if (previous && previous !== attempt) {
       await Promise.all(
@@ -510,14 +558,6 @@ export function useConversationMessagingController({
     }
     if (durableId) submissionAttempts.current.set(durableId, attempt);
     else submissionAttempt.current = attempt;
-    const requestId = attempt.idempotencyKey;
-    const prepared = attempt.prepared;
-    const submittedText = prepared.text;
-    const submittedBroadcastText = prepared.broadcastText;
-    const {
-      targetAgentIds,
-      broadcastAttachmentOwnerAgentId,
-    } = prepared.recipientSnapshot;
     const preparedUploads = async (scope: string, agentIds: string[]) => {
       const key = recipientUploadCacheKey(scope, agentIds);
       let uploaded = prepared.uploads.get(key);
@@ -808,6 +848,7 @@ export function useConversationMessagingController({
     editQueued,
     invalidate,
     operationRunning,
+    plainTextOnly,
     queuedMessageNotice: [
       queuedMessageNotice ?? spawnNotice,
       pendingUploadCleanups

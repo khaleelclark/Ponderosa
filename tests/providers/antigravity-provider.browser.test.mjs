@@ -184,7 +184,7 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   const call = page.getByRole('menuitem', { name: /^Voice (Call|Conversation)/ });
   await page.reload();
   await voiceOptions.click();
-  assert.equal(await call.isEnabled(), true);
+  assert.equal(await call.isDisabled(), true);
 
   await page.route('**/engines', async route => {
     const response = await route.fetch();
@@ -203,6 +203,135 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   await voiceOptions.click();
   assert.equal(await call.isDisabled(), true);
   await page.getByRole('menuitem', { name: /Dictation/ }).waitFor();
+});
+
+test('Antigravity plain-text intake follows the implicit Agent and preserves supported provider controls', {
+  timeout: 60_000,
+}, async t => {
+  const f = await fixture({
+    webDist, diagnosticProvider: true, startDrained: true,
+    nativeAdapterForEngine: async () => ({
+      id: 'antigravity', displayName: 'Antigravity', trustedSystemPromptChannel: 'system',
+      listModels: () => [{ id: 'controlled-model', label: 'Controlled Model' }], listEfforts: () => [],
+    }),
+  });
+  t.after(() => f.dispose());
+  const origin = await f.listen();
+  const engines = f.ok(await f.api('GET', '/api/engines'));
+  assert.equal(engines.find(engine => engine.id === 'antigravity').intakeReady, true);
+  const chat = f.ok(await f.api('POST', '/api/chats', { label: 'Mixed input fixture', defaultEngine: 'claude' },
+    { 'idempotency-key': randomUUID() }));
+  const addAgent = (title, engine) => f.api('POST', `/api/projects/${chat.projectId}/agents`, {
+    title, engine, conversationId: chat.id, idempotencyKey: randomUUID(),
+  }).then(f.ok);
+  const agy = await addAgent('Plain Reader', 'antigravity');
+  const claude = await addAgent('File Reader', 'claude');
+  const page = await browserPage(t);
+  const reply = {
+    id: randomUUID(), authorAgentId: agy.id, role: 'assistant', conversationId: chat.id,
+    text: 'Synthetic previous reply', createdAt: new Date().toISOString(),
+  };
+  await page.route(`**/api/conversations/${chat.id}?*`, async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const detail = await response.json();
+    await route.fulfill({ response, json: { ...detail, messages: [reply, ...detail.messages] } });
+  });
+  const chatPath = `/projects/${chat.projectId}/chats/${chat.id}`;
+  const agentPath = `/projects/${chat.projectId}/agents`;
+  const editor = page.getByRole('textbox', { name: 'Message', exact: true });
+  const add = page.getByRole('button', { name: 'Add Attachment Or Capability' });
+  const files = page.getByRole('menuitem', { name: 'Files and folders' });
+  const voice = page.getByRole('button', { name: 'Voice Options' });
+  const call = page.getByRole('menuitem', { name: /^Voice (Call|Conversation)/ });
+  const send = page.getByRole('button', { name: 'Send Message', exact: true });
+  const assertAttachmentControl = async disabled => {
+    await add.click();
+    await files.waitFor();
+    assert.equal(await files.isDisabled(), disabled);
+    await page.keyboard.press('Escape');
+  };
+  const assertVoiceControls = async ({ callDisabled, recording }) => {
+    await voice.click();
+    await call.waitFor();
+    assert.equal(await call.isDisabled(), callDisabled);
+    await page.getByRole('menuitem', { name: 'Dictation' }).waitFor();
+    assert.equal(await page.getByRole('menuitem', { name: 'Record Voice Message' }).count(), Number(recording));
+    await page.keyboard.press('Escape');
+  };
+  await page.goto(origin + chatPath);
+  await page.getByText('Synthetic previous reply', { exact: true }).waitFor();
+  await editor.fill('Continue the previous reply');
+  await assertAttachmentControl(true);
+  await assertVoiceControls({ callDisabled: false, recording: false });
+
+  // Keep a prepared file when switching from an eligible destination.
+  await editor.fill(`#${claude.handle} Review this file`);
+  await assertAttachmentControl(false);
+  const staged = page.waitForResponse(response => response.url().includes('/draft-attachments') &&
+    response.request().method() === 'POST');
+  await page.locator('input[aria-label="Choose Files"]').setInputFiles({
+    name: 'keep-this.txt', mimeType: 'text/plain', buffer: Buffer.from('Controlled attachment'),
+  });
+  assert.equal((await staged).ok(), true);
+  const remove = page.getByRole('button', { name: 'Remove keep-this.txt' });
+  await remove.waitFor();
+  await editor.fill('Continue the previous reply');
+  await page.getByRole('status').filter({ hasText: 'Antigravity accepts plain text only' }).waitFor();
+  assert.equal(await send.isDisabled(), true);
+  await remove.click();
+  await editor.fill('a'.repeat(10_001));
+  await page.getByRole('status').filter({ hasText: 'Antigravity accepts up to 10,000 characters' }).waitFor();
+  assert.equal(await send.isDisabled(), true);
+  await editor.fill('Continue the previous reply');
+  assert.doesNotMatch(await editor.textContent(), new RegExp(`#${agy.handle}`));
+  const [submitted] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      response.url().endsWith(`/api/conversations/${chat.id}/direct-messages`)),
+    send.click(),
+  ]);
+  assert.equal(submitted.ok(), true);
+  assert.deepEqual(submitted.request().postDataJSON().recipients, [{ agentId: agy.id, attachmentIds: [] }]);
+
+  await page.goto(`${origin}${agentPath}/${agy.id}?view=chat`);
+  await assertAttachmentControl(true);
+  await assertVoiceControls({ callDisabled: true, recording: false });
+  await editor.fill('a'.repeat(10_001));
+  await page.getByRole('status').filter({ hasText: 'Antigravity accepts up to 10,000 characters' }).waitFor();
+  assert.equal(await send.isDisabled(), true);
+
+  // A captured message from before the restriction still crosses the submit
+  // controller on Retry, even though the live composer's Send is disabled.
+  const id = randomUUID();
+  const key = 'ponderosa.submission.v1.' + id;
+  let directPosts = 0;
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith(`/api/agents/${agy.id}/messages`)) directPosts++;
+  });
+  await page.evaluate(({ id, key, agentId, projectId }) => {
+    const scope = 'agent:' + agentId;
+    const text = 'a'.repeat(10_001);
+    localStorage.setItem(key, JSON.stringify({
+      version: 1, scope, storageKey: 'ponderosa.chat.v1.draft.agent.' + agentId,
+      ownerId: localStorage.getItem('ponderosa.draft.owner.v1'),
+      clientId: id, projectId, createdAt: Date.now(), action: 'send', status: 'failed',
+      text, editorText: text, attachmentNames: [], mentionedAgents: [], newAgentRequested: false,
+      pending: {
+        idempotencyKey: id, fingerprint: '0'.repeat(64), captureRevision: 0, text, editorText: text,
+        request: { recipientAgentIds: [agentId], runtime: { engine: 'antigravity', activeRunDelivery: 'steer' } },
+      },
+    }));
+    window.dispatchEvent(new CustomEvent('ponderosa-submission-retry', { detail: id }));
+  }, { id, key, agentId: agy.id, projectId: chat.projectId });
+  await page.waitForFunction(key => {
+    const item = JSON.parse(localStorage.getItem(key));
+    return item?.status === 'failed' && item.error?.includes('Antigravity accepts up to 10,000 characters');
+  }, key);
+  assert.equal(directPosts, 0);
+
+  await page.goto(`${origin}${agentPath}/${claude.id}?view=chat`);
+  await assertAttachmentControl(false);
+  await assertVoiceControls({ callDisabled: false, recording: true });
 });
 
 test('Branch templates use host inventory and disable an unavailable runtime', { timeout: 60_000 }, async t => {

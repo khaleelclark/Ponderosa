@@ -31,6 +31,8 @@ export interface ComposerProps extends ChatComposerContract {
   ambiguousMentionHandles?: string[];
   onCapabilitiesOpen?(): Promise<unknown> | unknown;
   attachmentsEnabled?: boolean;
+  /** Whether the resolved destination requires inline text. */
+  plainTextOnly?(agentIds: string[], routingText: string, newAgentRequested: boolean): boolean;
   attachmentsUnavailableReason?: string;
   /** Expose browser dictation on a composer with structurally resolved routing. */
   enableVoiceDictation?: boolean;

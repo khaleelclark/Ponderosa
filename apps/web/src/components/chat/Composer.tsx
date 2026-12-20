@@ -54,6 +54,7 @@ import { createClientId, draftSurfaceClientId } from "../../clientId";
 import { readBrowserStorage, writeBrowserStorage } from "../../browserStorage";
 import {
   createRecipientUploadAuthorityOutbox,
+  managerBroadcastText,
   parseRecipientUploadAuthorityOutbox,
   pendingDraftAttachmentIds,
   pendingPastedTextAttachmentId,
@@ -66,6 +67,7 @@ import {
   stableMessageActionText,
 } from "../../conversationRouting";
 import { findMentionedHandles, hasBroadcastMention } from "../../mentions";
+import { ANTIGRAVITY_PLAIN_TEXT_ONLY, antigravityMessageUnavailableReason } from "../../conversationEngine";
 import { queryKeys } from "../../queryKeys";
 import { removeHandle } from "./Composer.helpers";
 import {
@@ -313,6 +315,7 @@ export function Composer({
   capabilityButtonRef,
   onCapabilitiesOpen,
   attachmentsEnabled = true,
+  plainTextOnly,
   attachmentsUnavailableReason,
   enableVoiceDictation = false,
   voiceContext,
@@ -810,20 +813,6 @@ export function Composer({
     retryUpload: retryDraftUploadBase,
     uploadStates: draftUploadStates,
   } = draftAttachments;
-  const addFiles = useCallback((candidates: File[]) => {
-    if (!draftMutationLockedRef.current) addDraftFiles(candidates);
-  }, [addDraftFiles]);
-  const folderImports = useFolderImports({
-    scope: attachmentImportScope,
-    storageKey: conversationDraftId ? `ponderosa.folder-imports.v1.${JSON.stringify([productApiPath("/api/conversations"), conversationDraftId, draftOwnerId])}` : undefined,
-    attachmentIds: draftAttachmentIds.current, attachmentVersion: draftAttachmentVersion,
-    ready: !conversationDraftId || draftReady.current, retainedAttachmentIds: unrestoredDraftAttachmentIds.current,
-    enabled: attachmentsEnabled && !disabled && !(running && !allowSendWhileRunning) && !draftMutationLocked,
-    files, limits: assetLimits, addFiles,
-    replaceFile: draftAttachments.replaceFile, removeFile: removeDraftFile,
-  });
-  const preparingFolder = folderImports.preparing;
-  const importAttachments = folderImports.importFiles;
   const removeFile = useCallback((index: number) => {
     if (!draftMutationLockedRef.current) removeDraftFile(index);
   }, [removeDraftFile]);
@@ -1216,6 +1205,39 @@ export function Composer({
     if (handle) update(current => removeHandle(current, handle));
     requiredRecipient?.onClear();
   };
+  const inlineTextOnly = plainTextOnly?.(
+    durableRequest?.recipientAgentIds ?? projectDestinationHandles.flatMap(handle => {
+      const binding = resolvedMentionBinding(handle, knownMentionBindings, mentionBindings ?? []);
+      return binding ? [binding.agentId] : [];
+    }),
+    visibleRoutingText,
+    newAgentSelected,
+  );
+  // Broadcast's routing directive is removed before its message is stored.
+  const plainTextError = inlineTextOnly && !durableRetryAction
+    ? antigravityMessageUnavailableReason(
+        managerBroadcastText(submissionText) ?? submissionText,
+        files.length > 0,
+      )
+    : undefined;
+  const composerAttachmentsEnabled = attachmentsEnabled && !inlineTextOnly;
+  const composerAttachmentsUnavailableReason = inlineTextOnly
+    ? ANTIGRAVITY_PLAIN_TEXT_ONLY
+    : attachmentsUnavailableReason;
+  const addFiles = useCallback((candidates: File[]) => {
+    if (composerAttachmentsEnabled && !draftMutationLockedRef.current) addDraftFiles(candidates);
+  }, [addDraftFiles, composerAttachmentsEnabled]);
+  const folderImports = useFolderImports({
+    scope: attachmentImportScope,
+    storageKey: conversationDraftId ? `ponderosa.folder-imports.v1.${JSON.stringify([productApiPath("/api/conversations"), conversationDraftId, draftOwnerId])}` : undefined,
+    attachmentIds: draftAttachmentIds.current, attachmentVersion: draftAttachmentVersion,
+    ready: !conversationDraftId || draftReady.current, retainedAttachmentIds: unrestoredDraftAttachmentIds.current,
+    enabled: composerAttachmentsEnabled && !disabled && !(running && !allowSendWhileRunning) && !draftMutationLocked,
+    files, limits: assetLimits, addFiles,
+    replaceFile: draftAttachments.replaceFile, removeFile: removeDraftFile,
+  });
+  const preparingFolder = folderImports.preparing;
+  const importAttachments = folderImports.importFiles;
   const composerLocked = running && !allowSendWhileRunning;
   const busyHandles = new Set(
     (busyMentionHandles ?? []).map(handle => handle.toLocaleLowerCase()),
@@ -1261,6 +1283,7 @@ export function Composer({
     !preparingFolder &&
     !dictationSettling &&
     !voiceCaptureActive &&
+    !plainTextError &&
     (!destinationError || Boolean(durableRetryAction) || Boolean(pendingSubmissionRef.current?.request)) &&
     targetRequiredRecipientTagged &&
     draftUploadsReady &&
@@ -1274,9 +1297,7 @@ export function Composer({
   // queue shortcut into a potentially completed operation of another kind.
   const canQueue = !assistantMessages && Boolean(onQueue) && canSend && durableRetryAction !== "send";
   const canCancel = running && Boolean(onCancel);
-  const composerAttachmentsEnabled = attachmentsEnabled;
-  const composerAttachmentsUnavailableReason = attachmentsUnavailableReason;
-  const fileDropEnabled = attachmentsEnabled && !disabled && !composerLocked && !draftMutationLocked && !preparingFolder;
+  const fileDropEnabled = composerAttachmentsEnabled && !disabled && !composerLocked && !draftMutationLocked && !preparingFolder;
   useEffect(() => {
     fileDragDepth.current = 0;
     setFileDragActive(false);
@@ -3708,7 +3729,7 @@ export function Composer({
           sendUnavailableReason={
             dictationSettling
               ? "Stop voice dictation and wait for final text before sending."
-              : voiceCaptureActive ? "Finish voice input before sending." : sendUnavailableReason
+              : voiceCaptureActive ? "Finish voice input before sending." : plainTextError ?? sendUnavailableReason
           }
           send={send}
           showQueue={showQueue}
@@ -3823,6 +3844,7 @@ export function Composer({
     >
       <Box sx={{ display: "contents" }}>
       {assistantMessages && queueReviewHref && durableRetryAction === "queue" && <Button color="inherit" variant="text" href={queueReviewHref} size="small">Review Retained Queue Submission In Agent Chat</Button>}
+      {plainTextError && <Typography role="status" variant="caption" sx={{ px: 1.5, pt: 0.5 }}>{plainTextError}</Typography>}
       {preparingFolder ? <Typography role="status" variant="caption" sx={{ px: 1.5, pt: 0.5 }}>Preparing folder ZIP…</Typography> : null}
       <ComposerDestinationBar
         destinationError={destinationError}

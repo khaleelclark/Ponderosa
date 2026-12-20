@@ -1,3 +1,4 @@
+import { canonicalizeProviderText, shouldBackTextWithArtifact } from "@ponderosa/core";
 import type {
   AgentDto,
   EffortOption,
@@ -15,12 +16,21 @@ export function engineIsAvailable(engine: Pick<EngineDto, "authentication" | "in
   return Boolean(engine && engine.enabled !== false && engine.installed !== false && engineIsAuthenticated(engine) && engine.intakeReady);
 }
 
+export const ANTIGRAVITY_PLAIN_TEXT_ONLY = "Antigravity accepts plain text only. Remove attachments or choose another destination.";
+
+export function antigravityMessageUnavailableReason(text: string, hasAttachments: boolean): string | undefined {
+  if (hasAttachments) return ANTIGRAVITY_PLAIN_TEXT_ONLY;
+  if (shouldBackTextWithArtifact(canonicalizeProviderText(text).trim())) {
+    return "Antigravity accepts up to 10,000 characters per message. Shorten the text or choose another destination.";
+  }
+}
+
 /** Calls need an admitted provider for the Agent's saved runtime. Dictation is local. */
 export function voiceEligibleAgents(agents: readonly AgentDto[], engines: readonly EngineDto[]): AgentDto[] {
   const ready = new Map(engines.filter(engineIsAvailable).map(engine => [engine.id, engine]));
   return agents.filter(agent => {
     const engine = ready.get(agent.activeEngine);
-    return Boolean(engine && !runtimeModelUnavailableReason(engine, agent.model ?? ""));
+    return Boolean(engine && engine.id !== "antigravity" && !runtimeModelUnavailableReason(engine, agent.model ?? ""));
   });
 }
 

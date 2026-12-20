@@ -616,6 +616,7 @@ export function ConversationView({
     editQueued,
     invalidate,
     operationRunning,
+    plainTextOnly,
     queuedMessageFailure,
     queuedMessageNotice,
     queuedMessagesQuery,
@@ -630,6 +631,7 @@ export function ConversationView({
     conversation,
     agents,
     detailAgents: detailQuery.data?.agents ?? [],
+    routingAgents,
     engines,
     engine,
     model,
@@ -1274,6 +1276,7 @@ onClose: () => setAgentWorkOpen(false)}} />
         ) : null}
         <Composer
           enableVoiceDictation
+          plainTextOnly={plainTextOnly}
           voiceContext={activeView === "main" && !agentWorkOpen ? {
             onOpenRecovery: onOpenVoiceReply ?? (id => onOpenAgent(id)),
             projectId: conversation.projectId,
