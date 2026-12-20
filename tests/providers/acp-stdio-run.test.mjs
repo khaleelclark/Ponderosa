@@ -312,13 +312,12 @@ assert.equal(agentMode, '');
 assert.equal(toolPermission, 'request-review');
 assert.equal(allowNonWorkspaceAccess, false);
 assert.equal(value('--agent'), 'ponderosa-read-only');
-assert.match(fs.readFileSync('.agents/agents/ponderosa-read-only.md', 'utf8'), /tools:\\n  - read_file\\nexcludeDefaultComponents: true/);
+const rule = fs.readFileSync('.agents/agents/ponderosa-read-only.md', 'utf8');
+assert.match(rule, /tools:\\n  - read_file\\nexcludeDefaultComponents: true/);
 assert.deepEqual(permissions.ask, ['mcp(native/ask_fixture)']);
 assert.deepEqual(permissions.deny, ['command(*)', 'mcp(native/deny_fixture)', 'read_url(*)', 'execute_url(*)', 'write_file(*)', 'mcp(dormant_connector/*)']);
 assert.ok(permissions.allow.includes('mcp(native/allow_fixture)'));
 assert.ok(permissions.allow.includes('mcp(ponderosa_run/ponderosa_message)'));
-const rule = fs.readFileSync('.agents/rules/ponderosa.md', 'utf8');
-assert.match(rule, /^---\\ntrigger: always_on\\n---\\n/);
 const { serverUrl } = JSON.parse(fs.readFileSync('.agents/mcp_config.json', 'utf8')).mcpServers.ponderosa_run;
 let nextId = 0;
 const call = async (url, method, params, headers = {}) => {

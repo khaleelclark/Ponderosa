@@ -143,9 +143,7 @@ export function createAntigravityStagedRunLauncher(config: {
         run: providerRun, chatId, tools: options.dynamicTools ?? [], assertCurrent: assertRuntimeCurrent, handle: handleDynamicToolCall,
       });
       const directory = join(workspace, ".agents");
-      const rulesDir = join(directory, "rules");
       const agentsDir = join(directory, "agents");
-      const rules = join(rulesDir, "ponderosa.md");
       const agentDefinition = join(agentsDir, nativeAgent + ".md");
       const mcp = join(directory, "mcp_config.json");
       let owned: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -188,19 +186,16 @@ export function createAntigravityStagedRunLauncher(config: {
         if (accepted && workspaceIdentity !== accepted.workspaceIdentity) throw new Error("Antigravity checkpoint workspace changed");
         await mkdir(directory, { mode: 0o700 });
         owned = await lstat(directory);
-        await mkdir(rulesDir, { mode: 0o700 });
-        stageEntries.set(rulesDir, await lstat(rulesDir));
         await mkdir(agentsDir, { mode: 0o700 });
         stageEntries.set(agentsDir, await lstat(agentsDir));
         await writeFile(agentDefinition, [
           "---", "name: " + nativeAgent, "description: Read workspace files and use scoped Ponderosa tools",
           "tools:", "  - read_file", "excludeDefaultComponents: true", "mainAgent: true", "subagent: false",
-          'commandExecutionPolicy: "off"', "---", "Follow the current Ponderosa workspace rule.", "",
+          'commandExecutionPolicy: "off"', "---", systemPrompt,
+          "Publish the user-facing answer through the registered ponderosa_message MCP tool. Give it text and use the current Run's default reply route.", "",
         ].join("\n"), { flag: "wx", mode: 0o600 });
         stageEntries.set(agentDefinition, await lstat(agentDefinition));
         broker = await openBroker(binding);
-        await writeFile(rules, "---\ntrigger: always_on\n---\n" + systemPrompt, { flag: "wx", mode: 0o600 });
-        stageEntries.set(rules, await lstat(rules));
         await writeFile(mcp, JSON.stringify({ mcpServers: { [serverName]: { serverUrl: broker.url, eager: true } } }), { flag: "wx", mode: 0o600 });
         stageEntries.set(mcp, await lstat(mcp));
         assertRuntimeCurrent();

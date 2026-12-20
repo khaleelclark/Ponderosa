@@ -15,7 +15,9 @@ function ownsBinding(binding: Binding, capability: AgentMessageCapability): bool
 export function matchesFreshRunToolBinding(capability: AgentMessageCapability, replyIntent?: string): boolean {
   const binding = dispatch.getStore();
   return !binding || (ownsBinding(binding, capability) &&
-    (replyIntent === undefined || replyIntent === "direct_to_user") && binding.isCurrent());
+    (replyIntent === undefined ||
+      ((replyIntent === "direct_to_user" || replyIntent === "broadcast") && replyIntent === capability.defaultReply?.intent)) &&
+    binding.isCurrent());
 }
 
 /** Capture the durable receipt at the route's commit boundary, before any

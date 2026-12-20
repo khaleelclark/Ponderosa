@@ -579,7 +579,7 @@ export function registerAgentCommunicationRoutes(
         return reply.code(409).send({ error: "runtime communication ID collision" });
       }
       const communication = requestedReplayPayload.communication;
-      if (intent === "direct_to_user") recordFreshRunReply(capability, requestedReplay.id);
+      if (intent !== "collaboration") recordFreshRunReply(capability, requestedReplay.id);
       const replayAgentIds = [...new Set([
         ...(communication?.sender.kind === "agent" ? [communication.sender.agentId] : []),
         ...(requestedReplay.activations ?? []).map((activation) => activation.agentId),
@@ -1014,6 +1014,9 @@ export function registerAgentCommunicationRoutes(
     try {
       if (alreadyReplied()) return reply.code(204).send();
       if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+      if (!matchesFreshRunToolBinding(capability, intent)) {
+        return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+      }
       intake = coordinationV3.recordRuntimeCommunication({
         id: proposedCommunication.eventId,
         projectId: currentAuthor.projectId,
@@ -1048,6 +1051,7 @@ export function registerAgentCommunicationRoutes(
         now: proposedCommunication.createdAt,
       });
       artifactsCommitted = true;
+      if (intent === "broadcast") recordFreshRunReply(capability, proposedCommunication.eventId);
     } catch (error) {
       const message = error instanceof Error ? error.message : "message authorization failed";
       return reply.code(message.includes("scope") ? 409 : 403).send({ error: message });
