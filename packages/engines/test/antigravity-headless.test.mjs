@@ -14,7 +14,8 @@ assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
 assert.ok(process.argv.includes("--no-server"));
 assert.ok(process.argv.includes("--disable-slash-commands"));
 const staged = process.argv.includes("--agent");
-assert.deepEqual(process.argv.slice(staged ? -6 : -4, staged ? -2 : undefined),
+const streamFlags = process.argv.indexOf("--input-format");
+assert.deepEqual(process.argv.slice(streamFlags, streamFlags + 4),
   ["--input-format", "stream-json", "--output-format", "stream-json"]);
 const session = staged ? "36d12844-6aa6-4c01-863c-77a093849592" : "inert-conversation";
 const send = event => process.stdout.write(JSON.stringify(event) + "\\n");
@@ -22,7 +23,8 @@ const step = (step_index, step_type, extra) => send({ event:"step_update", step_
   conversation_id: session, step_index, state:"DONE", step_type, ...extra,
 }});
 send({ event:"init", conversation_id:session, init:{
-  cwd:process.cwd(), ...(staged ? {permission_mode:"request-review", agent:"fixture-agent"} : {}),
+  cwd:process.cwd(), ...(staged ? {permission_mode:"request-review", agent:"fixture-agent",
+    model:process.env.FIXTURE_NATIVE_MODEL} : {}),
 } });
 let received = 0;
 createInterface({ input: process.stdin }).on("line", line => {
@@ -243,4 +245,24 @@ test("headless Stop and host teardown share one drain while staged tool activity
   assert.equal((await iterator.next()).done, true);
   assert.equal(session.isAlive(), false);
   assert.deepEqual(drained, [undefined]);
+});
+
+test("staged model rejects a contradictory echo before prompt submission", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const model = "gemini-4-hydrogen-medium";
+  const session = AntigravityHeadlessSession.openStagedRun(bin, {
+    ...options, model, providerRun: { runId: "fixture-run", fence: 1 },
+    environment: { ...options.environment, FIXTURE_NATIVE_MODEL: "other-model" },
+  }, {
+    agent: "fixture-agent",
+    settings: { permissions: { allow: [], ask: [], deny: [] } },
+    lifetime: { openAfterOrderedInput() { assert.fail("Unexpected broker access"); }, revoke() {} },
+    assertSubmission() { assert.fail("Unexpected prompt submission"); },
+    onDrained() {},
+  });
+  await assert.rejects(session.startTurn({
+    prompt: "ordinary turn", kind: "user_message", clientMessageId: "fixture-input", model,
+  }), /did not confirm|setup is unavailable/);
+  await session.close();
+  assert.equal(session.isAlive(), false);
 });

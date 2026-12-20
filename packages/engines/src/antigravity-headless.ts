@@ -398,7 +398,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       const init = record(value.init);
       const id = value.conversation_id ?? init?.conversation_id;
       if (this.initialized || init?.cwd !== this.options.cwd ||
-          (this.staged && (init.permission_mode !== "request-review" || init.agent !== this.staged.agent)) || (!this.staged &&
+          (this.staged && (init.permission_mode !== "request-review" || init.agent !== this.staged.agent ||
+            (this.options.model !== undefined && init.model !== undefined && init.model !== this.options.model))) || (!this.staged &&
           (typeof id !== "string" || !id.trim() || id.length > 128)) ||
           (this.staged && id !== undefined && (typeof id !== "string" || !nativeSessionId.test(id) ||
             (this.engineAgentId && this.engineAgentId !== id)))) {
