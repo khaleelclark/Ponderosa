@@ -187,6 +187,8 @@ test('Antigravity sign-in can be rechecked while managed work remains blocked', 
       assert.equal(status.installed, true);
       assert.equal(status.intakeReady, false);
       assert.equal(status.managedRuntimeBlocked, true);
+      assert.equal(status.enabled, false);
+      assert.deepEqual(status.managedRuntimeSettings, { canRecheckSignIn: true });
       assert.equal(status.modelDiscovery, false);
       assert.equal(status.availabilityDetail, registration.managedRuntimeUnavailableReason);
     }

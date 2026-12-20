@@ -727,6 +727,12 @@ function ProviderSettingsSection({
           option => option.id === resolved.model,
         );
         const efforts = effortOptionsForModel(engine, resolved.model);
+        const managedSettings = engine.managedRuntimeSettings;
+        const checked = engine.managedRuntimeBlocked ? managedSettings?.operatorEnabled === true : engine.enabled !== false;
+        const canRecheck = engine.managedRuntimeBlocked ? managedSettings?.canRecheckSignIn : engine.enabled !== false;
+        const showAuthDetail = engine.managedRuntimeBlocked
+          ? managedSettings?.operatorEnabled !== false && (canRecheck || Boolean(engine.acp))
+          : canRecheck && !engineIsAvailable(engine);
         return (
           <Paper key={engine.id} variant="outlined" sx={{ p: 2.5 }}>
             <FormControlLabel
@@ -739,8 +745,8 @@ function ProviderSettingsSection({
               }}
               control={
                 <Switch
-                  checked={engine.enabled !== false}
-                  disabled={updatePending || engine.managedRuntimeBlocked}
+                  checked={checked}
+                  disabled={updatePending || (engine.managedRuntimeBlocked && !checked)}
                   onChange={(_, enabled) => onToggleEngine(engine.id, enabled)}
                 />
               }
@@ -760,6 +766,8 @@ function ProviderSettingsSection({
                   >
                     {engine.installed === false
                       ? "Not installed on this host"
+                      : engine.managedRuntimeBlocked
+                      ? (engine.availabilityDetail ?? "Managed work unavailable")
                       : engine.reachability === "reachable"
                       ? "Reachable"
                       : engine.intakeReady
@@ -852,11 +860,11 @@ function ProviderSettingsSection({
                 />
               </>
             ) : null}
-            {engine.enabled !== false && !engineIsAvailable(engine) ? (
+            {showAuthDetail ? (
               <Alert
                 severity={engine.installed === false ? "info" : "warning"}
                 sx={{ mt: 2 }}
-                action={
+                action={canRecheck ? (
                   <Button
                     color="inherit"
                     size="small"
@@ -867,7 +875,7 @@ function ProviderSettingsSection({
                       ? "Checking…"
                       : "Recheck Sign-In"}
                   </Button>
-                }
+                ) : undefined}
               >
                 {engine.installed === false
                   ? "Install this provider’s CLI on the host and sign in, then recheck."

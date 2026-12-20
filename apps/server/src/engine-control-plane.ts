@@ -327,6 +327,10 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       const defaultEffort = models.find((model) => model.id === defaultModel)?.defaultEffort
         ?? projectProviderModelIdentifier(adapter.defaultEffort?.(defaultModel))
         ?? projectProviderEffortOptions(adapter.listEfforts(defaultModel))[0]?.id;
+      const resources = context.resourceAdmission?.snapshot(activeRuns.size);
+      const operatorEnabled = registration.managedRuntimeUnavailableReason
+        ? workspace.getPreferences().providerAvailability[adapter.id]
+        : undefined;
       return {
         id: adapter.id,
         displayName: adapter.displayName,
@@ -346,14 +350,21 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         ...(defaultModel ? { defaultModel } : {}),
         ...(defaultEffort ? { defaultEffort } : {}),
         ...(catalog ? { cliVersion: catalog.cliVersion, modelCatalogFetchedAt: catalog.fetchedAt } : {}),
-        ...(registration.managedRuntimeUnavailableReason ? { managedRuntimeBlocked: true } : {}),
+        ...(registration.managedRuntimeUnavailableReason ? {
+          managedRuntimeBlocked: true,
+          managedRuntimeSettings: {
+            operatorEnabled,
+            canRecheckSignIn: operatorEnabled !== false && status.installed === true &&
+              Boolean(registration.authStatus) && resources?.state !== "held",
+          },
+        } : {}),
         modelDiscovery: !registration.managedRuntimeUnavailableReason && Boolean(adapter.discoverModelCatalog),
         modelValidation: Boolean(adapter.validateModel),
         modelCatalogKnown: Boolean(catalog) || !adapter.modelSpecificEfforts || models.some((model) => Boolean(model.id)),
         enabled: providerEnabled(adapter.id),
         servingBuildRevision: engineAvailability.servingBuildRevision,
         servingInstanceId: engineAvailability.servingInstanceId,
-        ...(context.resourceAdmission ? { resourceAdmission: context.resourceAdmission.snapshot(activeRuns.size) } : {}),
+        ...(resources ? { resourceAdmission: resources } : {}),
         ...publicStatus,
       };
     } catch (error) {

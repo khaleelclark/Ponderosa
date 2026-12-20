@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict';
-import '../../../tests/shared/workspace-resolution.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { WorkspaceStore } from '@ponderosa/agents';
+import { defaultEngineRegistrations } from '@ponderosa/engines';
+import { createServer } from '../../apps/server/dist/app.js';
+import { fixture } from '../shared/fixture.mjs';
 
-const { chromium } = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
+const { chromium } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
+const webDist = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url));
+
+async function browserPage(t) {
+  const browser = await chromium.launch({ executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(7_500);
+  return page;
+}
 
 test('New Chat, Agent presets and Assistant use discovered Antigravity models', { timeout: 60_000 }, async t => {
   const models = [
     { id: 'catalog-first', label: 'Catalog First', kind: 'alias', source: 'provider-probe', isDefault: true },
     { id: 'catalog-second', label: 'Catalog Second', kind: 'alias', source: 'provider-probe' },
   ];
-  const { fixture } = await import('../../../tests/shared/fixture.mjs');
   const f = await fixture({
-    webDist: fileURLToPath(new URL('../dist/', import.meta.url)),
+    webDist,
     diagnosticProvider: true,
     nativeAdapterForEngine: async () => ({
       id: 'antigravity', displayName: 'Antigravity', trustedSystemPromptChannel: 'system',
@@ -28,10 +42,7 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   const origin = await f.listen();
   const antigravity = f.ok(await f.api('GET', '/api/engines')).find(engine => engine.id === 'antigravity');
   assert.deepEqual(antigravity.models.map(model => model.id), models.map(model => model.id));
-  const browser = await chromium.launch({ executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome' });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(7_500);
+  const page = await browserPage(t);
   const newChat = () => origin + '/create/chat?surface=workspace&attempt=' + randomUUID();
   const runtime = page.getByRole('button', { name: /choose engine, model, reasoning, and speed/i });
   await page.goto(newChat());
@@ -124,4 +135,100 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   await voiceOptions.click();
   assert.equal(await call.isDisabled(), true);
   await page.getByRole('menuitem', { name: /Dictation/ }).waitFor();
+});
+
+test('managed-runtime blocker permits a sign-in diagnostic and the saved provider can be turned off', {
+  skip: process.platform === 'win32',
+  timeout: 60_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-blocked-provider-browser-'));
+  const dataDir = path.join(root, 'data');
+  let app;
+  t.after(async () => {
+    try { await app?.close(); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  });
+  const trace = path.join(root, 'acp.jsonl');
+  const bin = fileURLToPath(new URL('../../packages/engines/test/inert-agy.mjs', import.meta.url));
+  const registration = defaultEngineRegistrations({
+    HOME: root, PATH: process.env.PATH, PONDEROSA_ANTIGRAVITY_BIN: bin,
+    ACP_TEST_MODE: 'auth-ok', ACP_TEST_LOG: trace,
+  }).find(engine => engine.adapter.id === 'antigravity');
+  const workspace = new WorkspaceStore(dataDir);
+  try {
+    workspace.updatePreferences({ providerAvailability: { antigravity: true } });
+  } finally { workspace.close(); }
+  app = createServer({
+    dataDir, webDist, logger: false, engines: [registration],
+    resourceAdmissionObservation: { sample: async () => ({ availableBytes: 8 * 1024 ** 3, memoryFullPercent: 0, ioFullPercent: 0, source: 'linux_host' }) },
+  });
+  const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+  const page = await browserPage(t);
+  await page.goto(origin + '/settings/providers');
+  const provider = page.getByText('Antigravity', { exact: true }).locator('xpath=ancestor::div[contains(@class,"MuiPaper-root")][1]');
+  const toggle = provider.getByRole('checkbox');
+  const recheck = provider.getByRole('button', { name: 'Recheck Sign-In' });
+  await provider.getByText(registration.managedRuntimeUnavailableReason, { exact: true }).waitFor();
+  await recheck.waitFor();
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await toggle.isEnabled(), true);
+  await assert.rejects(readFile(trace), { code: 'ENOENT' });
+  await recheck.click();
+  const detail = provider.getByText('Native sign-in and authenticated ACP setup were verified.', { exact: true });
+  await detail.waitFor();
+  await provider.getByText(registration.managedRuntimeUnavailableReason, { exact: true }).waitFor();
+  const observed = await readFile(trace, 'utf8');
+  assert.deepEqual(observed.trim().split('\n').map(line => JSON.parse(line).method),
+    ['login --status', 'initialize', 'session/new', 'session/close']);
+  const [disabled] = await Promise.all([
+    page.waitForResponse(response => response.url() === origin + '/api/engines/antigravity' && response.request().method() === 'PATCH'),
+    toggle.click(),
+  ]);
+  assert.equal(disabled.ok(), true);
+  assert.deepEqual((await disabled.json()).managedRuntimeSettings, { operatorEnabled: false, canRecheckSignIn: false });
+  await recheck.waitFor({ state: 'detached' });
+  await detail.waitFor({ state: 'detached' });
+  await page.reload();
+  await toggle.waitFor();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await toggle.isDisabled(), true);
+  assert.equal(await recheck.count(), 0);
+  const refused = await app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+  assert.equal(refused.json().intakeReady, false);
+  assert.equal(await readFile(trace, 'utf8'), observed);
+});
+
+test('an unlocked Chat call falls back to the ready provider while Agent Detail keeps its exact target', {
+  timeout: 60_000,
+}, async t => {
+  const f = await fixture({ webDist, diagnosticProvider: true });
+  t.after(() => f.dispose());
+  const chat = await f.createChat('Mixed provider call');
+  const preferred = await f.createIdleAgent(chat, 'Preferred Codex');
+  const ready = f.ok(await f.api('POST', `/api/projects/${chat.projectId}/agents`, {
+    title: 'Ready Claude', engine: 'claude', conversationId: chat.id, idempotencyKey: randomUUID(),
+  }));
+  f.ok(await f.api('PATCH', '/api/engines/codex', { enabled: false }));
+  const origin = await f.listen();
+  const page = await browserPage(t);
+  await page.addInitScript(() => {
+    window.SpeechRecognition = undefined;
+    window.webkitSpeechRecognition = undefined;
+  });
+  const voiceOptions = page.getByRole('button', { name: 'Voice Options', exact: true });
+  const call = page.getByRole('menuitem', { name: /^Voice (Call|Conversation)/ });
+  await page.goto(`${origin}/projects/${chat.projectId}/chats/${chat.id}`);
+  await Promise.all([
+    page.waitForRequest(request => new URL(request.url()).searchParams.get('agentId') === preferred.id &&
+      new URL(request.url()).pathname.endsWith('/engine-capabilities')),
+    page.getByRole('textbox', { name: 'Message', exact: true }).fill(`#${preferred.handle} Keep this draft`),
+  ]);
+  await voiceOptions.click();
+  assert.equal(await call.isEnabled(), true);
+  await call.click();
+  await page.getByRole('dialog', { name: ready.title }).waitFor();
+  await page.goto(`${origin}/projects/${chat.projectId}/agents/${preferred.id}`);
+  await voiceOptions.click();
+  assert.equal(await call.isDisabled(), true);
+  assert.equal(f.turns.length, 0);
 });

@@ -73,8 +73,9 @@ function VoiceSession({ projectId, conversationId, agents, selectedAgentId, lock
     closeMicrophone(); captureLease.current?.(); captureLease.current = undefined;
   }, [closeMicrophone]);
   const [agentId, setAgentId] = useState(() => {
+    if (lockAgent) return selectedAgentId ?? "";
     const eligible = agents.filter(a => member(a, projectId, conversationId));
-    return selectedAgentId ?? (eligible.length === 1 ? eligible[0]!.id : "");
+    return eligible.find(agent => agent.id === selectedAgentId)?.id ?? (eligible.length === 1 ? eligible[0]!.id : "");
   });
   const sttUnavailable = androidTrackRecognitionUnqualified() ? "Hands-free voice calls are unavailable on this device. You can still type and hear replies." : dictationUnavailableReason();
   const [expanded, setExpanded] = useState(Boolean(sttUnavailable));

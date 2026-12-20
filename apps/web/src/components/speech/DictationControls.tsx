@@ -114,7 +114,10 @@ export function DictationControls({
               : dictation.status === "stopped"
                 ? "Dictation stopped"
                 : undefined;
-  const callEligible=Boolean(voiceContext?.agents.some(agent=>agent.projectId===voiceContext.projectId && agent.conversationId===voiceContext.conversationId && (!voiceContext.selectedAgentId || agent.id===voiceContext.selectedAgentId)));
+  const callEligible = Boolean(voiceContext?.agents.some(agent =>
+    agent.projectId === voiceContext.projectId && agent.conversationId === voiceContext.conversationId &&
+    (!voiceContext.lockAgent || agent.id === voiceContext.selectedAgentId),
+  ));
   const callDisabled=disabled || callOpen || recordingOpen || active || paused || !callEligible;
   const openCall=(invoker:HTMLButtonElement|null)=>{
     if(callDisabled || !invoker)return;

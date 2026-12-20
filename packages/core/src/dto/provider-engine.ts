@@ -294,6 +294,11 @@ export interface ResourceAdmissionDto {
 export interface EngineDto {
   /** The current host integration cannot admit managed work for this provider. */
   managedRuntimeBlocked?: boolean;
+  /** Operator and diagnostic settings while the host blocks managed work. */
+  managedRuntimeSettings?: {
+    operatorEnabled?: boolean;
+    canRecheckSignIn: boolean;
+  };
   id: EngineId;
   displayName: string;
   /** Ponderosa-dispatched command that opens this provider's quota card. */
