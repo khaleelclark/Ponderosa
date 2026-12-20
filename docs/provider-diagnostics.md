@@ -48,11 +48,12 @@ Chat status and canonical replies. Restart continuation uses completed
 Ponderosa turns in a fresh native conversation. A stopped or uncertain
 generation cannot supply a recovery checkpoint.
 
-Installed `agy models` probes returned a model inventory. A listed model
-still needs verification in the enrolled launch. Dynamic headless model
-discovery remains gated until its process can be bound to the inspected
-binary, workspace, and profile. ACP sign-in diagnostics report their own
-model choices and effort settings.
+Installed `agy models` probes returned a model inventory. On Pine, the command
+returned the same 23 rows even when it reported that account authentication
+was unavailable. Dynamic headless discovery needs an account-backed result
+and a launch bound to the inspected binary, workspace, and startup
+configuration. ACP sign-in diagnostics report their own model choices and
+effort settings.
 
 | Capability | Current limit |
 | --- | --- |
