@@ -24,7 +24,8 @@ session to discover models without sending a model prompt. Native sign-in,
 ACP setup, and managed Run admission are separate observations. Neither
 sign-in nor session setup verifies billing or tool policy.
 
-If the check reports a profile configuration problem, review the host's
+A zero-byte MCP file is accepted as empty. If the check reports a profile
+configuration problem, review the host's
 `~/.gemini/config/mcp_config.json` and global Antigravity customizations. When
 an empty MCP configuration is intended, `{}` is valid JSON. Preserve existing
 server settings. Ponderosa leaves the provider profile untouched.

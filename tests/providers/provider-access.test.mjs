@@ -324,6 +324,7 @@ test('Antigravity recheck distinguishes native sign-in, profile, wire and sessio
       ['auth-ok', '{', 'authenticated', undefined, { wire: 'unverified', session: 'unverified', reason: 'profile_configuration' }, []],
       ['auth-ok', '{"mcpServers":{"fixture":{"command":"unapproved"}}}', 'authenticated', undefined,
         { wire: 'unverified', session: 'unverified', reason: 'profile_customizations' }, []],
+      ['auth-ok', '', 'authenticated', undefined, { wire: 'compatible', session: 'authenticated' }, ['initialize', 'session/new', 'session/close']],
       ['bad-wire', '{}', 'authenticated', undefined, { wire: 'incompatible', session: 'unverified', reason: 'unsupported_feature' }, ['initialize']],
       ['auth-required', '{}', 'authenticated', undefined, { wire: 'compatible', session: 'authentication_unavailable' }, ['initialize', 'session/new']],
       ['native-signed-out', '{}', 'unauthenticated', undefined, undefined, []],

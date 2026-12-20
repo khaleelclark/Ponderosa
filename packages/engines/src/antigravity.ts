@@ -257,6 +257,8 @@ async function acpProfileRestriction(environment: NodeJS.ProcessEnv): Promise<"p
         if (!stat.isFile() || stat.size > 8192) return "profile_configuration";
         const buffer = Buffer.alloc(8193);
         const { bytesRead } = await handle.read(buffer);
+        // The installed CLI treats a zero-byte MCP config as having no servers.
+        if (stat.size === 0 && bytesRead === 0) continue;
         const config = object(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
         const servers = object(config?.mcpServers);
         if (bytesRead > 8192 || !config || Object.keys(config).some(key => key !== "$schema" && key !== "mcpServers") ||

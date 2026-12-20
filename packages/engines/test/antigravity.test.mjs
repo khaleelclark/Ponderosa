@@ -262,9 +262,13 @@ test("native auth does not launch with alternate credentials or global hooks/MCP
   rmSync(join(config, "hooks.json"));
   writeFileSync(join(config, "mcp_config.json"), '{"mcpServers":{"fixture":{"command":"should-not-run"}}}');
   assert.equal((await probe(nativeEnvironment)).reason, "profile_customizations");
+  writeFileSync(join(config, "mcp_config.json"), "{");
+  assert.equal((await probe(nativeEnvironment)).reason, "profile_configuration");
   assert.equal(handles.length, 0);
-  writeFileSync(join(config, "mcp_config.json"), '{"mcpServers":{}}');
-  assert.equal((await probe(nativeEnvironment)).authenticatedReadiness, "authenticated");
+  for (const contents of ["", "{}", '{"mcpServers":{}}']) {
+    writeFileSync(join(config, "mcp_config.json"), contents);
+    assert.equal((await probe(nativeEnvironment)).authenticatedReadiness, "authenticated");
+  }
 });
 
 test("binary lookup honors explicit absolute paths and rejects relative resolution", () => {
