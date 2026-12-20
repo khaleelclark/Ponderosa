@@ -1,0 +1,246 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import type { ChildProcess } from "node:child_process";
+import type {
+  AgentEvent, OpenRuntimeSessionOptions, RuntimeProcessHandle, RuntimeSession, RuntimeSteerResult, RuntimeTurnInput,
+} from "@ponderosa/core";
+import { spawnContainedCli } from "./contained-spawn.js";
+import { AsyncQueue } from "./json-rpc-process.js";
+import { LineBuffer } from "./jsonl.js";
+import { runtimeProcessHandle } from "./process-termination.js";
+import { antigravityRuntimeEnvironment } from "./runtime-environment.js";
+
+type NativeRecord = Record<string, unknown>;
+function record(value: unknown): NativeRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as NativeRecord : undefined;
+}
+
+const startupTimeoutMs = 20_000;
+const turnOutputLimit = 4 * 1024 * 1024;
+const lockedSettings = {
+  permissions: { deny: ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
+};
+
+/** Staged headless transport. Default registration stays on the gated ACP adapter. */
+export class AntigravityHeadlessSession implements RuntimeSession {
+  readonly events = new AsyncQueue<AgentEvent>();
+  private readonly lines = new LineBuffer();
+  private readonly handle: RuntimeProcessHandle;
+  private readonly child: ChildProcess;
+  private readonly capture: string;
+  private sessionId = "";
+  private step = -1;
+  private turns = 0;
+  private closed = false;
+  private active?: {
+    id: string;
+    input: RuntimeTurnInput;
+    inputStep?: number;
+    outputBytes: number;
+    timeout?: ReturnType<typeof setTimeout>;
+  };
+
+  static open(bin: string, options: OpenRuntimeSessionOptions): AntigravityHeadlessSession {
+    // Submitting a Run would require enforcement on the exact native launch
+    // and an exact per-turn broker. This transport never asserts either.
+    if (options.providerRun || options.handleDynamicToolCall || options.dynamicTools?.length ||
+        options.connectedToolApprovals?.length || options.capabilityRestrictions?.restrictedCapabilityIds.length ||
+        options.capabilityRestrictions?.restrictedConnectorNames.length || options.capabilityRestrictions?.filesystemWriteRestricted ||
+        options.resumeSessionId || options.systemPrompt || options.expectedBillingMode || options.model || options.effort || options.history.length ||
+        options.transcriptFork || options.fileCheckpointTracking || (options.speed && options.speed !== "standard")) {
+      throw new Error("Antigravity headless cannot attest the requested native session contract");
+    }
+    if (!isAbsolute(bin) || !isAbsolute(options.cwd) || realpathSync(options.cwd) !== options.cwd) {
+      throw new Error("Antigravity headless requires exact absolute executable and workspace paths");
+    }
+    return new AntigravityHeadlessSession(bin, options);
+  }
+
+  private constructor(bin: string, private readonly options: OpenRuntimeSessionOptions) {
+    const env = antigravityRuntimeEnvironment(options.environment);
+    if (Object.entries(env).some(([key, value]) => value &&
+        /^(?:GOOGLE_API_KEY|GEMINI_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH|AGY_HOME|GEMINI_CLI_HOME)$/iu.test(key))) {
+      throw new Error("Antigravity headless requires native sign-in with the default profile");
+    }
+    this.capture = mkdtempSync(join(tmpdir(), "ponderosa-agy-headless-"));
+    let contained;
+    try {
+      contained = spawnContainedCli({
+        bin, cwd: options.cwd,
+        args: ["--no-server", "--sandbox", "--disable-slash-commands",
+          "--log-file", join(this.capture, "native.log"), "--settings", JSON.stringify(lockedSettings),
+          "--input-format", "stream-json", "--output-format", "stream-json"],
+        env, stdin: "pipe",
+        beforeRuntimeSpawn: () => {
+          options.signal.throwIfAborted();
+          options.assertRuntimeCurrent?.();
+        },
+      });
+    } catch (error) {
+      rmSync(this.capture, { recursive: true, force: true });
+      throw error;
+    }
+
+    this.child = contained.child;
+    this.handle = runtimeProcessHandle(this.child, { label: "Antigravity headless", termGraceMs: 1_000 }, contained.authority);
+    this.child.stderr?.resume();
+    this.child.stdout?.on("data", (chunk: Buffer) => this.consume(chunk));
+    this.child.stdin?.on("error", () => this.fail("Antigravity headless input transport failed"));
+    const rootExit = (exitCode?: number | null, signal?: string | null) => {
+      if (this.closed) return;
+      this.fail("Antigravity headless exited before its outcome was confirmed");
+      options.onRuntimeRootExit({ exitCode, signal });
+    };
+    this.child.once("error", () => rootExit());
+    this.child.once("exit", rootExit);
+    options.signal.addEventListener("abort", this.abort, { once: true });
+    try {
+      options.onRuntimeSpawned(this);
+    } catch (error) {
+      void this.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private readonly abort = () => { void this.interrupt().catch(() => undefined); };
+
+  get engineAgentId(): string { return this.sessionId; }
+  get processIdentity() { return this.handle.processIdentity; }
+  isAlive() { return this.handle.isAlive(); }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.clearTurn();
+    this.events.end();
+    this.options.signal.removeEventListener("abort", this.abort);
+    await this.handle.close();
+    rmSync(this.capture, { recursive: true, force: true });
+  }
+
+  async startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
+    if (this.closed || this.active || !this.child.stdin?.writable) {
+      throw new Error("Antigravity headless requires an idle, live process");
+    }
+    if (input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
+        (input.speed && input.speed !== "standard") || input.model || input.effort) {
+      throw new Error("Antigravity headless does not support the requested native turn controls");
+    }
+
+    const frame = JSON.stringify({ event: "user", message: { content: input.prompt } }) + "\n";
+    if (Buffer.byteLength(frame) > turnOutputLimit) throw new Error("Antigravity headless input is too large");
+    this.options.signal.throwIfAborted();
+    input.assertCurrent?.();
+    input.beforeSubmit?.();
+    const turn = { id: randomUUID(), input, outputBytes: 0,
+      timeout: setTimeout(() => this.fail("Antigravity headless did not observe native input"), startupTimeoutMs) };
+    this.active = turn;
+    try {
+      this.child.stdin.write(frame);
+    } catch (error) {
+      this.fail("Antigravity headless input transport failed");
+      throw error;
+    }
+    return { turnId: turn.id };
+  }
+
+  async steer(): Promise<RuntimeSteerResult> {
+    return { status: "unsupported", reason: "Antigravity headless accepts serial turns only" };
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.active) {
+      this.events.push({ type: "error", terminalStatus: "unknown",
+        message: "Antigravity headless was stopped without a native cancellation receipt" });
+    }
+    await this.close();
+  }
+
+  private clearTurn(): void {
+    clearTimeout(this.active?.timeout);
+    this.active = undefined;
+  }
+
+  private fail(message: string): void {
+    if (this.closed) return;
+    this.events.push({ type: "error", terminalStatus: "unknown", message });
+    void this.close().catch(() => undefined);
+  }
+
+  private consume(chunk: Buffer): void {
+    if (this.closed) return;
+    try {
+      for (const line of this.lines.push(chunk)) {
+        if (this.closed) break;
+        if (!line.trim()) continue;
+        if (this.active) {
+          this.active.outputBytes += Buffer.byteLength(line);
+          if (this.active.outputBytes > turnOutputLimit) throw new Error("Turn exceeds its output budget");
+        }
+        this.update(record(JSON.parse(line)));
+      }
+    } catch {
+      this.fail("Antigravity headless output was invalid");
+    }
+  }
+
+  private update(value: NativeRecord | undefined): void {
+    if (value?.event === "init") {
+      const id = value.conversation_id;
+      if (this.sessionId || typeof id !== "string" || !id.trim() || id.length > 128 ||
+          record(value.init)?.cwd !== this.options.cwd) {
+        throw new Error("Unverified conversation setup");
+      }
+      this.sessionId = id;
+      return;
+    }
+    const turn = this.active;
+    if (!turn) {
+      if (value?.event === "result" && record(value.result)?.status === "ERROR") {
+        throw new Error("Headless process reported an idle failure");
+      }
+      return;
+    }
+    turn.input.assertCurrent?.();
+    if (value?.event === "step_update") {
+      const step = record(value.step_update);
+      const index = step?.step_index;
+      if (!this.sessionId || step?.conversation_id !== this.sessionId ||
+          typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
+        throw new Error("Unverified conversation activity");
+      }
+      if (step.step_type === "tool") throw new Error("Unexpected headless tool activity");
+      if (step.step_type === "user_input") {
+        if (index <= this.step) return;
+        if (turn.inputStep !== undefined || step.state !== "DONE") throw new Error("Ambiguous user input");
+        this.step = index;
+        turn.inputStep = index;
+        clearTimeout(turn.timeout);
+      } else if (turn.inputStep !== undefined && index > turn.inputStep && index >= this.step) {
+        this.step = index;
+        if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
+          this.events.push({ type: "text", delta: step.text_delta });
+        }
+      }
+      return;
+    }
+    if (value?.event !== "result") throw new Error("Unknown headless record");
+    const result = record(value.result);
+    if (!this.sessionId || result?.conversation_id !== this.sessionId) throw new Error("Foreign conversation receipt");
+    if (result.status === "SUCCESS" && typeof result.num_turns === "number" && result.num_turns <= this.turns) return;
+    if (turn.inputStep === undefined || result.num_turns !== this.turns + 1 || result.status !== "SUCCESS" ||
+        typeof result.response !== "string") {
+      throw new Error("Unconfirmed turn result");
+    }
+    // The terminal receipt qualifies ordinary serial input only. Guarded
+    // handoffs would need a provider acknowledgement of the exact input.
+    turn.input.onVerifiedInput?.();
+    this.turns++;
+    this.clearTurn();
+    if (this.turns === 1) this.events.push({ type: "session", sessionId: this.sessionId });
+    this.events.push({ type: "response_text", providerTurnId: turn.id, itemId: turn.id,
+      kind: "complete", phase: "final_answer", text: result.response });
+    this.events.push({ type: "turn_done" });
+  }
+}

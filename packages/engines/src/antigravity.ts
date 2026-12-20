@@ -13,6 +13,7 @@ import { antigravityRuntimeEnvironment } from "./runtime-environment.js";
 import { executablePath } from "./contained-spawn.js";
 import { renderSeedPrompt } from "./seed-history.js";
 import { acpTurnContent } from "./typed-input.js";
+import { AntigravityHeadlessSession } from "./antigravity-headless.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -271,6 +272,8 @@ async function acpProfileRestriction(environment: NodeJS.ProcessEnv): Promise<"p
 }
 
 export interface AntigravityAdapterOptions {
+  /** Explicit transport selection by a host caller. Managed admission is independent. */
+  runtimeTransport?: "headless";
   bin?: string;
   environment?: NodeJS.ProcessEnv;
 }
@@ -298,6 +301,11 @@ export class AntigravityAdapter implements Adapter {
   modelCatalogConfigurationKey(): string { return resolveAntigravityBinary(this.options) ?? "agy"; }
 
   async openSession(options: OpenRuntimeSessionOptions): Promise<RuntimeSession> {
+    if (this.options.runtimeTransport === "headless") {
+      const bin = resolveAntigravityBinary(this.options);
+      if (!bin) throw new Error("Antigravity CLI is unavailable");
+      return AntigravityHeadlessSession.open(bin, options);
+    }
     return this.open(options);
   }
 
@@ -311,7 +319,7 @@ export class AntigravityAdapter implements Adapter {
   continue(options: ContinueOptions): AsyncIterable<AgentEvent> { return this.run(options, [], options.resumeSessionId); }
 
   private async *run(options: SeedOptions | ContinueOptions, history: SeedOptions["history"], resumeSessionId?: string) {
-    const session = await this.open({ ...options, history, resumeSessionId });
+    const session = await this.openSession({ ...options, history, resumeSessionId });
     try {
       await session.startTurn({ prompt: options.prompt, kind: "collaboration" });
       for await (const event of session.events) {
