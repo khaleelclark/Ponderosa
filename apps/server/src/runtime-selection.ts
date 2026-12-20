@@ -292,7 +292,10 @@ function concreteRuntimeSelection(
   additionalModels?: ModelOption[],
 ): { model?: string; effort?: string } {
   const models = runtimeModelOptions(adapter, additionalModels);
-  const model = layers.map((layer) => layer?.model?.trim()).find((candidate) => candidate && !runtimeSelectionError(adapter, candidate, undefined, additionalModels))
+  // A scoped fresh runtime must reject an unavailable exact selection itself.
+  // In particular, a cold catalog cache must not substitute the default.
+  const model = layers.map((layer) => layer?.model?.trim()).find((candidate) =>
+    candidate && (adapter.canonicalFreshChatProfile || !runtimeSelectionError(adapter, candidate, undefined, additionalModels)))
     ?? models.find(option => option.isDefault)?.id
     ?? [projectProviderModelIdentifier(adapter.defaultModel?.())].find(candidate => candidate &&
       !runtimeSelectionError(adapter, candidate, undefined, additionalModels))

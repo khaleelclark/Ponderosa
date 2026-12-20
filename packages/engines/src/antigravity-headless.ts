@@ -11,7 +11,7 @@ import { spawnContainedCli } from "./contained-spawn.js";
 import { AsyncQueue } from "./json-rpc-process.js";
 import { LineBuffer } from "./jsonl.js";
 import { runtimeProcessHandle } from "./process-termination.js";
-import { antigravityRuntimeEnvironment } from "./runtime-environment.js";
+import { antigravityHeadlessEnvironment } from "./runtime-environment.js";
 import { renderSeedPrompt } from "./seed-history.js";
 
 type NativeRecord = Record<string, unknown>;
@@ -34,6 +34,7 @@ export interface AntigravityHeadlessCheckpoint {
 
 interface StagedRun {
   agent: string;
+  requireModelEcho?: boolean;
   lifetime: FreshTurnLifetime;
   settings: {
     agentMode?: "";
@@ -129,7 +130,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   // Default adapter registration continues to refuse managed headless Runs.
   static openStagedRun(bin: string, options: OpenRuntimeSessionOptions, staged: StagedRun): AntigravityHeadlessSession {
     const checkpoint = staged.checkpoint;
-    if (!options.providerRun || options.resumeSessionId !== checkpoint?.sessionId ||
+    if ((staged.requireModelEcho && !options.model) || !options.providerRun || options.resumeSessionId !== checkpoint?.sessionId ||
         (checkpoint && (!nativeSessionId.test(checkpoint.sessionId) ||
           !Number.isSafeInteger(checkpoint.nextStep) || checkpoint.nextStep < 1 ||
           !Number.isSafeInteger(checkpoint.completedTurns) || checkpoint.completedTurns < 1 ||
@@ -169,11 +170,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       this.step = checkpoint.nextStep - 1;
       this.turns = checkpoint.completedTurns;
     }
-    const env = antigravityRuntimeEnvironment(options.environment);
-    if (Object.entries(env).some(([key, value]) => value &&
-        /^(?:GOOGLE_API_KEY|GEMINI_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH|AGY_HOME|GEMINI_CLI_HOME)$/iu.test(key))) {
-      throw new Error("Antigravity headless requires native sign-in with the default profile");
-    }
+    const env = antigravityHeadlessEnvironment(options.environment);
     this.capture = mkdtempSync(join(tmpdir(), "ponderosa-agy-headless-"));
     let contained;
     try {
@@ -398,7 +395,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       const init = record(value.init);
       const id = value.conversation_id ?? init?.conversation_id;
       if (this.initialized || init?.cwd !== this.options.cwd ||
-          (this.staged && (init.permission_mode !== "request-review" || init.agent !== this.staged.agent)) || (!this.staged &&
+          (this.staged && (init.permission_mode !== "request-review" || init.agent !== this.staged.agent ||
+            (this.staged.requireModelEcho && init.model !== this.options.model))) || (!this.staged &&
           (typeof id !== "string" || !id.trim() || id.length > 128)) ||
           (this.staged && id !== undefined && (typeof id !== "string" || !nativeSessionId.test(id) ||
             (this.engineAgentId && this.engineAgentId !== id)))) {

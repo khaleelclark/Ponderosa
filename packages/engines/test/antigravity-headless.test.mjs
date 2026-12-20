@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { AntigravityAdapter, AntigravityHeadlessSession } from "../dist/index.js";
+import { AntigravityAdapter, AntigravityHeadlessSession, antigravityHeadlessModels } from "../dist/index.js";
 
 const executable = `#!${process.execPath}
 const assert = require("node:assert/strict");
@@ -14,7 +14,10 @@ assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
 assert.ok(process.argv.includes("--no-server"));
 assert.ok(process.argv.includes("--disable-slash-commands"));
 const staged = process.argv.includes("--agent");
-assert.deepEqual(process.argv.slice(staged ? -6 : -4, staged ? -2 : undefined),
+const modelIndex = process.argv.indexOf("--model");
+const model = modelIndex < 0 ? undefined : process.argv[modelIndex + 1];
+const end = modelIndex < 0 ? process.argv.length : modelIndex;
+assert.deepEqual(process.argv.slice(end - (staged ? 6 : 4), end - (staged ? 2 : 0)),
   ["--input-format", "stream-json", "--output-format", "stream-json"]);
 const session = staged ? "36d12844-6aa6-4c01-863c-77a093849592" : "inert-conversation";
 const send = event => process.stdout.write(JSON.stringify(event) + "\\n");
@@ -22,7 +25,8 @@ const step = (step_index, step_type, extra) => send({ event:"step_update", step_
   conversation_id: session, step_index, state:"DONE", step_type, ...extra,
 }});
 send({ event:"init", conversation_id:session, init:{
-  cwd:process.cwd(), ...(staged ? {permission_mode:"request-review", agent:"fixture-agent"} : {}),
+  cwd:process.cwd(), ...(staged ? {permission_mode:"request-review", agent:"fixture-agent",
+    model:process.env.MISMATCH_NATIVE_MODEL ? "fallback" : model} : {}),
 } });
 let received = 0;
 createInterface({ input: process.stdin }).on("line", line => {
@@ -243,4 +247,66 @@ test("headless Stop and host teardown share one drain while staged tool activity
   assert.equal((await iterator.next()).done, true);
   assert.equal(session.isAlive(), false);
   assert.deepEqual(drained, [undefined]);
+});
+
+
+test("native headless discovery filters the installed TSV to enrolled IDs and preserves its default", fixtureOptions, async t => {
+  const controller = new AbortController();
+  const { bin, options, handles } = fixture(t);
+  const defaultId = "gemini-4-hydrogen-medium";
+  const carbon = "gemini-4-carbon-medium";
+  const command = rows => {
+    writeFileSync(bin, `#!${process.execPath}
+const assert = require("node:assert/strict");
+assert.deepEqual(process.argv.slice(2), ["models"]);
+process.stdout.write(${JSON.stringify(rows.join("\n"))});
+`);
+  };
+  const discover = () => antigravityHeadlessModels(bin, options.cwd, {
+    signal: controller.signal, onRuntimeSpawned: options.onRuntimeSpawned,
+  }, new Set([defaultId, carbon]), defaultId);
+  command([`${carbon}\tCarbon Medium`, "gemini-pro-orchestrator\tOrchestrator", `${defaultId}\tHydrogen Medium`]);
+  assert.deepEqual(await discover(), [
+    { id:carbon, label:"Carbon Medium", kind:"exact", source:"provider-probe", efforts:[] },
+    { id:defaultId, label:"Hydrogen Medium", kind:"exact", source:"provider-probe", isDefault:true, efforts:[] },
+  ]);
+  assert.equal(handles.length, 1);
+  assert.equal(handles[0].isAlive(), false);
+  command([`${carbon}\tCarbon Medium`]);
+  await assert.rejects(discover(), /missing the enrolled default/);
+  command([`${defaultId}\tHydrogen Medium`, `${defaultId}\tDuplicate`]);
+  await assert.rejects(discover(), /Ambiguous/);
+  controller.abort(new Error("catalog cancelled"));
+  await assert.rejects(discover(), /catalog cancelled/);
+  assert.equal(handles.length, 3);
+});
+
+test("qualified explicit headless model must echo before writing any prompt", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const model = "gemini-4-carbon-medium";
+  for (const mismatch of [true, false]) {
+    const session = AntigravityHeadlessSession.openStagedRun(bin, {
+      ...options, model, providerRun: { runId:"fixture-run", fence:1 },
+      environment: { ...options.environment, MISMATCH_NATIVE_MODEL: mismatch ? "yes" : undefined },
+    }, {
+      agent:"fixture-agent", requireModelEcho:true,
+      settings:{permissions:{allow:[],ask:[],deny:[]}},
+      lifetime:{openAfterOrderedInput(){}, revoke(){}}, assertSubmission(){}, onDrained(){},
+    });
+    let submitted = false;
+    const turn = session.startTurn({ prompt:"ordinary turn", kind:"user_message", clientMessageId:"fixture-input", model,
+      beforeSubmit(){ submitted = true; },
+    });
+    if (mismatch) {
+      await assert.rejects(turn, /did not confirm|setup is unavailable/);
+      assert.equal(submitted, false);
+      assert.equal(session.isAlive(), false);
+    } else {
+      await turn;
+      const events = await throughTerminal(session.events[Symbol.asyncIterator]());
+      assert.equal(events.at(-1).type, "turn_done");
+      assert.equal(submitted, true);
+      await session.close();
+    }
+  }
 });
