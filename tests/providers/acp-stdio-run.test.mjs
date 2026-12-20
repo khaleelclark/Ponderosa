@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -9,6 +9,7 @@ import test from 'node:test';
 import { AgentStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS } from '@ponderosa/core';
 import { createAntigravityCheckpointStore } from "../../apps/server/dist/antigravity-checkpoint.js";
+import { resolveAntigravityMacBacking } from '../../apps/server/dist/antigravity-mac-backing.js';
 import { createAntigravityStagedRunLauncher } from '../../apps/server/dist/routes/antigravity-staged-run.js';
 import { createFreshRunToolBinding } from '../../apps/server/dist/routes/fresh-run-tool-binding.js';
 import { fixtureTestOptions, until, withFixture } from '../shared/fixture.mjs';
@@ -384,8 +385,10 @@ async function run() {
     const reply = await call(serverUrl, 'tools/call', message(note));
     assert.equal(reply.isError, false);
     const eventId = JSON.parse(reply.content[0].text).eventId;
-    fs.writeFileSync(session + '.db', 'native conversation at turn ' + phase);
-    fs.writeFileSync(session + '.index', 'native index at turn ' + phase);
+    fs.writeFileSync('native/conversations/' + session + '.db', 'native conversation at turn ' + phase);
+    fs.writeFileSync('native/conversation_summaries.db', 'native index at turn ' + phase);
+    fs.writeFileSync('native/presence/' + session + '.lock', 'stable presence fixture');
+    if (process.env.STAGED_DIRTY_SEAL === 'yes') fs.writeFileSync('native/conversation_summaries.db-wal', 'leftover WAL');
     fs.writeFileSync('inert-checkpoint.json', JSON.stringify({session,serverUrl,eventId}));
     step(index + 1, 'tool', {state:'ACTIVE', tool_info:{name:'read-only telemetry'}});
     step(index + 1, 'tool', {tool_info:{name:'read-only telemetry'}});
@@ -396,7 +399,9 @@ async function run() {
 run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack)); process.exit(1); });
 `;
 
-test('staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
+for (const dirtySeal of [false, true]) test(dirtySeal
+  ? 'staged headless launcher withholds the drained seal when SQLite leaves a sidecar'
+  : 'staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
   { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
     let launcher, chat, store, stageConfig, phase = 0, nativeOptions, launches = 0;
     const sessions = [];
@@ -404,13 +409,14 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
       const root = await realpath(f.root);
       const workspace = join(root, 'staged-workspace');
       const bin = join(root, 'inert-agy');
-      await mkdir(workspace, {mode:0o700});
+      await mkdir(join(workspace, 'native/conversations'), {recursive:true, mode:0o700});
+      await mkdir(join(workspace, 'native/presence'), {mode:0o700});
       await writeFile(bin, inertHeadless, {mode:0o700});
       chat = f.ok(await f.api('POST', '/api/chats',
         { label:'Staged headless', defaultEngine:'antigravity', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
       stageConfig = {
         bin, workspace, chatId:chat.id, profileId:'inert-native-profile',
-        nativeBackingFiles: async id => [join(workspace, id + '.db'), join(workspace, id + '.index')],
+        nativeBackingFiles: id => resolveAntigravityMacBacking(join(workspace, 'native'), id),
         permissions: {
           allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
           deny:['command(*)', 'mcp(native/deny_fixture)'],
@@ -440,6 +446,18 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
           throw error;
         });
         previous = settled.runs.map(run => run.id);
+        if (dirtySeal) {
+          await until(() => sessions[0] && !sessions[0].isAlive() &&
+            readFile(join(workspace, '.agents/mcp_config.json')).then(() => false, error => error.code === 'ENOENT'),
+          'drained process and staging cleanup');
+          await f.reopen();
+          assert.equal(launcher.sealedCheckpointFor(agent.id), undefined);
+          assert.equal(store.sqlite.prepare(
+            "SELECT count(*) AS count FROM host_lifecycle_commits WHERE kind='antigravity-drained-checkpoint.v1'",
+          ).get().count, 0);
+          assert.equal(launches, 1);
+          return;
+        }
         const checkpoint = await until(() => launcher.checkpointFor(agent.id), 'native exit and staging cleanup');
         assert.equal(checkpoint.sessionId, '15d81049-e995-4a29-b60c-35c7ae8dba5e');
         assert.equal(checkpoint.nextStep, phase * 3);
@@ -513,7 +531,8 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
               launches++;
               options.onRuntimeSpawned(handle);
             },
-            environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
+            environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id,
+              STAGED_DIRTY_SEAL:dirtySeal ? 'yes' : 'no' },
             capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
           };
           if (phase === 1) await assert.rejects(launcher.openSession({
@@ -525,7 +544,7 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
             await assert.rejects(launcher.openSession({
               ...nativeOptions, resumeSessionId:randomUUID(),
             }), /checkpoint is unverified/);
-            const [db, index] = await stageConfig.nativeBackingFiles(nativeOptions.resumeSessionId);
+            const {files:[db, index, presence], absent} = await stageConfig.nativeBackingFiles(nativeOptions.resumeSessionId);
             const original = await readFile(db);
             await writeFile(db, 'Changed native history');
             await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
@@ -533,6 +552,20 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
             await rename(index, index + '.held');
             await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
             await rename(index + '.held', index);
+            for (const path of absent) {
+              await writeFile(path, 'unexpected SQLite sidecar');
+              await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
+              await unlink(path);
+            }
+            const indexBytes = await readFile(index);
+            await writeFile(index, 'Unrelated shared index mutation');
+            await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
+            await writeFile(index, indexBytes);
+            await rename(presence, presence + '.held');
+            await symlink(presence + '.held', presence);
+            await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
+            await unlink(presence);
+            await rename(presence + '.held', presence);
             assert.equal(launches, 1);
           }
           if (phase === 3) {

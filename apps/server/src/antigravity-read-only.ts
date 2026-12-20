@@ -101,7 +101,7 @@ export async function registerReadOnlyAntigravity(
         if (!scoped) scoped = { chatId: agent.conversationId, launcher: createAntigravityStagedRunLauncher({
           bin: bin!, workspace, chatId: agent.conversationId, profileId: baseHash!, permissions, verifyNativeInventory,
           durableCheckpoint: createAntigravityCheckpointStore(store),
-          // Hold continuation until the installed exact-ID backing inventory is qualified.
+          // Hold continuation until the launcher can keep the inspected profile stable through native open.
         }) };
         return scoped.launcher.openSession(options);
       },

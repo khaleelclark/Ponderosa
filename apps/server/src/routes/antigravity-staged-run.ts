@@ -89,11 +89,25 @@ async function openBroker(binding: Binding) {
 }
 
 // The qualified layout must enumerate every file used by exact native resume.
-async function nativeBackingDigest(paths: readonly string[]): Promise<string> {
+async function nativeBackingDigest({ files: paths, absent }: {
+  files: readonly string[]; absent: readonly string[];
+}): Promise<string> {
   if (!paths.length || paths.length > 16 || new Set(paths).size !== paths.length) {
     throw new Error("Antigravity native checkpoint inventory is incomplete");
   }
+  const assertQuiescent = async () => {
+    for (const path of absent) {
+      if (!isAbsolute(path)) throw new Error("Antigravity native checkpoint sidecar path is not exact");
+      const exists = await lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      });
+      if (exists) throw new Error("Antigravity native checkpoint has a live database sidecar");
+    }
+  };
+  await assertQuiescent();
   const digest = createHash("sha256");
+  digest.update(JSON.stringify([...absent].sort()));
   const observed = new Map<string, BigIntStats>();
   let size = 0n;
   for (const path of [...paths].sort()) {
@@ -125,6 +139,7 @@ async function nativeBackingDigest(paths: readonly string[]): Promise<string> {
       throw new Error("Antigravity native checkpoint changed while reading");
     }
   }
+  await assertQuiescent();
   return digest.digest("hex");
 }
 
@@ -138,7 +153,7 @@ export function createAntigravityStagedRunLauncher(config: {
   permissions: Permissions;
   durableCheckpoint: ReturnType<typeof createAntigravityCheckpointStore>;
   verifyNativeInventory?(workspace: string): Promise<void>;
-  nativeBackingFiles?(sessionId: string): Promise<readonly string[]>;
+  nativeBackingFiles?(sessionId: string): Promise<{ files: readonly string[]; absent: readonly string[] }>;
 }) {
   const permissions = config.permissions;
   if (Object.keys(permissions).sort().join(",") !== "allow,ask,deny" ||
