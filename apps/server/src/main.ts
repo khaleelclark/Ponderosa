@@ -110,9 +110,11 @@ if (process.env.PONDEROSA_SHUTDOWN_RECOVERY !== "1") installLauncherRunningLogs(
 let app: ReturnType<typeof createServer>;
 try {
 const antigravityWorkspace = process.env.PONDEROSA_ANTIGRAVITY_READ_ONLY_WORKSPACE;
+const antigravityPineProfile = process.env.PONDEROSA_ANTIGRAVITY_PINE_PROFILE_ROOT;
+delete process.env.PONDEROSA_ANTIGRAVITY_PINE_PROFILE_ROOT;
 const engines = await Promise.all(defaultEngineRegistrations().map(registration =>
   antigravityWorkspace && registration.adapter.id === "antigravity" && !shutdownRecovery
-    ? registerReadOnlyAntigravity(registration, store, antigravityWorkspace) : registration));
+    ? registerReadOnlyAntigravity(registration, store, antigravityWorkspace, antigravityPineProfile) : registration));
 app = createServer({
   dataDir: storeRoot,
   ...(localMemory ? {localMemory} : {}),

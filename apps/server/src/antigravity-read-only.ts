@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AgentStore } from "@ponderosa/agents";
@@ -43,19 +43,53 @@ async function builtinDigest(root: string): Promise<string> {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
-async function isPrivateOverlay(path: string): Promise<boolean> {
-  const info = await readFile("/proc/self/mountinfo", "utf8");
-  const mountSeparators = String.fromCharCode(9, 10, 32, 92);
-  const encodedPath = Array.from(path, char => mountSeparators.includes(char)
-    ? String.fromCharCode(92) + char.charCodeAt(0).toString(8).padStart(3, "0") : char).join("");
-  return info.split("\n").some(line => {
-    const [mount, filesystem] = line.split(" - ", 2);
-    return mount?.split(" ")[4] === encodedPath && filesystem?.split(" ")[0] === "overlay";
-  });
+export async function pineOverlayIdentity(profile: string, root: string | undefined): Promise<string> {
+  const invalid = () => new Error("Antigravity on Linux requires the enrolled private overlay profile.");
+  if (!root || !root.startsWith("/") || /[\s,:\\]/u.test(root + profile) ||
+      await realpath(root) !== root || await realpath(profile) !== profile) throw invalid();
+  const upper = join(root, "upper");
+  const work = join(root, "overlay-work");
+  const layers = await Promise.all([lstat(root, { bigint: true }), lstat(upper, { bigint: true }), lstat(work, { bigint: true })]);
+  if (layers.some(stat => !stat.isDirectory() || stat.uid !== BigInt(process.getuid!()) || (stat.mode & 0o022n) !== 0n) ||
+      (layers[0].mode & 0o077n) !== 0n) throw invalid();
+
+  const directory = await open(profile, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const [fdinfo, mounts] = await Promise.all([
+      readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8"),
+      readFile("/proc/self/mountinfo", "utf8"),
+    ]);
+    const mountId = /^mnt_id:\s+(\d+)$/mu.exec(fdinfo)?.[1];
+    const rows = mounts.trimEnd().split("\n").map(row => row.split(" "));
+    const visible = rows.find(row => row[0] === mountId);
+    const separator = visible?.indexOf("-");
+    if (!visible || separator === undefined || separator < 6 || visible[3] !== "/" || visible[4] !== profile ||
+        visible[separator + 1] !== "overlay" ||
+        rows.some(row => (row[4] === profile && row[0] !== mountId) ||
+          row[4]?.startsWith(profile + "/") || row[4]?.startsWith(root + "/"))) throw invalid();
+    const options = visible[separator + 3]?.split(",") ?? [];
+    for (const [key, path] of [["lowerdir", profile], ["upperdir", upper], ["workdir", work]]) {
+      if (options.filter(option => option.startsWith(key + "=")).join("") !== `${key}=/oldroot${path}`) throw invalid();
+    }
+  } finally {
+    await directory.close();
+  }
+  return JSON.stringify([profile, root, ...layers.map(stat => `${stat.dev}:${stat.ino}`)]);
+}
+
+async function nativeSettingsBytes(path: string): Promise<Buffer> {
+  const file = await open(path, constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 256 * 1024) throw new Error("Invalid Antigravity native settings file.");
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
 }
 
 export async function registerReadOnlyAntigravity(
-  registration: EngineRegistration, store: AgentStore, workspace: string,
+  registration: EngineRegistration, store: AgentStore, workspace: string, pineProfileRoot?: string,
 ): Promise<EngineRegistration> {
   const unavailable = (detail: string) => ({ ...registration, managedRuntimeUnavailableReason: detail });
   const bin = resolveAntigravityBinary({});
@@ -66,11 +100,16 @@ export async function registerReadOnlyAntigravity(
   const cli = join(gemini, "antigravity-cli");
   const config = join(gemini, "config");
   const settingsPath = join(cli, "settings.json");
-  const baseHash = await digest(settingsPath).catch(() => undefined);
+  const overlay = linux ? await pineOverlayIdentity(gemini, pineProfileRoot).catch(() => undefined) : undefined;
+  const settingsBytes = await nativeSettingsBytes(settingsPath).catch(() => undefined);
+  const baseHash = settingsBytes && createHash("sha256").update(settingsBytes).digest("hex");
   const verifyNativeInventory = async () => {
-    if (linux && (!(await isPrivateOverlay(gemini)) ||
-        !(await lstat(gemini)).isDirectory())) {
+    if (linux && (!overlay || await pineOverlayIdentity(gemini, pineProfileRoot) !== overlay)) {
       throw new Error("Antigravity on Linux requires the qualified overlay profile.");
+    }
+    if (linux && (await Promise.all([cli, config, join(config, "projects"), join(cli, "builtin")].map(path =>
+      lstat(path)))).some(stat => !stat.isDirectory())) {
+      throw new Error("Antigravity profile policy directories must be local to the overlay.");
     }
     if (await realpath(workspace) !== workspace || !(await lstat(join(workspace, ".git"))).isDirectory() ||
         (!(await Promise.all(nativeRoots.map(name => absent(join(workspace, name))))).every(Boolean)) ||
@@ -92,29 +131,33 @@ export async function registerReadOnlyAntigravity(
     if (await digest(bin) !== (linux ? pineBinary : qualifiedBinary) || await builtinDigest(join(cli, "builtin")) !== qualifiedBuiltins) {
       throw new Error("Antigravity installed runtime changed.");
     }
-    if (!baseHash) throw new Error("Antigravity requires operator onboarding in the exact native profile.");
-    if (await digest(settingsPath) !== baseHash) throw new Error("Antigravity native settings changed.");
+    if (!settingsBytes) throw new Error("Antigravity requires operator onboarding in the exact native profile.");
+    if (!(await nativeSettingsBytes(settingsPath)).equals(settingsBytes)) throw new Error("Antigravity native settings changed.");
   };
   try {
     await verifyNativeInventory();
-    const settings = JSON.parse(await readFile(settingsPath, "utf8"));
+    const settings = JSON.parse(settingsBytes!.toString("utf8"));
     if (!settings || Object.keys(settings).some(key => !["colorScheme", "model", "permissions", "trustedWorkspaces"].includes(key)) ||
         !Array.isArray(settings.trustedWorkspaces) || !settings.trustedWorkspaces.includes(workspace)) {
       return unavailable("Antigravity needs the exact operator-trusted workspace and supported native settings.");
     }
-    const native = settings.permissions ?? { allow: [], ask: [], deny: [] };
-    if (linux && (Object.keys(native).sort().join(",") !== "allow,ask,deny" ||
-        ![native.allow, native.ask, native.deny].every(Array.isArray))) {
+    const configured = settings.permissions;
+    if (linux && (!configured || typeof configured !== "object" ||
+        Object.keys(configured).sort().join(",") !== "allow,ask,deny" ||
+        ![configured.allow, configured.ask, configured.deny].every(rules => Array.isArray(rules) &&
+          rules.length <= 1000 && rules.every((rule: unknown) => typeof rule === "string" && rule.trim() && rule.length <= 2048)))) {
       return unavailable("Antigravity requires complete explicit native permissions.");
     }
+    const native = configured ?? { allow: [], ask: [], deny: [] };
     const permissions = linux ? {
       ...native,
       deny: [...new Set([...native.deny, "write_file(*)", "command(*)"])],
     } : native;
+    const profileId = overlay ? createHash("sha256").update(JSON.stringify([overlay, baseHash])).digest("hex") : baseHash!;
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
-      canonicalFreshChatProfile: baseHash,
+      canonicalFreshChatProfile: profileId,
       modelSpecificEfforts: true,
       listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
       listEfforts: () => [],
@@ -128,7 +171,7 @@ export async function registerReadOnlyAntigravity(
           throw new Error("Antigravity requires the qualified read-only Chat and working folder.");
         }
         if (!scoped) scoped = { chatId: agent.conversationId, launcher: createAntigravityStagedRunLauncher({
-          bin: bin!, workspace, chatId: agent.conversationId, profileId: baseHash!, permissions, verifyNativeInventory,
+          bin: bin!, workspace, chatId: agent.conversationId, profileId, permissions, verifyNativeInventory,
           durableCheckpoint: createAntigravityCheckpointStore(store),
           canonicalFreshChat: true,
         }) };
