@@ -32,6 +32,7 @@ import { ClaudeModelCatalogProbe } from '../../packages/engines/dist/claude-mode
 import { mkdtemp, writeFile, chmod, rm, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 for (const input of [
   { detail: 'HTTP 429 Too many requests' },
@@ -265,6 +266,42 @@ test('Antigravity sign-in can be rechecked while managed work remains blocked', 
     const readiness = await app.inject({ url: '/api/diagnostics/ready' });
     assert.equal(readiness.statusCode, 503);
     assert.equal(nativeCalls, 0);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity passive reads never create ACP sessions after a sign-in observation expires', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-auth-observation-'));
+  const trace = path.join(root, 'acp.jsonl');
+  const bin = fileURLToPath(new URL('../../packages/engines/test/inert-agy.mjs', import.meta.url));
+  const registration = defaultEngineRegistrations({
+    HOME: root, PATH: process.env.PATH, PONDEROSA_ANTIGRAVITY_BIN: bin,
+    ACP_TEST_MODE: 'auth-ok', ACP_TEST_LOG: trace,
+  }).find(engine => engine.adapter.id === 'antigravity');
+  const app = createServer({ dataDir: path.join(root, 'data'), logger: false, engines: [registration] });
+  try {
+    assert.equal((await app.inject('/api/engines')).json()[0].authentication, 'checking');
+    await assert.rejects(readFile(trace), { code: 'ENOENT' });
+    const checked = await app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+    assert.equal(checked.json().authentication, 'authenticated');
+    assert.equal(checked.json().intakeReady, false);
+    const observed = await readFile(trace, 'utf8');
+    assert.deepEqual(observed.trim().split('\n').map(line => JSON.parse(line).method),
+      ['initialize', 'session/new', 'session/close']);
+    const expired = Date.now() + 60_000;
+    const clock = t.mock.method(Date, 'now', () => expired);
+    try {
+      for (let index = 0; index < 2; index++) {
+        assert.equal((await app.inject('/api/engines')).json()[0].authentication, 'checking');
+      }
+      assert.equal(await readFile(trace, 'utf8'), observed);
+    } finally {
+      clock.mock.restore();
+    }
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });
