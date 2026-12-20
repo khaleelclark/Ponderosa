@@ -404,17 +404,27 @@ export class AntigravitySession implements RuntimeSession {
     const version = object(result.agentInfo)?.version;
     if (identity(version)) this.cliVersion = version;
 
-    const params: RecordValue = { cwd: this.options.cwd, mcpServers: [] };
-    if (this.options.systemPrompt) {
-      if (!object(sessionCapabilities?.systemPrompt)) throw new Error("Antigravity does not advertise a trusted system prompt channel");
-      params.systemPrompt = { mode: "append", content: [{ type: "text", text: this.options.systemPrompt }] };
-    }
     const resume = this.options.resumeSessionId;
     if (resume !== undefined && !identity(resume)) throw new Error("Invalid Antigravity resume session identity");
     const method = resume === undefined ? "session/new" :
       object(sessionCapabilities?.resume) ? "session/resume" :
       capabilities?.loadSession === true ? "session/load" : undefined;
     if (!method) throw new Error("Antigravity does not advertise exact session resume");
+    const params: RecordValue = { cwd: this.options.cwd, mcpServers: [] };
+    let vendorAppend = false;
+    if (this.options.systemPrompt) {
+      const vendor = object(object(capabilities?._meta)?.antigravity);
+      if (object(sessionCapabilities?.systemPrompt)) {
+        params.systemPrompt = { mode: "append", content: [{ type: "text", text: this.options.systemPrompt }] };
+      } else if (version === "1.6.0" && object(vendor?.systemPrompt)?.append === true) {
+        // Pine verified this extension on new and exact resume only.
+        if (method === "session/load") throw new Error("Antigravity vendor system prompt is unverified for session/load");
+        vendorAppend = true;
+        params._meta = { antigravity: { systemPrompt: { append: this.options.systemPrompt } } };
+      } else {
+        throw new Error("Antigravity does not advertise a trusted system prompt channel");
+      }
+    }
     if (resume) params.sessionId = resume;
     this.options.signal.throwIfAborted();
     this.options.assertRuntimeCurrent?.();
@@ -422,7 +432,7 @@ export class AntigravitySession implements RuntimeSession {
     // first live prompt, including setup and any load notifications in that window.
     const session = object(await this.rpc.request(method, params));
     const sessionId = resume ?? session?.sessionId;
-    if (!session || !identity(sessionId) || (resume && session.sessionId !== undefined && session.sessionId !== resume)) {
+    if (!session || !identity(sessionId) || (resume && (vendorAppend || session.sessionId !== undefined) && session.sessionId !== resume)) {
       throw new Error("Antigravity did not return the requested session");
     }
     this.engineAgentId = sessionId;

@@ -9,6 +9,7 @@ if (process.env.ACP_EXPECT_GOOGLE_TEST_KEYS &&
     (process.env.GEMINI_API_KEY !== "fixture-gemini" || process.env.GOOGLE_API_KEY !== "fixture-google")) process.exit(6);
 
 const mode = process.env.ACP_TEST_MODE;
+const vendorMode = mode?.startsWith("append-");
 const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(value) + "\n");
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
 const update = (update, sessionId = "exact-session") => send({ method: "session/update", params: { sessionId, update } });
@@ -36,15 +37,15 @@ for await (const line of rl) {
     case "initialize":
       reply({
         protocolVersion: mode === "bad-wire" ? 2 : 1,
-        agentInfo: { version: "synthetic" },
+        agentInfo: { version: vendorMode ? (mode === "append-unverified-version" ? "1.6.1" : "1.6.0") : "synthetic" },
         agentCapabilities: {
           loadSession: true,
-          _meta: { antigravity: { systemPrompt: { append: mode === "vendor-true" ? true : "true" } } },
+          _meta: { antigravity: { systemPrompt: { append: mode === "vendor-true" || (vendorMode && mode !== "append-nonboolean") ? true : "true" } } },
           promptCapabilities: { image: mode !== "no-image" },
           sessionCapabilities: {
             ...(mode === "auth-no-close" ? {} : { close: {} }),
-            ...(mode === "load" ? {} : { resume: {} }),
-            ...(mode === "no-system" ? {} : { systemPrompt: {} }),
+            ...(mode === "load" || mode === "append-load-only" ? {} : { resume: {} }),
+            ...(mode === "no-system" || vendorMode ? {} : { systemPrompt: {} }),
           },
         },
       });
@@ -57,6 +58,8 @@ for await (const line of rl) {
     case "session/resume":
       if (mode === "failed-resume") send({ id, error: { code: -32002, message: "session unavailable" } });
       else if (mode === "foreign-resume") reply({ sessionId: "foreign-session" });
+      else if (mode === "append-foreign") reply({ ...catalog(), sessionId: "foreign-session" });
+      else if (vendorMode && mode !== "append-missing-echo") reply({ ...catalog(), sessionId: "exact-session" });
       else reply(catalog());
       break;
     case "session/new":
