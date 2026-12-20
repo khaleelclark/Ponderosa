@@ -11,6 +11,7 @@ import { createAntigravityStagedRunLauncher } from "./routes/antigravity-staged-
 // Installed Darwin 1.6.1 Aqua qualification with the packaged Swarm inventory.
 const qualifiedBinary = "dac8e7543ff4327494157505beac2f0ceb9f4f36c8a2040a7508da451c3c202f";
 const qualifiedBuiltins = "646e9e9e258f701e7da6077a101fe2841c32f9fb0b9b1901c92fc47501e71b77";
+const qualifiedModel = "gemini-4-hydrogen-medium";
 const nativeRoots = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md", ".gemini"];
 
 function absent(path: string) {
@@ -84,12 +85,15 @@ export async function registerReadOnlyAntigravity(
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
-      modelSpecificEfforts: true, listModels: () => [], listEfforts: () => [],
+      modelSpecificEfforts: true,
+      listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
+      listEfforts: () => [],
       async *seed() { throw new Error("Antigravity requires a managed read-only Run."); },
       async *continue() { throw new Error("Antigravity requires a managed read-only Run."); },
       async openSession(options) {
         const agent = store.getAgent(options.agentId);
-        if (!agent || options.cwd !== workspace || !options.providerRun || !options.capabilityRestrictions?.filesystemWriteRestricted ||
+        if (!agent || options.cwd !== workspace || options.model !== qualifiedModel || options.effort ||
+            !options.providerRun || !options.capabilityRestrictions?.filesystemWriteRestricted ||
             (scoped && scoped.chatId !== agent.conversationId)) {
           throw new Error("Antigravity requires the qualified read-only Chat and working folder.");
         }
