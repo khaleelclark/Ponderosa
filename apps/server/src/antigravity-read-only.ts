@@ -43,9 +43,13 @@ async function builtinDigest(root: string): Promise<string> {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
-export async function pineOverlayIdentity(profile: string, root: string | undefined): Promise<string> {
+export async function pineOverlayIdentity(
+  profile: string, root: string | undefined, lowerIdentity: string | undefined,
+): Promise<string> {
   const invalid = () => new Error("Antigravity on Linux requires the enrolled private overlay profile.");
-  if (!root || !root.startsWith("/") || /[\s,:\\]/u.test(root + profile) ||
+  // The trusted launcher captures the source identity before bwrap hides it.
+  if (!lowerIdentity || !/^\d{1,20}:[1-9]\d{0,19}:\d{1,20}$/u.test(lowerIdentity) ||
+      !root || !root.startsWith("/") || /[\s,:\\]/u.test(root + profile) ||
       await realpath(root) !== root || await realpath(profile) !== profile) throw invalid();
   const upper = join(root, "upper");
   const work = join(root, "overlay-work");
@@ -74,7 +78,7 @@ export async function pineOverlayIdentity(profile: string, root: string | undefi
   } finally {
     await directory.close();
   }
-  return JSON.stringify([profile, root, ...layers.map(stat => `${stat.dev}:${stat.ino}`)]);
+  return JSON.stringify([profile, lowerIdentity, root, ...layers.map(stat => `${stat.dev}:${stat.ino}`)]);
 }
 
 async function nativeSettingsBytes(path: string): Promise<Buffer> {
@@ -89,7 +93,7 @@ async function nativeSettingsBytes(path: string): Promise<Buffer> {
 }
 
 export async function registerReadOnlyAntigravity(
-  registration: EngineRegistration, store: AgentStore, workspace: string, pineProfileRoot?: string,
+  registration: EngineRegistration, store: AgentStore, workspace: string, pineProfileRoot?: string, pineLowerIdentity?: string,
 ): Promise<EngineRegistration> {
   const unavailable = (detail: string) => ({ ...registration, managedRuntimeUnavailableReason: detail });
   const bin = resolveAntigravityBinary({});
@@ -100,11 +104,11 @@ export async function registerReadOnlyAntigravity(
   const cli = join(gemini, "antigravity-cli");
   const config = join(gemini, "config");
   const settingsPath = join(cli, "settings.json");
-  const overlay = linux ? await pineOverlayIdentity(gemini, pineProfileRoot).catch(() => undefined) : undefined;
+  const overlay = linux ? await pineOverlayIdentity(gemini, pineProfileRoot, pineLowerIdentity).catch(() => undefined) : undefined;
   const settingsBytes = await nativeSettingsBytes(settingsPath).catch(() => undefined);
   const baseHash = settingsBytes && createHash("sha256").update(settingsBytes).digest("hex");
   const verifyNativeInventory = async () => {
-    if (linux && (!overlay || await pineOverlayIdentity(gemini, pineProfileRoot) !== overlay)) {
+    if (linux && (!overlay || await pineOverlayIdentity(gemini, pineProfileRoot, pineLowerIdentity) !== overlay)) {
       throw new Error("Antigravity on Linux requires the qualified overlay profile.");
     }
     if (linux && (await Promise.all([cli, config, join(config, "projects"), join(cli, "builtin")].map(path =>
