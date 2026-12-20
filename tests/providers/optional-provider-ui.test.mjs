@@ -61,6 +61,28 @@ test('project inventory retains exact effort labels and cannot replace a blocked
   assert.equal(enginesWithModelCatalog([blocked], catalog)[0], blocked);
 });
 
+test('Antigravity preserves an explicit withdrawn ID, keeps the provider default separate and distinguishes discovery uncertainty', () => {
+  const hydrogen = 'gemini-4-hydrogen-medium', carbon = 'gemini-4-carbon-medium';
+  const model = id => ({ id, label: id, efforts: [] });
+  const engine = { ...provider('antigravity'), defaultModel: hydrogen, modelDiscovery: true, models: [model(hydrogen)], efforts: [] };
+  const [pending] = enginesWithModelCatalog([engine], [], true);
+  const project = { engineId: engine.id, cliVersion: 'fixture', models: [model(hydrogen), model(carbon)] };
+  const [offered] = enginesWithModelCatalog([engine], project, true);
+  const [withdrawn] = enginesWithModelCatalog([engine], { ...project, models: [model(hydrogen)] }, true);
+  const explicit = current => runtimeControlState(current, resolveRuntimeSelection(current, undefined, undefined, { model: carbon }));
+  assert.equal(resolveRuntimeSelection(withdrawn, undefined).model, hydrogen);
+  assert.equal(explicit(offered).model, carbon);
+  assert.equal(explicit(offered).modelUnavailableReason, undefined);
+  assert.equal(explicit(pending).model, carbon);
+  assert.match(explicit(pending).modelUnavailableReason, /has not been verified/);
+  const state = explicit(withdrawn);
+  assert.equal(state.model, carbon);
+  assert.match(state.modelUnavailableReason, /is unavailable/);
+  assert.equal(state.models.find(option => option.id === carbon).disabled, true);
+  assert.equal(resolveRuntimeSelection({ ...withdrawn, id: 'codex' }, undefined, undefined, { model: carbon }).model, hydrogen);
+  assert.equal(resolveRuntimeSelection({ ...withdrawn, id: 'claude' }, undefined, undefined, { model: carbon }).model, hydrogen);
+});
+
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';

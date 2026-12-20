@@ -94,7 +94,8 @@ import { DecisionCard } from "./decisions/DecisionCard";
 import { DecisionResponseMessage } from "./decisions/DecisionResponseMessage";
 import { AgentRuntimeControls } from "./AgentDetail.parts";
 import { chatStateKey, readChatState, writeChatState } from "../chatState";
-import { engineIsAvailable, resolveConversationEngine, resolveRuntimeSelection, voiceEligibleAgents } from "../conversationEngine";
+import { engineIsAvailable, enginesWithModelCatalog, resolveConversationEngine, resolveRuntimeSelection, voiceEligibleAgents } from "../conversationEngine";
+import { useEngineModelCatalogs } from "../hooks/useEngineModelCatalogs";
 import { pendingRuntimeSelection, runtimeMutationOptions, runtimeFeedbackKey, useRuntimeControls, useRuntimeSaving } from "../hooks/useRuntimeControls";
 import { decisionChoice, reconcileQueuedMessages } from "./ConversationView.helpers";
 import { CompactWorkspaceHeader } from "./WorkspaceFrame";
@@ -591,7 +592,9 @@ export function InboxView({
       composerSource ? JSON.stringify(composerSource) : "",
     );
   }, [composerSource]);
-  const engines = enginesQuery.data ?? [];
+  const { catalogs } = useEngineModelCatalogs(selectedProjectId, enginesQuery.data ?? []);
+  const engines = useMemo(() => enginesWithModelCatalog(enginesQuery.data ?? [], catalogs, Boolean(selectedProjectId)),
+    [enginesQuery.data, catalogs, selectedProjectId]);
   const project = projectsQuery.data?.find(
     item => item.id === selectedProjectId,
   );
@@ -1788,8 +1791,10 @@ export function InboxView({
           disabled={false}
           submissionDisabled={
             runtimeSaving ||
+            Boolean(selectedRuntime.modelUnavailableReason) ||
             Boolean(selectedAgentId && !runtimeSelectionReady)
           }
+          sendUnavailableReason={selectedRuntime.modelUnavailableReason}
           running={operationRunning}
           allowSendWhileRunning
           busyMentionHandles={busyMentionHandles}

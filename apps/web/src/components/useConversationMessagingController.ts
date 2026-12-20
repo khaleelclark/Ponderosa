@@ -19,6 +19,7 @@ import {
   effortSelectionIsCompatible,
   modelSelectionIsCompatible,
   selectedRunConfig,
+  runtimeModelUnavailableReason,
 } from "../conversationEngine";
 import {
   broadcastAttachmentsForOwner,
@@ -388,6 +389,8 @@ export function useConversationMessagingController({
     capturedSubmission = false,
     beforeDispatch?: (identity?: {prefix:string;seed:string}) => Promise<void>,
   ) => {
+    const modelUnavailable = runtimeModelUnavailableReason(engines.find(candidate => candidate.id === engine), model);
+    if (modelUnavailable) throw new Error(modelUnavailable);
     if (activeConversationId.current === conversationId) setSpawnNotice(undefined);
     const showOperation = (operation: Parameters<typeof setActiveOperation>[0]) => {
       if (activeConversationId.current === conversationId) setActiveOperation(operation);

@@ -758,11 +758,11 @@ export function ConversationView({
   const efforts = selectedRuntime.efforts;
   const speeds = selectedRuntime.speeds;
   const engineReady = selectedRuntime.ready;
-  const engineUnavailableMessage = !engineReady
+  const engineUnavailableMessage = selectedRuntime.modelUnavailableReason ?? (!engineReady
     ? activeEngine
       ? providerAvailabilityMessage(activeEngine)
       : "The selected provider is unavailable."
-    : undefined;
+    : undefined);
   const collaborationInitiallyLoading =
     collaborationQuery.isPending &&
     collaborationMessages.length === 0 &&
@@ -1305,7 +1305,7 @@ onClose: () => setAgentWorkOpen(false)}} />
           controls={runtimeControls}
           disabled={false}
           submissionDisabled={
-            runtimeSaving
+            runtimeSaving || Boolean(selectedRuntime.modelUnavailableReason)
           }
           running={operationRunning}
           allowSendWhileRunning

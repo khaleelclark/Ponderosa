@@ -106,7 +106,7 @@ export function ProjectShell({
   const projectedHealth = healthQuery.data?.agents ?? [];
   const modelCatalogQuery = useEngineModelCatalogs(projectId, engines);
   const projectEngines = useMemo(
-    () => enginesWithModelCatalog(engines, modelCatalogQuery.catalogs),
+    () => enginesWithModelCatalog(engines, modelCatalogQuery.catalogs, true),
     [engines, modelCatalogQuery.catalogs],
   );
   const routedAgentHasLiveSession = route.kind === "agent" && Boolean(

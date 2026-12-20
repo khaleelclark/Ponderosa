@@ -544,7 +544,7 @@ export function AgentDetail({
     // Validate the hydrated pair, not the preceding render's model.
     if (!model || model !== persistedModel || engine.modelCatalogKnown === false) return;
     setModel(current =>
-      modelSelectionIsCompatible(engine, current) ? current : "",
+      engine.id === "antigravity" || modelSelectionIsCompatible(engine, current) ? current : "",
     );
     setEffort(current =>
       effortSelectionIsCompatible(engine, model, current) ? current : "",
@@ -1183,7 +1183,8 @@ export function AgentDetail({
           assistantMessages,
           queueReviewHref: assistantMessages?productWorkspacePath(`/projects/${encodeURIComponent(detail.agent.projectId)}/agents/${encodeURIComponent(agentId)}?view=chat`):undefined,
           disabled: false,
-          submissionDisabled: runtimeSaving,
+          submissionDisabled: runtimeSaving || Boolean(selectedRuntime.modelUnavailableReason),
+          sendUnavailableReason: selectedRuntime.modelUnavailableReason,
           running: Boolean(runtimeActivity?.executionId || pause?.runId),
           allowSendWhileRunning: true,
           cancelPending: stopping,

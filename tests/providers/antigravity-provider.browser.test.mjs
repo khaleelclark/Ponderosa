@@ -85,6 +85,39 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   assert.equal(scope.get('model'), 'catalog-second');
   assert.deepEqual((await capabilityRead.json())[0].composerCapabilities, []);
   await page.keyboard.press('Escape');
+
+  const chatUrl = page.url();
+  const scopedCatalog = `**/api/projects/${projectId}/engine-models/antigravity*`;
+  await page.route(scopedCatalog, async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: {
+      ...body, models: body.models.filter(model => model.id !== 'catalog-second'),
+    } });
+  });
+  await page.goto(chatUrl);
+  const draft = page.getByRole('textbox', { name: 'Message', exact: true });
+  await draft.fill('Keep this draft until a model is available');
+  const blockedRuntime = page.getByRole('button', { name: /catalog-second \(unavailable\).*choose engine, model, reasoning, and speed/i });
+  await blockedRuntime.waitFor();
+  const send = page.getByRole('button', { name: 'Send Message', exact: true });
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(f.ok(await f.api('GET', `/api/conversations/${chatId}`)).conversation.defaultModel, 'catalog-second');
+  await blockedRuntime.click();
+  await page.getByRole('button', { name: /^Model:/ }).click();
+  assert.equal(await page.getByRole('menuitem', { name: /catalog-second \(unavailable\)/i }).isDisabled(), true);
+  const [savedModel] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === `/api/conversations/${chatId}`
+      && response.request().method() === 'PATCH'),
+    page.getByRole('menuitem', { name: 'Project Catalog First', exact: true }).click(),
+  ]);
+  assert.equal(savedModel.ok(), true);
+  assert.equal(savedModel.request().postDataJSON().defaultModel, 'catalog-first');
+  await page.keyboard.press('Escape');
+  await send.locator('xpath=self::*[not(@disabled)]').waitFor();
+  assert.match(await draft.textContent(), /Keep this draft/);
+  assert.equal(f.turns.length, 0);
+  await page.unroute(scopedCatalog);
   await page.getByRole('tab', { name: 'Agents', exact: true }).click();
   await page.getByRole('button', { name: 'Add Agents', exact: true }).click();
   await page.getByRole('button', { name: 'Create New Agent' }).click();

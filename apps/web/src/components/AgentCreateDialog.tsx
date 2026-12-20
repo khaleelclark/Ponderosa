@@ -34,6 +34,7 @@ import {
   soleAvailableEngineId,
   resolveRuntimeSelection,
   resolveConversationEngine,
+  runtimeModelUnavailableReason,
 } from "../conversationEngine";
 import { useAgentPresets, useConversation, useWorkspacePreferences } from "../hooks/queries";
 import { useProjectAgents, useProjectConversations } from "../hooks/useProjectCollections";
@@ -128,7 +129,7 @@ export function AgentCreateForm({
   const deferredWorkflowChat = Boolean(workflowDestination);
   const projectId = workflowDestination ? workflowDestination.chat?.projectId ?? "" : selectedProjectId;
   const { catalogs } = useEngineModelCatalogs(projectId || undefined, registeredEngines);
-  const engines = useMemo(() => enginesWithModelCatalog(registeredEngines, catalogs), [registeredEngines, catalogs]);
+  const engines = useMemo(() => enginesWithModelCatalog(registeredEngines, catalogs, Boolean(projectId)), [registeredEngines, catalogs, projectId]);
   const project = projects.find(candidate => candidate.id === projectId);
   const fixedConversationRequested = Boolean(
     fixedConversationId && projectId === (fixedProjectId ?? initialProjectId),
@@ -338,6 +339,7 @@ export function AgentCreateForm({
       }
       if (workflowAttempt.current) throw new Error("This saved request has been settled. Return to step settings and check the Agent picker.");
       if (roleError) throw new Error(roleError);
+      if (modelUnavailable) throw new Error(modelUnavailable);
       const options = {
         title: title.trim(),
         engine: selectedEngine,
@@ -425,6 +427,7 @@ export function AgentCreateForm({
   const inheritedOwner = fixedConversation?.defaultEngine ? { defaultEngine: fixedConversation.defaultEngine, defaultModel: fixedConversation.defaultModel, defaultEffort: fixedConversation.defaultEffort } : project;
   const inheritedDefaults = resolveRuntimeSelection(activeEngine, preferences.data, inheritedOwner);
   const resolvedDefaults = resolveRuntimeSelection(activeEngine, preferences.data, inheritedOwner, { model: model || undefined });
+  const modelUnavailable = runtimeModelUnavailableReason(activeEngine, resolvedDefaults.model);
   const settingsEngine = workflowSetup && activeEngine ? { ...activeEngine,
     efforts: activeEngine.efforts.map(option => ({ ...option, label: effortLabel(option)! })),
     models: activeEngine.models.map(option => ({ ...option, efforts: option.efforts?.map(effort => ({ ...effort, label: effortLabel(effort)! })) })),
@@ -476,6 +479,7 @@ export function AgentCreateForm({
         hideModelWhenEmpty={!workflowSetup}
         hideEffortWhenEmpty
       />
+      {modelUnavailable && <Alert severity="warning">{modelUnavailable}</Alert>}
   </>;
 
   if (create.data && "recovering" in create.data.agent) {
@@ -678,7 +682,7 @@ export function AgentCreateForm({
           disabled={
             create.isPending || (!workflowAttempt.current && (
               (workflowDestination ? !workflowDestination.ready : !projectId || !conversationId || !conversationAvailable || fixedConversationLoading) ||
-              !title.trim() || Boolean(roleError) || !engineIsAvailable(activeEngine)
+              !title.trim() || Boolean(roleError || modelUnavailable) || !engineIsAvailable(activeEngine)
             ))
           }
           onClick={() => {
