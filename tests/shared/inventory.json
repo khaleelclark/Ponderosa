@@ -790,6 +790,14 @@
       "afterSha256": "4e88207bc979425d920e4be3552e2dd30be240b740ec8ca9d2782ad2948c4ef2"
     },
     {
+      "path": "tests/providers/antigravity-provider.browser.test.mjs",
+      "feature": "providers",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, installed Chromium via PONDEROSA_BROWSER_EXECUTABLE (default /usr/bin/google-chrome), inert loopback providers",
+      "origin": "Antigravity model and diagnostic settings and mixed-provider Voice Call routing"
+    },
+    {
       "oldPath": "apps/server/test/provider-access.test.mjs",
       "path": "tests/providers/provider-access.test.mjs",
       "feature": "providers",
@@ -1060,6 +1068,14 @@
       "moduleBase": "package.json",
       "requirements": "macOS codesign and clang; disposable native app fixture; no signing identity, provider or network",
       "origin": "0.1.1 invalid Electron resource seal: sign the finished bundle and reject resource tampering"
+    },
+    {
+      "path": "tests/providers/acp-stdio-run.test.mjs",
+      "feature": "providers",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server and native workspaces, inert stdio MCP and loopback headless children; no provider account",
+      "origin": "Scoped Run tools, durable replies, exact headless checkpoint rotation and process lifetime qualification"
     },
     {
       "path": "tests/providers/rpc-boundaries.test.mjs",

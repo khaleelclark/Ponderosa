@@ -14,6 +14,7 @@ import type {
 import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import { readProviderSessionIdentifier } from "./provider-session-success.js";
+import { hasProviderOwnedCheckpoint } from "./provider-session-facade.js";
 import { runtimeObservation } from "./runtime-observation.js";
 
 type OperationalNotifications = ReturnType<typeof createOperationalNotifications>;
@@ -575,7 +576,8 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
       // Interrupted/uncertain work itself is still fenced and never replayed.
       const verifiedResumeOpening=matchedOpening && opening?.handle &&
         "validatesResumeBeforeTurn" in opening.handle && opening.handle.validatesResumeBeforeTurn===true;
-      if(!observedHostOperation&&!session?.validatesResumeBeforeTurn&&!verifiedResumeOpening){
+      if(!observedHostOperation&&!session?.validatesResumeBeforeTurn&&!verifiedResumeOpening &&
+          !(session && hasProviderOwnedCheckpoint(session))){
         try { clearAgentResumeSession(agentId, "provider_root_exit"); }
         catch(error){
           if(!(error instanceof AgentEventPersistenceError))throw error;

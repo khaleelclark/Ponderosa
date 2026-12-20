@@ -59,5 +59,18 @@ export function claudeBillingEnvironment(
 /** Named provider credentials already inherited by the native CLI; retain only within the caller's Run. */
 export function inheritedProviderCredentialValues(environment: NodeJS.ProcessEnv = process.env): Array<string | undefined> {
   return [environment.ANTHROPIC_API_KEY, environment.ANTHROPIC_AUTH_TOKEN, environment.CLAUDE_CODE_OAUTH_TOKEN,
-    environment.OPENAI_API_KEY, environment.CODEX_API_KEY];
+    environment.OPENAI_API_KEY, environment.CODEX_API_KEY, environment.GEMINI_API_KEY, environment.GOOGLE_API_KEY];
+}
+
+/** Preserve native Google account selection without passing another engine's keys or Run bearer. */
+export function antigravityRuntimeEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const environment = runtimeEnvironment(overrides);
+  for (const key of Object.keys(environment)) {
+    if (/^PONDEROSA_AGENT_/iu.test(key) ||
+        /^(?:OPENAI_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$/iu.test(key)) {
+      // JsonRpcProcess merges overrides over the parent environment again.
+      environment[key] = undefined;
+    }
+  }
+  return environment;
 }

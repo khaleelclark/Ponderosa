@@ -243,6 +243,9 @@ export function registerAgentMaintenanceRoutes(
         const engineChanged = activeEngine !== current.activeEngine;
         const configured = engines.get(activeEngine);
         if (!configured) return reply.code(400).send({ error: "unknown engine" });
+        if (engineChanged && configured.managedRuntimeUnavailableReason) {
+          return reply.code(409).send({ error: configured.managedRuntimeUnavailableReason });
+        }
         const model = body.model === undefined ? (engineChanged ? undefined : current.model) : body.model?.trim() || undefined;
         const effort = body.effort === undefined ? (engineChanged ? undefined : current.effort) : body.effort?.trim() || undefined;
         const speed = body.speed === undefined ? (engineChanged ? undefined : current.speed) : body.speed?.trim() || undefined;

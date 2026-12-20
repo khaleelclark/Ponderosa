@@ -12,7 +12,7 @@ import {
   type RuntimeSession,
   type ProviderRootExitDetail,
 } from "@ponderosa/core";
-import { projectAgentEvent, preserveEngineSessionRecoverySignal } from "@ponderosa/engines";
+import { AntigravityHeadlessSession, projectAgentEvent, preserveEngineSessionRecoverySignal } from "@ponderosa/engines";
 import { guardedProviderExceptionStringProperty } from "./provider-exception-properties.js";
 import {
   projectProviderCapabilities,
@@ -27,6 +27,20 @@ const MAX_PROTOTYPE_DEPTH = 12;
 const MAX_RATE_LIMIT_LINES = 100;
 const MAX_RATE_LIMIT_LINE_CHARACTERS = 1_024;
 const UNSAFE_IDENTITY_CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+const stagedIdentityOwners = new WeakMap<RuntimeSession, object>();
+
+export function hasProviderOwnedCheckpoint(session: RuntimeSession): boolean {
+  return stagedIdentityOwners.has(session);
+}
+
+/** Staged headless init may omit the native ID. Resolve it from the exact
+ * runtime only when its ordered input frame has supplied it. */
+export function providerInputSessionIdentifier(session: RuntimeSession): string | undefined {
+  const owner = stagedIdentityOwners.get(session);
+  const id = dataMember(owner ?? session, "engineAgentId");
+  return owner && id === "" ? undefined : projectProviderSessionIdentifier(id);
+}
+
 const providerBoundaryErrors = new WeakSet<object>();
 const providerCleanupFailures = new WeakMap<object, ProviderRuntimeBoundaryError>();
 
@@ -418,7 +432,9 @@ export function providerSessionFacade(value: unknown): RuntimeSession {
   let invokeCommandMethod: ((...args: unknown[]) => unknown) | undefined;
   try {
     raw = target(value);
-    engineAgentId = projectProviderSessionIdentifier(dataMember(raw, "engineAgentId"));
+    const sessionId = dataMember(raw, "engineAgentId");
+    engineAgentId = AntigravityHeadlessSession.isStagedRun(raw) && sessionId === ""
+      ? "" : projectProviderSessionIdentifier(sessionId);
     identity = processIdentity(dataMember(raw, "processIdentity"));
     events = providerEventStream(dataMember(raw, "events"));
     const validation = dataMember(raw, "validatesResumeBeforeTurn");
@@ -549,6 +565,7 @@ export function providerSessionFacade(value: unknown): RuntimeSession {
       },
     } : {}),
   };
+  if (AntigravityHeadlessSession.isStagedRun(raw)) stagedIdentityOwners.set(facade, raw);
   return Object.freeze(facade);
 }
 

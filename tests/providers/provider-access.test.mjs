@@ -29,9 +29,10 @@ test('check 31: provider status reads do not test access; explicit recheck probe
 import { publicProviderFailure, publicProviderFailureEvent, publicProviderFailureSummary, publicProviderFailureRemediation, outcomeCauseExplanation } from '@ponderosa/core';
 import { mapClaudeEvent } from '../../packages/engines/dist/claude-events.js';
 import { ClaudeModelCatalogProbe } from '../../packages/engines/dist/claude-models.js';
-import { mkdtemp, writeFile, chmod, rm, readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, chmod, rm, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 for (const input of [
   { detail: 'HTTP 429 Too many requests' },
@@ -123,10 +124,17 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-provider-presence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const missing = path.join(root, 'not installed');
-  const registrations = defaultEngineRegistrations({ PONDEROSA_CODEX_BIN: missing, PONDEROSA_CLAUDE_BIN: missing });
+  const registrations = defaultEngineRegistrations({
+    PONDEROSA_CODEX_BIN: missing, PONDEROSA_CLAUDE_BIN: missing, PONDEROSA_ANTIGRAVITY_BIN: missing,
+  });
+  assert.ok(registrations.some(registration => registration.adapter.id === 'antigravity'));
   for (const registration of registrations) {
     assert.equal(registration.isInstalled(), false);
-    assert.deepEqual(await registration.authStatus({ onRuntimeSpawned() { assert.fail('Absent CLI spawned an auth helper'); } }), { authenticated: false });
+    if (registration.authStatus) {
+      assert.deepEqual(await registration.authStatus({ onRuntimeSpawned() { assert.fail('Absent CLI spawned an auth helper'); } }), { authenticated: false });
+    } else {
+      assert.ok(registration.managedRuntimeUnavailableReason, 'A provider without an auth probe must declare its managed runtime blocker');
+    }
   }
   await writeFile(missing, 'fixture'); await chmod(missing, 0o700);
   assert.ok(registrations.every(r => r.isInstalled()), 'Installing at a configured path must be detected without restart');
@@ -137,9 +145,272 @@ test('optional providers: presence checks exact executable paths and PATH, detec
   await writeFile(binary, 'fixture'); await chmod(binary, 0o700);
   assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: '' }).find(r => r.adapter.id === 'claude').isInstalled(), true);
   assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: missing }).find(r => r.adapter.id === 'claude').isInstalled(), false);
+  const agy = path.join(root, process.platform === 'win32' ? 'agy.EXE' : 'agy');
+  await writeFile(agy, 'fixture'); await chmod(agy, 0o700);
+  assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_ANTIGRAVITY_BIN: '' }).find(r => r.adapter.id === 'antigravity').isInstalled(), true);
+  assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_ANTIGRAVITY_BIN: missing }).find(r => r.adapter.id === 'antigravity').isInstalled(), false);
   if (process.platform !== 'win32') {
     await chmod(binary, 0o600);
     assert.equal(defaultEngineRegistrations({ PATH: root, PONDEROSA_CLAUDE_BIN: '' }).find(r => r.adapter.id === 'claude').isInstalled(), false);
+  }
+});
+
+test('Antigravity sign-in can be rechecked while managed work remains blocked', { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-admission-'));
+  const registration = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath })
+    .find(entry => entry.adapter.id === 'antigravity');
+  let nativeCalls = 0;
+  const unexpectedNativeCall = async () => { nativeCalls++; throw new Error('Unexpected native call'); };
+  let authenticated = false;
+  let authChecks = 0;
+  registration.authStatus = async () => {
+    authChecks++;
+    return { authenticated };
+  };
+  registration.availabilityProbe = unexpectedNativeCall;
+  registration.adapter.discoverModelCatalog = unexpectedNativeCall;
+  const app = createServer({ dataDir: root, logger: false, engines: [registration] });
+  try {
+    for (let index = 0; index < 2; index++) {
+      const passive = await app.inject({ url: '/api/engines' });
+      assert.equal(passive.json()[0].authentication, 'checking');
+    }
+    assert.equal(authChecks, 0, 'Passive status must never open an auth session on a cache miss');
+    for (const request of [
+      { url: '/api/engines' },
+      { method: 'POST', url: '/api/engines/antigravity/recheck' },
+    ]) {
+      const result = await app.inject(request);
+      assert.equal(result.statusCode, 200);
+      const status = request.method ? result.json() : result.json()[0];
+      assert.equal(status.id, 'antigravity');
+      assert.equal(status.installed, true);
+      assert.equal(status.intakeReady, false);
+      assert.equal(status.managedRuntimeBlocked, true);
+      assert.equal(status.enabled, false);
+      assert.deepEqual(status.managedRuntimeSettings, { canRecheckSignIn: true });
+      assert.equal(status.modelDiscovery, false);
+      assert.equal(status.availabilityDetail, registration.managedRuntimeUnavailableReason);
+    }
+    const recheck = () => app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+    const signedOut = await recheck();
+    assert.equal(signedOut.json().authentication, 'unauthenticated');
+    assert.match(signedOut.json().authDetail, /agy login/u);
+    authenticated = true;
+    const signedIn = await recheck();
+    assert.equal(signedIn.json().authentication, 'authenticated');
+    assert.equal(signedIn.json().intakeReady, false);
+    const chat = await app.inject({
+      method: 'POST', url: '/api/chats', headers: { 'idempotency-key': 'antigravity-refused-chat' },
+      payload: { label: 'Refused Antigravity Chat', defaultEngine: 'antigravity' },
+    });
+    assert.equal(chat.statusCode, 409);
+    const enable = await app.inject({
+      method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: true },
+    });
+    assert.equal(enable.statusCode, 409);
+    assert.equal(enable.json().error, registration.managedRuntimeUnavailableReason);
+    const avatar = await app.inject({
+      method: 'POST', url: '/api/workspace/profile-images', headers: { 'content-type': 'image/png' },
+      payload: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    });
+    assert.equal(avatar.statusCode, 201, avatar.body);
+    const avatarId = avatar.json().avatarId;
+    const [, format, digest] = avatarId.split(':');
+    const avatarFile = path.join('profile-images', `${digest}.${format}`);
+    const { promises: hostFs } = await import('../../packages/native-host/dist/fs.js');
+    const open = hostFs.open;
+    const avatarRead = Promise.withResolvers();
+    const avatarValidationStarted = Promise.withResolvers();
+    const mocked = t.mock.method(hostFs, 'open', async (file, ...args) => {
+      if (typeof file === 'string' && file.endsWith(avatarFile)) {
+        avatarValidationStarted.resolve();
+        await avatarRead.promise;
+      }
+      return open(file, ...args);
+    });
+    const older = app.inject({
+      method: 'PATCH', url: '/api/workspace/preferences',
+      payload: {
+        providerAvailability: {},
+        profile: { displayName: 'Fixture operator', handle: 'fixture-operator', avatarId },
+      },
+    }).then(response => response);
+    try {
+      await Promise.race([
+        avatarValidationStarted.promise,
+        older.then(response => { assert.fail(`Preferences finished before avatar validation: ${response.statusCode} ${response.body}`); }),
+      ]);
+      const disable = await app.inject({
+        method: 'PATCH', url: '/api/engines/antigravity', payload: { enabled: false },
+      });
+      assert.equal(disable.statusCode, 200);
+    } finally {
+      avatarRead.resolve();
+      mocked.mock.restore();
+      await older;
+    }
+    const replaced = await older;
+    assert.equal(replaced.statusCode, 200, replaced.body);
+    assert.equal(replaced.json().providerAvailability.antigravity, false);
+    const patchPreferences = providerAvailability => app.inject({
+      method: 'PATCH', url: '/api/workspace/preferences', payload: { providerAvailability },
+    });
+    const forbiddenPreference = await patchPreferences({ antigravity: true });
+    assert.equal(forbiddenPreference.statusCode, 409);
+    assert.equal(forbiddenPreference.json().error, registration.managedRuntimeUnavailableReason);
+    const savedPreferences = await app.inject({ url: '/api/workspace/preferences' });
+    assert.equal(savedPreferences.statusCode, 200);
+    assert.equal(savedPreferences.json().providerAvailability.antigravity, false);
+    const omitted = await patchPreferences({});
+    assert.equal(omitted.statusCode, 200);
+    assert.equal(omitted.json().providerAvailability.antigravity, false);
+    const readiness = await app.inject({ url: '/api/diagnostics/ready' });
+    assert.equal(readiness.statusCode, 503);
+    assert.equal(nativeCalls, 0);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity passive reads never create ACP sessions after a sign-in observation expires', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-auth-observation-'));
+  const trace = path.join(root, 'acp.jsonl');
+  const bin = fileURLToPath(new URL('../../packages/engines/test/inert-agy.mjs', import.meta.url));
+  const registration = defaultEngineRegistrations({
+    HOME: root, PATH: process.env.PATH, PONDEROSA_ANTIGRAVITY_BIN: bin,
+    ACP_TEST_MODE: 'auth-ok', ACP_TEST_LOG: trace,
+  }).find(engine => engine.adapter.id === 'antigravity');
+  const app = createServer({ dataDir: path.join(root, 'data'), logger: false, engines: [registration] });
+  try {
+    assert.equal((await app.inject('/api/engines')).json()[0].authentication, 'checking');
+    await assert.rejects(readFile(trace), { code: 'ENOENT' });
+    const checked = await app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+    assert.equal(checked.json().authentication, 'authenticated');
+    assert.equal(checked.json().intakeReady, false);
+    const observed = await readFile(trace, 'utf8');
+    assert.deepEqual(observed.trim().split('\n').map(line => JSON.parse(line).method),
+      ['login --status', 'initialize', 'session/new', 'session/close']);
+    assert.deepEqual(checked.json().acp, { wire: 'compatible', session: 'authenticated' });
+    assert.equal(checked.json().billingMode, undefined);
+    assert.equal(checked.json().defaultModel, 'gemini-fixture');
+    assert.equal(checked.json().defaultEffort, 'low');
+    assert.equal(checked.json().modelCatalogKnown, true);
+    assert.equal(checked.json().diagnosticModels, undefined);
+    assert.doesNotMatch(checked.body, /fixture@example/u);
+    const expired = Date.now() + 60_000;
+    const clock = t.mock.method(Date, 'now', () => expired);
+    try {
+      for (let index = 0; index < 2; index++) {
+        const status = (await app.inject('/api/engines')).json()[0];
+        assert.equal(status.authentication, 'checking');
+        assert.equal(status.acp, undefined);
+        assert.deepEqual(status.models, []);
+        assert.equal(status.modelCatalogKnown, false);
+        assert.equal(status.defaultModel, undefined);
+        assert.equal(status.defaultEffort, undefined);
+      }
+      assert.equal(await readFile(trace, 'utf8'), observed);
+    } finally {
+      clock.mock.restore();
+    }
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity recheck distinguishes native sign-in, profile, wire and session results', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-status-'));
+  const config = path.join(root, '.gemini', 'config');
+  const bin = fileURLToPath(new URL('../../packages/engines/test/inert-agy.mjs', import.meta.url));
+  let app;
+  try {
+    await mkdir(config, { recursive: true });
+    for (const [mode, contents, authentication, authReason, acp, calls] of [
+      ['auth-ok', '{', 'authenticated', undefined, { wire: 'unverified', session: 'unverified', reason: 'profile_configuration' }, []],
+      ['auth-ok', '{"mcpServers":{"fixture":{"command":"unapproved"}}}', 'authenticated', undefined,
+        { wire: 'unverified', session: 'unverified', reason: 'profile_customizations' }, []],
+      ['auth-ok', '', 'authenticated', undefined, { wire: 'compatible', session: 'authenticated' }, ['initialize', 'session/new', 'session/close']],
+      ['bad-wire', '{}', 'authenticated', undefined, { wire: 'incompatible', session: 'unverified', reason: 'unsupported_feature' }, ['initialize']],
+      ['auth-required', '{}', 'authenticated', undefined, { wire: 'compatible', session: 'authentication_unavailable' }, ['initialize', 'session/new']],
+      ['native-signed-out', '{}', 'unauthenticated', undefined, undefined, []],
+      ['native-unsupported', '{}', 'error', 'unsupported_feature', undefined, []],
+      ['native-failed', '{}', 'error', 'probe_failed', undefined, []],
+    ]) {
+      await writeFile(path.join(config, 'mcp_config.json'), contents);
+      const trace = path.join(root, `${mode}-${contents.length}.jsonl`);
+      const registration = defaultEngineRegistrations({
+        HOME: root, USERPROFILE: root, PATH: process.env.PATH, PONDEROSA_ANTIGRAVITY_BIN: bin,
+        GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined, AGY_ADC_AUTH: undefined,
+        GOOGLE_APPLICATION_CREDENTIALS: undefined, AGY_HOME: undefined, GEMINI_CLI_HOME: undefined,
+        ACP_TEST_MODE: mode, ACP_TEST_LOG: trace,
+      }).find(engine => engine.adapter.id === 'antigravity');
+      app = createServer({ dataDir: path.join(root, `data-${mode}-${contents.length}`), logger: false, engines: [registration] });
+      const result = await app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+      assert.equal(result.statusCode, 200, result.body);
+      const status = result.json();
+      assert.deepEqual([status.authentication, status.authReason, status.acp, status.intakeReady], [authentication, authReason, acp, false]);
+      if (acp?.reason === 'profile_configuration') assert.match(status.authDetail, /valid JSON/u);
+      assert.doesNotMatch(result.body, /fixture@example|unapproved|private account/u);
+      assert.deepEqual((await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line).method),
+        ['login --status', ...calls]);
+      await app.close();
+      app = undefined;
+    }
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Agent creation and settings reject a blocked runtime without changing the Chat or existing Agent', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-agent-admission-'));
+  const [codex, , antigravity] = defaultEngineRegistrations({ PONDEROSA_ANTIGRAVITY_BIN: process.execPath });
+  codex.isInstalled = () => true;
+  codex.authStatus = async () => ({ authenticated: true });
+  codex.adapter.discoverModelCatalog = undefined;
+  codex.adapter.listModels = () => [{ id: 'fixture-model', label: 'Fixture model', isDefault: true }];
+  const app = createServer({ dataDir: root, logger: false, engines: [codex, antigravity] });
+  const post = (url, payload, key) => app.inject({ method: 'POST', url, payload, headers: { 'idempotency-key': key } });
+  try {
+    const created = await post('/api/chats', { label: 'Existing Chat', defaultEngine: 'codex' }, 'existing-codex-chat');
+    assert.equal(created.statusCode, 200, created.body);
+    const chat = created.json();
+    const url = `/api/projects/${chat.projectId}/agents`;
+    const allowed = { title: 'Existing Agent', engine: 'codex', conversationId: chat.id, idempotencyKey: 'existing-codex-agent' };
+    const original = await post(url, allowed, 'existing-codex-agent');
+    assert.equal(original.statusCode, 200, original.body);
+    const agentId = original.json().id;
+    const payload = { title: 'Refused Agent', engine: 'antigravity', conversationId: chat.id, initialMessage: 'Synthetic opening' };
+    const direct = await post(url, payload, 'refused-direct-agent');
+    assert.equal(direct.statusCode, 409);
+    assert.equal(direct.json().error, antigravity.managedRuntimeUnavailableReason);
+    const preset = await post(`/api/projects/${chat.projectId}/agent-presets`, {
+      name: 'Antigravity fixture', description: 'Synthetic provider selection', guidance: 'Keep the fixture isolated.',
+      engine: 'antigravity', enabled: true,
+    }, 'blocked-agent-preset');
+    assert.equal(preset.statusCode, 201, preset.body);
+    const fromPreset = await post(url, { ...payload, engine: 'codex', presetId: preset.json().id }, 'refused-preset-agent');
+    assert.equal(fromPreset.statusCode, 409);
+    assert.equal(fromPreset.json().error, antigravity.managedRuntimeUnavailableReason);
+    const edited = await app.inject({ method: 'PATCH', url: `/api/agents/${agentId}`, payload: { activeEngine: 'antigravity' } });
+    assert.equal(edited.statusCode, 409);
+    assert.equal(edited.json().error, antigravity.managedRuntimeUnavailableReason);
+    const replay = await post(url, allowed, 'existing-codex-agent');
+    assert.equal(replay.json().replayed, true);
+    assert.equal(replay.json().id, agentId);
+    const members = await app.inject({ url: `/api/conversations/${chat.id}/members` });
+    assert.equal(members.statusCode, 200);
+    assert.deepEqual(members.json().map(agent => [agent.id, agent.activeEngine]), [[agentId, 'codex']]);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

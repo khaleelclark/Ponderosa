@@ -1,4 +1,7 @@
+import { canonicalizeProviderText, shouldBackTextWithArtifact } from "@ponderosa/core";
 import type {
+  AgentDto,
+  AgentHealthDto,
   EffortOption,
   EngineDto,
   ProjectDto,
@@ -14,10 +17,35 @@ export function engineIsAvailable(engine: Pick<EngineDto, "authentication" | "in
   return Boolean(engine && engine.enabled !== false && engine.installed !== false && engineIsAuthenticated(engine) && engine.intakeReady);
 }
 
+export const ANTIGRAVITY_PLAIN_TEXT_ONLY = "Antigravity accepts plain text only. Remove attachments or choose another destination.";
+
+export function antigravityMessageUnavailableReason(text: string, hasAttachments: boolean): string | undefined {
+  if (hasAttachments) return ANTIGRAVITY_PLAIN_TEXT_ONLY;
+  if (shouldBackTextWithArtifact(canonicalizeProviderText(text).trim())) {
+    return "Antigravity accepts up to 10,000 characters per message. Shorten the text or choose another destination.";
+  }
+}
+
+/** Calls use the pinned Run or the saved Agent runtime. Dictation is local. */
+export function voiceEligibleAgents(
+  agents: readonly AgentDto[],
+  engines: readonly EngineDto[],
+  healthByAgentId?: ReadonlyMap<string, AgentHealthDto>,
+): AgentDto[] {
+  const ready = new Map(engines.filter(engineIsAvailable).map(engine => [engine.id, engine]));
+  return agents.filter(agent => {
+    const pinned = healthByAgentId?.get(agent.id)?.intakePinnedEngine;
+    const engine = ready.get(pinned ?? agent.activeEngine);
+    return Boolean(engine && engine.id !== "antigravity" &&
+      (pinned || !runtimeModelUnavailableReason(engine, agent.model ?? "")));
+  });
+}
+
 export function engineUnavailableReason(
-  engine: Pick<EngineDto, "authentication" | "intakeReady" | "enabled" | "installed">,
+  engine: Pick<EngineDto, "authentication" | "intakeReady" | "enabled" | "installed" | "managedRuntimeBlocked">,
 ): string | undefined {
   if (engine.installed === false) return "Not installed";
+  if (engine.managedRuntimeBlocked) return "Managed work unavailable";
   if (engine.enabled === false) return "Disabled";
   if (engine.authentication === "checking") return "Checking Sign-In";
   if (engine.authentication === "error") return "Sign-In Check Failed";
@@ -99,7 +127,7 @@ export function engineAvailabilityPresentation(engines: EngineDto[]): {
     return {
       label: "Inactive",
       severity: "default",
-      detail: `${[missingSummary, disabledSummary].filter(Boolean).join(" ")} ${missing.length ? "Install and sign in to Codex or Claude" : "Enable a provider"} to run work.`,
+      detail: `${[missingSummary, disabledSummary].filter(Boolean).join(" ")} ${missing.length ? "Install and sign in to a supported provider" : "Enable a provider"} to run work.`,
     };
   }
   const detail = [
@@ -212,16 +240,34 @@ export interface RuntimeControlState extends RuntimeSelection {
   efforts: RuntimeOption[];
   speeds: RuntimeOption[];
   ready: boolean;
+  modelUnavailableReason?: string;
+}
+
+export function runtimeModelUnavailableReason(engine: EngineDto | undefined, model: string): string | undefined {
+  if (engine?.id !== "antigravity" || !model) return;
+  const option = engine.models.find(candidate => candidate.id === model);
+  if (option && option.availability !== "unavailable") return;
+  if (!option && engine.modelCatalogKnown === false) {
+    return `Availability of ${model} has not been verified. Choose a listed model to continue.`;
+  }
+  return `${model} is unavailable. Choose an available model to continue.`;
 }
 
 export function enginesWithModelCatalog(
   engines: EngineDto[],
   catalog: ProjectEngineModelCatalogDto | ProjectEngineModelCatalogDto[] | undefined,
+  expectProjectCatalog = false,
 ): EngineDto[] {
+  if (expectProjectCatalog) {
+    engines = engines.map(engine => engine.id === "antigravity" && engine.modelDiscovery
+      ? { ...engine, modelCatalogKnown: false }
+      : engine);
+  }
   if (!catalog) return engines;
   if (Array.isArray(catalog)) return catalog.reduce((current, entry) => enginesWithModelCatalog(current, entry), engines);
   return engines.map(engine => {
-    if (engine.id !== catalog.engineId || (engine.cliVersion && engine.cliVersion !== catalog.cliVersion)) return engine;
+    if (engine.id !== catalog.engineId || !engineCanDiscover(engine) || engine.modelDiscovery === false ||
+      (engine.cliVersion && engine.cliVersion !== catalog.cliVersion)) return engine;
     const defaultModel = catalog.models.find(model => model.isDefault)
       ?? catalog.models.find(model => model.id === engine.defaultModel)
       ?? catalog.models.find(model => model.id);
@@ -233,7 +279,7 @@ export function enginesWithModelCatalog(
       modelCatalogFetchedAt: catalog.fetchedAt,
       models: catalog.models.map(model => ({
         ...model,
-        ...(model.supportedEffortLevels
+          ...(model.efforts === undefined && model.supportedEffortLevels
           ? { efforts: model.supportedEffortLevels.map(effort => ({ id: effort, label: effort })) }
           : {}),
       })),
@@ -269,8 +315,8 @@ function runtimeModelOption(
 
 /**
  * One canonical presentation state for creation dialogs, settings, presets, and
- * chat composers. Saved selections remain visible only when a provider has an
- * intentionally open catalog; closed catalogs fail back to advertised values.
+ * chat composers. Antigravity keeps exact saved selections visible even when a
+ * refreshed catalog no longer offers them.
  */
 export function runtimeControlState(
   engine: EngineDto | undefined,
@@ -287,11 +333,16 @@ export function runtimeControlState(
     };
   }
   const advertisedModels = engine.models.filter((option) => option.id);
-  const models = engine.modelCatalogKnown === false
-    && selection.model
-    && !advertisedModels.some((option) => option.id === selection.model)
-    ? [...advertisedModels, { id: selection.model, label: `${selection.model} (saved selection)` }]
-    : advertisedModels;
+  const missingModel = selection.model && !advertisedModels.some(option => option.id === selection.model);
+  const modelUnavailableReason = runtimeModelUnavailableReason(engine, selection.model);
+  const models = advertisedModels.map(option => runtimeModelOption(engine, option));
+  if (missingModel && (engine.modelCatalogKnown === false || modelUnavailableReason)) {
+    models.push({
+      id: selection.model,
+      label: `${selection.model} (${modelUnavailableReason && engine.modelCatalogKnown !== false ? "unavailable" : "saved selection"})`,
+      ...(modelUnavailableReason ? { disabled: true, detail: modelUnavailableReason } : {}),
+    });
+  }
   const advertisedEfforts = effortOptionsForModel(engine, selection.model);
   const efforts = selection.effort
     && effortSelectionIsCompatible(engine, selection.model, selection.effort)
@@ -309,10 +360,11 @@ export function runtimeControlState(
   return {
     ...selection,
     speed,
-    models: models.map((option) => runtimeModelOption(engine, option)),
+    models,
     efforts,
     speeds,
     ready: engineIsAvailable(engine),
+    modelUnavailableReason,
   };
 }
 
@@ -371,7 +423,8 @@ export function resolveRuntimeSelection(
     engine.defaultModel,
     engine.models.find((option) => option.id)?.id,
   ];
-  const model = modelCandidates.find((candidate) => Boolean(candidate) && modelSelectionIsCompatible(engine, candidate!)) ?? "";
+  const model = modelCandidates.find(candidate => Boolean(candidate) &&
+    (engine.id === "antigravity" || modelSelectionIsCompatible(engine, candidate!))) ?? "";
   const modelDefaultEffort = engine.models.find((option) => option.id === model)?.defaultEffort;
   const effortCandidates = [
     explicit?.effort,

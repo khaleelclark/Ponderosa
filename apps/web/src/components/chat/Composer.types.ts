@@ -31,6 +31,8 @@ export interface ComposerProps extends ChatComposerContract {
   ambiguousMentionHandles?: string[];
   onCapabilitiesOpen?(): Promise<unknown> | unknown;
   attachmentsEnabled?: boolean;
+  /** Whether the resolved destination requires inline text. */
+  plainTextOnly?(agentIds: string[], routingText: string, newAgentRequested: boolean): boolean;
   attachmentsUnavailableReason?: string;
   /** Expose browser dictation on a composer with structurally resolved routing. */
   enableVoiceDictation?: boolean;
@@ -87,5 +89,7 @@ export interface ComposerProps extends ChatComposerContract {
     binding?: AgentMentionBindingDto;
     /** Changes when a newly committed destination should populate the draft. */
     selectionKey: string;
+    /** Keep following this Agent when a new draft has no explicit destination. */
+    continueWhenUnaddressed?: boolean;
   };
 }

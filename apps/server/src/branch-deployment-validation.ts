@@ -11,12 +11,13 @@ export function assertBranchEditable(store: AgentStore, id: string): void {
   }
 }
 
-export function validateLocalBranchDeployment(context: { branches: BranchStore; store: AgentStore; engineAvailable?(id: string): boolean }, input:DeployBranchRequest,configuration?:import('@ponderosa/core').BranchConfiguration,allowPackagedOnce=false){
+export function validateLocalBranchDeployment(context: { branches: BranchStore; store: AgentStore; engineAvailable?(id: string): boolean }, input:DeployBranchRequest,configuration?:import('@ponderosa/core').BranchConfiguration,packageInstall=false){
   const { branches, store } = context;
   input={...input,definition:validateBranchDefinition(input.definition)};
   input.bindings=validateBranchBindings(input.bindings,input.definition);
   if(input.chatId)throw new Error('Branch ownership is independent of a working Chat');
-  if(!input.branchId || !branches.getBranch(input.branchId))throw new Error('Create a Branch before publishing its definition');
+  const branch=input.branchId&&branches.getBranch(input.branchId);
+  if(!branch || !input.branchId)throw new Error('Create a Branch before publishing its definition');
   const previousConfiguration=branches.configuration(input.branchId);
   configuration??=validateBranchConfiguration({parameters:Object.fromEntries(Object.entries(previousConfiguration.parameters).filter(([key])=>input.definition.parameters?.[key]?.type!=='secret'&&input.definition.parameters?.[key])),limits:previousConfiguration.limits,checkpointMode:previousConfiguration.checkpointMode,secretBindings:Object.fromEntries(Object.entries(previousConfiguration.secretBindings??{}).filter(([key])=>input.definition.parameters?.[key]?.type==='secret'))},input.definition);
   for(const step of input.definition.steps)if(step.kind==='script') {
@@ -34,6 +35,7 @@ export function validateLocalBranchDeployment(context: { branches: BranchStore; 
       throw new BranchValidationError('Persistent Agents must belong to a persistent Chat in this Branch', {nodeId:step?.id??recovery?.id,section:step?'task':recovery?'failure':'settings',field:step?'target':'failure.agentRef'});
     }
   }
+  if(!packageInstall || branch.enabled)branches.assertWorkflowTargetsEligible(input.definition,input.bindings);
   for(const step of input.definition.steps)if(step.kind==='branch_call' && !branches.getBranch(input.bindings.branches?.[step.branchRef]??''))throw new BranchValidationError(`Branch "${input.definition.name}" · Step "${step.label??step.id}": Called Branch is missing or unavailable. Choose an existing Branch.`, {nodeId:step.id,section:'task',field:'branchRef'});
   for(const template of Object.values(input.definition.templates??{}))for(const member of template.agents){const engine=input.bindings.engines?.[member.engine];if(!engine||(context.engineAvailable&&!context.engineAvailable(engine))){const step=input.definition.steps.find(step=>step.kind==='agent'&&'templateRef'in step.target&&input.definition.templates?.[step.target.templateRef]===template);throw new BranchValidationError('Template engine is unavailable',{nodeId:step?.id,section:'agent_setup',field:'engine',templateMemberRef:member.ref});}}
   if(input.definition.trigger.kind==='manual')return undefined;
@@ -45,7 +47,7 @@ export function validateLocalBranchDeployment(context: { branches: BranchStore; 
     const saved = current?.sourceConfig;
     if (current?.sourceKind !== 'schedule' || !saved || !('scheduleKind' in saved) ||
         saved.scheduleKind !== 'once' || Date.parse(saved.at) !== Date.parse(parsed.at)) {
-      if (allowPackagedOnce) {
+      if (packageInstall) {
         const normalized = normalizeTriggerSourceConfig('schedule', parsed);
         return { sourceConfig: normalized.config, nextFireAt: normalized.nextFireAt, resetSchedule: true };
       }

@@ -7,7 +7,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {portableWorkingPath,exportWorkingFiles,importWorkingFiles,validateWorkingFileData,workingDirectoryIdentity,assertWorkingRootIdentity,materializeGitExternalReview} from '../../apps/server/dist/portable-working-files.js';
 
 test('selected originals refuse path escapes and known credential fields without mutating files',async()=>{
-  for(const name of ['../other','/tmp/other','a/../b','.env','.git/config','auth.json'])assert.throws(()=>portableWorkingPath(name));
+  for(const name of ['../other','/tmp/other','a/../b','.env','.git/config','auth.json','.gemini/antigravity-cli/settings.json','nested/.GEMINI/config/mcp_config.json'])assert.throws(()=>portableWorkingPath(name));
   assert.throws(()=>validateWorkingFileData('config.json',Buffer.from('{"apiKey":"secret"}')));
   const root=await mkdtemp(path.join(tmpdir(),'portable-selected-files-'));
   try{

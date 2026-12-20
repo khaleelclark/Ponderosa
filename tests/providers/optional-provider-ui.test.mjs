@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { engineCanDiscover, engineIsAvailable, engineCanTestAccess, engineStatusPresentation, engineAvailabilityPresentation, soleAvailableEngineId, enginesWithModelCatalog, runtimeControlState, resolveRuntimeSelection, modelSelectionIsCompatible, effortSelectionIsCompatible } from '../../apps/web/src/conversationEngine.ts';
+import { engineCanDiscover, engineIsAvailable, engineCanTestAccess, engineStatusPresentation, engineAvailabilityPresentation, soleAvailableEngineId, enginesWithModelCatalog, runtimeControlState, resolveRuntimeSelection, modelSelectionIsCompatible, effortSelectionIsCompatible, antigravityMessageUnavailableReason, voiceEligibleAgents } from '../../apps/web/src/conversationEngine.ts';
 import { shouldRetryQuery } from '../../apps/web/src/api/queryRetry.ts';
 import { ApiRequestError } from '../../apps/web/src/api/types.ts';
 
@@ -29,6 +29,16 @@ test('disabled/unauthenticated provider has no automatic catalog request; inacti
 });
 
 
+test('plain-text intake uses the canonical Unicode limit and Voice Call keeps ready Codex and Claude Agents', () => {
+  assert.equal(antigravityMessageUnavailableReason('𐐀'.repeat(10_000), false), undefined);
+  assert.match(antigravityMessageUnavailableReason('𐐀'.repeat(10_001), false), /10,000/);
+  assert.equal(antigravityMessageUnavailableReason('e\u0301'.repeat(10_000), false), undefined);
+  assert.match(antigravityMessageUnavailableReason('short text', true), /Remove attachments/);
+  const engines = ['codex', 'claude', 'antigravity'].map(provider);
+  const agents = engines.map(({ id }) => ({ id, activeEngine: id }));
+  assert.deepEqual(voiceEligibleAgents(agents, engines).map(agent => agent.id), ['codex', 'claude']);
+});
+
 test('Project inventory default replaces a host default even when both models remain advertised', () => {
   const models = [{ id: 'project-default', isDefault: true, label: 'Project', defaultEffort: 'high', efforts: [{ id: 'high', label: 'High' }] }, { id: 'host-default', label: 'Host' }];
   const [engine] = enginesWithModelCatalog([{ ...provider('codex'), models: models.toReversed(), efforts: [], defaultModel: 'host-default' }], { engineId: 'codex', models, cliVersion: '0.143.0', fetchedAt: '2026-10-19T00:00:00Z' });
@@ -45,6 +55,42 @@ test('a previous CLI catalog cannot replace newly observed executing-client inve
   const engine = { ...provider('codex'), cliVersion: '0.159.2', models: [{ id: 'new', label: 'New' }], efforts: [] };
   const [current] = enginesWithModelCatalog([engine], { engineId: 'codex', cliVersion: '0.143.0', models: [{ id: 'old', label: 'Old' }] });
   assert.equal(current, engine);
+});
+
+test('project inventory retains exact effort labels and cannot replace a blocked provider diagnostic', () => {
+  const engine = { ...provider('antigravity'), modelDiscovery: true, models: [], efforts: [] };
+  const efforts = [{ id: 'high', label: 'Provider High' }];
+  const catalog = { engineId: 'antigravity', cliVersion: 'fixture', models: [
+    { id: 'discovered', label: 'Discovered Model', supportedEffortLevels: ['high'], efforts },
+    { id: 'without-effort', label: 'Without Effort', efforts: [] },
+  ] };
+  const [project] = enginesWithModelCatalog([engine], catalog);
+  assert.deepEqual(runtimeControlState(project, { model: 'discovered', effort: '' }).efforts, efforts);
+  assert.deepEqual(runtimeControlState(project, { model: 'without-effort', effort: '' }).efforts, []);
+  const blocked = { ...engine, enabled: false, managedRuntimeBlocked: true, modelDiscovery: false };
+  assert.equal(enginesWithModelCatalog([blocked], catalog)[0], blocked);
+});
+
+test('Antigravity preserves an explicit withdrawn ID, keeps the provider default separate and distinguishes discovery uncertainty', () => {
+  const hydrogen = 'gemini-4-hydrogen-medium', carbon = 'gemini-4-carbon-medium';
+  const model = id => ({ id, label: id, efforts: [] });
+  const engine = { ...provider('antigravity'), defaultModel: hydrogen, modelDiscovery: true, models: [model(hydrogen)], efforts: [] };
+  const [pending] = enginesWithModelCatalog([engine], [], true);
+  const project = { engineId: engine.id, cliVersion: 'fixture', models: [model(hydrogen), model(carbon)] };
+  const [offered] = enginesWithModelCatalog([engine], project, true);
+  const [withdrawn] = enginesWithModelCatalog([engine], { ...project, models: [model(hydrogen)] }, true);
+  const explicit = current => runtimeControlState(current, resolveRuntimeSelection(current, undefined, undefined, { model: carbon }));
+  assert.equal(resolveRuntimeSelection(withdrawn, undefined).model, hydrogen);
+  assert.equal(explicit(offered).model, carbon);
+  assert.equal(explicit(offered).modelUnavailableReason, undefined);
+  assert.equal(explicit(pending).model, carbon);
+  assert.match(explicit(pending).modelUnavailableReason, /has not been verified/);
+  const state = explicit(withdrawn);
+  assert.equal(state.model, carbon);
+  assert.match(state.modelUnavailableReason, /is unavailable/);
+  assert.equal(state.models.find(option => option.id === carbon).disabled, true);
+  assert.equal(resolveRuntimeSelection({ ...withdrawn, id: 'codex' }, undefined, undefined, { model: carbon }).model, hydrogen);
+  assert.equal(resolveRuntimeSelection({ ...withdrawn, id: 'claude' }, undefined, undefined, { model: carbon }).model, hydrogen);
 });
 
 import { readFileSync } from 'node:fs';

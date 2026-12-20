@@ -29,6 +29,7 @@ jobs:
       - name: Run prerequisite-free provider and memory checks
         run: >-
           node --import ./tests/shared/workspace-resolution.mjs --test
+          packages/engines/test/antigravity.test.mjs
           tests/providers/claude-model-fidelity.test.mjs
           tests/providers/terminal-tool-result.test.mjs
           tests/memory/startup-config.test.mjs
@@ -39,6 +40,11 @@ jobs:
           --test-name-pattern='two-phase root exit|workspace pulse compaction'
           tests/providers/provider-access.test.mjs
           tests/workspace-navigation/folder-directory.test.mjs
+      - name: Verify Antigravity authentication and admission
+        run: >-
+          node --import ./tests/shared/workspace-resolution.mjs --test
+          --test-name-pattern='Antigravity|optional providers|Agent creation and settings reject a blocked runtime'
+          tests/providers/provider-access.test.mjs
       - name: Verify Chat archive and storage custody
         run: |
           node --import ./tests/shared/workspace-resolution.mjs --test tests/chats/creation.test.mjs tests/providers/native-control-routes.test.mjs

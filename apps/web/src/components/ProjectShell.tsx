@@ -106,7 +106,7 @@ export function ProjectShell({
   const projectedHealth = healthQuery.data?.agents ?? [];
   const modelCatalogQuery = useEngineModelCatalogs(projectId, engines);
   const projectEngines = useMemo(
-    () => enginesWithModelCatalog(engines, modelCatalogQuery.catalogs),
+    () => enginesWithModelCatalog(engines, modelCatalogQuery.catalogs, true),
     [engines, modelCatalogQuery.catalogs],
   );
   const routedAgentHasLiveSession = route.kind === "agent" && Boolean(
@@ -301,7 +301,6 @@ export function ProjectShell({
         }, { replace: true })}
         engines={projectEngines}
         engineCapabilities={engineCapabilities}
-        onRefreshCapabilities={refreshCapabilities}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
         projectAgents={agents}

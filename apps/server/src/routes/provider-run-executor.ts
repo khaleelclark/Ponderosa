@@ -1,3 +1,4 @@
+import { AntigravityHeadlessSession } from "@ponderosa/engines";
 import { newlyRestrictedRuntimeAccess } from "../provider-access-restrictions.js";
 import { restrictedInternalExceptionDiagnostic } from "../provider-exception-properties.js";
 import { hasKnownRetainedMemory } from "../context-transition-admission.js";
@@ -62,6 +63,7 @@ import { readProviderSessionIdentifier } from "../provider-session-success.js";
 import {
   isProviderRuntimeBoundaryError,
   providerEventStream,
+  providerInputSessionIdentifier,
   providerRuntimeOperation,
   providerRuntimeValue,
   providerProcessHandleFacade,
@@ -412,7 +414,12 @@ export function startProviderRunExecution(
         assertIndependentWorkflowRefresh();
         return true;
       };
+      const canonicalFreshChat = Boolean(engine.adapter.canonicalFreshChatProfile);
       const guardedRefresh = assertRefreshCurrent();
+      if (canonicalFreshChat && (guardedRefresh || resumeSessionId || continuationHandoff || input.nativeAction ||
+          inputFiles.length || !assertRetainedContextPolicy || !v3InjectionId || v3FencingToken === undefined)) {
+        throw new Error("Antigravity canonical Chat requires exact new plain-text input in a fresh process.");
+      }
       let guardedRefreshSubmitted = false;
       if (guardedRefresh && (resumeSessionId || continuationHandoff || input.nativeAction ||
           !engine.adapter.openSession || !["codex", "claude"].includes(runtimeEngineId))) {
@@ -422,8 +429,8 @@ export function startProviderRunExecution(
       // Do not consume a pending transcript-fork reservation for the reviewed
       // continuation. takeSeed still checks and reports conflicting holds.
       const reviewedSteeringRun = Boolean(activeRun.v3SchedulerRunId && coordinationV3?.isReviewedSteeringRun(activeRun.v3SchedulerRunId));
-      const nativeSeed = nativeHistory.takeSeed(agent.id,runId,v3FencingToken!,resumeSessionId,!guardedRefresh && !reviewedSteeringRun && Boolean(communicationEventId && store.getCommunicationEvent(agent.projectId,communicationEventId)?.sender.kind==='user'));
-      if (guardedRefresh && nativeSeed) throw new Error("A transcript fork cannot own the reviewed continuation.");
+      const nativeSeed = nativeHistory.takeSeed(agent.id,runId,v3FencingToken!,resumeSessionId,!canonicalFreshChat && !guardedRefresh && !reviewedSteeringRun && Boolean(communicationEventId && store.getCommunicationEvent(agent.projectId,communicationEventId)?.sender.kind==='user'));
+      if ((canonicalFreshChat || guardedRefresh) && nativeSeed) throw new Error("A transcript fork cannot own the reviewed continuation.");
       let nativeForkOpened=false;
       const runCapability = agentMessageCapabilities.get(messageCapability);
       if (!runCapability || runCapability.agentId !== agent.id || runCapability.runId !== runId) {
@@ -522,7 +529,7 @@ export function startProviderRunExecution(
           : [];
         if (JSON.stringify(currentApprovals) !== JSON.stringify(connectedToolApprovals))
           throw new Error("Connected tool approvals changed before provider input. Work remains available for review.");
-        if ((guardedRefresh && !guardedRefreshSubmitted && JSON.stringify(current) !== JSON.stringify(capabilityRestrictions)) ||
+        if (((canonicalFreshChat || guardedRefresh && !guardedRefreshSubmitted) && JSON.stringify(current) !== JSON.stringify(capabilityRestrictions)) ||
             newlyRestrictedRuntimeAccess(capabilityRestrictions.restrictedCapabilityIds, current.restrictedCapabilityIds, runtimeEngineId))
           throw new Error("Access was restricted before provider input. The original work remains available for review.");
       };
@@ -735,6 +742,11 @@ export function startProviderRunExecution(
             rawSession.startTurn===CodexAppServerSession.prototype.startTurn) ||
           (Object.getPrototypeOf(rawSession)===ClaudeStreamSession.prototype &&
             rawSession.startTurn===ClaudeStreamSession.prototype.startTurn);
+        if (canonicalFreshChat && (Object.getPrototypeOf(rawSession) !== AntigravityHeadlessSession.prototype ||
+            rawSession.startTurn !== AntigravityHeadlessSession.prototype.startTurn)) {
+          await session.close();
+          throw new Error("Antigravity canonical Chat requires its exact staged transport.");
+        }
         if ((reviewedSteeringRun || guardedRefresh) && !qualifiedReviewedTransport) {
           await session.close();
           throw new Error("This provider cannot safely start a reviewed continuation; the original delivery remains unknown.");
@@ -831,7 +843,7 @@ export function startProviderRunExecution(
         return operation;
       };
       let persistentRuntime = reusablePersistentRuntime;
-      if ((reviewedSteeringRun || guardedRefresh) && persistentRuntime) throw new Error("A reviewed continuation requires a fresh provider process.");
+      if ((canonicalFreshChat || reviewedSteeringRun || guardedRefresh) && persistentRuntime) throw new Error("A reviewed continuation requires a fresh provider process.");
       if(nativeSeed && persistentRuntime)throw new Error("Fresh transcript context cannot adopt an existing runtime");
       if (persistentRuntime) {
         let alive = false;
@@ -976,7 +988,7 @@ export function startProviderRunExecution(
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??providerInputSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       assertCurrent: () => {
                         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native turn lost current Run authority");
@@ -1054,16 +1066,16 @@ export function startProviderRunExecution(
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??providerInputSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
-                      ...(guardedRefresh ? { beforeSubmit: () => {
+                      ...(canonicalFreshChat || guardedRefresh ? { beforeSubmit: () => {
                         if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
                             !renewExecutionLease(agent.id, activeRun) || reusableRuntime(agent.id) !== persistentRuntime)
                           throw new Error("The reviewed continuation lost its exact fresh Run authority.");
                         assertCurrentRuntimeAccess();
                         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
-                        const session = readProviderSessionIdentifier(persistentRuntime!.session);
-                        assertIndependentWorkflowRefresh?.(session);
+                        const session = canonicalFreshChat ? undefined : readProviderSessionIdentifier(persistentRuntime!.session);
+                        if (session !== undefined) assertIndependentWorkflowRefresh?.(session);
                         submitInput(session);
                         guardedRefreshSubmitted = true;
                       } } : {}),
@@ -1175,11 +1187,11 @@ export function startProviderRunExecution(
         if (inputFiles.length && !persistentRuntime) throw new Error("This engine has no typed-file session transport; input was not submitted");
         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
         await validateSettingsTransitionSources?.();
-        if (guardedRefresh && !persistentRuntime)
+        if ((canonicalFreshChat || guardedRefresh) && !persistentRuntime)
           throw new Error("The reviewed continuation has no guarded provider submission transport.");
-        if (!guardedRefresh && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
+        if (!canonicalFreshChat && !guardedRefresh && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
           submitInput(sessionId ?? (persistentRuntime
-            ? readProviderSessionIdentifier(persistentRuntime.session)
+            ? providerInputSessionIdentifier(persistentRuntime.session)
             : undefined));
         }
         activeRun.voiceReplyTiming ??= {};
@@ -1230,7 +1242,7 @@ export function startProviderRunExecution(
           if (event.type !== "error" && event.type !== "session" && event.type !== "context_usage") {
             providerWorkObserved = true;
           }
-          if(event.type!=="error")acknowledgeInput(sessionId??(event.type==="session"?event.sessionId:persistentRuntime?readProviderSessionIdentifier(persistentRuntime.session):undefined));
+          if(!canonicalFreshChat && event.type!=="error")acknowledgeInput(sessionId??(event.type==="session"?event.sessionId:persistentRuntime?providerInputSessionIdentifier(persistentRuntime.session):undefined));
           if (deletingAgentIds.has(agent.id) || isClosed() || controller.signal.aborted || !renewExecutionLease(agent.id, activeRun)) break;
           if (!receiveRuntimeEvent(agent.id, activeRun)) break;
           if (event.type === "context_usage" && event.providerSessionGeneration !== undefined) {
@@ -1555,7 +1567,7 @@ export function startProviderRunExecution(
       if (activeRun.v3SchedulerRunId && !v3PromptInjected && !runError) {
         runError = "The provider ended before Ponderosa could confirm it received the prompt. Review this Run before retrying.";
       }
-      if (finalAnswer?.trim() && !runError && v3PromptInjected && !activeRun.voiceReply && !input.nativeAction &&
+      if (!canonicalFreshChat && finalAnswer?.trim() && !runError && v3PromptInjected && !activeRun.voiceReply && !input.nativeAction &&
           activeRun.observedProviderTerminalStatus === "completed" && !controller.signal.aborted && ownsActiveRun(agent.id, activeRun)) {
         const capability = agentMessageCapabilities.get(messageCapability);
         const intent = capability?.defaultReply?.intent;

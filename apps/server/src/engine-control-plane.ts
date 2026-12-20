@@ -134,7 +134,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     return installed;
   };
   const providerDiscoveryEnabled = (id: string): boolean =>
-    providerEnabled(id) && providerInstalled(id);
+    !engines.get(id)?.managedRuntimeUnavailableReason && providerEnabled(id) && providerInstalled(id);
   const providerInactiveError = (): Error => Object.assign(
     new Error("Provider is not installed or is disabled on this host."),
     { statusCode: 409, code: "PROVIDER_INACTIVE" },
@@ -151,6 +151,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       context.providerProcessAuthority.count({ purpose: `${id} ${kind} diagnostic` }) > 0);
   const runtimeAdmissionBlocker = (id: string, registration: EngineRegistration): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined => {
     const providerId = id.slice(0, 128);
+    if (registration.managedRuntimeUnavailableReason) return { kind: "provider_unavailable", providerId };
     if (!providerEnabled(id)) return { kind: "provider_disabled", providerId };
     if (!providerInstalled(id, registration)) return { kind: "provider_unavailable", providerId };
     const resources = context.resourceAdmission?.snapshot(activeRuns.size);
@@ -174,6 +175,8 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     reachability: "unverified" | "reachable" | "degraded";
     billingMode?: "subscription" | "api";
     authDetail?: string;
+    acp?: import("@ponderosa/core").EngineAuthStatus["acp"];
+    diagnosticModels?: import("@ponderosa/core").EngineAuthStatus["diagnosticModels"];
     authObservedAt?: string;
     authReason?: import("@ponderosa/core").EngineAuthStatus["reason"];
     authSource?: import("@ponderosa/core").EngineAuthStatus["source"];
@@ -192,13 +195,19 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       intakeReady: false, reachability: "unverified",
       availabilityDetail: "Provider CLI is not installed on this host. Install it, then recheck sign-in.",
     };
+    if (registration.managedRuntimeUnavailableReason && !registration.authStatus) return {
+      configured: true, installed: true, authentication: "error",
+      intakeReady: false, reachability: "unverified",
+      availabilityDetail: registration.managedRuntimeUnavailableReason,
+    };
     let auth: import("@ponderosa/core").EngineAuthStatus;
     try {
       if (id === "codex" && registration.authStatus && providerEnabled(id) && resources?.state !== "held") {
         engineAuthStatuses.refreshBeforeExpiry(id, () => registration.authStatus!({ proactiveAuthRefresh: true }));
       }
       auth = registration.authStatus
-        ? await engineAuthStatuses.read(id, registration.authStatus, providerEnabled(id) && resources?.state !== "held")
+        ? await engineAuthStatuses.read(id, registration.authStatus,
+          !registration.managedRuntimeUnavailableReason && providerEnabled(id) && resources?.state !== "held")
         : { authenticated: true, detail: "runtime registered (authentication status not reported)" };
       resources = context.resourceAdmission?.snapshot(activeRuns.size);
     } catch (error) {
@@ -220,13 +229,30 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     }
     const unknown = auth.status === "unknown";
     const checking = unknown && auth.reason === "probe_pending";
-    const authDetail = checking ? resources?.state === "held"
+    const acpDetail = auth.acp?.reason ? {
+      profile_configuration: "Native sign-in was found. Review Antigravity’s host MCP and customization configuration before checking ACP. For an intended empty MCP configuration, use valid JSON such as {}. Preserve existing tool settings.",
+      profile_customizations: "Native sign-in was found. The ACP check is paused because the Engine account has configured Antigravity tools or customizations. You can keep those settings.",
+      alternate_credentials: "Native sign-in was found. Check the Engine’s Antigravity credential and profile settings before testing ACP.",
+      unsupported_feature: "Native sign-in was found. This Antigravity CLI does not support the ACP setup required for the check.",
+      session_unconfirmed: "Native sign-in was found, but the ACP session could not be confirmed. Check Antigravity on the Engine host and recheck.",
+      probe_failed: "Native sign-in was found, but the ACP process check failed. Check Antigravity on the Engine host and recheck.",
+    }[auth.acp.reason] : auth.acp?.session === "authentication_unavailable"
+      ? "Native sign-in was found, but ACP could not use it. Check credential access from the Engine account and recheck."
+      : auth.acp?.session === "authenticated" ? "Native sign-in and authenticated ACP setup were verified." : undefined;
+    const authDetail = checking ? registration.managedRuntimeUnavailableReason
+      ? "Use Recheck Sign-In to verify this host’s provider session."
+      : resources?.state === "held"
       ? "Provider sign-in check is deferred while waiting for host resources."
       : "Provider sign-in check is pending."
-      : unknown ? "Provider authentication could not be checked."
+      : unknown ? auth.reason === "unsupported_feature"
+        ? "The installed CLI does not support the native sign-in status check." : "Provider authentication could not be checked."
       : auth.authenticated
-      ? "Provider authentication is available."
-      : "Provider authentication is required.";
+      ? acpDetail ?? "Provider authentication is available."
+      : id === "antigravity"
+        ? process.platform === "linux"
+          ? "Unlock the Engine account’s keyring and run agy login as that account on this host, then recheck sign-in."
+          : "Unlock the Engine account’s keychain and run agy login as that account on this host, then recheck sign-in."
+        : "Provider authentication is required.";
     const denial = runtimeFailureDetail(id);
     const evidence = engineAvailability.get(id);
     const enabled = providerEnabled(id);
@@ -236,10 +262,12 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       installed: true,
       authentication: checking ? "checking" : unknown ? "error" : auth.authenticated ? "authenticated" : "unauthenticated",
       ...(auth.billingMode ? { billingMode: auth.billingMode } : {}),
-      intakeReady: enabled && !unknown && auth.authenticated && !cleanupPending && !denial && resources?.state !== "held",
+      intakeReady: !registration.managedRuntimeUnavailableReason && enabled && !unknown && auth.authenticated && !cleanupPending && !denial && resources?.state !== "held",
       ...(resources ? { resourceAdmission: resources } : {}),
       authObservedAt: engineAuthStatuses.snapshot(id).observedAt,
       ...(auth.reason ? { authReason: auth.reason } : {}),
+      ...(auth.acp ? { acp: auth.acp } : {}),
+      ...(auth.diagnosticModels ? { diagnosticModels: auth.diagnosticModels } : {}),
       ...(auth.diagnosticFailure?{authDiagnosticFailure:auth.diagnosticFailure}:{}),
       ...(auth.source ? { authSource: auth.source } : {}),
       ...(unknown && engineAuthStatuses.snapshot(id).lastKnown ? { authLastKnown: engineAuthStatuses.snapshot(id).lastKnown } : {}),
@@ -254,7 +282,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       ...(evidence && !evidence.available
         ? { availabilityCategory: evidence.failureCategory ?? "unknown" }
         : {}),
-      ...(!enabled ? { availabilityDetail: "disabled by the operator; queued work is held" }
+      ...(registration.managedRuntimeUnavailableReason
+        ? { availabilityDetail: registration.managedRuntimeUnavailableReason }
+        : !enabled ? { availabilityDetail: "disabled by the operator; queued work is held" }
         : resources?.state === "held"
         ? { availabilityDetail: "Waiting for host resources. Accepted work remains queued and will resume automatically when headroom recovers." }
         : cleanupPending ? { availabilityDetail: "Provider diagnostic cleanup is pending; replacement remains blocked until the owned process exits." }
@@ -287,7 +317,8 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     try { catalog = await prepareEngineModels(adapter, refreshModels); }
     catch { catalog = await prepareEngineModels(adapter).catch(() => undefined); }
     try {
-      const models = projectProviderModelOptions(
+      const { diagnosticModels, ...publicStatus } = status;
+      const models = diagnosticModels ?? projectProviderModelOptions(
         catalog?.models ?? providerAdapterCall(adapter, "list models", () => adapter.listModels()),
       );
       const defaultModel = models.find(model => model.isDefault)?.id
@@ -296,9 +327,14 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       const defaultEffort = models.find((model) => model.id === defaultModel)?.defaultEffort
         ?? projectProviderModelIdentifier(adapter.defaultEffort?.(defaultModel))
         ?? projectProviderEffortOptions(adapter.listEfforts(defaultModel))[0]?.id;
+      const resources = context.resourceAdmission?.snapshot(activeRuns.size);
+      const operatorEnabled = registration.managedRuntimeUnavailableReason
+        ? workspace.getPreferences().providerAvailability[adapter.id]
+        : undefined;
       return {
         id: adapter.id,
         displayName: adapter.displayName,
+        ...(adapter.canonicalFreshChatProfile ? { workflowDispatchBlocked: true } : {}),
         ...(adapter.providerUsageCommand ? { providerUsageCommand: adapter.providerUsageCommand.name } : {}),
         models: models.map((model) => ({
           ...model,
@@ -315,14 +351,22 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         ...(defaultModel ? { defaultModel } : {}),
         ...(defaultEffort ? { defaultEffort } : {}),
         ...(catalog ? { cliVersion: catalog.cliVersion, modelCatalogFetchedAt: catalog.fetchedAt } : {}),
-        modelDiscovery: Boolean(adapter.discoverModelCatalog),
+        ...(registration.managedRuntimeUnavailableReason ? {
+          managedRuntimeBlocked: true,
+          managedRuntimeSettings: {
+            operatorEnabled,
+            canRecheckSignIn: operatorEnabled !== false && status.installed === true &&
+              Boolean(registration.authStatus) && resources?.state !== "held",
+          },
+        } : {}),
+        modelDiscovery: !registration.managedRuntimeUnavailableReason && Boolean(adapter.discoverModelCatalog),
         modelValidation: Boolean(adapter.validateModel),
         modelCatalogKnown: Boolean(catalog) || !adapter.modelSpecificEfforts || models.some((model) => Boolean(model.id)),
         enabled: providerEnabled(adapter.id),
         servingBuildRevision: engineAvailability.servingBuildRevision,
         servingInstanceId: engineAvailability.servingInstanceId,
-        ...(context.resourceAdmission ? { resourceAdmission: context.resourceAdmission.snapshot(activeRuns.size) } : {}),
-        ...status,
+        ...(resources ? { resourceAdmission: resources } : {}),
+        ...publicStatus,
       };
     } catch (error) {
       throw new ProviderAdapterBoundaryError(adapter.id, "read engine configuration", error);

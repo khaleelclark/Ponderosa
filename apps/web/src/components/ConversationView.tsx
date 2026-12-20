@@ -48,6 +48,7 @@ import {
 } from "../hooks/queries";
 import {
   engineIsAvailable,
+  voiceEligibleAgents,
   engineUnavailableReason,
   resolveConversationEngine,
   resolveRuntimeSelection,
@@ -123,7 +124,6 @@ export function ConversationView({
   onClearMessageFocus,
   engines,
   engineCapabilities,
-  onRefreshCapabilities,
   statusByAgentId,
   healthByAgentId,
   projectAgents,
@@ -149,11 +149,6 @@ export function ConversationView({
   onClearMessageFocus(): void;
   engines: EngineDto[];
   engineCapabilities: ProjectEngineCapabilitiesDto[];
-  onRefreshCapabilities(context?: {
-    engineId?: string;
-    model?: string;
-    agentId?: string;
-  }): Promise<unknown> | unknown;
   statusByAgentId: Map<string, AgentStatus>;
   healthByAgentId: Map<string, AgentHealthDto>;
   projectAgents: AgentDto[];
@@ -579,6 +574,14 @@ export function ConversationView({
   });
 
   const activeEngine = engines.find(candidate => candidate.id === engine);
+  const composerCapabilitiesQuery = useQuery({
+    queryKey: queryKeys.engines.capabilitySelection(conversation?.projectId, undefined, activeEngine?.id, model || undefined),
+    queryFn: () => api.getEngineCapabilities(conversation!.projectId, {
+      engineId: activeEngine!.id, model: model || undefined, refresh: true,
+    }),
+    enabled: false,
+    retry: false,
+  });
   const project = conversation
     ? projectsQuery.data?.find(
         (candidate: ProjectDto) => candidate.id === conversation.projectId,
@@ -613,6 +616,7 @@ export function ConversationView({
     editQueued,
     invalidate,
     operationRunning,
+    plainTextOnly,
     queuedMessageFailure,
     queuedMessageNotice,
     queuedMessagesQuery,
@@ -627,6 +631,7 @@ export function ConversationView({
     conversation,
     agents,
     detailAgents: detailQuery.data?.agents ?? [],
+    routingAgents,
     engines,
     engine,
     model,
@@ -742,9 +747,11 @@ export function ConversationView({
 
   const composerRuntime = conversationComposerRuntime(
     activeEngine,
-    engineCapabilities,
+    composerCapabilitiesQuery.data ?? engineCapabilities,
+    model,
   );
-  const composerCommands = commandTargetAgent
+  const composerCommands = commandTargetAgent &&
+    engineIsAvailable(engines.find(candidate => candidate.id === commandTargetAgent.activeEngine))
     ? (commandCapabilitiesQuery.data?.find(
         item => item.engineId === commandTargetAgent.activeEngine,
       )?.commands ?? [])
@@ -753,11 +760,11 @@ export function ConversationView({
   const efforts = selectedRuntime.efforts;
   const speeds = selectedRuntime.speeds;
   const engineReady = selectedRuntime.ready;
-  const engineUnavailableMessage = !engineReady
+  const engineUnavailableMessage = selectedRuntime.modelUnavailableReason ?? (!engineReady
     ? activeEngine
       ? providerAvailabilityMessage(activeEngine)
       : "The selected provider is unavailable."
-    : undefined;
+    : undefined);
   const collaborationInitiallyLoading =
     collaborationQuery.isPending &&
     collaborationMessages.length === 0 &&
@@ -973,7 +980,7 @@ export function ConversationView({
             overlay={!auditOnly && <Stack spacing={0.5} sx={{
               position: "absolute", insetInline: 0, bottom: 2, zIndex: 2, pointerEvents: "none",
             }}>
-              <ProviderFailureBanner onOpenError={onOpenProviderError} messages={detailQuery.data.providerFailureMessages ?? messages} hasMore={detailQuery.data.providerFailuresHasMore} onOpenAgent={id => onOpenAgent(id)} agents={identityAgents} projectId={conversation.projectId} />
+              <ProviderFailureBanner engines={engines} onOpenError={onOpenProviderError} messages={detailQuery.data.providerFailureMessages ?? messages} hasMore={detailQuery.data.providerFailuresHasMore} onOpenAgent={id => onOpenAgent(id)} agents={identityAgents} projectId={conversation.projectId} />
               <ChatWorkingAgents conversationId={conversationId} agents={identityAgents} healthByAgentId={healthByAgentId} />
             </Stack>}
             bottomPanel={!auditOnly && <ChatDecisionPanel projectId={conversation.projectId} conversationId={conversationId} active={!agentWorkOpen && activeView === 'main'}
@@ -1269,11 +1276,12 @@ onClose: () => setAgentWorkOpen(false)}} />
         ) : null}
         <Composer
           enableVoiceDictation
+          plainTextOnly={plainTextOnly}
           voiceContext={activeView === "main" && !agentWorkOpen ? {
             onOpenRecovery: onOpenVoiceReply ?? (id => onOpenAgent(id)),
             projectId: conversation.projectId,
             conversationId,
-            agents: routingAgents,
+            agents: voiceEligibleAgents(routingAgents, engines, healthByAgentId),
             selectedAgentId: commandTargetAgent?.conversationId === conversationId ? commandTargetAgent.id : undefined,
           } : undefined}
           draftStorageKey={chatStateKey(
@@ -1292,12 +1300,15 @@ onClose: () => setAgentWorkOpen(false)}} />
               currentTitle: lastContinuationDestination.agent.title,
             },
             selectionKey: lastContinuationDestination.selectionKey,
+            continueWhenUnaddressed:
+              lastContinuationDestination.agent.activeEngine === "antigravity" &&
+              lastContinuationDestination.agent.conversationId === conversationId,
           } : undefined}
           insertTextRequest={mentionInsertRequest}
           controls={runtimeControls}
           disabled={false}
           submissionDisabled={
-            runtimeSaving
+            runtimeSaving || Boolean(selectedRuntime.modelUnavailableReason)
           }
           running={operationRunning}
           allowSendWhileRunning
@@ -1311,7 +1322,9 @@ onClose: () => setAgentWorkOpen(false)}} />
           onCommandTargetAgentIdChange={setCommandTargetAgentId}
           capabilities={composerRuntime.capabilities}
           onCapabilitiesOpen={() =>
-            onRefreshCapabilities({ engineId: activeEngine?.id, model })
+            activeEngine && engineIsAvailable(activeEngine)
+              ? composerCapabilitiesQuery.refetch({ cancelRefetch: false })
+              : undefined
           }
           onCommand={
             commandTargetAgent

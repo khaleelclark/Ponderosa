@@ -166,6 +166,9 @@ export function registerEngineRoutes(
       if (typeof request.body?.enabled !== "boolean") {
         return reply.code(400).send({ error: "enabled must be a boolean" });
       }
+      if (request.body.enabled && registration.managedRuntimeUnavailableReason) {
+        return reply.code(409).send({ error: registration.managedRuntimeUnavailableReason });
+      }
       const cursor = workspace.cursor();
       workspace.updatePreferences({
         providerAvailability: {
@@ -191,16 +194,18 @@ export function registerEngineRoutes(
       const operationStartedAt = new Date().toISOString();
       const operation = (async (): Promise<EngineDto> => {
       if (workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
+      if (registration.managedRuntimeUnavailableReason && !registration.authStatus) return engineDto(registration);
       authStatuses.invalidate(request.params.id);
       let auth: EngineAuthStatus;
       try {
         auth = registration.authStatus
-          ? await authStatuses.get(request.params.id, registration.authStatus)
+          ? await authStatuses.get(request.params.id, () => registration.authStatus!({ verifyAcpSession: true }))
           : { authenticated: true };
       } catch {
         return engineDto(registration);
       }
       if (!auth.authenticated || auth.diagnosticFailure) return engineDto(registration);
+      if (registration.managedRuntimeUnavailableReason) return engineDto(registration, true);
       if (!registration.availabilityProbe) {
         const refreshed = await engineDto(registration, true);
         if (refreshed.intakeReady) {

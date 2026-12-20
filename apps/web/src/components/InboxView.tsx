@@ -94,7 +94,8 @@ import { DecisionCard } from "./decisions/DecisionCard";
 import { DecisionResponseMessage } from "./decisions/DecisionResponseMessage";
 import { AgentRuntimeControls } from "./AgentDetail.parts";
 import { chatStateKey, readChatState, writeChatState } from "../chatState";
-import { resolveRuntimeSelection } from "../conversationEngine";
+import { engineIsAvailable, enginesWithModelCatalog, resolveConversationEngine, resolveRuntimeSelection, voiceEligibleAgents } from "../conversationEngine";
+import { useEngineModelCatalogs } from "../hooks/useEngineModelCatalogs";
 import { pendingRuntimeSelection, runtimeMutationOptions, runtimeFeedbackKey, useRuntimeControls, useRuntimeSaving } from "../hooks/useRuntimeControls";
 import { decisionChoice, reconcileQueuedMessages } from "./ConversationView.helpers";
 import { CompactWorkspaceHeader } from "./WorkspaceFrame";
@@ -591,7 +592,9 @@ export function InboxView({
       composerSource ? JSON.stringify(composerSource) : "",
     );
   }, [composerSource]);
-  const engines = enginesQuery.data ?? [];
+  const { catalogs } = useEngineModelCatalogs(selectedProjectId, enginesQuery.data ?? []);
+  const engines = useMemo(() => enginesWithModelCatalog(enginesQuery.data ?? [], catalogs, Boolean(selectedProjectId)),
+    [enginesQuery.data, catalogs, selectedProjectId]);
   const project = projectsQuery.data?.find(
     item => item.id === selectedProjectId,
   );
@@ -815,6 +818,7 @@ export function InboxView({
         }
         const currentConversationId = pendingSubmission?.request?.conversationId ??
           currentRecipientConversationIds[0] ?? selectedConversationId;
+        const currentChat = conversationsQuery.data?.find(candidate => candidate.id === currentConversationId);
         const currentRuntime = pendingSubmission?.request?.runtime
           ? {
               activeRunDelivery:
@@ -833,7 +837,7 @@ export function InboxView({
                 newAgentRequested,
                 recipientCount: currentRecipientIds.length,
                 selectedEngineId,
-                defaultEngine: project?.defaultEngine,
+                defaultEngine: resolveConversationEngine(currentChat?.defaultEngine ?? project?.defaultEngine, engines),
                 runtime: runtimeSelectionReady
                   ? selectedRuntime
                   : { model: "", effort: "", speed: "" },
@@ -846,10 +850,13 @@ export function InboxView({
           newAgentRequested &&
           !pendingSubmission?.request &&
           (!currentConversationId ||
-            !conversationsQuery.data?.some(candidate =>
-              candidate.id === currentConversationId))
+            !currentChat)
         ) {
           throw new Error("No active Chat is available for the new Agent");
+        }
+        if (newAgentRequested && !pendingSubmission?.request &&
+          !engineIsAvailable(engines.find(engine => engine.id === currentRuntime.engine))) {
+          throw new Error("Configure an available AI provider before creating an Agent.");
         }
         const fingerprint = JSON.stringify({
           activeProjectId,
@@ -920,6 +927,7 @@ export function InboxView({
       const deliveryIds: string[] = [];
       let unavailableCount = 0;
       if (prepared.newAgentRequested) {
+        if (!submittedRuntime.engine) throw new Error("The saved Agent request has no provider.");
         const title = pendingSubmission?.agentTitle ?? prepared.title ??
           pickAgentName(createdNames);
         prepared.title = title;
@@ -936,7 +944,7 @@ export function InboxView({
         await beforeDispatch?.();
         const created = await api.createAgent(prepared.projectId, creationConversationId!, {
           title,
-          engine: submittedRuntime.engine ?? "codex",
+          engine: submittedRuntime.engine,
           ...(submittedRuntime.model ? { model: submittedRuntime.model } : {}),
           ...(submittedRuntime.effort ? { effort: submittedRuntime.effort } : {}),
           initialMessage: submittedBody.trim(),
@@ -1766,7 +1774,7 @@ export function InboxView({
             onOpenRecovery: (id, focusMessageId, voiceDraft) => onNavigate({kind:'agent',projectId:activeReplyTarget.projectId,agentId:id,focusMessageId,voiceDraft}),
             projectId: activeReplyTarget.projectId,
             conversationId: composerConversationId,
-            agents: projectAgentsQuery.data ?? [],
+            agents: voiceEligibleAgents(projectAgentsQuery.data ?? [], engines),
             selectedAgentId: activeReplyTarget.id,
             lockAgent: true,
           } : undefined}
@@ -1783,8 +1791,10 @@ export function InboxView({
           disabled={false}
           submissionDisabled={
             runtimeSaving ||
+            Boolean(selectedRuntime.modelUnavailableReason) ||
             Boolean(selectedAgentId && !runtimeSelectionReady)
           }
+          sendUnavailableReason={selectedRuntime.modelUnavailableReason}
           running={operationRunning}
           allowSendWhileRunning
           busyMentionHandles={busyMentionHandles}

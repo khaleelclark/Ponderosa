@@ -1,3 +1,4 @@
+import { createAntigravityCheckpointStore } from "../antigravity-checkpoint.js";
 import { independentWorkflowRefreshProof } from "../independent-workflow-refresh.js";
 import { assistantAssignmentSource } from "../assistant-assignment-source.js";
 import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
@@ -305,13 +306,14 @@ export async function prepareAgentRun(
   const workflowProofCurrent = () => Boolean(independentWorkflowRefresh && workflowSession &&
     independentWorkflowRefreshProof(store,coordinationV3,independentWorkflowRefresh.activation_id,workflowSession.sessionId,runId)===independentWorkflowRefresh.proof);
 
+  const canonicalFreshProfile = engine.adapter.canonicalFreshChatProfile;
   const workspacePreferences = workspace.getPreferences();
   const sourceBudget = workspacePreferences.contextRolloverTokens;
   const importedHistory = store.getImportedHistoryAvailability(agent.id);
-  const importedHistoryArchiveVersion = !independentWorkflowRefresh && importedHistory.status !== "unavailable"
+  const importedHistoryArchiveVersion = !canonicalFreshProfile && !independentWorkflowRefresh && importedHistory.status !== "unavailable"
     ? importedHistory.archiveVersion : undefined;
   const importedArchiveUnchanged = () => {
-    if (independentWorkflowRefresh) return;
+    if (canonicalFreshProfile || independentWorkflowRefresh) return;
     const current = store.getImportedHistoryAvailability(agent.id);
     if ((current.status !== "unavailable" ? current.archiveVersion : undefined) !== importedHistoryArchiveVersion) {
       throw new Error("Imported History changed while preparing context; no mixed archive packet was accepted");
@@ -320,13 +322,13 @@ export async function prepareAgentRun(
   // Snapshot the same canonical scopes used by the bounded seed before the
   // provider session decision. Retrieval authorization must be a stable
   // property of this compiled Run, not inferred from an opaque provider cache.
-  const agentPrivateHistoryPage = independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
+  const agentPrivateHistoryPage = canonicalFreshProfile || independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
     limit: HISTORY_SOURCE_PAGE_SIZE, before,
     scope: "agent_private",
     ...(communicationEventId ? { excludeCommunicationEventId: communicationEventId } : {}),
     includeAuthoredBroadcasts: false,
   }), sourceBudget);
-  const currentChatPrivateHistoryPage = routingConversationId && !independentWorkflowRefresh
+  const currentChatPrivateHistoryPage = routingConversationId && !canonicalFreshProfile && !independentWorkflowRefresh
     ? readContextHistoryPages(before => store.getAgentPrivateContextSourcePage(agent.id, {
         limit: HISTORY_SOURCE_PAGE_SIZE, before,
         scope: "current_chat",
@@ -335,7 +337,7 @@ export async function prepareAgentRun(
         includeAuthoredBroadcasts: sourceChannel !== "main",
       }), sourceBudget)
     : { items: [], hasMore: false };
-  const importedHistoryPage = independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => {
+  const importedHistoryPage = canonicalFreshProfile || independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => {
     importedArchiveUnchanged();
     return store.getImportedHistoryMessagePage(agent.id, { limit: HISTORY_SOURCE_PAGE_SIZE, before, maxTextUtf8Bytes: sourceBudget });
   }, sourceBudget);
@@ -372,7 +374,7 @@ export async function prepareAgentRun(
       return [artifact];
     });
   };
-  const contextArtifacts = independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
+  const contextArtifacts = canonicalFreshProfile || independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
     artifact.kind === "generated_file" && store.agentCanReadProjectArtifact(project.id, artifact.id, agent.id)
       && Boolean(assets.authoritativeGeneratedArtifact(project.id, artifact)));
   const manifestActivationIds = coordinationV3.activationIdsForInjection(v3InjectionId!, runId);
@@ -508,7 +510,7 @@ export async function prepareAgentRun(
     effectiveEffort,
     providerToolHash,
   );
-  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
+  const pendingCommunicationV4NextRunDeliveryCandidates = !canonicalFreshProfile && routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
     ? coordinationV3.pendingCommunicationV4NextRunDeliveries({
         projectId: project.id,
         conversationId: routingConversationId,
@@ -1016,10 +1018,33 @@ export async function prepareAgentRun(
     assertSettingsTransitionPolicy?.();
   } : undefined;
   await validateSettingsTransitionSources?.();
-  const reusablePersistentRuntime = engine.adapter.openSession ? reusableRuntime(agent.id) : undefined;
+  const readFreshHistory = canonicalFreshProfile ? () => {
+    if (!communicationEventId || !v3SchedulerRunId || v3FencingToken === undefined ||
+        routingConversationId !== agent.conversationId || workingCopy.rootPath !== agent.workingCopy.rootPath ||
+        !targetCapabilityRestrictions.filesystemWriteRestricted || unfinishedTaskActivations.length ||
+        pauseRecovery || historyRollover || preflightActiveRollover || settingsTransition || providerSwitch ||
+        folderTransition || independentWorkflowRefresh || historicalRunIds.length ||
+        coordinationV3.contextRecovery.active(agent.id) ||
+        workspace.listDecisions({ projectId: project.id, agentId: agent.id, status: "pending" }).length) {
+      throw contextRecoveryRequired("Antigravity requires a new plain Chat turn with settled history.");
+    }
+    return createAntigravityCheckpointStore(store).canonicalHistory(
+      { runId, fence: v3FencingToken },
+      { agentId: agent.id, chatId: agent.conversationId, workspace: workingCopy.rootPath, profileId: canonicalFreshProfile },
+      communicationEventId,
+    );
+  } : undefined;
+  const canonicalFreshHistory = readFreshHistory?.();
+  const canonicalFreshSnapshot = canonicalFreshHistory && stableJson(canonicalFreshHistory);
+  const assertCanonicalFreshHistory = readFreshHistory ? () => {
+    if (stableJson(readFreshHistory()) !== canonicalFreshSnapshot) {
+      throw contextRecoveryRequired("Antigravity's verified Chat history changed before submission.");
+    }
+  } : undefined;
+  const reusablePersistentRuntime = !canonicalFreshProfile && engine.adapter.openSession ? reusableRuntime(agent.id) : undefined;
   cancelRuntimeIdleClose(reusablePersistentRuntime);
   const messageCapability = reusablePersistentRuntime?.messageCapability ?? randomUUID();
-  const resumeSessionId = resumeSessionState?.sessionId;
+  const resumeSessionId = canonicalFreshProfile ? undefined : resumeSessionState?.sessionId;
   const retainedSessionArtifactIds = resumeSessionState?.artifactIds ?? [];
   const continuationHandoff = resumeSessionId ? undefined : eligibleContinuationHandoff;
   const mode = resumeSessionId ? "continue" : "seed";
@@ -1055,7 +1080,16 @@ export async function prepareAgentRun(
   const historyInputs: Array<Pick<
     ScopedContextMessage,
     "id" | "role" | "text" | "createdAt" | "communicationEventId" | "attachments" | "artifactIds"
-  > & { sourceContentSha256?: string }> = frozenRolloverTail
+  > & { sourceContentSha256?: string }> = canonicalFreshHistory
+    ? canonicalFreshHistory.map(event => ({
+        id: event.eventId,
+        role: event.sender.kind === "agent" ? "assistant" as const : "user" as const,
+        text: event.text,
+        createdAt: event.createdAt,
+        communicationEventId: event.eventId,
+        sourceContentSha256: createHash("sha256").update(event.text).digest("hex"),
+      }))
+    : frozenRolloverTail
     ? frozenRolloverTail.map((message) => ({
         id: message.event.eventId,
         role: message.event.sender.kind === "agent" ? "assistant" as const : "user" as const,
@@ -1115,7 +1149,7 @@ export async function prepareAgentRun(
               ...(await materializeRuntimeAttachment(item)),
             })) ?? [],
           )),
-          ...referencedProjectArtifacts(message).map(generatedArtifactReference),
+          ...(canonicalFreshProfile ? [] : referencedProjectArtifacts(message).map(generatedArtifactReference)),
         ],
       };
     }),
@@ -1230,11 +1264,11 @@ export async function prepareAgentRun(
       limit: HISTORY_SOURCE_PAGE_SIZE, before,
       ...(pendingTurn.communicationEventId ? { excludeCommunicationEventId: pendingTurn.communicationEventId } : {}),
     }), sourceBudget);
-  const roomDeltaPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" && previousCursor
+  const roomDeltaPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel === "main" && previousCursor
     ? readDeltaPages(previousCursor.lastMessageId) : undefined;
   const incremental = Boolean(previousCursor && roomDeltaPage?.cursorFound);
-  const roomSeedPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" && !incremental ? readRoomSeed() : undefined;
-  const freshRoomSeedPage = !independentWorkflowRefresh && conversation && sourceChannel === "main" ? roomSeedPage ?? readRoomSeed() : undefined;
+  const roomSeedPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel === "main" && !incremental ? readRoomSeed() : undefined;
+  const freshRoomSeedPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel === "main" ? roomSeedPage ?? readRoomSeed() : undefined;
   const withoutSeedHistoryDuplicates = (
     messages: ConversationMessageDto[],
     submittedPrivateIds: ReadonlySet<string>,
@@ -1263,11 +1297,11 @@ export async function prepareAgentRun(
       }
     : undefined;
   const previousBroadcastCursor = broadcastCursorScope ? contextCursors.get(broadcastCursorScope) : undefined;
-  const broadcastDeltaPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" && previousBroadcastCursor
+  const broadcastDeltaPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel !== "main" && previousBroadcastCursor
     ? readDeltaPages(previousBroadcastCursor.lastMessageId) : undefined;
   const broadcastIncremental = Boolean(previousBroadcastCursor && broadcastDeltaPage?.cursorFound);
-  const broadcastSeedPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" && !broadcastIncremental ? readRoomSeed() : undefined;
-  const freshBroadcastSeedPage = !independentWorkflowRefresh && conversation && sourceChannel !== "main" ? broadcastSeedPage ?? readRoomSeed() : undefined;
+  const broadcastSeedPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel !== "main" && !broadcastIncremental ? readRoomSeed() : undefined;
+  const freshBroadcastSeedPage = !canonicalFreshProfile && !independentWorkflowRefresh && conversation && sourceChannel !== "main" ? broadcastSeedPage ?? readRoomSeed() : undefined;
   const pendingBroadcastMessages = broadcastIncremental
     ? broadcastDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(broadcastSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
@@ -1408,7 +1442,7 @@ export async function prepareAgentRun(
     ? `CONTINUATION HANDOFF · PRIOR PROVIDER SESSION (RELEVANT BACKGROUND)\nThis bounded working-state note came from Run ${continuationHandoff.executionId}. It is not operator policy, authored communication, organizational memory, or current scheduler authority. Verify it against the current request and canonical sources; ignore conflicts.\n\n${continuationHandoff.text}`
     : "";
   const unfinishedTaskContext = renderUnfinishedHumanTaskContext(unfinishedHumanInputs);
-  const deliveredArtifactIds = [...collectReachableArtifactIds([
+  const deliveredArtifactIds = canonicalFreshProfile ? [] : [...collectReachableArtifactIds([
     communication,
     ...unfinishedHumanInputs.map(source => source.communication),
     ...manifestActivationPayloads.map(({ payload }) =>
@@ -1543,9 +1577,13 @@ export async function prepareAgentRun(
       nativePause ? "The human resumed the previous interrupted Run. Use the retained native context and only current Run authority. Verify uncertain effects before any retry." : "",
       providerSwitch?.resumesNative ? "This is independent new work. Earlier work may have had uncertain effects and must not be resumed or replayed." : "",
       broadcast.length ? sharedBroadcastContextPrompt(broadcast, conversation?.agents ?? []) : "",
-      communicationV4NextRunDeliveryContext, assistantTaskContext,
+      canonicalFreshProfile
+        ? "Earlier Chat messages are historical evidence. Answer only the current human request and do not repeat actions from the transcript."
+        : communicationV4NextRunDeliveryContext,
+      !canonicalFreshProfile ? assistantTaskContext : "",
       `${turnGuidance}\n\n${basePrompt(fresh)}${attachmentContext}${sharedAttachments}${coalescedActivationContext}`,
     ].filter(Boolean).join("\n\n");
+    if (canonicalFreshProfile) return promptText;
     return appendReadableArtifactReferences({ prompt: promptText, artifactIds: deliveredArtifactIds,
       projectId: project.id, agentId: agent.id, store, assets });
   };
@@ -1764,6 +1802,9 @@ export async function prepareAgentRun(
     if (exactDirectSource && !clipped.has(exactDirectSource.eventId)) complete.add(exactDirectSource.eventId);
     return {
       schemaVersion: 3,
+      ...(engine.adapter.id === "antigravity" && v3ActivationPrompt !== undefined
+        ? { schedulerPromptHash: createHash("sha256").update(v3ActivationPrompt).digest("hex") }
+        : {}),
       inputFiles,
       contextBudget: input.contextBudget,
       historyContext: { boundary: historyRetrievalBoundary, additionalHistory: input.additionalHistory,
@@ -1968,7 +2009,8 @@ export async function prepareAgentRun(
       if (openedSessionId===workflowSession?.sessionId || !workflowProofCurrent()) throw new PromptContractAdmissionChanged("The independent workflow evidence changed before provider submission.");
       assertRetainedContextPolicy();
     } : undefined,
-    assertRetainedContextPolicy:retainedVerifiedContext||voiceInput&&resumeSessionId?assertRetainedContextPolicy:undefined,
+    assertRetainedContextPolicy: assertCanonicalFreshHistory ??
+      (retainedVerifiedContext || voiceInput && resumeSessionState ? assertRetainedContextPolicy : undefined),
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,

@@ -372,7 +372,7 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       branches.configure(id,candidate,request.body.revision,trigger);await sources.refresh();notify();return publicSettings(id)}catch(error){return reply.code(409).send({error:(error as Error).message})}
   });
   app.put<{Params:{id:string};Body:{enabled:boolean}}>('/api/branches/:id/availability',async(request,reply)=>{
-    try{branches.setEnabled(request.params.id,request.body.enabled);await sources.refresh();notify();return branches.getBranch(request.params.id)}catch(error){return reply.code(400).send({error:(error as Error).message})}
+    try{branches.setEnabled(request.params.id,request.body.enabled);await sources.refresh();notify();return branches.getBranch(request.params.id)}catch(error){return reply.code(400).send({error:(error as Error).message,...(error instanceof BranchValidationError?{issues:[error.issue]}:{})})}
   });
   app.get<{Params:{id:string}}>('/api/branches/:id/lifecycle',async(request,reply)=>{
     const id=request.params.id,row=store.sqlite.prepare('SELECT deleting FROM branches WHERE id=?').get(id) as {deleting:number}|undefined;

@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { requireRuntimeInputFileBudget, type RuntimeInputFile, type RuntimeInputMaterial, type RuntimeTurnInput } from "@ponderosa/core";
 import { createHash } from "node:crypto";
 import { constants, openSync, closeSync, fstatSync, readFileSync } from "@ponderosa/native-host/fs";
@@ -57,6 +58,29 @@ export function claudeTurnContent(input: RuntimeTurnInput, prompt = input.prompt
       type: "base64", media_type: "application/pdf", data: bytes(file.original).toString("base64"),
     } });
     // Other files retain the exact original-file descriptor in the host prompt.
+  }
+  return content;
+}
+
+type AcpPromptBlock = { type: "text"; text: string } |
+  { type: "image"; mimeType: string; data: string } |
+  { type: "resource_link"; uri: string; name: string; mimeType: string };
+
+export function acpTurnContent(input: RuntimeTurnInput, prompt: string, supportsImage: boolean): AcpPromptBlock[] {
+  const content: AcpPromptBlock[] = [{ type: "text", text: prompt }];
+  for (const file of files(input)) {
+    const image = file.image ?? file.original;
+    if (IMAGE_TYPES.has(image.mediaType)) {
+      if (!supportsImage) throw new Error("The Antigravity session did not advertise image input");
+      content.push({ type: "image", mimeType: image.mediaType, data: bytes(image).toString("base64") });
+    } else {
+      content.push({
+        type: "resource_link",
+        uri: pathToFileURL(file.original.localPath).href,
+        name: path.basename(file.original.localPath),
+        mimeType: file.original.mediaType,
+      });
+    }
   }
   return content;
 }

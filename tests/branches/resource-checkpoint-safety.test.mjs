@@ -12,14 +12,14 @@ import {ChatCreationModelUnavailableError} from '../../apps/server/dist/runtime-
 import {BranchScriptService} from '../../apps/server/dist/branch-script-service.js';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
 const edge=(id,from,to,on='success')=>({id,from,to,on});
-async function fixture(t,mode='async'){
- const dir=mkdtempSync(join(tmpdir(),'resource-checkpoint-')),store=new AgentStore(dir),coordination=new CoordinationV3Store(store.sqlite),branches=new BranchStore(store.sqlite,coordination),services=[];
+async function fixture(t,mode='async',{childFailure,workflowDispatchBlocked}={}){
+ const dir=mkdtempSync(join(tmpdir(),'resource-checkpoint-')),store=new AgentStore(dir),coordination=new CoordinationV3Store(store.sqlite),branches=new BranchStore(store.sqlite,coordination,undefined,workflowDispatchBlocked),services=[];
  t.after(async()=>{for(const s of services)await s.stop();await branches.unitSaver.drain().catch(()=>{});store.close();rmSync(dir,{recursive:true,force:true});});
  const project=store.createProject({label:'Resource safety',hostPath:dir,defaultEngine:'codex'}),chat=store.createConversation(project.id,{title:'Owner'});
  const base={schema:'ponderosa.branch.v1',trigger:{kind:'manual'},controls:[],edges:[],policy:{maxConcurrentExecutions:8,maxEphemeralAgents:4,failure:{action:'stop'}}};
  const permissions={allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false};
  const template={schema:'ponderosa.agent-package.v1',mode:'template',kind:'organization',exportedAt:new Date().toISOString(),sourceLabel:'Worker',rootRef:'worker',agents:[{ref:'worker',title:'Worker',engine:'codex',managementPermissions:permissions}]};
- const child=branches.deploy({chatId:chat.id,idempotencyKey:'child',definition:{...base,name:'Child',entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_organization',templateRef:'team'},instructions:'Inert opening'}]},bindings:{agents:{},directories:{workspace:dir},engines:{codex:'codex'}}});
+ const child=branches.deploy({chatId:chat.id,idempotencyKey:'child',definition:{...base,policy:{...base.policy,failure:childFailure??base.policy.failure},name:'Child',entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_organization',templateRef:'team'},instructions:'Inert opening'}]},bindings:{agents:{},directories:{workspace:dir},engines:{codex:'codex'}}});
  const delays=Array.from({length:8},(_,i)=>`delay${i}`);
  const parent=branches.deploy({chatId:chat.id,idempotencyKey:'parent',definition:{...base,name:'Parent',entry:'fork',steps:[{id:'call',kind:'branch_call',branchRef:'child'},{id:'gate',kind:'human_gate',prompt:'Approve?',editable:false}],controls:[{id:'fork',kind:'fork',joinId:'join'},...delays.map(id=>({id,kind:'condition',predicate:{source:'input',equals:'input'},otherwise:'gate'})),{id:'join',kind:'join',forkId:'fork',mode:'all',remainder:'finish',inputOrder:['call-arm','gate-arm']}],edges:[edge('call-arm','fork','call','selected'),edge('gate-arm','fork',delays[0],'selected'),...delays.flatMap((id,i)=>[edge(`${id}-yes`,id,delays[i+1]??'gate','selected'),edge(`${id}-no`,id,'gate','failure')]),edge('call-end','call','join'),edge('gate-end','gate','join','approved')]},bindings:{agents:{},directories:{},branches:{child:child.id}}});
  for(const branch of [child,parent])branches.configure(branch.id,{...branches.configuration(branch.id),checkpointMode:mode},0);
@@ -95,6 +95,61 @@ async function attachChat(f){
  const chat=await f.create({label:'Known setup Chat',defaultEngine:'codex'},'known-setup',{branchId:f.child.id,executionId:f.resource.execution_id});
  f.branches.completeResourceOperation(stepId,'chat',token,{chatId:chat.id});await f.branches.unitSaver.drain();return chat;
 }
+test('a Chat-only provider refuses a prepared retry and retires the active imported resource', {timeout:15000}, async t => {
+  let blocked = false;
+  const f = await fixture(t, 'async', {
+    childFailure: {action:'retry',maxAttempts:2,delayMs:0},
+    workflowDispatchBlocked: engine => engine === 'codex' && blocked,
+  });
+  const {step_execution_id:stepId, execution_id:executionId} = f.resource;
+  const chat = await attachChat(f);
+  const createChat = t.mock.fn(f.create);
+  const importAgent = t.mock.fn(async (provision, hooks) => {
+    const plan = await f.importPlan(provision, hooks);
+    f.importCommit(provision, hooks, plan);
+  });
+  const resources = f.service(createChat);
+  resources.setImporter(importAgent);
+
+  const detail = () => f.branches.detail(executionId);
+  for (let poll=0; poll<15 && !detail().attempts[0].requestId; poll++) {
+    await f.step();
+    await resources.tick(true);
+  }
+  const first = detail().attempts[0];
+  assert.ok(first.requestId);
+  assert.equal(detail().resources[0].state, 'active');
+  const imported = f.branches.resourceOperation(stepId, 'import');
+  assert.equal(imported.state, 'completed');
+
+  blocked = true;
+  f.coordination.updateRequest({
+    requestId:first.requestId,updateId:'initial-failure',kind:'failed',
+    actor:{kind:'agent',id:imported.result.rootAgentId},payload:{text:'Controlled first failure'},
+  });
+  for (let poll=0; poll<15 && detail().attempts[1]?.state!=='failed'; poll++) await f.step();
+
+  const refused = detail();
+  assert.equal(refused.attempts.length, 2);
+  assert.equal(refused.attempts[1].state, 'failed');
+  assert.equal(refused.attempts[1].requestId, undefined);
+  assert.match(refused.steps[0].result.output, /Chat only/);
+  assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM coordination_requests').get().n, 1);
+
+  // The fixture settled the first Request without running a provider.
+  const opening = f.store.sqlite.prepare(`SELECT a.id, a.project_id FROM agent_activations a
+    JOIN activation_sources s ON s.activation_id=a.id WHERE s.source_kind='request' AND s.source_id=?`).get(first.requestId);
+  f.coordination.cancelPendingActivation({activationId:opening.id,projectId:opening.project_id,idempotencyKey:'drain-first-opening'});
+
+  await resources.tick(true);
+  assert.equal(detail().resources[0].state, 'retired');
+  assert.equal(detail().execution.state, 'failed');
+  assert.equal(f.store.getConversation(chat.id), undefined);
+  assert.deepEqual(f.branches.resourceOperation(stepId, 'import'), imported);
+  assert.equal(createChat.mock.callCount(), 0);
+  assert.equal(importAgent.mock.callCount(), 1);
+});
+
 for(const mode of ['async','sync','exit'])test(`in-flight import records known result but holds opening Request until fresh ancestor release (${mode})`,{timeout:15000},async t=>{
  const f=await fixture(t,mode);await attachChat(f);const entered=deferred(),release=deferred(),r=f.service();let calls=0;
  r.setImporter(async(p,h)=>{calls++;const plan=await f.importPlan(p,h);entered.resolve();await release.promise;f.importCommit(p,h,plan);});

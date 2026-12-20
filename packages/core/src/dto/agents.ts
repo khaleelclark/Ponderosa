@@ -682,6 +682,8 @@ export interface AgentHealthDto {
   };
   /** Most recent execution, regardless of whether it represented assigned work or incidental coordination. */
   latestRun?: AgentHealthRunSummaryDto;
+  /** Provider pinned by the running Run selected for direct message intake. */
+  intakePinnedEngine?: EngineId;
   /** Most recent non-incidental assignment outcome. Coordination and collaboration wake-ups never overwrite it. */
   assignedWorkOutcome?: AgentHealthRunSummaryDto;
   /** Current actionable issue, separate from current availability and historical Run outcomes. */

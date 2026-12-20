@@ -481,7 +481,7 @@ function inspectProviderSupportOriginal(data:Buffer):void {
   safeText(decoded,'Provider support original');
 }
 function credentialPath(value:string):boolean {
-  return value.split('/').some(part=>['.ssh','.aws','.gnupg','browser-profiles'].includes(part.toLowerCase())||/^\.env(?:\.|$)/i.test(part)||/^(?:credentials(?:\.json)?|auth\.json|.*\.(?:pem|key|p12))$/i.test(part));
+  return value.split('/').some(part=>['.ssh','.aws','.gnupg','.gemini','browser-profiles'].includes(part.toLowerCase())||/^\.env(?:\.|$)/i.test(part)||/^(?:credentials(?:\.json)?|auth\.json|.*\.(?:pem|key|p12))$/i.test(part));
 }
 
 type GitObject=ReviewedGitUserData['objects'][number];

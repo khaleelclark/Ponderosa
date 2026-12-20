@@ -5,6 +5,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {mkdir, readFile, symlink, writeFile} from 'node:fs/promises';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
+import {INLINE_TEXT_MAX_CODE_POINTS} from '@ponderosa/core';
 import {until, withFixture} from '../shared/fixture.mjs';
 import {normalizeExternalCitations} from '../../apps/server/dist/external-content.js';
 
@@ -379,6 +380,78 @@ test('New Chat replays exact create, attachment and canonical opening after lost
   })),
   cliVersion:'controlled', configurationKey:'controlled',
 }) }));
+
+test('New Chat checks the effective provider before committing rich Antigravity openings', async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = f.ok(await f.api('POST', '/api/chats', {
+      label: 'Plain opening intake', defaultEngine: 'antigravity',
+    }, {'idempotency-key': randomUUID()}));
+    const openingPath = `/api/projects/${chat.projectId}/agents`;
+    const preset = f.ok(await f.api('POST', `/api/projects/${chat.projectId}/agent-presets`, {
+      name: 'Opening fixture', description: 'Controlled provider selection',
+      guidance: 'Keep the opening fixture isolated.', engine: 'claude', enabled: true,
+    }, {'idempotency-key': randomUUID()}));
+    const open = extra => f.api('POST', openingPath, {
+      title: 'Opening Agent', engine: 'antigravity', conversationId: chat.id,
+      idempotencyKey: randomUUID(), ...extra,
+    });
+    const count = table => store.sqlite.prepare(`SELECT count(*) AS count FROM ${table}`).get().count;
+    const effects = () => ({
+      creationMembers: count('agent_creation_operation_members'),
+      communications: count('runtime_communications'),
+      activations: count('agent_activations'),
+      assets: count('asset_committed'),
+      attachments: count('runtime_attachment_associations'),
+      artifacts: count('runtime_artifact_authority'),
+    });
+    const inline = '🦊'.repeat(INLINE_TEXT_MAX_CODE_POINTS);
+    const richOpening = {presetId: preset.id, initialMessage: inline + '🦊', idempotencyKey: randomUUID()};
+    const claude = f.ok(await open(richOpening));
+    assert.equal(claude.activeEngine, 'claude');
+    assert.ok(store.getCommunicationEvent(chat.projectId, `agent-opening:${claude.id}`).document);
+
+    f.ok(await f.api('PATCH', `/api/agent-presets/${preset.id}`, {engine: 'antigravity'}));
+    const ownerId = randomUUID();
+    const staged = f.ok(await f.api('POST', `/api/conversations/${chat.id}/draft-attachments`, Buffer.from('Draft file'), {
+      'content-type': 'application/octet-stream', 'x-ponderosa-filename': 'draft.txt',
+      'x-ponderosa-media-type': 'text/plain', 'x-ponderosa-draft-owner': ownerId,
+    }));
+    const before = effects();
+    const replay = f.ok(await open(richOpening));
+    assert.equal(replay.id, claude.id);
+    assert.equal(replay.replayed, true);
+    for (const unsupported of [
+      {engine: 'claude', presetId: preset.id, draftAttachmentIds: [staged.id], draftOwnerId: ownerId},
+      {initialMessage: richOpening.initialMessage},
+    ]) {
+      const refused = await open(unsupported);
+      assert.equal(refused.status, 409);
+      assert.equal(refused.body.code, 'antigravity_plain_text_required');
+      assert.deepEqual(effects(), before);
+    }
+    const members = () => f.api('GET', `/api/conversations/${chat.id}/members`);
+    assert.deepEqual(f.ok(await members()).map(agent => agent.id), [claude.id]);
+    assert.equal((await f.api('GET', staged.downloadUrl)).rawBody.toString(), 'Draft file');
+
+    const plain = f.ok(await open({initialMessage: inline}));
+    assert.equal(plain.activeEngine, 'antigravity');
+    const plainEvent = store.getCommunicationEvent(chat.projectId, `agent-opening:${plain.id}`);
+    assert.equal(plainEvent.text, inline);
+    assert.equal(plainEvent.intent, 'broadcast');
+    assert.equal(plainEvent.document, undefined);
+    assert.equal(count('agent_activations'), before.activations + 1);
+  }, {
+    startDrained: true,
+    diagnosticProvider: true,
+    storeFactory: root => store = new AgentStore(root),
+    nativeAdapterForEngine: () => ({
+      id: 'antigravity', displayName: 'Controlled Antigravity', canonicalFreshChatProfile: 'opening-fixture',
+      listModels: () => [{id: 'fixture', label: 'Fixture'}], defaultModel: () => 'fixture',
+      listEfforts: () => [],
+    }),
+  });
+});
 
 test('New Chat opens an expired mixed opening as a split draft and replays draft-save acknowledgement', t => withFixture(t, async f => {
   const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');

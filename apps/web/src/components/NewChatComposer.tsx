@@ -145,6 +145,10 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     try { journal = readDurableChatAttempts(); }
     catch { setError("Chat creation storage is unavailable or unreadable. Preserve browser data and recover the earlier request."); return; }
     const saved = retry ?? journal.find(item => item.key === creationKey && sameCreationOwner(item.owner, owner));
+    if (!saved && !owner && runtime.modelUnavailableReason) {
+      setError(runtime.modelUnavailableReason);
+      return;
+    }
     const engineId = owner ? resolveConversationEngine(undefined, engines) : selectedEngineId;
     if (!saved && !engineId) {
       setError("No provider is configured. Configure a provider, then open a new Chat.");
@@ -299,7 +303,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     {onCancel && <Button color="inherit" variant="text" disabled={busy} onClick={onCancel}>Back</Button>}
   </Stack>;
 
-  const canCreate = Boolean(creationKey && enginesLoaded && engineIsAvailable(selectedEngine));
+  const canCreate = Boolean(creationKey && enginesLoaded && engineIsAvailable(selectedEngine) && !runtime.modelUnavailableReason);
   const actionsDisabled = busy || retryNeeded || !canCreate || !localDraft.initial || localDraft.saving || Boolean(localDraft.error || localDraft.conflict || settingsError) || discarding;
   const closeFolder = () => setFolderAnchor(null);
   const recoverDraft = async (attempt: ChatCreationAttempt) => {
@@ -408,6 +412,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
         }}
         running={busy || retryNeeded}
         submissionDisabled={actionsDisabled}
+        sendUnavailableReason={runtime.modelUnavailableReason}
         destinationMode="project-chat"
         enableVoiceDictation
         placeholder="Write a message…"

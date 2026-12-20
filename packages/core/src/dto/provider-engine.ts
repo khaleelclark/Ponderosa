@@ -65,6 +65,8 @@ export interface RetainedNormalRuntimeContract {
 }
 
 export interface ProviderInputSourceManifestV3 {
+  /** Scheduler prompt used to prepare the exact provider frame, before context rendering. */
+  schedulerPromptHash?: string;
   /** Exact additional structured input submitted alongside this accepted packet. */
   nativeAction?: import("../native-turn.js").NativeTurnAction;
   /** Exact original/representation digests; bytes stay in managed storage, not logs. */
@@ -292,6 +294,15 @@ export interface ResourceAdmissionDto {
   ioFullPercent?: number;
 }
 export interface EngineDto {
+  /** The current adapter admits Chat turns only and cannot dispatch workflow steps. */
+  workflowDispatchBlocked?: boolean;
+  /** The current host integration cannot admit managed work for this provider. */
+  managedRuntimeBlocked?: boolean;
+  /** Operator and diagnostic settings while the host blocks managed work. */
+  managedRuntimeSettings?: {
+    operatorEnabled?: boolean;
+    canRecheckSignIn: boolean;
+  };
   id: EngineId;
   displayName: string;
   /** Ponderosa-dispatched command that opens this provider's quota card. */
@@ -325,6 +336,7 @@ export interface EngineDto {
   authReason?: import("../adapter.js").EngineAuthStatus["reason"];
   authDiagnosticFailure?: import("../adapter.js").EngineAuthStatus["diagnosticFailure"];
   authSource?: import("../adapter.js").EngineAuthStatus["source"];
+  acp?: import("../adapter.js").EngineAcpStatus;
   resourceAdmission?: ResourceAdmissionDto;
   /** Bounded stale information, never intake authority when authentication is error. */
   authLastKnown?: { authenticated: boolean; observedAt: string };

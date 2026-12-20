@@ -1,4 +1,4 @@
-import type { AgentDto, ConversationMessageDto, MessageDeliveryReceiptDto } from "@ponderosa/core";
+import type { AgentDto, ConversationMessageDto, EngineDto, MessageDeliveryReceiptDto } from "@ponderosa/core";
 import { Alert, Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from "@mui/material";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -9,16 +9,18 @@ import { MessageDeliveryStatus } from "./MessageDeliveryStatus";
 import { ProviderQuotaIndicator } from "./ProviderUsageCenter";
 import { useWorkspaceReadOnly } from "./WorkspaceReadOnlyContext";
 
-export function providerFailureHeadline(failure: NonNullable<MessageDeliveryReceiptDto["providerFailure"]>): string {
-  const provider = failure.providerId === "codex" ? "Codex" : failure.providerId === "claude" ? "Claude" : "Provider";
+function providerFailureHeadline(
+  failure: NonNullable<MessageDeliveryReceiptDto["providerFailure"]>,
+  provider: string,
+): string {
   return failure.category === "quota_exhausted" ? `${provider} usage limit reached`
     : failure.category === "throttled" ? `${provider} is temporarily limiting requests`
     : failure.category === "unavailable" ? `${provider} is temporarily unavailable`
     : failure.category === "capacity" ? `${provider} is temporarily at capacity` : `${provider} limited this request`;
 }
 
-export function ProviderFailureBanner({ messages, agents, projectId, hasMore, onOpenAgent, onOpenError }: {
-  messages: ConversationMessageDto[]; agents: AgentDto[]; projectId: string; hasMore?: boolean; onOpenAgent?(agentId: string): void; onOpenError?(agentId: string, runId: string, activityId?: string): void;
+export function ProviderFailureBanner({ messages, agents, engines, projectId, hasMore, onOpenAgent, onOpenError }: {
+  messages: ConversationMessageDto[]; agents: AgentDto[]; engines: EngineDto[]; projectId: string; hasMore?: boolean; onOpenAgent?(agentId: string): void; onOpenError?(agentId: string, runId: string, activityId?: string): void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState<string>();
@@ -35,8 +37,9 @@ export function ProviderFailureBanner({ messages, agents, projectId, hasMore, on
   const first = rows[0]?.receipt.providerFailure;
   const sameFailure = first && rows.every(({ receipt }) => receipt.providerFailure!.providerId === first.providerId && receipt.providerFailure!.category === first.category);
   const count = hasMore ? "100+" : rows.length;
-  const providerNames = providers.map(provider => provider === "codex" ? "Codex" : provider === "claude" ? "Claude" : "Provider");
-  const summary = sameFailure ? providerFailureHeadline(first) + (rows.length > 1 ? ` · ${count} deliveries` : "")
+  const providerName = (id: string | undefined) => engines.find(engine => engine.id === id)?.displayName ?? "Provider";
+  const providerNames = providers.map(providerName);
+  const summary = sameFailure ? providerFailureHeadline(first, providerName(first.providerId)) + (rows.length > 1 ? ` · ${count} deliveries` : "")
     : `${providerNames.join(" + ") || "Provider"} interruptions · ${count} deliveries`;
   const states = [...new Set(rows.map(({ receipt }) => receipt.providerFailure!.recovery))].map(state => ({
     scheduled: "Waiting for a scheduled retry", retrying: "Recovery running", action_required: "User action required", stopped: "Automatic retries stopped",
@@ -72,7 +75,7 @@ export function ProviderFailureBanner({ messages, agents, projectId, hasMore, on
           {rows.map(({ receipt, text }) => {
             const failure = receipt.providerFailure!;
             return <Box key={receipt.activationId}>
-              <Typography fontWeight={700}>{name(receipt.targetAgentId)} — {providerFailureHeadline(failure)}</Typography>
+              <Typography fontWeight={700}>{name(receipt.targetAgentId)} — {providerFailureHeadline(failure, providerName(failure.providerId))}</Typography>
               <Typography variant="body2">{failure.category === "quota_exhausted" ? "The provider reported that the allowance for this work is exhausted."
                 : failure.category === "unavailable" ? "Earlier changes may remain."
                 : failure.category === "capacity" ? "Provider capacity is unavailable; this does not establish that your subscription allowance is exhausted."
@@ -95,8 +98,9 @@ export function ProviderFailureBanner({ messages, agents, projectId, hasMore, on
             </Box>;
           })}
           {open ? providers.map(provider => <Stack key={provider} direction="row" useFlexGap flexWrap="wrap" spacing={1}>
-            <ProviderQuotaIndicator preferredProvider={provider} renderTrigger={show => <Button onClick={event => show(event.currentTarget)}>View {provider} Usage</Button>} />
-            {!readOnly ? <Button disabled={Boolean(checking)} onClick={() => void recheck(provider)}>{checking === provider ? "Checking Provider…" : `Recheck ${provider}`}</Button> : null}
+            {engines.some(engine => engine.id === provider && engine.providerUsageCommand) ?
+              <ProviderQuotaIndicator preferredProvider={provider} renderTrigger={show => <Button onClick={event => show(event.currentTarget)}>View {providerName(provider)} Usage</Button>} /> : null}
+            {!readOnly ? <Button disabled={Boolean(checking)} onClick={() => void recheck(provider)}>{checking === provider ? "Checking Provider…" : `Recheck ${providerName(provider)}`}</Button> : null}
           </Stack>) : null}
           {notice ? <Alert severity="info">{notice}</Alert> : null}
         </Stack>

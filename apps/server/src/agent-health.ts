@@ -38,10 +38,13 @@ export interface AgentHealthProjectionInput {
     agentId: string,
   ) => Extract<AgentPhaseDto, { kind: "waiting_on_request" | "waiting_on_join" }> | undefined;
   latestEvent: (agentId: string) => StatusObservation | undefined;
-  runs?: (agentId: string) => readonly Pick<AgentRunDto, "id" | "status" | "reason" | "wakeCause" | "updatedAt">[];
+  runs?: (agentId: string) => readonly RunHealthSource[];
   now?: string;
 }
 export interface StatusObservation { status: AgentLifecycleStatus; statusTimestamp: string; reason: AgentLifecycleReason; executionId?: string }
+
+type RunHealthSource = Pick<AgentRunDto, "id" | "status" | "reason" | "wakeCause" | "updatedAt"> &
+  Pick<AgentHealthDto, "intakePinnedEngine">;
 
 type OperationalObservation = {
   status: AgentOperationalStatus;
@@ -73,12 +76,13 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
       ? input.admissionBlocker?.(agent.id) : undefined;
     const latestEvent = input.latestEvent(agent.id);
     const runs = [...(input.runs?.(agent.id) ?? [])].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
-    const summarizeRun = (run: Pick<AgentRunDto, "id" | "status" | "reason" | "wakeCause" | "updatedAt"> | undefined) => run ? ({
+    const summarizeRun = (run: RunHealthSource | undefined) => run ? ({
       runId: run.id, status: run.status, reason: run.reason,
       ...(run.wakeCause ? { wakeCause: run.wakeCause } : {}),
       updatedAt: run.updatedAt,
     }) : undefined;
     const latestRun = summarizeRun(runs.at(-1));
+    const intakePinnedEngine = runs[0]?.intakePinnedEngine;
     const assignedWorkOutcome = summarizeRun([...runs].reverse().find((run) =>
       run.wakeCause !== "coordination" && run.wakeCause !== "collaboration"
     ));
@@ -158,6 +162,7 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
         : {}),
       ...(providerBlocked ? { providerBlocked } : {}),
       ...(latestRun ? { latestRun } : {}),
+      ...(intakePinnedEngine ? { intakePinnedEngine } : {}),
       ...(assignedWorkOutcome ? { assignedWorkOutcome } : {}),
       ...(["needs_decision", "blocked", "stalled", "interrupted"].includes(observation.status)
         ? { attention: {

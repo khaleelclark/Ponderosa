@@ -1,3 +1,6 @@
+export { AntigravityHeadlessSession, type AntigravityHeadlessCheckpoint } from "./antigravity-headless.js";
+export { AntigravityAdapter, AntigravitySession, probeAntigravityAvailability, probeAntigravityAuthentication, resolveAntigravityBinary,
+  type AntigravityAdapterOptions, type AntigravityProbeOptions, type AntigravityAuthenticationProbeResult } from "./antigravity.js";
 // @ponderosa/engines — Adapter interface (re-exported from core) + engine adapters
 // + event mappers. The ONLY package that knows engine-specific event shapes
 // (AGENTS.md invariant 2). apps/server depends on this; nothing here calls a
@@ -35,16 +38,17 @@ export { composerCapabilities, parseClaudeMcpList, parseCodexMcpList } from "./c
 export type { Adapter, AgentEvent, EngineAuthStatus, EngineAvailabilityStatus, EngineRegistration } from "@ponderosa/core";
 
 import { executableAvailable } from "./contained-spawn.js";
-import { runtimeEnvironment } from "./runtime-environment.js";
+import { antigravityRuntimeEnvironment, runtimeEnvironment } from "./runtime-environment.js";
 import type { EngineRegistration } from "@ponderosa/core";
-import { claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
+import { antigravityNativeSignInStatus, claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
 import { CodexAdapter } from "./codex.js";
 import { ClaudeAdapter } from "./claude.js";
+import { AntigravityAdapter, probeAntigravityAuthentication, resolveAntigravityBinary } from "./antigravity.js";
 
 function configuredProviderBinary(
   env: NodeJS.ProcessEnv,
-  key: "PONDEROSA_CODEX_BIN" | "PONDEROSA_CLAUDE_BIN",
-  fallback: "codex" | "claude",
+  key: "PONDEROSA_CODEX_BIN" | "PONDEROSA_CLAUDE_BIN" | "PONDEROSA_ANTIGRAVITY_BIN",
+  fallback: "codex" | "claude" | "agy",
 ): string {
   return env[key]?.trim() || fallback;
 }
@@ -55,6 +59,7 @@ export function defaultEngineRegistrations(
   env = runtimeEnvironment(env);
   const codexBin = configuredProviderBinary(env, "PONDEROSA_CODEX_BIN", "codex");
   const claudeBin = configuredProviderBinary(env, "PONDEROSA_CLAUDE_BIN", "claude");
+  const antigravity = { environment: env };
   const installed = (bin: string): boolean => executableAvailable({ bin, cwd: process.cwd(), env });
   return [
     {
@@ -73,6 +78,33 @@ export function defaultEngineRegistrations(
       authStatus: options => installed(claudeBin)
         ? claudeAuthStatus(env, options) : Promise.resolve({ authenticated: false }),
       availabilityProbe: options => claudeAvailabilityStatus(env, undefined, () => options?.authObservation ? Promise.resolve(options.authObservation) : claudeAuthStatus(env, options), options),
+    },
+    {
+      adapter: new AntigravityAdapter(antigravity),
+      isInstalled: () => Boolean(resolveAntigravityBinary(antigravity)),
+      authStatus: async options => {
+        const bin = resolveAntigravityBinary(antigravity);
+        if (!bin) return { authenticated: false };
+        if (!options?.onRuntimeSpawned) return { authenticated: false, status: "unknown", reason: "probe_failed" };
+        const signal = options.signal ?? AbortSignal.timeout(24_000);
+        const native = await antigravityNativeSignInStatus(bin, antigravityRuntimeEnvironment(antigravity.environment), { ...options, signal });
+        if (!native.authenticated || native.diagnosticFailure || !options.verifyAcpSession) return native;
+        let status;
+        try {
+          status = await probeAntigravityAuthentication({ ...antigravity, bin, onRuntimeSpawned: options.onRuntimeSpawned, signal });
+        } catch {
+          options.signal?.throwIfAborted();
+          return { ...native, acp: { wire: "unverified", session: "unverified", reason: "probe_failed" } };
+        }
+        return { ...native, ...(status.models ? { diagnosticModels: status.models } : {}), acp: {
+          wire: status.wireAvailable ? "compatible" : status.wireIncompatible ? "incompatible" : "unverified",
+          session: status.authenticatedReadiness === "authenticated" ? "authenticated"
+            : status.authenticatedReadiness === "authentication_required" ? "authentication_unavailable" : "unverified",
+          ...(status.reason ? { reason: status.reason } : {}),
+        } };
+      },
+      // An ACP handshake alone cannot establish the effective native tool policy.
+      managedRuntimeUnavailableReason: "Antigravity requires verified host instruction, permission, and MCP handling before it can run managed work.",
     },
   ];
 }

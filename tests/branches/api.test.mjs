@@ -12,6 +12,53 @@ import {inertCodex} from '../shared/inert-codex.mjs';
 const branch=async(f,name)=>f.ok(await f.api('POST','/api/branches',{name,idempotencyKey:randomUUID()}));
 const chat=async(f,owner,key=randomUUID())=>f.ok(await f.api('POST',`/api/branches/${owner.id}/chats`,{label:owner.name,defaultEngine:'codex'},{'idempotency-key':key}));
 
+test('availability refuses a Chat-only imported workflow and preserves an eligible once schedule',async t=>{
+ let store;
+ await withFixture(t,async f=>{
+  for(const engine of ['antigravity','claude']){
+   const owner=await branch(f,'Imported '+engine),path='/api/branches/'+owner.id;
+   const availability=enabled=>f.api('PUT',path+'/availability',{enabled});
+   f.ok(await availability(false));
+   const exportedAt=new Date().toISOString(),at='2099-01-01T00:00:00.000Z';
+   const bindings={agents:{},directories:{workspace:f.root},engines:{remote:engine},
+    triggers:{source:{enabled:true,sourceConfig:{scheduleKind:'once',at}}}};
+   const pkg={schema:'ponderosa.branch-installation.v1',packageId:'fixture.'+engine,mode:'template',exportedAt,
+    chats:[],agentBindings:{},definition:{
+     schema:'ponderosa.branch.v1',name:owner.name,trigger:{kind:'schedule',configRef:'source'},entry:'work',
+     steps:[{id:'work',kind:'agent',target:{kind:'ephemeral_agent',templateRef:'temp'},instructions:'Synthetic fixture'}],
+     templates:{temp:{schema:'ponderosa.agent-package.v1',mode:'template',kind:'agent',exportedAt,sourceLabel:'Fixture',rootRef:'root',
+      agents:[{ref:'root',title:'Worker',engine:'remote',managementPermissions:{allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false}}]}},
+     controls:[],edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}},
+    }};
+   const plan=f.ok(await f.api('POST','/api/branches/install-preview',{package:pkg,branchId:owner.id,bindings}));
+   const installed=f.ok(await f.api('POST','/api/branches/installations/'+plan.id+'/confirm',{}));
+   assert.equal(installed.state,'completed',installed.error);
+   assert.equal(installed.branchId,owner.id);
+   assert.equal(f.ok(await f.api('GET',path)).enabled,false);
+   const trigger=f.ok(await f.api('GET',path+'/trigger'));
+   assert.equal(trigger.nextFireAt,at);
+   const response=await availability(true);
+   if(engine==='antigravity'){
+    assert.equal(response.status,400);
+    assert.match(response.body.error,/Chat only/);
+    assert.equal(response.body.issues[0].field,'engine');
+    assert.equal(f.ok(await f.api('GET',path)).enabled,false);
+    assert.notEqual((await f.api('POST',path+'/executions',{input:'Synthetic',occurrenceKey:randomUUID()})).status,200);
+   }else{
+    assert.equal(f.ok(response).enabled,true);
+   }
+   assert.deepEqual(f.ok(await f.api('GET',path+'/trigger')),trigger);
+   assert.equal(f.ok(await availability(false)).enabled,false);
+   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM branch_executions WHERE branch_id=?').get(owner.id).n,0);
+   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM trigger_occurrences WHERE trigger_id=?').get(trigger.id).n,0);
+  }
+  assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM scheduler_runs').get().n,0);
+ },{storeFactory:dir=>(store=new AgentStore(dir)),diagnosticProvider:true,nativeAdapterForEngine:async()=>({
+  id:'antigravity',displayName:'Antigravity',canonicalFreshChatProfile:'fixture-profile',trustedSystemPromptChannel:'system',
+  listModels:()=>[{id:'fixture',label:'Fixture'}],listEfforts:()=>[],
+ })});
+});
+
 test('unlabeled rejection displays readable Run History and Results while retaining its recorded seal',async t=>{
  await withFixture(t,async f=>{
   const post=async(path,body)=>f.ok(await f.api('POST',path,body));

@@ -1,3 +1,4 @@
+import { freshRunBroadcastKey, matchesFreshRunToolBinding, recordFreshRunReply } from "./fresh-run-tool-binding.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
@@ -217,7 +218,7 @@ export function registerAgentCommunicationRoutes(
   }>("/api/agent-messages", async (request, reply) => {
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, "");
     const capability = token ? agentMessageCapabilities.get(token) : undefined;
-    if (!capability) return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+    if (!capability || !matchesFreshRunToolBinding(capability)) return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
     const active = activeRuns.get(capability.agentId);
     if (!capabilityOwnsAuthoritativeRun(capability, active) || active!.messageCapability !== token) {
       return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
@@ -234,6 +235,9 @@ export function registerAgentCommunicationRoutes(
       !coordinationV3.runHasSteeredPeerWork(capability.runId);
     const inferredReply = request.body?.intent === undefined;
     const candidateIntent = request.body?.intent ?? capability.defaultReply?.intent;
+    if (!matchesFreshRunToolBinding(capability, candidateIntent ?? "")) {
+      return reply.code(403).send({ error: "Fresh provider reply route is unavailable" });
+    }
     const text = request.body?.text === undefined
       ? ""
       : canonicalizeProviderText(request.body.text, steeringInjectionIds).trim();
@@ -546,9 +550,10 @@ export function registerAgentCommunicationRoutes(
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
       return reply.code(400).send({ error: "idempotencyKey must be 200 characters or fewer" });
     }
+    const hostReplyKey = freshRunBroadcastKey(capability, intent);
     // Probe the original inferred-reply receipt even when a retry now names
     // its route explicitly (the Run may have acquired another reply route).
-    const replayIdempotencyKey = requestedIdempotencyKey ?? derivedRunActionKey(capability.runId, "reply", {
+    const replayIdempotencyKey = hostReplyKey ?? requestedIdempotencyKey ?? derivedRunActionKey(capability.runId, "reply", {
       authority: selectedReplyAuthority,
       fingerprint: candidateRequiredReplyFingerprint,
     });
@@ -575,6 +580,7 @@ export function registerAgentCommunicationRoutes(
         return reply.code(409).send({ error: "runtime communication ID collision" });
       }
       const communication = requestedReplayPayload.communication;
+      if (intent !== "collaboration") recordFreshRunReply(capability, requestedReplay.id);
       const replayAgentIds = [...new Set([
         ...(communication?.sender.kind === "agent" ? [communication.sender.agentId] : []),
         ...(requestedReplay.activations ?? []).map((activation) => activation.agentId),
@@ -661,7 +667,7 @@ export function registerAgentCommunicationRoutes(
     if (inferredReplyFingerprint && previousRequiredReplyFingerprint && previousRequiredReplyFingerprint !== inferredReplyFingerprint) {
       return reply.code(409).send({ error: "this request already has its required reply; supply an idempotencyKey for an additional advanced communication" });
     }
-    const idempotencyKey = requestedIdempotencyKey || (inferredReplyFingerprint
+    const idempotencyKey = hostReplyKey || requestedIdempotencyKey || (inferredReplyFingerprint
       ? derivedRunActionKey(capability.runId, "reply", {
           authority: selectedReplyAuthority,
           fingerprint: inferredReplyFingerprint,
@@ -866,6 +872,9 @@ export function registerAgentCommunicationRoutes(
         }
         if (alreadyReplied()) return reply.code(204).send();
         if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+        if (!matchesFreshRunToolBinding(capability)) {
+          return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+        }
         const publishDirect = () => coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
@@ -899,6 +908,7 @@ export function registerAgentCommunicationRoutes(
           return receipt;
         }).immediate() : publishDirect();
         artifactsCommitted = true;
+        if (intent === "direct_to_user") recordFreshRunReply(capability, proposedCommunication.eventId);
       } catch (error) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "message authorization failed" });
       }
@@ -1005,6 +1015,9 @@ export function registerAgentCommunicationRoutes(
     try {
       if (alreadyReplied()) return reply.code(204).send();
       if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+      if (!matchesFreshRunToolBinding(capability, intent)) {
+        return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+      }
       intake = coordinationV3.recordRuntimeCommunication({
         id: proposedCommunication.eventId,
         projectId: currentAuthor.projectId,
@@ -1039,6 +1052,7 @@ export function registerAgentCommunicationRoutes(
         now: proposedCommunication.createdAt,
       });
       artifactsCommitted = true;
+      if (intent === "broadcast") recordFreshRunReply(capability, proposedCommunication.eventId);
     } catch (error) {
       const message = error instanceof Error ? error.message : "message authorization failed";
       return reply.code(message.includes("scope") ? 409 : 403).send({ error: message });

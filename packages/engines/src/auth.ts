@@ -103,6 +103,33 @@ async function containedAuthCommand(
   });
 }
 
+/** This native account check does not start an ACP session or submit a model turn. */
+export async function antigravityNativeSignInStatus(
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  options: import("@ponderosa/core").EngineProbeOptions,
+): Promise<EngineAuthStatus> {
+  // The native status subcommand needs no workspace or disposable files.
+  const cwd = path.parse(bin).root;
+  const source = "cli_status" as const;
+  try {
+    await containedAuthCommand(bin, ["login", "--status"], { ...options, cwd, env, timeout: 5_000, maxBuffer: 32 * 1024 });
+    return { authenticated: true, source };
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    const failure = error as Error & { probeExitCode?: number; probeReason?: EngineAuthStatus["reason"]; probeSucceeded?: boolean; code?: string; stderr?: string; stdout?: string };
+    if (failure.probeReason === "cleanup_failed" && failure.probeSucceeded) {
+      return { authenticated: true, source, diagnosticFailure: "cleanup_failed" };
+    }
+    const unsupported = /(?:unknown|unrecognized|unsupported) (?:flag|option|command)|flag provided but not defined/i
+      .test(`${failure.stdout ?? ""}\n${failure.stderr ?? ""}`);
+    const signedOut = /^(?:error:[ \t]*)?(?:you are )?not (?:currently )?signed in\b/im.test(`${failure.stdout ?? ""}\n${failure.stderr ?? ""}`);
+    if (!failure.probeReason && !unsupported && failure.probeExitCode === 1 && signedOut) return { authenticated: false, source };
+    return { authenticated: false, status: "unknown", source,
+      reason: failure.probeReason ?? (unsupported ? "unsupported_feature" : failure.code === "ENOENT" ? "spawn_failed" : "probe_failed") };
+  }
+}
+
 const API_AUTH_DETAIL = "Codex API-key/token login present";
 const LOGIN_DETAIL = "run `codex login` on the host to configure native harness authentication";
 

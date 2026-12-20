@@ -289,6 +289,19 @@ export function registerWorkspacePreferenceRoutes(
     if(patch.branchFolders!==undefined&&patch.branchFoldersRevision!==previousPreferences.revision)return reply.code(409).send({error:'Branch folders changed; refresh and reapply the folder action.'});
     if(patch.branchFolders?.some(folder=>folder.branchIds.some(id=>!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(id))))return reply.code(400).send({error:'A Branch in this folder is unavailable. Refresh and retry.'});
     delete patch.branchFoldersRevision;
+    if (patch.providerAvailability !== undefined) {
+      const savedAvailability = previousPreferences.providerAvailability;
+      for (const [id, registration] of engines) {
+        if (!registration.managedRuntimeUnavailableReason) continue;
+        if (patch.providerAvailability[id] === true) {
+          return reply.code(409).send({ error: registration.managedRuntimeUnavailableReason });
+        }
+        // Replacing the preference map must preserve an explicit disable for a blocked provider.
+        if (!Object.hasOwn(patch.providerAvailability, id) && savedAvailability[id] === false) {
+          patch.providerAvailability[id] = false;
+        }
+      }
+    }
     const cursor = workspace.cursor();
     const preferences = workspace.updatePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
     // The store owns normalization; compare only fields delivered in the prompt.

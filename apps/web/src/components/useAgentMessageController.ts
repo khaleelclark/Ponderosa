@@ -8,6 +8,7 @@ import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
 import {
+  antigravityMessageUnavailableReason,
   effortSelectionIsCompatible,
   speedSelectionIsCompatible,
 } from "../conversationEngine";
@@ -40,6 +41,8 @@ interface AgentMessageControllerInput {
   agentId: string;
   projectId?: string;
   engine?: EngineDto;
+  savedEngine?: string;
+  pinnedEngine?: string;
   model: string;
   effort: string;
   speed: string;
@@ -64,6 +67,8 @@ export function useAgentMessageController({
   agentId,
   projectId,
   engine,
+  savedEngine,
+  pinnedEngine,
   model,
   effort,
   speed,
@@ -74,6 +79,8 @@ export function useAgentMessageController({
   const queryClient = useQueryClient();
   const activeAgentId = useRef(agentId);
   activeAgentId.current = agentId;
+  const intakeRuntime = useRef({ agentId, savedEngine, pinnedEngine });
+  intakeRuntime.current = { agentId, savedEngine, pinnedEngine };
   const sendMessage = useSendMessage();
   const namespace=productApiPath('/api/conversations');
   const queueKey=queryKeys.queuedMessages.agent(agentId);
@@ -165,6 +172,9 @@ export function useAgentMessageController({
           await context.persistPendingSubmission(pendingSubmission);
         }
         const exactRuntime = pendingSubmission?.request?.runtime;
+        const exactSpeed = exactRuntime
+          ? exactRuntime.speed
+          : speedSelectionIsCompatible(engine, model, speed) ? speed : undefined;
         const durableId = pendingSubmission?.idempotencyKey;
         const previous = durableId ? sendAttempts.current.get(durableId) : sendAttempt.current;
         const attempt = selectIdempotentAttempt(
@@ -200,21 +210,37 @@ export function useAgentMessageController({
                     draftOwnerId,
                   }
                 : {}),
-              engine: exactRuntime?.engine ?? engine?.id,
-              model: exactRuntime?.model ?? model,
+              engine: exactRuntime ? exactRuntime.engine : engine?.id,
+              model: exactRuntime ? exactRuntime.model : model,
               effort: exactRuntime
                 ? exactRuntime.effort ?? ""
                 : effortSelectionIsCompatible(engine, model, effort) ? effort : "",
-              ...((exactRuntime?.speed ??
-                    (speed && speedSelectionIsCompatible(engine, model, speed) ? speed : ""))
-                ? { speed: exactRuntime?.speed ?? speed }
-                : {}),
+              ...(exactSpeed ? { speed: exactSpeed } : {}),
               activeRunDelivery: exactRuntime?.activeRunDelivery ?? activeRunDelivery,
               ...(exactRuntime?.assistantTask ? { assistantTask: true as const } : {}),
             },
             uploads: [],
           }),
         );
+        const prepared = attempt.prepared;
+        const durableUploads = pendingRecipientUploads(pendingSubmission, "direct-agent");
+        if (durableUploads?.length === 1 && durableUploads[0]?.agentId === prepared.agentId) {
+          prepared.uploads = durableUploads;
+        }
+        const assertPreparedIntake = () => {
+          const current = intakeRuntime.current.agentId === prepared.agentId
+            ? intakeRuntime.current
+            : { pinnedEngine, savedEngine };
+          const effectiveEngine = current.pinnedEngine ?? prepared.request.engine ?? current.savedEngine;
+          if (effectiveEngine !== "antigravity") return;
+          const error = antigravityMessageUnavailableReason(
+            prepared.request.text,
+            prepared.files.length > 0 || Boolean(prepared.request.draftAttachmentIds?.length) ||
+              prepared.uploads.some(recipient => recipient.attachments.length > 0),
+          );
+          if (error) throw new Error(error);
+        };
+        assertPreparedIntake();
         if (previous && previous !== attempt) {
           await discardRecipientUploads(
             previous.prepared.uploads,
@@ -223,18 +249,10 @@ export function useAgentMessageController({
             error => error instanceof ApiRequestError &&
               recipientUploadCleanupSettled(error.status, error.message),
           );
+          assertPreparedIntake();
         }
         if (durableId) sendAttempts.current.set(durableId, attempt);
         else sendAttempt.current = attempt;
-        const prepared = attempt.prepared;
-        const durableUploads = pendingRecipientUploads(
-          pendingSubmission,
-          "direct-agent",
-        );
-        if (durableUploads?.length === 1 &&
-            durableUploads[0]?.agentId === prepared.agentId) {
-          prepared.uploads = durableUploads;
-        }
         if (
           !prepared.request.draftAttachmentIds?.length &&
           prepared.uploads.length === 0 &&
@@ -243,7 +261,10 @@ export function useAgentMessageController({
           prepared.uploads = await uploadFilesForRecipients(
             [prepared.agentId],
             prepared.files,
-            (recipientId, file) => api.uploadAttachment(recipientId, file),
+            (recipientId, file) => {
+              assertPreparedIntake();
+              return api.uploadAttachment(recipientId, file);
+            },
             (recipientId, attachment) =>
               api.deleteAttachment(recipientId, attachment.id),
             error => error instanceof ApiRequestError && error.status === 404,
@@ -260,7 +281,13 @@ export function useAgentMessageController({
         const response = await sendMessage.mutateAsync(
           {
             agentId: prepared.agentId,
-            beforeDispatch: () => context?.beforeDispatch?.(projectId?{prefix:"user-message",seed:`${projectId}\0${prepared.agentId}\0${attempt.idempotencyKey}`}:undefined) ?? Promise.resolve(),
+            beforeDispatch: async () => {
+              assertPreparedIntake();
+              await context?.beforeDispatch?.(projectId
+                ? { prefix: "user-message", seed: `${projectId}\0${prepared.agentId}\0${attempt.idempotencyKey}` }
+                : undefined);
+              assertPreparedIntake();
+            },
             request: {
               ...prepared.request,
               idempotencyKey: attempt.idempotencyKey,

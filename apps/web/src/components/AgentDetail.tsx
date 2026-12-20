@@ -55,6 +55,7 @@ import {
 import {
   effortSelectionIsCompatible,
   engineIsAvailable,
+  voiceEligibleAgents,
   modelSelectionIsCompatible,
   resolveRuntimeSelection,
   runtimeControlState,
@@ -464,6 +465,7 @@ export function AgentDetail({
       });
     },
   });
+  const pinnedEngine = assistantMessages ? undefined : projectedHealth?.intakePinnedEngine;
   const {
     cancelQueuedMessage,
     editQueuedMessage,
@@ -476,6 +478,8 @@ export function AgentDetail({
     agentId,
     projectId: detail?.agent.projectId,
     engine,
+    savedEngine: detail?.agent.activeEngine,
+    pinnedEngine,
     model,
     effort,
     speed,
@@ -543,7 +547,7 @@ export function AgentDetail({
     // Validate the hydrated pair, not the preceding render's model.
     if (!model || model !== persistedModel || engine.modelCatalogKnown === false) return;
     setModel(current =>
-      modelSelectionIsCompatible(engine, current) ? current : "",
+      engine.id === "antigravity" || modelSelectionIsCompatible(engine, current) ? current : "",
     );
     setEffort(current =>
       effortSelectionIsCompatible(engine, model, current) ? current : "",
@@ -1157,10 +1161,11 @@ export function AgentDetail({
             ? engineCapability?.composerCapabilities
             : [],
           enableVoiceDictation: true,
+          plainTextOnly: () => (pinnedEngine ?? engine?.id ?? detail.agent.activeEngine) === "antigravity",
           voiceContext: tab === "chat" && detail.agent.conversationId ? {
             projectId: detail.agent.projectId,
             conversationId: detail.agent.conversationId,
-            agents: [detail.agent],
+            agents: voiceEligibleAgents([detail.agent], engines, healthByAgentId),
             selectedAgentId: detail.agent.id,
             lockAgent: true,
             onOpenRecovery: onOpenVoiceReply ?? (() => setTab('chat')),
@@ -1182,7 +1187,8 @@ export function AgentDetail({
           assistantMessages,
           queueReviewHref: assistantMessages?productWorkspacePath(`/projects/${encodeURIComponent(detail.agent.projectId)}/agents/${encodeURIComponent(agentId)}?view=chat`):undefined,
           disabled: false,
-          submissionDisabled: runtimeSaving,
+          submissionDisabled: runtimeSaving || Boolean(selectedRuntime.modelUnavailableReason),
+          sendUnavailableReason: selectedRuntime.modelUnavailableReason,
           running: Boolean(runtimeActivity?.executionId || pause?.runId),
           allowSendWhileRunning: true,
           cancelPending: stopping,

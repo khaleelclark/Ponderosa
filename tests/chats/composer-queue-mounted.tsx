@@ -63,17 +63,28 @@ export async function composerQueueSubmissionMountedRegression(): Promise<void> 
   const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
   const client = new QueryClient({ defaultOptions: { queries: { enabled: false, retry: false } } });
   const binding = { projectId: 'synthetic', agentId: 'queue-agent', handle: 'Queue-Agent', currentHandle: 'Queue-Agent', currentTitle: 'Queue Agent' };
+  const other = { ...binding, agentId: 'other-agent', handle: 'Other', currentHandle: 'Other', currentTitle: 'Other Agent' };
   let epoch = 0, failQueue = false, failSend = false;
   const queues: Array<{ text: string; files: File[]; recipients: string[]; retry: boolean }> = [], sends: string[] = [];
+  const sendRecipients: string[][] = [];
   const providerActions: string[] = [];
-  function Probe({ busy, available = true, blocked = false, text = '#Queue-Agent Queued exact λ😀' }: { busy: boolean; available?: boolean; blocked?: boolean; text?: string }) {
+  function Probe({ busy, available = true, blocked = false, text = '#Queue-Agent Queued exact λ😀',
+    continueWhenUnaddressed = false, lastAuthor = binding, roster = [binding, other] }: {
+    busy: boolean; available?: boolean; blocked?: boolean; text?: string; continueWhenUnaddressed?: boolean;
+    lastAuthor?: typeof binding; roster?: typeof binding[];
+  }) {
     const [rows, setRows] = useState<QueuedConversationMessageDto[]>([]);
     return <><Composer disabled={false} submissionDisabled={blocked} running={busy} allowSendWhileRunning allowUnmentionedSend agentResponding={busy}
-      destinationMode="project-chat" defaultDestination={{ handle: binding.handle, binding, selectionKey: binding.agentId }} mentionHandles={[binding.handle]} mentionBindings={[binding]}
+      destinationMode="project-chat" defaultDestination={{ handle: lastAuthor.handle, binding: lastAuthor, selectionKey: lastAuthor.agentId, continueWhenUnaddressed }}
+      mentionHandles={[...roster.map(item => item.handle), 'everyone']} mentionBindings={roster}
       insertTextRequest={text ? { id: String(epoch), text } : undefined}
       commands={[{ name: 'status', description: 'Synthetic runtime action', invocation: 'runtime', status: 'available', source: 'adapter-implemented', acceptsArguments: true, insertText: '/status ' }, { name: 'prompt', description: 'Synthetic prompt command', invocation: 'prompt', status: 'available', source: 'adapter-implemented', acceptsArguments: true, insertText: '/prompt ' }]}
       onCommand={(command, args) => { providerActions.push(command.name + ':' + (args ?? '')); }}
-      onSend={body => { sends.push(body); if (failSend) throw Error('Controlled Send failure'); }}
+      onSend={(body, _files, _ids, _owner, context) => {
+        sends.push(body);
+        sendRecipients.push(context?.mentionedAgents?.map(item => item.agentId) ?? []);
+        if (failSend) throw Error('Controlled Send failure');
+      }}
       onQueue={available ? (body, files, _ids, _owner, context) => {
         queues.push({ text: body, files: [...files], recipients: context?.mentionedAgents?.map(item => item.agentId) ?? [], retry: Boolean(context?.retryPreparedAttempt) });
         if (failQueue) throw Error('Controlled Queue failure');
@@ -82,8 +93,9 @@ export async function composerQueueSubmissionMountedRegression(): Promise<void> 
       <QueuedMessageTray messages={rows} onSteer={() => {}} onEdit={() => {}} onDelete={() => {}} />
     </>;
   }
-  const render = async (options: Parameters<typeof Probe>[0]) => {
-    flushSync(() => root.render(<ThemeProvider theme={createPonderosaTheme('light')}><CssBaseline /><QueryClientProvider client={client}><MutationNotificationProvider><Probe key={++epoch} {...options} /></MutationNotificationProvider></QueryClientProvider></ThemeProvider>)); await settle();
+  const render = async (options: Parameters<typeof Probe>[0], remount = true) => {
+    if (remount) epoch++;
+    flushSync(() => root.render(<ThemeProvider theme={createPonderosaTheme('light')}><CssBaseline /><QueryClientProvider client={client}><MutationNotificationProvider><Probe key={epoch} {...options} /></MutationNotificationProvider></QueryClientProvider></ThemeProvider>)); await settle();
     if (options.text !== '') await until(() => host.querySelector<HTMLElement>('[aria-label="Message"]')?.textContent?.includes(options.text ?? 'Queued exact') === true, 'Draft insertion settles');
     const editor = host.querySelector<HTMLElement>('[aria-label="Message"]')!; editor.focus(); await settle(); return editor;
   };
@@ -150,5 +162,42 @@ export async function composerQueueSubmissionMountedRegression(): Promise<void> 
     await until(() => host.textContent?.includes('literal.txt') === true, 'Command-like message attachment settles'); const attachmentCount = queues.length;
     await key(editor, true); await until(() => queues.length === attachmentCount + 1, 'Command-like text with attachment remains an authored queued message');
     assert(providerActions.length === actions && queues.at(-1)!.files[0].name === 'literal.txt', 'Attachment follows existing message semantics');
+    for (const [text, expected] of [
+      ['Continue the conversation', binding.agentId],
+      ['#Other Choose an explicit Agent', other.agentId],
+      ['#broadcast Share context only', ''],
+      ['#new-agent Start a separate Agent', ''],
+    ]) {
+      editor = await render({ busy: false, text, continueWhenUnaddressed: true });
+      assert(!editor.textContent?.includes('#Queue-Agent'), 'The authored draft does not contain the continuation destination');
+      const count = sends.length;
+      host.querySelector<HTMLButtonElement>('[aria-label="Send Message"]')!.click();
+      await until(() => sends.length === count + 1, 'Send the current draft');
+      assert(sendRecipients.at(-1)?.join() === expected,
+        `Unexpected recipient for ${text}: ${sendRecipients.at(-1)?.join()}`);
+    }
+    const draft = { busy: false, text: 'Continue the first Agent after a late reply', continueWhenUnaddressed: true };
+    await render(draft);
+    const renamed = { ...binding, handle: 'Renamed', currentHandle: 'Renamed', currentTitle: 'Renamed Agent' };
+    editor = await render({ ...draft, lastAuthor: other, roster: [renamed, other] }, false);
+    failQueue = true;
+    const firstAttempt = queues.length;
+    await key(editor, true);
+    await until(() => Boolean(host.querySelector('[aria-label="Review Message Error"]')), 'Failed Queue preserves the same draft');
+    assert(queues[firstAttempt]?.recipients.join() === binding.agentId &&
+      queues[firstAttempt].text.startsWith('#Renamed '), 'A late reply and rename preserve the pinned recipient ID');
+    editor = await render({ ...draft, continueWhenUnaddressed: false, lastAuthor: other, roster: [renamed, other] }, false);
+    failQueue = false;
+    await key(editor, true);
+    await until(() => queues.length === firstAttempt + 2, 'Retry the same draft when the latest reply has no default');
+    assert(queues.at(-1)?.retry && queues.at(-1)?.recipients.join() === binding.agentId,
+      'Retry keeps the original recipient even after an unrelated reply');
+
+    await render(draft);
+    const previousSendCount = sends.length;
+    await render({ ...draft, lastAuthor: other, roster: [other] }, false);
+    const send = host.querySelector<HTMLButtonElement>('[aria-label="Send Message"]')!;
+    assert(send.disabled, 'An unavailable pinned recipient blocks Send instead of selecting another Agent');
+    assert(sends.length === previousSendCount, 'Unavailable recipient caused no send');
   } finally { root.unmount(); client.clear(); host.remove(); }
 }
