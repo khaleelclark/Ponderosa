@@ -1,4 +1,4 @@
-import { matchesFreshRunToolBinding } from "./fresh-run-tool-binding.js";
+import { allowsFreshRunChatStatus, matchesFreshRunToolBinding } from "./fresh-run-tool-binding.js";
 import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
@@ -92,6 +92,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    }
    if(operation==='chat_status'){
     exactObjectFields(body,['operation','chatId','title'],'Chat status');
+    if(!allowsFreshRunChatStatus(body.chatId,body.title))throw failure('Chat is unavailable or restricted',403);
     if ((body.chatId===undefined)===(body.title===undefined)) throw failure('Choose one exact Chat ID or title',400);
     const choices=(body.chatId!==undefined
       ? [store.getConversation(required(body,'chatId'))].flatMap(chat=>chat?[chat]:[])

@@ -26,6 +26,8 @@ export interface AntigravityHeadlessCheckpoint {
   sessionId: string;
   nextStep: number;
   completedTurns: number;
+  inputStep: number;
+  inputMessageId: string;
 }
 
 interface StagedRun {
@@ -96,7 +98,9 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (!options.providerRun || options.resumeSessionId !== checkpoint?.sessionId ||
         (checkpoint && (!nativeSessionId.test(checkpoint.sessionId) ||
           !Number.isSafeInteger(checkpoint.nextStep) || checkpoint.nextStep < 1 ||
-          !Number.isSafeInteger(checkpoint.completedTurns) || checkpoint.completedTurns < 1)) ||
+          !Number.isSafeInteger(checkpoint.completedTurns) || checkpoint.completedTurns < 1 ||
+          !Number.isSafeInteger(checkpoint.inputStep) || checkpoint.inputStep < 0 ||
+          checkpoint.inputStep >= checkpoint.nextStep || !checkpoint.inputMessageId)) ||
         options.history.length || options.expectedBillingMode ||
         (options.model !== undefined && !/^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(options.model)) ||
         (options.effort !== undefined && !/^(low|medium|high|xhigh|max)$/u.test(options.effort)) ||
@@ -262,7 +266,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (this.freshOnly || (lifetime && !this.staged && this.turns !== 0) || this.closed || this.rootDrain || this.active || !this.child.stdin?.writable) {
       throw new Error("Antigravity headless requires an idle, live process");
     }
-    if (input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
+    if ((this.staged && !input.clientMessageId) || input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
         (input.speed && input.speed !== "standard") ||
         (this.staged ? input.model !== this.options.model || input.effort !== this.options.effort : input.model || input.effort)) {
       throw new Error("Antigravity headless does not support the requested native turn controls");
@@ -412,7 +416,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (!this.staged) turn.input.onVerifiedInput?.();
     this.turns++;
     if (this.staged && this.lastStepTerminal) {
-      this.terminalCheckpoint = { sessionId: this.engineAgentId, nextStep: this.step + 1, completedTurns: this.turns };
+      this.terminalCheckpoint = { sessionId: this.engineAgentId, nextStep: this.step + 1, completedTurns: this.turns,
+        inputStep: turn.inputStep, inputMessageId: turn.input.clientMessageId! };
     }
     if (this.turns === 1 || this.staged) this.events.push({ type: "session", sessionId: this.engineAgentId });
     this.events.push({ type: "response_text", providerTurnId: turn.id, itemId: turn.id,

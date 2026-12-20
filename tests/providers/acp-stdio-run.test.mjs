@@ -192,11 +192,12 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
   let options, store;
   await withFixture(t, async f => {
     const chat = await f.createChat('Fresh broker Chat');
+    const other = await f.createChat('Other unrestricted Chat');
     const agent = await f.createIdleAgent(chat, 'Fresh broker fixture');
     const session = await f.hold(agent.id);
     const assertCurrent = f.turns.at(-1).input.assertCurrent;
     const bindingFor = run => createFreshRunToolBinding({
-      run, tools: options.dynamicTools, assertCurrent, handle: options.handleDynamicToolCall,
+      run, chatId: chat.id, tools: options.dynamicTools, assertCurrent, handle: options.handleDynamicToolCall,
     });
     const bind = (binding, run) => withStdioMcp({
       ...options, dynamicTools: binding.tools, handleDynamicToolCall: binding.handle,
@@ -205,7 +206,7 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
     const committed = Promise.withResolvers();
     const releaseReceipt = Promise.withResolvers();
     const binding = createFreshRunToolBinding({
-      run: options.providerRun, tools: options.dynamicTools, assertCurrent,
+      run: options.providerRun, chatId: chat.id, tools: options.dynamicTools, assertCurrent,
       async handle(call) {
         const result = await options.handleDynamicToolCall(call);
         if (call.name === 'ponderosa_message' && result.success) {
@@ -227,7 +228,7 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
     const pending = createFreshRunToolBinding({
-      run: options.providerRun, tools: options.dynamicTools, assertCurrent,
+      run: options.providerRun, chatId: chat.id, tools: options.dynamicTools, assertCurrent,
       async handle(call) {
         entered.resolve();
         await release.promise;
@@ -240,6 +241,7 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
     pending.revoke();
     release.resolve();
     assert.equal(JSON.parse((await late).text).statusCode, 401);
+    assert.equal(pending.committedReplyId(), undefined);
 
     let receipt;
     await bind(binding, async rpc => {
@@ -250,6 +252,8 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
       denied(await tools.message({ text: 'Pre-input reply must not publish' }), 401);
       binding.openAfterOrderedInput();
       assert.equal(successful(await tools.read(chat.id)).chat.id, chat.id);
+      denied(await tools.read(other.id), 403);
+      denied(await tools.call('ponderosa_workspace_chat_status', { title: 'Fresh broker Chat' }), 403);
       assert.equal((await tools.message({ text, intent: 'broadcast' })).isError, true);
       const lostReceipt = tools.message({ text, idempotencyKey: 'fresh-broker-reply' });
       try {
@@ -257,17 +261,33 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
           committed.promise,
           lostReceipt.then(() => assert.fail('Broker returned before the canonical reply was observed')),
         ]);
+        assert.equal(binding.committedReplyId(), receipt.eventId);
         binding.revoke();
-        f.ok(await f.api('POST', '/api/agents/' + agent.id + '/cancel',
-          { targetRunId: options.providerRun.runId, idempotencyKey: randomUUID() }));
+        session.finish();
+        await f.settled(agent.id);
       } finally {
         releaseReceipt.resolve();
       }
       denied(await lostReceipt, 401);
+      assert.equal(binding.committedReplyId(), receipt.eventId);
       assert.throws(binding.openAfterOrderedInput, /cannot reopen/);
       denied(await tools.message({ text: 'Revoked endpoint must not publish' }), 401);
-      await until(() => !session.isAlive(), 'fresh provider process drained');
     });
+    const successor = await f.hold(agent.id);
+    const active = createFreshRunToolBinding({
+      run: options.providerRun, chatId: chat.id, tools: options.dynamicTools,
+      assertCurrent: f.turns.at(-1).input.assertCurrent, handle: options.handleDynamicToolCall,
+    });
+    active.openAfterOrderedInput();
+    await bind(active, async rpc => {
+      assert.equal(successful(await toolClient(rpc).read(chat.id)).chat.id, chat.id);
+      await bind(binding, async predecessor => {
+        denied(await toolClient(predecessor).message({ text: 'Predecessor cannot publish' }), 401);
+      });
+    });
+    f.ok(await f.api('POST', '/api/agents/' + agent.id + '/cancel',
+      { targetRunId: options.providerRun.runId, idempotencyKey: randomUUID() }));
+    await until(() => !successor.isAlive(), 'successor process drained');
     await f.reopen();
     const replies = store.readCommunicationEvents(chat.projectId).filter(event =>
       event.sender.kind === 'agent' && event.sender.agentId === agent.id);
@@ -355,7 +375,8 @@ async function run() {
     assert.equal(reply.isError, false);
     const eventId = JSON.parse(reply.content[0].text).eventId;
     fs.writeFileSync('inert-checkpoint.json', JSON.stringify({session,serverUrl,eventId}));
-    step(index + 1, 'tool');
+    step(index + 1, 'tool', {state:'ACTIVE', tool_info:{name:'read-only telemetry'}});
+    step(index + 1, 'tool', {tool_info:{name:'read-only telemetry'}});
     step(index + 2, 'agent_response', {text_delta:'staged output ' + phase});
     send({event:'result', result:{conversation_id:session, status:'SUCCESS', num_turns:phase, response:note}});
   }
@@ -373,14 +394,14 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       const bin = join(root, 'inert-agy');
       await mkdir(workspace, {mode:0o700});
       await writeFile(bin, inertHeadless, {mode:0o700});
+      chat = f.ok(await f.api('POST', '/api/chats',
+        { label:'Staged headless', defaultEngine:'codex', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
       launcher = createAntigravityStagedRunLauncher({
-        bin, workspace, permissions: {
+        bin, workspace, chatId:chat.id, profileId:'inert-native-profile', permissions: {
           allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
           deny:['command(*)', 'mcp(native/deny_fixture)'],
         },
       });
-      chat = f.ok(await f.api('POST', '/api/chats',
-        { label:'Staged headless', defaultEngine:'codex', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
       const agent = await f.createIdleAgent(chat, 'Staged fixture');
       const receipts = [];
       let previous = [];
@@ -393,7 +414,14 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
         });
         previous = settled.runs.map(run => run.id);
         const checkpoint = await until(() => launcher.checkpointFor(agent.id), 'native exit and staging cleanup');
-        assert.deepEqual(checkpoint, {sessionId:'15d81049-e995-4a29-b60c-35c7ae8dba5e', nextStep:phase * 3, completedTurns:phase});
+        assert.equal(checkpoint.sessionId, '15d81049-e995-4a29-b60c-35c7ae8dba5e');
+        assert.equal(checkpoint.nextStep, phase * 3);
+        assert.equal(checkpoint.inputStep, (phase - 1) * 3);
+        assert.equal(checkpoint.completedTurns, phase);
+        assert.equal(checkpoint.inputMessageId, settled.runs.find(run => run.title === 'Fixture input ' + phase).communicationEventId);
+        assert.equal(launcher.sealedCheckpointFor(agent.id).profileId, 'inert-native-profile');
+        await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:checkpoint.sessionId },
+          {inputId:checkpoint.inputMessageId, replyId:'foreign-cursor'}), /exact checkpoint unavailable/);
         assert.equal(sessions[phase - 1].isAlive(), false);
         assert.equal(sessions.length, phase);
         await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
@@ -402,6 +430,7 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       }
       assert.notEqual(receipts[0].serverUrl, receipts[1].serverUrl);
       assert.notEqual(sessions[0].processIdentity.pid, sessions[1].processIdentity.pid);
+      const lastSeal = launcher.sealedCheckpointFor(agent.id);
       phase = 3;
       await f.send(agent.id, 'Fixture input 3');
       const refused = await until(async () => {
@@ -411,6 +440,7 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
       assert.equal(refused.status, 'failed');
       await until(() => sessions[2] && !sessions[2].isAlive(), 'wrong-step process drained');
       assert.equal(launcher.checkpointFor(agent.id), undefined);
+      assert.deepEqual(launcher.sealedCheckpointFor(agent.id), lastSeal);
       await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:undefined }), /exact checkpoint unavailable/);
       await f.reopen();
       const events = store.readCommunicationEvents(chat.projectId)
@@ -433,13 +463,15 @@ test('staged headless launcher rotates a real server Run broker and enforces exa
         async openSession(options) {
           // The fixture owns the checkpoint cursor. The product's retained
           // native-continuation path remains gated.
+          const checkpoint = launcher.checkpointFor(options.agentId);
           nativeOptions = {
             ...options, history:[],
-            resumeSessionId:launcher.checkpointFor(options.agentId)?.sessionId,
+            resumeSessionId:checkpoint?.sessionId,
             systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
           };
-          const session = await launcher.openSession(nativeOptions);
+          const session = await launcher.openSession(nativeOptions, checkpoint
+            ? {inputId:checkpoint.inputMessageId, replyId:checkpoint.replyId} : undefined);
           sessions.push(session);
           return session;
         },

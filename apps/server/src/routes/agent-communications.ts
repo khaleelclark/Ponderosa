@@ -1,4 +1,4 @@
-import { matchesFreshRunToolBinding } from "./fresh-run-tool-binding.js";
+import { matchesFreshRunToolBinding, recordFreshRunReply } from "./fresh-run-tool-binding.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
@@ -579,6 +579,7 @@ export function registerAgentCommunicationRoutes(
         return reply.code(409).send({ error: "runtime communication ID collision" });
       }
       const communication = requestedReplayPayload.communication;
+      if (intent === "direct_to_user") recordFreshRunReply(capability, requestedReplay.id);
       const replayAgentIds = [...new Set([
         ...(communication?.sender.kind === "agent" ? [communication.sender.agentId] : []),
         ...(requestedReplay.activations ?? []).map((activation) => activation.agentId),
@@ -906,6 +907,7 @@ export function registerAgentCommunicationRoutes(
           return receipt;
         }).immediate() : publishDirect();
         artifactsCommitted = true;
+        if (intent === "direct_to_user") recordFreshRunReply(capability, proposedCommunication.eventId);
       } catch (error) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "message authorization failed" });
       }

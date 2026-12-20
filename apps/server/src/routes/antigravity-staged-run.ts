@@ -52,6 +52,7 @@ async function openBroker(binding: Binding) {
         result = { tools: binding.tools };
       } else if (method === "tools/call" && typeof params?.name === "string") {
         const reply = await binding.handle({ id: String(id), name: params.name, arguments: params.arguments ?? {} });
+        if (binding.isRevoked() || response.destroyed) return response.destroy();
         result = { isError: !reply.success, content: [{ type: "text", text: reply.text }] };
       } else if (method === "server/discover" || method === "ping") {
         result = {};
@@ -89,6 +90,8 @@ async function openBroker(binding: Binding) {
 export function createAntigravityStagedRunLauncher(config: {
   bin: string;
   workspace: string;
+  chatId: string;
+  profileId: string;
   permissions: Permissions;
 }) {
   const permissions = config.permissions;
@@ -100,19 +103,34 @@ export function createAntigravityStagedRunLauncher(config: {
   const allow = [...permissions.allow];
   const ask = [...permissions.ask];
   const deny = [...permissions.deny];
-  const { bin, workspace } = config;
+  const { bin, workspace, chatId, profileId } = config;
+  if (!chatId || !profileId) throw new Error("Antigravity requires an exact Chat and native profile scope");
   let occupied = false;
   let held = false;
-  let accepted: { agentId: string; checkpoint: AntigravityHeadlessCheckpoint } | undefined;
+  let accepted: {
+    agentId: string;
+    workspace: string;
+    workspaceIdentity: string;
+    chatId: string;
+    profileId: string;
+    replyId: string;
+    checkpoint: AntigravityHeadlessCheckpoint;
+  } | undefined;
   return {
     checkpointFor(agentId: string) {
-      return !occupied && accepted?.agentId === agentId ? { ...accepted.checkpoint } : undefined;
+      return !occupied && !held && accepted?.agentId === agentId
+        ? { ...accepted.checkpoint, replyId: accepted.replyId } : undefined;
     },
-    async openSession(options: OpenRuntimeSessionOptions) {
+    sealedCheckpointFor(agentId: string) {
+      return accepted?.agentId === agentId ? { ...accepted, checkpoint: { ...accepted.checkpoint } } : undefined;
+    },
+    async openSession(options: OpenRuntimeSessionOptions, cursor?: { inputId: string; replyId: string }) {
       const { agentId, assertRuntimeCurrent, providerRun, handleDynamicToolCall, systemPrompt } = options;
       if (occupied || held || options.cwd !== workspace || !providerRun || !assertRuntimeCurrent || !handleDynamicToolCall ||
           !systemPrompt?.trim() || Buffer.byteLength(systemPrompt) > bodyLimit ||
-          options.resumeSessionId !== accepted?.checkpoint.sessionId || (accepted && accepted.agentId !== agentId)) {
+          options.resumeSessionId !== accepted?.checkpoint.sessionId ||
+          (accepted ? accepted.agentId !== agentId || cursor?.replyId !== accepted.replyId ||
+            cursor?.inputId !== accepted.checkpoint.inputMessageId : cursor !== undefined)) {
         throw new Error("Antigravity staged workspace or exact checkpoint unavailable");
       }
       options.signal.throwIfAborted();
@@ -120,7 +138,7 @@ export function createAntigravityStagedRunLauncher(config: {
       occupied = true;
       const checkpoint = accepted?.checkpoint;
       const binding = createFreshRunToolBinding({
-        run: providerRun, tools: options.dynamicTools ?? [], assertCurrent: assertRuntimeCurrent, handle: handleDynamicToolCall,
+        run: providerRun, chatId, tools: options.dynamicTools ?? [], assertCurrent: assertRuntimeCurrent, handle: handleDynamicToolCall,
       });
       const directory = join(workspace, ".agents");
       const rulesDir = join(directory, "rules");
@@ -130,6 +148,7 @@ export function createAntigravityStagedRunLauncher(config: {
       const stageEntries = new Map<string, Awaited<ReturnType<typeof lstat>>>();
       let broker: Awaited<ReturnType<typeof openBroker>> | undefined;
       let spawned = false;
+      let workspaceIdentity = "";
       let cleanup: Promise<void> | undefined;
       const clean = (next?: AntigravityHeadlessCheckpoint) => cleanup ??= (async () => {
         binding.revoke();
@@ -148,8 +167,9 @@ export function createAntigravityStagedRunLauncher(config: {
           await rmdir(directory);
         }
         if (spawned) {
-          held = !next;
-          accepted = next ? { agentId, checkpoint: next } : undefined;
+          const replyId = binding.committedReplyId();
+          held = !next || !replyId;
+          if (next && replyId) accepted = { agentId, workspace, workspaceIdentity, chatId, profileId, replyId, checkpoint: next };
         }
         occupied = false;
       })();
@@ -159,6 +179,8 @@ export function createAntigravityStagedRunLauncher(config: {
             workspaceStat.uid !== process.getuid?.() || (workspaceStat.mode & 0o022) !== 0) {
           throw new Error("Antigravity staged cwd is not an exact private directory");
         }
+        workspaceIdentity = `${workspaceStat.dev}:${workspaceStat.ino}`;
+        if (accepted && workspaceIdentity !== accepted.workspaceIdentity) throw new Error("Antigravity checkpoint workspace changed");
         await mkdir(directory, { mode: 0o700 });
         owned = await lstat(directory);
         await mkdir(rulesDir, { mode: 0o700 });
@@ -174,7 +196,6 @@ export function createAntigravityStagedRunLauncher(config: {
           ...options,
           onRuntimeSpawned(handle) {
             spawned = true;
-            accepted = undefined;
             options.onRuntimeSpawned(handle);
           },
         }, {
