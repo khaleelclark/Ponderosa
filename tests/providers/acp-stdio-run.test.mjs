@@ -500,7 +500,16 @@ for (const mode of ['native', 'dirty', 'canonical', 'canonical-frame']) {
             assert.ok(assets.authoritativeGeneratedArtifact(chat.projectId, artifact));
           }
         }
-        if (phase > 1) f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/direct-messages', {
+        if (phase === 2 && canonicalFresh && !badFrame) {
+          const result = await f.send(agent.id, 'Fixture input 2');
+          const alias = `dispatch:${result.communicationEventId}:${agent.id}`;
+          assert.ok(store.sqlite.prepare(
+            'SELECT 1 FROM runtime_communication_activation_intake WHERE communication_id=? AND agent_id=?',
+          ).get(alias, agent.id));
+          assert.equal(store.sqlite.prepare(
+            'SELECT 1 FROM runtime_communication_activation_intake WHERE communication_id=? AND agent_id=?',
+          ).get(result.communicationEventId, agent.id), undefined);
+        } else if (phase > 1) f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/direct-messages', {
           text:'Fixture input ' + phase, recipients:[{agentId:agent.id}], idempotencyKey:randomUUID(),
         }));
         if (badFrame && phase === 2) {

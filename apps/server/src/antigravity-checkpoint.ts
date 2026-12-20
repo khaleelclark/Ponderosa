@@ -55,11 +55,16 @@ export function createAntigravityCheckpointStore(store: AgentStore) {
         source.agent_id !== owner.agentId || source.project_id !== run.project_id || source.scope_key !== run.scope_key) return;
     const input = store.getCommunicationEvent(run.project_id, inputMessageId);
     const payload = JSON.parse(source.payload_json);
+    const dispatchId = `dispatch:${inputMessageId}:${owner.agentId}`;
     const intake = sqlite.prepare(`
-      SELECT 1 FROM runtime_communication_activation_intake
-      WHERE communication_id=? AND agent_id=? AND activation_id=?
-    `).get(inputMessageId, owner.agentId, source.id);
-    if (!intake || input?.sender.kind !== "user" || input.sender.userId !== "local-operator" ||
+      SELECT intake.communication_id FROM runtime_communication_activation_intake intake
+      JOIN activation_sources lineage ON lineage.activation_id=intake.activation_id
+        AND lineage.source_kind='communication' AND lineage.source_id=intake.communication_id
+      WHERE intake.communication_id IN (?,?) AND intake.agent_id=? AND intake.activation_id=? LIMIT 2
+    `).all(inputMessageId, dispatchId, owner.agentId, source.id) as { communication_id: string }[];
+    if (intake.length !== 1 || (intake[0]?.communication_id === dispatchId &&
+        (source.kind !== "human_message" || payload.dispatch?.communicationEventId !== inputMessageId)) ||
+        input?.sender.kind !== "user" || input.sender.userId !== "local-operator" ||
         input.conversationId !== owner.chatId || payload.dispatch?.voiceReply ||
         payload.communication?.eventId !== inputMessageId || payload.communication.text !== input.text ||
         payload.communication.intent !== input.intent || stableJson(payload.communication.sender) !== stableJson(input.sender) ||
