@@ -299,7 +299,7 @@ export function createAntigravityStagedRunLauncher(config: {
             },
           },
           assertSubmission(inputMessageId, content) {
-            config.durableCheckpoint.assertSubmission(providerRun, { agentId, chatId, workspace }, inputMessageId, content);
+            config.durableCheckpoint.assertSubmission(providerRun, { agentId, chatId, workspace }, inputMessageId, content, config.canonicalFreshChat);
           },
           verifyFreshConversation: config.canonicalFreshChat
             ? sessionId => config.durableCheckpoint.assertFreshConversation(providerRun, sessionId) : undefined,

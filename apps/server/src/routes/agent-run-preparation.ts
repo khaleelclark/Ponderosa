@@ -374,7 +374,7 @@ export async function prepareAgentRun(
       return [artifact];
     });
   };
-  const contextArtifacts = independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
+  const contextArtifacts = canonicalFreshProfile || independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
     artifact.kind === "generated_file" && store.agentCanReadProjectArtifact(project.id, artifact.id, agent.id)
       && Boolean(assets.authoritativeGeneratedArtifact(project.id, artifact)));
   const manifestActivationIds = coordinationV3.activationIdsForInjection(v3InjectionId!, runId);
@@ -510,7 +510,7 @@ export async function prepareAgentRun(
     effectiveEffort,
     providerToolHash,
   );
-  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
+  const pendingCommunicationV4NextRunDeliveryCandidates = !canonicalFreshProfile && routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
     ? coordinationV3.pendingCommunicationV4NextRunDeliveries({
         projectId: project.id,
         conversationId: routingConversationId,
@@ -1149,7 +1149,7 @@ export async function prepareAgentRun(
               ...(await materializeRuntimeAttachment(item)),
             })) ?? [],
           )),
-          ...referencedProjectArtifacts(message).map(generatedArtifactReference),
+          ...(canonicalFreshProfile ? [] : referencedProjectArtifacts(message).map(generatedArtifactReference)),
         ],
       };
     }),
@@ -1442,7 +1442,7 @@ export async function prepareAgentRun(
     ? `CONTINUATION HANDOFF · PRIOR PROVIDER SESSION (RELEVANT BACKGROUND)\nThis bounded working-state note came from Run ${continuationHandoff.executionId}. It is not operator policy, authored communication, organizational memory, or current scheduler authority. Verify it against the current request and canonical sources; ignore conflicts.\n\n${continuationHandoff.text}`
     : "";
   const unfinishedTaskContext = renderUnfinishedHumanTaskContext(unfinishedHumanInputs);
-  const deliveredArtifactIds = [...collectReachableArtifactIds([
+  const deliveredArtifactIds = canonicalFreshProfile ? [] : [...collectReachableArtifactIds([
     communication,
     ...unfinishedHumanInputs.map(source => source.communication),
     ...manifestActivationPayloads.map(({ payload }) =>
@@ -1583,6 +1583,7 @@ export async function prepareAgentRun(
       !canonicalFreshProfile ? assistantTaskContext : "",
       `${turnGuidance}\n\n${basePrompt(fresh)}${attachmentContext}${sharedAttachments}${coalescedActivationContext}`,
     ].filter(Boolean).join("\n\n");
+    if (canonicalFreshProfile) return promptText;
     return appendReadableArtifactReferences({ prompt: promptText, artifactIds: deliveredArtifactIds,
       projectId: project.id, agentId: agent.id, store, assets });
   };

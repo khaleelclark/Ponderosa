@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { AgentStore } from '@ponderosa/agents';
+import { AgentStore, CoordinationV3Store, publishManagedArtifactContentAsync } from '@ponderosa/agents';
 import { CAPABILITY_IDS } from '@ponderosa/core';
+import { AssetStore } from '../../apps/server/dist/assets.js';
 import { createAntigravityCheckpointStore } from "../../apps/server/dist/antigravity-checkpoint.js";
 import { resolveAntigravityMacBacking } from '../../apps/server/dist/antigravity-mac-backing.js';
 import { createAntigravityStagedRunLauncher } from '../../apps/server/dist/routes/antigravity-staged-run.js';
@@ -351,6 +352,7 @@ async function run() {
   send({ event:'init', init:{cwd:process.cwd(), permission_mode:'request-review', agent:'ponderosa-read-only'} });
   for await (const line of createInterface({input:process.stdin})) {
     const {event, message:{content}} = JSON.parse(line);
+    if (canonicalFresh) fs.writeFileSync('canonical-wire-' + phase, content);
     assert.equal(event, 'user');
     assert.match(content, new RegExp('Fixture input ' + phase));
     if (phase > 1) {
@@ -417,14 +419,17 @@ async function run() {
 run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack)); process.exit(1); });
 `;
 
-for (const mode of ['native', 'dirty', 'canonical']) {
+for (const mode of ['native', 'dirty', 'canonical', 'canonical-frame']) {
   const dirtySeal = mode === 'dirty';
-  const canonicalFresh = mode === 'canonical';
-  test(canonicalFresh ? 'staged headless launcher seeds only completed Chat after server reopen with fresh native IDs' : dirtySeal
+  const badFrame = mode === 'canonical-frame';
+  const canonicalFresh = mode === 'canonical' || badFrame;
+  test(badFrame ? 'staged headless launcher refuses a substituted canonical frame before journaling submission' : canonicalFresh ? 'staged headless launcher seeds only completed Chat after server reopen with fresh native IDs' : dirtySeal
   ? 'staged headless launcher withholds the drained seal when SQLite leaves a sidecar'
   : 'staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
   { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
-    let launcher, chat, store, stageConfig, phase = 0, nativeOptions, launches = 0;
+    let launcher, chat, store, stageConfig, phase = 0, nativeOptions, launches = 0, deliveryId, artifactId;
+    const pendingText = 'Fixture pending passive message';
+    const artifactName = 'unrelated-pinned-fixture.txt';
     const sessions = [];
     await withFixture(t, async f => {
       const root = await realpath(f.root);
@@ -461,10 +466,54 @@ for (const mode of ['native', 'dirty', 'canonical']) {
           await f.reopen();
           assert.notEqual(store, oldStore);
           assert.equal(store.resumeSessionId(agent.id), '15d81049-e995-4a29-b60c-35c7ae8dba5e');
+          if (canonicalFresh && !badFrame) {
+            deliveryId = randomUUID();
+            const createdAt = new Date().toISOString();
+            store.sqlite.transaction(() => {
+              store.sqlite.prepare(`
+                INSERT INTO communication_v4_next_run_deliveries (
+                  id, project_id, conversation_id, publisher_kind, publisher_user_id, publisher_label,
+                  idempotency_key, payload_hash, text, recipient_agent_ids_json, created_at
+                ) VALUES (?, ?, ?, 'operator', 'local-operator', 'User', ?, ?, ?, ?, ?)
+              `).run(deliveryId, chat.projectId, chat.id, randomUUID(),
+                createHash('sha256').update(pendingText).digest('hex'), pendingText, JSON.stringify([agent.id]), createdAt);
+              store.sqlite.prepare(`
+                INSERT INTO communication_v4_next_run_recipients
+                  (delivery_id, agent_id, recipient_label, state, created_at) VALUES (?, ?, ?, 'pending', ?)
+              `).run(deliveryId, agent.id, 'Staged fixture', createdAt);
+            })();
+            assert.deepEqual(new CoordinationV3Store(store.sqlite).pendingCommunicationV4NextRunDeliveries({
+              projectId:chat.projectId, conversationId:chat.id, agentId:agent.id,
+            }).map(row => row.id), [deliveryId]);
+            artifactId = randomUUID();
+            const body = Buffer.from(artifactName);
+            await publishManagedArtifactContentAsync(f.dataDir, chat.projectId, artifactId, body);
+            const artifact = {
+              id:artifactId, projectId:chat.projectId, agentId:agent.id, originAgentId:agent.id,
+              kind:'generated_file', path:artifactId + '.txt', summary:artifactName, mediaType:'text/plain',
+              createdAt:new Date().toISOString(), size:body.length, sha256:createHash('sha256').update(body).digest('hex'),
+            };
+            const assets = new AssetStore(f.dataDir);
+            assets.registerPublishedGeneratedArtifact(artifact, artifact);
+            store.recordProjectArtifact({ ...artifact, pinned:true, visibility:'published' });
+            assert.ok(store.getProjectContextArtifacts(chat.projectId, 100, chat.id).some(row => row.id === artifactId));
+            assert.ok(assets.authoritativeGeneratedArtifact(chat.projectId, artifact));
+          }
         }
         if (phase > 1) f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/direct-messages', {
           text:'Fixture input ' + phase, recipients:[{agentId:agent.id}], idempotencyKey:randomUUID(),
         }));
+        if (badFrame && phase === 2) {
+          const refusal = await until(async () => (await f.detail(agent.id)).runs
+            .find(run => run.title === 'Fixture input 2' && run.status === 'failed'), 'substituted frame refused');
+          await until(() => sessions[1] && !sessions[1].isAlive(), 'refused process drained');
+          const injection = store.sqlite.prepare(`
+            SELECT submitted_at, acknowledged_at FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'
+          `).get(refusal.id);
+          assert.deepEqual(injection, { submitted_at:null, acknowledged_at:null });
+          await assert.rejects(readFile(join(workspace, 'canonical-wire-2')), { code:'ENOENT' });
+          return;
+        }
         const settled = await f.settled(agent.id, previous).catch(async error => {
           t.diagnostic(JSON.stringify(store.sqlite.prepare('SELECT status, prompt_injection_state FROM scheduler_runs WHERE agent_id=?').all(agent.id)));
           t.diagnostic(JSON.stringify(store.readEvents(agent.id).map(entry => entry.event).filter(event => event.type === 'error')));
@@ -496,6 +545,12 @@ for (const mode of ['native', 'dirty', 'canonical']) {
           const packet = store.getProviderInput(runId, true);
           assert.equal(JSON.parse(receipt.receipt_json).checkpoint.sessionId, native.session);
           assert.match(packet.exactPrompt, /Fixture input/);
+          assert.equal(await readFile(join(workspace, 'canonical-wire-' + phase), 'utf8'), packet.exactPrompt);
+          if (phase === 2) {
+            assert.ok(!packet.exactPrompt.includes(pendingText) && !packet.exactPrompt.includes(artifactName));
+            assert.ok(!JSON.stringify(packet.sourceManifest).includes(deliveryId));
+            assert.ok(!JSON.stringify(packet.sourceManifest).includes(artifactId));
+          }
           receipts.push(native);
           continue;
         }
@@ -529,17 +584,24 @@ for (const mode of ['native', 'dirty', 'canonical']) {
         const events = store.readCommunicationEvents(chat.projectId)
           .filter(event => event.sender.kind === 'agent' && event.sender.agentId === agent.id);
         assert.deepEqual(events.map(event => event.eventId), receipts.map(receipt => receipt.eventId));
+        assert.equal(store.sqlite.prepare(`
+          SELECT state FROM communication_v4_next_run_recipients WHERE delivery_id=? AND agent_id=?
+        `).get(deliveryId, agent.id).state, 'pending');
         // A previous Run that lost acknowledgement must never be reconstructed.
         const previousRun = previous.at(-1);
         assert.equal(store.sqlite.prepare(`
           UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='turn'
         `).run(previousRun).changes, 1);
         await f.send(agent.id, 'Fixture input 3');
-        await until(() => {
-          const row = store.sqlite.prepare(`SELECT status FROM scheduler_runs
-            WHERE agent_id=? AND id NOT IN (SELECT value FROM json_each(?))`).get(agent.id, JSON.stringify(previous));
-          return row && row.status !== 'leased' && row.status !== 'running';
-        }, 'unverified canonical history is refused');
+        await f.reopen();
+        const held = store.sqlite.prepare(`
+          SELECT activation.state, injection.submitted_at FROM agent_activations activation
+          LEFT JOIN scheduler_run_activations attached ON attached.activation_id=activation.id
+          LEFT JOIN scheduler_prompt_injections injection ON injection.run_id=attached.run_id AND injection.kind='turn'
+          WHERE activation.agent_id=? AND json_extract(activation.payload_json,'$.communication.text')=?
+        `).get(agent.id, 'Fixture input 3');
+        assert.ok(held && ['pending', 'retry_pending', 'failed'].includes(held.state));
+        assert.equal(held.submitted_at, null);
         assert.equal(launches, 2);
         return;
       }
@@ -593,6 +655,12 @@ for (const mode of ['native', 'dirty', 'canonical']) {
             onRuntimeSpawned(handle) {
               launches++;
               options.onRuntimeSpawned(handle);
+              if (badFrame && phase === 2) {
+                const substitute = 'Substitute persisted frame';
+                assert.equal(store.sqlite.prepare(
+                  'UPDATE provider_inputs SET provider_prompt=?, prompt_hash=? WHERE scheduler_run_id=?',
+                ).run(substitute, createHash('sha256').update(substitute).digest('hex'), options.providerRun.runId).changes, 1);
+              }
             },
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id,
               STAGED_DIRTY_SEAL:dirtySeal ? 'yes' : 'no', STAGED_CANONICAL:canonicalFresh ? 'yes' : 'no' },

@@ -318,8 +318,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (Buffer.byteLength(frame) > turnOutputLimit) throw new Error("Antigravity headless input is too large");
     this.options.signal.throwIfAborted();
     input.assertCurrent?.();
-    input.beforeSubmit?.();
     this.staged?.assertSubmission(input.clientMessageId!, content);
+    input.beforeSubmit?.();
     const turn = { id: randomUUID(), input, outputBytes: 0, lifetime,
       timeout: setTimeout(() => this.fail("Antigravity headless did not observe native input"), startupTimeoutMs) };
     this.active = turn;

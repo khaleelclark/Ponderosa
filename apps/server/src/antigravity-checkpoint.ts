@@ -118,23 +118,24 @@ export function createAntigravityCheckpointStore(store: AgentStore) {
 
   return {
     assertSubmission(run: Run, owner: Pick<AntigravitySeal, "agentId" | "chatId" | "workspace">,
-      inputMessageId: string, content: string) {
+      inputMessageId: string, content: string, beforeJournal = false) {
       const refuse = () => new Error("Antigravity requires one current human input and its persisted default reply obligation.");
       const current = runById(run.runId);
       if (!current || current.fencing_token !== run.fence || current.status !== "running" ||
-          current.prompt_injection_state !== "injecting" || !matchingScope(current, owner)) throw refuse();
+          current.prompt_injection_state !== (beforeJournal ? "not_injected" : "injecting") || !matchingScope(current, owner)) throw refuse();
       const resolved = humanSource(current, owner, inputMessageId, "attached");
       if (!resolved) throw refuse();
       const { source } = resolved;
       const packet = store.getProviderInput(run.runId, true);
       const manifest = packet?.sourceManifest;
       const injection = sqlite.prepare(`
-        SELECT kind, state, activation_ids_json, exact_prompt, prompt_hash
+        SELECT kind, state, activation_ids_json, exact_prompt, prompt_hash, submitted_at
         FROM scheduler_prompt_injections WHERE run_id=? LIMIT 2
       `).all(run.runId) as { kind: string; state: string; activation_ids_json: string;
-        exact_prompt: string; prompt_hash: string }[];
+        exact_prompt: string; prompt_hash: string; submitted_at: string | null }[];
       if (injection.length !== 1 || injection[0]?.kind !== "turn" ||
-          injection[0].state !== "submitted" || injection[0].activation_ids_json !== JSON.stringify([source.id]) ||
+          injection[0].state !== (beforeJournal ? "pending" : "submitted") ||
+          (beforeJournal && injection[0].submitted_at !== null) || injection[0].activation_ids_json !== JSON.stringify([source.id]) ||
           typeof injection[0].exact_prompt !== "string" || hash(injection[0].exact_prompt) !== injection[0].prompt_hash ||
           packet?.schedulerRunId !== run.runId || packet.exactPrompt !== content || packet.promptHash !== hash(content) ||
           manifest?.schemaVersion !== 3 || manifest.conversationId !== owner.chatId ||
