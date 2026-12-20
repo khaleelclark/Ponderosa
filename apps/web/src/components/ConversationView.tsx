@@ -1281,7 +1281,7 @@ onClose: () => setAgentWorkOpen(false)}} />
             onOpenRecovery: onOpenVoiceReply ?? (id => onOpenAgent(id)),
             projectId: conversation.projectId,
             conversationId,
-            agents: voiceEligibleAgents(routingAgents, engines),
+            agents: voiceEligibleAgents(routingAgents, engines, healthByAgentId),
             selectedAgentId: commandTargetAgent?.conversationId === conversationId ? commandTargetAgent.id : undefined,
           } : undefined}
           draftStorageKey={chatStateKey(

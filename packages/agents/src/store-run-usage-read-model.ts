@@ -135,9 +135,11 @@ export class AgentRunUsageReadModel {
    * ordering for equal-time outcomes without hydrating unrelated audit data. */
   getRunHealthSummaries(agentId: string): Array<Pick<AgentRunDto,
     "id" | "status" | "reason" | "wakeCause" | "updatedAt"
-  >> {
+  > & { intakePinnedEngine?: AgentRunDto["engine"] }> {
     const rows = this.client.prepare(`
-      SELECT id, status, reason, wake_cause AS wakeCause, updated_at AS updatedAt
+      SELECT id, status, reason, wake_cause AS wakeCause, updated_at AS updatedAt,
+        (SELECT CASE WHEN status = 'running' THEN engine END FROM runs WHERE agent_id = ?
+          ORDER BY started_at DESC, id DESC LIMIT 1) AS intakePinnedEngine
       FROM runs WHERE agent_id = ? AND id IN (
         (SELECT id FROM runs WHERE agent_id = ?
           ORDER BY updated_at DESC, started_at DESC, id DESC LIMIT 1),
@@ -146,10 +148,12 @@ export class AgentRunUsageReadModel {
           ORDER BY updated_at DESC, started_at DESC, id DESC LIMIT 1)
       )
       ORDER BY started_at ASC, id ASC
-    `).all(agentId, agentId, agentId) as Array<Pick<AgentRunDto,
+    `).all(agentId, agentId, agentId, agentId) as Array<Pick<AgentRunDto,
       "id" | "status" | "reason" | "updatedAt"
-    > & { wakeCause: AgentRunDto["wakeCause"] | null }>;
-    return rows.map(row => ({ ...row, wakeCause: row.wakeCause ?? undefined }));
+    > & { wakeCause: AgentRunDto["wakeCause"] | null; intakePinnedEngine: AgentRunDto["engine"] | null }>;
+    return rows.map(row => ({
+      ...row, wakeCause: row.wakeCause ?? undefined, intakePinnedEngine: row.intakePinnedEngine ?? undefined,
+    }));
   }
 
   getRuns(agentId: string): AgentRunDto[] {

@@ -208,8 +208,10 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
 test('Antigravity plain-text intake follows the implicit Agent and preserves supported provider controls', {
   timeout: 60_000,
 }, async t => {
+  let store;
   const f = await fixture({
     webDist, diagnosticProvider: true, startDrained: true,
+    storeFactory: dataDir => (store = new AgentStore(dataDir)),
     nativeAdapterForEngine: async () => ({
       id: 'antigravity', displayName: 'Antigravity', trustedSystemPromptChannel: 'system',
       listModels: () => [{ id: 'controlled-model', label: 'Controlled Model' }], listEfforts: () => [],
@@ -332,6 +334,101 @@ test('Antigravity plain-text intake follows the implicit Agent and preserves sup
   await page.goto(`${origin}${agentPath}/${claude.id}?view=chat`);
   await assertAttachmentControl(false);
   await assertVoiceControls({ callDisabled: false, recording: true });
+  const upload = async agentId => f.ok(await f.api('POST', `/api/agents/${agentId}/attachments`,
+    Buffer.from('Controlled attachment'), {
+      'content-type': 'application/octet-stream', 'x-ponderosa-filename': 'retained.txt',
+      'x-ponderosa-media-type': 'text/plain',
+    }));
+  const retryAttachment = async (agentId, assetId, action) => {
+    const captureId = randomUUID();
+    const captureKey = 'ponderosa.submission.v1.' + captureId;
+    await page.evaluate(({ captureId, captureKey, agentId, projectId, assetId, action }) => {
+      const text = 'Attachment captured while Claude was eligible';
+      localStorage.setItem(captureKey, JSON.stringify({
+        version: 1, scope: 'agent:' + agentId, storageKey: 'ponderosa.chat.v1.draft.agent.' + agentId,
+        ownerId: localStorage.getItem('ponderosa.draft.owner.v1'),
+        clientId: captureId, projectId, createdAt: Date.now(), action, status: 'failed',
+        text, editorText: text, attachmentNames: ['retained.txt'], mentionedAgents: [], newAgentRequested: false,
+        pending: {
+          idempotencyKey: captureId, fingerprint: '0'.repeat(64), captureRevision: 0, text, editorText: text,
+          uploads: [{ scope: 'direct-agent', recipients: [{ agentId, attachmentIds: [assetId] }] }],
+          request: { recipientAgentIds: [agentId], runtime: { engine: 'claude', model: 'fixture', activeRunDelivery: action === 'send' ? 'steer' : 'queue' } },
+        },
+      }));
+      window.dispatchEvent(new CustomEvent('ponderosa-submission-retry', { detail: captureId }));
+    }, { captureId, captureKey, agentId, projectId: chat.projectId, assetId, action });
+    return captureKey;
+  };
+  const agyAsset = await upload(agy.id);
+  const claudeAsset = await upload(claude.id);
+  await page.goto(`${origin}${agentPath}/${agy.id}?view=chat`);
+  await assertAttachmentControl(true);
+  await page.evaluate(key => localStorage.removeItem(key), key);
+  const [override] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      response.url().endsWith(`/api/agents/${agy.id}/messages`)),
+    retryAttachment(agy.id, agyAsset.id, 'send'),
+  ]);
+  assert.equal(override.ok(), true, await override.text());
+  assert.equal(override.request().postDataJSON().engine, 'claude');
+  assert.equal(override.request().postDataJSON().model, 'fixture');
+  assert.deepEqual(override.request().postDataJSON().attachmentIds, [agyAsset.id]);
+  const now = new Date().toISOString();
+  store.sqlite.prepare(`INSERT INTO runs (id, agent_id, title, status, reason, engine, started_at, updated_at)
+    VALUES (?, ?, 'Controlled active Run', 'running', 'active_run', 'antigravity', ?, ?)`)
+    .run(randomUUID(), claude.id, now, now);
+  // A late update to an older completed Run must not become the intake pin.
+  store.sqlite.prepare(`INSERT INTO runs (id, agent_id, title, status, reason, engine, started_at, updated_at)
+    VALUES (?, ?, 'Prior Run', 'completed', 'turn_completed', 'claude', ?, ?)`)
+    .run(randomUUID(), claude.id, new Date(Date.parse(now) - 1000).toISOString(),
+      new Date(Date.parse(now) + 1000).toISOString());
+
+  const authoredCount = () => store.sqlite.prepare('SELECT count(*) AS n FROM runtime_communications').get().n;
+  const before = authoredCount();
+  const direct = `/api/agents/${claude.id}/messages`;
+  const chatDirect = `/api/conversations/${chat.id}/direct-messages`;
+  for (const [path, body] of [
+    [direct, { text: 'Pinned unsupported file', attachmentIds: [claudeAsset.id] }],
+    [direct, { text: 'Pinned queued file', attachmentIds: [claudeAsset.id], activeRunDelivery: 'queue' }],
+    [direct, { text: 'a'.repeat(10_001) }],
+    [chatDirect, { text: 'Pinned voice reply', recipients: [{ agentId: claude.id }], voiceReply: true }],
+    [chatDirect, { text: 'Pinned file', recipients: [{ agentId: claude.id, attachmentIds: [claudeAsset.id] }] }],
+    [`/api/conversations/${chat.id}/messages`, {
+      text: `#${claude.handle} ${'a'.repeat(10_001)}`,
+      recipientAgentMentions: [{ projectId: chat.projectId, agentId: claude.id, handle: claude.handle,
+        currentHandle: claude.handle, currentTitle: claude.title }],
+    }],
+  ]) {
+    const response = await f.api('POST', path, { ...body, engine: 'claude', idempotencyKey: randomUUID() });
+    assert.equal(response.status, 409, JSON.stringify(response.body));
+    assert.equal(response.body.code, 'antigravity_plain_text_required');
+  }
+  for (const extra of [{ document: { title: 'Document' } }, { artifactIds: ['synthetic-asset'] }]) {
+    const response = await f.api('POST', direct, { text: 'Unsupported envelope', ...extra });
+    assert.equal(response.status, 400);
+  }
+  assert.equal(authoredCount(), before, 'Unsupported stale-client input never enters canonical intake.');
+
+  // Load the projected running provider while keeping the saved Claude setting.
+  await page.goto(`${origin}${agentPath}/${claude.id}?view=chat`);
+  await assertAttachmentControl(true);
+  await assertVoiceControls({ callDisabled: true, recording: false });
+  let attemptedWrites = 0;
+  page.on('request', request => {
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && [direct, `/api/agents/${claude.id}/attachments`].includes(pathname)) attemptedWrites++;
+  });
+  for (const action of ['send', 'queue']) {
+    const captureKey = await retryAttachment(claude.id, claudeAsset.id, action);
+    await page.waitForFunction(key => {
+      const item = JSON.parse(localStorage.getItem(key));
+      return item?.status === 'failed' && item.error?.includes('Antigravity accepts plain text only');
+    }, captureKey);
+    await page.evaluate(key => localStorage.removeItem(key), captureKey);
+  }
+  assert.equal(attemptedWrites, 0, 'Queued and immediate retries must stop before upload or message POST.');
+  assert.equal(authoredCount(), before);
+
 });
 
 test('Branch templates use host inventory and disable an unavailable runtime', { timeout: 60_000 }, async t => {

@@ -465,6 +465,7 @@ export function AgentDetail({
       });
     },
   });
+  const pinnedEngine = assistantMessages ? undefined : projectedHealth?.intakePinnedEngine;
   const {
     cancelQueuedMessage,
     editQueuedMessage,
@@ -478,6 +479,7 @@ export function AgentDetail({
     projectId: detail?.agent.projectId,
     engine,
     savedEngine: detail?.agent.activeEngine,
+    pinnedEngine,
     model,
     effort,
     speed,
@@ -1159,11 +1161,11 @@ export function AgentDetail({
             ? engineCapability?.composerCapabilities
             : [],
           enableVoiceDictation: true,
-          plainTextOnly: () => engine?.id === "antigravity" || detail.agent.activeEngine === "antigravity",
+          plainTextOnly: () => (pinnedEngine ?? engine?.id ?? detail.agent.activeEngine) === "antigravity",
           voiceContext: tab === "chat" && detail.agent.conversationId ? {
             projectId: detail.agent.projectId,
             conversationId: detail.agent.conversationId,
-            agents: voiceEligibleAgents([detail.agent], engines),
+            agents: voiceEligibleAgents([detail.agent], engines, healthByAgentId),
             selectedAgentId: detail.agent.id,
             lockAgent: true,
             onOpenRecovery: onOpenVoiceReply ?? (() => setTab('chat')),

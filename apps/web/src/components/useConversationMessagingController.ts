@@ -374,8 +374,8 @@ export function useConversationMessagingController({
   const busy =
     spawn.isPending || sendToAgents.isPending || broadcast.isPending;
 
-  const antigravityAgentIds = useMemo(() => new Set(
-    routingAgents.filter(agent => agent.activeEngine === "antigravity").map(agent => agent.id),
+  const savedEngines = useMemo(() => new Map(
+    routingAgents.map(agent => [agent.id, agent.activeEngine]),
   ), [routingAgents]);
   const usesAntigravity = (
     agentIds: string[],
@@ -383,11 +383,10 @@ export function useConversationMessagingController({
     newAgentRequested: boolean,
     selectedEngine: string,
   ) => {
-    const selectedRuntimeApplies = broadcast
-      ? agentIds.length > 0
-      : newAgentRequested || agentIds.length <= 1;
-    return (selectedRuntimeApplies && selectedEngine === "antigravity") ||
-      agentIds.some(agentId => antigravityAgentIds.has(agentId));
+    if (!broadcast && (newAgentRequested || agentIds.length === 0) && selectedEngine === "antigravity") return true;
+    const override = broadcast || agentIds.length === 1 ? selectedEngine || undefined : undefined;
+    return agentIds.some(agentId =>
+      (healthByAgentId.get(agentId)?.intakePinnedEngine ?? override ?? savedEngines.get(agentId)) === "antigravity");
   };
 
   const plainTextOnly = (agentIds: string[], routingText: string, newAgentRequested: boolean) => {

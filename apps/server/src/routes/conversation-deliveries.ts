@@ -23,6 +23,7 @@ import type {
 } from "@ponderosa/agents";
 import { stableJson } from "@ponderosa/agents";
 import { ASSET_LIMITS, AssetError, type AssetStore } from "../assets.js";
+import { ANTIGRAVITY_PLAIN_TEXT_REQUIRED, pinnedIntakeEngine, requiresRichMessageIntake } from "../antigravity-intake.js";
 import { associatedAssetDto } from "../asset-contracts.js";
 import { cleanupUncommittedCommunicationArtifact } from "../communication-artifacts.js";
 import { leaseConversationDelivery, reconcileLeasedCommunicationReplay } from "../delivery-leases.js";
@@ -404,6 +405,12 @@ export function registerConversationDeliveryRoutes(
     if (attachmentOwners.some((agent) => !isActiveConversationAgent(agent, master))) {
       return reply.code(404).send({ error: "asset owner not found" });
     }
+    const rejectsRichIntake = () => recipientAgentIds.some(agentId =>
+      (pinnedIntakeEngine(store, agentId) ?? runtimeSelection.engine ?? store.getAgent(agentId)?.activeEngine) === "antigravity");
+    const richIntake = recipientAgentIds.length > 0 && requiresRichMessageIntake(
+      rawText, requestedAssets.length > 0 || requestedRecipientAttachments.some(entry => entry.attachmentIds.length > 0),
+    );
+    if (richIntake && rejectsRichIntake()) return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
     const leasedAgentIds = [...new Set([...recipientAgentIds, ...attachmentOwnerIds])];
     const attachmentUserIds = [...new Set([
       ...attachmentOwnerIds,
@@ -467,6 +474,7 @@ export function registerConversationDeliveryRoutes(
       const status = error instanceof AssetError ? error.statusCode : 409;
       return reply.code(status).send({ error: error instanceof Error ? error.message : "long-text artifact staging failed" });
     }
+    if (richIntake && rejectsRichIntake()) return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
     const artifactPreparationCompletedAt = performance.now();
     const communicationInput: CommunicationEvent = {
       eventId,
@@ -822,6 +830,12 @@ export function registerConversationDeliveryRoutes(
         });
       }
       agentIds = recipients.map(recipient => recipient.agentId);
+      const rejectsRichIntake = () => agentIds.some(agentId =>
+        (pinnedIntakeEngine(store, agentId) ?? runtimeSelection.engine ?? store.getAgent(agentId)?.activeEngine) === "antigravity");
+      const richIntake = requiresRichMessageIntake(
+        rawText, Boolean(request.body.voiceReply) || recipients.some(recipient => Boolean(recipient.attachmentIds?.length)),
+      );
+      if (richIntake && rejectsRichIntake()) return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
       if (recipients.some((recipient) => (recipient.attachmentIds ?? []).some((id) =>
         attachmentDeletionInProgress(recipient.agentId, id)))) {
         return reply.code(409).send({ error: "Asset deletion is in progress" });
@@ -854,6 +868,7 @@ export function registerConversationDeliveryRoutes(
         prepared = await prepareUserCommunicationText({
           projectId: master.projectId, communicationId: eventId, text: rawText, createdAt,
         });
+        if (richIntake && rejectsRichIntake()) return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
         const communication: CommunicationEvent = {
           eventId, schemaVersion: 2, projectId: master.projectId, conversationId: master.id,
           sender: { kind: "user", userId: "local-operator" }, intent: "user_dm",

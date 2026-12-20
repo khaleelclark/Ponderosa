@@ -1,6 +1,7 @@
 import { canonicalizeProviderText, shouldBackTextWithArtifact } from "@ponderosa/core";
 import type {
   AgentDto,
+  AgentHealthDto,
   EffortOption,
   EngineDto,
   ProjectDto,
@@ -25,12 +26,18 @@ export function antigravityMessageUnavailableReason(text: string, hasAttachments
   }
 }
 
-/** Calls need an admitted provider for the Agent's saved runtime. Dictation is local. */
-export function voiceEligibleAgents(agents: readonly AgentDto[], engines: readonly EngineDto[]): AgentDto[] {
+/** Calls use the pinned Run or the saved Agent runtime. Dictation is local. */
+export function voiceEligibleAgents(
+  agents: readonly AgentDto[],
+  engines: readonly EngineDto[],
+  healthByAgentId?: ReadonlyMap<string, AgentHealthDto>,
+): AgentDto[] {
   const ready = new Map(engines.filter(engineIsAvailable).map(engine => [engine.id, engine]));
   return agents.filter(agent => {
-    const engine = ready.get(agent.activeEngine);
-    return Boolean(engine && engine.id !== "antigravity" && !runtimeModelUnavailableReason(engine, agent.model ?? ""));
+    const pinned = healthByAgentId?.get(agent.id)?.intakePinnedEngine;
+    const engine = ready.get(pinned ?? agent.activeEngine);
+    return Boolean(engine && engine.id !== "antigravity" &&
+      (pinned || !runtimeModelUnavailableReason(engine, agent.model ?? "")));
   });
 }
 

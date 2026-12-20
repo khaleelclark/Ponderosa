@@ -42,7 +42,7 @@ import {
   type PersistentRuntimeTeardown,
 } from "../app-contracts.js";
 import type { createAgentEventService } from "../agent-event-service.js";
-import type { createCommunicationArtifactAuthority } from "../communication-artifacts.js";
+import { cleanupUncommittedCommunicationArtifact, type createCommunicationArtifactAuthority } from "../communication-artifacts.js";
 import {
   ProviderAdapterBoundaryError,
   type createEngineControlPlane,
@@ -76,6 +76,7 @@ import { prepareAgentRun, PromptContractAdmissionChanged } from "./agent-run-pre
 import { startProviderRunExecution } from "./provider-run-executor.js";
 import { canonicalDefaultReplyRoute } from "../required-reply-route.js";
 import { ProviderDisabledError } from "../provider-admission.js";
+import { ANTIGRAVITY_PLAIN_TEXT_REQUIRED, pinnedIntakeEngine, requiresRichMessageIntake } from "../antigravity-intake.js";
 
 type ArtifactAuthority = ReturnType<typeof createCommunicationArtifactAuthority>;
 type EngineControlPlane = ReturnType<typeof createEngineControlPlane>;
@@ -643,6 +644,12 @@ export function registerAgentMessageRunRoute(
       if (!text && requestedAttachmentIds.length === 0 && stagedDraftIds.length === 0) {
         return reply.code(400).send({ error: "text or an attachment is required" });
       }
+      const richIntake = !internalV3Dispatch && requiresRichMessageIntake(
+        text, requestedAttachmentIds.length > 0 || stagedDraftIds.length > 0,
+      );
+      if (richIntake && runtimeEngineId === "antigravity") {
+        return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
+      }
       if (internalV3Dispatch) {
         const workspaceIssue = await reconcileProjectWorkspace(project, agent);
         if (workspaceIssue) {
@@ -836,6 +843,15 @@ export function registerAgentMessageRunRoute(
       // at intake, and let a prior receipt win before either lane writes.
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
+      if (richIntake && !assistantDirectInput && pinnedIntakeEngine(store, agent.id) === "antigravity") {
+        cleanupUncommittedCommunicationArtifact({
+          projectId: project.id, artifact: userTextArtifact,
+          runtimeArtifact: artifactId => coordinationV3.runtimeArtifact(artifactId),
+          removeRuntimeArtifactReservation: (projectId, artifactId) =>
+            assets.removeRuntimeArtifactReservation(projectId, artifactId),
+        });
+        return reply.code(409).send(ANTIGRAVITY_PLAIN_TEXT_REQUIRED);
+      }
       const intendedCommunicationEventId = proposedCommunication?.eventId;
       const activeIntakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
         !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
