@@ -47,6 +47,20 @@ test('a previous CLI catalog cannot replace newly observed executing-client inve
   assert.equal(current, engine);
 });
 
+test('project inventory retains exact effort labels and cannot replace a blocked provider diagnostic', () => {
+  const engine = { ...provider('antigravity'), modelDiscovery: true, models: [], efforts: [] };
+  const efforts = [{ id: 'high', label: 'Provider High' }];
+  const catalog = { engineId: 'antigravity', cliVersion: 'fixture', models: [
+    { id: 'discovered', label: 'Discovered Model', supportedEffortLevels: ['high'], efforts },
+    { id: 'without-effort', label: 'Without Effort', efforts: [] },
+  ] };
+  const [project] = enginesWithModelCatalog([engine], catalog);
+  assert.deepEqual(runtimeControlState(project, { model: 'discovered', effort: '' }).efforts, efforts);
+  assert.deepEqual(runtimeControlState(project, { model: 'without-effort', effort: '' }).efforts, []);
+  const blocked = { ...engine, enabled: false, managedRuntimeBlocked: true, modelDiscovery: false };
+  assert.equal(enginesWithModelCatalog([blocked], catalog)[0], blocked);
+});
+
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';

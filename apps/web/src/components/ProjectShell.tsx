@@ -301,7 +301,6 @@ export function ProjectShell({
         }, { replace: true })}
         engines={projectEngines}
         engineCapabilities={engineCapabilities}
-        onRefreshCapabilities={refreshCapabilities}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
         projectAgents={agents}

@@ -137,12 +137,13 @@ function conversationComposerRuntime(
       })
     | undefined,
   engineCapabilities: ProjectEngineCapabilitiesDto[],
+  model?: string,
 ): {
   commands: EngineCommand[];
   capabilities: ProjectEngineCapabilitiesDto["composerCapabilities"];
 } {
   const discovered = engineCapabilities.find(
-    item => item.engineId === engine?.id,
+    item => item.engineId === engine?.id && (!model || !item.selectedModel || item.selectedModel === model),
   );
   return {
     commands: discovered?.commands ?? [],

@@ -124,7 +124,6 @@ export function ConversationView({
   onClearMessageFocus,
   engines,
   engineCapabilities,
-  onRefreshCapabilities,
   statusByAgentId,
   healthByAgentId,
   projectAgents,
@@ -150,11 +149,6 @@ export function ConversationView({
   onClearMessageFocus(): void;
   engines: EngineDto[];
   engineCapabilities: ProjectEngineCapabilitiesDto[];
-  onRefreshCapabilities(context?: {
-    engineId?: string;
-    model?: string;
-    agentId?: string;
-  }): Promise<unknown> | unknown;
   statusByAgentId: Map<string, AgentStatus>;
   healthByAgentId: Map<string, AgentHealthDto>;
   projectAgents: AgentDto[];
@@ -580,6 +574,14 @@ export function ConversationView({
   });
 
   const activeEngine = engines.find(candidate => candidate.id === engine);
+  const composerCapabilitiesQuery = useQuery({
+    queryKey: queryKeys.engines.capabilitySelection(conversation?.projectId, undefined, activeEngine?.id, model || undefined),
+    queryFn: () => api.getEngineCapabilities(conversation!.projectId, {
+      engineId: activeEngine!.id, model: model || undefined, refresh: true,
+    }),
+    enabled: false,
+    retry: false,
+  });
   const project = conversation
     ? projectsQuery.data?.find(
         (candidate: ProjectDto) => candidate.id === conversation.projectId,
@@ -743,9 +745,11 @@ export function ConversationView({
 
   const composerRuntime = conversationComposerRuntime(
     activeEngine,
-    engineCapabilities,
+    composerCapabilitiesQuery.data ?? engineCapabilities,
+    model,
   );
-  const composerCommands = commandTargetAgent
+  const composerCommands = commandTargetAgent &&
+    engineIsAvailable(engines.find(candidate => candidate.id === commandTargetAgent.activeEngine))
     ? (commandCapabilitiesQuery.data?.find(
         item => item.engineId === commandTargetAgent.activeEngine,
       )?.commands ?? [])
@@ -1315,7 +1319,9 @@ onClose: () => setAgentWorkOpen(false)}} />
           onCommandTargetAgentIdChange={setCommandTargetAgentId}
           capabilities={composerRuntime.capabilities}
           onCapabilitiesOpen={() =>
-            onRefreshCapabilities({ engineId: activeEngine?.id, model })
+            activeEngine && engineIsAvailable(activeEngine)
+              ? composerCapabilitiesQuery.refetch({ cancelRefetch: false })
+              : undefined
           }
           onCommand={
             commandTargetAgent

@@ -21,7 +21,7 @@ import type { SelectChangeEvent } from "@mui/material/Select";
 import type { AgentDto, ConversationDto, EngineDto, ProjectDto, CreateAgentRequest } from "@ponderosa/core";
 import { normalizeAgentRole } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
@@ -29,6 +29,7 @@ import {
   effortSelectionIsCompatible,
   engineUnavailableReason,
   engineIsAvailable,
+  enginesWithModelCatalog,
   modelSelectionIsCompatible,
   soleAvailableEngineId,
   resolveRuntimeSelection,
@@ -36,6 +37,7 @@ import {
 } from "../conversationEngine";
 import { useAgentPresets, useConversation, useWorkspacePreferences } from "../hooks/queries";
 import { useProjectAgents, useProjectConversations } from "../hooks/useProjectCollections";
+import { useEngineModelCatalogs } from "../hooks/useEngineModelCatalogs";
 import { pickAgentName } from "../parkNames";
 import { queryKeys } from "../queryKeys";
 import { fixedCreateConversationMatchesProject } from "../routeRegistry";
@@ -99,7 +101,7 @@ export interface AgentCreateSurfaceProps extends AgentCreateFormProps {
 
 export function AgentCreateForm({
   projects,
-  engines,
+  engines: registeredEngines,
   initialProjectId,
   fixedProjectId,
   fixedConversationId,
@@ -125,6 +127,8 @@ export function AgentCreateForm({
   );
   const deferredWorkflowChat = Boolean(workflowDestination);
   const projectId = workflowDestination ? workflowDestination.chat?.projectId ?? "" : selectedProjectId;
+  const { catalogs } = useEngineModelCatalogs(projectId || undefined, registeredEngines);
+  const engines = useMemo(() => enginesWithModelCatalog(registeredEngines, catalogs), [registeredEngines, catalogs]);
   const project = projects.find(candidate => candidate.id === projectId);
   const fixedConversationRequested = Boolean(
     fixedConversationId && projectId === (fixedProjectId ?? initialProjectId),
@@ -454,7 +458,7 @@ export function AgentCreateForm({
       </FormControl>
       <EngineModelEffortFields
         engine={settingsEngine}
-        disabled={workflowFieldsLocked}
+        disabled={workflowFieldsLocked || !engineIsAvailable(activeEngine)}
         selection={{ model, effort }}
         optionSelection={workflowSetup ? resolvedDefaults : undefined}
         onChange={selection => {

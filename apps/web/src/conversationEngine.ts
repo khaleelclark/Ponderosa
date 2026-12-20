@@ -229,7 +229,8 @@ export function enginesWithModelCatalog(
   if (!catalog) return engines;
   if (Array.isArray(catalog)) return catalog.reduce((current, entry) => enginesWithModelCatalog(current, entry), engines);
   return engines.map(engine => {
-    if (engine.id !== catalog.engineId || (engine.cliVersion && engine.cliVersion !== catalog.cliVersion)) return engine;
+    if (engine.id !== catalog.engineId || !engineCanDiscover(engine) || engine.modelDiscovery === false ||
+      (engine.cliVersion && engine.cliVersion !== catalog.cliVersion)) return engine;
     const defaultModel = catalog.models.find(model => model.isDefault)
       ?? catalog.models.find(model => model.id === engine.defaultModel)
       ?? catalog.models.find(model => model.id);
@@ -241,7 +242,7 @@ export function enginesWithModelCatalog(
       modelCatalogFetchedAt: catalog.fetchedAt,
       models: catalog.models.map(model => ({
         ...model,
-        ...(model.supportedEffortLevels
+          ...(model.efforts === undefined && model.supportedEffortLevels
           ? { efforts: model.supportedEffortLevels.map(effort => ({ id: effort, label: effort })) }
           : {}),
       })),

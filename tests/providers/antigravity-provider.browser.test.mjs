@@ -33,7 +33,11 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
     nativeAdapterForEngine: async () => ({
       id: 'antigravity', displayName: 'Antigravity', trustedSystemPromptChannel: 'system',
       modelSpecificEfforts: true, listModels: () => [], listEfforts: () => [],
-      discoverModelCatalog: async () => ({ models, cliVersion: 'fixture', configurationKey: 'fixture' }),
+      discoverModelCatalog: async cwd => ({
+        models: cwd === process.cwd() ? models : models.map(model => model.id === 'catalog-first'
+          ? { ...model, label: 'Project Catalog First' } : model),
+        cliVersion: 'fixture', configurationKey: 'fixture',
+      }),
       async *seed() { yield { type: 'turn_done', terminalStatus: 'completed' }; },
       async *continue() { throw new Error('Unexpected continuation'); },
     }),
@@ -69,6 +73,18 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   }, { 'idempotency-key': randomUUID() }));
   await page.getByRole('tab', { name: 'Chat', exact: true }).click();
   assert.match(await runtime.getAttribute('aria-label'), /Catalog Second/);
+  const [capabilityRead] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith('/engine-capabilities') && url.searchParams.get('refresh') === 'true';
+    }),
+    page.getByRole('button', { name: 'Add Attachment Or Capability' }).click(),
+  ]);
+  const scope = new URL(capabilityRead.url()).searchParams;
+  assert.equal(scope.get('engineId'), 'antigravity');
+  assert.equal(scope.get('model'), 'catalog-second');
+  assert.deepEqual((await capabilityRead.json())[0].composerCapabilities, []);
+  await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: 'Agents', exact: true }).click();
   await page.getByRole('button', { name: 'Add Agents', exact: true }).click();
   await page.getByRole('button', { name: 'Create New Agent' }).click();
@@ -88,6 +104,25 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   assert.equal(member.activeEngine, 'antigravity');
   assert.equal(member.model, 'catalog-first');
 
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === `/api/projects/${projectId}/engine-models/antigravity`),
+    page.goto(`${origin}/create/agent?surface=workspace&project=${projectId}&chat=${chatId}&manager=${member.id}`),
+  ]);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Catalog Worker');
+  const workerModel = page.getByRole('combobox', { name: 'Model', exact: true });
+  await workerModel.click();
+  await page.getByRole('option', { name: 'Project Catalog First', exact: true }).click();
+  const [workerResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === `/api/projects/${projectId}/agents`
+      && response.request().method() === 'POST'),
+    page.getByRole('button', { name: 'Create Agent', exact: true }).click(),
+  ]);
+  assert.equal(workerResponse.ok(), true);
+  const worker = await workerResponse.json();
+  assert.equal(worker.activeEngine, 'antigravity');
+  assert.equal(worker.model, 'catalog-first');
+  assert.equal(worker.managerAgentId, member.id);
+  assert.equal(worker.conversationId, chatId);
 
   await page.goto(origin + '/settings/providers');
   const provider = page.getByText('Antigravity', { exact: true }).locator('xpath=ancestor::div[contains(@class,"MuiPaper-root")][1]');
@@ -135,6 +170,54 @@ test('New Chat, Agent presets and Assistant use discovered Antigravity models', 
   await voiceOptions.click();
   assert.equal(await call.isDisabled(), true);
   await page.getByRole('menuitem', { name: /Dictation/ }).waitFor();
+});
+
+test('Branch templates use host inventory and disable an unavailable runtime', { timeout: 60_000 }, async t => {
+  const f = await fixture({
+    webDist,
+    nativeAdapterForEngine: async () => ({
+      id: 'antigravity', displayName: 'Antigravity', modelSpecificEfforts: true, trustedSystemPromptChannel: 'system',
+      listModels: () => [], listEfforts: () => [],
+      discoverModelCatalog: async cwd => ({
+        models: [{ id: 'catalog-model', label: cwd === process.cwd() ? 'Host Model' : 'Branch Project Model',
+          kind: 'alias', source: 'provider-probe', isDefault: true, efforts: [] }],
+        cliVersion: 'fixture', configurationKey: 'fixture',
+      }),
+    }),
+  });
+  t.after(() => f.dispose());
+  const origin = await f.listen();
+  assert.equal(f.ok(await f.api('GET', '/api/engines'))[0].defaultModel, 'catalog-model');
+  const branch = f.ok(await f.api('POST', '/api/branches', { name: 'Scoped model fixture', idempotencyKey: randomUUID() }));
+  const definition = {
+    schema: 'ponderosa.branch.v1', name: branch.name, trigger: { kind: 'manual' }, entry: 'work',
+    steps: [{ id: 'work', kind: 'agent', label: 'Model fixture step', instructions: 'Review the synthetic input.',
+      target: { kind: 'ephemeral_agent', templateRef: 'temp' } }], controls: [], edges: [],
+    policy: { maxConcurrentExecutions: 1, failure: { action: 'stop' } },
+    templates: { temp: { schema: 'ponderosa.agent-package.v1', mode: 'template', kind: 'agent', exportedAt: new Date().toISOString(),
+      sourceLabel: 'Fixture', rootRef: 'root', agents: [{ ref: 'root', title: 'Fixture Agent', engine: 'default', model: 'catalog-model',
+        managementPermissions: { allowAutomaticDescendantDeletion: false, allowAutomaticDescendantReorganization: false } }] } },
+  };
+  f.ok(await f.api('POST', '/api/branches/deploy', {
+    branchId: branch.id, chatId: '', expectedVersionId: '', idempotencyKey: randomUUID(), definition,
+    bindings: { agents: {}, directories: {}, engines: { default: 'antigravity' } },
+  }));
+  const page = await browserPage(t);
+  const openSettings = async () => {
+    await page.goto(`${origin}/branches?branch=${branch.id}&tab=workflow`);
+    await page.getByText('Model fixture step', { exact: true }).click();
+    await page.getByRole('button', { name: 'AI Settings' }).click();
+  };
+  await openSettings();
+  const model = page.locator('[data-branch-field="model"]').getByRole('combobox');
+  await model.waitFor();
+  assert.match(await model.textContent(), /Host Model/);
+  assert.equal(await model.isEnabled(), true);
+  assert.equal(await page.locator('[data-branch-field="effort"]').count(), 0);
+  f.ok(await f.api('PATCH', '/api/engines/antigravity', { enabled: false }));
+  await openSettings();
+  assert.equal(await model.getAttribute('aria-disabled'), 'true');
+  assert.equal(f.turns.length, 0);
 });
 
 test('managed-runtime blocker permits a sign-in diagnostic and the saved provider can be turned off', {
