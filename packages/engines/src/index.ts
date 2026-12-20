@@ -92,8 +92,10 @@ export function defaultEngineRegistrations(
           return { authenticated: false };
         }
         antigravityModels = [];
+        if (!options?.onRuntimeSpawned) return { authenticated: false, status: "unknown", reason: "probe_failed" };
         const status = await probeAntigravityAuthentication({
-          ...antigravity, ...options, signal: options?.signal ?? AbortSignal.timeout(18_000),
+          ...antigravity, onRuntimeSpawned: options.onRuntimeSpawned,
+          signal: options.signal ?? AbortSignal.timeout(18_000),
         });
         if (status.authenticatedReadiness === "authenticated") {
           antigravityModels = status.models ?? [];
