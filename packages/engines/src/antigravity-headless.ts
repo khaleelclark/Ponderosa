@@ -94,6 +94,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   private closed = false;
   private freshOnly = false;
   private rootDrain?: Promise<void>;
+  private transportClose?: Promise<void>;
   private finishRootDrain?: () => void;
   private initialized = false;
   private stagedInit?: (ready: boolean) => void;
@@ -258,7 +259,14 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     await this.closeTransport();
   }
 
-  private async closeTransport(): Promise<void> {
+  private closeTransport(): Promise<void> {
+    return this.transportClose ??= this.drainTransport().catch(error => {
+      this.transportClose = undefined;
+      throw error;
+    });
+  }
+
+  private async drainTransport(): Promise<void> {
     this.closed = true;
     this.stagedInit?.(false);
     this.clearTurn();

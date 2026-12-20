@@ -13,13 +13,17 @@ const { writeSync } = require("node:fs");
 assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
 assert.ok(process.argv.includes("--no-server"));
 assert.ok(process.argv.includes("--disable-slash-commands"));
-assert.deepEqual(process.argv.slice(-4), ["--input-format", "stream-json", "--output-format", "stream-json"]);
-const session = "inert-conversation";
+const staged = process.argv.includes("--agent");
+assert.deepEqual(process.argv.slice(staged ? -6 : -4, staged ? -2 : undefined),
+  ["--input-format", "stream-json", "--output-format", "stream-json"]);
+const session = staged ? "36d12844-6aa6-4c01-863c-77a093849592" : "inert-conversation";
 const send = event => process.stdout.write(JSON.stringify(event) + "\\n");
 const step = (step_index, step_type, extra) => send({ event:"step_update", step_update:{
   conversation_id: session, step_index, state:"DONE", step_type, ...extra,
 }});
-send({ event:"init", conversation_id:session, init:{cwd:process.cwd()} });
+send({ event:"init", conversation_id:session, init:{
+  cwd:process.cwd(), ...(staged ? {permission_mode:"request-review", agent:"fixture-agent"} : {}),
+} });
 let received = 0;
 createInterface({ input: process.stdin }).on("line", line => {
   const turn = ++received, { event, message } = JSON.parse(line);
@@ -35,6 +39,11 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (message.content === "no acceptance") { result(turn); return; }
   step((turn - 1) * 2, "user_input");
+  if (message.content === "hold during tool") {
+    step(1, "tool", { state:"ACTIVE" });
+    step(2, "agent_response", { text_delta:"answer " + turn });
+    return;
+  }
   step((turn - 1) * 2 + 1, "agent_response", {text_delta:"answer " + turn});
   if (message.content === "hold") return;
   if (message.content === "exit without result") process.exit(0);
@@ -211,4 +220,27 @@ test("headless acceptance deadline revokes the fresh broker and leaves the outco
   assert.match(events.at(-1).message, /timed out after native input/);
   await session.close();
   assert.equal(session.isAlive(), false);
+});
+
+
+test("headless Stop and host teardown share one drain while staged tool activity is in progress", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const drained = [];
+  const session = AntigravityHeadlessSession.openStagedRun(bin, {
+    ...options, providerRun: { runId: "fixture-run", fence: 1 },
+  }, {
+    agent: "fixture-agent",
+    settings: { permissions: { allow: [], ask: [], deny: [] } },
+    lifetime: { openAfterOrderedInput() {}, revoke() {} },
+    assertSubmission() {},
+    onDrained(checkpoint) { drained.push(checkpoint); },
+  });
+  const iterator = session.events[Symbol.asyncIterator]();
+  await session.startTurn({ prompt: "hold during tool", kind: "user_message", clientMessageId: "fixture-input" });
+  assert.deepEqual((await iterator.next()).value, { type: "text", delta: "answer 1" });
+  await Promise.all([session.interrupt(), session.close(), session.close()]);
+  assert.equal((await iterator.next()).value.terminalStatus, "unknown");
+  assert.equal((await iterator.next()).done, true);
+  assert.equal(session.isAlive(), false);
+  assert.deepEqual(drained, [undefined]);
 });
