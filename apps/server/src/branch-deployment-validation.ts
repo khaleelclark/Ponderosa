@@ -35,26 +35,7 @@ export function validateLocalBranchDeployment(context: { branches: BranchStore; 
       throw new BranchValidationError('Persistent Agents must belong to a persistent Chat in this Branch', {nodeId:step?.id??recovery?.id,section:step?'task':recovery?'failure':'settings',field:step?'target':'failure.agentRef'});
     }
   }
-  if(!packageInstall || branch.enabled){
-    const checkRecovery=(policy:import('@ponderosa/core').BranchFailurePolicy|undefined,nodeId?:string)=>{
-      if(policy?.action!=='recover')return;
-      const issue=branches.workflowDispatchIssue(store.getAgent(input.bindings.agents[policy.agentRef]??'')?.activeEngine);
-      if(issue)throw new BranchValidationError(issue,{nodeId,section:nodeId?'failure':'settings',field:'failure.agentRef'});
-    };
-    checkRecovery(input.definition.policy.failure);
-    for(const step of input.definition.steps){
-      checkRecovery(step.failure,step.id);
-      if(step.kind!=='agent')continue;
-      const target=step.target;
-      if('ref' in target){
-        const issue=branches.workflowDispatchIssue(store.getAgent(input.bindings.agents[target.ref]??'')?.activeEngine);
-        if(issue)throw new BranchValidationError(issue,{nodeId:step.id,section:'task',field:'target'});
-      }else for(const member of input.definition.templates?.[target.templateRef]?.agents??[]){
-        const issue=branches.workflowDispatchIssue(input.bindings.engines?.[member.engine]);
-        if(issue)throw new BranchValidationError(issue,{nodeId:step.id,section:'agent_setup',field:'engine',templateMemberRef:member.ref});
-      }
-    }
-  }
+  if(!packageInstall || branch.enabled)branches.assertWorkflowTargetsEligible(input.definition,input.bindings);
   for(const step of input.definition.steps)if(step.kind==='branch_call' && !branches.getBranch(input.bindings.branches?.[step.branchRef]??''))throw new BranchValidationError(`Branch "${input.definition.name}" · Step "${step.label??step.id}": Called Branch is missing or unavailable. Choose an existing Branch.`, {nodeId:step.id,section:'task',field:'branchRef'});
   for(const template of Object.values(input.definition.templates??{}))for(const member of template.agents){const engine=input.bindings.engines?.[member.engine];if(!engine||(context.engineAvailable&&!context.engineAvailable(engine))){const step=input.definition.steps.find(step=>step.kind==='agent'&&'templateRef'in step.target&&input.definition.templates?.[step.target.templateRef]===template);throw new BranchValidationError('Template engine is unavailable',{nodeId:step?.id,section:'agent_setup',field:'engine',templateMemberRef:member.ref});}}
   if(input.definition.trigger.kind==='manual')return undefined;

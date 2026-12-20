@@ -116,6 +116,26 @@ export class BranchStore {
   private agentDispatchIssue(agentId: string): string | undefined {
     return this.workflowDispatchIssue(this.row('SELECT active_engine FROM agents WHERE id=? AND deleted_at IS NULL',agentId)?.active_engine);
   }
+  assertWorkflowTargetsEligible(definition: BranchDefinition, bindings: BranchBindings): void {
+    const checkRecovery=(policy:BranchDefinition['policy']['failure']|undefined,nodeId?:string)=>{
+      if(policy?.action!=='recover')return;
+      const id=bindings.agents[policy.agentRef],issue=id&&this.agentDispatchIssue(id);
+      if(issue)throw new BranchValidationError(issue,{nodeId,section:nodeId?'failure':'settings',field:'failure.agentRef'});
+    };
+    checkRecovery(definition.policy.failure);
+    for(const step of definition.steps){
+      checkRecovery(step.failure,step.id);
+      if(step.kind!=='agent')continue;
+      const target=step.target;
+      if('ref' in target){
+        const id=bindings.agents[target.ref],issue=id&&this.agentDispatchIssue(id);
+        if(issue)throw new BranchValidationError(issue,{nodeId:step.id,section:'task',field:'target'});
+      }else for(const member of definition.templates?.[target.templateRef]?.agents??[]){
+        const issue=this.workflowDispatchIssue(bindings.engines?.[member.engine]);
+        if(issue)throw new BranchValidationError(issue,{nodeId:step.id,section:'agent_setup',field:'engine',templateMemberRef:member.ref});
+      }
+    }
+  }
   /** Owning transaction for compound domain operations; nested store calls share its unit. */
   unitTransaction<T>(operation: () => T): {():T; deferred:()=>T; immediate:()=>T; exclusive:()=>T} {
     const invoke = (mode: 'deferred'|'immediate'|'exclusive'): T => {
@@ -1934,7 +1954,8 @@ export class BranchStore {
           AND json_extract(c.result_json,'$.retryAt')>?)
         AND EXISTS(SELECT 1 FROM branch_attempts a WHERE a.step_execution_id=r.step_execution_id AND a.state='prepared' AND a.cancel_requested=0 AND a.available_at<=? AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)) ORDER BY CASE WHEN r.rowid>? THEN 0 ELSE 1 END,r.rowid LIMIT 1`, now, now, this.provisionCursor);
     if(rows.length)this.provisionCursor=rows[0]!.position;
-    return rows.filter(r=>!branchAdmissionHoldsExecution(this.sqlite, r.execution_id)).filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceRelease(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
+    // Select by ownership first so the worker can settle a provider refusal and keep committed custody.
+    return rows.filter(r=>!branchAdmissionHoldsExecution(this.sqlite, r.execution_id)).filter(r=>{const expert=readBranchExpertCopy(this.sqlite,r.execution_id,r.step_execution_id);return !(expert?.accessReview&&(!expert.accessChoice||!expert.consent))&&!expert?.snapshotRetryHeld;}).filter(r=>(this.resourceReleaseAuthority(r.step_execution_id,r.creation_key)==='ready'||this.resourceCaptureJournal(r.step_execution_id)?.state==='capturing'&&this.resourceOperation(r.step_execution_id,'import')?.state==='completed')&&!['chat','import'].some(phase=>['running','unknown'].includes(this.resourceOperation(r.step_execution_id,phase as 'chat'|'import')?.state))).map(r => {
       const execution = this.execution(r.execution_id)!;
       const bindings=this.bindings(execution),expert=readBranchExpertCopy(this.sqlite,execution.id,r.step_execution_id);
       if(expert)return {branchId:execution.branchId,executionId:execution.id,workingDirectory:'',defaultEngine:'',
@@ -1981,7 +2002,24 @@ export class BranchStore {
       this.selectedWrite(executionId);
     })();
   }
+  resourceDispatchIssue(stepExecutionId:string):string|undefined {
+    if(!this.workflowDispatchBlocked)return;
+    const resource=this.row("SELECT * FROM branch_resources WHERE step_execution_id=? AND state='reserved'",stepExecutionId);
+    if(!resource)return;
+    const execution=this.execution(resource.execution_id)!;
+    const expert=readBranchExpertCopy(this.sqlite,execution.id,stepExecutionId);
+    const members=this.rows('SELECT agent_id FROM branch_resource_members WHERE step_execution_id=?',stepExecutionId);
+    const memberIssue=members.map(member=>this.agentDispatchIssue(member.agent_id)).find(Boolean);
+    if(memberIssue)return memberIssue;
+    if(expert)return this.agentDispatchIssue(expert.sourceAgentId);
+    const template=this.definition(execution).templates?.[resource.template_ref],bindings=this.bindings(execution);
+    return template?.agents.map(member=>this.workflowDispatchIssue(bindings.engines?.[member.engine])).find(Boolean);
+  }
   resourceRelease(stepExecutionId:string,creationKey?:string):'ready'|'waiting'|'fenced' {
+    const authority=this.resourceReleaseAuthority(stepExecutionId,creationKey);
+    return authority==='ready'&&this.resourceDispatchIssue(stepExecutionId)?'fenced':authority;
+  }
+  private resourceReleaseAuthority(stepExecutionId:string,creationKey?:string):'ready'|'waiting'|'fenced' {
     const r=this.row(`SELECT r.*,e.branch_id,e.cancel_requested,e.state execution_state,b.deleting,b.chat_id owner_chat_id FROM branch_resources r
       JOIN branch_executions e ON e.id=r.execution_id JOIN branches b ON b.id=e.branch_id WHERE r.step_execution_id=?`,stepExecutionId);
     if(r&&this.row("SELECT 1 FROM branch_checkpoints WHERE execution_id=? AND kind='tree_historical_rewind'",r.execution_id)){
@@ -2428,10 +2466,19 @@ export class BranchStore {
       this.aggregate(execution.id, now);
     })();
   }
-  resourceRejected(stepExecutionId: string, error: string): void {
+  resourceRejected(stepExecutionId: string, error: string, providerIneligible=false): void {
     this.unitTransaction(()=>{
       const attempt=this.row("SELECT * FROM branch_attempts WHERE step_execution_id=? ORDER BY number DESC LIMIT 1",stepExecutionId);
-      if(attempt?.state==='prepared' && !attempt.cancel_requested && !this.row("SELECT 1 FROM branch_resource_members m JOIN agents a ON a.id=m.agent_id WHERE m.step_execution_id=? AND a.deleted_at IS NULL",stepExecutionId)) this.finish(attempt.id,{failed:true,output:branchText(error)},new Date().toISOString());
+      if(attempt?.state!=='prepared'||attempt.cancel_requested)return;
+      if(providerIneligible){
+        // A refusal fences new effects. A released unknown operation still owns its cleanup evidence.
+        const resource=this.row('SELECT * FROM branch_resources WHERE step_execution_id=?',stepExecutionId);
+        if(!resource||(['chat','import'] as const).some(phase=>{
+          const op=this.resourceOperation(stepExecutionId,phase);
+          return op&&['running','unknown'].includes(op.state)&&this.resourceOperationReleased(resource,op);
+        }))return;
+      }else if(this.row("SELECT 1 FROM branch_resource_members m JOIN agents a ON a.id=m.agent_id WHERE m.step_execution_id=? AND a.deleted_at IS NULL",stepExecutionId))return;
+      this.finish(attempt.id,{failed:true,output:branchText(error)},new Date().toISOString());
     })();
   }
   resourceError(stepExecutionId:string,error:string):void {
@@ -3353,7 +3400,14 @@ export class BranchStore {
                 ? definition.templates?.[step.target.templateRef] : undefined;
               const dispatchIssue=agentId ? this.agentDispatchIssue(agentId) : template?.agents
                 .map(member=>this.workflowDispatchIssue(bindings.engines?.[member.engine])).find(Boolean);
-              if(dispatchIssue){this.finish(attempt.id,{failed:true,output:dispatchIssue},now);continue;}
+              if(dispatchIssue){
+                const importState=this.resourceOperation(attempt.step_execution_id,'import')?.state;
+                if(importState==='completed'||importState==='running'||importState==='unknown'){
+                  // The resource worker retains committed import custody before settling the refusal.
+                  this.waitPath(attempt.path_id);continue;
+                }
+                this.finish(attempt.id,{failed:true,output:dispatchIssue},now);continue;
+              }
               if (attempt.purpose === "step" && step.kind === "agent" && step.jobHandling === "steer") {
                 this.queueBranchGuidance(execution,attempt,step,now); continue;
               }
@@ -4603,6 +4657,11 @@ export class BranchStore {
       const branch=this.getBranch(branchId);
       if(typeof enabled!=='boolean'||!branch)throw new Error('Invalid Branch availability');
       if(enabled&&!branch.enabled&&branch.assistantDraftRevision!==undefined)throw new Error('Review and enable this workflow explicitly.');
+      if(enabled&&!branch.enabled&&branch.versionId){
+        const version=this.version(branchId,branch.versionId),bindings=this.bindingRevision(branchId,branch.bindingRevisionId);
+        if(!version||!bindings)throw Error('The saved workflow definition or bindings are unavailable');
+        this.assertWorkflowTargetsEligible(version.definition,bindings);
+      }
       // Accepted file events retain their original binding and configuration.
       // Seal before pausing admission; later edits must not reinterpret them.
       if(!enabled&&branch.enabled&&branch.triggerId&&this.triggers.getTriggerDefinition(branch.triggerId)?.sourceKind==='filesystem')this.triggers.flushFilesystemTriggerBurst(branch.triggerId);

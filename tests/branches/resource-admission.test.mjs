@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {createHash} from 'node:crypto';
 import {mkdtempSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {AgentStore,BranchStore,CoordinationV3Store,verifyRetainedProviderExitEvidence,hasRetainedTemporaryChatScope} from '@ponderosa/agents';
+import {AgentStore,BranchStore,CoordinationV3Store,stableJson,verifyRetainedProviderExitEvidence,hasRetainedTemporaryChatScope} from '@ponderosa/agents';
 import {captureBranchHostCut,verifyBranchHostCut} from '../../packages/agents/dist/branch-host-cut.js';
 import {selectBranchUnit} from '../../packages/agents/dist/branch-unit-selection.js';
 import {BranchResourceService} from '../../apps/server/dist/branch-resource-service.js';
@@ -11,11 +12,75 @@ import {retainedRuntimeResources} from '../../apps/server/dist/product-scope.js'
 import {MEMORY_CLEANUP_HOLD,MEMORY_CLEANUP_FOREIGN_HOLD} from '../../apps/server/dist/local-memory-authority.js';
 import {withFixture,until} from '../shared/fixture.mjs';
 
-function deployTemplate(branches,root,key,failure={action:'stop'}){
+function deployTemplate(branches,root,key,failure={action:'stop'},engines={codex:'codex'}){
  const owner=branches.create('Temporary work',key),permissions={allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false};
  const template={schema:'ponderosa.agent-package.v1',mode:'template',kind:'organization',exportedAt:new Date().toISOString(),sourceLabel:'Worker',rootRef:'worker',agents:[{ref:'worker',title:'Temporary worker',engine:'codex',managementPermissions:permissions},{ref:'child',title:'Temporary child',managerRef:'worker',engine:'codex',managementPermissions:permissions}]};
- return branches.deploy({chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:key+'-deploy',definition:{schema:'ponderosa.branch.v1',name:'Temporary work',trigger:{kind:'manual'},entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_organization',templateRef:'team'},instructions:'Complete the canonical Request'}],controls:[],edges:[],policy:{maxConcurrentExecutions:1,maxEphemeralAgents:2,failure}},bindings:{agents:{},directories:{workspace:root},engines:{codex:'codex'}}});
+ return branches.deploy({chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:key+'-deploy',definition:{schema:'ponderosa.branch.v1',name:'Temporary work',trigger:{kind:'manual'},entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_organization',templateRef:'team'},instructions:'Complete the canonical Request'}],controls:[],edges:[],policy:{maxConcurrentExecutions:1,maxEphemeralAgents:2,failure}},bindings:{agents:{},directories:{workspace:root},engines}});
 }
+
+for(const kind of ['template','copy','existing Chat','restored template','late Chat fence'])test('provider refusal fences seeded resource effects: '+kind,async t=>{
+ const root=mkdtempSync(path.join(tmpdir(),'branch-provider-refusal-')),store=new AgentStore(root);
+ const coordination=new CoordinationV3Store(store.sqlite);
+ let blocked=false,deletedChat;
+ const branches=new BranchStore(store.sqlite,coordination,undefined,id=>id===(kind==='restored template'?'claude':'codex')&&blocked);
+ const createChat=t.mock.fn(async()=>{throw Error('Unexpected Chat effect')});
+ const importAgent=t.mock.fn(async()=>{throw Error('Unexpected import effect')});
+ const resources=new BranchResourceService(branches,store,async ids=>assert.deepEqual(ids,[]),createChat,async id=>{
+  deletedChat=id;
+  const receipt=store.commitConversationDeletion(id);
+  store.finishConversationDeletionStorageCleanup(receipt);
+  store.markConversationDeletionServerCleanupComplete(id);
+ });
+ resources.setImporter(importAgent);
+ t.after(async()=>{try{await resources.stop()}finally{store.close();rmSync(root,{recursive:true,force:true})}});
+ let branch;
+ if(kind==='copy'){
+  const project=store.createProject({label:'Source',hostPath:root,defaultEngine:'codex'});
+  const chat=store.createConversation(project.id,{title:'Expert'});
+  const expert=store.createAgent(project.id,{title:'Expert',engine:'codex',conversationId:chat.id});
+  branch=branches.deploy({chatId:chat.id,idempotencyKey:'provider-copy',definition:{
+   schema:'ponderosa.branch.v1',name:'Copy',entry:'work',trigger:{kind:'manual'},controls:[],edges:[],
+   steps:[{id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'expert'},jobHandling:'copy',instructions:'Synthetic'}],
+   policy:{maxConcurrentExecutions:1,failure:{action:'stop'}},
+  },bindings:{agents:{expert:expert.id},directories:{}}});
+ }else branch=deployTemplate(branches,root,'provider-refusal',undefined,{codex:'codex',claude:'claude'});
+ const run=branches.accept(branch.id,'provider-refusal','Synthetic');
+ branches.advance();
+ const provision=branches.resourceProvisions()[0];
+ assert.ok(provision);
+ let existingChat;
+ if(kind==='existing Chat'){
+  const project=store.createProject({label:'Committed temporary Chat',hostPath:root,defaultEngine:'codex',chatOwned:true,branchId:branch.id,executionId:run.id});
+  existingChat=project.lastConversationId;
+  branches.bindResourceChat(provision.stepExecutionId,existingChat);
+ }
+ if(kind==='restored template'){
+  const restore={receipt:{custodyId:'synthetic-restored-custody'},sourceStepId:'source',rootRef:provision.template.rootRef};
+  const hash=createHash('sha256').update(stableJson(restore)).digest('hex');
+  store.sqlite.prepare('INSERT INTO branch_commands VALUES(?,?,?,?,?)').run(run.id,'resource-restore:'+provision.creationKey,hash,
+   stableJson({schema:'branch-resource-restore.v1',...restore}),new Date().toISOString());
+  resources.setPackageEngine({readCheckpoint:async receipt=>{
+   assert.deepEqual(receipt,restore.receipt);
+   return {...provision.template,agents:provision.template.agents.map(member=>({...member,engine:'claude'}))};
+  }});
+ }
+ if(kind==='late Chat fence'){
+  const wait=branches.waitResourceCheckpoint.bind(branches);
+  t.mock.method(branches,'waitResourceCheckpoint',async stepId=>{await wait(stepId);blocked=true});
+ }else blocked=true;
+ if(!['restored template','late Chat fence'].includes(kind))assert.equal(branches.resourceRelease(provision.stepExecutionId),'fenced');
+ // Run the effect worker before the reducer gets another turn.
+ await resources.tick(true);
+ assert.equal(createChat.mock.callCount(),0);
+ assert.equal(importAgent.mock.callCount(),0);
+ assert.equal(deletedChat,existingChat);
+ if(existingChat)assert.equal(store.getConversationDeletionReceipt(existingChat).serverCleanupCompleted,true);
+ const state=branches.detail(run.id);
+ assert.equal(state.execution.state,'failed');
+ assert.match(state.steps[0].result.output,/Chat only/);
+ assert.equal(state.resources[0].state,'retired');
+ assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM coordination_requests').get().n,0);
+});
 
 test('retiring Branch runtime cannot retain resources linked to unfinished plans',{timeout:30000},async t=>{
  let store;

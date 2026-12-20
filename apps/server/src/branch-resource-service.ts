@@ -397,8 +397,28 @@ export class BranchResourceService {
       const controller = new AbortController();
       this.importController = controller;
       const timer = setTimeout(() => controller.abort(new Error('Temporary Agent import exceeded its deadline')), IMPORT_DEADLINE_MS);
-      let phase:'chat'|'import'|undefined,token:string|undefined;
+      let phase:'chat'|'import'|undefined,token:string|undefined,providerIssue:string|undefined;
+      const checkProvider=()=>{
+        providerIssue=this.branches.resourceDispatchIssue(provision.stepExecutionId)
+          ??this.branches.workflowDispatchIssue(provision.defaultEngine)
+          ??provision.template?.agents.map(member=>this.branches.workflowDispatchIssue(provision.engineMapping[member.engine]?.trim() || member.engine)).find(Boolean);
+        if(providerIssue)throw Error(providerIssue);
+      };
       try {
+        const imported=this.branches.resourceOperation(provision.stepExecutionId,'import');
+        if(imported?.state==='completed'){
+          if(!this.branches.resourceCaptureEligible(provision.stepExecutionId)&&!this.branches.resourceCaptureJournal(provision.stepExecutionId)){checkProvider();this.branches.bindResource(provision.stepExecutionId,imported.result as ImportAgentPackageResponse);continue;}
+          if(!this.packages)throw Error('Checkpoint package service unavailable');
+          const source=this.branches.reserveResourceCapture(provision.stepExecutionId);
+          const observed=await this.packages.inspectCheckpoint(source);
+          const receipt=observed.state==='retained'?observed.receipt:observed.state==='missing'?await this.packages.captureCheckpoint(source):undefined;
+          if(!receipt)throw Error(`Resource capture ${observed.state}; explicit owner reconciliation required`);
+          this.branches.finishResourceCapture(source,receipt);
+          await this.branches.waitResourceCheckpoint(provision.stepExecutionId);
+          checkProvider();
+          this.branches.bindResource(provision.stepExecutionId,imported.result as ImportAgentPackageResponse);continue;
+        }
+        checkProvider();
         if(provision.expertCopy){
           if(!this.packages)throw Error('Expert snapshot package service unavailable');
           let expert=readBranchExpertCopy(this.store.sqlite,provision.executionId,provision.stepExecutionId);
@@ -414,6 +434,7 @@ export class BranchResourceService {
             if(state.state!=='missing')throw Error(`Temporary agent copy snapshot custody ${state.state}; reconciliation required`);
             await this.packages.captureExpertSnapshot(expert.snapshotSource,expert.sourceProjectId,
               receipt=>this.branches.sealExpertSnapshot(provision.executionId,provision.stepExecutionId,receipt),expert.attemptId,()=>{
+                checkProvider();
                 if(this.stopped||this.branches.resourceRelease(provision.stepExecutionId)!=='ready')throw Error('Expert capture admission is no longer active');
                 this.branches.invalidateExpertPreflightHold(provision.stepExecutionId);
               });
@@ -427,17 +448,13 @@ export class BranchResourceService {
           const root=template.agents[0]!;
           provision={...provision,expertCopy:expert,template,defaultEngine:root.engine,engineMapping:{[root.engine]:root.engine}};
         }
-        const imported=this.branches.resourceOperation(provision.stepExecutionId,'import');
-        if(imported?.state==='completed'){
-          if(!this.branches.resourceCaptureEligible(provision.stepExecutionId)&&!this.branches.resourceCaptureJournal(provision.stepExecutionId)){this.branches.bindResource(provision.stepExecutionId,imported.result as ImportAgentPackageResponse);continue;}
+        const restore=this.branches.resourceRestoreJournal(provision.stepExecutionId);
+        if(restore){
           if(!this.packages)throw Error('Checkpoint package service unavailable');
-          const source=this.branches.reserveResourceCapture(provision.stepExecutionId);
-          const observed=await this.packages.inspectCheckpoint(source);
-          const receipt=observed.state==='retained'?observed.receipt:observed.state==='missing'?await this.packages.captureCheckpoint(source):undefined;
-          if(!receipt)throw Error(`Resource capture ${observed.state}; explicit owner reconciliation required`);
-          this.branches.finishResourceCapture(source,receipt);
-          await this.branches.waitResourceCheckpoint(provision.stepExecutionId);
-          this.branches.bindResource(provision.stepExecutionId,imported.result as ImportAgentPackageResponse);continue;
+          const portable=await this.packages.readCheckpoint(restore.receipt);
+          if(!portable.agents.some(node=>node.ref===restore.rootRef)||portable.agents.length!==provision.template.agents.length)throw Error('Retained resource Agent inventory differs');
+          provision={...provision,template:{...portable,rootRef:restore.rootRef}};
+          checkProvider();
         }
         if(!provision.chatId){
           const configuredDirectory=provision.workingDirectory?.trim();
@@ -452,6 +469,7 @@ export class BranchResourceService {
           phase='chat';token=this.branches.beginResourceOperation(provision.stepExecutionId,provision.creationKey,phase);if(!token)continue;
           await this.branches.waitResourceCheckpoint(provision.stepExecutionId);
           controller.signal.throwIfAborted();
+          checkProvider();
           if(!this.branches.releaseResourceChat(provision.stepExecutionId,provision.creationKey,token)){
             this.branches.finishResourceOperation(provision.stepExecutionId,phase,token,new Error('Chat release held by current authority or checkpoint coverage'));
             token=undefined;phase=undefined;continue;
@@ -465,15 +483,11 @@ export class BranchResourceService {
         }
         if (this.stopped) break;
         controller.signal.throwIfAborted();
-        const restore=this.branches.resourceRestoreJournal(provision.stepExecutionId);
+        checkProvider();
         let accessSettingsResolution:import('@ponderosa/core').ImportAgentPackageRequest['accessSettingsResolution'];
         if(restore){
-          if(!this.packages)throw Error('Checkpoint package service unavailable');
-          const portable=await this.packages.readCheckpoint(restore.receipt);
-          if(!portable.agents.some(node=>node.ref===restore.rootRef)||portable.agents.length!==provision.template.agents.length)throw Error('Retained resource Agent inventory differs');
-          provision={...provision,template:{...portable,rootRef:restore.rootRef}};
-          this.packages.validateAgent(provision.template,provision.engineMapping);
-          const review=await this.packages.reviewAccess(provision.template,provision.chatId);
+          this.packages!.validateAgent(provision.template,provision.engineMapping);
+          const review=await this.packages!.reviewAccess(provision.template,provision.chatId);
           if(!restore.choice||restore.choice.reviewSha256!==review.reviewSha256){
             this.branches.resourceRestoreReview(provision.stepExecutionId,review);continue;
           }
@@ -493,12 +507,14 @@ export class BranchResourceService {
           }
           if(expert.consent.copySourceMemory){
             if(!provision.template.memory?.length)throw Error('Source memory was unavailable in the snapshot; review whether to continue without it');
+            checkProvider();
             this.packages!.reserveExpertChatMemory(provision.chatId);
           }
           this.packages!.validateAgent(provision.template,provision.engineMapping);
           accessSettingsResolution=expert.accessChoice;
         }
         // Every new effect revalidates current owner/ancestor release after the previous await.
+        checkProvider();
         phase='import';token=this.branches.beginResourceOperation(provision.stepExecutionId,provision.creationKey,phase);if(!token)continue;
         const importToken=token;
         await this.importer({...provision,...(accessSettingsResolution?{accessSettingsResolution}:{})}, {
@@ -510,10 +526,11 @@ export class BranchResourceService {
             }
             // The start/receipt markers must be covered before a later plan/effect boundary.
             await this.branches.waitResourceCheckpoint(provision.stepExecutionId);controller.signal.throwIfAborted();
+            checkProvider();
             this.branches.planResource(provision.stepExecutionId,ids,importToken);
           },
           commit: result => this.branches.completeResourceOperation(provision.stepExecutionId,'import',importToken,result),
-          transaction: operation=>this.branches.unitTransaction(operation)(),
+          transaction: operation=>this.branches.unitTransaction(()=>{checkProvider();operation();})(),
         }, controller.signal);
         this.branches.finishResourceOperation(provision.stepExecutionId,phase,importToken);
         token=undefined;phase=undefined;
@@ -545,9 +562,12 @@ export class BranchResourceService {
         if (phase === 'chat' && token && error instanceof ChatCreationModelUnavailableError &&
           this.branches.settleResourceChatModelRejection(provision.stepExecutionId, token, 'preflight', this.chatCreationAbsent)) continue;
         if(phase&&token)this.branches.finishResourceOperation(provision.stepExecutionId,phase,token,error);
-        else if(this.branches.resourceCaptureJournal(provision.stepExecutionId))this.branches.resourceCaptureError(provision.stepExecutionId,message);
-        else this.branches.resourceError(provision.stepExecutionId,message);
-        if (error && typeof error === 'object' && 'provisionRejected' in error && error.provisionRejected) this.branches.resourceRejected(provision.stepExecutionId,message);
+        else if(!providerIssue){
+          if(this.branches.resourceCaptureJournal(provision.stepExecutionId))this.branches.resourceCaptureError(provision.stepExecutionId,message);
+          else this.branches.resourceError(provision.stepExecutionId,message);
+        }
+        if(providerIssue)this.branches.resourceRejected(provision.stepExecutionId,providerIssue,true);
+        else if (error && typeof error === 'object' && 'provisionRejected' in error && error.provisionRejected) this.branches.resourceRejected(provision.stepExecutionId,message);
       } finally {
         clearTimeout(timer);
         if (this.importController === controller) this.importController = undefined;
