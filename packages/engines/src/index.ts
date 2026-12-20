@@ -38,7 +38,7 @@ export type { Adapter, AgentEvent, EngineAuthStatus, EngineAvailabilityStatus, E
 
 import { executableAvailable } from "./contained-spawn.js";
 import { antigravityRuntimeEnvironment, runtimeEnvironment } from "./runtime-environment.js";
-import type { EngineModelOption, EngineRegistration } from "@ponderosa/core";
+import type { EngineRegistration } from "@ponderosa/core";
 import { antigravityNativeSignInStatus, claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
 import { CodexAdapter } from "./codex.js";
 import { ClaudeAdapter } from "./claude.js";
@@ -59,7 +59,6 @@ export function defaultEngineRegistrations(
   const codexBin = configuredProviderBinary(env, "PONDEROSA_CODEX_BIN", "codex");
   const claudeBin = configuredProviderBinary(env, "PONDEROSA_CLAUDE_BIN", "claude");
   const antigravity = { environment: env };
-  let antigravityModels: EngineModelOption[] = [];
   const installed = (bin: string): boolean => executableAvailable({ bin, cwd: process.cwd(), env });
   return [
     {
@@ -80,14 +79,9 @@ export function defaultEngineRegistrations(
       availabilityProbe: options => claudeAvailabilityStatus(env, undefined, () => options?.authObservation ? Promise.resolve(options.authObservation) : claudeAuthStatus(env, options), options),
     },
     {
-      adapter: new AntigravityAdapter({ ...antigravity, diagnosticModels: () => antigravityModels }),
-      isInstalled: () => {
-        const present = Boolean(resolveAntigravityBinary(antigravity));
-        if (!present) antigravityModels = [];
-        return present;
-      },
+      adapter: new AntigravityAdapter(antigravity),
+      isInstalled: () => Boolean(resolveAntigravityBinary(antigravity)),
       authStatus: async options => {
-        antigravityModels = [];
         const bin = resolveAntigravityBinary(antigravity);
         if (!bin) return { authenticated: false };
         if (!options?.onRuntimeSpawned) return { authenticated: false, status: "unknown", reason: "probe_failed" };
@@ -101,8 +95,7 @@ export function defaultEngineRegistrations(
           options.signal?.throwIfAborted();
           return { ...native, acp: { wire: "unverified", session: "unverified", reason: "probe_failed" } };
         }
-        if (status.authenticatedReadiness === "authenticated") antigravityModels = status.models ?? [];
-        return { ...native, acp: {
+        return { ...native, ...(status.models ? { diagnosticModels: status.models } : {}), acp: {
           wire: status.wireAvailable ? "compatible" : status.wireIncompatible ? "incompatible" : "unverified",
           session: status.authenticatedReadiness === "authenticated" ? "authenticated"
             : status.authenticatedReadiness === "authentication_required" ? "authentication_unavailable" : "unverified",

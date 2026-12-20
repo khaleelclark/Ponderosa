@@ -13,7 +13,7 @@ const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(val
 if (process.argv[2] === "login" && process.argv[3] === "--status") {
   log({ method: "login --status" });
   if (mode === "native-signed-out") {
-    console.error("Not signed in.");
+    console.error("Error: not signed in; run 'agy login' to sign in");
     process.exit(1);
   }
   if (mode === "native-failed") process.exit(1);

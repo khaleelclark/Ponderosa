@@ -683,6 +683,8 @@ export interface EngineAuthStatus {
   status?: "unknown";
   reason?: "timeout" | "spawn_failed" | "malformed" | "cleanup_failed" | "probe_failed" | "probe_pending" | "unsupported_feature";
   acp?: EngineAcpStatus;
+  /** Catalog attested by this same, time-bounded ACP observation. */
+  diagnosticModels?: ModelOption[];
   source?: "cli_status" | "subscription_presence" | "environment_presence";
   /** Optional human-readable detail (e.g. "logged in as ...", or why not). */
   detail?: string;

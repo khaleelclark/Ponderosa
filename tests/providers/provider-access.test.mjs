@@ -294,12 +294,22 @@ test('Antigravity passive reads never create ACP sessions after a sign-in observ
       ['login --status', 'initialize', 'session/new', 'session/close']);
     assert.deepEqual(checked.json().acp, { wire: 'compatible', session: 'authenticated' });
     assert.equal(checked.json().billingMode, undefined);
+    assert.equal(checked.json().defaultModel, 'gemini-fixture');
+    assert.equal(checked.json().defaultEffort, 'low');
+    assert.equal(checked.json().modelCatalogKnown, true);
+    assert.equal(checked.json().diagnosticModels, undefined);
     assert.doesNotMatch(checked.body, /fixture@example/u);
     const expired = Date.now() + 60_000;
     const clock = t.mock.method(Date, 'now', () => expired);
     try {
       for (let index = 0; index < 2; index++) {
-        assert.equal((await app.inject('/api/engines')).json()[0].authentication, 'checking');
+        const status = (await app.inject('/api/engines')).json()[0];
+        assert.equal(status.authentication, 'checking');
+        assert.equal(status.acp, undefined);
+        assert.deepEqual(status.models, []);
+        assert.equal(status.modelCatalogKnown, false);
+        assert.equal(status.defaultModel, undefined);
+        assert.equal(status.defaultEffort, undefined);
       }
       assert.equal(await readFile(trace, 'utf8'), observed);
     } finally {

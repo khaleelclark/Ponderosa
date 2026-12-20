@@ -568,7 +568,7 @@ export function projectProviderCommandResult(value: unknown): RuntimeCommandResu
 /** Copy authentication probe output before it enters the shared auth cache. */
 export function projectProviderAuthStatus(value: unknown): EngineAuthStatus {
   const budget = new ProjectionBudget("auth");
-  const record = dataRecord(value, ["authenticated", "detail", "status", "reason", "source", "diagnosticFailure", "billingMode", "acp"], "auth", budget, 0);
+  const record = dataRecord(value, ["authenticated", "detail", "status", "reason", "source", "diagnosticFailure", "billingMode", "acp", "diagnosticModels"], "auth", budget, 0);
   const detail = optionalString(record, "detail", MAX_DESCRIPTION_CHARACTERS, "auth", budget, 1);
   const status = optionalString(record, "status", 16, "auth", budget, 1);
   const authenticated = requiredBoolean(record, "authenticated", "auth", budget, 1);
@@ -595,6 +595,8 @@ export function projectProviderAuthStatus(value: unknown): EngineAuthStatus {
         cause !== "unsupported_feature" && cause !== "session_unconfirmed" && cause !== "probe_failed") reject("auth");
     acp = { wire, session, ...(cause ? { reason: cause } : {}) };
   }
+  const diagnosticModels = record.has("diagnosticModels") ? projectProviderModelOptions(record.get("diagnosticModels")) : undefined;
+  if (diagnosticModels && (acp?.session !== "authenticated" || diagnosticFailure)) reject("auth");
   return {
     authenticated,
     ...(billingMode ? { billingMode: billingMode as "subscription" | "api" } : {}),
@@ -603,6 +605,7 @@ export function projectProviderAuthStatus(value: unknown): EngineAuthStatus {
     ...(source ? { source: source as EngineAuthStatus["source"] } : {}),
     ...(status === "unknown" ? { status } : {}),
     ...(acp ? { acp } : {}),
+    ...(diagnosticModels ? { diagnosticModels } : {}),
     ...(detail === undefined ? {} : { detail }),
   };
 }

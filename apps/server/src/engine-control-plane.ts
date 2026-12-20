@@ -176,6 +176,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     billingMode?: "subscription" | "api";
     authDetail?: string;
     acp?: import("@ponderosa/core").EngineAuthStatus["acp"];
+    diagnosticModels?: import("@ponderosa/core").EngineAuthStatus["diagnosticModels"];
     authObservedAt?: string;
     authReason?: import("@ponderosa/core").EngineAuthStatus["reason"];
     authSource?: import("@ponderosa/core").EngineAuthStatus["source"];
@@ -266,6 +267,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       authObservedAt: engineAuthStatuses.snapshot(id).observedAt,
       ...(auth.reason ? { authReason: auth.reason } : {}),
       ...(auth.acp ? { acp: auth.acp } : {}),
+      ...(auth.diagnosticModels ? { diagnosticModels: auth.diagnosticModels } : {}),
       ...(auth.diagnosticFailure?{authDiagnosticFailure:auth.diagnosticFailure}:{}),
       ...(auth.source ? { authSource: auth.source } : {}),
       ...(unknown && engineAuthStatuses.snapshot(id).lastKnown ? { authLastKnown: engineAuthStatuses.snapshot(id).lastKnown } : {}),
@@ -315,7 +317,8 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     try { catalog = await prepareEngineModels(adapter, refreshModels); }
     catch { catalog = await prepareEngineModels(adapter).catch(() => undefined); }
     try {
-      const models = projectProviderModelOptions(
+      const { diagnosticModels, ...publicStatus } = status;
+      const models = diagnosticModels ?? projectProviderModelOptions(
         catalog?.models ?? providerAdapterCall(adapter, "list models", () => adapter.listModels()),
       );
       const defaultModel = models.find(model => model.isDefault)?.id
@@ -351,7 +354,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         servingBuildRevision: engineAvailability.servingBuildRevision,
         servingInstanceId: engineAvailability.servingInstanceId,
         ...(context.resourceAdmission ? { resourceAdmission: context.resourceAdmission.snapshot(activeRuns.size) } : {}),
-        ...status,
+        ...publicStatus,
       };
     } catch (error) {
       throw new ProviderAdapterBoundaryError(adapter.id, "read engine configuration", error);

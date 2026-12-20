@@ -273,7 +273,6 @@ async function acpProfileRestriction(environment: NodeJS.ProcessEnv): Promise<"p
 export interface AntigravityAdapterOptions {
   bin?: string;
   environment?: NodeJS.ProcessEnv;
-  diagnosticModels?: () => EngineModelOption[];
 }
 
 export class AntigravityAdapter implements Adapter {
@@ -284,7 +283,7 @@ export class AntigravityAdapter implements Adapter {
 
   constructor(private readonly options: AntigravityAdapterOptions = {}) {}
 
-  listModels(): EngineModelOption[] { return this.options.diagnosticModels?.() ?? []; }
+  listModels(): EngineModelOption[] { return []; }
   listEfforts(): EffortOption[] { return []; }
 
   async discoverModelCatalog(cwd: string, context: EngineModelDiscoveryOptions): Promise<EngineModelCatalog> {
