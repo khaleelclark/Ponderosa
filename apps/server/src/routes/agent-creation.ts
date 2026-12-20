@@ -30,6 +30,7 @@ import {
 } from "../runtime-selection.js";
 import type { DraftService } from "./drafts.js";
 import { ProviderDisabledError } from "../provider-admission.js";
+import { ANTIGRAVITY_PLAIN_TEXT_REQUIRED, requiresRichMessageIntake } from "../antigravity-intake.js";
 
 type CommunicationArtifactAuthority = ReturnType<typeof createCommunicationArtifactAuthority>;
 
@@ -382,6 +383,9 @@ export function registerAgentCreationRoutes(
         if (!(error instanceof ProviderDisabledError)) throw error;
         store.updateAgentCreationOperation(creationOperation.id, { status: "rolled_back", lastError: error.message });
         return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId });
+      }
+      if (request.body.engine === "antigravity" && requiresRichMessageIntake(initialMessage, draftAttachmentIds.length > 0)) {
+        return abandonMutationFreeOperation(409, ANTIGRAVITY_PLAIN_TEXT_REQUIRED.error, ANTIGRAVITY_PLAIN_TEXT_REQUIRED.code);
       }
       activeCreationOperations.add(creationOperation.id);
       const leaseConversationId = request.body.conversationId;
