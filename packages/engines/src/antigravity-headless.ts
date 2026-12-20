@@ -43,6 +43,7 @@ interface StagedRun {
   };
   checkpoint?: AntigravityHeadlessCheckpoint;
   assertSubmission(inputMessageId: string, content: string): void;
+  verifyFreshConversation?(sessionId: string): void;
   onDrained(checkpoint?: AntigravityHeadlessCheckpoint): void | Promise<void>;
 }
 
@@ -431,6 +432,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
         clearTimeout(turn.timeout);
         turn.timeout = setTimeout(() => this.fail("Antigravity headless timed out after native input"), acceptedTurnTimeoutMs);
         this.lastStepTerminal = true;
+        this.staged?.verifyFreshConversation?.(this.engineAgentId);
         if (this.staged && turn.lifetime) turn.input.onVerifiedInput?.();
         turn.lifetime?.openAfterOrderedInput();
       } else if (turn.inputStep !== undefined && index > turn.inputStep && index >= this.step) {

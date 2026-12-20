@@ -331,15 +331,17 @@ const call = async (url, method, params, headers = {}) => {
 };
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const requested = value('--conversation');
-const session = '15d81049-e995-4a29-b60c-35c7ae8dba5e';
 const phase = Number(process.env.STAGED_PHASE);
+const canonicalFresh = process.env.STAGED_CANONICAL === 'yes';
+const session = canonicalFresh && phase === 2
+  ? '15d81049-e995-4a29-b60c-35c7ae8dba5f' : '15d81049-e995-4a29-b60c-35c7ae8dba5e';
 const step = (index, type, extra) => send({event:'step_update', step_update:{
   conversation_id: session, step_index:index, step_type:type, state:'DONE', ...extra,
 }});
 const message = text => ({name:'ponderosa_message', arguments:{text, idempotencyKey:text}});
 async function run() {
   const old = phase > 1 ? JSON.parse(fs.readFileSync('inert-checkpoint.json', 'utf8')) : undefined;
-  assert.equal(requested, old?.session);
+  assert.equal(requested, canonicalFresh ? undefined : old?.session);
   assert.match(rule, new RegExp('Host fixture rule ' + phase));
   const init = await call(serverUrl, 'initialize', {protocolVersion:'2025-06-18'});
   assert.equal(init.protocolVersion, '2025-06-18');
@@ -353,7 +355,13 @@ async function run() {
     assert.match(content, new RegExp('Fixture input ' + phase));
     if (phase > 1) {
       const [background, current] = content.split('[CURRENT REQUEST | USER CONTENT]');
-      assert.match(background, /SHARED PROJECT HISTORY/);
+      if (canonicalFresh) {
+        assert.match(background, /Conversation so far:/);
+        assert.match(background, /Fixture input 1/);
+        assert.match(background, /Durable staged reply 1/);
+      } else {
+        assert.match(background, /SHARED PROJECT HISTORY/);
+      }
       assert.equal(current.includes('Fixture input 1'), false);
     }
     assert.equal(content.includes('Host fixture rule ' + phase), false);
@@ -364,7 +372,7 @@ async function run() {
       const retired = await call(old.serverUrl, 'tools/call', message('retired is forbidden')).catch(() => 'closed');
       assert.ok(retired === 'closed' || retired === 404);
     }
-    const index = 3 * (phase - 1);
+    const index = canonicalFresh ? 0 : 3 * (phase - 1);
     if (phase === 3) {
       // Even the correct saved ID cannot open a skipped input step.
       step(index + 1, 'user_input');
@@ -403,13 +411,16 @@ async function run() {
     step(index + 1, 'tool', {state:'ACTIVE', tool_info:{name:'read-only telemetry'}});
     step(index + 1, 'tool', {tool_info:{name:'read-only telemetry'}});
     step(index + 2, 'agent_response', {text_delta:'staged output ' + phase});
-    send({event:'result', result:{conversation_id:session, status:'SUCCESS', num_turns:phase, response:note}});
+    send({event:'result', result:{conversation_id:session, status:'SUCCESS', num_turns:canonicalFresh ? 1 : phase, response:note}});
   }
 }
 run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack)); process.exit(1); });
 `;
 
-for (const dirtySeal of [false, true]) test(dirtySeal
+for (const mode of ['native', 'dirty', 'canonical']) {
+  const dirtySeal = mode === 'dirty';
+  const canonicalFresh = mode === 'canonical';
+  test(canonicalFresh ? 'staged headless launcher seeds only completed Chat after server reopen with fresh native IDs' : dirtySeal
   ? 'staged headless launcher withholds the drained seal when SQLite leaves a sidecar'
   : 'staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
   { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
@@ -426,12 +437,16 @@ for (const dirtySeal of [false, true]) test(dirtySeal
         { label:'Staged headless', defaultEngine:'antigravity', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
       stageConfig = {
         bin, workspace, chatId:chat.id, profileId:'inert-native-profile',
-        nativeBackingFiles: id => resolveAntigravityMacBacking(join(workspace, 'native'), id),
+        canonicalFreshChat: canonicalFresh,
+        nativeBackingFiles: canonicalFresh ? undefined : id => resolveAntigravityMacBacking(join(workspace, 'native'), id),
         permissions: {
           allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
           deny:['command(*)', 'mcp(native/deny_fixture)'],
         },
       };
+      if (canonicalFresh) f.ok(await f.api('PUT', '/api/conversations/' + chat.id + '/capabilities', {
+        revision:0, restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite],
+      }));
       phase = 1;
       const agent = f.ok(await f.api('POST', '/api/projects/' + chat.projectId + '/agents', {
         title:'Staged fixture', engine:'antigravity', conversationId:chat.id, initialMessage:'Fixture input 1',
@@ -451,6 +466,7 @@ for (const dirtySeal of [false, true]) test(dirtySeal
           text:'Fixture input ' + phase, recipients:[{agentId:agent.id}], idempotencyKey:randomUUID(),
         }));
         const settled = await f.settled(agent.id, previous).catch(async error => {
+          t.diagnostic(JSON.stringify(store.sqlite.prepare('SELECT status, prompt_injection_state FROM scheduler_runs WHERE agent_id=?').all(agent.id)));
           t.diagnostic(JSON.stringify(store.readEvents(agent.id).map(entry => entry.event).filter(event => event.type === 'error')));
           t.diagnostic(await readFile(join(workspace, 'inert-error.txt'), 'utf8').catch(() => 'No inert child error'));
           throw error;
@@ -467,6 +483,21 @@ for (const dirtySeal of [false, true]) test(dirtySeal
           ).get().count, 0);
           assert.equal(launches, 1);
           return;
+        }
+        if (canonicalFresh) {
+          const runId = settled.runs.find(run => run.title === 'Fixture input ' + phase).id;
+          const receipt = await until(() => store.sqlite.prepare(`
+            SELECT receipt_json FROM host_lifecycle_commits
+            WHERE kind='antigravity-drained-human-turn.v1' AND identity=?
+          `).get(runId), 'fresh native exit and staging cleanup');
+          assert.equal(sessions[phase - 1].isAlive(), false);
+          await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
+          const native = JSON.parse(await readFile(join(workspace, 'inert-checkpoint.json'), 'utf8'));
+          const packet = store.getProviderInput(runId, true);
+          assert.equal(JSON.parse(receipt.receipt_json).checkpoint.sessionId, native.session);
+          assert.match(packet.exactPrompt, /Fixture input/);
+          receipts.push(native);
+          continue;
         }
         const checkpoint = await until(() => launcher.checkpointFor(agent.id), 'native exit and staging cleanup');
         assert.equal(checkpoint.sessionId, '15d81049-e995-4a29-b60c-35c7ae8dba5e');
@@ -491,6 +522,27 @@ for (const dirtySeal of [false, true]) test(dirtySeal
       assert.ok(['user_dm', 'direct_to_user'].includes(store.getCommunicationEvent(chat.projectId, receipts[1].eventId).intent));
       assert.notEqual(receipts[0].serverUrl, receipts[1].serverUrl);
       assert.notEqual(sessions[0].processIdentity.pid, sessions[1].processIdentity.pid);
+      if (canonicalFresh) {
+        assert.notEqual(receipts[0].session, receipts[1].session);
+        assert.equal(launches, 2);
+        await f.reopen();
+        const events = store.readCommunicationEvents(chat.projectId)
+          .filter(event => event.sender.kind === 'agent' && event.sender.agentId === agent.id);
+        assert.deepEqual(events.map(event => event.eventId), receipts.map(receipt => receipt.eventId));
+        // A previous Run that lost acknowledgement must never be reconstructed.
+        const previousRun = previous.at(-1);
+        assert.equal(store.sqlite.prepare(`
+          UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='turn'
+        `).run(previousRun).changes, 1);
+        await f.send(agent.id, 'Fixture input 3');
+        await until(() => {
+          const row = store.sqlite.prepare(`SELECT status FROM scheduler_runs
+            WHERE agent_id=? AND id NOT IN (SELECT value FROM json_each(?))`).get(agent.id, JSON.stringify(previous));
+          return row && row.status !== 'leased' && row.status !== 'running';
+        }, 'unverified canonical history is refused');
+        assert.equal(launches, 2);
+        return;
+      }
       const lastSeal = launcher.sealedCheckpointFor(agent.id);
       phase = 3;
       await f.send(agent.id, 'Fixture input 3');
@@ -525,6 +577,7 @@ for (const dirtySeal of [false, true]) test(dirtySeal
       storeFactory: root => store = new AgentStore(root),
       nativeAdapterForEngine: () => ({
         id:'antigravity', displayName:'Inert headless qualification', trustedSystemPromptChannel:'system',
+        canonicalFreshChatProfile: canonicalFresh ? 'inert-native-profile' : undefined,
         listModels:() => [{id:'fixture', label:'Inert fixture'}], defaultModel:() => 'fixture',
         listEfforts:() => [{id:'medium', label:'Medium'}], defaultEffort:() => 'medium',
         capabilities:async () => ({persistentSessions:true, steering:false, commands:[], mcpServers:[], composerCapabilities:[]}),
@@ -542,7 +595,7 @@ for (const dirtySeal of [false, true]) test(dirtySeal
               options.onRuntimeSpawned(handle);
             },
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id,
-              STAGED_DIRTY_SEAL:dirtySeal ? 'yes' : 'no' },
+              STAGED_DIRTY_SEAL:dirtySeal ? 'yes' : 'no', STAGED_CANONICAL:canonicalFresh ? 'yes' : 'no' },
             capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
           };
           if (phase === 1) await assert.rejects(launcher.openSession({
@@ -550,7 +603,7 @@ for (const dirtySeal of [false, true]) test(dirtySeal
             capabilityRestrictions: { ...nativeOptions.capabilityRestrictions,
               restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite, 'unknown.fixture'] },
           }), /cannot enforce a requested capability restriction/);
-          if (phase === 2) {
+          if (phase === 2 && !canonicalFresh) {
             await assert.rejects(launcher.openSession({
               ...nativeOptions, resumeSessionId:randomUUID(),
             }), /checkpoint is unverified/);
@@ -593,7 +646,7 @@ for (const dirtySeal of [false, true]) test(dirtySeal
             })(), error => error === rollback);
           }
           const session = await launcher.openSession(nativeOptions);
-          if (phase === 2) {
+          if (phase === 2 && !canonicalFresh) {
             const startTurn = session.startTurn.bind(session);
             session.startTurn = input => startTurn({
               ...input,
@@ -641,3 +694,4 @@ for (const dirtySeal of [false, true]) test(dirtySeal
       }),
     });
   });
+}

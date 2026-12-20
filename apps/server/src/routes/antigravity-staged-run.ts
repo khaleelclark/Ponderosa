@@ -153,6 +153,7 @@ export function createAntigravityStagedRunLauncher(config: {
   permissions: Permissions;
   durableCheckpoint: ReturnType<typeof createAntigravityCheckpointStore>;
   verifyNativeInventory?(workspace: string): Promise<void>;
+  canonicalFreshChat?: boolean;
   nativeBackingFiles?(sessionId: string): Promise<{ files: readonly string[]; absent: readonly string[] }>;
 }) {
   const permissions = config.permissions;
@@ -185,7 +186,10 @@ export function createAntigravityStagedRunLauncher(config: {
       }
       options.signal.throwIfAborted();
       assertRuntimeCurrent();
-      const restored = config.durableCheckpoint.restore(
+      if (config.canonicalFreshChat && options.resumeSessionId !== undefined) {
+        throw new Error("Antigravity canonical Chat requires a fresh native conversation");
+      }
+      const restored = config.canonicalFreshChat ? undefined : config.durableCheckpoint.restore(
         providerRun, { agentId, workspace, chatId, profileId }, options.resumeSessionId,
       );
       occupied = true;
@@ -223,7 +227,12 @@ export function createAntigravityStagedRunLauncher(config: {
         if (spawned) {
           const replyId = binding.committedReplyId();
           held = true;
-          if (next && replyId && config.nativeBackingFiles) {
+          if (next && replyId && config.canonicalFreshChat) {
+            config.durableCheckpoint.recordDrain(providerRun, {
+              agentId, workspace, workspaceIdentity, chatId, profileId, replyId, checkpoint: next,
+            }, processIdentity);
+            held = false;
+          } else if (next && replyId && config.nativeBackingFiles) {
             const nativeBacking = await config.nativeBackingFiles(next.sessionId).then(nativeBackingDigest).catch(() => undefined);
             if (nativeBacking) {
               const seal = { agentId, workspace, workspaceIdentity, chatId, profileId, replyId, checkpoint: next, nativeBacking };
@@ -292,6 +301,8 @@ export function createAntigravityStagedRunLauncher(config: {
           assertSubmission(inputMessageId, content) {
             config.durableCheckpoint.assertSubmission(providerRun, { agentId, chatId, workspace }, inputMessageId, content);
           },
+          verifyFreshConversation: config.canonicalFreshChat
+            ? sessionId => config.durableCheckpoint.assertFreshConversation(providerRun, sessionId) : undefined,
           onDrained: clean,
         });
       } catch (error) {

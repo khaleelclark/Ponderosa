@@ -86,6 +86,7 @@ export async function registerReadOnlyAntigravity(
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
+      canonicalFreshChatProfile: baseHash,
       modelSpecificEfforts: true,
       listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
       listEfforts: () => [],
@@ -101,7 +102,7 @@ export async function registerReadOnlyAntigravity(
         if (!scoped) scoped = { chatId: agent.conversationId, launcher: createAntigravityStagedRunLauncher({
           bin: bin!, workspace, chatId: agent.conversationId, profileId: baseHash!, permissions, verifyNativeInventory,
           durableCheckpoint: createAntigravityCheckpointStore(store),
-          // Hold continuation until the launcher can keep the inspected profile stable through native open.
+          canonicalFreshChat: true,
         }) };
         return scoped.launcher.openSession(options);
       },

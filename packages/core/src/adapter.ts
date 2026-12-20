@@ -604,6 +604,8 @@ export interface AssistantIntakeInput {
 }
 
 export interface Adapter {
+  /** Installed Antigravity uses canonical, ordinary human Chat turns with fresh native IDs. */
+  readonly canonicalFreshChatProfile?: string;
   interpretAssistantIntake?(input: AssistantIntakeInput): Promise<string>;
   readonly nativeTurnActions?: ReadonlyArray<import("./native-turn.js").NativeTurnAction["kind"]>;
   /** Static support only; reading it must not launch a provider or run a probe. */
