@@ -238,6 +238,7 @@ test("native auth setup is contained and publishes only sanitized evidence from 
       assert.deepEqual(wire[2].params, { sessionId: "native-probe-session" });
       assert.deepEqual(result.models, [{
         id: "gemini-fixture", label: "gemini-fixture", isDefault: true, kind: "exact", source: "provider-probe",
+        efforts: [{ id: "low", label: "low" }, { id: "high", label: "high" }], defaultEffort: "low",
       }]);
     } else {
       assert.equal(result.models, undefined);

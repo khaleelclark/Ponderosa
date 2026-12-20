@@ -190,11 +190,21 @@ async function probeAntigravity(options: AntigravityProbeOptions, verifyAuth: bo
 }
 
 function diagnosticModels(value: unknown): EngineModelOption[] {
-  const setting = configOptions(value).find(option => option.id === "model");
+  const settings = configOptions(value);
+  const setting = settings.find(option => option.id === "model");
+  const thinking = settings.find(option => option.id === "thought_level");
+  const efforts = thinking?.options.filter(({ id }) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(id))
+    .map(({ id }) => ({ id, label: id })) ?? [];
   const models = new Map<string, EngineModelOption>();
   for (const { id } of setting?.options.slice(0, 128) ?? []) {
     if (/^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,95}$/u.test(id) && id === id.trim()) {
-      models.set(id, { id, label: id, kind: "exact", source: "provider-probe", isDefault: id === setting?.currentValue });
+      const isDefault = id === setting?.currentValue;
+      models.set(id, {
+        id, label: id, kind: "exact", source: "provider-probe", isDefault,
+        ...(isDefault && efforts.length ? { efforts } : {}),
+        ...(isDefault && efforts.some(option => option.id === thinking?.currentValue)
+          ? { defaultEffort: thinking?.currentValue } : {}),
+      });
     }
   }
   return [...models.values()];
@@ -254,6 +264,8 @@ async function hasPlainAcpProfile(environment: NodeJS.ProcessEnv): Promise<boole
 
 export interface AntigravityAdapterOptions {
   bin?: string;
+  environment?: NodeJS.ProcessEnv;
+  diagnosticModels?: () => EngineModelOption[];
 }
 
 export class AntigravityAdapter implements Adapter {
@@ -264,7 +276,7 @@ export class AntigravityAdapter implements Adapter {
 
   constructor(private readonly options: AntigravityAdapterOptions = {}) {}
 
-  listModels(): EngineModelOption[] { return []; }
+  listModels(): EngineModelOption[] { return this.options.diagnosticModels?.() ?? []; }
   listEfforts(): EffortOption[] { return []; }
 
   async discoverModelCatalog(cwd: string, context: EngineModelDiscoveryOptions): Promise<EngineModelCatalog> {
@@ -276,14 +288,16 @@ export class AntigravityAdapter implements Adapter {
     }
   }
 
-  modelCatalogConfigurationKey(): string { return this.options.bin ?? "agy"; }
+  modelCatalogConfigurationKey(): string { return resolveAntigravityBinary(this.options) ?? "agy"; }
 
   async openSession(options: OpenRuntimeSessionOptions): Promise<RuntimeSession> {
     return this.open(options);
   }
 
   private open(options: OpenRuntimeSessionOptions): Promise<AntigravitySession> {
-    return AntigravitySession.open(this.options.bin ?? "agy", options);
+    const bin = resolveAntigravityBinary(this.options);
+    if (!bin) return Promise.reject(new Error("Antigravity CLI is unavailable"));
+    return AntigravitySession.open(bin, options);
   }
 
   seed(options: SeedOptions): AsyncIterable<AgentEvent> { return this.run(options, options.history); }

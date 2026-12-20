@@ -72,6 +72,8 @@ for await (const line of rl) {
         configOptions: [{ type: "select", id: "model", currentValue: "gemini-fixture", options: [
           { value: "gemini-fixture", name: "private-user@example.invalid" },
           { value: "malicious\x1b[31m", name: "discard" },
+        ] }, { type: "select", id: "thought_level", currentValue: "low", options: [
+          { value: "low", name: "private label" }, { value: "high", name: "High" },
         ] }],
       });
       else reply({ sessionId: "exact-session", ...catalog() });
