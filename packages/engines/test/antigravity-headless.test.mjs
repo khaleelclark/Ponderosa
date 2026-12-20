@@ -126,3 +126,22 @@ test("headless cannot admit managed tools, trusted instructions or cold resume",
   ]) await assert.rejects(adapter.openSession({ ...options, ...blocked }), /cannot attest|requires native sign-in/);
   assert.deepEqual(handles, []);
 });
+
+
+test("fresh headless binding opens only on ordered input, revokes on Stop and never accepts another frame", fixtureOptions, async t => {
+  const { bin, options } = fixture(t);
+  const session = AntigravityHeadlessSession.open(bin, options);
+  const iterator = session.events[Symbol.asyncIterator]();
+  const lifetime = [];
+  await session.startFreshTurn({ prompt: "hold", kind: "user_message", beforeSubmit: () => lifetime.push("write") }, {
+    openAfterOrderedInput: () => lifetime.push("open"),
+    revoke: () => lifetime.push("revoke"),
+  });
+  assert.deepEqual(lifetime, ["write"]);
+  assert.equal((await iterator.next()).value.type, "text");
+  assert.deepEqual(lifetime, ["write", "open"]);
+  await session.interrupt();
+  assert.deepEqual(lifetime, ["write", "open", "revoke"]);
+  assert.equal(session.isAlive(), false);
+  await assert.rejects(session.startTurn({ prompt: "second", kind: "user_message" }), /idle, live process/);
+});

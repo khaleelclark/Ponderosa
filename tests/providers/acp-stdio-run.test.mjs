@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS } from '@ponderosa/core';
+import { createFreshRunToolBinding } from '../../apps/server/dist/routes/fresh-run-tool-binding.js';
 import { fixtureTestOptions, until, withFixture } from '../shared/fixture.mjs';
 
 const protocolVersion = '2025-06-18';
@@ -180,5 +181,72 @@ test('ACP-shaped stdio MCP uses scoped Run tools and durable replies without exp
     assert.equal(events[0].text, message.text);
     const row = store.sqlite.prepare('SELECT payload_json FROM runtime_communications WHERE id=?').get(receipt.eventId);
     assert.equal(JSON.parse(row.payload_json).communication.text, message.text);
+  }, { onProviderOpen: value => options = value, storeFactory: root => store = new AgentStore(root) });
+});
+
+
+test('fresh provider MCP binding fences canonical dispatch and permanently revokes the endpoint', fixtureTestOptions, async t => {
+  let options, store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Fresh broker Chat');
+    const agent = await f.createIdleAgent(chat, 'Fresh broker fixture');
+    const session = await f.hold(agent.id);
+    const assertCurrent = f.turns.at(-1).input.assertCurrent;
+    const bindingFor = run => createFreshRunToolBinding({
+      run, tools: options.dynamicTools, assertCurrent, handle: options.handleDynamicToolCall,
+    });
+    const bind = (binding, run) => withStdioMcp({
+      ...options, dynamicTools: binding.tools, handleDynamicToolCall: binding.handle,
+    }, run);
+    const text = 'Exact Run broker reply';
+    const binding = bindingFor(options.providerRun);
+    const wrongFence = bindingFor({ ...options.providerRun, fence: options.providerRun.fence + 1 });
+    wrongFence.openAfterOrderedInput();
+    await bind(wrongFence, async rpc => {
+      const tools = toolClient(rpc);
+      denied(await tools.read(chat.id), 401);
+      denied(await tools.message({ text: 'Wrong fence must not publish' }), 401);
+    });
+    wrongFence.revoke();
+
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const pending = createFreshRunToolBinding({
+      run: options.providerRun, tools: options.dynamicTools, assertCurrent,
+      async handle(call) {
+        entered.resolve();
+        await release.promise;
+        return options.handleDynamicToolCall(call);
+      },
+    });
+    pending.openAfterOrderedInput();
+    const late = pending.handle({ id: 'held', name: 'ponderosa_message', arguments: { text: 'Held reply must not publish' } });
+    await entered.promise;
+    pending.revoke();
+    release.resolve();
+    assert.equal(JSON.parse((await late).text).statusCode, 401);
+
+    let receipt;
+    await bind(binding, async rpc => {
+      const tools = toolClient(rpc);
+      assert.deepEqual(new Set((await rpc('tools/list')).tools.map(tool => tool.name)),
+        new Set(['ponderosa_message', 'ponderosa_workspace_chat_status']));
+      denied(await tools.read(chat.id), 401);
+      binding.openAfterOrderedInput();
+      assert.equal(successful(await tools.read(chat.id)).chat.id, chat.id);
+      assert.equal((await tools.message({ text, intent: 'broadcast' })).isError, true);
+      receipt = successful(await tools.message({ text, idempotencyKey: 'fresh-broker-reply' }));
+      binding.revoke();
+      assert.throws(binding.openAfterOrderedInput, /cannot reopen/);
+      denied(await tools.message({ text: 'Revoked endpoint must not publish' }), 401);
+
+      f.ok(await f.api('POST', '/api/agents/' + agent.id + '/cancel',
+        { targetRunId: options.providerRun.runId, idempotencyKey: randomUUID() }));
+      await until(() => !session.isAlive(), 'fresh provider process drained');
+    });
+    await f.reopen();
+    const replies = store.readCommunicationEvents(chat.projectId).filter(event =>
+      event.sender.kind === 'agent' && event.sender.agentId === agent.id);
+    assert.deepEqual(replies.map(event => [event.eventId, event.text]), [[receipt.eventId, text]]);
   }, { onProviderOpen: value => options = value, storeFactory: root => store = new AgentStore(root) });
 });

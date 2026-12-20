@@ -1,3 +1,4 @@
+import { matchesFreshRunToolBinding } from "./fresh-run-tool-binding.js";
 import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
@@ -63,7 +64,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
  app.post('/api/agent-workspace',async(request,reply)=>{
   try{
    const token=request.headers.authorization?.replace(/^Bearer\s+/i,''),capability=token?context.capabilities.get(token):undefined;
-   const live=()=>{const active=capability&&context.activeRuns.get(capability.agentId);if(!capability||!context.ownsRun(capability,active)||active?.messageCapability!==token||!activeChatResourceOwner(store,'agent',capability.agentId))throw failure('Invalid or expired workspace Run capability',401);};live();
+   const live=()=>{const active=capability&&context.activeRuns.get(capability.agentId);if(!capability||!matchesFreshRunToolBinding(capability)||!context.ownsRun(capability,active)||active?.messageCapability!==token||!activeChatResourceOwner(store,'agent',capability.agentId))throw failure('Invalid or expired workspace Run capability',401);};live();
    const cap=capability!,author=store.getAgent(cap.agentId)!;
    const body=validatedObject(request.body,'workspace action'),operation=required(body,'operation'),tool=toolFor(operation);
    if(!PONDEROSA_WORKSPACE_TOOLS.some(t=>t.name===tool)||!cap.availableToolNames.includes(tool))throw failure('Workspace tool unavailable for this Run');

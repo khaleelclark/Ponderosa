@@ -17,6 +17,11 @@ function record(value: unknown): NativeRecord | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as NativeRecord : undefined;
 }
 
+interface FreshTurnLifetime {
+  openAfterOrderedInput(): void;
+  revoke(): void;
+}
+
 const startupTimeoutMs = 20_000;
 const turnOutputLimit = 4 * 1024 * 1024;
 const lockedSettings = {
@@ -34,11 +39,13 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   private step = -1;
   private turns = 0;
   private closed = false;
+  private freshOnly = false;
   private active?: {
     id: string;
     input: RuntimeTurnInput;
     inputStep?: number;
     outputBytes: number;
+    lifetime?: FreshTurnLifetime;
     timeout?: ReturnType<typeof setTimeout>;
   };
 
@@ -119,8 +126,22 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     rmSync(this.capture, { recursive: true, force: true });
   }
 
-  async startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
-    if (this.closed || this.active || !this.child.stdin?.writable) {
+  async startFreshTurn(input: RuntimeTurnInput, lifetime: FreshTurnLifetime): Promise<{ turnId: string }> {
+    try {
+      return await this.submit(input, lifetime);
+    } catch (error) {
+      lifetime.revoke();
+      await this.close();
+      throw error;
+    }
+  }
+
+  startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
+    return this.submit(input);
+  }
+
+  private async submit(input: RuntimeTurnInput, lifetime?: FreshTurnLifetime): Promise<{ turnId: string }> {
+    if (this.freshOnly || (lifetime && this.turns !== 0) || this.closed || this.active || !this.child.stdin?.writable) {
       throw new Error("Antigravity headless requires an idle, live process");
     }
     if (input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
@@ -133,9 +154,10 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     this.options.signal.throwIfAborted();
     input.assertCurrent?.();
     input.beforeSubmit?.();
-    const turn = { id: randomUUID(), input, outputBytes: 0,
+    const turn = { id: randomUUID(), input, outputBytes: 0, lifetime,
       timeout: setTimeout(() => this.fail("Antigravity headless did not observe native input"), startupTimeoutMs) };
     this.active = turn;
+    this.freshOnly = !!lifetime;
     try {
       this.child.stdin.write(frame);
     } catch (error) {
@@ -158,8 +180,10 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   }
 
   private clearTurn(): void {
-    clearTimeout(this.active?.timeout);
+    const turn = this.active;
     this.active = undefined;
+    clearTimeout(turn?.timeout);
+    turn?.lifetime?.revoke();
   }
 
   private fail(message: string): void {
@@ -217,6 +241,10 @@ export class AntigravityHeadlessSession implements RuntimeSession {
         this.step = index;
         turn.inputStep = index;
         clearTimeout(turn.timeout);
+        if (turn.lifetime) {
+          if (index !== 0) throw new Error("Fresh native input did not start at its first step");
+          turn.lifetime.openAfterOrderedInput();
+        }
       } else if (turn.inputStep !== undefined && index > turn.inputStep && index >= this.step) {
         this.step = index;
         if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
@@ -235,9 +263,9 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     }
     // The terminal receipt qualifies ordinary serial input only. Guarded
     // handoffs would need a provider acknowledgement of the exact input.
+    this.clearTurn();
     turn.input.onVerifiedInput?.();
     this.turns++;
-    this.clearTurn();
     if (this.turns === 1) this.events.push({ type: "session", sessionId: this.sessionId });
     this.events.push({ type: "response_text", providerTurnId: turn.id, itemId: turn.id,
       kind: "complete", phase: "final_answer", text: result.response });

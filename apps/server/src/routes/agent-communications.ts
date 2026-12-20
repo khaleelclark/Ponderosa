@@ -1,3 +1,4 @@
+import { matchesFreshRunToolBinding } from "./fresh-run-tool-binding.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
@@ -217,7 +218,7 @@ export function registerAgentCommunicationRoutes(
   }>("/api/agent-messages", async (request, reply) => {
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, "");
     const capability = token ? agentMessageCapabilities.get(token) : undefined;
-    if (!capability) return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+    if (!capability || !matchesFreshRunToolBinding(capability)) return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
     const active = activeRuns.get(capability.agentId);
     if (!capabilityOwnsAuthoritativeRun(capability, active) || active!.messageCapability !== token) {
       return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
@@ -234,6 +235,9 @@ export function registerAgentCommunicationRoutes(
       !coordinationV3.runHasSteeredPeerWork(capability.runId);
     const inferredReply = request.body?.intent === undefined;
     const candidateIntent = request.body?.intent ?? capability.defaultReply?.intent;
+    if (!matchesFreshRunToolBinding(capability, candidateIntent ?? "")) {
+      return reply.code(403).send({ error: "Fresh provider reply route is unavailable" });
+    }
     const text = request.body?.text === undefined
       ? ""
       : canonicalizeProviderText(request.body.text, steeringInjectionIds).trim();
@@ -866,6 +870,9 @@ export function registerAgentCommunicationRoutes(
         }
         if (alreadyReplied()) return reply.code(204).send();
         if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+        if (!matchesFreshRunToolBinding(capability)) {
+          return reply.code(401).send({ error: "invalid or expired agent messaging capability" });
+        }
         const publishDirect = () => coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
