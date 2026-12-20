@@ -74,13 +74,3 @@ export function antigravityRuntimeEnvironment(overrides?: NodeJS.ProcessEnv): No
   }
   return environment;
 }
-
-/** Headless uses the enrolled native profile for both catalog and execution. */
-export function antigravityHeadlessEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env = antigravityRuntimeEnvironment(overrides);
-  if (Object.entries(env).some(([key, value]) => value &&
-      /^(?:GOOGLE_API_KEY|GEMINI_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH|AGY_HOME|GEMINI_CLI_HOME)$/iu.test(key))) {
-    throw new Error("Antigravity headless requires native sign-in with the default profile");
-  }
-  return env;
-}

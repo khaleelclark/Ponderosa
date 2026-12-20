@@ -10,13 +10,11 @@ import {
   classifyProviderFailure,
   publicProviderFailure,
   type EngineAuthStatus,
-  type EngineModelDiscoveryOptions,
-  type EngineModelOption,
   type EngineAvailabilityStatus,
 } from "@ponderosa/core";
 import { spawnContainedCli } from "./contained-spawn.js";
 import { runtimeProcessHandle } from "./process-termination.js";
-import { antigravityHeadlessEnvironment, runtimeEnvironment } from "./runtime-environment.js";
+import { runtimeEnvironment } from "./runtime-environment.js";
 import { CLAUDE_MODEL_ENVIRONMENT, CLAUDE_PROBE_MODELS } from "./claude-model-fidelity.js";
 import { mapCodexEvent } from "./events.js";
 
@@ -29,9 +27,8 @@ type AuthCommandRunner = (
 async function containedAuthCommand(
   bin: string,
   args: string[],
-  options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; cwd?: string; label?: string } & import("@ponderosa/core").EngineProbeOptions,
+  options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; cwd?: string } & import("@ponderosa/core").EngineProbeOptions,
 ): Promise<{ stdout: string; stderr: string }> {
-  const label = options.label ?? "provider authentication probe";
   options.signal?.throwIfAborted();
   const spawned = spawnContainedCli({
     bin,
@@ -41,7 +38,7 @@ async function containedAuthCommand(
     stdin: "ignore",
   });
   const handle = runtimeProcessHandle(spawned.child, {
-    label,
+    label: "provider authentication probe",
     termGraceMs: 1_000,
     killConfirmationMs: 2_000,
   }, spawned.authority);
@@ -53,7 +50,7 @@ async function containedAuthCommand(
   return new Promise((resolve, reject) => {
     let finished = false;
     const timer = setTimeout(() => {
-      void finish(Object.assign(new Error(`${label} timed out after ${options.timeout}ms`), { probeReason: "timeout" }), true);
+      void finish(Object.assign(new Error(`provider authentication probe timed out after ${options.timeout}ms`), { probeReason: "timeout" }), true);
     }, options.timeout);
     const finish = async (error?: Error, terminate = false): Promise<void> => {
       if (finished) return;
@@ -68,13 +65,13 @@ async function containedAuthCommand(
         await handle.close();
       } catch (closeError) {
         error = new Error(
-          `${error?.message ?? `${label} failed`}; teardown: ` +
+          `${error?.message ?? "provider authentication probe failed"}; teardown: ` +
           `${closeError instanceof Error ? closeError.message : String(closeError)}`,
         );
         Object.assign(error, { probeReason: "cleanup_failed", probeSucceeded });
       }
       if (error || terminate) {
-        const failure = error ?? new Error(`${label} failed`);
+        const failure = error ?? new Error("provider authentication probe failed");
         Object.assign(failure, { stdout, stderr });
         reject(failure);
       } else {
@@ -88,7 +85,7 @@ async function containedAuthCommand(
       if (stream === "stdout") stdout += text;
       else stderr += text;
       if (bytes > options.maxBuffer) {
-        void finish(new Error(`${label} exceeded ${options.maxBuffer} output bytes`), true);
+        void finish(new Error(`provider authentication probe exceeded ${options.maxBuffer} output bytes`), true);
       }
     };
     spawned.child.stdout?.on("data", (chunk: Buffer | string) => collect("stdout", chunk));
@@ -97,40 +94,13 @@ async function containedAuthCommand(
     spawned.child.once("close", (code, signal) => {
       if (code === 0) void finish();
       else void finish(Object.assign(new Error(
-        `${label} exited with ${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`}`,
+        `provider authentication probe exited with ${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`}`,
       ), { probeExitCode: code }));
     });
     const abort = (): void => { void finish(Object.assign(new Error("Provider check was cancelled"), { probeReason: "probe_failed" }), true); };
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
   });
-}
-
-/** List exact headless model IDs without opening ACP or submitting a turn. */
-export async function antigravityHeadlessModels(
-  bin: string, cwd: string, context: EngineModelDiscoveryOptions,
-  qualifiedIds: ReadonlySet<string>, defaultId: string,
-): Promise<EngineModelOption[]> {
-  const env = antigravityHeadlessEnvironment();
-  const { stdout } = await containedAuthCommand(bin, ["models"], {
-    ...context, cwd, env, timeout: 5_000, maxBuffer: 32 * 1024, label: "Antigravity model discovery",
-  }).catch(() => {
-    context.signal.throwIfAborted();
-    throw new Error("Antigravity native model discovery failed");
-  });
-  context.signal.throwIfAborted();
-  const models = new Map<string, EngineModelOption>();
-  for (const line of stdout.split(/\r?\n/u)) {
-    const match = /^([a-z0-9][a-z0-9._-]{0,127})\t([^\p{Cc}]{1,160})$/iu.exec(line);
-    const id = match?.[1];
-    const label = match?.[2];
-    if (!id || !label || !qualifiedIds.has(id)) continue;
-    if (!label.trim() || models.has(id)) throw new Error("Ambiguous Antigravity native model catalog");
-    models.set(id, { id, label: label.trim(), kind: "exact", source: "provider-probe",
-      ...(id === defaultId ? { isDefault: true } : {}), efforts: [] });
-  }
-  if (!models.has(defaultId)) throw new Error("Antigravity native model catalog is missing the enrolled default");
-  return [...models.values()];
 }
 
 /** This native account check does not start an ACP session or submit a model turn. */

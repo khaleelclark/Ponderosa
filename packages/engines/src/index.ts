@@ -23,7 +23,7 @@ export { observeRetainedDiagnosticExit, processBirthMarker, processGroupAlive, r
 export { spawnWindowsContainedProcess } from "./windows-job-process.js";
 export type { NativeProcessTreeAuthority } from "./process-termination.js";
 export { JSONL_MAX_RECORD_BYTES, JsonlRecordLimitError, LineBuffer, parseJsonLine, parseJsonlChunks } from "./jsonl.js";
-export { antigravityHeadlessModels, codexAuthStatus, codexAvailabilityStatus, codexHome, claudeAuthStatus, claudeAvailabilityStatus } from "./auth.js";
+export { codexAuthStatus, codexAvailabilityStatus, codexHome, claudeAuthStatus, claudeAvailabilityStatus } from "./auth.js";
 export { shouldRolloverEngineSession, preserveEngineSessionRecoverySignal, classifyProviderFailure } from "./session-recovery.js";
 export type { ProviderFailureKind } from "./session-recovery.js";
 export {

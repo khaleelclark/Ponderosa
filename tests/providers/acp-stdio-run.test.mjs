@@ -15,16 +15,6 @@ import { createAntigravityStagedRunLauncher } from '../../apps/server/dist/route
 import { createFreshRunToolBinding } from '../../apps/server/dist/routes/fresh-run-tool-binding.js';
 import { fixtureTestOptions, until, withFixture } from '../shared/fixture.mjs';
 
-test('scoped headless model inheritance retains an exact saved ID when the catalog is cold or has changed', async () => {
-  const { concreteRuntimeSelection } = await import('../../apps/server/dist/runtime-selection.js');
-  const model = 'gemini-4-carbon-medium';
-  const defaultModel = {id:'gemini-4-hydrogen-medium', label:'Hydrogen Medium', isDefault:true};
-  const adapter = {canonicalFreshChatProfile:'enrolled', listModels:() => [defaultModel], listEfforts:() => []};
-  assert.equal(concreteRuntimeSelection(adapter, [undefined, {model}]).model, model);
-  assert.equal(concreteRuntimeSelection(adapter, [undefined, {model}], [defaultModel]).model, model);
-  assert.equal(concreteRuntimeSelection(adapter, []).model, defaultModel.id);
-});
-
 const protocolVersion = '2025-06-18';
 const relay = `
   const assert = require('node:assert/strict');

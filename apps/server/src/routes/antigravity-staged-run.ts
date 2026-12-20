@@ -154,7 +154,6 @@ export function createAntigravityStagedRunLauncher(config: {
   durableCheckpoint: ReturnType<typeof createAntigravityCheckpointStore>;
   verifyNativeInventory?(workspace: string): Promise<void>;
   canonicalFreshChat?: boolean;
-  requiresModelEcho?(model: string): boolean;
   nativeBackingFiles?(sessionId: string): Promise<{ files: readonly string[]; absent: readonly string[] }>;
 }) {
   const permissions = config.permissions;
@@ -290,7 +289,6 @@ export function createAntigravityStagedRunLauncher(config: {
           },
         }, {
           agent: nativeAgent,
-          requireModelEcho: !!options.model && config.requiresModelEcho?.(options.model),
           checkpoint,
           settings: { permissions: {
             allow: [...new Set([...allow, ...binding.tools.map(tool => `mcp(${serverName}/${tool.name})`)])],

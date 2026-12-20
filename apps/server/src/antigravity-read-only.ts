@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AgentStore } from "@ponderosa/agents";
 import type { Adapter, EngineRegistration } from "@ponderosa/core";
-import { antigravityHeadlessModels, resolveAntigravityBinary } from "@ponderosa/engines";
+import { resolveAntigravityBinary } from "@ponderosa/engines";
 import { createAntigravityCheckpointStore } from "./antigravity-checkpoint.js";
 import { createAntigravityStagedRunLauncher } from "./routes/antigravity-staged-run.js";
 
@@ -16,7 +16,6 @@ const pineBinary = "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b89
 const pineConfig = "95ce9cffb7ef853121c038ac5ea4d4674c6dcc37c2923173565105ba00f8df3e";
 const qualifiedBuiltins = "646e9e9e258f701e7da6077a101fe2841c32f9fb0b9b1901c92fc47501e71b77";
 const qualifiedModel = "gemini-4-hydrogen-medium";
-const pineExplicitModel = "gemini-4-carbon-medium";
 const nativeRoots = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md", ".gemini"];
 
 function absent(path: string) {
@@ -159,8 +158,6 @@ export async function registerReadOnlyAntigravity(
       deny: [...new Set([...native.deny, "write_file(*)", "command(*)"])],
     } : native;
     const profileId = overlay ? createHash("sha256").update(JSON.stringify([overlay, baseHash])).digest("hex") : baseHash!;
-    const qualifiedModels = new Set(linux ? [qualifiedModel, pineExplicitModel] : [qualifiedModel]);
-    const modelCatalogKey = JSON.stringify(["headless-models", bin, profileId, ...qualifiedModels]);
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
@@ -168,22 +165,11 @@ export async function registerReadOnlyAntigravity(
       modelSpecificEfforts: true,
       listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
       listEfforts: () => [],
-      modelCatalogConfigurationKey: () => modelCatalogKey,
-      async discoverModelCatalog(cwd, context) {
-        if (cwd !== workspace) throw new Error("Antigravity model discovery requires the enrolled working folder.");
-        context.signal.throwIfAborted();
-        await verifyNativeInventory();
-        return {
-          models: await antigravityHeadlessModels(bin, cwd, context, qualifiedModels, qualifiedModel),
-          cliVersion: "1.6.1",
-          configurationKey: modelCatalogKey,
-        };
-      },
       async *seed() { throw new Error("Antigravity requires a managed read-only Run."); },
       async *continue() { throw new Error("Antigravity requires a managed read-only Run."); },
       async openSession(options) {
         const agent = store.getAgent(options.agentId);
-        if (!agent || options.cwd !== workspace || !options.model || !qualifiedModels.has(options.model) || options.effort ||
+        if (!agent || options.cwd !== workspace || options.model !== qualifiedModel || options.effort ||
             !options.providerRun || !options.capabilityRestrictions?.filesystemWriteRestricted ||
             (scoped && scoped.chatId !== agent.conversationId)) {
           throw new Error("Antigravity requires the qualified read-only Chat and working folder.");
@@ -192,7 +178,6 @@ export async function registerReadOnlyAntigravity(
           bin: bin!, workspace, chatId: agent.conversationId, profileId, permissions, verifyNativeInventory,
           durableCheckpoint: createAntigravityCheckpointStore(store),
           canonicalFreshChat: true,
-          requiresModelEcho: model => model === pineExplicitModel,
         }) };
         return scoped.launcher.openSession(options);
       },
