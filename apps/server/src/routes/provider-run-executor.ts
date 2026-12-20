@@ -62,6 +62,7 @@ import { readProviderSessionIdentifier } from "../provider-session-success.js";
 import {
   isProviderRuntimeBoundaryError,
   providerEventStream,
+  providerInputSessionIdentifier,
   providerRuntimeOperation,
   providerRuntimeValue,
   providerProcessHandleFacade,
@@ -976,7 +977,7 @@ export function startProviderRunExecution(
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??providerInputSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       assertCurrent: () => {
                         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native turn lost current Run authority");
@@ -1054,7 +1055,7 @@ export function startProviderRunExecution(
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??providerInputSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       ...(guardedRefresh ? { beforeSubmit: () => {
                         if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
@@ -1179,7 +1180,7 @@ export function startProviderRunExecution(
           throw new Error("The reviewed continuation has no guarded provider submission transport.");
         if (!guardedRefresh && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
           submitInput(sessionId ?? (persistentRuntime
-            ? readProviderSessionIdentifier(persistentRuntime.session)
+            ? providerInputSessionIdentifier(persistentRuntime.session)
             : undefined));
         }
         activeRun.voiceReplyTiming ??= {};
@@ -1230,7 +1231,7 @@ export function startProviderRunExecution(
           if (event.type !== "error" && event.type !== "session" && event.type !== "context_usage") {
             providerWorkObserved = true;
           }
-          if(event.type!=="error")acknowledgeInput(sessionId??(event.type==="session"?event.sessionId:persistentRuntime?readProviderSessionIdentifier(persistentRuntime.session):undefined));
+          if(event.type!=="error")acknowledgeInput(sessionId??(event.type==="session"?event.sessionId:persistentRuntime?providerInputSessionIdentifier(persistentRuntime.session):undefined));
           if (deletingAgentIds.has(agent.id) || isClosed() || controller.signal.aborted || !renewExecutionLease(agent.id, activeRun)) break;
           if (!receiveRuntimeEvent(agent.id, activeRun)) break;
           if (event.type === "context_usage" && event.providerSessionGeneration !== undefined) {

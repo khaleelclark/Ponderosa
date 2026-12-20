@@ -1074,8 +1074,8 @@
       "feature": "providers",
       "lane": "server",
       "moduleBase": "apps/server/package.json",
-      "requirements": "Node24, built server and native workspaces, inert stdio MCP child; no provider account",
-      "origin": "Scoped ACP stdio transport, durable reply and Run lifetime qualification"
+      "requirements": "Node24, built server and native workspaces, inert stdio MCP and loopback headless children; no provider account",
+      "origin": "Scoped Run tools, durable replies, exact headless checkpoint rotation and process lifetime qualification"
     },
     {
       "path": "tests/providers/rpc-boundaries.test.mjs",

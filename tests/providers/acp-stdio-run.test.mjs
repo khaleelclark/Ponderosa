@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS } from '@ponderosa/core';
+import { createAntigravityStagedRunLauncher } from '../../apps/server/dist/routes/antigravity-staged-run.js';
 import { createFreshRunToolBinding } from '../../apps/server/dist/routes/fresh-run-tool-binding.js';
 import { fixtureTestOptions, until, withFixture } from '../shared/fixture.mjs';
 
@@ -273,3 +276,173 @@ test('fresh provider MCP binding fences canonical dispatch and permanently revok
     assert.equal(JSON.parse(row.payload_json).communication.text, text);
   }, { onProviderOpen: value => options = value, storeFactory: root => store = new AgentStore(root) });
 });
+
+const inertHeadless = `#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { createInterface } = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
+const args = process.argv.slice(2);
+const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+assert.equal(process.env.PONDEROSA_AGENT_MESSAGE_TOKEN, undefined);
+assert.equal(value('--model'), 'fixture');
+assert.equal(value('--effort'), 'medium');
+const { permissions } = JSON.parse(value('--settings'));
+assert.deepEqual(permissions.ask, ['mcp(native/ask_fixture)']);
+assert.deepEqual(permissions.deny, ['command(*)', 'mcp(native/deny_fixture)']);
+assert.ok(permissions.allow.includes('mcp(native/allow_fixture)'));
+assert.ok(permissions.allow.includes('mcp(ponderosa_run/ponderosa_message)'));
+const rule = fs.readFileSync('.agents/rules/ponderosa.md', 'utf8');
+assert.match(rule, /^---\\ntrigger: always_on\\n---\\n/);
+const { serverUrl } = JSON.parse(fs.readFileSync('.agents/mcp_config.json', 'utf8')).mcpServers.ponderosa_run;
+let nextId = 0;
+const call = async (url, method, params, headers = {}) => {
+  const response = await fetch(url, {
+    method: 'POST', headers: {'content-type': 'application/json', ...headers},
+    body: JSON.stringify({jsonrpc:'2.0', id: ++nextId, method, params}),
+  });
+  return response.ok ? (await response.json()).result : response.status;
+};
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+const requested = value('--conversation');
+const session = '15d81049-e995-4a29-b60c-35c7ae8dba5e';
+const phase = Number(process.env.STAGED_PHASE);
+const step = (index, type, extra) => send({event:'step_update', step_update:{
+  conversation_id: session, step_index:index, step_type:type, state:'DONE', ...extra,
+}});
+const message = text => ({name:'ponderosa_message', arguments:{text, idempotencyKey:text}});
+async function run() {
+  const old = phase > 1 ? JSON.parse(fs.readFileSync('inert-checkpoint.json', 'utf8')) : undefined;
+  assert.equal(requested, old?.session);
+  assert.match(rule, new RegExp('Host fixture rule ' + phase));
+  const init = await call(serverUrl, 'initialize', {protocolVersion:'2025-06-18'});
+  assert.equal(init.protocolVersion, '2025-06-18');
+  assert.equal(await call(serverUrl, 'tools/list', {}, {origin:'https://invalid.example'}), 403);
+  const names = (await call(serverUrl, 'tools/list', {})).tools.map(tool => tool.name).sort();
+  assert.deepEqual(names, ['ponderosa_message', 'ponderosa_workspace_chat_status']);
+  send({ event:'init', init:{cwd:process.cwd()} });
+  for await (const line of createInterface({input:process.stdin})) {
+    const {event, message:{content}} = JSON.parse(line);
+    assert.equal(event, 'user');
+    assert.match(content, new RegExp('Fixture input ' + phase));
+    assert.equal(content.includes('Host fixture rule ' + phase), false);
+    const before = await call(serverUrl, 'tools/call', message('pre-input is forbidden'));
+    assert.equal(JSON.parse(before.content[0].text).statusCode, 401);
+    if (old) {
+      assert.notEqual(old.serverUrl, serverUrl);
+      const retired = await call(old.serverUrl, 'tools/call', message('retired is forbidden')).catch(() => 'closed');
+      assert.ok(retired === 'closed' || retired === 404);
+    }
+    const index = 3 * (phase - 1);
+    if (phase === 3) {
+      // Even the correct saved ID cannot open a skipped input step.
+      step(index + 1, 'user_input');
+      await call(serverUrl, 'tools/call', message('wrong step is forbidden')).catch(() => undefined);
+      return;
+    }
+    step(index, 'user_input');
+    const readArgs = {name:'ponderosa_workspace_chat_status', arguments:{chatId:process.env.STAGED_CHAT}};
+    let read;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      read = await call(serverUrl, 'tools/call', readArgs);
+      if (!read.isError) break;
+      await delay(10);
+    }
+    assert.equal(read.isError, false);
+    assert.equal(JSON.parse(read.content[0].text).chat.id, process.env.STAGED_CHAT);
+    const note = 'Durable staged reply ' + phase;
+    const reply = await call(serverUrl, 'tools/call', message(note));
+    assert.equal(reply.isError, false);
+    const eventId = JSON.parse(reply.content[0].text).eventId;
+    fs.writeFileSync('inert-checkpoint.json', JSON.stringify({session,serverUrl,eventId}));
+    step(index + 1, 'tool');
+    step(index + 2, 'agent_response', {text_delta:'staged output ' + phase});
+    send({event:'result', result:{conversation_id:session, status:'SUCCESS', num_turns:phase, response:note}});
+  }
+}
+run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack)); process.exit(1); });
+`;
+
+test('staged headless launcher rotates a real server Run broker and enforces exact continuation',
+  { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
+    let launcher, chat, store, phase = 0, nativeOptions;
+    const sessions = [];
+    await withFixture(t, async f => {
+      const root = await realpath(f.root);
+      const workspace = join(root, 'staged-workspace');
+      const bin = join(root, 'inert-agy');
+      await mkdir(workspace, {mode:0o700});
+      await writeFile(bin, inertHeadless, {mode:0o700});
+      launcher = createAntigravityStagedRunLauncher({
+        bin, workspace, permissions: {
+          allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
+          deny:['command(*)', 'mcp(native/deny_fixture)'],
+        },
+      });
+      chat = f.ok(await f.api('POST', '/api/chats',
+        { label:'Staged headless', defaultEngine:'codex', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
+      const agent = await f.createIdleAgent(chat, 'Staged fixture');
+      const receipts = [];
+      let previous = [];
+      for (phase of [1, 2]) {
+        await f.send(agent.id, 'Fixture input ' + phase);
+        const settled = await f.settled(agent.id, previous).catch(async error => {
+          t.diagnostic(JSON.stringify(store.readEvents(agent.id).map(entry => entry.event).filter(event => event.type === 'error')));
+          t.diagnostic(await readFile(join(workspace, 'inert-error.txt'), 'utf8').catch(() => 'No inert child error'));
+          throw error;
+        });
+        previous = settled.runs.map(run => run.id);
+        const checkpoint = await until(() => launcher.checkpointFor(agent.id), 'native exit and staging cleanup');
+        assert.deepEqual(checkpoint, {sessionId:'15d81049-e995-4a29-b60c-35c7ae8dba5e', nextStep:phase * 3, completedTurns:phase});
+        assert.equal(sessions[phase - 1].isAlive(), false);
+        assert.equal(sessions.length, phase);
+        await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
+        receipts.push(JSON.parse(await readFile(join(workspace, 'inert-checkpoint.json'), 'utf8')));
+        await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:randomUUID() }), /exact checkpoint unavailable/);
+      }
+      assert.notEqual(receipts[0].serverUrl, receipts[1].serverUrl);
+      assert.notEqual(sessions[0].processIdentity.pid, sessions[1].processIdentity.pid);
+      phase = 3;
+      await f.send(agent.id, 'Fixture input 3');
+      const refused = await until(async () => {
+        const run = (await f.detail(agent.id)).runs.find(run => !previous.includes(run.id));
+        return run && !['preparing', 'running', 'cancelling'].includes(run.status) && run;
+      }, 'wrong-step Run settles');
+      assert.equal(refused.status, 'failed');
+      await until(() => sessions[2] && !sessions[2].isAlive(), 'wrong-step process drained');
+      assert.equal(launcher.checkpointFor(agent.id), undefined);
+      await assert.rejects(launcher.openSession({ ...nativeOptions, resumeSessionId:undefined }), /exact checkpoint unavailable/);
+      await f.reopen();
+      const events = store.readCommunicationEvents(chat.projectId)
+        .filter(event => event.sender.kind === 'agent' && event.sender.agentId === agent.id);
+      assert.deepEqual(events.map(event => [event.eventId, event.text]),
+        receipts.map((receipt, index) => [receipt.eventId, 'Durable staged reply ' + (index + 1)]));
+      for (const event of events) {
+        const row = store.sqlite.prepare('SELECT payload_json FROM runtime_communications WHERE id=?').get(event.eventId);
+        assert.equal(JSON.parse(row.payload_json).communication.text, event.text);
+      }
+    }, {
+      storeFactory: root => store = new AgentStore(root),
+      nativeAdapterForEngine: () => ({
+        id:'codex', displayName:'Inert headless qualification', trustedSystemPromptChannel:'developer',
+        listModels:() => [{id:'fixture', label:'Inert fixture'}], defaultModel:() => 'fixture',
+        listEfforts:() => [{id:'medium', label:'Medium'}], defaultEffort:() => 'medium',
+        capabilities:async () => ({persistentSessions:true, steering:false, commands:[], mcpServers:[], composerCapabilities:[]}),
+        async *seed() { throw new Error('Expected a staged session'); },
+        async *continue() { throw new Error('Expected a staged session'); },
+        async openSession(options) {
+          // The fixture owns the checkpoint cursor. The product's retained
+          // native-continuation path remains gated.
+          nativeOptions = {
+            ...options, history:[],
+            resumeSessionId:launcher.checkpointFor(options.agentId)?.sessionId,
+            systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
+            environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
+          };
+          const session = await launcher.openSession(nativeOptions);
+          sessions.push(session);
+          return session;
+        },
+      }),
+    });
+  });

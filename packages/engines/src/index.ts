@@ -1,4 +1,4 @@
-export { AntigravityHeadlessSession } from "./antigravity-headless.js";
+export { AntigravityHeadlessSession, type AntigravityHeadlessCheckpoint } from "./antigravity-headless.js";
 export { AntigravityAdapter, AntigravitySession, probeAntigravityAvailability, probeAntigravityAuthentication, resolveAntigravityBinary,
   type AntigravityAdapterOptions, type AntigravityProbeOptions, type AntigravityAuthenticationProbeResult } from "./antigravity.js";
 // @ponderosa/engines — Adapter interface (re-exported from core) + engine adapters

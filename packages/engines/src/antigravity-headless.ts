@@ -22,6 +22,21 @@ interface FreshTurnLifetime {
   revoke(): void;
 }
 
+export interface AntigravityHeadlessCheckpoint {
+  sessionId: string;
+  nextStep: number;
+  completedTurns: number;
+}
+
+interface StagedRun {
+  lifetime: FreshTurnLifetime;
+  settings: { permissions: { allow: string[]; ask: string[]; deny: string[] } };
+  checkpoint?: AntigravityHeadlessCheckpoint;
+  onDrained(checkpoint?: AntigravityHeadlessCheckpoint): void | Promise<void>;
+}
+
+const stagedSessions = new WeakSet<object>();
+const nativeSessionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const startupTimeoutMs = 20_000;
 const acceptedTurnTimeoutMs = 5 * 60_000;
 const rootOutputDrainMs = 1_000;
@@ -37,13 +52,21 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   private readonly handle: RuntimeProcessHandle;
   private readonly child: ChildProcess;
   private readonly capture: string;
-  private sessionId = "";
+  engineAgentId = "";
+  readonly processIdentity: RuntimeProcessHandle["processIdentity"];
   private step = -1;
   private turns = 0;
   private closed = false;
   private freshOnly = false;
   private rootDrain?: Promise<void>;
   private finishRootDrain?: () => void;
+  private initialized = false;
+  private stagedInit?: (ready: boolean) => void;
+  private cleanRootExit = false;
+  private lastStepTerminal = false;
+  private terminalCheckpoint?: AntigravityHeadlessCheckpoint;
+  private terminalExit?: Promise<void>;
+  private finishTerminalExit?: () => void;
   private active?: {
     id: string;
     input: RuntimeTurnInput;
@@ -63,13 +86,44 @@ export class AntigravityHeadlessSession implements RuntimeSession {
         options.transcriptFork || options.fileCheckpointTracking || (options.speed && options.speed !== "standard")) {
       throw new Error("Antigravity headless cannot attest the requested native session contract");
     }
-    if (!isAbsolute(bin) || !isAbsolute(options.cwd) || realpathSync(options.cwd) !== options.cwd) {
-      throw new Error("Antigravity headless requires exact absolute executable and workspace paths");
-    }
     return new AntigravityHeadlessSession(bin, options);
   }
 
-  private constructor(bin: string, private readonly options: OpenRuntimeSessionOptions) {
+  // The caller owns the staged workspace and the effective native policy.
+  // Default adapter registration continues to refuse managed headless Runs.
+  static openStagedRun(bin: string, options: OpenRuntimeSessionOptions, staged: StagedRun): AntigravityHeadlessSession {
+    const checkpoint = staged.checkpoint;
+    if (!options.providerRun || options.resumeSessionId !== checkpoint?.sessionId ||
+        (checkpoint && (!nativeSessionId.test(checkpoint.sessionId) ||
+          !Number.isSafeInteger(checkpoint.nextStep) || checkpoint.nextStep < 1 ||
+          !Number.isSafeInteger(checkpoint.completedTurns) || checkpoint.completedTurns < 1)) ||
+        options.history.length || options.expectedBillingMode ||
+        (options.model !== undefined && !/^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(options.model)) ||
+        (options.effort !== undefined && !/^(low|medium|high|xhigh|max)$/u.test(options.effort)) ||
+        options.fileCheckpointTracking || options.transcriptFork || options.connectedToolApprovals?.length ||
+        options.capabilityRestrictions?.filesystemWriteRestricted || options.capabilityRestrictions?.restrictedCapabilityIds.length ||
+        options.capabilityRestrictions?.restrictedConnectorNames.length || (options.speed && options.speed !== "standard")) {
+      throw new Error("Antigravity staged Run cannot satisfy the requested session contract");
+    }
+    const session = new AntigravityHeadlessSession(bin, options, staged);
+    stagedSessions.add(session);
+    return session;
+  }
+
+  static isStagedRun(value: object): boolean {
+    return stagedSessions.has(value);
+  }
+
+  private constructor(bin: string, private readonly options: OpenRuntimeSessionOptions, private readonly staged?: StagedRun) {
+    if (!isAbsolute(bin) || !isAbsolute(options.cwd) || realpathSync(options.cwd) !== options.cwd) {
+      throw new Error("Antigravity headless requires exact absolute executable and workspace paths");
+    }
+    const checkpoint = staged?.checkpoint;
+    if (checkpoint) {
+      this.engineAgentId = checkpoint.sessionId;
+      this.step = checkpoint.nextStep - 1;
+      this.turns = checkpoint.completedTurns;
+    }
     const env = antigravityRuntimeEnvironment(options.environment);
     if (Object.entries(env).some(([key, value]) => value &&
         /^(?:GOOGLE_API_KEY|GEMINI_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH|AGY_HOME|GEMINI_CLI_HOME)$/iu.test(key))) {
@@ -81,8 +135,11 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       contained = spawnContainedCli({
         bin, cwd: options.cwd,
         args: ["--no-server", "--sandbox", "--disable-slash-commands",
-          "--log-file", join(this.capture, "native.log"), "--settings", JSON.stringify(lockedSettings),
-          "--input-format", "stream-json", "--output-format", "stream-json"],
+          "--log-file", join(this.capture, "native.log"), "--settings", JSON.stringify(staged?.settings ?? lockedSettings),
+          "--input-format", "stream-json", "--output-format", "stream-json",
+          ...(checkpoint ? ["--conversation", checkpoint.sessionId] : []),
+          ...(staged && options.model ? ["--model", options.model] : []),
+          ...(staged && options.effort ? ["--effort", options.effort] : [])],
         env, stdin: "pipe",
         beforeRuntimeSpawn: () => {
           options.signal.throwIfAborted();
@@ -96,6 +153,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
 
     this.child = contained.child;
     this.handle = runtimeProcessHandle(this.child, { label: "Antigravity headless", termGraceMs: 1_000 }, contained.authority);
+    this.processIdentity = this.handle.processIdentity;
     this.child.stderr?.resume();
     this.child.stdout?.on("data", (chunk: Buffer) => this.consume(chunk));
     this.child.stdout?.on("error", () => this.fail("Antigravity headless output transport failed"));
@@ -104,6 +162,8 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     });
     const rootExit = (exitCode?: number | null, signal?: string | null) => {
       if (this.closed || this.rootDrain) return;
+      this.cleanRootExit = exitCode === 0 && !signal;
+      this.finishTerminalExit?.();
       const stdout = this.child.stdout;
       this.rootDrain = new Promise<void>(resolve => {
         const finish = () => {
@@ -119,6 +179,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
       });
       // Host teardown can start immediately. Retain only the bounded output drain.
       this.revokeTurnLifetime();
+      this.staged?.lifetime.revoke();
       try {
         options.onRuntimeRootExit({ exitCode, signal, outputDraining: true });
       } finally {
@@ -138,11 +199,10 @@ export class AntigravityHeadlessSession implements RuntimeSession {
 
   private readonly abort = () => { void this.interrupt().catch(() => undefined); };
 
-  get engineAgentId(): string { return this.sessionId; }
-  get processIdentity() { return this.handle.processIdentity; }
   isAlive() { return this.handle.isAlive(); }
 
   async close(): Promise<void> {
+    if (this.terminalExit) await this.terminalExit;
     if (this.rootDrain) {
       await this.rootDrain;
       if (this.active) {
@@ -155,13 +215,17 @@ export class AntigravityHeadlessSession implements RuntimeSession {
 
   private async closeTransport(): Promise<void> {
     this.closed = true;
+    this.stagedInit?.(false);
     this.clearTurn();
+    this.staged?.lifetime.revoke();
+    this.finishTerminalExit?.();
     this.events.end();
     this.finishRootDrain?.();
     this.child.stdout?.destroy();
     this.options.signal.removeEventListener("abort", this.abort);
     await this.handle.close();
     rmSync(this.capture, { recursive: true, force: true });
+    await this.staged?.onDrained(this.cleanRootExit && !this.options.signal.aborted ? this.terminalCheckpoint : undefined);
   }
 
   async startFreshTurn(input: RuntimeTurnInput, lifetime: FreshTurnLifetime): Promise<{ turnId: string }> {
@@ -174,16 +238,33 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     }
   }
 
-  startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
-    return this.submit(input);
+  async startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
+    if (!this.staged) return this.submit(input);
+    if (!this.initialized && !this.closed && !this.rootDrain && !this.stagedInit) {
+      const ready = await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => this.stagedInit?.(false), startupTimeoutMs);
+        this.stagedInit = value => {
+          this.stagedInit = undefined;
+          clearTimeout(timer);
+          resolve(value);
+        };
+      });
+      if (!ready) {
+        await this.close();
+        throw new Error("Antigravity did not confirm the staged working directory");
+      }
+    }
+    if (!this.initialized) throw new Error("Antigravity staged setup is unavailable");
+    return this.startFreshTurn(input, this.staged.lifetime);
   }
 
   private async submit(input: RuntimeTurnInput, lifetime?: FreshTurnLifetime): Promise<{ turnId: string }> {
-    if (this.freshOnly || (lifetime && this.turns !== 0) || this.closed || this.rootDrain || this.active || !this.child.stdin?.writable) {
+    if (this.freshOnly || (lifetime && !this.staged && this.turns !== 0) || this.closed || this.rootDrain || this.active || !this.child.stdin?.writable) {
       throw new Error("Antigravity headless requires an idle, live process");
     }
     if (input.requireVerifiedInput || input.nativeAction || input.inputFiles?.length ||
-        (input.speed && input.speed !== "standard") || input.model || input.effort) {
+        (input.speed && input.speed !== "standard") ||
+        (this.staged ? input.model !== this.options.model || input.effort !== this.options.effort : input.model || input.effort)) {
       throw new Error("Antigravity headless does not support the requested native turn controls");
     }
 
@@ -210,6 +291,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
   }
 
   async interrupt(): Promise<void> {
+    this.terminalCheckpoint = undefined;
     if (this.active) {
       this.events.push({ type: "error", terminalStatus: "unknown",
         message: "Antigravity headless was stopped without a native cancellation receipt" });
@@ -234,6 +316,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
 
   private fail(message: string): void {
     if (this.closed) return;
+    this.terminalCheckpoint = undefined;
     this.events.push({ type: "error", terminalStatus: "unknown", message });
     void this.closeTransport().catch(() => undefined);
   }
@@ -257,17 +340,23 @@ export class AntigravityHeadlessSession implements RuntimeSession {
 
   private update(value: NativeRecord | undefined): void {
     if (value?.event === "init") {
-      const id = value.conversation_id;
-      if (this.sessionId || typeof id !== "string" || !id.trim() || id.length > 128 ||
-          record(value.init)?.cwd !== this.options.cwd) {
+      const init = record(value.init);
+      const id = value.conversation_id ?? init?.conversation_id;
+      if (this.initialized || init?.cwd !== this.options.cwd || (!this.staged &&
+          (typeof id !== "string" || !id.trim() || id.length > 128)) ||
+          (this.staged && id !== undefined && (typeof id !== "string" || !nativeSessionId.test(id) ||
+            (this.engineAgentId && this.engineAgentId !== id)))) {
         throw new Error("Unverified conversation setup");
       }
-      this.sessionId = id;
+      this.initialized = true;
+      if (typeof id === "string") this.engineAgentId = id;
+      this.stagedInit?.(true);
       return;
     }
     const turn = this.active;
     if (!turn) {
-      if (value?.event === "result" && record(value.result)?.status === "ERROR") {
+      if ((value?.event === "result" && (this.staged || record(value.result)?.status === "ERROR")) ||
+          (this.staged && value?.event === "step_update")) {
         throw new Error("Headless process reported an idle failure");
       }
       return;
@@ -276,32 +365,43 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     if (value?.event === "step_update") {
       const step = record(value.step_update);
       const index = step?.step_index;
-      if (!this.sessionId || step?.conversation_id !== this.sessionId ||
+      const id = step?.conversation_id;
+      if (this.staged && this.initialized && !this.engineAgentId && step?.step_type === "user_input" &&
+          typeof id === "string" && nativeSessionId.test(id)) this.engineAgentId = id;
+      if (!step || !this.initialized || !this.engineAgentId || id !== this.engineAgentId ||
           typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
         throw new Error("Unverified conversation activity");
       }
-      if (step.step_type === "tool") throw new Error("Unexpected headless tool activity");
+      if (step.step_type === "tool" && (!this.staged || turn.inputStep === undefined)) {
+        throw new Error("Unexpected headless tool activity");
+      }
       if (step.step_type === "user_input") {
-        if (index <= this.step) return;
-        if (turn.inputStep !== undefined || step.state !== "DONE") throw new Error("Ambiguous user input");
+        if (index <= this.step && !this.staged) return;
+        if (turn.inputStep !== undefined || step.state !== "DONE" ||
+            (this.freshOnly && index !== (this.staged?.checkpoint?.nextStep ?? 0))) throw new Error("Ambiguous user input");
         this.step = index;
         turn.inputStep = index;
         clearTimeout(turn.timeout);
         turn.timeout = setTimeout(() => this.fail("Antigravity headless timed out after native input"), acceptedTurnTimeoutMs);
-        if (this.freshOnly && index !== 0) throw new Error("Fresh native input did not start at its first step");
+        this.lastStepTerminal = true;
+        if (this.staged && turn.lifetime) turn.input.onVerifiedInput?.();
         turn.lifetime?.openAfterOrderedInput();
       } else if (turn.inputStep !== undefined && index > turn.inputStep && index >= this.step) {
+        if (this.staged && index > this.step + 1) throw new Error("Missing headless conversation step");
         this.step = index;
+        this.lastStepTerminal = step.state === "DONE" || step.state === "ERROR";
         if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
           this.events.push({ type: "text", delta: step.text_delta });
         }
+      } else if (this.staged) {
+        throw new Error("Unexpected replay or out-of-order activity");
       }
       return;
     }
     if (value?.event !== "result") throw new Error("Unknown headless record");
     const result = record(value.result);
-    if (!this.sessionId || result?.conversation_id !== this.sessionId) throw new Error("Foreign conversation receipt");
-    if (result.status === "SUCCESS" && typeof result.num_turns === "number" && result.num_turns <= this.turns) return;
+    if (!this.engineAgentId || result?.conversation_id !== this.engineAgentId) throw new Error("Foreign conversation receipt");
+    if (!this.staged && result.status === "SUCCESS" && typeof result.num_turns === "number" && result.num_turns <= this.turns) return;
     if (turn.inputStep === undefined || result.num_turns !== this.turns + 1 || result.status !== "SUCCESS" ||
         typeof result.response !== "string") {
       throw new Error("Unconfirmed turn result");
@@ -309,11 +409,27 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     // The terminal receipt qualifies ordinary serial input only. Guarded
     // handoffs would need a provider acknowledgement of the exact input.
     this.clearTurn();
-    turn.input.onVerifiedInput?.();
+    if (!this.staged) turn.input.onVerifiedInput?.();
     this.turns++;
-    if (this.turns === 1) this.events.push({ type: "session", sessionId: this.sessionId });
+    if (this.staged && this.lastStepTerminal) {
+      this.terminalCheckpoint = { sessionId: this.engineAgentId, nextStep: this.step + 1, completedTurns: this.turns };
+    }
+    if (this.turns === 1 || this.staged) this.events.push({ type: "session", sessionId: this.engineAgentId });
     this.events.push({ type: "response_text", providerTurnId: turn.id, itemId: turn.id,
       kind: "complete", phase: "final_answer", text: result.response });
     this.events.push({ type: "turn_done" });
+    if (this.staged && !this.rootDrain) {
+      // EOF lets the native client finish persisting the checkpoint.
+      this.terminalExit = new Promise<void>(resolve => {
+        const timer = setTimeout(() => this.finishTerminalExit?.(), 5_000);
+        this.finishTerminalExit = () => {
+          clearTimeout(timer);
+          this.finishTerminalExit = undefined;
+          resolve();
+        };
+      });
+      this.child.stdin?.end();
+      void this.close().catch(() => undefined);
+    }
   }
 }
