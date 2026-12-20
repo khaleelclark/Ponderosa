@@ -29,7 +29,7 @@ test('check 31: provider status reads do not test access; explicit recheck probe
 import { publicProviderFailure, publicProviderFailureEvent, publicProviderFailureSummary, publicProviderFailureRemediation, outcomeCauseExplanation } from '@ponderosa/core';
 import { mapClaudeEvent } from '../../packages/engines/dist/claude-events.js';
 import { ClaudeModelCatalogProbe } from '../../packages/engines/dist/claude-models.js';
-import { mkdtemp, writeFile, chmod, rm, readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, chmod, rm, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -291,7 +291,10 @@ test('Antigravity passive reads never create ACP sessions after a sign-in observ
     assert.equal(checked.json().intakeReady, false);
     const observed = await readFile(trace, 'utf8');
     assert.deepEqual(observed.trim().split('\n').map(line => JSON.parse(line).method),
-      ['initialize', 'session/new', 'session/close']);
+      ['login --status', 'initialize', 'session/new', 'session/close']);
+    assert.deepEqual(checked.json().acp, { wire: 'compatible', session: 'authenticated' });
+    assert.equal(checked.json().billingMode, undefined);
+    assert.doesNotMatch(checked.body, /fixture@example/u);
     const expired = Date.now() + 60_000;
     const clock = t.mock.method(Date, 'now', () => expired);
     try {
@@ -304,6 +307,51 @@ test('Antigravity passive reads never create ACP sessions after a sign-in observ
     }
   } finally {
     await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity recheck distinguishes native sign-in, profile, wire and session results', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-antigravity-status-'));
+  const config = path.join(root, '.gemini', 'config');
+  const bin = fileURLToPath(new URL('../../packages/engines/test/inert-agy.mjs', import.meta.url));
+  let app;
+  try {
+    await mkdir(config, { recursive: true });
+    for (const [mode, contents, authentication, authReason, acp, calls] of [
+      ['auth-ok', '{', 'authenticated', undefined, { wire: 'unverified', session: 'unverified', reason: 'profile_configuration' }, []],
+      ['auth-ok', '{"mcpServers":{"fixture":{"command":"unapproved"}}}', 'authenticated', undefined,
+        { wire: 'unverified', session: 'unverified', reason: 'profile_customizations' }, []],
+      ['bad-wire', '{}', 'authenticated', undefined, { wire: 'incompatible', session: 'unverified', reason: 'unsupported_feature' }, ['initialize']],
+      ['auth-required', '{}', 'authenticated', undefined, { wire: 'compatible', session: 'authentication_unavailable' }, ['initialize', 'session/new']],
+      ['native-signed-out', '{}', 'unauthenticated', undefined, undefined, []],
+      ['native-unsupported', '{}', 'error', 'unsupported_feature', undefined, []],
+      ['native-failed', '{}', 'error', 'probe_failed', undefined, []],
+    ]) {
+      await writeFile(path.join(config, 'mcp_config.json'), contents);
+      const trace = path.join(root, `${mode}-${contents.length}.jsonl`);
+      const registration = defaultEngineRegistrations({
+        HOME: root, USERPROFILE: root, PATH: process.env.PATH, PONDEROSA_ANTIGRAVITY_BIN: bin,
+        GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined, AGY_ADC_AUTH: undefined,
+        GOOGLE_APPLICATION_CREDENTIALS: undefined, AGY_HOME: undefined, GEMINI_CLI_HOME: undefined,
+        ACP_TEST_MODE: mode, ACP_TEST_LOG: trace,
+      }).find(engine => engine.adapter.id === 'antigravity');
+      app = createServer({ dataDir: path.join(root, `data-${mode}-${contents.length}`), logger: false, engines: [registration] });
+      const result = await app.inject({ method: 'POST', url: '/api/engines/antigravity/recheck' });
+      assert.equal(result.statusCode, 200, result.body);
+      const status = result.json();
+      assert.deepEqual([status.authentication, status.authReason, status.acp, status.intakeReady], [authentication, authReason, acp, false]);
+      if (acp?.reason === 'profile_configuration') assert.match(status.authDetail, /valid JSON/u);
+      assert.doesNotMatch(result.body, /fixture@example|unapproved|private account/u);
+      assert.deepEqual((await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line).method),
+        ['login --status', ...calls]);
+      await app.close();
+      app = undefined;
+    }
+  } finally {
+    await app?.close();
     await rm(root, { recursive: true, force: true });
   }
 });

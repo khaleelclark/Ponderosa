@@ -37,9 +37,9 @@ export { composerCapabilities, parseClaudeMcpList, parseCodexMcpList } from "./c
 export type { Adapter, AgentEvent, EngineAuthStatus, EngineAvailabilityStatus, EngineRegistration } from "@ponderosa/core";
 
 import { executableAvailable } from "./contained-spawn.js";
-import { runtimeEnvironment } from "./runtime-environment.js";
+import { antigravityRuntimeEnvironment, runtimeEnvironment } from "./runtime-environment.js";
 import type { EngineModelOption, EngineRegistration } from "@ponderosa/core";
-import { claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
+import { antigravityNativeSignInStatus, claudeAuthStatus, claudeAvailabilityStatus, codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
 import { CodexAdapter } from "./codex.js";
 import { ClaudeAdapter } from "./claude.js";
 import { AntigravityAdapter, probeAntigravityAuthentication, resolveAntigravityBinary } from "./antigravity.js";
@@ -87,22 +87,27 @@ export function defaultEngineRegistrations(
         return present;
       },
       authStatus: async options => {
-        if (!resolveAntigravityBinary(antigravity)) {
-          antigravityModels = [];
-          return { authenticated: false };
-        }
         antigravityModels = [];
+        const bin = resolveAntigravityBinary(antigravity);
+        if (!bin) return { authenticated: false };
         if (!options?.onRuntimeSpawned) return { authenticated: false, status: "unknown", reason: "probe_failed" };
-        const status = await probeAntigravityAuthentication({
-          ...antigravity, onRuntimeSpawned: options.onRuntimeSpawned,
-          signal: options.signal ?? AbortSignal.timeout(18_000),
-        });
-        if (status.authenticatedReadiness === "authenticated") {
-          antigravityModels = status.models ?? [];
-          return { authenticated: true };
+        const signal = options.signal ?? AbortSignal.timeout(24_000);
+        const native = await antigravityNativeSignInStatus(bin, antigravityRuntimeEnvironment(antigravity.environment), { ...options, signal });
+        if (!native.authenticated || native.diagnosticFailure || !options.verifyAcpSession) return native;
+        let status;
+        try {
+          status = await probeAntigravityAuthentication({ ...antigravity, bin, onRuntimeSpawned: options.onRuntimeSpawned, signal });
+        } catch {
+          options.signal?.throwIfAborted();
+          return { ...native, acp: { wire: "unverified", session: "unverified", reason: "probe_failed" } };
         }
-        return status.authenticatedReadiness === "authentication_required" ? { authenticated: false }
-          : { authenticated: false, status: "unknown", reason: "probe_failed" };
+        if (status.authenticatedReadiness === "authenticated") antigravityModels = status.models ?? [];
+        return { ...native, acp: {
+          wire: status.wireAvailable ? "compatible" : status.wireIncompatible ? "incompatible" : "unverified",
+          session: status.authenticatedReadiness === "authenticated" ? "authenticated"
+            : status.authenticatedReadiness === "authentication_required" ? "authentication_unavailable" : "unverified",
+          ...(status.reason ? { reason: status.reason } : {}),
+        } };
       },
       // An ACP handshake alone cannot establish the effective native tool policy.
       managedRuntimeUnavailableReason: "Antigravity requires verified host instruction, permission, and MCP handling before it can run managed work.",

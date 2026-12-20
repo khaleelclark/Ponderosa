@@ -199,7 +199,7 @@ export function registerEngineRoutes(
       let auth: EngineAuthStatus;
       try {
         auth = registration.authStatus
-          ? await authStatuses.get(request.params.id, registration.authStatus)
+          ? await authStatuses.get(request.params.id, () => registration.authStatus!({ verifyAcpSession: true }))
           : { authenticated: true };
       } catch {
         return engineDto(registration);

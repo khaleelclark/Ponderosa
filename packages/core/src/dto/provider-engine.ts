@@ -327,6 +327,7 @@ export interface EngineDto {
   authReason?: import("../adapter.js").EngineAuthStatus["reason"];
   authDiagnosticFailure?: import("../adapter.js").EngineAuthStatus["diagnosticFailure"];
   authSource?: import("../adapter.js").EngineAuthStatus["source"];
+  acp?: import("../adapter.js").EngineAcpStatus;
   resourceAdmission?: ResourceAdmissionDto;
   /** Bounded stale information, never intake authority when authentication is error. */
   authLastKnown?: { authenticated: boolean; observedAt: string };

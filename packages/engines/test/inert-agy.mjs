@@ -2,7 +2,6 @@
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-if (process.argv[2] !== "acp") process.exit(2);
 if (["PONDEROSA_AGENT_MESSAGE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].some(key => process.env[key] !== undefined)) process.exit(3);
 if (process.env.ACP_EXPECT_GOOGLE_TEST_KEYS &&
@@ -11,6 +10,21 @@ if (process.env.ACP_EXPECT_GOOGLE_TEST_KEYS &&
 const mode = process.env.ACP_TEST_MODE;
 const vendorMode = mode?.startsWith("append-");
 const log = value => appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify(value) + "\n");
+if (process.argv[2] === "login" && process.argv[3] === "--status") {
+  log({ method: "login --status" });
+  if (mode === "native-signed-out") {
+    console.error("Not signed in.");
+    process.exit(1);
+  }
+  if (mode === "native-failed") process.exit(1);
+  if (mode === "native-unsupported") {
+    console.error("unknown flag: --status");
+    process.exit(1);
+  }
+  console.log("Signed in as fixture@example.invalid (Google OAuth).");
+  process.exit(0);
+}
+if (process.argv[2] !== "acp") process.exit(2);
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
 const update = (update, sessionId = "exact-session") => send({ method: "session/update", params: { sessionId, update } });
 const chunk = (text, sessionId) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }, sessionId);

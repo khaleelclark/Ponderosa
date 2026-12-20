@@ -18,9 +18,16 @@ existing RPC-boundary test file; execution is deferred to the combined run.
 Ponderosa discovers `agy` on the Engine host, including the Engine user's
 `~/.local/bin`. Sign in with `agy login` as the operating-system account that
 runs the Engine, then use **Recheck Sign-In** in Workspace Settings. The
-diagnostic opens and closes an empty ACP session without sending a model prompt.
-An authenticated catalog can be available while managed Antigravity Runs are
-still gated.
+diagnostic runs `agy login --status` as the Engine account. If sign-in is
+available and the profile passes preflight, it opens and closes an empty ACP
+session to discover models without sending a model prompt. Native sign-in,
+ACP setup, and managed Run admission are separate observations. Neither
+sign-in nor session setup verifies billing or tool policy.
+
+If the check reports a profile configuration problem, review the host's
+`~/.gemini/config/mcp_config.json` and global Antigravity customizations. When
+an empty MCP configuration is intended, `{}` is valid JSON. Preserve existing
+server settings. Ponderosa leaves the provider profile untouched.
 
 On macOS, Antigravity uses the Engine account's Keychain. On Linux, the Engine
 account's D-Bus session must be able to reach its unlocked Secret Service

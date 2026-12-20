@@ -49,13 +49,15 @@ function configOptions(value: unknown): AcpConfig[] {
   return result;
 }
 
+class UnsupportedAcpVersion extends Error {}
+
 async function initializeAcp(rpc: JsonRpcProcess, timeoutMs?: number): Promise<RecordValue> {
   const result = object(await rpc.request("initialize", {
     protocolVersion: 1,
     clientInfo: { name: "ponderosa", version: "1.0.0" },
     clientCapabilities: {},
   }, timeoutMs));
-  if (result?.protocolVersion !== 1) throw new Error("Antigravity did not negotiate ACP v1");
+  if (result?.protocolVersion !== 1) throw new UnsupportedAcpVersion("Antigravity did not negotiate ACP v1");
   return result;
 }
 
@@ -67,6 +69,7 @@ export type AntigravityProbeOptions = EngineModelDiscoveryOptions & {
 type AntigravityWireStatus = {
   installed: boolean;
   wireAvailable: boolean;
+  wireIncompatible?: true;
   cliVersion?: string;
   capabilities?: {
     resume: boolean;
@@ -81,7 +84,7 @@ type AntigravityAuthenticationStatus = "authenticated" | "authentication_require
 
 export interface AntigravityAuthenticationProbeResult extends AntigravityWireStatus {
   authenticatedReadiness: AntigravityAuthenticationStatus;
-  reason?: "profile_configuration" | "alternate_credentials" | "close_unavailable" | "session_unconfirmed";
+  reason?: "profile_configuration" | "profile_customizations" | "alternate_credentials" | "unsupported_feature" | "session_unconfirmed" | "probe_failed";
   models?: EngineModelOption[];
 }
 
@@ -125,7 +128,8 @@ async function probeAntigravity(options: AntigravityProbeOptions, verifyAuth: bo
       /^(?:GEMINI_API_KEY|GOOGLE_API_KEY|AGY_ADC_AUTH|GOOGLE_APPLICATION_CREDENTIALS|GEMINI_CLI_HOME|AGY_HOME)$/iu.test(key))) {
       return { ...result, reason: "alternate_credentials" };
     }
-    if (!await hasPlainAcpProfile(environment)) return { ...result, reason: "profile_configuration" };
+    const reason = await acpProfileRestriction(environment);
+    if (reason) return { ...result, reason };
   }
 
   const scratch = verifyAuth && process.platform !== "win32" ? "/tmp" : tmpdir();
@@ -156,7 +160,7 @@ async function probeAntigravity(options: AntigravityProbeOptions, verifyAuth: bo
       vendorSystemPromptAppendAdvertised: object(vendor?.systemPrompt)?.append === true,
     };
     if (!verifyAuth) return result;
-    if (!object(session?.close)) return { ...result, reason: "close_unavailable" };
+    if (!object(session?.close)) return { ...result, reason: "unsupported_feature" };
 
     options.signal.throwIfAborted();
     let opened: RecordValue | undefined;
@@ -180,9 +184,10 @@ async function probeAntigravity(options: AntigravityProbeOptions, verifyAuth: bo
     options.signal.throwIfAborted();
     const models = diagnosticModels(opened?.configOptions);
     return { ...result, authenticatedReadiness: "authenticated", ...(models.length ? { models } : {}) };
-  } catch {
+  } catch (error) {
     options.signal.throwIfAborted();
-    return verifyAuth && result.wireAvailable ? { ...result, reason: "session_unconfirmed" } : result;
+    if (error instanceof UnsupportedAcpVersion) return { ...result, wireIncompatible: true, reason: "unsupported_feature" };
+    return { ...result, reason: result.wireAvailable ? "session_unconfirmed" : "probe_failed" };
   } finally {
     await rpc?.close();
     await rm(cwd, { recursive: true });
@@ -225,23 +230,23 @@ async function plainProbeWorkspace(cwd: string): Promise<boolean> {
   }
 }
 
-async function hasPlainAcpProfile(environment: NodeJS.ProcessEnv): Promise<boolean> {
+async function acpProfileRestriction(environment: NodeJS.ProcessEnv): Promise<"profile_configuration" | "profile_customizations" | undefined> {
   // Session setup may activate native global hooks/connectors even with mcpServers: [].
   // This is a diagnostic preflight for the host-owned profile, not a runtime sandbox.
   const homes = new Set([environment.HOME, environment.USERPROFILE].filter((path): path is string => !!path));
   if (!homes.size) homes.add(homedir());
   try {
     for (const home of homes) {
-      if (!isAbsolute(home)) return false;
+      if (!isAbsolute(home)) return "profile_configuration";
       const config = join(await realpath(home), ".gemini", "config");
       for (const dir of [join(config, ".."), config]) {
         const info = await lstat(dir).catch(error => { if (!missing(error)) throw error; });
-        if (info && !info.isDirectory()) return false;
+        if (info && !info.isDirectory()) return "profile_configuration";
       }
       for (const name of ["hooks.json", "plugins.json", "agents.json", "agents", "plugins"]) {
         const path = join(config, name);
         const info = await lstat(path).catch(error => { if (!missing(error)) throw error; });
-        if (info && (!(name === "agents" || name === "plugins") || !info.isDirectory() || (await readdir(path)).length)) return false;
+        if (info && (!(name === "agents" || name === "plugins") || !info.isDirectory() || (await readdir(path)).length)) return "profile_customizations";
       }
       const path = join(config, "mcp_config.json");
       const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -249,17 +254,18 @@ async function hasPlainAcpProfile(environment: NodeJS.ProcessEnv): Promise<boole
       if (!handle) continue;
       try {
         const stat = await handle.stat();
-        if (!stat.isFile() || stat.size > 8192) return false;
+        if (!stat.isFile() || stat.size > 8192) return "profile_configuration";
         const buffer = Buffer.alloc(8193);
         const { bytesRead } = await handle.read(buffer);
         const config = object(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
         const servers = object(config?.mcpServers);
         if (bytesRead > 8192 || !config || Object.keys(config).some(key => key !== "$schema" && key !== "mcpServers") ||
-          (Object.hasOwn(config, "mcpServers") && (!servers || Object.keys(servers).length))) return false;
+          (Object.hasOwn(config, "mcpServers") && !servers)) return "profile_configuration";
+        if (servers && Object.keys(servers).length) return "profile_customizations";
       } finally { await handle.close(); }
     }
-    return true;
-  } catch { return false; }
+    return undefined;
+  } catch { return "profile_configuration"; }
 }
 
 export interface AntigravityAdapterOptions {

@@ -175,6 +175,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     reachability: "unverified" | "reachable" | "degraded";
     billingMode?: "subscription" | "api";
     authDetail?: string;
+    acp?: import("@ponderosa/core").EngineAuthStatus["acp"];
     authObservedAt?: string;
     authReason?: import("@ponderosa/core").EngineAuthStatus["reason"];
     authSource?: import("@ponderosa/core").EngineAuthStatus["source"];
@@ -227,14 +228,25 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     }
     const unknown = auth.status === "unknown";
     const checking = unknown && auth.reason === "probe_pending";
+    const acpDetail = auth.acp?.reason ? {
+      profile_configuration: "Native sign-in was found. Review Antigravity’s host MCP and customization configuration before checking ACP. For an intended empty MCP configuration, use valid JSON such as {}. Preserve existing tool settings.",
+      profile_customizations: "Native sign-in was found. The ACP check is paused because the Engine account has configured Antigravity tools or customizations. You can keep those settings.",
+      alternate_credentials: "Native sign-in was found. Check the Engine’s Antigravity credential and profile settings before testing ACP.",
+      unsupported_feature: "Native sign-in was found. This Antigravity CLI does not support the ACP setup required for the check.",
+      session_unconfirmed: "Native sign-in was found, but the ACP session could not be confirmed. Check Antigravity on the Engine host and recheck.",
+      probe_failed: "Native sign-in was found, but the ACP process check failed. Check Antigravity on the Engine host and recheck.",
+    }[auth.acp.reason] : auth.acp?.session === "authentication_unavailable"
+      ? "Native sign-in was found, but ACP could not use it. Check credential access from the Engine account and recheck."
+      : auth.acp?.session === "authenticated" ? "Native sign-in and authenticated ACP setup were verified." : undefined;
     const authDetail = checking ? registration.managedRuntimeUnavailableReason
       ? "Use Recheck Sign-In to verify this host’s provider session."
       : resources?.state === "held"
       ? "Provider sign-in check is deferred while waiting for host resources."
       : "Provider sign-in check is pending."
-      : unknown ? "Provider authentication could not be checked."
+      : unknown ? auth.reason === "unsupported_feature"
+        ? "The installed CLI does not support the native sign-in status check." : "Provider authentication could not be checked."
       : auth.authenticated
-      ? "Provider authentication is available."
+      ? acpDetail ?? "Provider authentication is available."
       : id === "antigravity"
         ? process.platform === "linux"
           ? "Unlock the Engine account’s keyring and run agy login as that account on this host, then recheck sign-in."
@@ -253,6 +265,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       ...(resources ? { resourceAdmission: resources } : {}),
       authObservedAt: engineAuthStatuses.snapshot(id).observedAt,
       ...(auth.reason ? { authReason: auth.reason } : {}),
+      ...(auth.acp ? { acp: auth.acp } : {}),
       ...(auth.diagnosticFailure?{authDiagnosticFailure:auth.diagnosticFailure}:{}),
       ...(auth.source ? { authSource: auth.source } : {}),
       ...(unknown && engineAuthStatuses.snapshot(id).lastKnown ? { authLastKnown: engineAuthStatuses.snapshot(id).lastKnown } : {}),

@@ -258,10 +258,10 @@ test("native auth does not launch with alternate credentials or global hooks/MCP
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "hooks.json"), "{}");
   const nativeEnvironment = { GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined, AGY_ADC_AUTH: undefined, ACP_EXPECT_GOOGLE_TEST_KEYS: undefined };
-  assert.equal((await probe(nativeEnvironment)).reason, "profile_configuration");
+  assert.equal((await probe(nativeEnvironment)).reason, "profile_customizations");
   rmSync(join(config, "hooks.json"));
   writeFileSync(join(config, "mcp_config.json"), '{"mcpServers":{"fixture":{"command":"should-not-run"}}}');
-  assert.equal((await probe(nativeEnvironment)).reason, "profile_configuration");
+  assert.equal((await probe(nativeEnvironment)).reason, "profile_customizations");
   assert.equal(handles.length, 0);
   writeFileSync(join(config, "mcp_config.json"), '{"mcpServers":{}}');
   assert.equal((await probe(nativeEnvironment)).authenticatedReadiness, "authenticated");

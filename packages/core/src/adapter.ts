@@ -665,6 +665,13 @@ export interface Adapter {
   seed(opts: SeedOptions): AsyncIterable<AgentEvent>;
 }
 
+/** ACP setup evidence, independent of native sign-in and managed intake. */
+export interface EngineAcpStatus {
+  wire: "unverified" | "compatible" | "incompatible";
+  session: "unverified" | "authenticated" | "authentication_unavailable";
+  reason?: "profile_configuration" | "profile_customizations" | "alternate_credentials" | "unsupported_feature" | "session_unconfirmed" | "probe_failed";
+}
+
 /** Reported by `/api/engines` (SPEC §8): an engine plus its live auth status. */
 export interface EngineAuthStatus {
   authenticated: boolean;
@@ -674,7 +681,8 @@ export interface EngineAuthStatus {
   diagnosticFailure?: "cleanup_failed";
   /** False alone is not logout evidence when the read-only probe is unknown. */
   status?: "unknown";
-  reason?: "timeout" | "spawn_failed" | "malformed" | "cleanup_failed" | "probe_failed" | "probe_pending";
+  reason?: "timeout" | "spawn_failed" | "malformed" | "cleanup_failed" | "probe_failed" | "probe_pending" | "unsupported_feature";
+  acp?: EngineAcpStatus;
   source?: "cli_status" | "subscription_presence" | "environment_presence";
   /** Optional human-readable detail (e.g. "logged in as ...", or why not). */
   detail?: string;
@@ -686,6 +694,8 @@ export interface EngineProbeOptions {
   authObservation?: EngineAuthStatus;
   onRuntimeTeardown?: () => void;
   proactiveAuthRefresh?: boolean;
+  /** An explicit recheck may verify an empty ACP session after native sign-in. */
+  verifyAcpSession?: boolean;
   onRuntimeSpawned?: (handle: RuntimeProcessHandle) => void;
   signal?: AbortSignal;
 }
