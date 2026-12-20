@@ -11,6 +11,7 @@ export interface AntigravitySeal {
   profileId: string;
   replyId: string;
   checkpoint: AntigravityHeadlessCheckpoint;
+  nativeBacking: string;
 }
 
 type Run = { runId: string; fence: number };
@@ -34,10 +35,63 @@ export function createAntigravityCheckpointStore(store: AgentStore) {
   };
 
   return {
+    assertSubmission(run: Run, owner: Pick<AntigravitySeal, "agentId" | "chatId" | "workspace">,
+      inputMessageId: string, content: string) {
+      const refuse = () => new Error("Antigravity requires one current human input and its persisted default reply obligation.");
+      const current = runById(run.runId);
+      if (!current || current.fencing_token !== run.fence || current.status !== "running" ||
+          current.prompt_injection_state !== "injecting" || !matchingScope(current, owner)) throw refuse();
+      const sources = sqlite.prepare(`
+        SELECT i.id, i.kind, i.prompt_class, i.state, i.payload_json, i.agent_id, i.project_id, i.scope_key,
+          o.state AS reply_state, o.reply_authority_json
+        FROM scheduler_run_activations a
+        JOIN agent_activations i ON i.id=a.activation_id
+        LEFT JOIN required_reply_obligations o ON o.run_id=a.run_id AND o.source_activation_id=i.id
+          AND o.project_id=i.project_id AND o.agent_id=i.agent_id AND o.scope_key=i.scope_key
+        WHERE a.run_id=? LIMIT 2
+      `).all(run.runId) as { id: string; kind: string; prompt_class: string; state: string;
+        payload_json: string; agent_id: string; project_id: string; scope_key: string; reply_state: string | null; reply_authority_json: string | null }[];
+      const source = sources[0];
+      const packet = store.getProviderInput(run.runId, true);
+      const manifest = packet?.sourceManifest;
+      const injection = sqlite.prepare(`
+        SELECT kind, state, activation_ids_json, exact_prompt, prompt_hash
+        FROM scheduler_prompt_injections WHERE run_id=? LIMIT 2
+      `).all(run.runId) as { kind: string; state: string; activation_ids_json: string;
+        exact_prompt: string; prompt_hash: string }[];
+      if (sources.length !== 1 || !source || source.prompt_class !== "human" || source.state !== "attached" ||
+          source.agent_id !== owner.agentId || source.project_id !== current.project_id || source.scope_key !== current.scope_key ||
+          source.reply_state !== "pending" || injection.length !== 1 || injection[0]?.kind !== "turn" ||
+          injection[0].state !== "submitted" || injection[0].activation_ids_json !== JSON.stringify([source.id]) ||
+          typeof injection[0].exact_prompt !== "string" || hash(injection[0].exact_prompt) !== injection[0].prompt_hash ||
+          packet?.schedulerRunId !== run.runId || packet.exactPrompt !== content || packet.promptHash !== hash(content) ||
+          manifest?.schemaVersion !== 3 || manifest.conversationId !== owner.chatId ||
+          manifest.normalRuntimeContract?.cwd !== owner.workspace || manifest.activationIds.length !== 1 ||
+          manifest.activationIds[0] !== source.id || !manifest.communicationEventIds.includes(inputMessageId)) throw refuse();
+
+      const input = store.getCommunicationEvent(current.project_id, inputMessageId);
+      const payload = JSON.parse(source.payload_json);
+      const origin = sqlite.prepare("SELECT source_kind, source_id FROM activation_sources WHERE activation_id=? LIMIT 2")
+        .all(source.id) as { source_kind: string; source_id: string }[];
+      if (input?.sender.kind !== "user" || input.conversationId !== owner.chatId || payload.dispatch?.voiceReply ||
+          origin.length !== 1 || origin[0]?.source_kind !== "communication" || origin[0].source_id !== inputMessageId ||
+          payload.communication?.eventId !== inputMessageId || payload.communication.text !== input.text ||
+          payload.communication.intent !== input.intent || stableJson(payload.communication.sender) !== stableJson(input.sender) ||
+          stableJson(payload.communication.audience) !== stableJson(input.audience)) throw refuse();
+      const broadcast = input.intent === "broadcast" && input.audience.kind === "organization" &&
+        (source.kind === "human_message" || (source.kind === "managed_agent_opening" && inputMessageId === `agent-opening:${owner.agentId}`));
+      const addressed = source.kind === "human_message" && input.intent === "user_dm" &&
+        ((input.audience.kind === "user_agent" && input.audience.agentId === owner.agentId) ||
+          (input.audience.kind === "user_agents" && input.audience.agentIds.includes(owner.agentId)));
+      if ((!broadcast && !addressed) || source.reply_authority_json !== stableJson({
+        intent: broadcast ? "broadcast" : "direct_to_user",
+      })) throw refuse();
+    },
+
     // Only the staged transport's verified clean process drain calls this.
     // Scheduler completion and canonical ownership are checked on read.
     recordDrain(run: Run, seal: AntigravitySeal, process: RuntimeProcessIdentity | undefined) {
-      if (!process?.birthMarker) throw hold();
+      if (!process?.birthMarker || !/^[a-f0-9]{64}$/.test(seal.nativeBacking)) throw hold();
       sqlite.transaction(() => {
         const row = runById(run.runId);
         if (!row || row.fencing_token !== run.fence || !matchingScope(row, seal)) throw hold();
@@ -82,7 +136,7 @@ export function createAntigravityCheckpointStore(store: AgentStore) {
         const seal = JSON.parse(row.receipt_json) as Receipt;
         if (seal.run.runId !== prior.id || seal.run.fence !== prior.fencing_token || seal.agentId !== owner.agentId ||
             seal.chatId !== owner.chatId || seal.workspace !== owner.workspace || seal.profileId !== owner.profileId ||
-            seal.checkpoint.sessionId !== resumeId) throw hold();
+            seal.checkpoint.sessionId !== resumeId || !/^[a-f0-9]{64}$/.test(seal.nativeBacking)) throw hold();
 
         const packet = store.getProviderInput(prior.id);
         const source = sqlite.prepare(`

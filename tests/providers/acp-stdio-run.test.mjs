@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -350,7 +350,11 @@ async function run() {
     const {event, message:{content}} = JSON.parse(line);
     assert.equal(event, 'user');
     assert.match(content, new RegExp('Fixture input ' + phase));
-    if (phase > 1) assert.equal(content.includes('Fixture input 1'), false);
+    if (phase > 1) {
+      const [background, current] = content.split('[CURRENT REQUEST | USER CONTENT]');
+      assert.match(background, /SHARED PROJECT HISTORY/);
+      assert.equal(current.includes('Fixture input 1'), false);
+    }
     assert.equal(content.includes('Host fixture rule ' + phase), false);
     const before = await call(serverUrl, 'tools/call', message('pre-input is forbidden'));
     assert.equal(JSON.parse(before.content[0].text).statusCode, 401);
@@ -380,6 +384,8 @@ async function run() {
     const reply = await call(serverUrl, 'tools/call', message(note));
     assert.equal(reply.isError, false);
     const eventId = JSON.parse(reply.content[0].text).eventId;
+    fs.writeFileSync(session + '.db', 'native conversation at turn ' + phase);
+    fs.writeFileSync(session + '.index', 'native index at turn ' + phase);
     fs.writeFileSync('inert-checkpoint.json', JSON.stringify({session,serverUrl,eventId}));
     step(index + 1, 'tool', {state:'ACTIVE', tool_info:{name:'read-only telemetry'}});
     step(index + 1, 'tool', {tool_info:{name:'read-only telemetry'}});
@@ -392,7 +398,7 @@ run().catch(error => { fs.writeFileSync('inert-error.txt', String(error.stack));
 
 test('staged headless launcher restores the exact checkpoint and rotates the broker after server reopen',
   { ...fixtureTestOptions, skip: process.platform === 'win32' || /\s/.test(process.execPath) }, async t => {
-    let launcher, chat, store, stageConfig, phase = 0, nativeOptions;
+    let launcher, chat, store, stageConfig, phase = 0, nativeOptions, launches = 0;
     const sessions = [];
     await withFixture(t, async f => {
       const root = await realpath(f.root);
@@ -401,16 +407,19 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
       await mkdir(workspace, {mode:0o700});
       await writeFile(bin, inertHeadless, {mode:0o700});
       chat = f.ok(await f.api('POST', '/api/chats',
-        { label:'Staged headless', defaultEngine:'codex', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
+        { label:'Staged headless', defaultEngine:'antigravity', hostPath:workspace }, { 'idempotency-key':randomUUID() }));
       stageConfig = {
-        bin, workspace, chatId:chat.id, profileId:'inert-native-profile', permissions: {
+        bin, workspace, chatId:chat.id, profileId:'inert-native-profile',
+        nativeBackingFiles: async id => [join(workspace, id + '.db'), join(workspace, id + '.index')],
+        permissions: {
           allow:['mcp(native/allow_fixture)'], ask:['mcp(native/ask_fixture)'],
           deny:['command(*)', 'mcp(native/deny_fixture)'],
         },
       };
-      const agent = await f.createIdleAgent(chat, 'Staged fixture');
-      f.ok(await f.api('PUT', '/api/agents/' + agent.id + '/capabilities', {
-        revision: 0, restrictedCapabilityIds: [CAPABILITY_IDS.filesystemWrite],
+      phase = 1;
+      const agent = f.ok(await f.api('POST', '/api/projects/' + chat.projectId + '/agents', {
+        title:'Staged fixture', engine:'antigravity', conversationId:chat.id, initialMessage:'Fixture input 1',
+        idempotencyKey:randomUUID(),
       }));
       const receipts = [];
       let previous = [];
@@ -422,7 +431,9 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
           assert.notEqual(store, oldStore);
           assert.equal(store.resumeSessionId(agent.id), '15d81049-e995-4a29-b60c-35c7ae8dba5e');
         }
-        await f.send(agent.id, 'Fixture input ' + phase);
+        if (phase > 1) f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/direct-messages', {
+          text:'Fixture input ' + phase, recipients:[{agentId:agent.id}], idempotencyKey:randomUUID(),
+        }));
         const settled = await f.settled(agent.id, previous).catch(async error => {
           t.diagnostic(JSON.stringify(store.readEvents(agent.id).map(entry => entry.event).filter(event => event.type === 'error')));
           t.diagnostic(await readFile(join(workspace, 'inert-error.txt'), 'utf8').catch(() => 'No inert child error'));
@@ -441,6 +452,8 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
         await assert.rejects(readFile(join(workspace, '.agents/mcp_config.json')), { code:'ENOENT' });
         receipts.push(JSON.parse(await readFile(join(workspace, 'inert-checkpoint.json'), 'utf8')));
       }
+      assert.equal(store.getCommunicationEvent(chat.projectId, receipts[0].eventId).intent, 'broadcast');
+      assert.ok(['user_dm', 'direct_to_user'].includes(store.getCommunicationEvent(chat.projectId, receipts[1].eventId).intent));
       assert.notEqual(receipts[0].serverUrl, receipts[1].serverUrl);
       assert.notEqual(sessions[0].processIdentity.pid, sessions[1].processIdentity.pid);
       const lastSeal = launcher.sealedCheckpointFor(agent.id);
@@ -476,7 +489,8 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
     }, {
       storeFactory: root => store = new AgentStore(root),
       nativeAdapterForEngine: () => ({
-        id:'codex', displayName:'Inert headless qualification', trustedSystemPromptChannel:'developer',
+        id:'antigravity', displayName:'Inert headless qualification', trustedSystemPromptChannel:'system',
+        requiresOpeningReplyObligation:true,
         listModels:() => [{id:'fixture', label:'Inert fixture'}], defaultModel:() => 'fixture',
         listEfforts:() => [{id:'medium', label:'Medium'}], defaultEffort:() => 'medium',
         capabilities:async () => ({persistentSessions:true, steering:false, commands:[], mcpServers:[], composerCapabilities:[]}),
@@ -489,6 +503,10 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
           nativeOptions = {
             ...options,
             systemPrompt:options.systemPrompt + '\nHost fixture rule ' + phase,
+            onRuntimeSpawned(handle) {
+              launches++;
+              options.onRuntimeSpawned(handle);
+            },
             environment:{ ...options.environment, STAGED_PHASE:String(phase), STAGED_CHAT:chat.id },
             capabilityRestrictions: { ...options.capabilityRestrictions, restrictedConnectorNames: ['dormant_connector'] },
           };
@@ -497,10 +515,55 @@ test('staged headless launcher restores the exact checkpoint and rotates the bro
             capabilityRestrictions: { ...nativeOptions.capabilityRestrictions,
               restrictedCapabilityIds:[CAPABILITY_IDS.filesystemWrite, 'unknown.fixture'] },
           }), /cannot enforce a requested capability restriction/);
-          if (phase === 2) await assert.rejects(launcher.openSession({
-            ...nativeOptions, resumeSessionId:randomUUID(),
-          }), /checkpoint is unverified/);
+          if (phase === 2) {
+            await assert.rejects(launcher.openSession({
+              ...nativeOptions, resumeSessionId:randomUUID(),
+            }), /checkpoint is unverified/);
+            const [db, index] = await stageConfig.nativeBackingFiles(nativeOptions.resumeSessionId);
+            const original = await readFile(db);
+            await writeFile(db, 'Changed native history');
+            await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
+            await writeFile(db, original);
+            await rename(index, index + '.held');
+            await assert.rejects(launcher.openSession(nativeOptions), /backing is missing or changed/);
+            await rename(index + '.held', index);
+            assert.equal(launches, 1);
+          }
           const session = await launcher.openSession(nativeOptions);
+          if (phase === 2) {
+            const startTurn = session.startTurn.bind(session);
+            session.startTurn = input => startTurn({
+              ...input,
+              beforeSubmit() {
+                input.beforeSubmit?.();
+                const run = nativeOptions.providerRun;
+                const checkpoint = createAntigravityCheckpointStore(store);
+                const owner = {agentId:nativeOptions.agentId, chatId:chat.id, workspace:stageConfig.workspace};
+                const check = (runToCheck = run, inputId = input.clientMessageId, content = input.prompt) =>
+                  checkpoint.assertSubmission(runToCheck, owner, inputId, content);
+                check();
+                const expectRefusal = /one current human input/;
+                assert.throws(() => check({...run, fence:run.fence + 1}), expectRefusal);
+                assert.throws(() => check(run, randomUUID()), expectRefusal);
+                assert.throws(() => check(run, input.clientMessageId, input.prompt + ' changed'), expectRefusal);
+                const rollback = Symbol('fixture rollback');
+                for (const sql of [
+                  `UPDATE agent_activations SET payload_json=json_set(payload_json,'$.communication.sender.kind','agent')
+                      WHERE id=(SELECT activation_id FROM scheduler_run_activations WHERE run_id=?)`,
+                  `UPDATE required_reply_obligations SET state='cancelled' WHERE run_id=?`,
+                  `INSERT INTO scheduler_run_activations (run_id,activation_id,attached_at)
+                      SELECT ?,id,created_at FROM agent_activations
+                      WHERE kind='managed_agent_opening' LIMIT 1`,
+                ]) {
+                  assert.throws(() => store.sqlite.transaction(() => {
+                    assert.equal(store.sqlite.prepare(sql).run(run.runId).changes, 1);
+                    assert.throws(() => check(), expectRefusal);
+                    throw rollback;
+                  })(), error => error === rollback);
+                }
+              },
+            });
+          }
           sessions.push(session);
           return session;
         },

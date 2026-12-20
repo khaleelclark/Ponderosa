@@ -1,7 +1,8 @@
-import { randomBytes } from "node:crypto";
-import { mkdir, lstat, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { constants, type BigIntStats } from "node:fs";
+import { mkdir, lstat, open, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { OpenRuntimeSessionOptions, RuntimeProcessIdentity } from "@ponderosa/core";
 import { AntigravityHeadlessSession, type AntigravityHeadlessCheckpoint } from "@ponderosa/engines";
 import type { AntigravitySeal, createAntigravityCheckpointStore } from "../antigravity-checkpoint.js";
@@ -87,6 +88,46 @@ async function openBroker(binding: Binding) {
   };
 }
 
+// The qualified layout must enumerate every file used by exact native resume.
+async function nativeBackingDigest(paths: readonly string[]): Promise<string> {
+  if (!paths.length || paths.length > 16 || new Set(paths).size !== paths.length) {
+    throw new Error("Antigravity native checkpoint inventory is incomplete");
+  }
+  const digest = createHash("sha256");
+  const observed = new Map<string, BigIntStats>();
+  let size = 0n;
+  for (const path of [...paths].sort()) {
+    if (!isAbsolute(path) || await realpath(path) !== path) throw new Error("Antigravity native checkpoint path changed");
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await file.stat({ bigint: true });
+      size += before.size;
+      if (!before.isFile() || before.uid !== BigInt(process.getuid!()) ||
+          (before.mode & 0o022n) !== 0n || before.nlink !== 1n || size > 512n * 1024n * 1024n) {
+        throw new Error("Antigravity native checkpoint file is outside the qualified inventory");
+      }
+      const hash = createHash("sha256");
+      if (before.size) {
+        for await (const bytes of file.createReadStream({ autoClose: false, start: 0, end: Number(before.size) - 1 })) {
+          hash.update(bytes);
+        }
+      }
+      observed.set(path, before);
+      digest.update(JSON.stringify([path, hash.digest("hex")]));
+    } finally {
+      await file.close();
+    }
+  }
+  for (const [path, before] of observed) {
+    const after = await lstat(path, { bigint: true });
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+        before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
+      throw new Error("Antigravity native checkpoint changed while reading");
+    }
+  }
+  return digest.digest("hex");
+}
+
 // Staging seam for a dedicated, already isolated workspace. Process custody
 // does not establish native policy, OAuth or filesystem isolation.
 export function createAntigravityStagedRunLauncher(config: {
@@ -97,6 +138,7 @@ export function createAntigravityStagedRunLauncher(config: {
   permissions: Permissions;
   durableCheckpoint: ReturnType<typeof createAntigravityCheckpointStore>;
   verifyNativeInventory?(workspace: string): Promise<void>;
+  nativeBackingFiles?(sessionId: string): Promise<readonly string[]>;
 }) {
   const permissions = config.permissions;
   if (Object.keys(permissions).sort().join(",") !== "allow,ask,deny" ||
@@ -165,11 +207,15 @@ export function createAntigravityStagedRunLauncher(config: {
         }
         if (spawned) {
           const replyId = binding.committedReplyId();
-          held = !next || !replyId;
-          if (next && replyId) {
-            const seal = { agentId, workspace, workspaceIdentity, chatId, profileId, replyId, checkpoint: next };
-            config.durableCheckpoint.recordDrain(providerRun, seal, processIdentity);
-            accepted = seal;
+          held = true;
+          if (next && replyId && config.nativeBackingFiles) {
+            const nativeBacking = await config.nativeBackingFiles(next.sessionId).then(nativeBackingDigest).catch(() => undefined);
+            if (nativeBacking) {
+              const seal = { agentId, workspace, workspaceIdentity, chatId, profileId, replyId, checkpoint: next, nativeBacking };
+              config.durableCheckpoint.recordDrain(providerRun, seal, processIdentity);
+              accepted = seal;
+              held = false;
+            }
           }
         }
         occupied = false;
@@ -197,6 +243,14 @@ export function createAntigravityStagedRunLauncher(config: {
         broker = await openBroker(binding);
         await writeFile(mcp, JSON.stringify({ mcpServers: { [serverName]: { serverUrl: broker.url, eager: true } } }), { flag: "wx", mode: 0o600 });
         stageEntries.set(mcp, await lstat(mcp));
+        if (restored) {
+          const nativeBacking = await config.nativeBackingFiles?.(restored.checkpoint.sessionId)
+            .then(nativeBackingDigest).catch(() => undefined);
+          if (nativeBacking !== restored.nativeBacking) {
+            throw new Error("Antigravity native checkpoint backing is missing or changed. The prior context remains held.");
+          }
+        }
+        options.signal.throwIfAborted();
         assertRuntimeCurrent();
         const endpoint = broker;
         return AntigravityHeadlessSession.openStagedRun(bin, {
@@ -219,6 +273,9 @@ export function createAntigravityStagedRunLauncher(config: {
               binding.revoke();
               void endpoint.close().catch(() => undefined);
             },
+          },
+          assertSubmission(inputMessageId, content) {
+            config.durableCheckpoint.assertSubmission(providerRun, { agentId, chatId, workspace }, inputMessageId, content);
           },
           onDrained: clean,
         });

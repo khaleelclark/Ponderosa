@@ -86,7 +86,7 @@ export async function registerReadOnlyAntigravity(
     let scoped: { chatId: string; launcher: ReturnType<typeof createAntigravityStagedRunLauncher> } | undefined;
     const adapter: Adapter = {
       id: "antigravity", displayName: "Antigravity", trustedSystemPromptChannel: "system",
-      modelSpecificEfforts: true,
+      modelSpecificEfforts: true, requiresOpeningReplyObligation: true,
       listModels: () => [{ id: qualifiedModel, label: "Gemini Hydrogen (Medium)", isDefault: true }],
       listEfforts: () => [],
       async *seed() { throw new Error("Antigravity requires a managed read-only Run."); },
@@ -101,6 +101,7 @@ export async function registerReadOnlyAntigravity(
         if (!scoped) scoped = { chatId: agent.conversationId, launcher: createAntigravityStagedRunLauncher({
           bin: bin!, workspace, chatId: agent.conversationId, profileId: baseHash!, permissions, verifyNativeInventory,
           durableCheckpoint: createAntigravityCheckpointStore(store),
+          // Hold continuation until the installed exact-ID backing inventory is qualified.
         }) };
         return scoped.launcher.openSession(options);
       },

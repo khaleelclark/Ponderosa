@@ -42,6 +42,7 @@ interface StagedRun {
     permissions: { allow: string[]; ask: string[]; deny: string[] };
   };
   checkpoint?: AntigravityHeadlessCheckpoint;
+  assertSubmission(inputMessageId: string, content: string): void;
   onDrained(checkpoint?: AntigravityHeadlessCheckpoint): void | Promise<void>;
 }
 
@@ -317,6 +318,7 @@ export class AntigravityHeadlessSession implements RuntimeSession {
     this.options.signal.throwIfAborted();
     input.assertCurrent?.();
     input.beforeSubmit?.();
+    this.staged?.assertSubmission(input.clientMessageId!, content);
     const turn = { id: randomUUID(), input, outputBytes: 0, lifetime,
       timeout: setTimeout(() => this.fail("Antigravity headless did not observe native input"), startupTimeoutMs) };
     this.active = turn;
