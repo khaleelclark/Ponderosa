@@ -411,15 +411,13 @@ export class AntigravitySession implements RuntimeSession {
       capabilities?.loadSession === true ? "session/load" : undefined;
     if (!method) throw new Error("Antigravity does not advertise exact session resume");
     const params: RecordValue = { cwd: this.options.cwd, mcpServers: [] };
-    let vendorAppend = false;
     if (this.options.systemPrompt) {
       const vendor = object(object(capabilities?._meta)?.antigravity);
       if (object(sessionCapabilities?.systemPrompt)) {
         params.systemPrompt = { mode: "append", content: [{ type: "text", text: this.options.systemPrompt }] };
       } else if (version === "1.6.0" && object(vendor?.systemPrompt)?.append === true) {
-        // Pine verified this extension on new and exact resume only.
-        if (method === "session/load") throw new Error("Antigravity vendor system prompt is unverified for session/load");
-        vendorAppend = true;
+        // Retained context can repeat a marker even if resume ignores the append.
+        if (method !== "session/new") throw new Error("Antigravity vendor system prompt is unverified for reattachment");
         params._meta = { antigravity: { systemPrompt: { append: this.options.systemPrompt } } };
       } else {
         throw new Error("Antigravity does not advertise a trusted system prompt channel");
@@ -432,7 +430,7 @@ export class AntigravitySession implements RuntimeSession {
     // first live prompt, including setup and any load notifications in that window.
     const session = object(await this.rpc.request(method, params));
     const sessionId = resume ?? session?.sessionId;
-    if (!session || !identity(sessionId) || (resume && (vendorAppend || session.sessionId !== undefined) && session.sessionId !== resume)) {
+    if (!session || !identity(sessionId) || (resume && session.sessionId !== undefined && session.sessionId !== resume)) {
       throw new Error("Antigravity did not return the requested session");
     }
     this.engineAgentId = sessionId;

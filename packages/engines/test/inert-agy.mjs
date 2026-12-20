@@ -58,8 +58,7 @@ for await (const line of rl) {
     case "session/resume":
       if (mode === "failed-resume") send({ id, error: { code: -32002, message: "session unavailable" } });
       else if (mode === "foreign-resume") reply({ sessionId: "foreign-session" });
-      else if (mode === "append-foreign") reply({ ...catalog(), sessionId: "foreign-session" });
-      else if (vendorMode && mode !== "append-missing-echo") reply({ ...catalog(), sessionId: "exact-session" });
+      else if (vendorMode) reply({ ...catalog(), sessionId: "exact-session" });
       else reply(catalog());
       break;
     case "session/new":

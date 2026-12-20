@@ -296,7 +296,7 @@ test("implicit lookup uses host PATH before the host user fallback and explicit 
   assert.equal(lookup(primary, join(directory, "missing-agy")), "missing");
 });
 
-test("Pine vendor append uses setup metadata on new and exact resume, never the user prompt", { timeout: 5_000 }, async t => {
+test("Pine vendor append uses fresh setup metadata, never the user prompt", { timeout: 5_000 }, async t => {
   const { adapter, options, trace, handles } = fixture(t, "append-supported");
   const systemPrompt = "trusted fixture marker";
   const first = await adapter.openSession({ ...options, systemPrompt });
@@ -306,7 +306,7 @@ test("Pine vendor append uses setup metadata on new and exact resume, never the 
   assert.equal(handles[0].isAlive(), false);
 
   const second = await adapter.openSession({
-    ...options, systemPrompt, resumeSessionId: first.engineAgentId, model: "second", effort: "high",
+    ...options, resumeSessionId: first.engineAgentId, model: "second", effort: "high",
     history: [{ role: "assistant", text: "discarded replay" }],
   });
   await second.startTurn(input);
@@ -319,7 +319,7 @@ test("Pine vendor append uses setup metadata on new and exact resume, never the 
   });
   const resume = wire.findIndex(event => event.method === "session/resume");
   assert.deepEqual(wire[resume].params, {
-    cwd: options.cwd, mcpServers: [], sessionId: "exact-session", _meta: append,
+    cwd: options.cwd, mcpServers: [], sessionId: "exact-session",
   });
   assert.deepEqual(wire.slice(resume + 1, resume + 3).map(event => [event.params.configId, event.params.value]), [
     ["model", "second"], ["thought_level", "high"],
@@ -329,19 +329,18 @@ test("Pine vendor append uses setup metadata on new and exact resume, never the 
   }
 });
 
-test("vendor trusted append refuses unqualified wire controls and unconfirmed resume identity", { timeout: 5_000 }, async t => {
-  for (const [mode, methods, error] of [
-    ["append-unverified-version", [], /trusted system prompt/],
-    ["append-nonboolean", [], /trusted system prompt/],
-    ["append-load-only", [], /unverified for session\/load/],
-    ["append-missing-echo", ["session/resume"], /requested session/],
-    ["append-foreign", ["session/resume"], /requested session/],
+test("vendor trusted append refuses unverified versions, capabilities and reattachment", { timeout: 5_000 }, async t => {
+  for (const [mode, resumeSessionId, error] of [
+    ["append-unverified-version", undefined, /trusted system prompt/],
+    ["append-nonboolean", undefined, /trusted system prompt/],
+    ["append-load-only", "exact-session", /unverified for reattachment/],
+    ["append-supported", "exact-session", /unverified for reattachment/],
   ]) {
     const { adapter, options, trace, handles } = fixture(t, mode);
     await assert.rejects(adapter.openSession({
-      ...options, resumeSessionId: "exact-session", systemPrompt: "trusted fixture",
+      ...options, resumeSessionId, systemPrompt: "trusted fixture",
     }), error);
-    assert.deepEqual(trace().map(event => event.method), ["initialize", ...methods]);
+    assert.deepEqual(trace().map(event => event.method), ["initialize"]);
     assert.equal(handles[0].isAlive(), false);
   }
 });
