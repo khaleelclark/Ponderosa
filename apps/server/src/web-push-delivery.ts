@@ -10,12 +10,15 @@ export interface WebPushSender {
   send(subscription: { endpoint: string; expirationTime?: number | null; keys: { p256dh: string; auth: string } }, payload: string, options: { TTL: number; urgency: "normal"; topic: string; timeout: number }): Promise<void>;
 }
 
+export type NotificationPushEligibility = boolean | "suppress";
+
 export interface WebPushDeliveryOptions {
   store: WorkspaceStore;
   sender: WebPushSender;
   owners?: Pick<AgentStore,"getConversation"|"getAgent">;
   reconcileNotifications?(): void;
-  isNotificationPushCurrent?(notification: WorkspaceNotificationDto): boolean;
+  // Suppression stops delivery while the source's own lifecycle settles the notice.
+  notificationPushEligibility?(notification: WorkspaceNotificationDto): NotificationPushEligibility;
   onReconciliationError?(error: unknown): void;
   onWorkspaceEvents(cursor: number): void;
 }
@@ -117,11 +120,13 @@ export class WebPushDeliveryManager {
 
   private actionCurrent(sent: WorkspaceNotificationDto, deviceId: string): boolean {
     const current = this.options.store.getNotification(sent.id);
-    if (current && this.options.isNotificationPushCurrent?.(current) !== false) return true;
+    const eligibility = current && this.options.notificationPushEligibility?.(current);
+    if (current && eligibility !== false && eligibility !== "suppress") return true;
     const cursor = this.options.store.cursor();
-    if (current?.kind === "operational") this.options.store.classifyNotificationAsUpdate(current.id);
+    if (current?.kind === "operational" && eligibility !== "suppress") this.options.store.classifyNotificationAsUpdate(current.id);
     else this.options.store.updatePushDelivery({
-      notificationId: sent.id, deviceId, status: "abandoned", lastError: "Notification action is no longer current",
+      notificationId: sent.id, deviceId, status: "abandoned",
+      lastError: eligibility === "suppress" ? "Notification source is being retired" : "Notification action is no longer current",
     });
     this.options.onWorkspaceEvents(cursor);
     return false;

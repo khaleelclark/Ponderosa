@@ -10,6 +10,7 @@ import type {
 import { branchAttentionRun } from "./branch-attention.js";
 import { AgentWorkProjection } from "./routes/agent-work.js";
 import { setImmediate } from "node:timers/promises";
+import type { NotificationPushEligibility } from "./web-push-delivery.js";
 
 interface OperationalNotificationsContext {
   contextRecoveryRunning?(agentId:string):boolean;
@@ -140,10 +141,10 @@ export function createOperationalNotifications(context: OperationalNotifications
         gate.executionId === notice.branchExecutionId) workspace.setNotificationStatus(notice.id, "resolved");
     else workspace.classifyNotificationAsUpdate(notice.id);
   };
-  const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): boolean => {
+  const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): NotificationPushEligibility => {
     if (notice.dedupeKey?.startsWith("coordination-attention:")) {
       const source = coordinationNoticeSource(notice);
-      if (source === "deleting" || source === "retired") return false;
+      if (source === "deleting" || source === "retired") return "suppress";
     }
     const cursor = workspace.cursor();
     reconcileAction(notice);

@@ -1484,7 +1484,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
 
   const application=registerApplicationRoutes(app, {
-    isNotificationPushCurrent: reconcileNotificationPushEligibility,
+    isNotificationPushCurrent: notice => reconcileNotificationPushEligibility(notice) === true,
     pocketVoice,
     assistantTaskStore: () => assistantTasks,
     assistantAssignmentWait,

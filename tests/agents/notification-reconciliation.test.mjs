@@ -574,7 +574,11 @@ function quietRecoveryFixture(t) {
   reconcile(){reconcileSettingsTransitionReservations(ctx);},
   owner(value){owner=value;},
   boundary(value){boundary=value;},
-  reopen(){workspace.close();store.close();store=new AgentStore(root);workspace=new WorkspaceStore(root);bind();},
+  reopen({workspaceOnly=false}={}){
+   workspace.close();
+   if(!workspaceOnly){store.close();store=new AgentStore(root);}
+   workspace=new WorkspaceStore(root);bind();
+  },
   notices(){return workspace.listNotificationPage({limit:100}).items;}};
 }
 
@@ -989,7 +993,7 @@ test('retired notice pages rotate Projects and publish only an ownerless refresh
  const foreign=f.stale('q','q-retired');
  f.add('q','q-retired').retired=true;
  f.ops.reconcileOperationalActionClassification();
- assert.equal(f.ops.reconcileNotificationPushEligibility(foreign),false);
+ assert.equal(f.ops.reconcileNotificationPushEligibility(foreign),'suppress');
  assert.equal(f.workspace.getNotification(foreign.id).kind,'operational','receipt reconciliation owns the retirement');
  const cursor=f.workspace.cursor(), closed=[];
  let other;
@@ -1280,7 +1284,7 @@ test('a held Request push rechecks the exact action before dispatch and after ac
  const manager=new WebPushDeliveryManager({store:f.workspace,sender:{async send(_sub,payload){
   sent.push(JSON.parse(payload).notificationId);
   if(finishDuringSend) request.recoverySuccessorRequestId='during-send';
- }},isNotificationPushCurrent:f.ops.isNotificationPushCurrent,onWorkspaceEvents(){}});
+ }},notificationPushEligibility:f.ops.isNotificationPushCurrent,onWorkspaceEvents(){}});
  t.after(()=>manager.stop());
  request.recoverySuccessorRequestId='a newer Request';
  assert.equal(f.ops.isNotificationPushCurrent(initial),false);
@@ -1341,7 +1345,7 @@ test('a superseded Branch gate revision cannot send a stale push', async t => {
  assert.equal(f.ops.isNotificationPushCurrent(notice),false);
  let sent=0;
  const manager=new WebPushDeliveryManager({store:f.workspace,sender:{async send(){sent++;}},
-  isNotificationPushCurrent:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
+  notificationPushEligibility:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
  t.after(()=>manager.stop());
  await manager.drain();
  assert.equal(sent,0);
@@ -1392,7 +1396,7 @@ test('grouped retry advances to the remaining exact Request across settlement, p
   assert.equal(f.c.retryHeldSettingsTransitionRequest({projectId,requestId:reviewOnly.requestId,idempotencyKey:randomUUID()}).accepted,false);
   const sent=[];
   const pushes=new WebPushDeliveryManager({store:f.workspace,sender:{async send(_subscription,payload){sent.push(JSON.parse(payload));}},
-    isNotificationPushCurrent:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
+    notificationPushEligibility:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
   t.after(()=>pushes.stop());
   await pushes.drain();
   assert.equal(sent.length,1);
@@ -1405,4 +1409,78 @@ test('grouped retry advances to the remaining exact Request across settlement, p
   assert.deepEqual(f.workspace.activeNotificationIds([notice.id]),[]);
   assert.equal(f.workspace.listNotificationPage({limit:30}).unreadUpdateCount,1);
   assert.equal(f.workspace.listPushDeliveries().length,1);
+});
+
+test('push suppression preserves a pending deletion notice until its receipt commits', async t => {
+  const f = quietRecoveryFixture(t);
+  const projectId = f.project.id;
+  const createAssignment = (conversationId, recipientAgentId) => {
+    const owner = f.store.createAgent(projectId, {title:'Requester', engine:'codex', conversationId});
+    const requestId = randomUUID();
+    const request = {
+      projectId, conversationId, requesterAgentId:owner.id, actorScope:'user:local-operator',
+      requests:[{requestId, recipientAgentId, lifetime:{kind:'indefinite'}, payload:{text:'Fixture assignment'}}],
+    };
+    f.c.coordinate({...request, idempotencyKey:randomUUID()});
+    f.c.updateRequest({requestId, updateId:randomUUID(), kind:'failed',
+      actor:{kind:'agent', id:recipientAgentId}, payload:{text:'Fixture failure'}});
+    const notice = f.workspace.createNotification({
+      kind:'operational', dedupeKey:'coordination-attention:request:'+requestId, category:'coordination',
+      severity:'attention', projectId, conversationId, agentId:recipientAgentId,
+      title:'Assignment needs attention', body:'Review the assignment.',
+      workContext:{kind:'request', recordId:requestId, state:'failed', occurredAt:at},
+      resolution:{requestId, recipientAgentId, retryAvailable:true},
+    }, true);
+    return {requestId, notice, request};
+  };
+  const retired = createAssignment(f.chat.id, f.agent.id);
+  const survivingChat = f.store.createConversation(projectId, {title:'Surviving Chat'});
+  const survivingWorker = f.store.createAgent(projectId, {
+    title:'Worker', engine:'codex', conversationId:survivingChat.id,
+  });
+  const stale = createAssignment(survivingChat.id, survivingWorker.id);
+  f.c.coordinate({...stale.request, idempotencyKey:randomUUID(),
+    requests:[{...stale.request.requests[0], requestId:randomUUID(), recoveryOfRequestId:stale.requestId}]});
+
+  const receipt = f.store.markConversationDeletionPending(f.chat.id);
+  assert.equal(receipt.canonicalDeletionCompleted, false);
+  assert.equal(f.c.coordinationAttentionSourceStatus('request', projectId, retired.requestId), 'deleting');
+  assert.equal(f.workspace.duePushDeliveries().length, 2);
+  let sent = 0;
+  const drain = async () => {
+    const push = new WebPushDeliveryManager({store:f.workspace, sender:{async send(){sent++;}},
+      notificationPushEligibility:f.ops.reconcileNotificationPushEligibility, onWorkspaceEvents(){}});
+    try { await push.drain(); }
+    finally { await push.stop(); }
+  };
+  await drain();
+  f.reopen({workspaceOnly:true});
+  const retained = () => f.workspace.getNotification(retired.notice.id);
+  const superseded = f.workspace.getNotification(stale.notice.id);
+  assert.equal(sent, 0);
+  assert.equal(superseded.kind, 'information', 'normal stale actions still become Updates');
+  assert.equal(superseded.resolution.retryAvailable, false);
+  assert.equal(retained().kind, 'operational', 'push suppression leaves retirement to the receipt');
+  assert.equal(retained().status, 'open');
+  assert.equal(retained().resolution.retryAvailable, true);
+  assert.equal(f.workspace.listNotificationPage({limit:10}).unreadUpdateCount, 1);
+  assert.equal(f.workspace.duePushDeliveries().length, 0);
+  assert.equal(f.workspace.listPushDeliveries().find(delivery=>delivery.notificationId===retired.notice.id).status, 'abandoned');
+  await drain();
+
+  assert.equal(f.store.getConversationDeletionReceipt(f.chat.id)?.canonicalDeletionCompleted, false);
+  for (const agent of f.store.listAgents(projectId).filter(agent=>agent.conversationId===f.chat.id)) {
+    assert.ok(f.store.deleteAgent(agent.id));
+  }
+  assert.equal(f.store.commitConversationDeletion(f.chat.id)?.canonicalDeletionCompleted, true);
+  assert.equal(f.c.coordinationAttentionSourceStatus('request', projectId, retired.requestId), 'retired');
+  assert.equal(f.ops.reconcileNotificationPushEligibility(retained()), 'suppress');
+  assert.equal(retained().status, 'open');
+  await f.ops.scheduleCoordinationAttentionNotifications(projectId);
+  assert.equal(retained().status, 'resolved');
+  assert.equal(retained().kind, 'operational');
+  f.reopen();
+  assert.equal(retained().status, 'resolved');
+  await drain();
+  assert.equal(sent, 0);
 });
