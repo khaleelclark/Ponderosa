@@ -1070,6 +1070,10 @@ export class CoordinationV3Store {
     return this.requestReadModel.directoryWork(input);
   }
 
+  coordinationAttentionGeneration(projectId: string): bigint {
+    return this.readModel.coordinationAttentionGeneration(projectId);
+  }
+
   /** Exact canonical records that may still produce an operator-attention
    * trace, returned in bounded keyset pages. */
   coordinationAttentionCandidates(

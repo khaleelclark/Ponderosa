@@ -28,6 +28,7 @@ function notifications(t) {
     getAgent: id => id.endsWith('-sender') ? undefined : ({ id, title: id, projectId:id[0], conversationId: `${id[0]}-chat` }),
   };
   const coordinationV3 = {
+    coordinationAttentionGeneration: () => BigInt(requests.size),
     coordinationAttentionSourceStatus: (_kind, _project, id) => requests.get(id)?.retired ? 'retired' : 'eligible',
     coordinationAttentionCandidates: (projectId, limit, cursor) => [...requests.values()]
       .filter(r => !projectId || r.projectId === projectId)
@@ -343,7 +344,7 @@ test('legacy duplicate dismissal suppresses older sibling after reopen in feed, 
  const {id:_,createdAt:__,...input}=historicalNotice('fresh');const adopted=w.createNotification({...input,dedupeKey:'coordination-attention:request:r'},true);
  assert.equal(adopted.id,'regrouped-dismissed');assert.equal(adopted.status,'dismissed');assert.equal(w.listNotificationPage({limit:100}).openActionCount,0);assert.deepEqual(w.activeNotificationIds(['old-open','regrouped-dismissed']),[]);assert.equal(w.notificationProjection({projectIds:['p'],conversationIds:[]}).workspace.importantCount,0);assert.equal(w.duePushDeliveries().length,0);
 });
-function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{listProjects:()=>[{id:'p'}],getProject:()=>({id:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
+function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={coordinationAttentionGeneration:()=>0n,coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{listProjects:()=>[{id:'p'}],getProject:()=>({id:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
 test('demoted internal notice resolves only on canonical completion, not completed trace',t=>{const f=recoveryFixture(t);f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];assert.equal(n.status,'open');f.owner(true);f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).kind,'information');assert.equal(f.w.getNotification(n.id).status,'open');assert.equal(f.r.state,'failed');f.r.state='completed';f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
 test('failed Agent recovery is internal while failed exact operator recovery is actionable',t=>{const f=recoveryFixture(t);f.owner(true);f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);f.r.operator=true;f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,1);});
 test('pending descendant hides predecessor, completed descendant resolves existing predecessor notice',t=>{const f=recoveryFixture(t);f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];f.r.retry={successorRequestId:'b',successorState:'failed',recoveryState:'in_progress'};f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);assert.equal(f.w.getNotification(n.id).status,'open');f.r.retry.recoveryState='completed';f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
@@ -899,4 +900,104 @@ test('retired notice pages rotate Projects and publish only an ownerless refresh
  const refreshes=f.workspace.readSince(cursor).map(e=>e.event).filter(e=>!e.notificationId&&e.action==='resolved');
  assert.equal(refreshes.length,3,'one payload-free invalidation for each Project page with changes');
  assert.ok(refreshes.every(event=>JSON.stringify(event)===JSON.stringify({type:'notification_changed',action:'resolved'})));
+});
+
+test('routine wakes reuse confirmed skips across 20,000 retained sources and still see canonical changes', async t => {
+ const root=mkdtempSync(path.join(tmpdir(),'ponderosa-attention-work-budget-'));
+ const store=new AgentStore(root), workspace=new WorkspaceStore(root);
+ const project=store.createProject({label:'Working Project',hostPath:root,defaultEngine:'codex'});
+ const removed=store.createConversation(project.id,{title:'Retired source'});
+ const chat=store.createConversation(project.id,{title:'Current source'});
+ const worker=store.createAgent(project.id,{title:'Worker',engine:'codex',conversationId:chat.id});
+ const db=store.sqlite, coordinationV3=new CoordinationV3Store(db);
+ const errors=[];
+ const ops=createOperationalNotifications({
+  store, workspace, coordinationV3, publishWorkspaceSince(){}, logError(meta){errors.push(meta.err);},
+ });
+ t.after(async()=>{await ops.stopCoordinationAttentionNotifications();workspace.close();store.close();rmSync(root,{recursive:true,force:true});});
+
+ const insert=db.prepare(`INSERT INTO coordination_requests
+  (id,project_id,conversation_id,requester_agent_id,recipient_agent_id,payload_json,state,lifetime_kind,created_at,updated_at,terminal_at)
+  VALUES(?,?,?,'missing-owner',?,'{"text":"Disposable assignment"}','failed','indefinite',?,?,?)`);
+ const add=(id,conversationId=chat.id)=>insert.run(id,project.id,conversationId,worker.id,at,at,at);
+ db.transaction(()=>{
+  for(let i=0;i<20_000;i++)add('retired-'+String(i).padStart(5,'0'),removed.id);
+  add('live-failure');
+ })();
+ const receipt=store.commitConversationDeletion(removed.id);
+ store.finishConversationDeletionStorageCleanup(receipt);
+ store.markConversationDeletionServerCleanupComplete(removed.id);
+
+ const page=coordinationV3.coordinationAttentionCandidates.bind(coordinationV3);
+ const status=coordinationV3.coordinationAttentionSourceStatus.bind(coordinationV3);
+ let pages=0, retiredChecks=0, afterPage;
+ coordinationV3.coordinationAttentionCandidates=(...args)=>{
+  pages++;
+  const rows=page(...args);
+  afterPage?.();
+  return rows;
+ };
+ coordinationV3.coordinationAttentionSourceStatus=(...args)=>{
+  if(args[2].startsWith('retired-'))retiredChecks++;
+  return status(...args);
+ };
+ const note=id=>workspace.getNotificationByDedupeKey('coordination-attention:request:'+id);
+ ops.reconcileCoordinationAttentionNotifications();
+ assert.deepEqual({pages,retiredChecks},{pages:101,retiredChecks:20_000});
+ assert.equal(note('live-failure')?.status,'open');
+
+ let pending;
+ const models=createServerReadModels({
+  store,coordinationV3,isClosed:()=>false,publish(){},appendWorkspace(){},reconcileCommunicationNotifications(){},
+  scheduleCoordinationAttentionNotifications:projectId=>{pending=ops.scheduleCoordinationAttentionNotifications(projectId);},
+ });
+ const telemetry=db.prepare('UPDATE agents SET updated_at=? WHERE id=?');
+ for(const wake of [1,2]){
+  pages=0; retiredChecks=0;
+  telemetry.run(`2026-10-22T00:00:0${wake}.000Z`,worker.id);
+  models.publishCoordinationV3Changed(worker.id);
+  models.publishMessageDeliveryChanged(worker.id);
+  const cursor=workspace.cursor();
+  await pending;
+  t.diagnostic(JSON.stringify({wake,pages,retiredChecks,notificationWrites:workspace.cursor()-cursor}));
+  assert.deepEqual({pages,retiredChecks},{pages:0,retiredChecks:0});
+  assert.equal(workspace.cursor(),cursor);
+ }
+
+ const old=workspace.createNotification({kind:'operational',status:'open',category:'coordination',
+  severity:'attention',title:'Historical action',body:'Retained evidence',projectId:project.id,
+  dedupeKey:'coordination-attention:legacy:test',workContext:{kind:'request',recordId:'retired-00000',state:'failed',occurredAt:at}});
+ await ops.scheduleCoordinationAttentionNotifications(project.id);
+ assert.equal(workspace.getNotification(old.id).status,'resolved');
+ assert.equal(pages,0);
+ assert.equal(retiredChecks,1,'one exact retained source read');
+
+ const generation=coordinationV3.coordinationAttentionGeneration(project.id);
+ assert.throws(db.transaction(()=>{add('rolled-back');throw Error('rollback');}),/rollback/u);
+ assert.equal(coordinationV3.coordinationAttentionGeneration(project.id),generation);
+ assert.equal(coordinationV3.getRequest('rolled-back'),undefined);
+
+ // Canonical transitions can share a timestamp. Finish a second Request
+ // after page selection so only a follow-up from the head can discover it.
+ const requestIds=['eligible-before-page','z-eligible-after-page'];
+ coordinationV3.coordinate({projectId:project.id,conversationId:chat.id,
+  actorScope:'user:local-operator',idempotencyKey:randomUUID(),
+  requests:requestIds.map(requestId=>({requestId,recipientAgentId:worker.id,
+   lifetime:{kind:'indefinite'},payload:{text:'Report the result'}}))},at);
+ assert.equal(coordinationV3.coordinationAttentionGeneration(project.id),generation,'open requests are not attention candidates');
+ const fail=id=>coordinationV3.updateRequest({requestId:id,updateId:randomUUID(),
+  kind:'failed',actor:{kind:'agent',id:worker.id},payload:{text:'Synthetic failure'},now:at});
+ assert.equal(fail(requestIds[0]).state,'failed');
+ afterPage=()=>{
+  afterPage=undefined;
+  setImmediate(()=>{fail(requestIds[1]);models.publishMessageDeliveryChanged(worker.id);});
+ };
+ models.publishCoordinationV3Changed(worker.id);
+ await pending;
+ assert.ok(pages>=202,'a generation change after a page selection gets a full follow-up');
+ assert.equal(note('eligible-before-page')?.status,'open');
+ assert.equal(note('z-eligible-after-page')?.status,'open');
+ assert.equal(note('rolled-back'),undefined);
+ assert.equal(note('retired-00000'),undefined);
+ assert.deepEqual(errors,[]);
 });

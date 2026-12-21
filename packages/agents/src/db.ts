@@ -103,6 +103,7 @@ const schemaExtensions = [
   "0063_chat_deletion_batches.sql",
   "0064_chat_deletion_batch_receipt_ownership.sql",
   "0065_project_coordination_attention.sql",
+  "0066_coordination_attention_generations.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

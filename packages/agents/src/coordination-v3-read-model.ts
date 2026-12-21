@@ -133,6 +133,14 @@ function deletingAttentionSourceSql(kind: CoordinationAttentionCandidateKind): s
 export class CoordinationV3ReadModel {
   constructor(private readonly sqlite: Database.Database) {}
 
+  coordinationAttentionGeneration(projectId: string): bigint {
+    // Committed Chat receipts and Agent tombstones are permanent. Reusing a
+    // retired-source skip also requires the same candidate keys and roster.
+    const row = this.sqlite.prepare("SELECT generation FROM collection_generations WHERE name = ?")
+      .safeIntegers().get(`coordination-attention:project:${projectId}`) as { generation: bigint } | undefined;
+    return row?.generation ?? 0n;
+  }
+
   /** Page raw attention states before checking retirement. Even a Project
    * full of retired history must read only one bounded candidate page. */
   coordinationAttentionCandidates(

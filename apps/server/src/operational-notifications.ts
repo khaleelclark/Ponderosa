@@ -165,24 +165,43 @@ export function createOperationalNotifications(context: OperationalNotifications
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
   const dirtyCoordinationProjects = new Set<string>();
   const coordinationPasses = new Map<string, Generator<"page" | void> | undefined>();
+  const coordinationCandidateCache = new Map<string, {
+    generation: bigint;
+    candidates: CoordinationAttentionCandidateV3View[];
+  }>();
   let activeCoordinationProject: string | undefined;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
   function* coordinationAttentionNotifications(projectId: string | undefined): Generator<"page" | void> {
     const pageSize = 200;
+    const generation = projectId ? coordinationV3.coordinationAttentionGeneration(projectId) : undefined;
+    const previous = projectId ? coordinationCandidateCache.get(projectId) : undefined;
+    const cached = previous?.generation === generation ? previous : undefined;
+    if (projectId) {
+      coordinationCandidateCache.delete(projectId);
+      if (cached) coordinationCandidateCache.set(projectId, cached);
+    }
+    const nonretired: CoordinationAttentionCandidateV3View[] = [];
+    let foundRetired = false;
     let candidateCursor: Pick<
       CoordinationAttentionCandidateV3View,
       "updatedAt" | "kind" | "recordId"
     > | undefined;
     while (projectId) {
-      const candidates = coordinationV3.coordinationAttentionCandidates(projectId, pageSize, candidateCursor);
+      const candidates = cached?.candidates ?? coordinationV3.coordinationAttentionCandidates(projectId, pageSize, candidateCursor);
       for (const candidate of candidates) {
         yield;
         if (coordinationNotificationsStopped) return;
         if (candidate.projectId !== projectId) continue;
         // The page may precede a canonical deletion. Recheck after yielding,
         // in the same synchronous turn that can publish a notice.
-        if (coordinationV3.coordinationAttentionSourceStatus(candidate.kind, candidate.projectId, candidate.recordId) !== "eligible") continue;
+        const status = coordinationV3.coordinationAttentionSourceStatus(candidate.kind, projectId, candidate.recordId);
+        if (status === "retired") {
+          foundRetired = true;
+          continue;
+        }
+        if (!cached && nonretired.length <= pageSize) nonretired.push(candidate);
+        if (status !== "eligible") continue;
         const project = store.getProject(candidate.projectId);
         if (!project) continue;
         const focusId = `${candidate.kind}:${candidate.recordId}`;
@@ -300,7 +319,7 @@ export function createOperationalNotifications(context: OperationalNotifications
           } : {}),
         });
       }
-      if (candidates.length < pageSize) break;
+      if (cached || candidates.length < pageSize) break;
       const last = candidates.at(-1)!;
       candidateCursor = {
         updatedAt: last.updatedAt,
@@ -308,6 +327,17 @@ export function createOperationalNotifications(context: OperationalNotifications
         recordId: last.recordId,
       };
       yield "page";
+    }
+    if (projectId && coordinationV3.coordinationAttentionGeneration(projectId) !== generation) {
+      coordinationCandidateCache.delete(projectId);
+      if (activeCoordinationProject === projectId) dirtyCoordinationProjects.add(projectId);
+    } else if (projectId && generation !== undefined && !cached && foundRetired && nonretired.length <= pageSize) {
+      // Keep one page of live candidates per Project. Larger active backlogs
+      // still use the indexed, yielding repair path.
+      coordinationCandidateCache.set(projectId, { generation, candidates: nonretired });
+      if (coordinationCandidateCache.size > 128) {
+        coordinationCandidateCache.delete(coordinationCandidateCache.keys().next().value!);
+      }
     }
     let examined = 0;
     let retiredNoticeUpdated = false;
@@ -426,6 +456,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     for (const pass of coordinationPasses.values()) pass?.return(undefined);
     coordinationPasses.clear();
     dirtyCoordinationProjects.clear();
+    coordinationCandidateCache.clear();
     await coordinationNotificationWork;
   };
   const reconcileContextRolloverFormatNotifications = (): void => {
