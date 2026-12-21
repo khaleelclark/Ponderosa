@@ -426,7 +426,7 @@ export class WorkspaceStore {
       if (!coordination) this.openCoordinationAttentionByProject.set(item.projectId, coordination = new Map());
       coordination.set(item.id, item);
     }
-    if (item.kind === "operational" && item.dedupeKey && (item.status ?? "open") === "open") {
+    if ((item.kind === "operational" || item.kind === "information") && item.dedupeKey && (item.status ?? "open") === "open") {
       this.openOperationalNotificationsByDedupeKey.set(item.dedupeKey, item);
     }
     this.updateNotificationSearchIndex(item, true);
@@ -1787,15 +1787,31 @@ export class WorkspaceStore {
     return undefined;
   }
 
+  /** Preserve an open operational outcome as an inbox update. */
+  classifyNotificationAsUpdate(id: string): void {
+    const current = this.notifications.get(id);
+    if (!current || current.kind !== "operational" || (current.status ?? "open") !== "open") return;
+    const notification = { ...current, kind: "information" as const, severity: "info" as const };
+    if (notification.resolution?.retryAvailable) {
+      notification.resolution = { ...notification.resolution, retryAvailable: false };
+    }
+    this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" }, { kind: "notification", notification });
+    this.abandonNotificationPush(id, "Notice no longer requires a user action");
+  }
+
+  private abandonNotificationPush(id: string, reason: string): void {
+    for (const delivery of this.pushDeliveries.values()) if (delivery.notificationId === id && delivery.status === "pending") {
+      this.updatePushDelivery({ notificationId: id, deviceId: delivery.deviceId, status: "abandoned", lastError: reason });
+    }
+  }
+
   /** Keep coordination evidence without presenting an internal repair as a human action. */
   classifyNotificationAsInternal(id: string): void {
     const current = this.notifications.get(id);
     if (!current || !["operational", "information"].includes(current.kind) || !["coordination", "communication"].includes(current.category ?? "") || (current.status ?? "open") !== "open") return;
     const notification = { ...current, kind: "information" as const, severity: "info" as const, readAt: current.createdAt };
     if (JSON.stringify(notification) !== JSON.stringify(current)) this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" }, { kind: "notification", notification });
-    for (const delivery of this.pushDeliveries.values()) if (delivery.notificationId === id && delivery.status === "pending") {
-      this.updatePushDelivery({ notificationId: id, deviceId: delivery.deviceId, status: "abandoned", lastError: "Coordination repair is owned by an Agent" });
-    }
+    this.abandonNotificationPush(id, "Coordination repair is owned by an Agent");
   }
 
   coordinationNotificationProjectIds(): IterableIterator<string | undefined> {

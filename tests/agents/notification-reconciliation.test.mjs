@@ -54,6 +54,7 @@ function notifications(t) {
   const store = {
     getProject: id => ['p', 'q'].includes(id) ? { id } : undefined,
     listProjects: () => [{ id: 'p' }, { id: 'q' }],
+    getConversation: id => ({ id, projectId: id[0] }),
     getAgent: id => id.endsWith('-sender') ? undefined : ({ id, title: id, projectId:id[0], conversationId: `${id[0]}-chat` }),
   };
   const coordinationV3 = {
@@ -67,6 +68,7 @@ function notifications(t) {
       .sort((a, b) => b.id.localeCompare(a.id)).slice(0, limit)
       .map(r => ({ kind: 'request', recordId: r.id, projectId: r.projectId, agentId: r.recipientAgentId, updatedAt: at })),
     getRequest: id => requests.get(id),
+    settingsTransitionRequestHold: () => undefined,
     requestIsOperatorRecovery: id => requests.get(id)?.operatorInitiated ?? false,
     requestRetryStatus: id => ({ successorRequestId:requests.get(id)?.recoverySuccessorRequestId, recoveryState: requests.get(id)?.recoveryState, successorState: requests.get(id)?.successorState ?? (requests.get(id)?.recovered ? 'completed' : undefined) }),
     requestLifecycleDetails: ({recordId}) => ({ updates: requests.get(recordId)?.cause ? [{kind:'outcome_unknown',outcomeCause:requests.get(recordId).cause,resultingState:'outcome_unknown',createdAt:at}] : [] }),
@@ -351,6 +353,30 @@ test('missing final handoff stays internal audit evidence, not an operator actio
  await f.ops.scheduleCoordinationAttentionNotifications('p');
  assert.equal(f.notice(request.id),undefined);assert.equal(request.state,'outcome_unknown','Related finished work never proves the parent complete');
 });
+test('diagnostic outcomes become Updates without a push while exact retries remain actions', t => {
+  const f = recoveryFixture(t);
+  f.w.putPushSubscription({ deviceId: 'fixture', endpoint: 'https://invalid.example/push',
+    expirationTime: null, keys: { p256dh: 'sample', auth: 'sample' } });
+  const legacy = f.w.createNotification({ kind: 'operational', severity: 'attention',
+    dedupeKey: 'fixture:old-diagnostic', title: 'Automatic recovery failed', body: 'See Activity.' }, true);
+  f.ops.reconcileOperationalActionClassification();
+  f.ops.reconcileCoordinationAttentionNotifications();
+  assert.equal(f.w.getNotification(legacy.id).kind, 'information');
+  assert.equal(f.w.listNotificationPage({ limit: 10 }).openActionCount, 0);
+  assert.equal(f.w.listNotificationPage({ limit: 10 }).unreadUpdateCount, 2);
+  assert.equal(f.w.duePushDeliveries().length, 0);
+  f.owner(true);
+  f.r.operator = true;
+  f.ops.reconcileCoordinationAttentionNotifications();
+  const page = f.w.listNotificationPage({ limit: 10 });
+  assert.equal(page.openActionCount, 1);
+  assert.equal(page.items.find(item => item.resolution?.requestId === f.r.id)?.resolution.retryAvailable, true);
+  f.r.retry = { successorRequestId: 'replacement', recoveryState: 'in_progress' };
+  f.ops.reconcileCoordinationAttentionNotifications();
+  assert.equal(f.w.listNotificationPage({ limit: 10 }).openActionCount, 0);
+  assert.equal(f.w.duePushDeliveries().length, 0);
+});
+
 test('an active canonical recovery successor is not an operator obligation',async t=>{
  const f=notifications(t),request=f.add('p','recovering');request.recoverySuccessorRequestId='successor';request.successorState='in_progress';request.operatorInitiated=true;
  await f.ops.scheduleCoordinationAttentionNotifications('p');assert.equal(f.notice(request.id),undefined);
@@ -375,11 +401,11 @@ test('legacy duplicate dismissal suppresses older sibling after reopen in feed, 
  const {id:_,createdAt:__,...input}=historicalNotice('fresh');const adopted=w.createNotification({...input,dedupeKey:'coordination-attention:request:r'},true);
  assert.equal(adopted.id,'regrouped-dismissed');assert.equal(adopted.status,'dismissed');assert.equal(w.listNotificationPage({limit:100}).openActionCount,0);assert.deepEqual(w.activeNotificationIds(['old-open','regrouped-dismissed']),[]);assert.equal(w.notificationProjection({projectIds:['p'],conversationIds:[]}).workspace.importantCount,0);assert.equal(w.duePushDeliveries().length,0);
 });
-function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={...mockAttention,coordinationAttentionCandidatePages:mockCandidatePages,coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{listProjects:()=>[{id:'p'}],getProject:()=>({id:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
+function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={...mockAttention,coordinationAttentionCandidatePages:mockCandidatePages,settingsTransitionRequestHold:()=>undefined,coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{listProjects:()=>[{id:'p'}],getProject:()=>({id:'p'}),getConversation:id=>({id,projectId:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
 test('demoted internal notice resolves only on canonical completion, not completed trace',async t=>{const f=recoveryFixture(t);await f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];assert.equal(n.status,'open');f.owner(true);await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).kind,'information');assert.equal(f.w.getNotification(n.id).status,'open');assert.equal(f.r.state,'failed');f.r.state='completed';await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
 test('failed Agent recovery is internal while failed exact operator recovery is actionable',async t=>{const f=recoveryFixture(t);f.owner(true);await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);f.r.operator=true;await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,1);});
 test('pending descendant hides predecessor, completed descendant resolves existing predecessor notice',async t=>{const f=recoveryFixture(t);await f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];f.r.retry={successorRequestId:'b',successorState:'failed',recoveryState:'in_progress'};await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);assert.equal(f.w.getNotification(n.id).status,'open');f.r.retry.recoveryState='completed';await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
-test('legacy Join cleanup uses exact canonical read without graph traversal and checks Chat scope',async t=>{const f=recoveryFixture(t);f.requests.clear();f.owner(true);f.ownerChat('different-chat');f.joins.set('j',{projectId:'p',conversationId:'chat',ownerAgentId:'owner',state:'impossible'});const n=f.w.createNotification({...historicalNotice('join'),workContext:{kind:'join',recordId:'j',state:'impossible',occurredAt:at}});await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.inspections(),0);assert.equal(f.w.getNotification(n.id).kind,'operational');f.ownerChat('chat');await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).kind,'information');});
+test('legacy Join cleanup uses exact canonical read without graph traversal and checks Chat scope',async t=>{const f=recoveryFixture(t);f.requests.clear();f.owner(true);f.ownerChat('different-chat');f.joins.set('j',{projectId:'p',conversationId:'chat',ownerAgentId:'owner',state:'impossible'});const n=f.w.createNotification({...historicalNotice('join'),workContext:{kind:'join',recordId:'j',state:'impossible',occurredAt:at}});await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.inspections(),0);assert.equal(f.w.getNotification(n.id).kind,'information');assert.equal(f.w.listNotificationPage({limit:100}).unreadUpdateCount,1);f.ownerChat('chat');await f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).kind,'information');assert.equal(f.w.listNotificationPage({limit:100}).unreadUpdateCount,0);});
 test('actual canonical multi-step lineage retains direct successor and reports descendant completion',t=>{const dir=mkdtempSync(path.join(tmpdir(),'ui021-lineage-review-'));const store=new AgentStore(dir);t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});const p=store.createProject({label:'Disposable',hostPath:dir,defaultEngine:'codex'});const chat=store.createConversation(p.id,{title:'Disposable'});const a=store.createAgent(p.id,{title:'Owner',engine:'codex',conversationId:chat.id});const b=store.createAgent(p.id,{title:'Worker',engine:'codex',conversationId:chat.id});const v=new CoordinationV3Store(store.sqlite);const create=predecessor=>v.coordinate({projectId:p.id,conversationId:chat.id,requesterAgentId:a.id,actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:b.id,lifetime:{kind:'indefinite'},payload:{text:'Report actual outcome'},...(predecessor?{recoveryOfRequestId:predecessor}:{})}]}).requestIds[0];const finish=(id,kind)=>v.updateRequest({requestId:id,updateId:randomUUID(),kind,actor:{kind:'agent',id:b.id},payload:{text:'Exact canonical result'}});const aId=create();finish(aId,'failed');const bId=create(aId);finish(bId,'failed');const cId=create(bId);assert.equal(v.requestIsOperatorRecovery(aId),false);assert.equal(v.requestIsOperatorRecovery(bId),true);assert.equal(v.requestRetryStatus(aId).successorRequestId,bId);assert.equal(v.requestRetryStatus(aId).successorState,'failed');assert.equal(v.requestRetryStatus(aId).recoveryState,'open');finish(cId,'completed');assert.equal(v.requestRetryStatus(aId).recoveryState,'completed');assert.equal(v.requestRetryStatus(bId).recoveryState,'completed');});
 
 test('reordered affected Agents do not rewrite a notice, while real changes persist across reopen', t => {
@@ -540,7 +566,7 @@ function quietRecoveryFixture(t) {
  const failure=(id,state='outcome_unknown',terminalOutcome=state==='outcome_unknown'?null:state)=>{
   store.sqlite.prepare('UPDATE agent_activations SET state=?,terminal_outcome=?,updated_at=? WHERE id=?').run(state,terminalOutcome,new Date().toISOString(),id);
   failures.set(id,{id,projectId:project.id,agentId:agent.id,kind:'human_message',state,terminalOutcome,scopeKey:'conversation:'+chat.id,communicationEventId:id,communicationIntent:'user_dm',deliveryFailures:1,updatedAt:new Date().toISOString()});
-  receipts.set(id,{activationId:id,targetAgentId:agent.id,state:state==='outcome_unknown'?'run_unconfirmed':'failed',attemptCount:1,updatedAt:at});
+  receipts.set(id,{activationId:id,targetAgentId:agent.id,state:state==='outcome_unknown'?'run_unconfirmed':'failed',canRetry:true,attemptCount:1,updatedAt:at});
  };
  t.after(()=>{workspace.close();store.close();rmSync(root,{recursive:true,force:true});});
  return {project,chat,agent,create,hold,failure,failures,receipts,source,
@@ -555,13 +581,13 @@ function quietRecoveryFixture(t) {
 test('UI002 one context boundary survives fingerprints, queued work, dismissal and restart until verified recovery',async t=>{
  const f=quietRecoveryFixture(t),ids=[f.create('First blocked instruction'),f.create('Second blocked instruction'),f.create('Third blocked instruction')];
  for(const id of ids)assert.equal(await f.hold(id),false);
- let notice=f.notices()[0];assert.equal(f.notices().length,1);assert.equal(f.workspace.listPushDeliveries().length,1);
+ let notice=f.notices()[0];assert.equal(f.notices().length,1);assert.equal(f.workspace.listPushDeliveries().length,0);
  assert.deepEqual(new Set(notice.workContext.activationIds),new Set(ids));assert.match(notice.title,/Affected Agent.*Affected Chat/);assert.match(notice.workContext.assignment,/blocked instruction/);
  const identity=notice.id;
  f.workspace.updatePreferences({globalInstructions:'Changed guidance'});f.reconcile();
  assert.equal(f.workspace.getNotification(identity).status,'open','a fingerprint only schedules admission recheck');
  for(const id of ids)await f.hold(id);
- assert.equal(f.notices()[0].id,identity);assert.equal(f.workspace.listPushDeliveries().length,1);
+ assert.equal(f.notices()[0].id,identity);assert.equal(f.workspace.listPushDeliveries().length,0);
  f.workspace.setNotificationStatus(identity,'dismissed');const fourth=f.create('Fourth blocked instruction');await f.hold(fourth);ids.push(fourth);
  f.boundary({executionId:randomUUID(),fencingToken:f.source.fencingToken+1,providerSessionId:'replacement-session'});
  await f.hold(ids[0]);assert.equal(f.workspace.listPushDeliveries().length,0,'boundary advancement cannot renew dismissed work before verified admission');
@@ -572,7 +598,7 @@ test('UI002 one context boundary survives fingerprints, queued work, dismissal a
  assert.equal(f.workspace.getNotification(identity).status,'dismissed');assert.ok(f.workspace.getNotification(identity).recoveredAt);
  assert.equal(f.workspace.duePushDeliveries().length,0);assert.equal(f.workspace.nextPushDeliveryAt(),undefined);
  const next=f.create('New incident after verified recovery');await f.hold(next);
- assert.notEqual(f.notices()[0].id,identity);assert.equal(f.workspace.duePushDeliveries().length,1);
+ assert.notEqual(f.notices()[0].id,identity);assert.equal(f.workspace.duePushDeliveries().length,0);
 });
 
 test('UI002 owned context recovery stays quiet while rechecks and revoked holds cannot masquerade as recovery',async t=>{
@@ -583,12 +609,12 @@ test('UI002 owned context recovery stays quiet while rechecks and revoked holds 
  const cursor=f.workspace.cursor();f.reconcile();assert.equal(f.workspace.cursor(),cursor,'unchanged owned recovery creates no notification churn');
  const active=f.c.contextRecovery.active;
  f.c.contextRecovery.active=()=>({state:'unsupported_fenced',progress:{phase:'held',sourceWork:'held_unknown'}});
- f.reconcile();assert.equal(f.workspace.listNotificationPage({limit:100}).openActionCount,1,'unsupported/unknown source work immediately outranks an owned context repair');
+ f.reconcile();assert.equal(f.workspace.listNotificationPage({limit:100}).openActionCount,0,'an uncertain context hold is diagnostic');
  f.c.contextRecovery.active=active;
  f.owner(undefined);f.c.holdSettingsTransitionReservation({projectId:f.project.id,agentId:f.agent.id,activationId:id,fingerprint:'b'.repeat(64)});
- await f.hold(id);assert.equal(f.notices()[0].id,notice.id);assert.equal(f.notices()[0].kind,'operational');assert.equal(f.workspace.listPushDeliveries().length,1,'same unresolved incident cannot push twice');
+ await f.hold(id);assert.equal(f.workspace.getNotification(notice.id).id,notice.id);assert.equal(f.workspace.getNotification(notice.id).kind,'information');assert.equal(f.workspace.listPushDeliveries().length,0,'diagnostic context does not enqueue a push');
  f.owner({id:'owned-rollover',state:'requested',scopeKey:'conversation:'+f.chat.id,oldProviderSessionId:'retained-session',sourceRunId:f.source.runId});
- f.reconcile();await f.hold(id);assert.equal(f.workspace.listNotificationPage({limit:100}).openActionCount,1,'an access/context hold outranks a live owner');
+ f.reconcile();await f.hold(id);assert.equal(f.workspace.listNotificationPage({limit:100}).openActionCount,0,'context holds have no direct operator action');
 });
 
 test('UI002 communication recovery is quiet; outcome changes and restart retain one incident and push',async t=>{
@@ -607,7 +633,9 @@ test('UI002 communication recovery is quiet; outcome changes and restart retain 
 });
 
 test('UI002 Web Push rechecks stale snapshot eligibility immediately before each fake send',async t=>{
- const f=quietRecoveryFixture(t),one=f.ops.createOperationalNotification({dedupeKey:'one',category:'communication',severity:'urgent',title:'One',body:'Review one'}),two=f.ops.createOperationalNotification({dedupeKey:'two',category:'communication',severity:'urgent',title:'Two',body:'Review two'});
+ const f=quietRecoveryFixture(t);
+ const one=f.workspace.createNotification({kind:'decision',dedupeKey:'one',title:'One',body:'Answer one'},true);
+ const two=f.workspace.createNotification({kind:'decision',dedupeKey:'two',title:'Two',body:'Answer two'},true);
  const sent=[];const manager=new WebPushDeliveryManager({store:f.workspace,sender:{async send(_sub,payload){sent.push(JSON.parse(payload));f.workspace.setNotificationStatus(two.id,'resolved',true);}},onWorkspaceEvents(){}});t.after(()=>manager.stop());
  await manager.drain();assert.deepEqual(sent.map(x=>x.notificationId),[one.id]);assert.equal(f.workspace.duePushDeliveries().length,0);assert.equal(f.workspace.nextPushDeliveryAt(),undefined);
 });
@@ -616,7 +644,7 @@ test('UI002 retained outcome and retry-lineage aliases converge without a third 
  const f=quietRecoveryFixture(t),root=f.create(),successor=f.create();f.failure(root);f.failure(successor,'failed','permanent_failure');
  f.failures.get(root).supersededByRetry=true;f.failures.get(root).communicationEventId='same-message';f.failures.get(successor).communicationEventId='same-message';
  f.store.sqlite.prepare('INSERT INTO activation_delivery_retry_lineage VALUES(?,?,?,?,?)').run(root,successor,root,1,at);
- f.receipts.set('same-message',{activationId:successor,targetAgentId:f.agent.id,state:'failed',attemptCount:2,updatedAt:at});
+ f.receipts.set('same-message',{activationId:successor,targetAgentId:f.agent.id,state:'failed',canRetry:true,attemptCount:2,updatedAt:at});
  for(const [id,state] of [[root,'outcome_unknown'],[successor,'permanent_failure']])f.workspace.createNotification({kind:'operational',category:'communication',severity:'urgent',dedupeKey:`communication-delivery:${id}:${state}`,projectId:f.project.id,agentId:f.agent.id,conversationId:f.chat.id,communicationEventId:'same-message',workContext:{kind:'activation',recordId:id,state,occurredAt:at},title:'Previous failure',body:'Earlier uncertain work retained'},true);
  assert.equal(f.workspace.listPushDeliveries().length,2);
  f.reopen();f.ops.reconcileCommunicationFailureNotifications();
@@ -863,8 +891,8 @@ test('deleted Chat attention history reconciles at startup while live Core and B
     if(index===0){
      assert.ok(page.items.some(item=>item.workContext?.recordId===liveRequest));
      assert.ok(page.items.some(item=>item.id===decisionNotice.id));
-     assert.ok(page.items.some(item=>item.id===pendingCleanup.id));
-    }else assert.ok(page.items.some(item=>item.id===branchAction.id));
+     assert.ok(page.items.some(item=>item.id===pendingCleanup.id && item.kind==='information'));
+    }else assert.ok(page.items.some(item=>item.id===branchAction.id && item.kind==='information'));
    }
   };
   await check();

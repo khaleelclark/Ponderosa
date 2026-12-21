@@ -9,12 +9,12 @@ type AttentionStores = {
   coordination: CoordinationV3Store;
 };
 
-function branchGateReference(notice: WorkspaceNotificationDto) {
+function branchGateReference(notice: Pick<WorkspaceNotificationDto, "dedupeKey">) {
   const match = /^branch-gate:([^:]+):(\d+)$/u.exec(notice.dedupeKey ?? '');
   return match ? { id: match[1]!, revision: Number(match[2]) } : undefined;
 }
 
-export function branchAttentionRun(store:Pick<AgentStore,'sqlite'>, notice: WorkspaceNotificationDto) {
+export function branchAttentionRun(store:Pick<AgentStore,'sqlite'>, notice: Pick<WorkspaceNotificationDto, "dedupeKey" | "branchExecutionId">) {
   const ref = branchGateReference(notice);
   const gate = ref ? store.sqlite.prepare(`
     SELECT g.state,g.revision,g.response_json,s.id step_execution_id,s.step_id,s.execution_id

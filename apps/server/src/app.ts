@@ -494,6 +494,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createOperationalNotification,
     reconcileCommunicationFailureNotifications,
     reconcileContextRolloverFormatNotifications,
+    reconcileOperationalActionClassification,
     startCoordinationAttentionNotifications,
     scheduleCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
@@ -1009,6 +1010,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   // reconciliation is driven by canonical coordination/delivery mutations.
   reconcileCommunicationFailureNotifications();
   reconcileContextRolloverFormatNotifications();
+  reconcileOperationalActionClassification();
   app.addHook("onReady", async () => { startCoordinationAttentionNotifications(); });
   const limits = { ...ASSET_LIMITS, maxAttachmentsPerMessage: ASSET_LIMITS.maxAssetsPerMessage };
   const serverContext: ServerContext = { opts, limits, agentDetail, store, tokenUsage };

@@ -7,6 +7,7 @@ import type {
   CoordinationV3Store,
   WorkspaceStore,
 } from "@ponderosa/agents";
+import { branchAttentionRun } from "./branch-attention.js";
 import { AgentWorkProjection } from "./routes/agent-work.js";
 import { setImmediate } from "node:timers/promises";
 
@@ -34,6 +35,58 @@ export function createOperationalNotifications(context: OperationalNotifications
     }
   };
 
+  const canRetryAssignment = (projectId: string, requestId: string): boolean => {
+    const request = coordinationV3.getRequest(requestId);
+    if (!request || request.projectId !== projectId ||
+        !["blocked", "expired", "outcome_unknown", "failed", "recipient_unavailable"].includes(request.state) ||
+        coordinationV3.requestRetryStatus(request.id).successorRequestId ||
+        coordinationV3.settingsTransitionRequestHold({ projectId, requestId })) return false;
+    const requester = request.requesterAgentId && store.getAgent(request.requesterAgentId);
+    const recipient = store.getAgent(request.recipientAgentId);
+    return Boolean(requester && requester.projectId === projectId && recipient?.projectId === projectId &&
+      (!request.conversationId || (store.getConversation(request.conversationId)?.projectId === projectId &&
+        requester.conversationId === request.conversationId && recipient.conversationId === request.conversationId)));
+  };
+
+  const hasOperatorAction = (notice: Partial<WorkspaceNotificationDto>): boolean => {
+    if (notice.decision) {
+      const decision = workspace.getDecision(notice.decision.id);
+      return decision?.status === "pending" && decision.projectId === notice.projectId &&
+        decision.agentId === notice.agentId && decision.appApproval?.state !== "superseded";
+    }
+    if (notice.dedupeKey?.startsWith("branch-gate:")) {
+      const run = branchAttentionRun(store, notice);
+      return run?.gateState === "open" && run.branchId === notice.branchId &&
+        run.executionId === notice.branchExecutionId;
+    }
+    const work = notice.workContext;
+    if (notice.projectId && work?.kind === "request" && notice.resolution?.requestId === work.recordId) {
+      return canRetryAssignment(notice.projectId, work.recordId);
+    }
+    if (notice.projectId && notice.communicationEventId && work?.kind === "activation" &&
+        notice.category === "communication") {
+      const agent = notice.agentId && store.getAgent(notice.agentId);
+      if (!agent || agent.projectId !== notice.projectId) return false;
+      const receipt = coordinationV3.deliveryReceiptsForCommunication(notice.projectId, notice.communicationEventId)
+        .find(row => row.targetAgentId === agent.id);
+      return Boolean(receipt?.canRetry && !receipt.contextRecoveryRequired && !receipt.taskDecisionRepairHold &&
+        receipt.settingsTransitionHold !== "review_required");
+    }
+    return false;
+  };
+
+  const reconcileOperationalActionClassification = (): void => {
+    const cursor = workspace.cursor();
+    workspace.forEachOpenOperationalNotification("", notice => {
+      if (notice.kind !== "operational" || hasOperatorAction(notice)) return;
+      const gate = notice.dedupeKey?.startsWith("branch-gate:") ? branchAttentionRun(store, notice) : undefined;
+      if (gate?.gateState && gate.gateState !== "open" && gate.branchId === notice.branchId &&
+          gate.executionId === notice.branchExecutionId) workspace.setNotificationStatus(notice.id, "resolved");
+      else workspace.classifyNotificationAsUpdate(notice.id);
+    });
+    publishWorkspaceSince(cursor);
+  };
+
   const createOperationalNotification = (input: {
     dedupeKey: string;
     informational?: boolean;
@@ -58,9 +111,18 @@ export function createOperationalNotifications(context: OperationalNotifications
     resolution?: WorkspaceNotificationDto["resolution"];
   }): WorkspaceNotificationDto => {
     const cursor = workspace.cursor();
-    const { informational, internal, push, renewAfterRecovery, ...notificationInput } = input;
-    const notification = workspace.createNotification({ kind: internal || informational ? "information" : "operational", status: "open", ...notificationInput,
-      ...(internal ? { severity: "info", readAt: workspace.getNotificationByDedupeKey(input.dedupeKey)?.createdAt ?? new Date().toISOString() } : {}) }, !internal && (push ?? input.severity !== "info"), renewAfterRecovery);
+    const { informational, internal: ownedRecovery, push, renewAfterRecovery, ...notificationInput } = input;
+    const internal = ownedRecovery || input.dedupeKey.startsWith("provider-silence:");
+    const actionable = !internal && !informational && hasOperatorAction(notificationInput);
+    const existing = workspace.notificationForWork(notificationInput) ?? workspace.getNotificationByDedupeKey(input.dedupeKey);
+    if (!actionable && existing) workspace.classifyNotificationAsUpdate(existing.id);
+    const notification = workspace.createNotification({
+      ...notificationInput,
+      kind: actionable ? "operational" : "information",
+      severity: actionable ? input.severity : "info",
+      status: "open",
+      ...(internal ? { readAt: existing?.createdAt ?? new Date().toISOString() } : {}),
+    }, !internal && (push ?? actionable) && (actionable || input.severity === "info"), renewAfterRecovery);
     if (internal) workspace.classifyNotificationAsInternal(notification.id);
     publishWorkspaceSince(cursor);
     return workspace.getNotification(notification.id)!;
@@ -159,7 +221,12 @@ export function createOperationalNotifications(context: OperationalNotifications
       if(!activation)return;
       const receipt=notification.communicationEventId?receiptFor(notification.projectId,notification.communicationEventId,activation.agentId):undefined;
       if(activation.state==='cancelled'||receipt&&['processed','recovered','cancelled'].includes(receipt.state))resolveOperationalNotification(key,true);
-      else if(recovering(receipt)){const cursor=workspace.cursor();workspace.classifyNotificationAsInternal(notification.id);publishWorkspaceSince(cursor);}
+      else if (recovering(receipt) || !hasOperatorAction(notification)) {
+        const cursor = workspace.cursor();
+        if (recovering(receipt)) workspace.classifyNotificationAsInternal(notification.id);
+        else workspace.classifyNotificationAsUpdate(notification.id);
+        publishWorkspaceSince(cursor);
+      }
     },true);
   };
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
@@ -270,14 +337,15 @@ export function createOperationalNotifications(context: OperationalNotifications
                   ? "The Agent reported that the assignment failed."
                   : "The coordinated workflow could not finish automatically.";
         const key = `coordination-attention:${failedWork.kind}:${failedWork.recordId}`;
+        const retryAvailable = Boolean(failedRequest && canRetryAssignment(project.id, failedRequest.recordId));
         createOperationalNotification({
           dedupeKey: key,
           category: "coordination",
           severity: "attention",
-          title: operatorRecovery ? "Assignment Recovery Needs Your Review" : "Assignment Has No Available Recovery Owner",
-          body: operatorRecovery
-            ? "The recovery attempt did not finish. Review its activity before deciding whether to repeat work."
-            : `${outcomeExplanation} Review the activity and choose who should continue this work.`,
+          title: retryAvailable ? "Assignment Can Be Retried" : "Assignment Could Not Finish",
+          body: retryAvailable
+            ? `${outcomeExplanation} Open the assignment to review its outcome and choose whether to retry.`
+            : outcomeExplanation,
           ...(rawAssignment ? { contextPreview: assignment.slice(0, 120) } : {}),
           workContext: {
             kind: failedWork.kind as "request" | "join", recordId: failedWork.recordId,
@@ -300,9 +368,7 @@ export function createOperationalNotifications(context: OperationalNotifications
               recipientTitle: recipient.title,
               assignment,
               outcome,
-              retryAvailable: Boolean(requestRecord?.requesterAgentId
-                && store.getAgent(requestRecord.requesterAgentId)
-                && ["blocked", "expired", "outcome_unknown", "failed", "recipient_unavailable"].includes(outcome)),
+              retryAvailable,
             },
           } : {}),
         });
@@ -364,6 +430,11 @@ export function createOperationalNotifications(context: OperationalNotifications
         }
         if (resolved && notification.dedupeKey) resolveOperationalNotification(notification.dedupeKey);
         else if (internal) { const cursor = workspace.cursor(); workspace.classifyNotificationAsInternal(notification.id); publishWorkspaceSince(cursor); }
+        else if (notification.kind === "operational" && !hasOperatorAction(notification)) {
+          const cursor = workspace.cursor();
+          workspace.classifyNotificationAsUpdate(notification.id);
+          publishWorkspaceSince(cursor);
+        }
       }
     } finally {
       refreshRetiredNotices();
@@ -611,6 +682,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     createOperationalNotification,
     projectWorkspaceNotificationKey,
     reconcileCommunicationFailureNotifications,
+    reconcileOperationalActionClassification,
     reconcileContextRolloverFormatNotifications,
     reconcileCoordinationAttentionNotifications,
     scheduleCoordinationAttentionNotifications,
