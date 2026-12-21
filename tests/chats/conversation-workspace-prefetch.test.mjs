@@ -12,7 +12,7 @@ function module(text,imports={}){
 const queryKeys=module(source('queryKeys.ts'),{'./agentHistoryPagination.js':{AGENT_DETAIL_PAGE_SIZE:100}}).queryKeys;
 const retained=module(source('retainedData.ts'));
 const availability=module(source('workspaceAvailability.ts'),{'./api/types':module(source('api/types.ts'))});
-const registry=module(source('routeRegistry.ts'),{'./api/productScope.js':{productWorkspacePath:path=>path}});
+const registry=module(source('routeRegistry.ts'),{'@ponderosa/core':require('@ponderosa/core'),'./api/productScope.js':{productWorkspacePath:path=>path}});
 function fixture(){
  const client=new QueryClient({defaultOptions:{queries:{staleTime:15000,retry:false,gcTime:Infinity}}}),calls=[],pending=[];
  const request=(kind,id)=>{calls.push({kind,id});return new Promise((resolve,reject)=>pending.push({kind,id,resolve,reject}));};

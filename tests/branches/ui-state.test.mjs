@@ -867,6 +867,11 @@ test('ordinary Agent navigation preserves a canceled permission draft through th
  const tabHandler=agent.split('\n').find(line=>line.trim().startsWith('const changeTab='));
  const changes=[],history=[],uses=[],speech=[],route={kind:'agent',projectId:'p',agentId:'a',view:'settings'},scope={route,currentRoute:{current:route},acceptedLocation:{current:'/settings'},window:{location:{pathname:'/settings',search:''},history:{replaceState:(_s,_t,p)=>history.push(['replace',p]),pushState:(_s,_t,p)=>history.push(['push',p])}},useCallback:fn=>fn,routeToPath:r=>r.view==='settings'?'/settings':'/chat',navigationPreservesSettings:()=>false,confirmUnsavedNavigation:()=>false,setRoute:r=>changes.push(r),stopSpeech:()=>speech.push(true),recordWorkspaceRouteUse:r=>uses.push(r),setTab:v=>changes.push(v)};
  const run=code=>vm.runInNewContext(ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);
+ const moveHistory=await fs.readFile(new URL('../../apps/web/src/chatMoveHistory.ts',import.meta.url),'utf8'),moveExports={};
+ vm.runInNewContext(ts.transpileModule(moveHistory,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{
+  window:scope.window,exports:moveExports,require:name=>name==='./browserStorage'?{removeBrowserStorage(){}}:{},
+ });
+ scope.navigateChatMoveRoute=moveExports.navigateChatMoveRoute;
  run(routeHandler.replace('const navigate =','globalThis.navigate =')+workspaceHandler.replace('const navigateWorkspace =','globalThis.navigateWorkspace ='));
  scope.onViewChange=view=>scope.navigateWorkspace({...route,view},{replace:true});run(tabHandler.replace('const changeTab=','globalThis.changeTab='));scope.changeTab('chat');
  assert.equal(changes.length,0);assert.equal(history.length,0);assert.equal(uses.length,0);assert.equal(speech.length,0);
