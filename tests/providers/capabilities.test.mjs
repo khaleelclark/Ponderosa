@@ -348,6 +348,40 @@ test('two completed native compacts cannot finish or charge the next warm ordina
   assert.equal(goalReads, 1, 'The ordinary turn checks its exact native goal after completion');
 });
 
+for (const terminal of ['missing identity', 'foreign identity', 'different started turn']) {
+  test(`Codex final snapshot cannot attest a successful terminal with ${terminal}`, async () => {
+    const session = nativeCompactSession();
+    const notifications = [];
+    const emit = (method, params) => {
+      const notification = { method, params: { threadId: session.engineAgentId, ...params } };
+      session.observeNotification(notification);
+      notifications.push(notification);
+    };
+    session.rpc.notifications = { async *[Symbol.asyncIterator]() { yield* notifications; } };
+    session.rpc.request = async method => {
+      if (method === 'turn/start') return { turn: { id: 'turn-a' } };
+      assert.equal(method, 'thread/goal/get');
+      return { goal: null };
+    };
+    assert.deepEqual(await session.startTurn({ prompt: 'Return the final result' }), { turnId: 'turn-a' });
+    emit('turn/started', { turn: { id: 'turn-a' } });
+    const item = { id: 'answer', type: 'agentMessage', phase: 'final_answer' };
+    emit('item/started', { turnId: 'turn-a', item: { ...item, text: '' } });
+    emit('item/completed', { turnId: 'turn-a', item: { ...item, text: 'Exact final from A.' } });
+    if (terminal === 'different started turn') emit('turn/started', { turn: { id: 'turn-b' } });
+    emit('turn/completed', { turn: { status: 'completed', ...(terminal === 'missing identity' ? {} : { id: 'turn-b' }) } });
+
+    const events = await Array.fromAsync(session.eventStream());
+    const snapshots = events.filter(event => event.type === 'response_text' && event.finalSnapshot);
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].providerTurnId, 'turn-a');
+    assert.equal(snapshots[0].text, 'Exact final from A.');
+    const completions = events.filter(event => event.type === 'turn_done');
+    assert.equal(completions.length, terminal === 'different started turn' ? 1 : 0);
+    assert.equal(completions.some(event => event.nativeFinalResult), false);
+  });
+}
+
 test('native command outcome stays closed and invalid telemetry cannot imply completion', async () => {
   const { projectProviderCommandResult } = await import('../../apps/server/dist/provider-success-projection.js');
   assert.equal(projectProviderCommandResult({ outcome: 'outcome_unknown' }).outcome, 'outcome_unknown');
