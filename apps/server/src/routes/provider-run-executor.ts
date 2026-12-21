@@ -72,6 +72,7 @@ import {
 import { cleanupRuntimeAttachments } from "../runtime-attachments.js";
 import { runtimeObservation } from "../runtime-observation.js";
 import type { AgentMessageRunContext } from "./agent-message-run.js";
+import { PromptContractAdmissionChanged } from "./agent-run-preparation.js";
 import { createProviderDynamicToolHandler } from "./provider-dynamic-tool-handler.js";
 
 function humanizeProviderName(value: string): string {
@@ -143,6 +144,7 @@ export interface ProviderRunExecutionInput {
   runtimeEngineId: string;
   runtimeSessionContractHash: string;
   retainedVerifiedContext: boolean;
+  assertOrdinaryResumeCurrent?: () => void;
   assertRetainedContextPolicy?:()=>void;
   assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
@@ -263,6 +265,7 @@ export function startProviderRunExecution(
     runtimeEngineId,
     runtimeSessionContractHash,
     retainedVerifiedContext,
+    assertOrdinaryResumeCurrent,
     assertRetainedContextPolicy,
     assertIndependentWorkflowRefresh,
     assertSettingsTransitionPolicy,
@@ -315,6 +318,18 @@ export function startProviderRunExecution(
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
     let v3PromptInjected = false;
+    let ordinaryResumeRejected = false;
+    let ordinaryResumeSubmitted = false;
+    const checkOrdinaryResume = (): void => {
+      if (ordinaryResumeSubmitted) return;
+      try { assertOrdinaryResumeCurrent?.(); }
+      catch (error) {
+        // Native adapter facades may wrap the failure. Only this host check
+        // can establish that the Run was rejected before native submission.
+        ordinaryResumeRejected = error instanceof PromptContractAdmissionChanged;
+        throw error;
+      }
+    };
     const independentWorkflowMarker = store.sqlite.prepare(`
       SELECT 1 FROM scheduler_run_activations attached
       JOIN activation_sources source ON source.activation_id=attached.activation_id
@@ -533,6 +548,7 @@ export function startProviderRunExecution(
       ): Promise<PersistentRuntime> => {
         if (v3FencingToken !== undefined) coordinationV3.assertRunReviewedSteeringLease(agent.projectId,runId,v3FencingToken);
         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native session lost current Run authority");
+        checkOrdinaryResume();
         assertCurrentRuntimeAccess();
         assertSettingsTransitionPolicy?.();
         const rawSession = await providerRuntimeOperation("open provider session", () => engine.adapter.openSession!({
@@ -542,6 +558,7 @@ export function startProviderRunExecution(
             if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) ||
                 deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun))
               throw new Error("Native session lost current Run authority");
+            checkOrdinaryResume();
             assertCurrentRuntimeAccess();
             assertSettingsTransitionPolicy?.();
           },
@@ -978,8 +995,14 @@ export function startProviderRunExecution(
                       ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
                       onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
+                      ...(assertOrdinaryResumeCurrent ? { beforeSubmit: () => {
+                        checkOrdinaryResume();
+                        submitInput(sessionId);
+                        ordinaryResumeSubmitted = true;
+                      } } : {}),
                       assertCurrent: () => {
                         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native turn lost current Run authority");
+                        checkOrdinaryResume();
                         assertSettingsTransitionPolicy?.();
                         assertCurrentRuntimeAccess();
                         if(v3InjectionId && activeRun.v3SchedulerRunId)coordinationV3!.assertBranchGuidanceSubmission(v3InjectionId,activeRun.v3SchedulerRunId);
@@ -1177,7 +1200,10 @@ export function startProviderRunExecution(
         await validateSettingsTransitionSources?.();
         if (guardedRefresh && !persistentRuntime)
           throw new Error("The reviewed continuation has no guarded provider submission transport.");
-        if (!guardedRefresh && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
+        if (assertOrdinaryResumeCurrent && !(persistentRuntime?.nativeCodexModelChange || persistentRuntime?.nativeClaudeVerifiedInput))
+          throw new Error("Retained prompt admission requires a guarded provider submission transport.");
+        checkOrdinaryResume();
+        if (!guardedRefresh && !assertOrdinaryResumeCurrent && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
           submitInput(sessionId ?? (persistentRuntime
             ? readProviderSessionIdentifier(persistentRuntime.session)
             : undefined));
@@ -1599,6 +1625,20 @@ export function startProviderRunExecution(
       if (isClosed() || controller.signal.aborted || !ownsActiveRunForAuditDrain(agent.id, activeRun)) return;
       schedulerCancelled = Boolean(activeRun.v3SchedulerRunId && coordinationV3?.isSchedulerRunCancelled(activeRun.v3SchedulerRunId));
       if (schedulerCancelled) return;
+      if (ordinaryResumeRejected && !ordinaryResumeSubmitted && !v3PromptInjected &&
+          activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined) {
+        try {
+          coordinationV3.deferUnsubmittedContinuation(runId, activeRun.v3FencingToken, coordinationV3WorkerId);
+          schedulerCancelled = true;
+          agentMessageCapabilities.delete(messageCapability);
+          publishMessageDeliveryChanged(agent.id);
+          app.log.info({ runId, agentId: agent.id }, "Retained prompt admission changed before native submission");
+          return;
+        } catch {
+          if (coordinationV3.isSchedulerRunCancelled(runId)) { schedulerCancelled = true; return; }
+          app.log.warn({ runId, agentId: agent.id }, "Could not verify exact uninjected continuation return");
+        }
+      }
       // Only exceptions crossing an explicit provider operation/session/event
       // boundary may become canonical provider failures. Scheduler, lease,
       // persistence, workspace, and rollover exceptions remain internal.

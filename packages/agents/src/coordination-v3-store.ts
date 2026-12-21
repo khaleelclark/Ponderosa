@@ -1358,6 +1358,10 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, now);
   }
 
+  deferUnsubmittedContinuation(runId: string, fence: number, workerId: string): void {
+    this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId);
+  }
+
   setRunContextDisposition(
     runId: string,
     fence: number,

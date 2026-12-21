@@ -1494,3 +1494,77 @@ for (const engine of ['codex', 'claude']) test(`${engine}: cosmetic renames keep
       : await inertClaudeHandoff(root)).adapter,
   });
 });
+
+for (const boundary of ['resource admission', 'native submission']) {
+ test(`exact resume returns a guidance edit during ${boundary} without stale input`, {timeout:60000}, async t => {
+  let store,native;
+  const {ResourceAdmission}=await import('../../apps/server/dist/resource-admission.js');
+  const {CodexAppServerSession}=await import('../../packages/engines/dist/index.js');
+  const observe=ResourceAdmission.prototype.observe,start=CodexAppServerSession.prototype.startTurn;
+  const release=Promise.withResolvers();
+  let armed=false,agentId,interruptedRun;
+  const halt=async()=>{
+   if(!armed)return;
+   armed=false;
+   interruptedRun=store.sqlite.prepare("SELECT id, status FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agentId);
+   await release.promise;
+  };
+  if(boundary==='resource admission'){
+   ResourceAdmission.prototype.observe=async function(){
+    if(armed && new Error().stack.includes('resourceAdmissionHeld'))await halt();
+    return observe.call(this);
+   };
+  }else{
+   CodexAppServerSession.prototype.startTurn=async function(input){
+    if(input.prompt.includes('Unique queued continuation'))await halt();
+    return start.call(this,input);
+   };
+  }
+  t.after(()=>{
+   ResourceAdmission.prototype.observe=observe;
+   CodexAppServerSession.prototype.startTurn=start;
+   release.resolve();
+  });
+  await withFixture(t,async f=>{
+   const chat=await f.createChat('Exact resume admission race'),agent=await f.createIdleAgent(chat,'Worker');
+   agentId=agent.id;
+   const turns=async()=>(await native.requests()).filter(x=>x.method==='turn/start');
+   await f.send(agent.id,'Prepare the original synthetic objective.');
+   await until(async()=>(await turns()).length===1,'initial turn');
+   await native.sendTool('ponderosa_message',{text:'Initial work complete.'});
+   await f.settled(agent.id);
+   const accepted=store.resumeSessionState(agent.id);
+   try{
+    armed=true;
+    await f.send(agent.id,'Unique queued continuation');
+    await until(()=>interruptedRun,'async admission fault',10000);
+    assert.equal(interruptedRun.status,boundary==='resource admission'?'leased':'running');
+    f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'Use the newly approved fixture rules.'}));
+    assert.equal((await turns()).length,1);
+   }finally{release.resolve();}
+   const handoff=await until(async()=>(await turns())[1],'old checkpoint handoff',20000);
+   assert.equal(handoff.params.threadId,accepted.sessionId);
+   assert.doesNotMatch(JSON.stringify(handoff),/Unique queued continuation/);
+   const returned=store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE id=?').get(interruptedRun.id);
+   assert.deepEqual(returned,{status:'cancelled',prompt_injection_state:'not_injected'});
+   const rejectedInjection=store.sqlite.prepare("SELECT state,submitted_at,acknowledged_at FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(interruptedRun.id);
+   assert.deepEqual(rejectedInjection,{state:'cancelled',submitted_at:null,acknowledged_at:null});
+   assert.equal(Boolean(store.getProviderInput(interruptedRun.id)),boundary==='native submission');
+   const activation=store.sqlite.prepare('SELECT activation_id FROM scheduler_run_activations WHERE run_id=?').get(interruptedRun.id);
+   assert.equal(store.sqlite.prepare('SELECT delivery_failures FROM agent_activations WHERE id=?').get(activation.activation_id).delivery_failures,0);
+   assert.deepEqual(store.resumeSessionState(agent.id),accepted);
+   await native.sendAnswer('Preserve the original objective and completed synthetic research.');
+   await until(async()=>(await turns())[2],'replacement verification',20000);
+   await native.sendAnswer('Saved work verified.');
+   const final=await until(async()=>(await turns())[3],'same queued objective',20000);
+   assert.match(JSON.stringify(final),/Unique queued continuation/);
+   assert.notEqual(final.params.threadId,accepted.sessionId);
+   await native.sendTool('ponderosa_message',{text:'Continuation complete under the updated rules.'});
+   const detail=await f.settled(agent.id);
+   assert.equal(detail.messages.filter(x=>x.text==='Continuation complete under the updated rules.').length,1);
+   assert.equal((await turns()).filter(x=>JSON.stringify(x).includes('Unique queued continuation')).length,1);
+   t.diagnostic(JSON.stringify({boundary,returnedRun:interruptedRun.id,activation:activation.activation_id,
+     oldSession:accepted.sessionId,replacementSession:final.params.threadId,staleCalls:0}));
+  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+ });
+}

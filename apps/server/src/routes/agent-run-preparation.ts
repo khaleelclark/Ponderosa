@@ -558,18 +558,20 @@ export async function prepareAgentRun(
     : retainPrompt ? acceptedPrompt : currentSystemPrompt;
   if (systemPrompt === undefined) throw new Error("The accepted handoff instructions are unavailable; original context remains retained.");
   const systemPromptHash = createHash("sha256").update(systemPrompt).digest("hex");
-  const effectiveRuntimeSessionContractHash = acceptedHandoffContract
+  const runtimeContractHashForPrompt = (systemPromptHash: string, retainedHash?: string) => acceptedHandoffContract
     ? settingsHandoffContractHash({
         engineId: runtimeEngineId, workingCopyId: workingCopy.id, model: effectiveModel, effort: effectiveEffort,
         speed: acceptedHandoffContract.speed, observedBillingMode: runtimeAuthentication.billingMode,
-      }, providerToolHash, systemPromptHash, schedulerRunScopeKey, preflightResumeSessionState?.toolContractHash)
+      }, providerToolHash, systemPromptHash, schedulerRunScopeKey, retainedHash)
     : providerRuntimeSessionContractHash({
         runtimeSessionContractHash,
         speed: effectiveSpeed,
         ...(runtimeAuthentication.billingMode ? { billingMode: runtimeAuthentication.billingMode } : {}),
         systemPromptHash,
         scopeKey: schedulerRunScopeKey,
-      }, pauseRecovery ? undefined : preflightResumeSessionState?.toolContractHash);
+      }, retainedHash);
+  const effectiveRuntimeSessionContractHash = runtimeContractHashForPrompt(systemPromptHash,
+    pauseRecovery ? undefined : preflightResumeSessionState?.toolContractHash);
   const ownsFrozenHandoff = preflightActiveRollover?.state === "requested" &&
     manifestActivationPayloads.some((activation) => activation.kind === "context_rollover_handoff" &&
       activation.payload && typeof activation.payload === "object" &&
@@ -900,7 +902,7 @@ export async function prepareAgentRun(
     const rollover=coordinationV3.contextRollover(preflightActiveRollover.id);
     return rollover?.state==='completed'&&rollover.completionReason==='replacement_verified' ? rollover.replacementSessionId : undefined;
   };
-  const assertRetainedContextPolicy=()=>{
+  const assertRetainedContextPolicy=(ordinaryAdmission = false)=>{
     const current=store.getAgent(agent.id),currentProject=current?store.getChatContext(current.conversationId):undefined,preferences=workspace.getPreferences();
     const currentPolicy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id,runId);
     const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId), assistantToolsEnabled(preferences, agent.id)),PONDEROSA_HISTORY_TOOL],currentPolicy);
@@ -926,6 +928,9 @@ export async function prepareAgentRun(
        currentProject.id!==project.id || currentProject.hostPath!==project.hostPath || current.activeEngine!==agent.activeEngine ||
        current.model!==agent.model || current.effort!==agent.effort || current.speed!==agent.speed ||
        current.role!==agent.role ||
+       (ordinaryAdmission && (current.presetSnapshot?.guidance!==agent.presetSnapshot?.guidance ||
+         current.presetSnapshot?.model!==agent.presetSnapshot?.model ||
+         current.presetSnapshot?.effort!==agent.presetSnapshot?.effort)) ||
        runtimePromptCompatibilityHash(runtimeSystemPrompt(current,managedRules))!==runtimePromptCompatibilityHash(currentSystemPrompt) ||
        current.workingCopy.state!=='ready' || current.workingCopy.id!==workingCopy.id ||
        current.workingCopy.rootPath!==workingCopy.rootPath ||
@@ -941,8 +946,11 @@ export async function prepareAgentRun(
        JSON.stringify(currentRestrictions)!==JSON.stringify(targetCapabilityRestrictions) ||
        JSON.stringify(effectiveConnectedToolApprovals(runtimeEngineId,preferences.connectedToolApprovals,currentRestrictions))!==JSON.stringify(targetToolApprovals) ||
        !authenticationUnchanged() ||
-       (v3SchedulerRunId && coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)!==schedulerRunScopeKey))
-      throw new Error('Settings or access changed before the saved provider session could continue. The original context remains retained.');
+       (v3SchedulerRunId && coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)!==schedulerRunScopeKey)) {
+      const message = 'Settings or access changed before the saved provider session could continue. The original context remains retained.';
+      if (ordinaryAdmission) throw new PromptContractAdmissionChanged(message);
+      throw new Error(message);
+    }
   };
   if (settingsTransition?.restoredDecisionGrant && opts.localMemory && memory && settingsTransition.authorizationOriginRunId) {
     const marker = settingsTransition, origin = marker.authorizationOriginRunId!;
@@ -1936,23 +1944,40 @@ export async function prepareAgentRun(
   const effectivePrompt = recoveryProviderInput?.exactPrompt ?? (resumeSessionId ? exactProviderInput : prompt);
   const effectiveFreshPrompt = recoveryProviderInput?.exactPrompt ?? freshPrompt;
   const effectiveSystemPrompt = recoveryProviderInput?.exactSystemPrompt ?? systemPrompt;
+  const effectiveSystemPromptHash = createHash("sha256").update(effectiveSystemPrompt).digest("hex");
+  const recoveryContract = recoveryManifest?.normalRuntimeContract;
+  const submittedRuntimeContractHash = recoveryProviderInput
+    ? runtimeContractHashForPrompt(effectiveSystemPromptHash, recoveryContract?.contractHash)
+    : effectiveRuntimeSessionContractHash;
   const effectiveProviderInputManifest = recoveryManifest ?? providerInputManifest;
   const effectiveFreshProviderInputManifest = recoveryManifest ?? freshProviderInputManifest;
   const effectiveExactProviderInput = recoveryProviderInput?.exactPrompt ?? exactProviderInput;
   const effectiveFreshExactProviderInput = recoveryProviderInput?.exactPrompt ?? freshExactProviderInput;
   // Persist before injection; the accepted-session boundary selects this exact
   // record later. Never reconstruct a missing legacy contract from current settings.
-  for (const manifest of [effectiveProviderInputManifest, effectiveFreshProviderInputManifest]) {
-    if (manifest.schemaVersion === 3 && !recoveryManifest) manifest.normalRuntimeContract = {
-      version: 1, contractHash: effectiveRuntimeSessionContractHash,
-      ...(runtimeAuthentication.state === "known" && runtimeAuthentication.authenticated &&
-          !runtimeAuthentication.diagnosticFailure && runtimeAuthentication.billingMode
-        ? { observedBillingMode: runtimeAuthentication.billingMode } : {}),
-      engineId: runtimeEngineId, workingCopyId: workingCopy.id, cwd: workingCopy.rootPath,
-      model: effectiveModel, effort: effectiveEffort, speed: acceptedHandoffContract ? acceptedHandoffContract.speed : effectiveSpeed,
-      dynamicTools: availableRuntimeTools, capabilityRestrictions,
-    };
+  const submittedRuntimeContract = {
+    version: 1 as const, contractHash: submittedRuntimeContractHash,
+    ...(runtimeAuthentication.state === "known" && runtimeAuthentication.authenticated &&
+        !runtimeAuthentication.diagnosticFailure && runtimeAuthentication.billingMode
+      ? { observedBillingMode: runtimeAuthentication.billingMode } : {}),
+    engineId: runtimeEngineId, workingCopyId: workingCopy.id, cwd: workingCopy.rootPath,
+    model: effectiveModel, effort: effectiveEffort, speed: acceptedHandoffContract ? acceptedHandoffContract.speed : effectiveSpeed,
+    dynamicTools: availableRuntimeTools, capabilityRestrictions,
+  };
+  if (recoveryProviderInput && (recoveryProviderInput.systemPromptHash !== effectiveSystemPromptHash ||
+      recoveryProviderInput.promptHash !== createHash("sha256").update(effectiveExactProviderInput).digest("hex") ||
+      !recoveryContract || stableJson(recoveryContract) !== stableJson(submittedRuntimeContract))) {
+    throw new Error("context rollover recovery lacks the exact verified runtime contract");
   }
+  for (const manifest of [effectiveProviderInputManifest, effectiveFreshProviderInputManifest]) {
+    if (manifest.schemaVersion === 3 && !recoveryManifest) manifest.normalRuntimeContract = submittedRuntimeContract;
+  }
+  const assertOrdinaryResumeCurrent = nativeAdapter && internalV3Dispatch && !retainedVerifiedContext &&
+      !transitionActivation && !preflightActiveRollover && !replacementCandidateRollover && !pauseRecovery &&
+      !folderTransition && !providerSwitch && !voiceInput && resumeSessionState &&
+      resumeSessionState.toolContractHash === effectiveRuntimeSessionContractHash &&
+      schedulerRunScopeKey === `conversation:${agent.conversationId}`
+    ? () => assertRetainedContextPolicy(true) : undefined;
   const manifestArtifactIds = [...effectiveProviderInputManifest.artifactIds];
   return {
     routingConversationId,
@@ -1981,8 +2006,9 @@ export async function prepareAgentRun(
     routingHash,
     policySnapshotHash,
     systemPrompt: effectiveSystemPrompt,
-    systemPromptHash: createHash("sha256").update(effectiveSystemPrompt).digest("hex"),
-    runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
+    systemPromptHash: effectiveSystemPromptHash,
+    runtimeSessionContractHash: submittedRuntimeContractHash,
+    assertOrdinaryResumeCurrent,
     retainedVerifiedContext,
     assertIndependentWorkflowRefresh: independentWorkflowRefresh ? (openedSessionId?:string) => {
       if (openedSessionId===workflowSession?.sessionId || !workflowProofCurrent()) throw new PromptContractAdmissionChanged("The independent workflow evidence changed before provider submission.");

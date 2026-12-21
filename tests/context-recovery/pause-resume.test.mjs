@@ -71,6 +71,13 @@ for(const stage of ['active','requested refresh','handoff','replacement'])test(`
    assert.equal(f.turns.filter(x=>x.agentId===agent.id).length,before);
   }
   f.plans.set(agent.id,[{hold:true}]);
+  if(stage==='replacement'){
+   const originalPath=process.env.PATH;
+   t.after(()=>{if(originalPath===undefined)delete process.env.PATH;else process.env.PATH=originalPath;});
+   // The executable lookup still has the original PATH, beyond the observation budget.
+   process.env.PATH=[...Array.from({length:65},(_,i)=>path.join(f.dataDir,'absent-path-'+i)),originalPath].join(path.delimiter);
+   f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{title:'Renamed during exact recovery'}));
+  }
   const resumeKey=randomUUID();
   f.ok(await f.api('POST',`/api/agents/${agent.id}/resume`,{pauseId:paused.pauseId,idempotencyKey:resumeKey}));
   f.ok(await f.api('POST',`/api/agents/${agent.id}/resume`,{pauseId:paused.pauseId,idempotencyKey:resumeKey}));
@@ -101,6 +108,12 @@ for(const stage of ['active','requested refresh','handoff','replacement'])test(`
   assert.equal((await f.detail(agent.id)).messages.filter(x=>x.text==='Forbidden paused publication').length,0);
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM agent_run_pauses WHERE agent_id=?").get(agent.id).n,1);
   let completionSession=f.sessions.get(agent.id);
+  if(stage==='replacement'){
+   const id=completionSession.engineAgentId;
+   completionSession.events.push({type:'context_usage',providerSessionId:id,providerSessionGeneration:id,usedTokens:1000,windowTokens:200000});
+   await until(()=>store.resumeSessionId(agent.id)===id,'verified recovered replacement session');
+   assert.equal(store.resumeSessionState(agent.id).toolContractHash,JSON.parse(packet.source_manifest_json).normalRuntimeContract.contractHash);
+  }
   if(stage==='handoff'){
    f.plans.set(agent.id,[{hold:true}]);
    completionSession.events.push({type:'text',delta:'Continue the original tracked task on its exact requester route. Interrupted execution has no confirmed external actions; inspect uncertain effects before retry. Preserve canonical pending instructions.'});
@@ -116,6 +129,15 @@ for(const stage of ['active','requested refresh','handoff','replacement'])test(`
   assert.equal(updated.requester_agent_id,manager.id);assert.equal(updated.recipient_agent_id,agent.id);
   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM agent_pause_recoveries WHERE pause_id=?').get(paused.pauseId).n,1);
   await until(()=>f.turns.some(x=>x.agentId===agent.id&&JSON.stringify(x).includes('Queued while paused remains future work')),'queued input runs only after recovered task');
+  if(stage==='replacement'){
+   assert.equal(f.sessions.get(agent.id).engineAgentId,completionSession.engineAgentId,'the next wake resumes the recovered provider generation');
+   const next=coord.activeAgentRun(agent.id);
+   const nextPacket=store.getProviderInput(next.id,true);
+   assert.equal(nextPacket.systemPromptHash,packet.system_prompt_hash);
+   assert.equal(nextPacket.sourceManifest.normalRuntimeContract.contractHash,JSON.parse(packet.source_manifest_json).normalRuntimeContract.contractHash);
+   t.diagnostic(JSON.stringify({originalRun:run.id,recoveredRun:resumed.id,nextRun:next.id,session:completionSession.engineAgentId,
+    systemPromptHash:nextPacket.systemPromptHash,contractHash:nextPacket.sourceManifest.normalRuntimeContract.contractHash}));
+  }
  },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });
 

@@ -1160,6 +1160,7 @@ export function registerAgentMessageRunRoute(
         systemPrompt,
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
+        assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
         assertSettingsTransitionPolicy,
@@ -1249,6 +1250,17 @@ export function registerAgentMessageRunRoute(
         if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true, claimReturned: true });
         const error = new ProviderDisabledError(runtimeEngineId);
         return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true, claimReturned: true });
+      }
+      const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
+      try {
+        assertOrdinaryResumeCurrent?.();
+      } catch (error) {
+        if (!(error instanceof PromptContractAdmissionChanged)) throw error;
+        coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        publishCoordinationV3Changed(agent.id);
+        notifyScheduler();
+        return reply.code(409).send({ error: error.message, queued: true, claimReturned: true });
       }
       try {
         coordinationV3.markRunStarted(runId, v3FencingToken!);
@@ -1433,6 +1445,7 @@ export function registerAgentMessageRunRoute(
         runtimeEngineId,
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
+        assertOrdinaryResumeCurrent,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
         assertSettingsTransitionPolicy,

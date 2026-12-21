@@ -78,40 +78,59 @@ export class CoordinationV3RunLifecycleAuthority {
     `, [now, now, runId, fence]);
   }
 
-  /** Release only an uninjected scheduler claim when admission changed during
-   * preparation. Preserve exact Activations/Requests and their retry budgets;
-   * this is not a failed execution, assignment cancellation or recovery Run. */
-  deferUninjectedRun(runId: string, fencingToken: number, now = new Date().toISOString()): void {
-    if(this.containPauseRecoveryFailure(runId,fencingToken,'Recovery admission deferred by host resources or provider selection; original work remains paused'))return;
+  /** Return the exact activations and keep their retry budgets when admission
+   * changes before submission. Only the native continuation guard supplies a
+   * worker identity for a Run whose immutable packet is already recorded. */
+  deferUninjectedRun(runId: string, fencingToken: number, now = new Date().toISOString(), continuationWorkerId?: string): void {
+    if(continuationWorkerId === undefined && this.containPauseRecoveryFailure(runId,fencingToken,'Recovery admission deferred by host resources or provider selection; original work remains paused'))return;
     this.sqlite.transaction(() => {
       const run = this.support.getFencedRun(runId, fencingToken);
-      if (run.status !== "leased" || run.prompt_injection_state !== "not_injected" || run.started_at !== null ||
-          this.sqlite.prepare("SELECT 1 FROM provider_inputs WHERE scheduler_run_id=? LIMIT 1").get(runId) ||
-          this.sqlite.prepare("SELECT 1 FROM scheduler_prompt_injections WHERE run_id = ? AND state <> 'pending' LIMIT 1").get(runId)) {
-        throw new Error("only an uninjected, unstarted scheduler claim can be deferred");
+      const packet = this.sqlite.prepare("SELECT 1 FROM provider_inputs WHERE scheduler_run_id=? LIMIT 1").get(runId);
+      const preparedContinuation = continuationWorkerId !== undefined && run.status === "running" &&
+        run.lease_owner === continuationWorkerId && run.context_disposition === "continued_session" &&
+        !run.side_effects_fenced_at && packet && !this.sqlite.prepare(`
+          SELECT 1 FROM context_rollovers WHERE state IN ('requested','handoff_committed','session_retiring','continuation_ready')
+            AND (source_run_id=? OR replacement_run_id=? OR continuation_activation_id IN
+              (SELECT activation_id FROM scheduler_run_activations WHERE run_id=?))
+        `).get(runId, runId, runId);
+      const unstarted = continuationWorkerId === undefined && run.status === "leased" && run.started_at === null && !packet;
+      if ((!unstarted && !preparedContinuation) || run.prompt_injection_state !== "not_injected" ||
+          this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections WHERE run_id = ?
+            AND (state <> 'pending' OR submitted_at IS NOT NULL OR acknowledged_at IS NOT NULL
+              OR provider_turn_id IS NOT NULL) LIMIT 1`).get(runId)) {
+        throw new Error("only an exact uninjected scheduler claim can be deferred");
       }
       this.restoreUninjectedDecisionRoots(runId, now);
       const fence = this.support.nextFence(String(run.agent_id));
       this.sqlite.prepare(`UPDATE scheduler_runs SET status = 'cancelled', fencing_token = ?, side_effects_fenced_at = ?, updated_at = ?, terminal_at = ? WHERE id = ?`).run(fence, now, now, now, runId);
+      if (preparedContinuation) {
+        this.sqlite.prepare(`INSERT INTO activation_sources(activation_id,source_kind,source_id)
+          SELECT activation_id,'retained_prompt_admission_deferred',run_id
+          FROM scheduler_run_activations WHERE run_id=?`).run(runId);
+      }
       const activationAttempts = this.sqlite.prepare(`SELECT current.activation_id, (
         SELECT count(*) FROM (
           SELECT 1 FROM scheduler_run_activations previous JOIN scheduler_runs prior ON prior.id = previous.run_id
           WHERE previous.activation_id = current.activation_id AND prior.status = 'cancelled'
-            AND prior.started_at IS NULL AND prior.prompt_injection_state = 'not_injected'
+            AND prior.prompt_injection_state = 'not_injected'
+            AND (prior.started_at IS NULL OR EXISTS (SELECT 1 FROM activation_sources receipt
+              WHERE receipt.activation_id=current.activation_id
+                AND receipt.source_kind='retained_prompt_admission_deferred' AND receipt.source_id=prior.id))
           LIMIT 8
         )
       ) AS returns FROM scheduler_run_activations current WHERE current.run_id = ?`)
         .all(runId) as Array<{ activation_id: string; returns: number }>;
       const release = this.sqlite.prepare(`UPDATE agent_activations
-        SET state = CASE WHEN delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ?
+        SET state = CASE WHEN ? OR delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ?
         WHERE id = ? AND state = 'attached'`);
       // Keep the delivery budget untouched. Back off repeated claim returns
       // using the durable attachment history, including across restart.
       for (const activation of activationAttempts) {
         const delay = activation.returns < 2 ? 0 : Math.min(30_000, 500 * 2 ** (activation.returns - 2));
-        release.run(new Date(Date.parse(now) + delay).toISOString(), now, activation.activation_id);
+        release.run(preparedContinuation ? 1 : 0, new Date(Date.parse(now) + delay).toISOString(), now, activation.activation_id);
       }
       this.sqlite.prepare("UPDATE scheduler_prompt_injections SET state = 'cancelled', updated_at = ?, terminal_at = ? WHERE run_id = ? AND state = 'pending'").run(now, now, runId);
+      if (preparedContinuation) this.settleRetriedRequiredReply(runId, now);
     })();
   }
 
