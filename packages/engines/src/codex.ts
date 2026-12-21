@@ -25,6 +25,7 @@ import type {
   ModelOption,
   OpenRuntimeSessionOptions,
   ProviderUsage,
+  ProviderUsageAccountIdentity,
   ProviderUsageReadOptions,
   ProviderUsageSnapshot,
   RuntimeProcessHandle,
@@ -39,7 +40,7 @@ import { codexAuthStatus, codexAvailabilityStatus } from "./auth.js";
 import { discoverCliMcps, parseCodexMcpDiscovery } from "./capabilities.js";
 import { CodexAppServerSession, discoverCodexAppServerCapabilities } from "./codex-app-server.js";
 import { renderSeedPrompt } from "./seed-history.js";
-import { readCodexProviderUsage, readCodexProviderUsageSnapshot } from "./provider-usage.js";
+import { readCodexProviderUsage, readCodexProviderUsageAccountIdentity, readCodexProviderUsageSnapshot } from "./provider-usage.js";
 
 export interface CodexAdapterOptions {
   /** Path/name of the codex binary. Default: "codex". */
@@ -165,6 +166,15 @@ export class CodexAdapter implements Adapter {
     options: ProviderUsageReadOptions,
   ): Promise<ProviderUsageSnapshot> {
     return readCodexProviderUsageSnapshot({
+      bin: this.bin,
+      sandboxMode: this.sandboxMode,
+      killGraceMs: this.killGraceMs,
+      options,
+    });
+  }
+
+  readProviderUsageAccountIdentity(options: ProviderUsageReadOptions): Promise<ProviderUsageAccountIdentity> {
+    return readCodexProviderUsageAccountIdentity({
       bin: this.bin,
       sandboxMode: this.sandboxMode,
       killGraceMs: this.killGraceMs,

@@ -349,6 +349,8 @@ export function ProviderQuotaIndicator({
     queryFn: () => api.getProviderUsage(),
     refetchInterval: current =>
       providerUsageRefreshInterval(current.state.data),
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
     staleTime: 30_000,
   });
   const load = useMutation({
@@ -387,7 +389,7 @@ export function ProviderQuotaIndicator({
     const timer = globalThis.setTimeout(() => setExpiredCredit(creditExpiry), remaining);
     return () => globalThis.clearTimeout(timer);
   }, [creditExpiry]);
-  const hasCurrentCredits = creditExpiry > Date.now() && !query.isError && !load.isError && !load.isPending &&
+  const hasCurrentCredits = creditExpiry > Date.now() && !query.isFetching && !query.isError && !load.isError && !load.isPending &&
     !(refreshRequest.variables === selected?.provider && (refreshRequest.isError || refreshRequest.isPending));
   const label = selected && hasCurrentCredits
     ? `${selected.displayName} · Credits`
@@ -534,7 +536,7 @@ export function ProviderQuotaIndicator({
               } : undefined}
               compact
               usageRequestFailed={Boolean(requestError)}
-              requestPending={load.isPending || (
+              requestPending={load.isPending || (selected.provider === "codex" && query.isFetching) || (
                 refreshRequest.isPending &&
                 refreshRequest.variables === selected.provider
               )}
@@ -596,6 +598,8 @@ export function AgentProviderUsageCard({
     queryFn: () => api.getAgentProviderUsage(agentId),
     initialData: initialState,
     refetchInterval: (current) => current.state.data?.refreshing ? 750 : false,
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
   });
   const state = query.data ?? initialState;
   const refreshRequest = useMutation({
@@ -617,7 +621,7 @@ export function AgentProviderUsageCard({
         onClose={onClose}
         onOpenProviderSettings={() => globalThis.location.assign("/settings/providers")}
         onRefresh={() => refreshRequest.mutate()}
-        requestPending={refreshRequest.isPending}
+        requestPending={refreshRequest.isPending || (state.provider === "codex" && query.isFetching)}
         usageRequestFailed={Boolean(refreshRequest.error ?? query.error)}
       />
       {presentation.kind === "ready" && presentation.warning ? (

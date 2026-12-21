@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   type Adapter,
   type ProviderUsage,
+  type ProviderUsageAccountIdentity,
+  type ProviderUsageReadOptions,
   ProviderUsageReadError,
   PROVIDER_USAGE_FRESH_MS,
   type ProviderUsageFailureCode,
@@ -93,7 +95,7 @@ export interface ProviderUsageTarget {
   displayName: string;
   enabled: boolean;
   authenticated: boolean;
-  /** Stable identity from the provider auth projection; prevents cross-account cache reuse. */
+  /** Cache key for providers without an account identity from the usage snapshot. */
   accountKey: string;
   /** Human account identity used only when the provider result omits one. */
   accountLabel?: string;
@@ -108,7 +110,8 @@ export class ProviderUsageCache {
   private readonly liveAuthorities = new Set<ProviderUsageAuthority>();
   private readonly cleanupTimers = new Map<ProviderUsageAuthority, NodeJS.Timeout>();
   private readonly cleanupInFlight = new Map<ProviderUsageAuthority, Promise<void>>();
-  private readonly boundAuthAccounts = new Map<string, string>();
+  private readonly identityChecks = new Set<Promise<ProviderUsageAccountIdentity | undefined>>();
+  private identityCheckVersion = 0;
   private closed = false;
 
   constructor(
@@ -119,7 +122,36 @@ export class ProviderUsageCache {
     private readonly reportFailure?: (event: ProviderUsageFailureEvent) => void,
   ) {}
 
-  state(target: ProviderUsageTarget): ProviderUsageStateDto {
+  async read(
+    target: ProviderUsageTarget,
+    refresh: "none" | "stale" | "force" = "none",
+  ): Promise<ProviderUsageStateDto> {
+    if (refresh !== "none") this.refresh(target, refresh === "force");
+    const key = target.adapter.id;
+    const entry = this.activeEntry(key);
+    if (key !== "codex" || !entry?.reading?.credits || !target.adapter.readProviderUsageAccountIdentity
+      || !target.enabled || !target.authenticated || this.closed || this.operations.has(key)) {
+      return this.state(target);
+    }
+
+    // Login status only reports the sign-in method. Never reuse a prior
+    // account observation as evidence for a new request's cached credits.
+    const version = ++this.identityCheckVersion;
+    const generation = this.generations.get(key);
+    const check = this.readAccountIdentity(target);
+    this.identityChecks.add(check);
+    try {
+      const identity = await check;
+      const verifiedAccount = !this.closed && version === this.identityCheckVersion
+        && generation === this.generations.get(key) && entry === this.activeEntry(key)
+        && identity?.fingerprint === entry.accountKey ? entry.accountKey : undefined;
+      return this.state(target, verifiedAccount);
+    } finally {
+      this.identityChecks.delete(check);
+    }
+  }
+
+  private state(target: ProviderUsageTarget, verifiedAccount?: string): ProviderUsageStateDto {
     const staticFailureCode: ProviderUsageFailureCode | undefined = !target.enabled
       ? "provider_disabled"
       : !target.authenticated
@@ -128,13 +160,6 @@ export class ProviderUsageCache {
       ? "usage_not_supported"
       : undefined;
     const key = target.adapter.id;
-    if (key === "codex" && target.adapter.readProviderUsageSnapshot && !staticFailureCode) {
-      const previousAuthAccount = this.boundAuthAccounts.get(key);
-      if (previousAuthAccount !== undefined && previousAuthAccount !== target.accountKey) {
-        this.invalidateUnavailable(key);
-      }
-      this.boundAuthAccounts.set(key, target.accountKey);
-    }
     const operation = this.operations.get(key);
     const base = {
       provider: target.adapter.id,
@@ -160,6 +185,12 @@ export class ProviderUsageCache {
     if (entry?.reading) {
       try {
         projectedReading = projectProviderUsage(entry.reading, target.adapter.id);
+        if (key === "codex" && projectedReading.credits
+          && (verifiedAccount === undefined || verifiedAccount !== entry.accountKey)) {
+          delete projectedReading.credits;
+          delete projectedReading.rateLimitReachedType;
+          delete projectedReading.accountLabel;
+        }
       } catch {
         invalidReading = true;
       }
@@ -195,29 +226,23 @@ export class ProviderUsageCache {
     };
   }
 
-  /** Start a refresh and return immediately. Automatic callers respect the
+  /** Start a refresh without waiting. Automatic callers respect the
    * five-minute floor; explicit manual refreshes may bypass it. */
-  refresh(target: ProviderUsageTarget, force = false): ProviderUsageStateDto {
-    const state = this.state(target);
+  refresh(target: ProviderUsageTarget, force = false): void {
     if (
       this.closed
       || !target.enabled
       || !target.authenticated
       || (!target.adapter.readProviderUsage && !target.adapter.readProviderUsageSnapshot)
-    ) return state;
+    ) return;
     const key = target.adapter.id;
     const existing = this.operations.get(key);
     // Manual refresh bypasses the freshness floor, not the single-flight
     // contract. Every concurrent caller joins the authoritative operation.
-    if (existing) return this.state(target);
-    if (!force && !this.isStale(key)) return this.state(target);
+    if (existing) return;
+    if (!force && !this.isStale(key)) return;
 
-    const authority: ProviderUsageAuthority = {
-      provider: key,
-      controller: new AbortController(),
-      processes: new Set(),
-    };
-    this.liveAuthorities.add(authority);
+    const authority = this.openAuthority(key);
     this.lastStartedAt.set(key, Date.now());
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
@@ -247,20 +272,7 @@ export class ProviderUsageCache {
     };
     const operation = Promise.resolve()
       .then(async () => {
-        const options = {
-          cwd: this.cwd,
-          signal: authority.controller.signal,
-          timeoutMs: this.timeoutMs,
-          onRuntimeSpawned: (handle: RuntimeProcessHandle) => {
-            handle = providerProcessHandleFacade(handle);
-            authority.processes.add(handle);
-            this.registerProcess?.(handle, target.adapter.id);
-            if (this.closed || authority.controller.signal.aborted) {
-              void handle.close().catch(() => undefined);
-            }
-          },
-          onAccountIdentity: observeIdentity,
-        };
+        const options = { ...this.readOptions(authority), onAccountIdentity: observeIdentity };
         if (target.adapter.readProviderUsageSnapshot) {
           return target.adapter.readProviderUsageSnapshot(options);
         }
@@ -334,7 +346,6 @@ export class ProviderUsageCache {
         if (this.operations.get(key)?.promise === operation) this.operations.delete(key);
       });
     this.operations.set(key, { generation, authority, promise: operation });
-    return this.state(target);
   }
 
   bindAccount(provider: string, accountKey: string): void {
@@ -347,7 +358,6 @@ export class ProviderUsageCache {
   }
 
   invalidateUnavailable(provider: string): void {
-    this.boundAuthAccounts.delete(provider);
     for (const [key, entry] of this.entries) {
       if (entry.provider === provider) {
         entry.authority?.controller.abort();
@@ -366,7 +376,10 @@ export class ProviderUsageCache {
     for (const timer of this.cleanupTimers.values()) clearTimeout(timer);
     this.cleanupTimers.clear();
     for (const authority of this.liveAuthorities) authority.controller.abort();
-    await Promise.allSettled([...this.operations.values()].map((operation) => operation.promise));
+    await Promise.allSettled([
+      ...[...this.operations.values()].map((operation) => operation.promise),
+      ...this.identityChecks,
+    ]);
     for (let attempt = 0; attempt < 3 && this.liveAuthorities.size; attempt += 1) {
       await Promise.all([...this.liveAuthorities].map((authority) =>
         this.cleanupAuthority(authority, false, Date.now())
@@ -427,6 +440,41 @@ export class ProviderUsageCache {
     const startedAt = this.lastStartedAt.get(provider);
     if (!startedAt) return true;
     return Date.now() - startedAt >= this.staleMs;
+  }
+
+  private openAuthority(provider: string): ProviderUsageAuthority {
+    const authority = { provider, controller: new AbortController(), processes: new Set<RuntimeProcessHandle>() };
+    this.liveAuthorities.add(authority);
+    return authority;
+  }
+
+  private readOptions(authority: ProviderUsageAuthority): ProviderUsageReadOptions {
+    return {
+      cwd: this.cwd,
+      signal: authority.controller.signal,
+      timeoutMs: this.timeoutMs,
+      onRuntimeSpawned: (runtimeHandle) => {
+        const handle = providerProcessHandleFacade(runtimeHandle);
+        authority.processes.add(handle);
+        this.registerProcess?.(handle, authority.provider);
+        if (this.closed || authority.controller.signal.aborted) {
+          void handle.close().catch(() => undefined);
+        }
+      },
+    };
+  }
+
+  private async readAccountIdentity(target: ProviderUsageTarget): Promise<ProviderUsageAccountIdentity | undefined> {
+    const startedAt = Date.now();
+    const authority = this.openAuthority(target.adapter.id);
+    try {
+      return await target.adapter.readProviderUsageAccountIdentity!(this.readOptions(authority));
+    } catch {
+      return undefined;
+    } finally {
+      authority.controller.abort();
+      await this.cleanupAuthority(authority, true, startedAt);
+    }
   }
 
   private cleanupAuthority(

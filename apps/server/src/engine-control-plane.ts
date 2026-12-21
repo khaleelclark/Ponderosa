@@ -364,9 +364,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
   ): Promise<ProviderUsageStateDto> => {
     try {
       const target = await providerUsageTarget(registration);
-      return refresh === "none"
-        ? providerUsage.state(target)
-        : providerUsage.refresh(target, refresh === "force");
+      return await providerUsage.read(target, refresh);
     } catch (error) {
       const target: ProviderUsageTarget = {
         adapter: registration.adapter,
@@ -393,12 +391,14 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     if (isClosed()) return;
     const registration = engines.get(engineId);
     if (!registration?.adapter.readProviderUsage) return;
-    void providerUsageState(registration, "stale").catch((error) => {
-      app.log.warn({
-        providerError: restrictedProviderExceptionLogDetail(error),
-        engineId,
-      }, "provider usage refresh after Run failed");
-    });
+    void providerUsageTarget(registration)
+      .then(target => providerUsage.refresh(target))
+      .catch((error) => {
+        app.log.warn({
+          providerError: restrictedProviderExceptionLogDetail(error),
+          engineId,
+        }, "provider usage refresh after Run failed");
+      });
   };
   const engineCapabilityCacheTtlMs = 60_000;
   const engineCapabilityCache = new Map<string, {

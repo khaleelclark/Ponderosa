@@ -681,6 +681,10 @@ export interface Adapter {
   readProviderUsageSnapshot?(
     options: ProviderUsageReadOptions,
   ): Promise<ProviderUsageSnapshot>;
+  /** Read the current account for a cached usage projection, without refreshing quota. */
+  readProviderUsageAccountIdentity?(
+    options: ProviderUsageReadOptions,
+  ): Promise<ProviderUsageAccountIdentity>;
 
   /**
    * Continue the agent's ACTIVE session with the next user message. Resume by

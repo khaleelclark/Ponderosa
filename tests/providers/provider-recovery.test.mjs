@@ -1488,44 +1488,118 @@ test('Codex credits preserve exact decimals and accept only the authoritative bu
   assert.equal(claude.windows[0].limitId, undefined);
 });
 
-test('Codex usage cache retains same-account stale credits and fences changed account balances', async t => {
+test('Codex credit account checks use only read-only account RPC and close the owned process', { timeout: 15000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-credit-account-rpc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root,'app-server'), `
+    const {appendFileSync,readFileSync}=require('node:fs');
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      const {id,method,params}=JSON.parse(line);
+      if(id===undefined)return;
+      appendFileSync('methods',JSON.stringify({method,params})+'\\n');
+      let result;
+      if(method==='initialize')result={userAgent:'codex/0.170.0'};
+      else if(method==='account/read'&&params.refreshToken===false)result=JSON.parse(readFileSync('account','utf8'));
+      else process.exit(1);
+      console.log(JSON.stringify({id,result}));
+    });
+  `);
+  const adapter = new CodexAdapter({ bin:process.execPath, sandboxMode:'read-only', killGraceMs:50 });
+  const handles = [];
+  const options = {cwd:root, signal:new AbortController().signal, onRuntimeSpawned:handle=>handles.push(handle)};
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-a'}}));
+  const first = await adapter.readProviderUsageAccountIdentity(options);
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-b'}}));
+  const second = await adapter.readProviderUsageAccountIdentity(options);
+  assert.notEqual(first.fingerprint,second.fingerprint);
+  assert.equal(second.accountLabel,undefined);
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'apiKey'}}));
+  await assert.rejects(adapter.readProviderUsageAccountIdentity(options), { code:'invalid_provider_response' });
+  const requests = (await readFile(path.join(root,'methods'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','initialize','account/read']);
+  assert.ok(handles.every(handle=>!handle.isAlive()));
+});
+
+test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
   const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
-  const { until } = await import('../shared/fixture.mjs');
+  const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');
   const cache = new ProviderUsageCache(process.cwd());
   t.after(() => cache.shutdown());
   let identity = {fingerprint:'fixture-account-a', accountLabel:'A'};
+  let checkIdentity = async () => identity;
   let balance = '1234.5678', fail = false, reads = 0;
-  const target = {displayName:'Codex', enabled:true, authenticated:true, accountKey:'auth-a',
-    adapter:{id:'codex', async readProviderUsageSnapshot({onAccountIdentity}) {
+  const adapter = {
+    id:'codex',
+    readProviderUsageAccountIdentity: () => checkIdentity(),
+    async readProviderUsageSnapshot({onAccountIdentity}) {
       ++reads;
       onAccountIdentity(identity);
       if (fail) throw new Error('synthetic refresh failure');
       return {identity, usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
         credits:{hasCredits:true, unlimited:false, balance}, rateLimitReachedType:'rate_limit_reached'}})};
-    }},
+    },
+  };
+  const target = () => {
+    const auth = parseCodexLoginStatus('Logged in using ChatGPT');
+    return {adapter, displayName:'Codex', enabled:true, authenticated:auth.authenticated, accountKey:auth.detail};
   };
   const refresh = async () => {
-    cache.refresh(target,true);
-    cache.refresh(target,true);
+    await Promise.all([cache.read(target(),'force'), cache.read(target(),'force')]);
     await until(() => cache.pendingCount() === 0, 'single shared usage refresh');
-    return cache.state(target);
+    return cache.read(target());
   };
   assert.equal((await refresh()).data.credits.balance, '1234.5678');
   assert.equal(reads,1);
-  assert.equal(cache.refresh(target).data.credits.balance, '1234.5678');
+  assert.equal((await cache.read(target(),'stale')).data.credits.balance, '1234.5678');
   assert.equal(reads,1,'existing freshness floor suppresses extra reads');
+
+  checkIdentity = async () => undefined;
+  const unknown = await cache.read(target());
+  assert.equal(unknown.data.credits,undefined);
+  assert.equal(unknown.data.windows[0].usedPercent,100);
+  checkIdentity = async () => { throw Error('account read unavailable'); };
+  assert.equal((await cache.read(target(),'stale')).data.credits,undefined);
+  checkIdentity = async () => identity;
+
   fail = true;
   const stale = await refresh();
   assert.equal(stale.status,'stale');
   assert.equal(stale.data.stale,true);
   assert.equal(stale.data.credits.balance,'1234.5678');
+  const previous = identity;
+  const delayed = Promise.withResolvers();
+  checkIdentity = () => delayed.promise;
+  const admittedBeforeSwitch = cache.read(target());
   identity = {fingerprint:'fixture-account-b',accountLabel:'B'};
+  checkIdentity = async () => identity;
+  const ordinary = await cache.read(target());
+  const automatic = await cache.read(target(),'stale');
+  delayed.resolve(previous);
+  for (const state of [ordinary,automatic]) {
+    assert.equal(state.data.credits,undefined);
+    assert.equal(state.data.rateLimitReachedType,undefined);
+    assert.equal(state.data.accountLabel,undefined);
+    assert.equal(state.data.windows[0].usedPercent,100);
+  }
+  assert.equal(reads,2,'the same login output and automatic freshness floor do not authorize old credits');
+  assert.equal((await admittedBeforeSwitch).data.credits,undefined,'an older in-flight account check cannot republish credits');
+
   assert.equal((await refresh()).status,'unavailable');
-  assert.equal(cache.state(target).data,undefined);
+  assert.equal((await cache.read(target())).data,undefined);
   balance = '0';
   fail = false;
   assert.equal((await refresh()).data.credits.balance,'0');
-  target.accountKey = 'auth-c';
-  assert.equal(cache.state(target).data,undefined,'a newly observed auth identity invalidates before a usage probe');
   assert.equal(reads,4);
+
+  const heldDuringRefresh = Promise.withResolvers();
+  checkIdentity = () => heldDuringRefresh.promise;
+  const admittedBeforeRefresh = cache.read(target());
+  balance = '3.00';
+  checkIdentity = async () => identity;
+  const refreshing = await cache.read(target(),'force');
+  await until(() => cache.pendingCount() === 0, 'new quota snapshot during cached account check');
+  heldDuringRefresh.resolve(identity);
+  assert.equal(refreshing.data?.credits,undefined);
+  assert.equal((await admittedBeforeRefresh).data.credits,undefined,'old checks cannot authorize a newer quota snapshot');
+  assert.equal((await cache.read(target())).data.credits.balance,'3.00');
 });

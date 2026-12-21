@@ -490,6 +490,18 @@ export async function readCodexProviderUsageSnapshot(input: {
   });
 }
 
+export function readCodexProviderUsageAccountIdentity(input: {
+  bin: string;
+  sandboxMode: string;
+  killGraceMs: number;
+  options: ProviderUsageReadOptions;
+}): Promise<ProviderUsageAccountIdentity> {
+  return withCodexUsageRpc({
+    ...input,
+    read: async (rpc) => codexAccountIdentity(await rpc.request("account/read", { refreshToken: false })),
+  });
+}
+
 export async function readCodexProviderUsage(input: {
   bin: string;
   sandboxMode: string;

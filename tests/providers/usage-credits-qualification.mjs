@@ -9,13 +9,15 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from '../../apps/server/dist/app.js';
 import {normalizeCodexProviderUsage} from '../../packages/engines/dist/provider-usage.js';
+import {parseCodexLoginStatus} from '../../packages/engines/dist/auth.js';
 import {until} from '../shared/fixture.mjs';
 
 const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
 const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-qualification-'));
 const reads={codex:0,claude:0};
-let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false;
+let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false, identityKnown=true;
 const accountLabel=()=>account+'@example.invalid';
+const accountIdentity=()=>({fingerprint:account,accountLabel:accountLabel()});
 const adapter=id=>({
   id,displayName:id==='codex'?'Codex':'Claude',
   listModels:()=>[{id:'fixture',label:'Fixture'}],listEfforts:()=>[],defaultModel:()=>'fixture',
@@ -24,9 +26,12 @@ const adapter=id=>({
 });
 const codex={
   ...adapter('codex'),
+  async readProviderUsageAccountIdentity(){
+    return identityKnown ? accountIdentity() : undefined;
+  },
   async readProviderUsageSnapshot({onAccountIdentity}){
     reads.codex++;
-    const identity={fingerprint:account,accountLabel:accountLabel()};
+    const identity=accountIdentity();
     onAccountIdentity(identity);
     if(failure)throw Error('Synthetic provider usage failure');
     const bucket={limitId:'codex',secondary:{
@@ -47,7 +52,8 @@ const app=createServer({
   dataDir:path.join(root,'data'),allowedBrowseRoots:[root],logger:false,
   webDist:fileURLToPath(new URL('../../apps/web/dist',import.meta.url)),
   engines:[codex,claude].map(adapter=>({adapter,isInstalled:()=>true,
-    authStatus:async()=>({authenticated:true}),availabilityProbe:async()=>({available:true})})),
+    authStatus:async()=>adapter.id==='codex' ? parseCodexLoginStatus('Logged in using ChatGPT') : {authenticated:true},
+    availabilityProbe:async()=>({available:true})})),
 });
 let browser;
 const api=async(method,url,payload)=>{
@@ -61,6 +67,7 @@ const prime=async id=>{
   await until(async()=> (await api('GET','/api/provider-usage')).providers.some(
     item=>item.provider===id&&item.status==='fresh'&&!item.refreshing),'fresh '+id+' panel');
 };
+const codexState=async (query='')=>(await api('GET','/api/provider-usage'+query)).providers.find(item=>item.provider==='codex');
 try {
   const origin=await app.listen({port:0,host:'127.0.0.1'});
   const core=await api('POST','/api/chats',{label:'Fixture Chat',defaultEngine:'codex'});
@@ -73,7 +80,7 @@ try {
   await prime('claude');
   browser=await chromium.launch({executablePath:process.env.CHROME_PATH??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
   for(const [product,url] of urls)for(const phone of [false,true]){
-    usedPercent=100; balance='1234.5678'; failure=false; account='fixture-a'; unlimited=false;
+    usedPercent=100; balance='1234.5678'; failure=false; account='fixture-a'; unlimited=false; identityKnown=true;
     await prime('codex');
     const before={...reads};
     const context=await browser.newContext({locale:'en-US',serviceWorkers:'block',viewport:phone?{width:390,height:844}:{width:1365,height:900},isMobile:phone,hasTouch:phone});
@@ -88,14 +95,16 @@ try {
       await page.goto(origin+url);
       await page.getByLabel('Message',{exact:true}).waitFor();
       const badge=page.getByRole('button',{name:'Open Provider Usage: Codex · Credits',exact:true});
-      if(phone){
+      const openUsage=async()=>{
         const usage=page.getByRole('button',{name:/^Open Provider Usage/});
         if(await usage.isVisible())await usage.click();
         else{
           await page.getByRole('button',{name:'Chat Settings And Actions',exact:true}).click();
           await page.getByRole('menuitem',{name:'Provider Usage',exact:true}).click();
         }
-      }else await badge.click();
+      };
+      if(phone)await openUsage();
+      else await badge.click();
       await page.getByText('1,234.57',{exact:true}).waitFor();
       await page.getByText('7 days',{exact:true}).waitFor();
       await page.getByText(/^Resets /).waitFor();
@@ -107,6 +116,32 @@ try {
       await page.getByText('1,234.57',{exact:true}).waitFor();
       assert.deepEqual(reads,before,'opening and switching tabs use the same existing account snapshots');
 
+      await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
+      identityKnown=false;
+      const unknown=await codexState();
+      assert.equal(unknown.data.credits,undefined);
+      assert.equal(unknown.data.windows[0].usedPercent,100);
+      identityKnown=true;
+      account='fixture-b';
+      for(const state of [await codexState(),await codexState('?refresh=stale')]){
+        assert.equal(state.data.credits,undefined);
+        assert.equal(state.data.windows[0].usedPercent,100);
+      }
+      const reopened=page.waitForResponse(response=>new URL(response.url()).search==='?refresh=stale'&&
+        new URL(response.url()).pathname.endsWith('/provider-usage'));
+      await openUsage();
+      await reopened;
+      await page.getByText('100% used',{exact:true}).waitFor();
+      await until(()=>page.getByRole('button',{name:'Refresh',exact:true}).isEnabled(),'account check completed');
+      assert.equal(await page.getByText('Credits remaining',{exact:true}).count(),0);
+      assert.equal(await page.getByText('1,234.57',{exact:true}).count(),0);
+      assert.deepEqual(reads,before,'an account check never refreshes quota');
+      await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
+      if(!phone)await page.getByRole('button',{name:'Open Provider Usage: Codex · 100%',exact:true}).waitFor();
+      account='fixture-a';
+      await openUsage();
+      await page.getByText('1,234.57',{exact:true}).waitFor();
+
       usedPercent=42;
       await page.getByRole('button',{name:'Refresh',exact:true}).click();
       await page.getByText('42% used',{exact:true}).waitFor();
@@ -116,11 +151,10 @@ try {
       assert.deepEqual(reads,{codex:before.codex+1,claude:before.claude});
       await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
       if(!phone)await page.getByRole('button',{name:'Open Provider Usage: Codex · 42%',exact:true}).waitFor();
+
       if(product==='Ponderosa'&&!phone){
-        await page.getByRole('button',{name:'Open Provider Usage: Codex · 42%',exact:true}).click();
+        await openUsage();
         await page.getByText('1,234.57',{exact:true}).waitFor();
-      }
-      if(product==='Ponderosa'&&!phone){
         const refresh=()=>page.getByRole('button',{name:'Refresh',exact:true}).click();
         usedPercent=100; failure=true;
         await refresh();
@@ -153,7 +187,7 @@ try {
       assert.deepEqual(errors,[]);
       assert.equal(turns,0);
       console.log(JSON.stringify({product,viewport:phone?'390x844':'1365x900',codexAndClaude:true,
-        localizedBalance:true,oneSharedRefresh:true,additionalProviderReads:0,modelTurns:turns}));
+        localizedBalance:true,directAccountSwitch:true,unknownIdentity:true,oneSharedRefresh:true,additionalQuotaReads:0,modelTurns:turns}));
     }finally{await context.close();}
   }
 }finally{
