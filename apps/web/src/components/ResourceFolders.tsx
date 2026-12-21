@@ -2,7 +2,7 @@ import {isContextMenuKey} from "./contextMenuKeys";
 import {restoreOverlayFocus} from "../overlayFocus";
 import {createClientId} from '../clientId';
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, Menu, MenuItem, Paper, Popper, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
+import { Box, Dialog, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, Menu, MenuItem, Paper, Popper, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import StarBorderRoundedIcon from "@mui/icons-material/StarBorderRounded";
 import StarRoundedIcon from "@mui/icons-material/StarRounded";
@@ -87,6 +87,8 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   const [folderSearch, setFolderSearch] = useState("");
   const desktopHover = useMediaQuery("(min-width: 600px) and (hover: hover) and (pointer: fine)");
   const [moveAnchor, setMoveAnchor] = useState<HTMLElement>();
+  const pickerReturnFocus = useRef<HTMLElement>();
+  const pickerPaper = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>();
   const stopTimer = () => { clearTimeout(hoverTimer.current); };
   const closePicker = () => { stopTimer(); setMoving(undefined); setMoveAnchor(undefined); bulkMove?.onClose(); };
@@ -97,13 +99,19 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     if (desktopHover) {
       setMoveAnchor(anchor);
       if (focus) requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#move-folder-search")?.focus());
-    } else setMenu(undefined);
+    } else {
+      pickerReturnFocus.current = menu?.anchor;
+      setMenu(undefined);
+    }
   };
   const bulkMoveOpen = Boolean(bulkMove);
   useEffect(() => {
     if (bulkMoveOpen) setFolderSearch("");
   }, [bulkMoveOpen]);
-  const leavePicker = () => { stopTimer(); hoverTimer.current = setTimeout(closePicker, 250); };
+  const leavePicker = () => {
+    stopTimer();
+    if (!pickerPaper.current?.contains(document.activeElement)) hoverTimer.current = setTimeout(closePicker, 250);
+  };
   const folderFor = (id: string) => folders.find(folder => folder.memberIds.includes(id));
   const destinations = folders.filter(folder => folder.memberIds.length
     && folder.id !== (moving ? folderFor(moving.id)?.id : undefined)
@@ -365,18 +373,22 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       ] : null}
     </Menu>
     <Popper open={Boolean(moving && moveAnchor && menu)} anchorEl={moveAnchor} placement="right-start" modifiers={[{ name: "offset", options: { offset: [0, 2] } }, { name: "flip", options: { fallbackPlacements: ["left-start"] } }]} sx={{ zIndex: theme => theme.zIndex.modal + 1 }}>
-      <Paper role="dialog" aria-label="Move To" elevation={8} onMouseEnter={stopTimer} onMouseLeave={leavePicker}
-        onKeyDown={event => { if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) { event.preventDefault(); const anchor = moveAnchor; closePicker(); anchor?.focus(); } }}
+      <Paper ref={pickerPaper} role="dialog" aria-label="Move To" elevation={8} data-prioritize-escape onMouseEnter={stopTimer} onMouseLeave={leavePicker}
+        onKeyDown={event => { if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) { event.preventDefault(); event.stopPropagation(); const anchor = moveAnchor; closePicker(); anchor?.focus(); } }}
         sx={{ p: 1.5, width: 280, maxWidth: "calc(100vw - 32px)" }}>
-        {pickerContent}<Button size="small" onClick={closeMenu}>Cancel</Button>
+        {pickerContent}
       </Paper>
     </Popper>
-    <Dialog open={Boolean(bulkMove || moving && !moveAnchor)} onClose={closePicker} fullWidth maxWidth="xs" aria-labelledby="move-chat-title">
+    <Dialog open={Boolean(bulkMove || moving && !moveAnchor)} onClose={closePicker} fullWidth maxWidth="xs" aria-labelledby="move-chat-title"
+      data-prioritize-escape disableRestoreFocus={Boolean(moving && !bulkMove)} slotProps={{transition:{onExited:()=>{
+        const opener=pickerReturnFocus.current;
+        pickerReturnFocus.current=undefined;
+        if (opener) restoreOverlayFocus(opener);
+      }}}}>
       <DialogTitle id="move-chat-title">Move To</DialogTitle>
       <DialogContent sx={{ overflow: "hidden" }}>
         {pickerContent}
       </DialogContent>
-      <DialogActions><Button onClick={closePicker}>Cancel</Button></DialogActions>
     </Dialog>
     <TextInputDialog open={Boolean(renaming)} title="Rename Folder" label="Folder Name" initialValue={renaming?.name ?? ""} confirmLabel="Rename"
       onCancel={() => setRenaming(undefined)} onConfirm={name => { if (renaming) onChange(folders.map(folder => folder.id === renaming.id ? { ...folder, name: name.trim().slice(0, 100) || folder.name } : folder)); setRenaming(undefined); }} />

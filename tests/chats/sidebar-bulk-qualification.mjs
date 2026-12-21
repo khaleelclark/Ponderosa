@@ -95,21 +95,75 @@ try {
     await page.goto(origin + chatPath(anchor));
     if (phone) await page.getByRole("button", { name: "Open Workspace Navigation", exact: true }).click();
     const sidebar = page.locator('aside[aria-label="Workspace Navigation"]:visible');
+    const folderState = async () => f.ok(await f.api("GET", "/api/workspace/preferences")).chatFolders
+      .find(folder => folder.id === "fixture-source");
+    const sourceFolder = sidebar.getByRole("button", { name: /Source folder/ }).first();
+    await sourceFolder.click();
+    await until(async () => !(await folderState()).expanded, "persisted folder collapse");
+    await page.reload();
+    if (phone) await page.getByRole("button", { name: "Open Workspace Navigation", exact: true }).click();
+    assert.equal(await sourceFolder.getAttribute("aria-expanded"), "false");
+    await sourceFolder.click();
+    await until(async () => (await folderState()).expanded, "persisted folder expansion");
+    assert.equal(await page.locator(".MuiSnackbar-root").filter({hasText:"Settings Saved"}).count(),0);
+    const failFolder = async route => route.request().method() === "PATCH" && route.request().postDataJSON().chatFolders
+      ? route.fulfill({status:503,json:{error:"Controlled folder save failure"}}) : route.continue();
+    await page.route("**/api/workspace/preferences",failFolder);
+    await sourceFolder.click();
+    const error = page.locator(".MuiSnackbar-root").filter({hasText:"Settings Not Saved"});
+    await error.waitFor();
+    assert.equal((await folderState()).expanded,true);
+    await error.getByRole("button",{name:"Close",exact:true}).click();
+    await page.unroute("**/api/workspace/preferences",failFolder);
+
+    const openActions = async row => {
+      await row.waitFor();
+      if (!phone) {
+        await row.focus();
+        await page.keyboard.press("Shift+F10");
+        return;
+      }
+      const cdp = await context.newCDPSession(page);
+      await row.scrollIntoViewIfNeeded();
+      const { x, y, width: rowWidth, height } = await row.boundingBox();
+      await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{ x:x+rowWidth/2,y:y+height/2 }]});
+      await page.getByRole("menuitem",{name:"Move To",exact:true}).waitFor();
+      await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+      await cdp.detach();
+    };
+    const single = sidebar.getByRole("link",{name:`Open Chat ${folderChat.title}`,exact:true});
+    await openActions(single);
+    const moveItem = page.getByRole("menuitem",{name:"Move To",exact:true});
+    if (phone) await moveItem.click();
+    else await moveItem.press("ArrowRight");
+    const singlePicker = page.getByRole("dialog",{name:"Move To",exact:true});
+    await singlePicker.waitFor();
+    assert.equal(await singlePicker.getByRole("button",{name:"Cancel",exact:true}).count(),0);
+    const pickerSearch = singlePicker.getByRole("textbox",{name:"Search Folders"});
+    await pickerSearch.fill("Target");
+    await singlePicker.getByText("Target folder",{exact:true}).waitFor();
+    await page.keyboard.press("Escape");
+    await singlePicker.waitFor({state:"hidden"});
+    if (!phone) {
+      assert.equal(await moveItem.evaluate(node=>document.activeElement===node),true);
+      await page.keyboard.press("Escape");
+    }
+    await page.waitForFunction(name=>document.activeElement?.getAttribute("aria-label")===name,`Open Chat ${folderChat.title}`);
+    assert.deepEqual((await folderState()).conversationIds,[folderChat.id]);
+    if(!phone){
+      await single.click({button:"right"});
+      await moveItem.hover();
+      await singlePicker.waitFor();
+      await pickerSearch.click();
+      await page.keyboard.press("Escape");
+      await singlePicker.waitFor({state:"hidden"});
+      await page.keyboard.press("Escape");
+    }
     const search = sidebar.getByRole("textbox", { name: "Search Chats", exact: true });
     await search.fill(`${width} Scoped`);
     const chatRow = sidebar.getByRole("link", { name: `Open Chat ${scoped.at(-1).title}`, exact: true });
     await chatRow.waitFor();
-    if (phone) {
-      const cdp = await context.newCDPSession(page);
-      const { x, y, width: rowWidth, height } = await chatRow.boundingBox();
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x + rowWidth / 2, y: y + height / 2 }] });
-      await page.getByRole("menuitem", { name: "Select", exact: true }).waitFor();
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-      await cdp.detach();
-    } else {
-      await chatRow.focus();
-      await page.keyboard.press("Shift+F10");
-    }
+    await openActions(chatRow);
     await page.getByRole("menuitem", { name: "Select", exact: true }).click();
     const toolbar = sidebar.getByRole("group", { name: "Chat selection" });
     await toolbar.getByText("1 selected", { exact: true }).waitFor();
@@ -127,8 +181,16 @@ try {
     await toolbar.getByText("0 selected", { exact: true }).waitFor();
     await toolbar.getByRole("button", { name: "Select All", exact: true }).click();
     await toolbar.getByText("28 selected", { exact: true }).waitFor();
-    await toolbar.getByRole("button", { name: "Move", exact: true }).click();
+    const move = toolbar.getByRole("button", { name: "Move", exact: true });
     const picker = page.getByRole("dialog", { name: "Move To", exact: true });
+    await move.click();
+    await picker.waitFor();
+    assert.equal(await picker.getByRole("button", { name: "Cancel", exact: true }).count(), 0);
+    await picker.getByRole("textbox", { name: "Search Folders" }).fill("Target");
+    await page.keyboard.press("Escape");
+    await picker.waitFor({ state: "hidden" });
+    assert.equal(await move.evaluate(element => document.activeElement === element), true);
+    await move.click();
     await picker.getByText("Target folder", { exact: true }).click();
     await until(async () => {
       const state = f.ok(await f.api("GET", "/api/workspace/preferences"));
@@ -142,6 +204,7 @@ try {
       const target = state.chatFolders.find(folder => folder.id === "fixture-target");
       return target?.conversationIds.length === 1 && target.conversationIds[0] === anchor.id;
     }, "bulk remove from folders");
+    assert.equal(await page.locator(".MuiSnackbar-root").filter({hasText:"Settings Saved"}).count(),0);
     await toolbar.getByRole("button", { name: "Delete", exact: true }).click();
     const cancelReview = page.getByRole("dialog", { name: "Delete 28 selected Chats?" });
     await cancelReview.getByText(folderChat.title, { exact: false }).first().waitFor();

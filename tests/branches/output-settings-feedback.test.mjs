@@ -7,10 +7,10 @@ const require=createRequire(new URL('../../apps/web/package.json',import.meta.ur
 const ts=require('typescript');
 const source=readFileSync(new URL('../../apps/web/src/components/OutputAgentApp.tsx',import.meta.url),'utf8');
 function fixture(pathname='/assistant',overrides={},behavior={}){
- const state=[],deps=[],pending=[];let index=0,tree,changed=false;const requests=[],modelRequests=[],nameRequests=[],roleRequests=[];
+ const state=[],deps=[],pending=[];let index=0,tree,changed=false;const requests=[],modelRequests=[],nameRequests=[],roleRequests=[],notices=[];
  const app={agentId:'speaker',branchId:'branch',chatId:'chat',projectId:'project',title:'VeryLongOutputTitle'.repeat(20),engine:'codex',versionId:'version',automatic:true,triggerKind:'schedule',schedule:{scheduleKind:'interval',everyMs:600000,startsAt:'2099-01-01T00:00:00.000Z'},everyMs:600000,settingsRevision:'revision',runtimeSettings:{activeEngine:'codex',model:null,effort:null,speed:null},...overrides};
  class ApiRequestError extends Error{constructor(status,message){super(message);this.status=status;}}
- const imports={'./AgentRoleField':{AgentRoleField:'AgentRoleField'},'../api/types':{ApiRequestError},'./MutationNotifications':{useMutationNotification:()=>()=>{}},'@ponderosa/core':require('@ponderosa/core'),react:{useState(initial){const i=index++;if(!(i in state))state[i]=initial;return [state[i],value=>{if(state[i]!==value){state[i]=value;changed=true;}}];},useRef(value){const i=index++;return state[i]??=( {current:value});},useMemo:factory=>factory(),useEffect(effect,next){const i=index++;if(!deps[i]||next.some((value,j)=>value!==deps[i][j])){deps[i]=next;pending.push(effect);}}},
+ const imports={'./AgentRoleField':{AgentRoleField:'AgentRoleField'},'../api/types':{ApiRequestError},'./MutationNotifications':{useMutationNotification:()=>notice=>{if(!notice.dismiss)notices.push(notice);}},'@ponderosa/core':require('@ponderosa/core'),react:{useState(initial){const i=index++;if(!(i in state))state[i]=initial;return [state[i],value=>{if(state[i]!==value){state[i]=value;changed=true;}}];},useRef(value){const i=index++;return state[i]??=( {current:value});},useMemo:factory=>factory(),useEffect(effect,next){const i=index++;if(!deps[i]||next.some((value,j)=>value!==deps[i][j])){deps[i]=next;pending.push(effect);}}},
   '@tanstack/react-query':{useQueryClient:()=>({setQueryData(key,update){behavior.commit?.(key,update);},invalidateQueries:async()=>{}}),useQuery(options){const snapshot={...app};return {data:options.queryKey[0]==='assistant-status'?{initialized:true,timeZone:'UTC',enabled:behavior.enabled??true,...(behavior.enabled===false?{}:{app:snapshot})}:options.queryKey[0]==='output-app'?snapshot:[],refetch:async()=>behavior.refresh?behavior.refresh(options.queryKey[0],app):({data:options.queryKey[0]==='assistant-status'?{initialized:true,enabled:true,app}:app})};}},
   '../api/real':{realApi:{updateAgent:async(id,patch)=>{if('role' in patch){roleRequests.push({id,patch});return behavior.role(patch,app);}if('title' in patch){nameRequests.push({id,patch});if(behavior.name)return behavior.name(patch,app,nameRequests.length);throw new ApiRequestError(409,'Name changed');}modelRequests.push({id,patch});if(behavior.model)return behavior.model(patch,app,modelRequests.length);throw Error('Model update refused');}},requestJson:async(url,options)=>{requests.push({url,options});if(behavior.schedule)return behavior.schedule(JSON.parse(options.body),app,requests.length);throw Error('Workflow version changed');}},
   '../hooks/queries':{useWorkspacePreferences:()=>({data:{}})},
@@ -23,7 +23,7 @@ function fixture(pathname='/assistant',overrides={},behavior={}){
  function* walk(node){if(!node||typeof node!=='object')return;if(Array.isArray(node)){for(const child of node)yield* walk(child);return;}if(node.props){yield node;yield* walk(node.props.children);yield* walk(node.props.control);}}
  const nodes=()=>[...walk(render())],dialog=()=>nodes().find(n=>n.type==='Dialog');
  const button=name=>nodes().find(n=>['Button','IconButton'].includes(n.type)&&(n.props['aria-label']??n.props.children)===name);
- return {nodes,dialog,button,requests,modelRequests,nameRequests,roleRequests,app};
+ return {nodes,dialog,button,requests,modelRequests,nameRequests,roleRequests,notices,app};
 }
 for(const pathname of ['/assistant','/apps/speaker']){
  test(`${pathname}: settings has a linked title and keeps schedule/model recovery compact inside the modal`,async()=>{
@@ -146,14 +146,14 @@ for(const pathname of ['/assistant','/apps/speaker'])test(pathname+': deferred d
  releaseSave();await new Promise(setImmediate);
  assert.equal(status(),'Saving…');assert.equal(f.app.model,'saved-model');
  releaseRefresh();await new Promise(setImmediate);
- assert.equal(status(),'Model Saved');assert.equal(model().props.value,'saved-model');assert.equal(f.app.model,'saved-model');
+ assert.equal(status(),'');assert.deepEqual(f.notices.map(notice=>notice.message),['Model Saved']);assert.equal(model().props.value,'saved-model');assert.equal(f.app.model,'saved-model');
  assert.equal(f.requests.length,0);assert.deepEqual(refreshes,[pathname==='/assistant'?'assistant-status':'output-app',pathname==='/assistant'?'assistant-status':'output-app']);
 });
 
 test('a confirmed settings write with failed readback stays saved and leaves read failures to the query owner',async()=>{
  const f=fixture('/assistant',{}, {schedule:async(_input,app)=>({...app}),refresh:async()=>({error:new Error('Controlled readback failure')})});
  f.button('Settings').props.onClick();f.nodes().find(n=>n.type==='Switch').props.onChange(null,false);f.button('Save Schedule').props.onClick();await new Promise(setImmediate);
- assert.equal(f.requests.length,1,'one explicit settings write');assert.ok(f.nodes().some(n=>n.type==='Typography'&&n.props.role==='status'&&n.props.children==='Changes saved. Current settings are still being checked.'),'confirmed write is not relabeled as a failed action');
+ assert.equal(f.requests.length,1,'one explicit settings write');assert.deepEqual(f.notices.map(n=>[n.message,n.description]),[['Schedule Saved','Current settings are still being checked.']]);
  assert.equal(f.nodes().filter(n=>n.type==='Typography'&&typeof n.props.children==='string'&&/Controlled readback failure|Changes saved, but/.test(n.props.children)).length,0,'readback does not become a duplicate string action banner');
 });
 
@@ -171,7 +171,7 @@ test('Name saves independently, adopts the canonical spelling and a failed readb
  field('Name').props.onChange({target:{value:'My Pine Partner'}});f.button('Save Name').props.onClick();await new Promise(setImmediate);
  assert.equal(f.nameRequests.length,1);assert.equal(f.nameRequests[0].patch.expectedTitle,'VeryLongOutputTitle'.repeat(20));assert.equal(f.app.title,'My Pine Partner');
  assert.equal(field('Model').props.value,'draft-model');assert.equal(f.nodes().find(n=>n.type==='Switch').props.checked,false);assert.equal(f.button('Save Name').props.disabled,true);
- assert.ok(f.nodes().some(n=>n.type==='Typography'&&n.props.children==='Changes saved. Current settings are still being checked.'));
+ assert.deepEqual(f.notices.map(n=>[n.message,n.description]),[['Name Saved','Current settings are still being checked.']]);
  f.button('Save Name').props.onClick();await new Promise(setImmediate);assert.equal(f.nameRequests.length,1);
 });
 test('Name validation shares canonical rules; conflict preserves edits and reload affects settings only',async()=>{

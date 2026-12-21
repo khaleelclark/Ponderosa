@@ -68,6 +68,7 @@ function useAgentSettingsFeedback(agentId:string){
 export function AgentRoleSettings({ agent, onSaved }: { agent: AgentDto; onSaved?(): void }): JSX.Element {
   const client = useQueryClient();
   const feedback = useAgentSettingsFeedback(agent.id);
+  const notify = useMutationNotification();
   const [savedRole, setSavedRole] = useState(agent.role ?? null);
   const [draft, setDraft] = useState<{ value: string; baseline: string | null }>();
   const [conflict, setConflict] = useState(false);
@@ -91,7 +92,10 @@ export function AgentRoleSettings({ agent, onSaved }: { agent: AgentDto; onSaved
         setSavedRole(updated.role ?? null);
         setDraft(undefined);
         setConflict(false);
-        if (patch) onSaved?.();
+        if (patch) {
+          notify({key:JSON.stringify([productApiPath("/api/agents"),agent.id,"role"]),message:"Agent Role Saved"});
+          onSaved?.();
+        }
       }
     },
     onError: (error, { patch }) => {

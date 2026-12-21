@@ -476,43 +476,57 @@ async function settingsFeedbackFixture(component, names, overrides={}){
  return {scope,notices,writes,feedback(name){const expression=feedbackProps.get(name);assert.ok(expression,'Exercise actual '+component+'.'+name+' presentation');return vm.runInNewContext(expression.getText(ast),scope);}};
 }
 
-test('workspace inline confirmations require settled exact values while newer edits and failed saves retain protection',async()=>{
- const f=await settingsFeedbackFixture('WorkspaceSettingsView',['saveAgentDefaults','saveRollover']),submitted={globalInstructions:'Saved instructions',maxConcurrentAgentRuns:3},defaults=f.scope.saveAgentDefaults;
- assert.equal(f.feedback('agentDefaultsSaved'),false,'No confirmation before a save');
- const saved=await defaults.mutationFn(submitted);defaults.variables=submitted;
- assert.equal(f.feedback('agentDefaultsSaved'),false,'A pending write is not confirmed');defaults.onSuccess(saved,submitted);
- defaults.isSuccess=true;assert.equal(f.feedback('agentDefaultsSaved'),true);assert.equal(f.scope.instructionsDirty,false);assert.equal(f.scope.limitDirty,false);
- f.scope.instructionsRef.current='Newer unsaved instructions';assert.equal(f.feedback('agentDefaultsSaved'),false,'A changed value cannot inherit an earlier confirmation even while pristine');
- defaults.onSuccess(saved,submitted);assert.equal(f.scope.instructionsDirty,true,'An older save cannot clear newer instructions');assert.equal(f.feedback('agentDefaultsSaved'),false);
- f.scope.instructionsRef.current=submitted.globalInstructions;f.scope.limitRef.current='4';defaults.onSuccess(saved,submitted);
- assert.equal(f.scope.instructionsDirty,false);assert.equal(f.scope.limitDirty,true,'An older save cannot clear newer concurrency edits');assert.equal(f.feedback('agentDefaultsSaved'),false);
- const rollover={contextRolloverTokens:150000,contextRolloverWindowFraction:0.75},limits=f.scope.saveRollover;
- limits.variables=rollover;assert.equal(f.feedback('rolloverSaved'),false);limits.onSuccess(rollover,rollover);limits.isSuccess=true;
- assert.equal(f.feedback('rolloverSaved'),true);assert.equal(f.scope.rolloverTokensDirty,false);assert.equal(f.scope.rolloverFractionDirty,false);
- f.scope.rolloverFractionRef.current='0.8';assert.equal(f.feedback('rolloverSaved'),false,'A changed fraction is not the confirmed value');limits.onSuccess(rollover,rollover);
- assert.equal(f.scope.rolloverFractionDirty,true,'An older save cannot acknowledge a newer rollover draft');
- f.scope.rolloverFractionRef.current='0.75';f.scope.rolloverTokensRef.current='160000';limits.onSuccess(rollover,rollover);
- assert.equal(f.scope.rolloverTokensDirty,true,'An older save cannot clear a newer token limit');assert.equal(f.scope.rolloverFractionDirty,false);assert.equal(f.feedback('rolloverSaved'),false);
- const failure=new Error('controlled settings save outage');f.scope.onSavePreferences=async()=>{throw failure};
- for(const [mutation,patch,confirmation,error] of [[defaults,submitted,'agentDefaultsSaved','agentDefaultsSaveError'],[limits,rollover,'rolloverSaved','rolloverSaveError']]){
-  mutation.isSuccess=false;mutation.isError=false;mutation.variables=patch;
-  await assert.rejects(mutation.mutationFn(patch),value=>value===failure);mutation.isError=true;mutation.error=failure;
-  assert.equal(f.feedback(confirmation),false,'A failed write must never show saved confirmation');assert.equal(f.feedback(error),failure.message,'The actual inline error retains its cause');
+test('explicit settings report one success and preserve a newer draft and failed retries',async()=>{
+ const f=await settingsFeedbackFixture('WorkspaceSettingsView',['saveAgentDefaults','saveRollover']);
+ const defaults=f.scope.saveAgentDefaults, submitted={globalInstructions:'Saved instructions',maxConcurrentAgentRuns:3};
+ const limits=f.scope.saveRollover, rollover={contextRolloverTokens:150000,contextRolloverWindowFraction:0.75};
+ const committed=Promise.withResolvers();
+ f.scope.onSavePreferences=()=>committed.promise;
+ const pending=defaults.mutationFn(submitted);
+ assert.equal(f.notices.length,0,'Pending writes publish no confirmation');
+ f.scope.instructionsRef.current='Newer unsaved instructions';
+ committed.resolve(submitted);
+ defaults.onSuccess(await pending,submitted);
+ assert.equal(f.scope.instructionsDirty,true);
+ assert.equal(f.scope.limitDirty,false);
+ f.scope.onSavePreferences=async patch=>patch;
+ f.scope.rolloverFractionRef.current='0.8';
+ limits.onSuccess(await limits.mutationFn(rollover),rollover);
+ assert.equal(f.scope.rolloverFractionDirty,true);
+ assert.equal(f.scope.rolloverTokensDirty,false);
+ assert.deepEqual(f.notices.map(n=>n.message),['Settings Saved','Settings Saved']);
+ assert.notEqual(f.notices[0].key,f.notices[1].key);
+ const failure=new Error('controlled settings save outage');
+ f.scope.onSavePreferences=async()=>{throw failure};
+ for(const [mutation,patch,error] of [[defaults,submitted,'agentDefaultsSaveError'],[limits,rollover,'rolloverSaveError']]){
+  await assert.rejects(mutation.mutationFn(patch),value=>value===failure);
+  mutation.isError=true;mutation.error=failure;
+  assert.equal(f.feedback(error),failure.message);
  }
- assert.equal(f.scope.limitRef.current,'4');assert.equal(f.scope.limitDirty,true);assert.equal(f.scope.rolloverTokensRef.current,'160000');assert.equal(f.scope.rolloverTokensDirty,true,'Failed saving does not retire the newer dirty draft');
- assert.deepEqual(f.notices.map(n=>[n.severity,n.message]),[['error','Agent Defaults Not Saved'],['error','Rollover Limits Not Saved']],'Success confirmations stay inline; explicit failed Saves use shared feedback');
+ assert.equal(f.scope.instructionsRef.current,'Newer unsaved instructions');
+ assert.equal(f.scope.rolloverFractionRef.current,'0.8');
+ assert.deepEqual(f.notices.slice(2).map(n=>[n.severity,n.message]),[['error','Agent Defaults Not Saved'],['error','Rollover Limits Not Saved']]);
 });
 
-test('profile success requires the submitted profile to remain current and repeated saves use the same shared operation key',async()=>{
+test('profile sends one shared confirmation for each explicit accepted write',async()=>{
  const lifecycle=[],form={beginSave:()=>lifecycle.push({kind:'begin'}),finishSave:(profile,succeeded)=>lifecycle.push({kind:'finish',profile,succeeded})};
- const f=await settingsFeedbackFixture('OperatorProfileSettingsSection',['save'],{form}),submitted={...f.scope.currentProfile.current};
- f.scope.save.onMutate();const saved=await f.scope.save.mutationFn(submitted);assert.equal(f.notices.length,0);f.scope.save.onSuccess(saved,submitted);f.scope.save.onSuccess(saved,submitted);
- assert.deepEqual(f.notices.map(item=>[item.key,item.message]),[['operator-profile','Settings Saved'],['operator-profile','Settings Saved']]);
- f.scope.currentProfile.current={...submitted,displayName:'Newer name'};f.scope.save.onSuccess(saved,submitted);assert.equal(f.notices.length,2,'A stale profile completion never confirms the newer draft');assert.equal(f.writes.length,1);assert.equal(f.writes[0].profile,submitted);
- assert.deepEqual(lifecycle.map(entry=>entry.kind),['begin','finish','finish','finish']);
- for(const entry of lifecycle.slice(1)){assert.equal(entry.profile,submitted);assert.equal(entry.succeeded,true);}
- f.scope.save.onMutate();f.scope.save.onError(new Error('synthetic save failure'),submitted);
- assert.equal(f.notices.length,2,'A failed save cannot report success');assert.equal(lifecycle.at(-2).kind,'begin');assert.equal(lifecycle.at(-1).profile,submitted);assert.equal(lifecycle.at(-1).succeeded,false);
+ const f=await settingsFeedbackFixture('OperatorProfileSettingsSection',['save'],{form}),submitted={displayName:'Owner',handle:'owner',avatarId:'pine'};
+ for(const profile of [submitted,{...submitted,displayName:'Updated name'}]){
+  f.scope.save.onMutate();
+  f.scope.save.onSuccess(await f.scope.save.mutationFn(profile),profile);
+ }
+ assert.deepEqual(f.notices.map(item=>item.message),['Settings Saved','Settings Saved']);
+ assert.equal(f.notices[0].key,f.notices[1].key);
+ assert.equal(f.writes.length,2);
+ assert.equal(f.writes[0].profile,submitted);
+ const failure=new Error('synthetic save failure');
+ f.scope.onSavePreferences=async()=>{throw failure};
+ f.scope.save.onMutate();
+ await assert.rejects(f.scope.save.mutationFn(submitted),failure);
+ f.scope.save.onError(failure,submitted);
+ assert.equal(f.notices.at(-1).severity,'error');
+ assert.equal(lifecycle.at(-1).profile,submitted);
+ assert.equal(lifecycle.at(-1).succeeded,false);
 });
 
 test('immediate-save capability presentation removes manual actions while preserving inherited/unavailable switches and ordinary defaults',async()=>{

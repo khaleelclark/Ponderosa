@@ -58,6 +58,16 @@ try {
     };
     const instructions = dialog => dialog.getByRole('textbox',{name:'Assistant Instructions',exact:true});
     const save = dialog => dialog.getByRole('button',{name:'Save Instructions',exact:true});
+    const savedNotice = page.locator('.MuiSnackbar-root').filter({hasText:'Instructions Saved'});
+    const acknowledge = async (message='Instructions Saved') => {
+      const notice=page.locator('.MuiSnackbar-root').filter({hasText:message});
+      await notice.waitFor();
+      assert.equal(await notice.count(),1);
+      assert.equal(await page.getByText(message,{exact:true}).count(),1);
+      assert.equal(await page.locator('[role=status]').filter({hasText:message}).count(),0);
+      await notice.getByRole('button',{name:'Close',exact:true}).click();
+      await notice.waitFor({state:'hidden'});
+    };
     const settledValue = (value,label) => page.waitForFunction(({value,label})=>
       [...document.querySelectorAll('textarea')].some(node=>node.labels?.[0]?.textContent===label&&node.value===value),{value,label});
     await page.goto(origin+'/assistant');
@@ -76,7 +86,7 @@ try {
     await dialog.getByText('Settings Action Needs Attention',{exact:true}).waitFor();
     assert.equal(await instructions(dialog).inputValue(),raw);
     await save(dialog).click();
-    await dialog.getByText('Instructions Saved',{exact:true}).waitFor();
+    await acknowledge();
     assert.equal((await status()).role,saved);
     assert.equal(await instructions(dialog).inputValue(),saved);
     assert.equal(await save(dialog).isDisabled(),true);
@@ -125,7 +135,7 @@ try {
     await settledValue(changed,'Assistant Instructions');
     await instructions(dialog).fill('');
     await save(dialog).click();
-    await dialog.getByText('Instructions Saved',{exact:true}).waitFor();
+    await acknowledge();
     assert.equal((await status()).role,undefined);
     await page.reload({waitUntil:'domcontentloaded'});
     dialog = await open();
@@ -141,7 +151,7 @@ try {
     await page.bringToFront();
     await instructions(dialog).fill(newerRole);
     await save(dialog).click();
-    await dialog.getByText('Instructions Saved',{exact:true}).waitFor();
+    await acknowledge();
     assert.equal((await status()).role,newerRole);
     await regular.bringToFront();
     const reloadRole = regular.getByRole('button',{name:'Reload Saved Role',exact:true});
@@ -176,6 +186,30 @@ try {
     await page.bringToFront();
     await settledValue(reviewedRole,'Assistant Instructions');
 
+    {
+      const title=`Fixture Assistant ${width}`;
+      const name=dialog.getByRole('textbox',{name:'Name',exact:true});
+      await name.fill(title);
+      await dialog.getByRole('button',{name:'Save Name',exact:true}).click();
+      await acknowledge('Name Saved');
+      assert.equal((await status()).title,title);
+      const model=dialog.getByRole('region',{name:'Model',exact:true}).getByRole('combobox').nth(1);
+      const currentModel=(await status()).model;
+      await model.click();
+      const choice=page.getByRole('option',{name:'Provider Default',exact:true});
+      if(currentModel) await choice.click();
+      else await page.getByRole('option').filter({hasNotText:'Provider Default'}).first().click();
+      await dialog.getByRole('button',{name:'Save Model',exact:true}).click();
+      await acknowledge('Model Saved');
+      assert.notEqual((await status()).model??null,currentModel??null);
+      const interval=dialog.getByRole('spinbutton',{name:'Check Every (Minutes)'});
+      const minutes=Number(await interval.inputValue())+2;
+      await interval.fill(String(minutes));
+      await dialog.getByRole('button',{name:'Save Schedule',exact:true}).click();
+      await acknowledge('Schedule Saved');
+      assert.equal((await status()).everyMs,minutes*60_000);
+    }
+
     if (width===390) {
       const nextBranch = f.ok(await f.api('POST','/api/branches',{name:'Replacement fixture',idempotencyKey:randomUUID()}));
       const nextChat = f.ok(await f.api('POST',`/api/branches/${nextBranch.id}/chats`,{label:'Replacement',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
@@ -194,14 +228,14 @@ try {
       } finally { release.resolve(); }
       await dialog.getByText('Saving…',{exact:true}).waitFor({state:'hidden'});
       assert.equal(await instructions(dialog).inputValue(),next.role);
-      assert.equal(await dialog.getByText('Instructions Saved',{exact:true}).count(),0);
+      assert.equal(await savedNotice.count(),0);
       assert.equal((await f.detail(original.agentId,'/api/branches/engine')).agent.role,'Original Agent only.');
       assert.equal((await status()).role,next.role);
       assert.equal(writes.filter(write=>write.path.endsWith(next.id)).length,0);
     }
     assert.equal(writes.filter(write=>write.path.startsWith('/api/branches/engine/agents/')).length,width===390?9:8);
     assert.deepEqual(errors,[]);
-    console.log(`PASS ${width}px: normalized role and regular Role round-trip, failed save, bidirectional conflict with refresh, explicit review, discard, persisted clear${width===390?', in-flight speaker rebind':''}`);
+    console.log(`PASS ${width}px: normalized role and regular Role round-trip, failed save, bidirectional conflict with refresh, exact Name/Instructions/Model/Schedule confirmations, discard, persisted clear${width===390?', in-flight speaker rebind':''}`);
     await context.close();
   }
 } finally {

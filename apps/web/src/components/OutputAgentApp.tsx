@@ -62,7 +62,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const [instructionsDraft,setInstructionsDraft]=useState<{agentId:string;baseline:string;value:string}>();
  const [name,setName]=useState(''),[nameBase,setNameBase]=useState<OutputAgentAppDto>();
  const [conflict,setConflict]=useState(false),[disableSettings,setDisableSettings]=useState(false);
- const [settings,setSettings]=useState(false),[error,setError]=useState(''),[pendingAction,setPendingAction]=useState<false|'saving'|'reloading'>(false),[saved,setSaved]=useState('');
+ const [settings,setSettings]=useState(false),[error,setError]=useState(''),[pendingAction,setPendingAction]=useState<false|'saving'|'reloading'>(false);
  const busy=Boolean(pendingAction);
  const inFlight=useRef(false);
  const ownerGeneration=useRef(0),mounted=useRef(false);
@@ -105,7 +105,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  // Fence feedback before paint and invalidate late completions, including A → B → A.
  useLayoutEffect(()=>{
   setBrowserRoute(undefined);closeActivity();
-  mounted.current=true;ownerGeneration.current++;setSaved('');setError('');setConflict(false);setDisableSettings(false);
+  mounted.current=true;ownerGeneration.current++;setError('');setConflict(false);setDisableSettings(false);
   return()=>{mounted.current=false;ownerGeneration.current++;};
  },[ownerKey]);
  useEffect(()=>{
@@ -139,7 +139,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   const generation=ownerGeneration.current;
   const cause=await refresh(value=>{if(reloadDraft&&mounted.current&&generation===ownerGeneration.current){loadDraft(value);setInstructionsDraft(undefined);}});
   inFlight.current=false;if(mounted.current)setPendingAction(false);
-  if(mounted.current&&generation===ownerGeneration.current){setSaved('');if(!cause)setError('');}
+  if(mounted.current&&generation===ownerGeneration.current&&!cause)setError('');
  };
  const act=async<T,>(work:()=>Promise<T>,savedLabel='',onCommitted?:(value:T)=>void,operation='configure',announce=true)=>{
   if(inFlight.current)return;
@@ -147,18 +147,17 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   const key=JSON.stringify([productApiPath("/api/branches"),ownerKey||(assistant?"assistant":id),operation]);
   const incident=createClientId("settings-feedback-");
   const current=()=>mounted.current&&generation===ownerGeneration.current;
-  inFlight.current=true;setPendingAction('saving');setError('');setSaved('');
+  inFlight.current=true;setPendingAction('saving');setError('');
   try{
    const committed=await work();
-   if(announce)notify({key,message:"",dismiss:true});
    // Only this mutation can advance its draft baseline; a later read may contain another editor's work.
    if(current())onCommitted?.(committed);
    const cause=await refresh();
    if(current()){
-    setSaved(cause?'Changes saved. Current settings are still being checked.':savedLabel);
+    if(announce)notify(savedLabel?{key,message:savedLabel,...(cause?{description:'Current settings are still being checked.'}:{})}:{key,message:'',dismiss:true});
     setError('');
    }
-  }catch(cause){if(current()&&(announce||!availabilityFailure(cause))){setSaved('');setError(cause instanceof Error?cause.message:String(cause));if(cause instanceof ApiRequestError&&cause.status===409)setConflict(true);}if(announce)notify({key,incident,severity:'error',message:`${displayName} Settings Not Saved`,description:'Review the original conversation settings before retrying.',details:cause instanceof Error?cause.message:String(cause)});}
+  }catch(cause){if(current()&&(announce||!availabilityFailure(cause))){setError(cause instanceof Error?cause.message:String(cause));if(cause instanceof ApiRequestError&&cause.status===409)setConflict(true);}if(announce)notify({key,incident,severity:'error',message:`${displayName} Settings Not Saved`,description:'Review the original conversation settings before retrying.',details:cause instanceof Error?cause.message:String(cause)});}
   finally{inFlight.current=false;if(mounted.current)setPendingAction(false);}
  };
  const configure=(enabled:boolean)=>act(()=>requestJson('/api/branches/assistant',{method:'POST',body:JSON.stringify({enabled})}));
@@ -184,7 +183,6 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const changeInstructions=(value:string)=>{
   if(!app||!assistant)return;
   const baseline=draft?.baseline??savedInstructions;
-  setSaved('');
   setInstructionsDraft(value===baseline?undefined:{agentId:app.agentId,baseline,value});
  };
  const nameChanged=Boolean(assistant&&nameBase&&name.trim()!==nameBase.title);
@@ -209,7 +207,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   },'instructions');
  };
  const openSettings=()=>{
-  setError('');setSaved('');setSettings(true);
+  setError('');setSettings(true);
   if(assistant&&status.isStale)void status.refetch({cancelRefetch:false});
  };
  useUnsavedForm('output-app-settings',settings&&settingsDirty);
@@ -264,28 +262,28 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
    <DialogTitle id="output-app-settings-title" sx={{overflowWrap:"anywhere"}}>{assistant?`${displayName} Settings`:"Settings"}</DialogTitle><DialogContent><Stack spacing={2} sx={{pt:1}}>
     {settings&&<WorkspaceQueryError read={descriptorRead}/>}
     {error&&<Box component="details"><summary>Settings Action Needs Attention</summary><Typography variant="caption">{error}</Typography></Box>}
-    <Typography role="status" variant="body2" sx={{minHeight:"1.5em"}}>{pendingAction==='reloading'?'Reloading…':busy?'Saving…':saved}</Typography>
+    <Typography role="status" variant="body2" sx={{minHeight:"1.5em"}}>{pendingAction==='reloading'?'Reloading…':busy?'Saving…':''}</Typography>
     {!assistant&&<><Button onClick={onToggleColorMode}>Use {colorMode==='dark'?'Light':'Dark'} Mode</Button><TextSizeSetting/><Button color="inherit" variant="text" href={assistant?'/settings/activity':'/branches?settings=activity'}>Provider Activity</Button></>}
     {app&&<>
-     {assistant&&<Box component="section" aria-label="Profile"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Profile</Typography><TextField disabled={busy} label="Name" value={name} onChange={event=>{setSaved('');setName(event.target.value);}} error={Boolean(nameError)} helperText={nameError}/><Button variant="contained" disabled={busy||Boolean(nameError)||!nameChanged} onClick={saveName}>Save Name</Button>
+     {assistant&&<Box component="section" aria-label="Profile"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Profile</Typography><TextField disabled={busy} label="Name" value={name} onChange={event=>{setName(event.target.value);}} error={Boolean(nameError)} helperText={nameError}/><Button variant="contained" disabled={busy||Boolean(nameError)||!nameChanged} onClick={saveName}>Save Name</Button>
       <AgentRoleField label="Assistant Instructions" value={instructions} disabled={busy} error={instructionsError} onChange={changeInstructions}
        placeholder="Describe how you want your assistant to communicate, behave and manage work." />
       <Button variant="contained" disabled={busy||Boolean(instructionsError)||!draft} onClick={saveInstructions}>Save Instructions</Button>
      </Stack></Box>}
      <Box component="section" aria-label="Model"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Model</Typography>
      <WorkspaceQueryError read={workspaceRead("workspace","Engines",engines)}/>
-     <TextField disabled={busy||engines.isPending} select label="Provider" value={engine} onChange={event=>{setSaved('');setEngine(event.target.value);setModel(engines.data?.find(item=>item.id===event.target.value)?.defaultModel??'');}}>
+     <TextField disabled={busy||engines.isPending} select label="Provider" value={engine} onChange={event=>{setEngine(event.target.value);setModel(engines.data?.find(item=>item.id===event.target.value)?.defaultModel??'');}}>
       {engine&&!engines.data?.some(item=>item.id===engine)&&<MenuItem value={engine}>{engine}</MenuItem>}
       {engines.data?.map(item=><MenuItem key={item.id} value={item.id}>{item.displayName}</MenuItem>)}
      </TextField>
-     <TextField disabled={busy||engines.isPending} select label="Model" SelectProps={{displayEmpty:true}} InputLabelProps={{shrink:true}} value={model} onChange={event=>{setSaved('');setModel(event.target.value);}}>
+     <TextField disabled={busy||engines.isPending} select label="Model" SelectProps={{displayEmpty:true}} InputLabelProps={{shrink:true}} value={model} onChange={event=>{setModel(event.target.value);}}>
       <MenuItem value="">Provider Default</MenuItem>{model&&!engines.data?.find(item=>item.id===engine)?.models.some(item=>item.id===model)&&<MenuItem value={model}>{model}</MenuItem>}{engines.data?.find(item=>item.id===engine)?.models.filter(item=>item.id).map(item=><MenuItem key={item.id} value={item.id}>{item.label}</MenuItem>)}
      </TextField>
      <Button variant="contained" disabled={busy||!engine||!runtimeBase?.runtimeSettings||!runtimeChanged} onClick={()=>{if(!runtimeChanged)return;void act(()=>realApi.updateAgent(app.agentId,{activeEngine:engine,model:model.trim()||null,expectedRuntimeSettings:runtimeBase!.runtimeSettings}),'Model Saved',value=>{const patch={engine:value.activeEngine,model:value.model??undefined,runtimeSettings:{activeEngine:value.activeEngine,model:value.model??null,effort:value.effort??null,speed:value.speed??null}};setRuntimeBase({...runtimeBase!,...patch});commitApp(patch);},'runtime');}}>Save Model</Button></Stack></Box>
      <Box component="section" aria-label="Automatic Checks"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Automatic Checks</Typography>
      {assistant&&<Typography variant="body2" color="text.secondary">Automatic checks inspect permitted project status at the chosen interval.</Typography>}
-     <FormControlLabel control={<Switch disabled={busy} checked={automatic} onChange={(_,value)=>{setSaved('');setAutomatic(value);}}/>} label="Run Automatically"/>
-     {editableInterval?<TextField disabled={busy} label="Check Every (Minutes)" type="number" value={minutes} onChange={event=>{setSaved('');setMinutes(event.target.value);}} error={!validInterval} helperText={intervalError} inputProps={{min:1,step:'any'}}/>:<Typography>{shortInterval!==undefined?`Every ${shortInterval} ${shortInterval===1?'second':'seconds'}`:scheduleSource?.schedule?.scheduleKind==='cron'?`Cron schedule: ${scheduleSource?.schedule.expression} (${scheduleSource?.schedule.timezone})`:scheduleSource?.schedule?.scheduleKind==='once'?`Once at ${scheduleSource?.schedule.at}`:scheduleSource?.triggerKind==='filesystem'?'When files change':'When a webhook event arrives'}</Typography>}
+     <FormControlLabel control={<Switch disabled={busy} checked={automatic} onChange={(_,value)=>{setAutomatic(value);}}/>} label="Run Automatically"/>
+     {editableInterval?<TextField disabled={busy} label="Check Every (Minutes)" type="number" value={minutes} onChange={event=>{setMinutes(event.target.value);}} error={!validInterval} helperText={intervalError} inputProps={{min:1,step:'any'}}/>:<Typography>{shortInterval!==undefined?`Every ${shortInterval} ${shortInterval===1?'second':'seconds'}`:scheduleSource?.schedule?.scheduleKind==='cron'?`Cron schedule: ${scheduleSource?.schedule.expression} (${scheduleSource?.schedule.timezone})`:scheduleSource?.schedule?.scheduleKind==='once'?`Once at ${scheduleSource?.schedule.at}`:scheduleSource?.triggerKind==='filesystem'?'When files change':'When a webhook event arrives'}</Typography>}
      <Button variant="contained" disabled={busy||!validInterval||!scheduleChanged} onClick={saveSchedule}>Save Schedule</Button></Stack></Box>
      {!assistant&&<Button color="inherit" variant="text" href={`/branches?branch=${encodeURIComponent(app.branchId)}&tab=workflow`}>More Options</Button>}
      {settingsStale&&<Box><Typography variant="body2">Reload replaces settings edits in this dialog. Message drafts and attachments are kept.</Typography><Button disabled={busy} onClick={()=>void retryRefresh(true)}>Reload Saved Settings</Button></Box>}

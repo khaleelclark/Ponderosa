@@ -500,7 +500,7 @@ export default function App({
         engine.enabled !== false && Boolean(engine.providerUsageCommand)
       )?.id;
   const preferenceFeedback = useRef(new PreferenceSaveFeedback());
-  const reportPreferenceSave = () => preferenceSaveReporter({notify,namespace:productApiPath("/api/workspace/preferences"),incident:createClientId("preference-feedback-"),acknowledge:true});
+  const reportPreferenceSave = () => preferenceSaveReporter({notify,namespace:productApiPath("/api/workspace/preferences"),incident:createClientId("preference-feedback-")});
   const savePreferences = (patch: Partial<typeof preferences>) => {
     void preferenceFeedback.current.track(patch,
       preferencesWriter.current!.enqueueAndWait(patch), reportPreferenceSave(), true, preferences).catch(() => {});
