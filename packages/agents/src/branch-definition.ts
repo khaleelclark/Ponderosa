@@ -1,5 +1,5 @@
 import { validateBranchTemplate } from "./branch-template.js";
-import { BranchValidationError, type BranchValidationIssue, normalizeCanonicalText, INLINE_TEXT_MAX_CODE_POINTS, unicodeCodePointLength, type BranchBindings, type BranchDefinition } from "@ponderosa/core";
+import { BranchValidationError, type BranchValidationIssue, normalizeCanonicalText, INLINE_TEXT_MAX_CODE_POINTS, shouldBackTextWithArtifact, unicodeCodePointLength, type BranchBindings, type BranchDefinition } from "@ponderosa/core";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 
 export function branchText(value: unknown): string {
@@ -7,6 +7,12 @@ export function branchText(value: unknown): string {
   const text = normalizeCanonicalText(value);
   // ponytail: inline-only first slice; large text uses explicit managed artifact refs.
   if (unicodeCodePointLength(text) > INLINE_TEXT_MAX_CODE_POINTS) throw new Error("Branch text exceeds inline limit; use a managed artifact reference");
+  return text;
+}
+/** Project the text already authorized by the terminal Request's message contract. */
+export function branchRequestResultText(value: string): string {
+  const text = normalizeCanonicalText(value);
+  if (shouldBackTextWithArtifact(text)) throw new Error("Request output exceeds inline contract; explicit artifact reference required");
   return text;
 }
 function record(value: unknown): Record<string, unknown> {

@@ -3,7 +3,7 @@ import type {BranchDefinition} from '@ponderosa/core';
 import type {Selected} from './branch-script-continuation.js';
 import {verifyBranchHostCut,type BranchHostCut} from './branch-host-cut.js';
 import {validateHistoricalRequest} from './coordination-v3-cut-restoration-authority.js';
-import {branchText} from './branch-definition.js';
+import {branchRequestResultText} from './branch-definition.js';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
 
 /** Evidence-only opt-in for the dedicated issued-resource codec, never ordinary rewind. */
@@ -83,6 +83,6 @@ export function retainedAgentResult(cut:BranchHostCut|undefined,requestId:string
  const request=cut?.requests.find(({row})=>row.id===requestId)?.row;
  const update=cut?.updates.find(({row})=>row.request_id===requestId&&row.resulting_version===request?.version)?.row;
  if(request?.state!=='completed'||!update||update.resulting_state!=='completed')return;
- const payload=hostUpdateFact(cut!,update).payload as Record<string,any>,output=typeof payload?.text==='string'?branchText(payload.text):undefined;
+ const payload=hostUpdateFact(cut!,update).payload as Record<string,any>,output=typeof payload?.text==='string'?branchRequestResultText(payload.text):undefined;
  return {failed:false,...(output!==undefined?{output}:{})};
 }

@@ -429,7 +429,7 @@ test("legacy persistent-Agent steps keep their original steer-or-run policy",t=>
  assert.equal(activation.dispatch_policy,"steer_or_run");assert.equal(JSON.parse(activation.payload_json).dispatch,undefined);
 });
 
-for (const jobHandling of [undefined, 'queue']) test(`persistent Agent work with ${jobHandling ?? 'implicit handling'} returns its exact Request result through the server`, {timeout:30000}, async t=>{
+for (const [jobHandling, points] of [[undefined, 10_001], ['queue', 14_999]]) test(`persistent Agent work with ${jobHandling ?? 'implicit handling'} returns its exact ${points}-point Request result through the server`, {timeout:30000}, async t=>{
  let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Workflow work'),agent=await f.createIdleAgent(chat,'Specialist');
@@ -444,7 +444,8 @@ for (const jobHandling of [undefined, 'queue']) test(`persistent Agent work with
   const job=branches.accept(branch.id,'review','Document A');
   const requestId=await until(()=>branches.detail(job.id)?.attempts[0]?.requestId,'workflow Request');
   assert.deepEqual(branches.detail(job.id).sealedResults,[]);
-  let runId=originalRun, resultArgs={requestId,text:'Exact workflow result'};
+  const report='🙂'.repeat(points-1)+'é';
+  let runId=originalRun, resultArgs={requestId,text:report};
   if(jobHandling==='queue'){
    assert.equal(coordination.requestDelivery(requestId).deliveryState,'queued_behind_active_run');
    assert.deepEqual(coordination.requestIdsAttachedToRun(originalRun,agent.id),[]);
@@ -482,10 +483,17 @@ for (const jobHandling of [undefined, 'queue']) test(`persistent Agent work with
   assert.deepEqual(coordination.requestIdsAttachedToRun(runId,agent.id),[requestId]);
   assert.equal(coordination.getRequest(requestId).state,'open','delivery alone does not complete tracked work');
   f.ok(await f.tool(session,'ponderosa_update_request',resultArgs));
-  await until(()=>branches.execution(job.id).state==='completed','workflow consumes its Request result');
   assert.equal(coordination.getRequest(requestId).state,'completed');
-  assert.equal(branches.execution(job.id).output,'Exact workflow result');
-  assert.deepEqual(branches.detail(job.id).sealedResults.map(seal=>seal.result),[{failed:false,output:'Exact workflow result'}]);
+  const update=store.sqlite.prepare("SELECT id, payload_json FROM coordination_request_updates WHERE request_id=? AND kind='completed'").get(requestId);
+  assert.equal(JSON.parse(update.payload_json).text,report);
+  assert.deepEqual(coordination.runtimeArtifacts('request_update',update.id),[]);
+  await until(()=>branches.execution(job.id).state==='completed','workflow consumes its Request result');
+  assert.equal(branches.execution(job.id).output,report);
+  const [finishedStep]=branches.detail(job.id).steps;
+  assert.equal(finishedStep.state,'completed');
+  const evidence=f.ok(await f.api('GET',`/api/branch-executions/${job.id}/steps/${finishedStep.id}/evidence`));
+  assert.equal(evidence.sealedResult.result.failed,false);
+  assert.deepEqual(Buffer.from(evidence.sealedResult.result.output),Buffer.from(report));
  },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });
 

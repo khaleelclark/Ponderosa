@@ -4,7 +4,7 @@ import {branchSharedState,validateBranchStateSeal,branchResultWithoutState} from
 import {branchScriptFailureSummary} from '@ponderosa/core';
 import {createHash} from 'node:crypto';
 import type {BranchConfiguration,BranchDefinition} from '@ponderosa/core';
-import {branchText,branchGateResolutionOutput,branchApprovalRejectionOutput} from './branch-definition.js';
+import {branchRequestResultText,branchText,branchGateResolutionOutput,branchApprovalRejectionOutput} from './branch-definition.js';
 import {extractBranchMapItems} from './branch-map-items.js';
 import {interpolateBranchText} from './branch-parameters.js';
 import {stableJson,payloadHash} from './coordination-v3-canonical-json.js';
@@ -178,7 +178,8 @@ export function parallelFrontierSupported(s:Selected,d:BranchDefinition,context?
     if(step.state==='waiting'&&!attempt.request_id&&!s.gates!.some(g=>g.step_execution_id===step.id&&g.state==='waiting')&&!context?.children[attempt.id])return false;
    }else{
     const result=JSON.parse(step.result_json);
-    if(result.failed!==(step.state==='failed')||Object.keys(result).some(k=>!['failed','output','stateUpdate'].includes(k))||result.output!==undefined&&branchText(result.output)!==result.output||stableJson(result)!==step.result_json||r.length!==1)return false;
+    const validateOutput=attempt.request_id?branchRequestResultText:branchText;
+    if(result.failed!==(step.state==='failed')||Object.keys(result).some(k=>!['failed','output','stateUpdate'].includes(k))||result.output!==undefined&&validateOutput(result.output)!==result.output||stableJson(result)!==step.result_json||r.length!==1)return false;
     if(r[0]!.execution_id!==e.id||r[0]!.path_id!==step.path_id||r[0]!.terminal_attempt_id!==attempt.id||r[0]!.result_json!==step.result_json||r[0]!.content_hash!==hash(step.result_json))return false;
    }
   }

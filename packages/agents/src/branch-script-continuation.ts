@@ -14,7 +14,7 @@ import {createHash} from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {BranchConfiguration,BranchDefinition} from '@ponderosa/core';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
-import {branchText,branchGateResolutionOutput,branchApprovalRejectionOutput} from './branch-definition.js';
+import {branchRequestResultText,branchText,branchGateResolutionOutput,branchApprovalRejectionOutput} from './branch-definition.js';
 import {interpolateBranchText,validateBranchConfiguration} from './branch-parameters.js';
 import type {BranchHostCut} from './branch-host-cut.js';
 import {issuedRequestFrontierSupported,issuedResourceFrontierSupported,retainedAgentResult} from './branch-issued-continuation.js';
@@ -105,7 +105,8 @@ export function scriptFrontierSupported(selected:Selected,definition:BranchDefin
         if(s.id!==p.step_execution_id||s.step_id!==p.node_id||s.input_text!==p.input_text||a.fence!==0||s.result_json!==null||a.result_json!==null||sealed.length)return false;
       }else{
         const r=sealed[0],result=JSON.parse(s.result_json);
-        if(Object.keys(result).some(key=>!['failed','output','stateUpdate'].includes(key))||result.output!==undefined&&branchText(result.output)!==result.output)return false;
+        const validateOutput=a.request_id?branchRequestResultText:branchText;
+        if(Object.keys(result).some(key=>!['failed','output','stateUpdate'].includes(key))||result.output!==undefined&&validateOutput(result.output)!==result.output)return false;
         if(sealed.length!==1||!r||r.execution_id!==e.id||r.path_id!==p.id||r.terminal_attempt_id!==a.id||result.failed!==(s.state==='failed')
           ||stableJson(result)!==s.result_json||a.result_json!==s.result_json||r.result_json!==s.result_json||r.content_hash!==hash(s.result_json))return false;
       }

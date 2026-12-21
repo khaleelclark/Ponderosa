@@ -235,7 +235,7 @@ test('mapped historical question accepts a live answer and completes its fresh J
 });
 
 // Deferred: source-only issued-Request Branch rewind integration.
-async function issuedRewindFixture(t,{terminal=false,questionJoin=false,progress=false,maxConcurrent=8,requireCommunication=false}={}){
+async function issuedRewindFixture(t,{terminal=false,terminalOutput='Retained terminal output',questionJoin=false,progress=false,maxConcurrent=8,requireCommunication=false}={}){
  const f=fixture(t,{maxConcurrent,requireCommunication}),db=f.store.sqlite;
  for(let n=0;n<30&&!f.branches.detail(f.source.id).attempts[0]?.requestId;n++){f.branches.advance();await f.branches.unitSaver.drain();}
  const oldAttempt=f.branches.detail(f.source.id).attempts[0],root=oldAttempt.requestId;assert.ok(root);
@@ -245,7 +245,7 @@ async function issuedRewindFixture(t,{terminal=false,questionJoin=false,progress
   child=f.coordination.coordinate({projectId:f.project.id,conversationId:f.chat.id,requesterAgentId:f.agent.id,actorScope:'issued-rewind-fixture',idempotencyKey:'child',requests:[{recipientAgentId:f.peer.id,lifetime:{kind:'indefinite'},payload:{text:'Reconcile retained child'}}],join:{mode:'all',continuationRequestIds:[root]}});
   f.coordination.updateRequest({requestId:child.requestIds[0],updateId:'rewind-child-question',kind:'question',actor:{kind:'agent',id:f.peer.id},payload:{text:'Which retained source?'}});
  }
- if(terminal)f.coordination.updateRequest({requestId:root,updateId:'rewind-retained-terminal',kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text:'Retained terminal output'}});
+ if(terminal)f.coordination.updateRequest({requestId:root,updateId:'rewind-retained-terminal',kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text:terminalOutput}});
  const candidate=f.branches.unitSaver.freeze({written:new Set([f.source.id])})[0];assert.ok(candidate.content);assert.equal(JSON.parse(candidate.content).restore_supported,true);
  const checkpointId=Number(db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(f.source.id,candidate.content,candidate.hash).lastInsertRowid),selection={checkpointId,expectedHash:candidate.hash};
  if(child)f.coordination.updateRequest({requestId:child.requestIds[0],updateId:'settle-original-child',kind:'completed',actor:{kind:'agent',id:f.peer.id},payload:{text:'Original child settled'}});
@@ -258,7 +258,8 @@ async function issuedRewindFixture(t,{terminal=false,questionJoin=false,progress
  return {...f,db,root,child,oldAttempt,selection,graph,rewind};
 }
 for(const terminal of [false,true])test(`issued Request Branch rewind maps its ${terminal?'retained terminal':'live'} result into a fresh suffix`,async t=>{
- const f=await issuedRewindFixture(t,{terminal});
+ const terminalOutput='🙂'.repeat(14_999);
+ const f=await issuedRewindFixture(t,{terminal,terminalOutput});
  assert.throws(()=>f.branches.rewindHistorical(f.branch.id,f.source.id,f.selection.checkpointId,f.selection.expectedHash,'unreviewed'),/Reviewed historical graph authority/);
  const before=f.db.prepare('SELECT COUNT(*) n FROM agent_activations').get().n,next=f.rewind(),attempt=f.branches.detail(next.id).attempts[0];
  assert.notEqual(attempt.id,f.oldAttempt.id);assert.notEqual(attempt.stepExecutionId,f.oldAttempt.stepExecutionId);assert.notEqual(attempt.requestId,f.root);assert.equal(attempt.fence,0);
@@ -266,7 +267,7 @@ for(const terminal of [false,true])test(`issued Request Branch rewind maps its $
  assert.equal(f.rewind().id,next.id,'lost-response retry reuses both Branch and canonical maps');
  if(!terminal)f.coordination.updateRequest({requestId:attempt.requestId,updateId:'mapped-root-completion',kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text:'Fresh suffix output'}});
  for(let n=0;n<30&&f.branches.execution(next.id).state!=='completed';n++){f.branches.advance();await f.branches.unitSaver.drain();}
- assert.equal(f.branches.execution(next.id).state,'completed');assert.equal(f.branches.execution(next.id).output,terminal?'Retained terminal output':'Fresh suffix output');
+ assert.equal(f.branches.execution(next.id).state,'completed');assert.equal(f.branches.execution(next.id).output,terminal?terminalOutput:'Fresh suffix output');
  assert.equal(f.coordination.getRequest(f.root).state,'completed');assert.equal(f.rewind().id,next.id);
 });
 test('issued Request rewind atomically restores question, answer and Join continuation into its Branch suffix',async t=>{

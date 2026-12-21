@@ -56,7 +56,7 @@ import {
   BRANCH_EFFECTIVE_STATUSES, BRANCH_RUN_STATUSES, type BranchRunStatus,
 } from "@ponderosa/core";
 import { CoordinationV3Store } from "./coordination-v3-store.js";
-import { branchKey, branchText,branchGateResolutionOutput,branchApprovalRejectionOutput, validateBranchBindings, validateBranchDefinition } from "./branch-definition.js";
+import { branchKey, branchRequestResultText, branchText,branchGateResolutionOutput,branchApprovalRejectionOutput, validateBranchBindings, validateBranchDefinition } from "./branch-definition.js";
 import { payloadHash, stableJson } from "./coordination-v3-canonical-json.js";
 import { CapabilityPolicyStore } from "./capability-policy-store.js";
 import {activeAgentProductSql} from './product-scope-sql.js';
@@ -3498,7 +3498,7 @@ export class BranchStore {
       this.checkpoint(execution.id,`communication:${attempt.id}`,'user_communication_verified',{attemptId:attempt.id,requestId:attempt.request_id,communicationEventId:event!.eventId},now);
     }
     let output: string | undefined;
-    try { output = typeof payload?.text === "string" ? branchText(payload.text) : undefined; }
+    try { output = typeof payload?.text === "string" ? branchRequestResultText(payload.text) : undefined; }
     catch { this.waitPath(attempt.path_id); this.run("UPDATE branch_attempts SET error = 'Request output exceeds inline contract; explicit artifact reference required' WHERE id = ?", attempt.id); return; }
     let reason:string|undefined;
     if(request.state!=="completed"&&typeof payload?.reason==='string'){
