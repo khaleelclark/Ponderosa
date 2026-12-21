@@ -28,7 +28,7 @@ export function useBranchAvailability(branchId?:string) {
  return availability;
 }
 
-export function BranchAvailability({branch,mutation,disabled,onDisable}:{branch:BranchDto;mutation:ReturnType<typeof useBranchAvailability>;disabled:boolean;onDisable():void}):JSX.Element {
+export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<typeof useBranchAvailability>,disabled:boolean,onToggle:()=>void) {
  const enabled=branch.enabled!==false;
  const schedule=branch.triggerKind==='schedule'
   ? branch.triggerEnabled===false?'Schedule paused'
@@ -36,14 +36,20 @@ export function BranchAvailability({branch,mutation,disabled,onDisable}:{branch:
    : branch.triggerEnabled?'Scheduled':'Schedule status unavailable'
   : undefined;
  const pending=mutation.isPending&&mutation.variables?.id===branch.id;
- const error=mutation.variables?.id===branch.id?mutation.error:undefined;
+ const error=mutation.variables?.id===branch.id?mutation.error?.message:undefined;
+ return {checked:enabled,description:schedule,pending,error,disabled,onToggle};
+}
+
+export function BranchAvailability({control:{checked:enabled,description:schedule,pending,error,disabled,onToggle}}:{
+ control:ReturnType<typeof branchAvailabilityControl>;
+}):JSX.Element {
  return <Stack sx={{alignSelf:'start',minWidth:0}}>
   <FormControlLabel sx={{m:0,gap:.5,minHeight:32,'& .MuiFormControlLabel-label':{fontSize:12}}}
    label={[enabled?'Enabled':'Disabled',schedule].filter(Boolean).join(' · ')}
    control={<Switch size="small" checked={enabled} disabled={pending||disabled} inputProps={{role:'switch','aria-label':'Workflow availability','aria-describedby':!enabled||pending||error?'branch-availability-feedback':undefined}}
-    onChange={(_,next)=>{if(next)mutation.mutate({id:branch.id,enabled:true});else onDisable()}}/>}/>
+    onChange={onToggle}/>}/>
   {(pending||error||!enabled)&&<Typography id="branch-availability-feedback" role={error?'alert':'status'} variant="caption" color={error?'error.main':'text.secondary'} sx={{overflowWrap:'anywhere'}}>
-   {pending?'Saving availability…':error?error.message:'Enable to run once.'}
+   {pending?'Saving availability…':error??'Enable to run once.'}
   </Typography>}
  </Stack>;
 }

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { serveFixture } from '../shared/serve-ui-fixture.mjs';
 
-const { chromium } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
+const { chromium, webkit } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
 const { fixture } = await import("../shared/fixture.mjs");
 const f = await fixture();
 let web, browser;
@@ -30,9 +30,14 @@ try {
       views: ['Executions', 'Chats', 'Settings', 'Workflow'], menu: 'Workflow Actions', action: 'Run once' },
   ];
   web = await serveFixture(f);
-  browser = await chromium.launch({ executablePath: process.env.CHROME_BIN ?? '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+  browser = process.env.PONDEROSA_MOUNTED_BROWSER === 'webkit'
+    ? await webkit.launch({ executablePath: process.env.PONDEROSA_WEBKIT_PATH })
+    : await chromium.launch({ executablePath: process.env.CHROME_BIN ?? '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 
-  for (const [width, colorScheme, fontScale] of [[1440,'dark',1], [1024,'light',1], [430,'dark',1], [390,'dark',1], [320,'light',1.25]]) {
+  const mobileCases = [320, 390, 430].flatMap(width =>
+    ['light', 'dark'].flatMap(scheme => [1, 1.25].map(scale => [width, scheme, scale])));
+  const baseline = process.env.PONDEROSA_BASELINE_MENU === '1';
+  for (const [width, colorScheme, fontScale] of [[1440,'dark',1], [1024,'light',1], ...mobileCases]) {
     const phone = width <= 430;
     const context = await browser.newContext({
       viewport: { width, height: 900 },
@@ -49,8 +54,11 @@ try {
       const page = await context.newPage();
       page.setDefaultTimeout(9000);
       for (const screen of screens) {
+        if (baseline && (screen.label !== 'Workflow Views' || !phone)) continue;
+        if (phone && screen.label !== 'Workflow Views' && ![[430,'dark',1], [390,'dark',1], [320,'light',1.25]]
+          .some(([w, scheme, scale]) => width === w && colorScheme === scheme && fontScale === scale)) continue;
         await page.goto(web.origin + screen.path);
-        const heading = page.getByRole('heading', { name: screen.title, exact: true });
+        const heading = page.getByRole('heading', { name: screen.title, exact: true, includeHidden: true });
         const header = page.locator('[data-workspace-header]').filter({ has: heading });
         const picker = header.getByRole('button', { name: new RegExp(`^${screen.label}:`) });
         const tabs = header.getByRole('tablist', { name: screen.label, exact: true });
@@ -102,6 +110,48 @@ try {
         if (process.env.PONDEROSA_SCREENSHOTS) {
           await page.screenshot({ path: `${process.env.PONDEROSA_SCREENSHOTS}/${width}-${screen.label.replaceAll(' ', '-').toLowerCase()}.png` });
         }
+        if (phone && screen.label === 'Workflow Views') {
+          await actionMenu.tap();
+          const menu = page.getByRole('menu', { name: screen.menu, exact: true });
+          const toggle = baseline
+            ? menu.getByRole('menuitem', { name: 'Workflow availability', exact: true })
+            : menu.getByRole('menuitemcheckbox', { name: 'Workflow enabled', checked: true, exact: true });
+          await toggle.waitFor();
+          const menuBox = await menu.boundingBox();
+          assert.ok(menuBox.x >= 0 && menuBox.x + menuBox.width <= width + 1, 'Actions fit the viewport');
+          assert.ok(await toggle.evaluate(node => node.offsetHeight >= 44 && node.offsetWidth >= 44), 'Availability has a 44px touch target');
+          assert.ok(await toggle.evaluate(node => node.parentElement.firstElementChild === node), 'Availability is first');
+          assert.ok(await toggle.evaluate(node => node.scrollWidth <= node.clientWidth), 'Availability does not clip');
+          assert.equal((await header.boundingBox()).height, headerBox.height, 'Opening actions preserves the header height');
+          if (baseline) {
+            await toggle.tap();
+            await page.getByRole('switch', { name: 'Workflow availability' }).waitFor();
+          } else {
+            assert.equal(await menu.getByRole('menuitem', { name: 'Workflow availability', exact: true }).count(), 0);
+            assert.equal(await toggle.getByText(/Schedule/).count(), 0, 'The manual workflow has no schedule label');
+            assert.equal(await toggle.locator('input:not([disabled]), button, [role="switch"]').count(), 0, 'Only the row is interactive');
+            assert.ok(await toggle.evaluate(node => document.activeElement === node), 'Keyboard starts on the first action');
+            await page.keyboard.press('ArrowDown');
+            assert.notEqual(await menu.evaluate(node => document.activeElement?.textContent), 'Workflow enabled');
+            await page.keyboard.press('ArrowUp');
+            assert.ok(await toggle.evaluate(node => document.activeElement === node));
+          }
+          await page.keyboard.press('Escape');
+          await menu.waitFor({state:'hidden'});
+          if (!baseline) {
+            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Workflow Actions');
+            await actionMenu.tap();
+            await menu.waitFor();
+            await page.touchscreen.tap(1, 1);
+            await menu.waitFor({state:'hidden'});
+          }
+          const after = f.ok(await f.api('GET', `/api/branches/${branch.id}`));
+          assert.equal(after.enabled, true, 'Opening and dismissing the menu leaves the workflow enabled');
+          assert.equal(after.versionId, branch.versionId, 'Opening actions does not publish');
+          console.log(`PASS ${width}px ${colorScheme} ${fontScale}× · ${baseline ? 'baseline nested availability' : 'direct availability'} · header ${headerBox.height}px`);
+          if (baseline) continue;
+        }
+
         const direct = actions.getByRole('button', { name: screen.action, exact: true });
         if (await direct.isVisible()) {
           await direct.click();

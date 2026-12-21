@@ -1263,13 +1263,20 @@ test('Branch notifications stay in the sidebar and drawer rather than the shared
 test('Branch usage reuses its canonical menu and forwards the persistent usage anchor',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchWorkspaceHeader.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('branch.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,quickActions:undefined,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
+ const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,quickActions:undefined,compact:false,availabilityToggle:undefined,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
  const render=vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),menu=render(open).props.children[1],anchor={isConnected:true};
  assert.equal(menu.props.label,'Workflow Actions');assert.equal(menu.props.showExports,false);assert.deepEqual(Array.from(menu.props.actions,item=>item.label),['Provider Usage','Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…']);assert.equal(menu.props.actions[2].disabled,true);
  for(const action of menu.props.actions)action.onSelect(anchor);assert.deepEqual(calls,[anchor,'rename','discard','template','full','update']);
  const inactive=render().props.children[1];const full=React.createElement('button',null,'Full usage'),wide=render(open,full);assert.equal(wide.props.children[0],full);assert.deepEqual(Array.from(wide.props.children[1].props.actions,item=>item.label),['Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…']);assert.deepEqual(Array.from(inactive.props.actions,item=>item.label),['Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…'],'A nested usage owner cannot remove the retained Branch authoring menu');
+ assert.equal(menu.props.leadingToggle,undefined,'Desktop Workflow Actions keep their normal first action');
+ scope.compact=true;scope.availabilityToggle={label:'Workflow enabled',checked:true};
+ const compact=render(open,full).props.children[1];
+ assert.equal(compact.props.leadingToggle,scope.availabilityToggle);
+ assert.equal(compact.props.details,undefined,'Compact availability is direct');
+ assert.equal(compact.props.actions[0].label,'Provider Usage');
+ compact.props.actions[0].onSelect(anchor);assert.equal(calls.at(-1),anchor);
  const header=BranchWorkspaceHeader({name:'Workflow',tab:'workflow',published:true,dirty:false,onTab(){},onRename(){},onExport(){},onUpdate(){}}).props.children;
- assert.equal(header.props.primaryActions.props.children[1].type.name,'BranchHeaderActions','Expanded and collapsed frames reuse the same owner outlet');
+ assert.equal(header.props.primaryActions.props.children[2].type,header.props.compactActions.type,'Desktop and compact frames reuse the same owner outlet');
 });
 
 
@@ -1289,9 +1296,9 @@ test('Workflow header keeps exact labeled actions available in both header state
   name:'Workflow',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},
   onRun:run,onReview:review,
  }).props.children;
- assert.equal(frame.props.actionRow.props.children[0].props.children.props.children.props.onClick,run);
- assert.equal(frame.props.actionRow.props.children[1].props.onClick,review);
- assert.deepEqual(frame.props.collapsedActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
+ assert.equal(frame.props.primaryActions.props.children[0].props.children.props.children.props.onClick,run);
+ assert.equal(frame.props.primaryActions.props.children[1].props.onClick,review);
+ assert.deepEqual(frame.props.compactActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
   ['Run once',run],['Review and publish changes',review],
  ]);
 });

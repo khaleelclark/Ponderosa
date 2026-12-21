@@ -1,4 +1,4 @@
-import {useCallback,type ReactNode,type RefObject} from 'react';
+import {useCallback,type ComponentProps,type ReactNode,type RefObject} from 'react';
 import DataUsageOutlined from '@mui/icons-material/DataUsageOutlined';
 import {PrimaryHeaderActionsOutlet} from '../PrimaryHeaderActions';
 import AccountTreeOutlined from '@mui/icons-material/AccountTreeOutlined';
@@ -15,9 +15,9 @@ import type {BranchRunCountsDto} from '@ponderosa/core';
 import {branchRunStatus} from './branchRunStatus';
 
 /** Branch actions adapt the shared workspace chrome; publication stays with its owner. */
-export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,executionsUnavailable=false,onRun,runButton,runLabel='Run once',runPending=false,runDisabled=false,availability,onReview,reviewDisabled,reviewPending,onTab,onExport,onUpdate,onRename,onHistory,onEditJson,onVariables,onDiscard,discardDisabled=true}:{
+export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,executionsUnavailable=false,onRun,runButton,runLabel='Run once',runPending=false,runDisabled=false,availability,availabilityToggle,onReview,reviewDisabled,reviewPending,onTab,onExport,onUpdate,onRename,onHistory,onEditJson,onVariables,onDiscard,discardDisabled=true}:{
  name:string;tab:BranchTab;published:boolean;dirty:boolean;runCounts?:BranchRunCountsDto;executionsUnavailable?:boolean;
- onRun?():void;runButton?:RefObject<HTMLButtonElement>;runLabel?:string;runPending?:boolean;runDisabled?:boolean;availability?:ReactNode;
+ onRun?():void;runButton?:RefObject<HTMLButtonElement>;runLabel?:string;runPending?:boolean;runDisabled?:boolean;availability?:ReactNode;availabilityToggle?:ComponentProps<typeof ChatOverflowMenu>['leadingToggle'];
  onReview?():void;reviewDisabled?:boolean;reviewPending?:boolean;
  onTab(tab:BranchTab):void;onExport(mode:'template'|'full'):void;onUpdate():void;onRename():void;onHistory?():void;onEditJson?():void;onVariables?():void;onDiscard?():void;discardDisabled?:boolean;
 }):JSX.Element{
@@ -41,7 +41,7 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
    onClick={onRun} sx={{whiteSpace:'nowrap',px:{xs:1,sm:1.5}}}>{runPending?'Submitting…':runLabel}</Button>);
 
  return <Box sx={{flexShrink:0,minWidth:0}}><TabbedWorkspaceFrame icon={<AccountTreeOutlined/>} title={name}
-  compactActions={<BranchHeaderActions compact availability={availability} onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}
+  compactActions={<BranchHeaderActions compact availabilityToggle={availabilityToggle} onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}
     quickActions={[
       ...(onRun?[{label:runLabel,onSelect:onRun,disabled:runPending||runDisabled,icon:<PlayArrowOutlined fontSize="small"/>}]:[]),
       ...(onReview?[{label:'Review and publish changes',onSelect:onReview,disabled:reviewDisabled||reviewPending}]:[]),
@@ -57,8 +57,8 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
 }
 
 /** The existing global usage observer renders into the Branch's own menu. */
-function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions,compact,availability}:Pick<Parameters<typeof BranchWorkspaceHeader>[0],'onRename'|'onDiscard'|'discardDisabled'|'onExport'|'onUpdate'|'onHistory'|'onEditJson'|'onVariables'> & {quickActions?:ChatOverflowAction[];compact?:boolean;availability?:ReactNode}):JSX.Element{
- const renderMenu=useCallback((openUsage?: (anchor:HTMLElement)=>void,fullTrigger?:ReactNode)=><Box sx={{display:"flex",alignItems:"center",gap:.5}}>{!compact&&fullTrigger}<ChatOverflowMenu label="Workflow Actions" showExports={false} transcriptMarkdown="" transcriptFileName="" details={availability} detailsLabel="Workflow availability" actions={[
+function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions,compact,availabilityToggle}:Pick<Parameters<typeof BranchWorkspaceHeader>[0],'onRename'|'onDiscard'|'discardDisabled'|'onExport'|'onUpdate'|'onHistory'|'onEditJson'|'onVariables'> & {quickActions?:ChatOverflowAction[];compact?:boolean;availabilityToggle?:ComponentProps<typeof ChatOverflowMenu>['leadingToggle']}):JSX.Element{
+ const renderMenu=useCallback((openUsage?: (anchor:HTMLElement)=>void,fullTrigger?:ReactNode)=><Box sx={{display:"flex",alignItems:"center",gap:.5}}>{!compact&&fullTrigger}<ChatOverflowMenu label="Workflow Actions" showExports={false} transcriptMarkdown="" transcriptFileName="" leadingToggle={availabilityToggle} actions={[
   ...(openUsage&&(compact||!fullTrigger)?[{label:'Provider Usage',icon:<DataUsageOutlined fontSize="small"/>,onSelect:openUsage}]:[]),
   ...(quickActions??[]),
   {label:'Rename…',onSelect:onRename},
@@ -69,6 +69,6 @@ function BranchHeaderActions({onRename,onDiscard,discardDisabled,onExport,onUpda
   {label:'Export Template',onSelect:()=>onExport('template')},
   {label:'Export Full',onSelect:()=>onExport('full')},
   {label:'Apply Package Update…',onSelect:onUpdate},
- ]}/></Box>,[onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions,compact,availability]);
+ ]}/></Box>,[onRename,onDiscard,discardDisabled,onExport,onUpdate,onHistory,onEditJson,onVariables,quickActions,compact,availabilityToggle]);
  return <PrimaryHeaderActionsOutlet renderTrigger={renderMenu} fallback={renderMenu()}/>;
 }
