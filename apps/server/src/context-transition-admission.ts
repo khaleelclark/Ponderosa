@@ -1,6 +1,6 @@
 import { independentWorkflowRefreshProof } from "./independent-workflow-refresh.js";
 import { ContextTransitionWake } from "./context-transition-wake.js";
-import { branchAdmissionHoldActivationSql, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
+import { branchAdmissionHoldActivationSql, branchAdmissionHoldsRun, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
 import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
 import type { AssetStore } from "./assets.js";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
@@ -115,7 +115,7 @@ const transitionToolContracts = [false, true].map(memory => [false, true].map(co
 
 type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"> & { app: Parameters<typeof localMemoryFor>[0] };
 
-export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
+export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string,claimReturn = false):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
   project=agent&&store.getChatContext(agent.conversationId),memory=localMemoryFor(app),session=store.resumeSessionState(agentId);
  const row=store.sqlite.prepare('SELECT payload_json,state,scope_key,kind FROM agent_activations WHERE id=? AND project_id=? AND agent_id=?').get(activationId,projectId,agentId) as {scope_key:string;kind:string}|undefined;
@@ -129,7 +129,7 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
  const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  // Recheck held Requests now that settings handoff authorization also verifies recovered canceled turns.
- const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,row,session,
+ const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,claimReturn && row ? {...row,state:'pending'} : row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.managerAgentId,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
@@ -194,21 +194,27 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
 const repeatedClaimReturnReason =
  "Preparation repeatedly found that the saved context no longer matched current settings. The original work remains queued and will be checked again when its context or settings change.";
 
-export function returnUnpreparedContractClaim(ctx: TransitionEvidenceContext & Pick<TransitionContext,"coordinationV3">, input: {
- projectId: string; agentId: string; runId: string; fencingToken: number;
+export function returnSettingsContractClaim(ctx: TransitionEvidenceContext & Pick<TransitionContext,"coordinationV3">, input: {
+ projectId: string; agentId: string; runId: string; fencingToken: number; continuationWorkerId?: string;
 }): boolean {
  const {store,coordinationV3}=ctx;
  return store.sqlite.transaction(()=>{
-  const claim=store.sqlite.prepare(`SELECT status,fencing_token FROM scheduler_runs
-   WHERE id=? AND agent_id=? AND project_id=?`).get(input.runId,input.agentId,input.projectId) as {status:string;fencing_token:number}|undefined;
-  if(!claim || claim.fencing_token!==input.fencingToken ||
-     ['cancelled','failed','completed','outcome_unknown'].includes(claim.status))return false;
+  const claim=store.sqlite.prepare(`SELECT 1 FROM scheduler_runs
+   WHERE id=? AND agent_id=? AND project_id=? AND fencing_token=?
+     AND status IN ('leased','running') AND (? IS NULL OR lease_owner=?)`)
+   .get(input.runId,input.agentId,input.projectId,input.fencingToken,
+    input.continuationWorkerId??null,input.continuationWorkerId??null);
+  if(!claim)return false;
   const ids=coordinationV3.activationIdsAttachedToRun(input.runId,input.agentId);
-  coordinationV3.deferUninjectedRun(input.runId,input.fencingToken);
+  const branchHeld=branchAdmissionHoldsRun(store.sqlite,input.runId);
+  if(input.continuationWorkerId===undefined)coordinationV3.deferUninjectedRun(input.runId,input.fencingToken);
+  else coordinationV3.deferUnsubmittedContinuation(input.runId,input.fencingToken,input.continuationWorkerId);
+  if(branchHeld)return true;
   for(const activationId of ids){
    const activation=coordinationV3.activation(activationId,input.projectId);
    if(!activation || activation.agentId!==input.agentId || !['pending','retry_pending'].includes(activation.state))continue;
-   const fingerprint=transitionFingerprint(ctx,input.projectId,input.agentId,activationId);
+   // Both return paths share a budget even if the prepared return changes pending to retry_pending.
+   const fingerprint=transitionFingerprint(ctx,input.projectId,input.agentId,activationId,true);
    const prior=store.sqlite.prepare(`SELECT source_id FROM activation_sources
     WHERE activation_id=? AND source_kind='settings_transition_claim_returns'`).get(activationId) as {source_id:string}|undefined;
    const [previous,count]=prior?.source_id.split(':')??[];
@@ -217,7 +223,9 @@ export function returnUnpreparedContractClaim(ctx: TransitionEvidenceContext & P
     .run(activationId);
    store.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'settings_transition_claim_returns',?)")
     .run(activationId,`${fingerprint}:${attempts}`);
-   if(attempts<3 || !coordinationV3.holdSettingsTransitionReservation({...input,activationId,fingerprint}))continue;
+   if(attempts<3 || !coordinationV3.holdSettingsTransitionReservation({
+    ...input,activationId,fingerprint:transitionFingerprint(ctx,input.projectId,input.agentId,activationId),
+   }))continue;
    store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=? WHERE id=?").run(repeatedClaimReturnReason,activationId);
   }
   return true;

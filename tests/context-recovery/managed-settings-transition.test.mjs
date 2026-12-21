@@ -1568,3 +1568,105 @@ for (const boundary of ['resource admission', 'native submission']) {
   },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
  });
 }
+
+for (const persistent of [false, true]) {
+ test(`native submission ${persistent ? 'holds three unchanged refusals across restart' : 'retries one transient refusal'}`, {timeout:60000}, async t => {
+  const {CodexAppServerSession}=await import('../../packages/engines/dist/index.js');
+  const start=CodexAppServerSession.prototype.startTurn;
+  const objective='Deliver this exact native continuation once.';
+  const refusedRuns=[];
+  let store,native,agentId,reject=true;
+  CodexAppServerSession.prototype.startTurn=function(input){
+   if(!reject || !input.prompt.includes(objective))return start.call(this,input);
+   const beforeSubmit=input.beforeSubmit;
+   assert.equal(typeof beforeSubmit,'function');
+   return start.call(this,{...input,beforeSubmit:()=>{
+    const claim=store.sqlite.prepare("SELECT id,fencing_token FROM scheduler_runs WHERE agent_id=? AND status='running'").get(agentId);
+    assert.ok(claim && store.getProviderInput(claim.id),'the immutable packet precedes the native write guard');
+    refusedRuns.push(claim);
+    if(!persistent)reject=false;
+    const getAgent=store.getAgent;
+    store.getAgent=function(id){
+     const agent=getAgent.call(this,id);
+     return id===agentId ? {...agent,role:'Controlled read mismatch at the native write boundary.'} : agent;
+    };
+    try{beforeSubmit();}finally{store.getAgent=getAgent;}
+   }});
+  };
+  t.after(()=>{CodexAppServerSession.prototype.startTurn=start;});
+
+  await withFixture(t,async f=>{
+   const chat=await f.createChat('Native contract return'),agent=await f.createIdleAgent(chat,'Worker');
+   agentId=agent.id;
+   const turns=async()=>(await native.requests()).filter(x=>x.method==='turn/start');
+   await f.send(agent.id,'Prepare the initial synthetic objective.');
+   await until(async()=>(await turns()).length===1,'initial native turn');
+   await native.sendTool('ponderosa_message',{text:'Initial work complete.'});
+   await f.settled(agent.id);
+   const accepted=store.resumeSessionState(agent.id);
+   await f.send(agent.id,objective);
+   const activation=await until(()=>store.sqlite.prepare(`SELECT a.id FROM agent_activations a
+    JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=?`)
+    .get(refusedRuns[0]?.id??''),'returned activation');
+   const state=()=>store.sqlite.prepare('SELECT state,delivery_failures,last_delivery_error,available_at FROM agent_activations WHERE id=?').get(activation.id);
+   const holds=()=>store.sqlite.prepare(`SELECT source_id FROM activation_sources WHERE activation_id=?
+    AND source_kind='settings_transition_reservation_wait'`).all(activation.id);
+   const evidence=()=>store.sqlite.prepare(`SELECT run.id,run.fencing_token,run.status,run.prompt_injection_state,
+    attached.consumed_at,i.state AS injection_state,i.submitted_at,i.acknowledged_at,i.provider_turn_id,
+    receipt.source_id AS receipt
+    FROM scheduler_run_activations attached JOIN scheduler_runs run ON run.id=attached.run_id
+    JOIN scheduler_prompt_injections i ON i.run_id=run.id AND i.kind='turn'
+    JOIN activation_sources receipt ON receipt.activation_id=attached.activation_id
+      AND receipt.source_kind='retained_prompt_admission_deferred' AND receipt.source_id=run.id
+    WHERE attached.activation_id=? ORDER BY run.created_at,run.id`).all(activation.id);
+   const checkReturns=count=>{
+    assert.equal(refusedRuns.length,count);
+    const returned=evidence();
+    assert.equal(returned.length,count);
+    for(const {fencing_token,...row} of returned){
+     const claim=refusedRuns.find(x=>x.id===row.id);
+     assert.ok(claim && fencing_token>claim.fencing_token);
+     assert.deepEqual(row,{id:claim.id,status:'cancelled',
+      prompt_injection_state:'not_injected',consumed_at:null,injection_state:'cancelled',
+      submitted_at:null,acknowledged_at:null,provider_turn_id:null,receipt:row.id});
+     assert.ok(store.getProviderInput(row.id));
+    }
+    assert.equal(state().delivery_failures,0);
+   };
+   if(persistent){
+    const [hold]=await until(()=>holds().length===1&&holds(),'one native reservation hold',9000);
+    checkReturns(3);
+    assert.equal(state().state,'retry_pending');
+    assert.match(state().last_delivery_error,/original work remains queued/);
+    assert.deepEqual(store.resumeSessionState(agent.id),accepted);
+    assert.equal((await turns()).length,1,'no provider turn after any of the three refusals');
+    const notices=async()=>f.ok(await f.api('GET','/api/notifications')).items.filter(
+     item=>item.agentId===agent.id&&item.body?.includes('Preparation repeatedly'));
+    const [notice]=await until(async()=>(await notices()).length===1&&await notices(),'one visible hold',10000);
+    await f.reopen();
+    assert.deepEqual(holds(),[hold]);
+    assert.deepEqual((await notices()).map(x=>x.id),[notice.id]);
+    await until(()=>Date.now()>Date.parse(state().available_at)+100,'ordinary retry would already be due');
+    assert.equal((await turns()).length,1,'restart adds no turn to the native protocol log');
+    checkReturns(3);
+    reject=false;
+    assert.deepEqual(holds(),[hold],'removing a transient fault alone does not bypass the saved condition');
+    f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'Use the revised synthetic guidance.'}));
+    const handoff=await until(async()=>(await turns())[1],'old context handoff',20000);
+    assert.doesNotMatch(JSON.stringify(handoff),/Deliver this exact native continuation once/);
+    await native.sendAnswer('Completed the initial objective. Retain that synthetic progress.');
+    await until(async()=>(await turns())[2],'replacement verification',20000);
+    await native.sendAnswer('Saved context verified.');
+   }
+   await until(async()=>(await turns()).find(turn=>JSON.stringify(turn).includes(objective)),'original input submitted',20000);
+   await native.sendTool('ponderosa_message',{text:'The original native continuation completed.'});
+   const detail=await f.settled(agent.id);
+   checkReturns(persistent?3:1);
+   assert.equal(state().state,'consumed');
+   assert.deepEqual(holds(),[]);
+   assert.equal((await turns()).filter(turn=>JSON.stringify(turn).includes(objective)).length,1);
+   assert.equal(detail.messages.filter(x=>x.text==='The original native continuation completed.').length,1);
+   t.diagnostic(JSON.stringify({persistent,activation:activation.id,returned:evidence(),acceptedInputs:1}));
+  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+ });
+}

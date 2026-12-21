@@ -72,7 +72,7 @@ import {
 } from "./conversation-deliveries.js";
 import { cleanupRuntimeAttachments } from "../runtime-attachments.js";
 import { leaseAgentDelivery, leaseConversationDelivery } from "../delivery-leases.js";
-import { returnUnpreparedContractClaim, transitionFingerprint } from "../context-transition-admission.js";
+import { returnSettingsContractClaim, transitionFingerprint } from "../context-transition-admission.js";
 import { prepareAgentRun, PromptContractAdmissionChanged } from "./agent-run-preparation.js";
 import { startProviderRunExecution } from "./provider-run-executor.js";
 import { canonicalDefaultReplyRoute } from "../required-reply-route.js";
@@ -1099,7 +1099,7 @@ export function registerAgentMessageRunRoute(
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
       const contractContext = { app, store, workspace, coordinationV3 };
       const returnContractClaim = (error: PromptContractAdmissionChanged) => {
-        const returned = returnUnpreparedContractClaim(contractContext, {
+        const returned = returnSettingsContractClaim(contractContext, {
           projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,
         });
         publishCoordinationV3Changed(agent.id);

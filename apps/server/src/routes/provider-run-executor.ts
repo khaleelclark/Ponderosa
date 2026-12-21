@@ -1,6 +1,6 @@
 import { newlyRestrictedRuntimeAccess } from "../provider-access-restrictions.js";
 import { restrictedInternalExceptionDiagnostic } from "../provider-exception-properties.js";
-import { hasKnownRetainedMemory } from "../context-transition-admission.js";
+import { hasKnownRetainedMemory, returnSettingsContractClaim } from "../context-transition-admission.js";
 import { pauseOwnedNativeGoal } from "../native-goal-stop.js";
 import { requireCurrentRuntimeInputAccess } from "../runtime-input-files.js";
 import { NativeHistoryAuthority } from "../native-history-authority.js";
@@ -1628,11 +1628,16 @@ export function startProviderRunExecution(
       if (ordinaryResumeRejected && !ordinaryResumeSubmitted && !v3PromptInjected &&
           activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined) {
         try {
-          coordinationV3.deferUnsubmittedContinuation(runId, activeRun.v3FencingToken, coordinationV3WorkerId);
+          const returned = returnSettingsContractClaim({ app, store, workspace, coordinationV3 }, {
+            projectId: project.id, agentId: agent.id, runId, fencingToken: activeRun.v3FencingToken,
+            continuationWorkerId: coordinationV3WorkerId,
+          });
           schedulerCancelled = true;
           agentMessageCapabilities.delete(messageCapability);
           publishMessageDeliveryChanged(agent.id);
-          app.log.info({ runId, agentId: agent.id }, "Retained prompt admission changed before native submission");
+          app.log.info({ runId, agentId: agent.id }, returned
+            ? "Retained prompt admission changed before native submission"
+            : "Scheduler claim ownership changed before the native continuation return");
           return;
         } catch {
           if (coordinationV3.isSchedulerRunCancelled(runId)) { schedulerCancelled = true; return; }
