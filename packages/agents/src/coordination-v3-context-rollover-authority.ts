@@ -1001,7 +1001,13 @@ export class CoordinationV3ContextRolloverAuthority {
         AND (? IS NULL OR project_id = ?)
       ORDER BY updated_at, id
     `).all(projectId ?? null, projectId ?? null) as RolloverRow[];
-    return rows.map((row) => this.view(row));
+    return rows.map(row => {
+      const rollover = this.view(row);
+      if (rollover.state === "session_retiring" && this.settingsTransition(rollover.id)) {
+        rollover.retirementWaitReason = this.settingsRetirementWait(rollover);
+      }
+      return rollover;
+    });
   }
 
   cancelledReplacements(): ContextRolloverV3[] {
@@ -1203,12 +1209,8 @@ export class CoordinationV3ContextRolloverAuthority {
       if (hasUnresolvedHumanSteering(this.sqlite, current.sourceRunId)) return current;
       let transition = this.settingsTransition(input.id);
       if (transition) {
-        if (this.hasOwnedDelegation(current)) return current;
+        if (this.settingsRetirementWait(current)) return current;
         if (this.hasOutstandingDecisionWait(current)) {
-          const activationId = transition.activationId;
-          if (!this.settingsTransitionUnsubmittedActivation({ ...current, activationId }) ||
-              !this.hasOutstandingDecisionWait(current, activationId) ||
-              this.hasOutstandingDecisionWait(current, activationId, true)) return current;
           // Confirmation carries no task sources. The exact answer stays
           // queued until the fresh provider session has been verified.
           transition = this.settingsForDecisionConfirmation(current, transition);
@@ -1351,10 +1353,16 @@ export class CoordinationV3ContextRolloverAuthority {
     }
   }
 
+  private settingsRetirementWait(r: ContextRolloverV3): ContextRolloverV3["retirementWaitReason"] {
+    if (this.hasOutstandingDecisionWait(r, undefined, true)) return "decision";
+    if (this.hasUnsettledDelegation(r)) return "delegation";
+    return undefined;
+  }
+
   /** A satisfied initial receipt is not task completion while its exact
    * Decision remains outstanding. Only the latest live scoped owner counts;
    * an answer wake must name that blocker in both provenance and payload. */
-  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string, other = false): boolean {
+  private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string, ignoreQueuedAnswers = false): boolean {
     if (this.inheritedTaskIsTerminal(r)) return false;
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM required_reply_obligations origin
       JOIN scheduler_runs source_run ON source_run.id = origin.run_id AND source_run.status <> 'cancelled'
@@ -1371,11 +1379,18 @@ export class CoordinationV3ContextRolloverAuthority {
         AND latest.blocking_decision_id IS NOT NULL
         AND (latest.state IN ('pending','recovery_pending','retried') OR (latest.delivery_phase = 'initial' AND latest.state = 'satisfied'))
         AND json_extract(latest.reply_authority_json, '$.intent') IN ('broadcast','direct_to_user')
-        AND (? IS NULL OR ? = EXISTS (SELECT 1 FROM agent_activations wake
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM agent_activations wake
           JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
           WHERE wake.id = ? AND wake.agent_id = latest.agent_id AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
-            AND provenance.source_id = latest.blocking_decision_id AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id)) LIMIT 1`)
-      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, other ? 0 : 1, activationId ?? null));
+            AND provenance.source_id = latest.blocking_decision_id AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id))
+        AND (? = 0 OR NOT EXISTS (SELECT 1 FROM agent_activations wake
+          JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
+          WHERE wake.kind = 'human_message' AND wake.agent_id = latest.agent_id
+            AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
+            AND provenance.source_id = latest.blocking_decision_id
+            AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id
+            AND ${transitionUnsubmittedActivationSql('wake')})) LIMIT 1`)
+      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, activationId ?? null, ignoreQueuedAnswers ? 1 : 0));
   }
 
   private hasOwnedDelegation(r: ContextRolloverV3, outstanding = false): boolean {
@@ -1390,15 +1405,22 @@ export class CoordinationV3ContextRolloverAuthority {
       sourceActivationId: root.source_activation_id, projectId: r.projectId,
       agentId: r.agentId, scopeKey: r.scopeKey, runId: r.sourceRunId,
     }));
-    // Agent-owned work without an operator reply root still retains its own
-    // pending dependencies, but never acquires operator routing authority.
+    return this.hasUnsettledDelegation(r);
+  }
+
+  /** A settings confirmation can precede delivery of settled results. Only
+   * actual Requests or Joins still in flight keep the old task waiting. */
+  private hasUnsettledDelegation(r: ContextRolloverV3): boolean {
+    if (this.inheritedTaskIsTerminal(r)) return false;
+    const origins = JSON.stringify(taskOriginRunIds(this.sqlite, r.sourceRunId));
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM coordination_requests
-      WHERE origin_run_id IN (SELECT value FROM json_each(?))
+      WHERE origin_run_id IN (SELECT value FROM json_each(?)) AND project_id = ? AND requester_agent_id = ?
         AND COALESCE(json_extract(payload_json, '$.completionMode'), '') <> 'record'
-        AND state NOT IN ('completed','failed','cancelled','superseded','expired','outcome_unknown')
+        AND state NOT IN (SELECT value FROM json_each(?))
       UNION ALL SELECT 1 FROM coordination_joins
-      WHERE origin_run_id IN (SELECT value FROM json_each(?)) AND state = 'open' LIMIT 1`)
-      .get(JSON.stringify(origins), JSON.stringify(origins)));
+      WHERE origin_run_id IN (SELECT value FROM json_each(?)) AND project_id = ? AND owner_agent_id = ?
+        AND state = 'open' LIMIT 1`)
+      .get(origins, r.projectId, r.agentId, JSON.stringify([...TERMINAL_REQUEST_STATES]), origins, r.projectId, r.agentId));
   }
 
   private inheritedTaskIsTerminal(r: ContextRolloverV3): boolean {

@@ -189,6 +189,7 @@ export interface ContextRolloverV3 {
   visibleResponseCommitted: boolean;
   /** Old process retirement is complete, but task continuity awaits a canonical delegation wake. */
   continuityWaiting: boolean;
+  retirementWaitReason?: "delegation" | "decision";
   handoffCommittedAt?: string;
   sessionRetiringAt?: string;
   continuationReadyAt?: string;

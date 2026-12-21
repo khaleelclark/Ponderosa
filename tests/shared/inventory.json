@@ -2043,6 +2043,14 @@
       "origin": "Claude managed transitions verify exact session and input before continuity"
     },
     {
+      "path": "tests/context-recovery/delegation-settings-transition.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server and inert Codex",
+      "origin": "A native Chat with three workers preserves exact Join, Decision and human wakes through a settings transition"
+    },
+    {
       "path": "tests/context-recovery/managed-settings-transition.test.mjs",
       "feature": "context-recovery",
       "lane": "server",

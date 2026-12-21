@@ -1212,6 +1212,17 @@ export class CoordinationV3Store {
     backfillPromptInjectionMembership(this.sqlite);
     this.repairRunAdmissionDecisions(now);
     this.sqlite.transaction(() => this.activationLifecycle.settleUnauthorizedPendingActivations(now))();
+    // Pending task wakes cannot lease during retirement, so use the admission
+    // maintenance pass even when no activation for this owner is runnable.
+    const retiring = this.sqlite.prepare(`SELECT rollover.id FROM agents owner
+      CROSS JOIN context_rollovers rollover ON rollover.agent_id = owner.id
+      WHERE owner.deleted_at IS NULL AND rollover.state = 'session_retiring' AND EXISTS (
+        SELECT 1 FROM activation_sources source JOIN agent_activations handoff ON handoff.id = source.activation_id
+        WHERE source.source_kind = 'context_rollover' AND source.source_id = rollover.id
+          AND handoff.kind = 'context_rollover_handoff' AND json_type(handoff.payload_json, '$.settingsTransition') = 'object'
+      ) AND NOT EXISTS (SELECT 1 FROM scheduler_runs run
+        WHERE run.agent_id = rollover.agent_id AND run.status IN ('leased','running'))`).all() as Array<{ id: string }>;
+    for (const rollover of retiring) this.prepareContextRolloverContinuation({ id: rollover.id, now });
   }
 
   leaseNextRun(input: {

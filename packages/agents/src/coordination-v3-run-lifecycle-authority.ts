@@ -95,7 +95,24 @@ export class CoordinationV3RunLifecycleAuthority {
       this.restoreUninjectedDecisionRoots(runId, now);
       const fence = this.support.nextFence(String(run.agent_id));
       this.sqlite.prepare(`UPDATE scheduler_runs SET status = 'cancelled', fencing_token = ?, side_effects_fenced_at = ?, updated_at = ?, terminal_at = ? WHERE id = ?`).run(fence, now, now, now, runId);
-      this.sqlite.prepare(`UPDATE agent_activations SET state = CASE WHEN delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ? WHERE state = 'attached' AND id IN (SELECT activation_id FROM scheduler_run_activations WHERE run_id = ?)`).run(now, now, runId);
+      const activationAttempts = this.sqlite.prepare(`SELECT current.activation_id, (
+        SELECT count(*) FROM (
+          SELECT 1 FROM scheduler_run_activations previous JOIN scheduler_runs prior ON prior.id = previous.run_id
+          WHERE previous.activation_id = current.activation_id AND prior.status = 'cancelled'
+            AND prior.started_at IS NULL AND prior.prompt_injection_state = 'not_injected'
+          LIMIT 8
+        )
+      ) AS returns FROM scheduler_run_activations current WHERE current.run_id = ?`)
+        .all(runId) as Array<{ activation_id: string; returns: number }>;
+      const release = this.sqlite.prepare(`UPDATE agent_activations
+        SET state = CASE WHEN delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ?
+        WHERE id = ? AND state = 'attached'`);
+      // Keep the delivery budget untouched. Back off repeated claim returns
+      // using the durable attachment history, including across restart.
+      for (const activation of activationAttempts) {
+        const delay = activation.returns < 2 ? 0 : Math.min(30_000, 500 * 2 ** (activation.returns - 2));
+        release.run(new Date(Date.parse(now) + delay).toISOString(), now, activation.activation_id);
+      }
       this.sqlite.prepare("UPDATE scheduler_prompt_injections SET state = 'cancelled', updated_at = ?, terminal_at = ? WHERE run_id = ? AND state = 'pending'").run(now, now, runId);
     })();
   }

@@ -3,6 +3,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {withFixture} from '../shared/fixture.mjs';
 import {AgentStore,CoordinationV3Store} from '../../packages/agents/dist/index.js';
 import {independentProviderSwitchInput,reconcileSettingsTransitionReservations} from '../../apps/server/dist/context-transition-admission.js';
 
@@ -70,4 +71,38 @@ test('provider-switch reconciliation preserves exact input eligibility and settl
  assert.equal(fingerprints,0);
  assert.ok(db.prepare(`SELECT 1 FROM activation_sources
   WHERE activation_id='cancelled' AND source_kind='settings_transition_reservation_wait' AND source_id='saved-hold'`).get());
+});
+
+test('returned scheduler claims back off across Engine restart without spending delivery attempts', async t=>{
+ let store;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Claim return');
+  const agent=await f.createIdleAgent(chat,'Claim owner');
+  await f.send(agent.id,'Retain this delivery while preparation defers.');
+  const at=Date.parse('2030-01-01T00:00:00Z');
+  const time=offset=>new Date(at+offset).toISOString();
+  const lease=(offset)=>coordination.leaseNextRun({workerId:'fixture',leaseMs:10_000,coalesceLimit:1,now:time(offset)});
+  let coordination=new CoordinationV3Store(store.sqlite);
+  const first=lease(0);
+  assert.equal(first.agentId,agent.id);
+  const activationId=first.activations[0].id;
+  coordination.deferUninjectedRun(first.runId,first.fencingToken,time(10));
+  assert.throws(()=>coordination.deferUninjectedRun(first.runId,first.fencingToken,time(11)),/stale run fencing token/i);
+  const second=lease(10);
+  assert.equal(second.activations[0].id,activationId);
+  coordination.deferUninjectedRun(second.runId,second.fencingToken,time(20));
+  assert.equal(lease(519),undefined);
+  await f.reopen();
+  coordination=new CoordinationV3Store(store.sqlite);
+  assert.equal(lease(519),undefined);
+  const third=lease(520);
+  assert.equal(third.activations[0].id,activationId);
+  coordination.deferUninjectedRun(third.runId,third.fencingToken,time(530));
+  assert.equal(lease(1529),undefined);
+  const fourth=lease(1530);
+  assert.equal(fourth.activations[0].id,activationId);
+  assert.deepEqual(store.sqlite.prepare('SELECT state,delivery_failures FROM agent_activations WHERE id=?').get(activationId),
+   {state:'attached',delivery_failures:0});
+  assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND status='cancelled' AND prompt_injection_state='not_injected'").get(agent.id).n,3);
+ },{startDrained:true,storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });

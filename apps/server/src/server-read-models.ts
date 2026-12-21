@@ -830,19 +830,24 @@ export function createServerReadModels(context: ReadModelContext) {
         promptInjectionState: run.promptInjectionState,
       }]] as const : [];
     }));
-    const durableRolloverAgents = new Map(
-      coordinationV3.activeContextRollovers(scope.type === "project" ? scope.id : undefined)
-        .filter((rollover) => agents.some((agent) => agent.id === rollover.agentId))
-        .map((rollover) => [rollover.agentId, rollover.updatedAt]),
-    );
+    const durableRollovers = coordinationV3.activeContextRollovers(scope.type === "project" ? scope.id : undefined)
+      .filter(rollover => agents.some(agent => agent.id === rollover.agentId));
+    const retirementWaits = new Set<string>();
+    const compactingAgents = new Map(scheduledSessionRollovers);
+    for (const rollover of durableRollovers) {
+      if (rollover.retirementWaitReason) {
+        retirementWaits.add(rollover.agentId);
+        compactingAgents.delete(rollover.agentId);
+      } else compactingAgents.set(rollover.agentId, rollover.updatedAt);
+    }
     const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
     const projection = projectAgentHealth({
       scope,
       agents,
       activeRuns: ownership,
       preparingRuns,
-      compactingAgents: new Map([...scheduledSessionRollovers, ...durableRolloverAgents]),
-      availability: (agentId) => coordinationV3.getAgentAvailability(agentId),
+      compactingAgents,
+      availability: agentId => retirementWaits.has(agentId) ? "waiting" : coordinationV3.getAgentAvailability(agentId),
       contextRecovery:agentId=>{
         const recovery=coordinationV3.contextRecovery.active(agentId),boundary=recovery??store.uncertainProviderContextRecoveryBoundary(agentId);
         if(!boundary)return undefined;

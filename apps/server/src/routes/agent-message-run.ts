@@ -1127,7 +1127,7 @@ export function registerAgentMessageRunRoute(
           coordinationV3.deferUninjectedRun(v3SchedulerRunId,v3FencingToken);
           publishCoordinationV3Changed(agent.id);
           notifyScheduler();
-          return reply.code(409).send({error:error.message,queued:true});
+          return reply.code(409).send({error:error.message,queued:true,claimReturned:true});
         }
         throw error;
       }
@@ -1238,17 +1238,17 @@ export function registerAgentMessageRunRoute(
       if (isClosed()) {
         coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
-        return reply.code(409).send({ error: "Server is shutting down; work remains queued", queued: true });
+        return reply.code(409).send({ error: "Server is shutting down; work remains queued", queued: true, claimReturned: true });
       }
       const branchHeld = branchAdmissionHoldsRun(store.sqlite, runId);
       if (branchHeld || resourceHeld || !runContext.providerEnabled(runtimeEngineId)) {
         coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
         publishCoordinationV3Changed(agent.id);
-        if (branchHeld) return reply.code(409).send({ error: "Branch admission is held by the host", queued: true });
-        if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true });
+        if (branchHeld) return reply.code(409).send({ error: "Branch admission is held by the host", queued: true, claimReturned: true });
+        if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true, claimReturned: true });
         const error = new ProviderDisabledError(runtimeEngineId);
-        return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true });
+        return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true, claimReturned: true });
       }
       try {
         coordinationV3.markRunStarted(runId, v3FencingToken!);

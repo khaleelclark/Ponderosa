@@ -393,8 +393,10 @@ export async function requestSettingsTransition(input: {
 }):Promise<boolean> {
  const {app,opts,store,coordinationV3,workspace,engines,engineAuthStatuses,cachedModelOptions,excludedAgentIds,candidate}=input;
  if(!candidate)return true;
- const pending=coordinationV3.pendingActivations(candidate.projectId).find(item=>item.id===candidate.activationId);
- if(!pending||pending.agentId!==candidate.agentId||!['pending','retry_pending'].includes(pending.state))return true;
+ const pending=store.sqlite.prepare(`SELECT id,agent_id AS agentId,project_id AS projectId,kind
+  FROM agent_activations WHERE id=? AND project_id=? AND agent_id=? AND scope_key=?
+   AND state IN ('pending','retry_pending')`).get(candidate.activationId,candidate.projectId,candidate.agentId,candidate.scopeKey) as {id:string;agentId:string;projectId:string;kind:string}|undefined;
+ if(!pending)return true;
  const ordinaryAdmission=pending.kind==='human_message'||pending.kind==='coordination_request';
  const candidateAgent=store.getAgent(pending.agentId);
  // This exact informational answer was recovered from a drained process.
@@ -417,13 +419,13 @@ export async function requestSettingsTransition(input: {
  const uncertain=candidateAgent && store.uncertainProviderContextRecoveryBoundary(candidateAgent.id);
  if(uncertain?.scopeKey===candidate.scopeKey && uncertain.projectId===pending.projectId) historicalSources.add(uncertain.sourceRunId);
  const historicalWork=coordinationV3.wakesInterruptedProviderWork(pending.id,historicalSources);
- // Other same-Chat work can open a Run, but only a model change sends it through settings admission.
- const checkQueuedModel=Boolean(nativeAdapter&&candidateAgent&&store.resumeSessionState(pending.agentId)&&
+ // Same-Chat wakes must pass the same retained contract check before leasing.
+ const checkQueuedContract=Boolean(nativeAdapter&&candidateAgent&&store.resumeSessionState(pending.agentId)&&
    candidate.scopeKey===`conversation:${candidateAgent.conversationId}`&&
    !pending.kind.startsWith('context_rollover_')&&!coordinationV3.activeContextRollover(pending.agentId)&&
    !store.sqlite.prepare('SELECT 1 FROM agent_pause_recoveries WHERE activation_id=?').get(pending.id)&&
    !store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'").get(pending.id));
- if(!ordinaryAdmission&&!providerSwitch&&!historicalWork&&!checkQueuedModel)return true;
+ if(!ordinaryAdmission&&!providerSwitch&&!historicalWork&&!checkQueuedContract)return true;
  let shouldHold=false;
  const localHolds=unrecordedHolds.get(coordinationV3)??new Map<string,string>();unrecordedHolds.set(coordinationV3,localHolds);
  let currentFingerprint:string;
@@ -445,7 +447,7 @@ export async function requestSettingsTransition(input: {
    const payload=row?JSON.parse(row.payload_json) as {dispatch?:{engine?:unknown;model?:unknown;effort?:unknown;speed?:unknown}}:undefined;
    const dispatch=payload?.dispatch,agent=candidateAgent,project=agent&&store.getChatContext(agent.conversationId);
    let queuedPacket:ReturnType<AgentStore['acceptedProviderSessionInput']>;
-   if(checkQueuedModel&&row&&agent&&(typeof dispatch?.engine!=='string'||dispatch.engine===agent.activeEngine)){
+   if(checkQueuedContract&&row&&agent&&(typeof dispatch?.engine!=='string'||dispatch.engine===agent.activeEngine)){
     try{queuedPacket=store.acceptedProviderSessionInput(agent.id);}
     catch(cause){return hold(freshFailureDiagnostic(cause,'Saved context evidence is unavailable; Ponderosa retains the original work.'),true);}
    }
@@ -456,7 +458,6 @@ export async function requestSettingsTransition(input: {
       ? settingsTransitionTarget(agent,project,selectedAdapter,workspace.getPreferences(),
           cachedModelOptions(selectedAdapter,project.id),dispatch).targetModel : undefined;
    const queuedModelChanged=Boolean(queuedModel&&queuedModel!==queuedContract?.model);
-   if(!ordinaryAdmission&&!providerSwitch&&!historicalWork&&!queuedModelChanged)return true;
    shouldHold=queuedModelChanged;
    if(historicalWork)
     return hold('An earlier provider Run has an uncertain outcome. Its task remains in history without automatic replay.',true);
