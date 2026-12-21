@@ -911,7 +911,7 @@ export function useWorkspaceStream(
         }
       }
       if (event.type === "provider_status_changed") {
-        if (!event.usageCreditsInvalidated) engineStatusRefresh.schedule();
+        if (!event.usageCreditsInvalidated || event.authenticationObserved) engineStatusRefresh.schedule();
         return;
       }
       if (event.type === "preferences_updated") return;

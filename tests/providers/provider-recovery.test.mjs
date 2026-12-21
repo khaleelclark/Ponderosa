@@ -1529,6 +1529,61 @@ test('Codex credit account checks use only read-only account RPC and close the o
   assert.ok(handles.every(handle=>!handle.isAlive()));
 });
 
+test('a proactive Codex auth failure revokes its captured credit proof while preserving the auth fallback', async t => {
+  const { EngineAuthStatusCache } = await import('../../apps/server/dist/engine-auth-cache.js');
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const changes = [];
+  let duplicateRevocations = 0, probes = 0, quotaReads = 0;
+  const usage = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,()=>duplicateRevocations++);
+  t.after(() => usage.shutdown());
+  const auth = new EngineAuthStatusCache(id=>changes.push({id}), id=>{
+    const revoke = usage.captureCreditRevocation();
+    return (authenticated,billingMode) => changes.push({id,authenticated,revoked:(!authenticated||billingMode==='api')&&revoke(false)});
+  });
+  const identity = {fingerprint:'fixture-account'};
+  const target = {displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login',
+    adapter:{id:'codex', async readProviderUsageAccountIdentity(){return identity;},
+      async readProviderUsageSnapshot(){
+        ++quotaReads;
+        return {identity,usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+          credits:{hasCredits:true,unlimited:false,balance:'12.00'},rateLimitReachedType:'rate_limit_reached'}})};
+      }}};
+  const signedIn = async () => ({authenticated:true,billingMode:'subscription'});
+  const unknown = {authenticated:false,status:'unknown',reason:'probe_failed'};
+  await auth.get('codex',signedIn);
+  usage.refresh(target,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(usage.pendingCount(),0);
+  t.mock.timers.tick(26_000);
+  assert.equal((await usage.read(target)).data.credits.balance,'12.00');
+  auth.refreshBeforeExpiry('codex',async()=>{++probes;return unknown;});
+  auth.refreshBeforeExpiry('codex',async()=>{++probes;return unknown;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(changes.length,2);
+  assert.equal(auth.snapshot('codex').authenticated,true);
+  assert.deepEqual(changes[1],{id:'codex',authenticated:false,revoked:true});
+  assert.equal(probes,1);
+
+  t.mock.timers.tick(5_000);
+  await auth.get('codex',signedIn);
+  t.mock.timers.tick(26_000);
+  await usage.read(target);
+  const pending = Promise.withResolvers();
+  auth.refreshBeforeExpiry('codex',()=>{++probes;return pending.promise;});
+  const newer = await usage.read(target);
+  pending.resolve(unknown);
+  assert.equal(newer.data.credits.balance,'12.00');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(changes.length,4);
+  assert.deepEqual(changes[3],{id:'codex',authenticated:false,revoked:false});
+  assert.equal(auth.snapshot('codex').authenticated,true);
+  assert.equal(probes,2);
+  assert.equal(quotaReads,1);
+  assert.equal(duplicateRevocations,0);
+  t.diagnostic('2 proactive probes, 1 combined credit revocation, 0 duplicate revocations, 1 quota read');
+});
+
 test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
   const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
   const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');

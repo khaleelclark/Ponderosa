@@ -334,7 +334,11 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       ? await engineAuthStatuses.get(registration.adapter.id, registration.authStatus)
       : { authenticated: true, detail: "authenticated provider" };
     if (!enabled || !auth.authenticated) {
-      providerUsage.invalidateUnavailable(registration.adapter.id);
+      // The auth probe already fenced an unknown observation against the
+      // credit proof it began under. A late waiter must not clear newer data.
+      if (registration.adapter.id !== "codex" || auth.status !== "unknown") {
+        providerUsage.invalidateUnavailable(registration.adapter.id);
+      }
       return {
         adapter: registration.adapter,
         displayName: registration.adapter.displayName,
@@ -362,11 +366,12 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     registration: EngineRegistration,
     refresh: "none" | "stale" | "force" = "none",
   ): Promise<ProviderUsageStateDto> => {
+    const revoke = registration.adapter.id === "codex" ? providerUsage.captureCreditRevocation() : undefined;
     try {
       const target = await providerUsageTarget(registration);
       return await providerUsage.read(target, refresh);
     } catch (error) {
-      if (registration.adapter.id === "codex") providerUsage.invalidateCreditAuthority();
+      revoke?.();
       const target: ProviderUsageTarget = {
         adapter: registration.adapter,
         displayName: registration.adapter.displayName,

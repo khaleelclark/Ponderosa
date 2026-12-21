@@ -18,6 +18,7 @@ const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-qualification-'));
 const reads={codex:0,claude:0};
 let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false, identityKnown=true;
 let accountReads=0, identityHold;
+let proactiveProbe;
 const accountLabel=()=>account+'@example.invalid';
 const accountIdentity=()=>({fingerprint:account,accountLabel:accountLabel()});
 const adapter=id=>({
@@ -56,7 +57,14 @@ const app=createServer({
   dataDir:path.join(root,'data'),allowedBrowseRoots:[root],logger:false,
   webDist:fileURLToPath(new URL('../../apps/web/dist',import.meta.url)),
   engines:[codex,claude].map(adapter=>({adapter,isInstalled:()=>true,
-    authStatus:async()=>adapter.id==='codex' ? parseCodexLoginStatus('Logged in using ChatGPT') : {authenticated:true},
+    authStatus:async options=>{
+      if(adapter.id!=='codex')return {authenticated:true};
+      if(options?.proactiveAuthRefresh&&proactiveProbe){
+        proactiveProbe.starts++;
+        return proactiveProbe.result.promise;
+      }
+      return parseCodexLoginStatus('Logged in using ChatGPT');
+    },
     availabilityProbe:async()=>({available:true})})),
 });
 let browser;
@@ -119,6 +127,39 @@ try {
 
       const balanceText=page.getByText('1,234.57',{exact:true});
       const creditLabel=page.locator('[aria-label="Open Provider Usage: Codex · Credits"]');
+      if(product==='Ponderosa'&&!phone){
+        const codexAuth=async ()=>(await api('GET','/api/engines')).find(item=>item.id==='codex');
+        const initial=await codexAuth();
+        const clock=Date.now;
+        const beforeProbe=accountReads;
+        const probe={starts:0,result:Promise.withResolvers()};
+        proactiveProbe=probe;
+        try{
+          Date.now=()=>Date.parse(initial.authObservedAt)+26_000;
+          const whilePending=await codexAuth();
+          assert.equal(whilePending.authentication,'authenticated');
+          assert.equal(whilePending.authObservedAt,initial.authObservedAt);
+          assert.equal(probe.starts,1);
+        }finally{
+          Date.now=clock;
+          probe.result.resolve({authenticated:false,status:'unknown',reason:'probe_failed',source:'cli_status'});
+        }
+        await balanceText.waitFor({state:'hidden',timeout:5_000});
+        assert.equal(await creditLabel.count(),0);
+        await page.getByText('100% used',{exact:true}).waitFor();
+        const fallback=await codexAuth();
+        assert.equal(fallback.authentication,'authenticated');
+        assert.equal(fallback.authObservedAt,initial.authObservedAt);
+        const additionalAccountReadsBeforeClearing=accountReads-beforeProbe;
+        assert.equal(additionalAccountReadsBeforeClearing,0);
+        assert.equal(probe.starts,1);
+        proactiveProbe=undefined;
+        await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
+        await openUsage();
+        await balanceText.waitFor();
+        console.log(JSON.stringify({proactiveUnknownClearedBeforeExpiry:true,cachedAuthPreserved:true,
+          proactiveProbes:probe.starts,additionalAccountReadsBeforeClearing}));
+      }
       const beforeIdle=accountReads;
       account='fixture-b';
       await page.clock.fastForward(PROVIDER_CREDIT_AUTHORITY_MS+1_000);

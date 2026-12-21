@@ -38,6 +38,7 @@ interface ProviderUsageOperation {
 }
 
 interface CreditAccountCheck {
+  proof: symbol;
   usageGeneration: number | undefined;
   accountGeneration: number;
   startedAt: number;
@@ -121,6 +122,7 @@ export class ProviderUsageCache {
   private readonly identityChecks = new Set<Promise<ProviderUsageAccountIdentity | undefined>>();
   private creditCheck?: CreditAccountCheck;
   private creditAccountGeneration = 0;
+  private latestCreditProof?: symbol;
   private creditsExposed = false;
   private closed = false;
 
@@ -156,6 +158,7 @@ export class ProviderUsageCache {
       return this.state(target);
     }
     this.creditsExposed = true;
+    this.latestCreditProof = check.proof;
     return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt });
   }
 
@@ -172,7 +175,7 @@ export class ProviderUsageCache {
     const startedAt = Date.now();
     const result = this.readAccountIdentity(target, () =>
       usageGeneration === this.generations.get(target.adapter.id) && accountGeneration === this.creditAccountGeneration);
-    const check = { usageGeneration, accountGeneration, startedAt, result };
+    const check = { proof: Symbol(), usageGeneration, accountGeneration, startedAt, result };
     this.creditCheck = check;
     this.identityChecks.add(result);
     const settled = () => {
@@ -183,15 +186,24 @@ export class ProviderUsageCache {
     return check;
   }
 
-  invalidateCreditAuthority(): void {
-    this.creditAccountGeneration++;
-    this.clearExposedCredits();
+  /** Bind an authentication probe's eventual refusal to the credit proof it began under. */
+  captureCreditRevocation(): (publish?: boolean) => boolean {
+    const generation = this.creditAccountGeneration;
+    const proof = this.latestCreditProof;
+    return (publish = true) => !this.closed && generation === this.creditAccountGeneration
+      && proof === this.latestCreditProof && this.invalidateCreditAuthority(publish);
   }
 
-  private clearExposedCredits(): void {
-    if (!this.creditsExposed) return;
+  invalidateCreditAuthority(publish = true): boolean {
+    this.creditAccountGeneration++;
+    return this.clearExposedCredits(publish);
+  }
+
+  private clearExposedCredits(publish = true): boolean {
+    if (!this.creditsExposed) return false;
     this.creditsExposed = false;
-    this.reportCreditInvalidation?.();
+    if (publish) this.reportCreditInvalidation?.();
+    return true;
   }
 
   private state(

@@ -472,7 +472,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const organizationEnvelopeStates = new Map<string, { sessionId: string; hash: string }>();
   let wakeProviderScheduler: (() => void) | undefined;
   let wakeAssistantSetup: (() => void) | undefined;
-  const providerStatusChanged = (engineId?: string) => { appendWorkspace({ type: "provider_status_changed", ...(engineId ? { engineId } : {}) }); wakeProviderScheduler?.(); wakeAssistantSetup?.(); };
+  const providerStatusChanged = (engineId?: string, creditsInvalidated = false) => {
+    appendWorkspace({
+      type: "provider_status_changed",
+      ...(engineId ? { engineId } : {}),
+      ...(creditsInvalidated ? { usageCreditsInvalidated: true, authenticationObserved: true } : {}),
+    });
+    wakeProviderScheduler?.();
+    wakeAssistantSetup?.();
+  };
   const resourceAdmission = new ResourceAdmission(opts.resourceAdmission ?? {
     enabled: process.env.PONDEROSA_RESOURCE_ADMISSION !== "off",
     strictDiskPressure: process.env.PONDEROSA_RESOURCE_DISK_PRESSURE === "strict",
@@ -494,12 +502,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   }, () => {
     appendWorkspace({ type: "provider_status_changed", engineId: "codex", usageCreditsInvalidated: true });
   });
-  const engineAuthStatuses = new EngineAuthStatusCache((id) => {
-    const auth = engineAuthStatuses.snapshot(id);
-    if (id === "codex" && (auth.authenticated !== true || auth.billingMode === "api")) {
-      providerUsage.invalidateCreditAuthority();
-    }
-    providerStatusChanged(id);
+  const engineAuthStatuses = new EngineAuthStatusCache(providerStatusChanged, (id) => {
+    if (id !== "codex") return undefined;
+    const revoke = providerUsage.captureCreditRevocation();
+    return (authenticated, billingMode) => {
+      providerStatusChanged(id, (!authenticated || billingMode === "api") && revoke(false));
+    };
   });
   const providerEnabled = (engineId: string): boolean => workspace.getPreferences().providerAvailability[engineId] !== false;
   const {
