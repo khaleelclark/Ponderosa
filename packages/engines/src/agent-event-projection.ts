@@ -290,7 +290,7 @@ export function projectAgentEvent(value: unknown): AgentEvent {
     "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "command", "cwd", "callId", "path", "kind", "diff", "passed", "summary", "status",
     "controlOwner", "controlEpoch", "url", "title", "reason", "actor", "action", "level", "text", "artifactId",
     "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "message", "code",
-    "explanation", "steps", "providerTurnId", "operationAlias", "itemId", "phase", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
+    "explanation", "steps", "providerTurnId", "operationAlias", "itemId", "phase", "finalSnapshot", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
   ])], budget, 0);
   const type = enumeration(envelope, "type", [
     "native_plan", "native_diff", "native_review", "work_start", "response_text", "session", "context_usage", "context_rollover_seed_overflow", "context_rollover_completed", "text", "reasoning",
@@ -326,12 +326,13 @@ export function projectAgentEvent(value: unknown): AgentEvent {
         ...(callId === undefined ? {} : { callId }) };
     }
     case "response_text": {
-      const row = exact(value, ["providerTurnId", "itemId", "phase", "kind", "text"], budget);
+      const row = exact(value, ["providerTurnId", "itemId", "phase", "kind", "text", "finalSnapshot"], budget);
+      const phase = enumeration(row, "phase", ["final_answer", "commentary", "unknown"] as const, budget, 2);
+      const kind = enumeration(row, "kind", ["start", "delta", "complete"] as const, budget, 2);
+      const finalSnapshot = optionalBoolean(row, "finalSnapshot", budget, 2);
       return { type, providerTurnId: identifier(row, "providerTurnId", budget, 2),
-        itemId: identifier(row, "itemId", budget, 2),
-        phase: enumeration(row, "phase", ["final_answer", "commentary", "unknown"] as const, budget, 2),
-        kind: enumeration(row, "kind", ["start", "delta", "complete"] as const, budget, 2),
-        text: string(row, "text", budget, 2) };
+        itemId: identifier(row, "itemId", budget, 2), phase, kind, text: string(row, "text", budget, 2),
+        ...(finalSnapshot && phase === "final_answer" && kind === "complete" ? { finalSnapshot: true } : {}) };
     }
     case "session": {
       const row = exact(value, ["sessionId"], budget);

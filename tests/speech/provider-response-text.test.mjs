@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CodexResponseText, projectAgentEvent, mapCodexAppServerNotification } from '../../packages/engines/dist/index.js';
+import { claudeStreamEventMapper } from '../../packages/engines/dist/claude-stream-events.js';
 const start = (map,id='turn') => map.map('turn/started',{threadId:'thread',turn:{id}});
 const item = (id='item',phase='final_answer',text='')=>({type:'agentMessage',id,phase,text});
 test('qualified ordered Unicode deltas reconcile with completed snapshot, never generic Work log',()=>{
@@ -11,6 +12,7 @@ test('qualified ordered Unicode deltas reconcile with completed snapshot, never 
  assert.deepEqual(events.map(e=>e.kind),['start','delta','delta','complete']);
  assert.deepEqual(events.map(e=>projectAgentEvent(e)),events);
  assert.equal(events[3].text,'Café 你好. Tail');
+ assert.deepEqual(events.map(e=>e.finalSnapshot),[undefined,undefined,undefined,true]);
  assert.deepEqual(map.map('item/agentMessage/delta',{threadId:'thread',turnId:'turn',itemId:'item',delta:'late'}),[]);
 });
 test('foreign threads/turns, unknown items, reasoning and tool outputs never qualify',()=>{
@@ -24,6 +26,16 @@ test('missing phase stays unknown; completed phase can qualify only the complete
  assert.equal(map.map('item/started',{threadId:'thread',turnId:'turn',item:item('x',null)})[0].phase,'unknown');
  assert.equal(map.map('item/agentMessage/delta',{threadId:'thread',turnId:'turn',itemId:'x',delta:'hi'})[0].phase,'unknown');
  start(map,'next');assert.deepEqual(map.map('item/completed',{threadId:'thread',turnId:'turn',item:item('x','final_answer','late')}),[]);
+});
+test('Claude final proof requires a successful result from the matched native session',()=>{
+ const map=claudeStreamEventMapper();
+ map({type:'system',subtype:'init',session_id:'session'});
+ const result={type:'result',subtype:'success',is_error:false,session_id:'session',result:'Exact final'};
+ for(const patch of [{session_id:'other'},{is_error:true},{subtype:'error_during_execution'}])
+  assert.equal(map({...result,...patch}).some(event=>event.finalSnapshot===true),false);
+ const final=map(result).find(event=>event.type==='response_text');
+ assert.equal(final?.finalSnapshot,true);
+ assert.deepEqual(projectAgentEvent(final),final);
 });
 test('new normalized candidate is closed and accessor-free',()=>{
  const good={type:'response_text',providerTurnId:'t',itemId:'i',phase:'unknown',kind:'delta',text:'hi'};

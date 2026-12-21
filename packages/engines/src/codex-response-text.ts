@@ -33,6 +33,6 @@ export class CodexResponseText {
     const text = kind === "delta" ? p.delta : item.text;
     if (kind === "complete") this.items.delete(id);
     return typeof text === "string" ? [{ type: "response_text", providerTurnId: this.turn,
-      itemId: id, phase, kind, text }] : [];
+      itemId: id, phase, kind, text, ...(kind === "complete" && phase === "final_answer" ? { finalSnapshot: true as const } : {}) }] : [];
   }
 }

@@ -96,7 +96,7 @@ function Gate({gate,label,visit,onChanged,disabled=false,refreshing=false}:{gate
   </Stack>
  </Paper>;
 }
-type SavedResult = {available:false}|{available:true;sourceRunId:string;text:string;outputHash:string};
+type SavedResult = {available:false}|{available:true;sourceRunId:string;text:string;outputHash:string;canComplete?:false};
 function SavedResultReview({execution,stepExecutionId,disabled,onChanged}:{execution:BranchExecutionDto;stepExecutionId:string;disabled:boolean;onChanged():void}):JSX.Element|null {
  const path=`/api/branch-executions/${execution.id}/steps/${stepExecutionId}/saved-result`;
  const candidate=useQuery({queryKey:['branch-saved-result',execution.id,execution.revision,stepExecutionId],queryFn:()=>requestJson<SavedResult>(path)});
@@ -115,14 +115,16 @@ function SavedResultReview({execution,stepExecutionId,disabled,onChanged}:{execu
   <Dialog open={review} onClose={()=>{if(!recover.isPending)setReview(false)}} fullWidth maxWidth="sm">
    <DialogTitle>Use the result from the finished step</DialogTitle>
    <DialogContent>
-    <Typography>The Agent finished and saved this response. You can keep it as the step result or record that the step was blocked.</Typography>
+    <Typography>{saved.canComplete===false
+     ? 'This step requires a message to you from the Agent. You can review the saved text and record the step as blocked.'
+     : 'You can use this saved text as the step result or record that the step was blocked.'}</Typography>
     <Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:300,overflow:'auto'}}>{saved.text}</Typography>
     {recover.error&&<Alert severity="error">{recover.error.message}</Alert>}
    </DialogContent>
    <DialogActions>
     <Button disabled={recover.isPending} onClick={()=>setReview(false)}>Close</Button>
     <Button disabled={disabled||recover.isPending} onClick={()=>recover.mutate('blocked')}>Record as blocked</Button>
-    <Button variant="contained" disabled={disabled||recover.isPending} onClick={()=>recover.mutate('completed')}>Use saved result</Button>
+    {saved.canComplete!==false&&<Button variant="contained" disabled={disabled||recover.isPending} onClick={()=>recover.mutate('completed')}>Use saved result</Button>}
    </DialogActions>
   </Dialog>
  </>;
@@ -433,11 +435,11 @@ export function ExecutionPanel({detail,definition,viewStates,onBudgetSettings,ev
    {retryAt?<Typography variant="body2">Retry eligible {new Date(retryAt).toLocaleString()}.</Typography>
     :operational?.state==='retry_pending'&&operational.label!=='Retry scheduled'&&<Typography variant="body2">An automatic retry is pending.</Typography>}
    {!manual&&!held&&<Typography variant="body2">No action needed.</Typography>}
-   {operational?.state==='context_blocked'&&!operational.contextRetryActivationId&&
+   {(operational?.state==='needs_reconciliation'||operational?.state==='context_blocked'&&!operational.contextRetryActivationId)&&
     <SavedResultReview execution={execution} stepExecutionId={operational.stepExecutionId} disabled={!authorityFresh} onChanged={refresh}/>}
    {held&&operational?.contextRetryActivationId&&<Button disabled={!authorityFresh||retryContext.isPending} variant={operational===primaryBlock?"contained":undefined} size="small" sx={{mt:0.75}} onClick={()=>retryContext.mutate(operational)}>{checking?'Checking session…':'Retry step'}</Button>}
    {held&&retryContext.error&&retryContext.variables?.requestId===operational?.requestId&&<Typography color="error">{retryContext.error.message}</Typography>}
-   {held&&!operational?.contextRetryActivationId&&detail.steps.some(item=>item.id===operational?.stepExecutionId)&&<Button onClick={event=>{const step=detail.steps.find(item=>item.id===operational?.stepExecutionId);if(step)openStep(step,event.currentTarget)}}>Inspect step evidence</Button>}
+   {(held||operational?.state==='needs_reconciliation')&&!operational?.contextRetryActivationId&&detail.steps.some(item=>item.id===operational?.stepExecutionId)&&<Button onClick={event=>{const step=detail.steps.find(item=>item.id===operational?.stepExecutionId);if(step)openStep(step,event.currentTarget)}}>Inspect step evidence</Button>}
    {operational?.state==='provider_attention'&&<Button href={providerSettings}>Open Provider Settings</Button>}
    {wait.executionId?<Button color="inherit" variant="text" href={branchRoutePath({tab:'executions',executionId:wait.executionId})}>Open Blocking Execution</Button>
     :wait.branchId?<Button color="inherit" variant="text" href={branchRoutePath({branchId:wait.branchId,tab:'workflow'})}>{'Open Workflow'}</Button>:null}

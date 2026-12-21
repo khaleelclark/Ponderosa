@@ -315,6 +315,7 @@ export function startProviderRunExecution(
       | "context_rollover_boundary" | undefined;
     let finalText = "";
     let finalAnswer: string | undefined;
+    let finalResultSnapshot: string | undefined;
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
     let v3PromptInjected = false;
@@ -1290,6 +1291,7 @@ export function startProviderRunExecution(
             const receivedAt = new Date().toISOString();
             if (event.kind === "complete" && event.phase === "final_answer") {
               finalAnswer = Buffer.byteLength(event.text) <= LONG_TEXT_MAX_UTF8_BYTES ? event.text : undefined;
+              finalResultSnapshot = event.finalSnapshot ? finalAnswer : undefined;
             }
             if (!await validateVoiceReplyContext()) continue;
             if (activeRun.voiceReply && coordinationV3.latestAcknowledgedSteeringInjection(runId) !== activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate()) {
@@ -1313,6 +1315,7 @@ export function startProviderRunExecution(
           // the internal audit only; it is not Chat or ordinary activity output.
           if (event.type === "work_start") {
             finalAnswer = undefined;
+            finalResultSnapshot = undefined;
             if (!await persistRuntimeEvent(agent.id, activeRun, { ...event, executionId: runId })) break;
             continue;
           }
@@ -1916,6 +1919,8 @@ export function startProviderRunExecution(
             text: finalText.trimEnd(),
             sourceSeqStart: firstTextSeq,
             sourceSeqEnd: lastTextSeq,
+            ...(v3PromptInjected && activeRun.observedProviderTerminalStatus === "completed" &&
+              finalResultSnapshot === finalText ? { finalResult: true } : {}),
           });
           publish(agent.id, output);
         }

@@ -102,7 +102,7 @@ export type AgentEvent =
   | { type: "work_start"; kind: "command" | "file_change" | "native_tool"; callId?: string } // internal work evidence (start or completion), never reply text or public telemetry
   | { type: "response_text"; providerTurnId: string; itemId: string;
       phase: "final_answer" | "commentary" | "unknown";
-      kind: "start" | "delta" | "complete"; text: string } // candidate bytes; no audience or publication authority
+      kind: "start" | "delta" | "complete"; text: string; finalSnapshot?: true } // candidate bytes; no audience or publication authority
   | { type: "text"; delta: string; presentation?: "progress" } // explicit public commentary; still Work log, never Communication
   | { type: "reasoning"; delta: string } // transient reasoning → Work log
   | ({ type: "tool_call"; id: string; name: string; input: unknown } & ToolActivityScope)

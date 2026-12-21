@@ -36,7 +36,7 @@ export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapCont
       if (sessionId && envelope.session_id === sessionId && envelope.subtype === "success" &&
           envelope.is_error === false && typeof envelope.result === "string" && envelope.result.trim()) {
         mapped.unshift({ type:"response_text", providerTurnId:sessionId, itemId:"result",
-          phase:"final_answer", kind:"complete", text:envelope.result });
+          phase:"final_answer", kind:"complete", text:envelope.result, finalSnapshot:true });
       }
       return mapped;
     }

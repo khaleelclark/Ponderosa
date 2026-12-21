@@ -1147,8 +1147,11 @@ test('a scheduled Branch exposes the exact pending tool approval and future turn
   }})});
 });
 
-const temporaryResult = 'Lifecycle test complete.';
-for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain']) {
+for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain',
+ 'progress_only', 'required_communication', 'long_10001', 'long_14999', 'over_inline_limit']) {
+ const temporaryResult = fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
+  fault==='over_inline_limit'?'x'.repeat(15000):'Lifecycle test complete.';
+ const needsReview=['submission_uncertain','progress_only','required_communication','over_inline_limit'].includes(fault);
  test(`temporary Branch result-only recovery (${fault})`, {timeout:40000}, async t => {
   let store, prior, allowRecovery = !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
   const turns = [];
@@ -1200,8 +1203,10 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
    await post('/api/branches/deploy',{branchId:owner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
     definition:{schema:'ponderosa.branch.v1',name:owner.name,trigger:{kind:'manual'},entry:'work',
      templates:{worker},steps:[{id:'work',kind:'agent',target:{kind:'ephemeral_agent',templateRef:'worker'},
-      instructions:'Return the exact text Lifecycle test complete.'}],controls:[],edges:[],
-     policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:{action:'stop'}}},
+      ...(fault==='required_communication'?{requireUserCommunication:true}:{}),
+      instructions:'Return the exact fixture response.'}],controls:[],edges:[],
+     policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:fault==='required_communication'
+       ?{action:'retry',maxAttempts:2,delayMs:0}:{action:'stop'}}},
     bindings:{agents:{},directories:{},engines:{codex:'codex'}}});
    const execution = await post(`/api/branches/${owner.id}/executions`,{input:'Lifecycle test',occurrenceKey:randomUUID()});
    const url = `/api/branch-executions/${execution.id}`;
@@ -1250,23 +1255,44 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
     allowRecovery=true;
    }
    let review;
-   if(fault==='submission_uncertain'){
+   if(needsReview){
     const detail = await until(async()=>{const d=await read();return d.execution.effectiveStatus==='needs_attention'&&d;},'uncertain report requires review');
     const savedUrl = `${url}/steps/${detail.steps[0].id}/saved-result`;
     const candidate = f.ok(await f.api('GET',savedUrl));
+    const operations=f.ok(await f.api('GET',`${url}/operations`));
+    assert.equal(operations.state,'needs_reconciliation');
+    assert.equal(operations.agentWaits[0].state,'needs_reconciliation');
+    assert.equal(operations.agentWaits[0].nextRetryAt,undefined);
+    assert.equal(detail.sealedResults.length,0);
+    assert.equal(turns.length,1);
+    if(fault==='over_inline_limit'){
+     assert.deepEqual(candidate,{available:false});
+     await post(`${url}/intervene`,{commandKey:randomUUID(),expectedRevision:detail.execution.revision,action:'skip',reason:'Reviewed over-limit result'});
+     await until(async()=> (await read()).execution.state==='skipped','oversize saved result may be explicitly skipped');
+     assert.equal(turns.length,1);
+     return;
+    }
     assert.equal(candidate.available,true);
     assert.equal(candidate.text,temporaryResult);
     assert.equal(candidate.outputHash,createHash('sha256').update(temporaryResult).digest('hex'));
     review = {commandKey:randomUUID(),expectedRevision:detail.execution.revision,
      sourceRunId:candidate.sourceRunId,outputHash:candidate.outputHash,disposition:'completed'};
+    if(fault==='required_communication'){
+     assert.equal(candidate.canComplete,false);
+     const refusal=await f.api('POST',savedUrl,review);
+     assert.equal(refusal.status,409);
+     review={...review,disposition:'blocked'};
+    }
     await post(savedUrl,review);
     await post(savedUrl,review);
    }
    const done = await until(async () => {
     const detail = await read();
-    return detail.execution.state === 'completed' && detail;
+    return detail.execution.state === (fault==='required_communication'?'failed':'completed') && detail;
    }, 'temporary Branch completed');
-   assert.equal(done.steps[0].result.output,temporaryResult);
+   const preview=done.steps[0].result.output;
+   if(fault.startsWith('long_'))assert.ok(preview.endsWith('…')&&temporaryResult.startsWith(preview.slice(0,-1)));
+   else assert.equal(preview,temporaryResult);
    assert.equal(done.sealedResults.length,1);
    const retired = await until(() => {
     const resource = store.sqlite.prepare('SELECT * FROM branch_resources WHERE execution_id=?').get(execution.id);
@@ -1277,6 +1303,7 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
    assert.deepEqual((await read()).sealedResults,done.sealedResults);
    const stepEvidence = f.ok(await f.api('GET',`${url}/steps/${done.steps[0].id}/evidence`));
    assert.equal(stepEvidence.retiredResource.agentIds.length,1);
+   assert.equal(stepEvidence.sealedResult.result.output,temporaryResult);
    assert.equal(store.getAgent(retired.root_agent_id),undefined);
    const receipts=store.sqlite.prepare('SELECT kind,evidence_json FROM branch_checkpoints WHERE execution_id=?').all(execution.id);
    assert.equal(receipts.filter(row => row.kind === 'resource_retired').length,1);
@@ -1291,11 +1318,15 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
    assert.equal(recovered.length,1);
    const evidence=JSON.parse(recovered[0].evidence_json);
    assert.equal(evidence.outputHash,hash);
-   const updates=store.sqlite.prepare("SELECT id,actor_kind,payload_json FROM coordination_request_updates WHERE request_id=? AND resulting_state='completed'").all(evidence.requestId);
+   const updates=store.sqlite.prepare("SELECT id,actor_kind,payload_json FROM coordination_request_updates WHERE request_id=? AND resulting_state=?").all(evidence.requestId,review?.disposition??'completed');
    assert.equal(updates.length,1);
    const terminal=JSON.parse(updates[0].payload_json);
    assert.equal(updates[0].actor_kind,'system');
-   if(review)assert.equal(terminal.recovery.reviewedBy,'local-operator');
+   assert.equal(terminal.text,temporaryResult);
+   if(review){
+    assert.equal(terminal.recovery.reviewedBy,'local-operator');
+    assert.equal(terminal.communicationEventId,undefined);
+   }
    else{
     assert.equal(updates[0].id,evidence.updateId);
     assert.equal(terminal.executionId,evidence.sourceRunId);
@@ -1307,9 +1338,14 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
   }, {storeFactory:root => (store = new AgentStore(root)), providerRunPlan:({input}) => {
    turns.push(input.prompt);
    assert.equal(turns.length,1,'an unscoped provider turn must never be used as repair');
-   return {output:false,run:async s => {
-    if(fault==='healthy')assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
-    else s.events.push({type:'text',delta:temporaryResult});
+   return {output:false,run:async (s,_input,turn) => {
+    if(fault==='healthy'){
+     assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
+     return;
+    }
+    s.events.push({type:'text',delta:temporaryResult,...(fault==='progress_only'?{presentation:'progress'}:{})});
+    s.events.push({type:'response_text',kind:'complete',phase:'final_answer',text:temporaryResult,
+     providerTurnId:turn.turnId,itemId:'answer',...(fault==='progress_only'?{}:{finalSnapshot:true})});
    }};
   }});
  });

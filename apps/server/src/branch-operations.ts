@@ -63,7 +63,8 @@ export async function branchOperationalSummary(
         JOIN agent_activations activation ON activation.id=source.activation_id
         WHERE source.request_id=r.id AND activation.agent_id=r.recipient_agent_id
           AND activation.state IN ('pending','retry_pending')
-          ORDER BY ${settingsTransitionActivationHoldSql('activation')} DESC,
+          ORDER BY (json_type(activation.payload_json,'$.resultRepair') IS NOT NULL) DESC,
+            ${settingsTransitionActivationHoldSql('activation')} DESC,
             (activation.state='retry_pending') DESC,activation.available_at,activation.id LIMIT 1) retry_id
     FROM branch_attempts a JOIN branch_step_executions s ON s.id=a.step_execution_id
     JOIN coordination_requests r ON r.id=a.request_id LEFT JOIN agents ag ON ag.id=r.recipient_agent_id
@@ -71,8 +72,12 @@ export async function branchOperationalSummary(
       AND s.state NOT IN ('completed','failed','canceled')
       AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=a.step_execution_id AND newer.number>a.number)
   ), evidence AS (
-    SELECT waits.*,retry.project_id,CASE WHEN retry.state='retry_pending' THEN retry.available_at END retry_at,retry.provider_failure_category,
+    SELECT waits.*,retry.project_id,
+      json_type(retry.payload_json,'$.resultRepair') IS NOT NULL AS result_repair,
+      CASE WHEN retry.state='retry_pending' AND json_type(retry.payload_json,'$.resultRepair') IS NULL
+        THEN retry.available_at END retry_at,retry.provider_failure_category,
       CASE WHEN request_state IN ('outcome_unknown','superseded','recipient_unavailable') THEN 'needs_reconciliation'
+        WHEN json_type(retry.payload_json,'$.resultRepair') IS NOT NULL THEN 'needs_reconciliation'
         WHEN request_state='awaiting_answer' THEN 'waiting_human'
         WHEN request_state='waiting_dependency' THEN 'waiting_dependency'
         WHEN ${settingsTransitionRecoveryInProgressSql('retry')} THEN 'context_recovering'
@@ -106,6 +111,9 @@ export async function branchOperationalSummary(
     catch{return [id,{authentication:'error' as const,intakeReady:false}] as const;}
   })));
   const classify=(a:Row)=>{
+    if(a.result_repair)return {state:'needs_reconciliation' as const,label:'Agent result needs review',
+      reason:'Review the saved result if available. You can inspect the step evidence or skip the run.'};
+
     const provider=engines.get(a.engine_id);
     const checkingSession=a.base_state==='context_checking';
     let state:BranchOperationalSummaryDto['agentWaits'][number]['state']=checkingSession?'context_recovering':a.base_state;

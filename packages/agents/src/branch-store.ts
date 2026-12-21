@@ -3542,7 +3542,9 @@ export class BranchStore {
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);}
       catch(error){this.waitPath(attempt.path_id);this.run('UPDATE branch_attempts SET error=? WHERE id=?',`State update rejected: ${(error as Error).message}; explicit reconciliation required`,attempt.id);return;}
     }
-    this.finish(attempt.id,result,now,undefined,admit);
+    const reviewedBlocked=request.state==='blocked'&&update.actor_kind==='system'&&
+      update.actor_id==='branch-result-recovery'&&payload?.recovery?.reviewedBy==='local-operator';
+    this.finish(attempt.id,result,now,reviewedBlocked?'blocked':undefined,admit);
   }
   /** Apply a failure policy only after admission resumes; the earlier result is already saved. */
   private resumeObservedFailure(execution:BranchExecutionDto,now:string):boolean {
@@ -3949,7 +3951,7 @@ export class BranchStore {
         AND resource.state='active' AND resource.retry_draining=0`,attempt.request_id,execution.id,attempt.step_execution_id);
     if(!owner)return;
     const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
-    if(!saved||saved.requestId!==attempt.request_id)return;
+    if(!saved?.finalResult||saved.requestId!==attempt.request_id)return;
     if(step.stateWrites?.length){
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
         this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:saved.text});}
@@ -3975,16 +3977,17 @@ export class BranchStore {
     },now);
   }
 
-  savedResultCandidate(executionId:string,stepExecutionId:string):{requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;outputHash:string}|undefined {
+  savedResultCandidate(executionId:string,stepExecutionId:string):{requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;outputHash:string;finalResult:boolean;canComplete:boolean}|undefined {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
     const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,executionId);
     const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
-    if(step?.kind!=='agent'||step.requireUserCommunication)return;
+    if(step?.kind!=='agent')return;
     // Work log segments lack per-Request attribution. Require one submitted Request and a complete output receipt.
     const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
         output.first_seq AS outputSeq,output.last_seq AS outputEnd,source.agent_id AS agentId,
-        json_extract(receipt.payload_json,'$.text') AS outputText
+        json_extract(receipt.payload_json,'$.text') AS outputText,
+        json_type(receipt.payload_json,'$.finalResult')='true' AS finalResult
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
@@ -4051,8 +4054,9 @@ export class BranchStore {
       LIMIT 2`,executionId,stepExecutionId);
     if(rows.length!==1||!Number.isSafeInteger(rows[0]?.outputSeq))return;
     const {requestId,sourceRunId,reportId,outputSeq,outputEnd,agentId,outputText}=rows[0]!;
+    if(typeof outputText!=='string')return;
     let text:string;
-    try{text=branchText(outputText);}catch{return;}
+    try{text=branchRequestResultText(outputText);}catch{return;}
     if(!text.trim()||text!==outputText)return;
     const deltas=this.rows(`SELECT seq,json_extract(payload_json,'$.delta') AS delta FROM events
       WHERE agent_id=? AND seq BETWEEN ? AND ? AND type='text'
@@ -4061,7 +4065,8 @@ export class BranchStore {
       ORDER BY seq LIMIT 8193`,agentId,outputSeq,outputEnd,sourceRunId,Buffer.byteLength(text));
     if(deltas.length>8192||deltas[0]?.seq!==outputSeq||deltas.at(-1)?.seq!==outputEnd||
       deltas.some(row=>typeof row.delta!=='string')||deltas.map(row=>row.delta).join('')!==text)return;
-    return {requestId,sourceRunId,reportId,outputSeq,text,outputHash:createHash('sha256').update(text).digest('hex')};
+    return {requestId,sourceRunId,reportId,outputSeq,text,outputHash:createHash('sha256').update(text).digest('hex'),
+      finalResult:rows[0]!.finalResult===1,canComplete:!step.requireUserCommunication};
   }
 
   recoverSavedResult(executionId:string,stepExecutionId:string,input:{commandKey:string;expectedRevision:number;
@@ -4073,6 +4078,7 @@ export class BranchStore {
       const saved=this.savedResultCandidate(executionId,stepExecutionId);
       if(!saved||saved.sourceRunId!==input.sourceRunId)throw Error('This step no longer has a recoverable saved result.');
       if(saved.outputHash!==input.outputHash)throw Error('The saved result changed.');
+      if(input.disposition==='completed'&&!saved.canComplete)throw Error('This step requires user Communication. Review the saved text and record the step as blocked.');
       const result=this.coordination.recordReviewedBranchResult({requestId:saved.requestId,
         updateId:`branch-result-recovery:${payloadHash({executionId,stepExecutionId,key:input.commandKey})}`,
         kind:input.disposition,text:saved.text,sourceRunId:saved.sourceRunId,outputSeq:saved.outputSeq,outputHash:input.outputHash,now});

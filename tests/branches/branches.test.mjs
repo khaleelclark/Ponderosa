@@ -9,6 +9,18 @@ import {withFixture,until} from '../shared/fixture.mjs';
 import {captureBranchHostCut} from '../../packages/agents/dist/branch-host-cut.js';
 import {selectBranchUnit} from '../../packages/agents/dist/branch-unit-selection.js';
 import {scriptDefinitionSupported} from '../../packages/agents/dist/branch-script-continuation.js';
+import {branchRequestResultText,branchText} from '../../packages/agents/dist/branch-definition.js';
+
+test('saved Agent results use the Request ceiling while Branch inputs and Script text keep their budget',()=>{
+ const input='x'.repeat(10000);
+ assert.equal(branchText(input),input);
+ assert.throws(()=>branchText(input+'x'),/Branch text exceeds inline limit/);
+ for(const length of [10000,10001,14999]){
+  const result='x'.repeat(length);
+  assert.equal(branchRequestResultText(result),result);
+ }
+ assert.throws(()=>branchRequestResultText('x'.repeat(15000)),/artifact reference required/);
+});
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'branches-'));
   let store = new AgentStore(dir);

@@ -120,6 +120,8 @@ export interface AgentOutputEvent {
   text: string;
   sourceSeqStart: number;
   sourceSeqEnd: number;
+  /** Host-verified equality to the provider’s completed final snapshot. */
+  finalResult?: true;
 }
 
 export type AgentExecutionDeltaEvent =
