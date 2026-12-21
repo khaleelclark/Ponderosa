@@ -24,6 +24,7 @@ import { api } from "../../api";
 import { ChatDocumentCard } from "./ChatDocumentCard";
 import { CHAT_PRESERVE_READING_POSITION_EVENT } from "./scroll";
 import {
+  applicationLinkHref,
   chatMarkdownUrlTransform,
   parseChatProjectFileHref,
   renderableChatLinkHref,
@@ -190,39 +191,15 @@ export function linkPreviewScopeForMessage(
   return activeScope;
 }
 
-/** Branch records and scoped Request traces are application destinations. */
-function applicationLinkHref(href: string): string | undefined {
-  if (typeof window === "undefined" || (!href.includes("branches") && !href.includes("/agents/"))) return;
-  const origin = window.location.origin;
-  let url: URL;
-  try { url = new URL(href, window.location.href); } catch { return; }
-  if (url.origin !== origin || url.username || url.password) return;
-  if (/^\/projects\/[a-z\d_-]+\/agents\/[a-z\d_-]+$/iu.test(url.pathname)) {
-    const views = url.searchParams.getAll("view");
-    const focuses = url.searchParams.getAll("focus");
-    if (url.searchParams.size === 2 && views.length === 1 && views[0] === "technical" &&
-        focuses.length === 1 && /^request:[a-z\d_.:-]{1,255}$/iu.test(focuses[0] ?? "") && !url.hash) {
-      return url.pathname + url.search;
-    }
-    return;
-  }
-  if (!/^\/branches\/?$/u.test(url.pathname)) return;
-  if (!url.searchParams.has("branch") && !url.searchParams.has("execution")) return;
-  for (const key of ["branch", "execution", "step", "chat"]) {
-    const ids = url.searchParams.getAll(key);
-    if (ids.length > 1 || ids.some(id => !/^[a-z\d_-]+$/iu.test(id))) return;
-  }
-  return url.pathname + url.search + url.hash;
-}
-
 function ChatLink({ href, children, previewScope, projectId, fileScope, openWebLinksExternally = false }: { href: string; children: ReactNode; previewScope?: LinkPreviewScope; projectId?: string; fileScope?: WorkspaceFileOwnerDto; openWebLinksExternally?: boolean }): JSX.Element {
   const projectBrowser = useProjectBrowser();
   const [chooserOpen, setChooserOpen] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
 
-  const applicationHref = applicationLinkHref(href);
-  if (applicationHref) return <a className="chat-text-navigation" href={applicationHref}>{children}</a>;
+  const applicationHref = typeof window === "undefined" ? undefined : applicationLinkHref(href, window.location.origin);
+  if (applicationHref) return <a className="chat-text-navigation" href={applicationHref}
+    download={/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/artifacts\/[^/?#]+\/download$/u.test(applicationHref) || undefined}>{children}</a>;
   const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
   const link = linkPresentation(href);
   if (projectFilePreview) return <a className="chat-text-navigation" href={projectFilePreview} target="_blank" rel="noreferrer">{children}</a>;

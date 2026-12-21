@@ -1,5 +1,5 @@
 import type { WorkspaceNotificationDto } from "@ponderosa/core";
-import { notificationPreviewText } from "@ponderosa/core";
+import { branchPagePath, notificationPreviewText, projectAgentPath, projectChatPath } from "@ponderosa/core";
 import type { AgentStore, PushDeliveryRecord, WorkspaceStore } from "@ponderosa/agents";
 
 export interface PushSendError extends Error {
@@ -173,10 +173,10 @@ export function pushPayload(notification: WorkspaceNotificationDto, owners?: Pic
     : "";
   const recovery = notification.kind === "operational" && notification.action?.kind === "open_agent" && notification.action.targetId;
   const recoveryQuery = new URLSearchParams({ view: "technical", ...(notification.workContext ? { focus: notification.heldContextRequestId ? `request:${notification.heldContextRequestId}` : `${notification.workContext.kind}:${notification.workContext.recordId}` } : {}) });
-  const recoveryUrl = recovery && notification.projectId ? `/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(recovery)}?${recoveryQuery}` : undefined;
+  const recoveryUrl = recovery && notification.projectId ? projectAgentPath(notification.projectId,recovery) + "?" + recoveryQuery : undefined;
   const workspace=recoveryUrl ?? (notification.projectId&&chatId
-    ?`/projects/${encodeURIComponent(notification.projectId)}/chats/${encodeURIComponent(chatId)}${message}`
-    :notification.projectId&&notification.agentId?`/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(notification.agentId)}${message}`:undefined);
+    ?projectChatPath(notification.projectId,chatId) + message
+    :notification.projectId&&notification.agentId?projectAgentPath(notification.projectId,notification.agentId) + message:undefined);
   const branchQuery=branchId?new URLSearchParams({branch:branchId,tab:workspace?'chats':'executions',...(executionId?{execution:executionId}:{}),...(chatId?{chat:chatId}:{}),...(workspace?{workspace}:{})}):undefined;
   // Preserve individual receipts and inbox entries, but replace the visible OS
   // notification for ordinary activity of the same kind across Chats.
@@ -195,10 +195,10 @@ export function pushPayload(notification: WorkspaceNotificationDto, owners?: Pic
     projectId: notification.projectId,
     conversationId: notification.conversationId,
     agentId: notification.agentId,
-    url: branchQuery?`/branches?${branchQuery}`:recoveryUrl ?? (notification.projectId && notification.conversationId
-      ? `/projects/${encodeURIComponent(notification.projectId)}/chats/${encodeURIComponent(notification.conversationId)}${message}`
+    url: branchQuery?branchPagePath(branchQuery):recoveryUrl ?? (notification.projectId && notification.conversationId
+      ? projectChatPath(notification.projectId,notification.conversationId) + message
       : notification.projectId && notification.agentId
-      ? `/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(notification.agentId)}${message}`
+      ? projectAgentPath(notification.projectId,notification.agentId) + message
       : notification.projectId ? `/projects/${encodeURIComponent(notification.projectId)}` : "/"),
   };
 }

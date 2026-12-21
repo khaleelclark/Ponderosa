@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, stableJson, validateBranchBindings, validateBranchDefinition,
   type AgentStore, type AssistantTaskStore, type BranchStore, type CoordinationV3Store } from '@ponderosa/agents';
 import { BranchValidationError, CAPABILITY_IDS, PONDEROSA_BRANCHES_TOOL, type BranchDto,
-  type BranchExecutionDto, type DeployBranchRequest } from '@ponderosa/core';
+  branchPagePath, branchExecutionPath, type BranchExecutionDto, type DeployBranchRequest } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
 import type { ActiveRun, AgentMessageCapability } from '../app-contracts.js';
 import { assertBranchEditable, validateLocalBranchDeployment } from '../branch-deployment-validation.js';
@@ -60,9 +60,8 @@ const text = (body: Record<string, unknown>, key: string, max = 200, allowEmpty 
   return value;
 };
 const artifactPath = /\/api\/(?:branches\/engine\/)?projects\/([\w-]+)\/artifacts\/([\w.:%-]+)\/download/gu;
-const branchLink = (id: string) => '/branches?branch=' + encodeURIComponent(id) + '&tab=workflow';
-const executionLink = (id: string, executionId: string) =>
-  '/branches?branch=' + encodeURIComponent(id) + '&execution=' + encodeURIComponent(executionId) + '&tab=executions';
+const branchLink = (id: string) => branchPagePath(new URLSearchParams({branch:id,tab:'workflow'}));
+const executionLink = branchExecutionPath;
 const branchReceipt = (branch: BranchDto): Receipt =>
   ({ branchId: branch.id, versionId: branch.versionId, bindingRevisionId: branch.bindingRevisionId, enabled:branch.enabled, draftRevision:branch.assistantDraftRevision });
 
@@ -184,6 +183,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
             }) : [];
             return {
               id: step.id, stepId: step.stepId, state: step.state, sealedResultId: step.sealedResultId,
+              href: executionLink(branch!.id, id, step.id),
               output: output(step.resultOutputDisplay ?? step.result?.output), artifacts,
               ...(publication ? { publishedResult: { ...publication,
                 href: '/api/branches/' + encodeURIComponent(branch!.id) + '/results/' + publication.sha256 } } : {}),

@@ -1,5 +1,5 @@
 import {productWorkspacePath} from "./api/productScope.js";
-import type { ConversationDto } from "@ponderosa/core";
+import { projectAgentPath, projectChatPath, type ConversationDto } from "@ponderosa/core";
 import type { Route } from "./routing.js";
 
 type RouteKind = Route["kind"];
@@ -152,7 +152,7 @@ const ROUTE_REGISTRY = {
         );
       }
       const suffix = query.size ? `?${query.toString()}` : "";
-      return `/projects/${encodeURIComponent(route.projectId)}/chats/${encodeURIComponent(route.conversationId)}${suffix}`;
+      return projectChatPath(route.projectId, route.conversationId) + suffix;
     },
     scope: "project",
     initialSidebarSection: "home",
@@ -171,7 +171,7 @@ const ROUTE_REGISTRY = {
         query.set("returnChat", route.chatReturn.conversationId);
         query.set("returnView", route.chatReturn.view);
       }
-      return `/projects/${encodeURIComponent(route.projectId)}/agents/${encodeURIComponent(route.agentId)}${query.size ? `?${query.toString()}` : ""}`;
+      return projectAgentPath(route.projectId, route.agentId) + (query.size ? `?${query}` : "");
     },
     scope: "project",
     initialSidebarSection: "home",

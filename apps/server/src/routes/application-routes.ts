@@ -1,3 +1,4 @@
+import { registerResourceNavigation } from "./resource-navigation.js";
 import { registerChatArchiveRoutes } from "./chat-archives.js";
 import {activeAgentProductSql} from '@ponderosa/agents';
 import {decisionInProduct,requestProduct} from '../product-scope.js';
@@ -1214,6 +1215,8 @@ registerEngineRoutes(app, {
   discoverCapabilities: discoverEngineCapabilities,
   readCapabilities: readEngineCapabilities,
 });
+
+registerResourceNavigation(app, store);
 
 if (opts.webDist) {
   app.get("/*", async (request, reply) => {

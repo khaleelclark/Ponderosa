@@ -1,7 +1,7 @@
 import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_TOOLS,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
+import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_TOOLS,ownedChatPath,projectAgentPath,type ConversationDto,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
@@ -22,6 +22,8 @@ interface Context {
 }
 const failure=(message:string,statusCode=403)=>Object.assign(new Error(message),{statusCode});
 const hash=(value:unknown)=>createHash('sha256').update(stableJson(value)).digest('hex');
+const chatLink = (chat: Pick<ConversationDto, 'id'|'projectId'|'branchId'|'executionId'>, agentId?: string) =>
+ ownedChatPath(chat, agentId ? projectAgentPath(chat.projectId, agentId) : undefined);
 const toolFor=(operation:string)=>operation==='check'?'ponderosa_assistant_check':`ponderosa_workspace_${operation}`;
 const required=(body:Record<string,unknown>,key:string,max=200)=>{const v=body[key];if(typeof v!=='string'||!v.trim()||Buffer.byteLength(v,'utf8')>max)throw failure(`Invalid ${key}`,400);return key==='text'?v:v.trim();};
 
@@ -103,7 +105,8 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
      :store.sqlite.prepare('SELECT id,project_id projectId,title FROM conversations WHERE id=?').all(chatId)) as Array<{id:string;projectId:string;title:string}>;
     const items=rows.slice(0,50).filter(row=>chatAllowed(row.id,CAPABILITY_IDS.workspaceRead)).map(row=>{
      const agents=store.listAgents(row.projectId).filter(a=>a.conversationId===row.id&&a.id>(afterAgentId??'')&&activeChatResourceOwner(store,'agent',a.id)&&!policies.resolveForAgent(a.id).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0).slice(0,51);
-     return {...row,agents:agents.slice(0,50).map(a=>({id:a.id,title:a.title,state:a.state})),hasMoreAgents:agents.length>50,...(agents.length>50?{afterAgentId:agents[49]!.id}:{})};
+     const chat = store.getConversation(row.id)!;
+     return {...row,href:chatLink(chat),agents:agents.slice(0,50).map(a=>({id:a.id,title:a.title,state:a.state,href:chatLink(chat,a.id)})),hasMoreAgents:agents.length>50,...(agents.length>50?{afterAgentId:agents[49]!.id}:{})};
     });
     return {items,hasMore:rows.length>50,...(rows.length>50?{afterId:rows[49]!.id}:{})};
    }
@@ -117,11 +120,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
           const chat=store.getConversation(row.id);return chat?[chat]:[];
         }));
     const visible=choices.filter(chat=>chatAllowed(chat.id,CAPABILITY_IDS.workspaceRead));
-    const locator=(chat:typeof visible[number])=>{
-      const target='/projects/'+encodeURIComponent(chat.projectId)+'?chat='+encodeURIComponent(chat.id);
-      const href=chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id}):target;
-      return {id:chat.id,title:chat.title,projectId:chat.projectId,href};
-    };
+    const locator=(chat:typeof visible[number])=>({id:chat.id,title:chat.title,projectId:chat.projectId,href:chatLink(chat)});
     if(visible.length!==1 || choices.length===51){
       if(!visible.length) throw failure('Chat is unavailable or restricted');
       return {needsSelection:true,choices:visible.slice(0,50).map(locator),partial:choices.length===51};
@@ -140,17 +139,15 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     return {chat:locator(chat),asOf:health.generatedAt,counts,
       partial:chatAgents.length!==projected.length||decisions.length>50,
       agents:health.agents.map(item=>({
-        id:item.agentId,title:projected.find(agent=>agent.id===item.agentId)?.title,
+        id:item.agentId,title:projected.find(agent=>agent.id===item.agentId)?.title,href:chatLink(chat,item.agentId),
         status:item.status,reason:item.reason,runId:item.schedulerRunId,latestOutcome:item.assignedWorkOutcome,
         blocker:item.admissionBlocker,
       })),
-      decisions:decisions.slice(0,50).map(decision=>{
-        const focus=`/projects/${encodeURIComponent(chat.projectId)}/agents/${encodeURIComponent(decision.agentId)}?`+
-          new URLSearchParams({view:'technical',focus:'decision:'+decision.id});
-        return {id:decision.id,agentId:decision.agentId,mode:decision.mode,question:decision.question,
-          options:decision.options,updatedAt:decision.updatedAt,
-          href:chat.branchId?'/branches?'+new URLSearchParams({branch:chat.branchId,tab:'chats',chat:chat.id,workspace:focus}):focus};
-      })};
+      decisions:decisions.slice(0,50).map(decision=>({
+        id:decision.id,agentId:decision.agentId,mode:decision.mode,question:decision.question,
+        options:decision.options,updatedAt:decision.updatedAt,
+        href:assistantWorkLink(chat,decision.agentId,'decision:'+decision.id),
+      }))};
    }
    if(operation==='check'){
     exactObjectFields(body,['operation','steeringInjectionId'],'Assistant check');
@@ -182,13 +179,23 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    const idempotencyKey=required(body,'idempotencyKey',128),payloadHash=hash({...body,steeringInjectionId:undefined});
    const id=`workspace:${hash([author.id,operation,idempotencyKey])}`;
    const replay=store.sqlite.prepare('SELECT payload_hash hash,result_json result FROM workspace_agent_actions WHERE id=?').get(id) as {hash:string;result:string}|undefined;
+   // URLs are readback from current exact ownership, not part of the receipt identity.
+   const withLinks = <T extends { chat?: ConversationDto; chatId?: string; agentId?: string; requestId?: string }>(result: T) => {
+    const chat = result.chat ?? (result.chatId ? store.getConversation(result.chatId) : undefined);
+    if (!chat) return result;
+    if (result.chat) return {...result,chat:{...result.chat,href:chatLink(chat)}};
+    return {...result,chatHref:chatLink(chat),...(result.agentId ? {
+     agentHref:chatLink(chat,result.agentId),
+     ...(result.requestId ? {requestHref:assistantWorkLink(chat,result.agentId,'request:'+result.requestId)} : {}),
+    } : {})};
+   };
    if(replay){
     if(replay.hash!==payloadHash)throw failure('Workspace action idempotency conflict',409);
     const result=JSON.parse(replay.result);
     if(!result.pending){
      if(operation==='create_chat'&&(policies.resolveForProduct('interactive').restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceCreateChat)||!activeChatResourceOwner(store,'chat',result.chat.id)))throw failure('Created Chat is unavailable or restricted');
      if(operation==='start_work'&&(!chatAllowed(result.chatId,CAPABILITY_IDS.workspaceStartWork)||!activeChatResourceOwner(store,'agent',result.agentId)||policies.resolveForAgent(result.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)))throw failure('Destination work is unavailable or restricted');
-     return {...result,replayed:true};
+     return {...withLinks(result),replayed:true};
     }
    }
    const receipt=(result:object)=>{const committed=store.sqlite.prepare('SELECT payload_hash hash,result_json result FROM workspace_agent_actions WHERE id=?').get(id) as {hash:string;result:string}|undefined;if(committed){if(committed.hash!==payloadHash)throw failure('Workspace action idempotency conflict',409);return {...JSON.parse(committed.result),replayed:true};}const value={...result,actionId:id,sourceAgentId:author.id,sourceRunId:cap.runId};store.sqlite.prepare('INSERT INTO workspace_agent_actions VALUES(?,?,?,?,?,?,?,?)').run(id,author.id,cap.runId,operation,idempotencyKey,payloadHash,JSON.stringify(value),new Date().toISOString());return value;};
@@ -199,9 +206,9 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     fence();if(!replay)receipt({pending:true});
     const chat=await context.createChat({label,defaultEngine:engine},`workspace-${hash([author.id,idempotencyKey]).slice(0,48)}`);
     const accepted=JSON.parse((store.sqlite.prepare('SELECT result_json result FROM workspace_agent_actions WHERE id=?').get(id) as {result:string}).result);
-    if(!accepted.pending)return {...accepted,replayed:true};
+    if(!accepted.pending)return {...withLinks(accepted),replayed:true};
     const result={chat,actionId:id,sourceAgentId:accepted.sourceAgentId,sourceRunId:accepted.sourceRunId};
-    store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(result),id);return result;
+    store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(result),id);return withLinks(result);
    }
    exactObjectFields(body,['operation','chatId','agentId','title','engine','text','idempotencyKey','steeringInjectionId'],'work request');
    const chatId=required(body,'chatId'),chat=store.getConversation(chatId);if(!chat||!chatAllowed(chatId,CAPABILITY_IDS.workspaceStartWork))throw failure('Human destination settings restrict work in this Chat');
@@ -225,7 +232,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     const work=coordinationV3.coordinate({projectId:chat.projectId,conversationId:chatId,actorScope:`workspace:${id}`,idempotencyKey:id,requests:[{requestId:id,recipientAgentId:agent.id,communicationEventId:id,lifetime:{kind:'indefinite'},payload:{text,workspaceOrigin:{agentId:author.id,runId:cap.runId,actionId:id}}}]});
     return receipt({agentId:agent.id,chatId,projectId:chat.projectId,communicationId:id,requestId:work.requestIds[0]});
    })();
-   await context.reconcile({projectId:chat.projectId,communicationEventId:id});context.notify();return result;
+   await context.reconcile({projectId:chat.projectId,communicationEventId:id});context.notify();return withLinks(result);
   }catch(error){return reply.code((error as {statusCode?:number}).statusCode??409).send({error:(error as Error).message,...(error instanceof Error&&'chatId' in error&&typeof error.chatId==='string'?{chatId:error.chatId,code:'memory_provision_pending'}:{})});}
  });
 }

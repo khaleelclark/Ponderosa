@@ -197,6 +197,19 @@ test('Assistant creates Chat and starts cross-project work with exact durable so
    started=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{chatId:created.chat.id,title:'Worker',engine:'codex',text:'Build the requested report',idempotencyKey:key}));
    const again=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{chatId:created.chat.id,title:'Worker',engine:'codex',text:'Build the requested report',idempotencyKey:key}));assert.equal(again.agentId,started.agentId);assert.equal(again.replayed,true);
   });
+  const resolvePath=path=>f.api('GET','/api/workspace/open-resource?'+new URLSearchParams({path}));
+  const canonical=`/projects/${created.chat.projectId}/chats/${created.chat.id}`;
+  assert.equal(created.chat.href,canonical);
+  for(const path of ['/chat/'+created.chat.id,`/projects/${created.chat.projectId}?chat=${created.chat.id}`]){
+   const resolved=await resolvePath(path);
+   assert.equal(resolved.status,302);
+   assert.equal(resolved.headers.location,canonical);
+  }
+  assert.equal((await resolvePath(started.requestHref)).headers.location,started.requestHref);
+  assert.equal((await resolvePath(`/projects/${app.projectId}?chat=${created.chat.id}`)).status,404);
+  assert.equal((await resolvePath(`/projects/${app.projectId}/agents/${started.agentId}`)).status,404);
+  assert.equal((await resolvePath('/chat/'+randomUUID())).status,404);
+  assert.equal((await resolvePath('//foreign.invalid/chat/'+created.chat.id)).status,404);
   assert.notEqual(created.chat.projectId,app.projectId);const target=store.getAgent(started.agentId);assert.equal(target.conversationId,created.chat.id);assert.equal(target.spawnedByAgentId,app.agentId);assert.equal(target.spawnedByExecutionId,started.sourceRunId);
   const row=store.sqlite.prepare('SELECT * FROM workspace_agent_actions WHERE id=?').get(started.actionId);assert.equal(row.source_agent_id,app.agentId);assert.equal(row.source_run_id,started.sourceRunId);
   const communication=JSON.parse(store.sqlite.prepare('SELECT payload_json FROM runtime_communications WHERE id=?').get(started.communicationId).payload_json);
