@@ -1,4 +1,4 @@
-import { publishCompletedChatDeletionBatches } from "./routes/chat-deletion-batches.js";
+import { assistantChatDeletionBatchPrefix, publishCompletedChatDeletionBatches } from "./routes/chat-deletion-batches.js";
 import {withProjectImportLock} from './project-import-lock.js';
 import {isMemoryCleanupHold} from './local-memory-authority.js';
 import {localMemoryFor} from './local-memory.js';
@@ -231,6 +231,7 @@ type ServerLifecycleContext =
     drafts: DraftService;
     coordinationV3: CoordinationV3Store;
     workspace: WorkspaceStore;
+    reconcileAssistantChatDeletions(): Promise<void>;
     appendWorkspace(event: { type: "project_changed"; projectId: string; action: "updated" }): unknown;
     drainAttachmentUploads(): Promise<void>;
     applyResolvedSavedBrowserApproval(decision: DecisionDto): boolean;
@@ -324,6 +325,7 @@ export function registerServerLifecycle(
     coordinationV3Scheduler,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    reconcileAssistantChatDeletions,
     reconcileRuntimeCommunicationProjections,
     clearRunLeaseTimer,
     clearRunLivenessTimer,
@@ -456,12 +458,21 @@ export function registerServerLifecycle(
       return conversationDeletionCleanupOperation;
     }
     const operation = (async () => {
+      await reconcileAssistantChatDeletions();
       for (const receipt of store.listPendingConversationDeletionReceipts()) {
         if (isClosed()) break;
         if(!isMemoryCleanupHold(receipt.lastError))await processConversationDeletionCleanup(receipt);
       }
       if (!isClosed()) publishCompletedChatDeletionBatches(store, input => {
-        createOperationalNotification({ ...input, category: "system", informational: input.severity === "info" });
+        const prefix = "chat-deletion-batch:" + assistantChatDeletionBatchPrefix;
+        const decision = input.dedupeKey.startsWith(prefix)
+          ? workspace.getDecision(input.dedupeKey.slice(prefix.length)) : undefined;
+        createOperationalNotification({ ...input, category: "system", informational: true,
+          ...(decision ? {
+            projectId: decision.projectId, conversationId: decision.conversationId, agentId: decision.agentId,
+            ...(decision.conversationId ? { action: { kind: "open_conversation", targetId: decision.conversationId } } : {}),
+          } : {}),
+        });
       });
     })().catch((error) => {
       if (!isClosed()) app.log.error({ err: error }, "Chat deletion cleanup retry failed");

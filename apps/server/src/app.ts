@@ -78,6 +78,7 @@ import {
 } from "./engine-control-plane.js";
 import { createLinkPreviewService } from "./link-preview-service.js";
 
+import { createAssistantChatDeletion } from "./assistant-chat-deletion.js";
 import { createOperationalNotifications } from "./operational-notifications.js";
 import {
   descriptorRelativeFilesystemCapability
@@ -279,9 +280,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   let assistantTasks: AssistantTaskStore | undefined;
   let gmailArrival: ReturnType<typeof createAssistantGmailArrival> | undefined;
   let reconcileAssistantTasks: (event?: WorkspaceEventEnvelope["event"], includeDue?: boolean) => void = () => {};
+  let observeAssistantChatDeletion = (_id: string): void => {};
+  let reconcileAssistantChatDeletions = async (): Promise<void> => {};
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
     reconcileAssistantTasks(change);
+    if (change.type === "notification_changed" && change.decisionId) observeAssistantChatDeletion(change.decisionId);
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
@@ -1355,6 +1359,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     coordinationV3Scheduler,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    reconcileAssistantChatDeletions: () => reconcileAssistantChatDeletions(),
     reconcileRuntimeCommunicationProjections,
     retireCompletedContextRolloverSession,
     clearRunLeaseTimer,
@@ -1951,7 +1956,15 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
-  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
+  const assistantChatDeletion = createAssistantChatDeletion({
+    store, workspace, outputApps, batches: application.chatDeletionBatches, publishWorkspaceSince,
+    report: err => app.log.warn({ err }, "Approved Assistant Chat deletion is queued for retry"),
+  });
+  reconcileAssistantChatDeletions = assistantChatDeletion.reconcile;
+  observeAssistantChatDeletion = id => {
+    if (assistantChatDeletion.observe(id)) wakeConversationDeletionCleanup();
+  };
+  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,assistantChatDeletion,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
   dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
     availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
     readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),

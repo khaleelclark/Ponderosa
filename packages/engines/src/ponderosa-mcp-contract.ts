@@ -1,10 +1,10 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { PONDEROSA_RUNTIME_TOOLS, PONDEROSA_HISTORY_TOOL, PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL, type RuntimeDynamicToolSpec } from "@ponderosa/core";
+import { PONDEROSA_RUNTIME_TOOLS, PONDEROSA_HISTORY_TOOL, PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL, type RuntimeDynamicToolSpec } from "@ponderosa/core";
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_ENCODED_CHARACTERS = 16 * 1024;
 const knownNames = new Set([
-  ...[...PONDEROSA_RUNTIME_TOOLS, PONDEROSA_HISTORY_TOOL, PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL].map(tool => tool.name),
+  ...[...PONDEROSA_RUNTIME_TOOLS, PONDEROSA_HISTORY_TOOL, PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL].map(tool => tool.name),
   ...["save", "update", "forget", "get", "search", "history"].map(operation => `ponderosa_local_memory_${operation}`),
 ]);
 

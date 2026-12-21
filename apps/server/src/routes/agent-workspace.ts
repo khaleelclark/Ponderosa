@@ -1,16 +1,18 @@
 import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_TOOLS,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
+import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_TOOLS,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
 import type {OutputAgentApps} from '../output-agent-apps.js';
 import {validatedObject,exactObjectFields} from '../object-validation.js';
+import type {createAssistantChatDeletion} from '../assistant-chat-deletion.js';
 import {activeChatResourceOwner} from '../product-scope.js';
 
 interface Context {
  store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;outputApps:OutputAgentApps;createChat:ChatCreator;
+ assistantChatDeletion:ReturnType<typeof createAssistantChatDeletion>;
  capabilities:ReadonlyMap<string,AgentMessageCapability>;activeRuns:ReadonlyMap<string,ActiveRun>;
  ownsRun(capability:AgentMessageCapability,run:ActiveRun|undefined):boolean;
  recordCommunication(event:CommunicationEvent):CommunicationEvent;
@@ -66,12 +68,28 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    const live=()=>{const active=capability&&context.activeRuns.get(capability.agentId);if(!capability||!context.ownsRun(capability,active)||active?.messageCapability!==token||!activeChatResourceOwner(store,'agent',capability.agentId))throw failure('Invalid or expired workspace Run capability',401);};live();
    const cap=capability!,author=store.getAgent(cap.agentId)!;
    const body=validatedObject(request.body,'workspace action'),operation=required(body,'operation'),tool=toolFor(operation);
-   if(!PONDEROSA_WORKSPACE_TOOLS.some(t=>t.name===tool)||!cap.availableToolNames.includes(tool))throw failure('Workspace tool unavailable for this Run');
+   if((tool!==PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL.name&&!PONDEROSA_WORKSPACE_TOOLS.some(t=>t.name===tool))||!cap.availableToolNames.includes(tool))throw failure('Workspace tool unavailable for this Run');
    const authorization={runId:cap.v3SchedulerRunId,agentId:cap.agentId,fencingToken:cap.v3FencingToken};
    const sourceAllows=()=>{live();const ids=policies.resolveForAgent(cap.agentId,cap.runId).restrictedCapabilityIds;
     const id=operation==='create_chat'?CAPABILITY_IDS.workspaceCreateChat:operation==='start_work'?CAPABILITY_IDS.workspaceStartWork:CAPABILITY_IDS.workspaceRead;
     if(denied(ids,id))throw failure('Human workspace access settings restrict this action');return ids;};sourceAllows();
    const fence=()=>{sourceAllows();coordinationV3.requireCurrentPromptInjection(authorization,typeof body.steeringInjectionId==='string'?body.steeringInjectionId:null);};
+   if(operation==='delete_chats'){
+    if(!author.conversationId||cap.conversationId!==author.conversationId)throw failure('Chat deletion requires the Assistant conversation');
+    exactObjectFields(body,['operation','chatIds','idempotencyKey','decisionId','steeringInjectionId'],'Chat deletion');
+    const identity={agentId:author.id,chatId:author.conversationId!,runId:cap.runId,coordinationRunId:cap.v3SchedulerRunId};
+    if(body.decisionId!==undefined){
+     if(body.chatIds!==undefined||body.idempotencyKey!==undefined)throw failure('Use decisionId alone to check a deletion plan',400);
+     return context.assistantChatDeletion.handle({...identity,decisionId:required(body,'decisionId')});
+    }
+    const chatIds=body.chatIds;
+    if(!Array.isArray(chatIds)||!chatIds.length||chatIds.length>20||
+       chatIds.some(id=>typeof id!=='string'||!id.length||id.length>200)||new Set(chatIds).size!==chatIds.length)
+     throw failure('Choose between 1 and 20 distinct Chat IDs',400);
+    const key=required(body,'idempotencyKey',128);
+    fence();
+    return context.assistantChatDeletion.handle({...identity,key,chatIds:[...chatIds].sort()});
+   }
    if(operation==='projects'){
     exactObjectFields(body,['operation','afterId','chatId','afterAgentId'],'project listing');
     if(body.afterId!==undefined&&typeof body.afterId!=='string')throw failure('Invalid afterId',400);

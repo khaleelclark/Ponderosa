@@ -748,6 +748,7 @@ export function createServerReadModels(context: ReadModelContext) {
   }
 
   function ensureDecisionResponseActivation(decision: DecisionDto): string | undefined {
+    if (decision.approvalScope?.kind === "assistant_chat_deletion") return undefined;
     if (isAppApproval(store, decision) && decision.appApproval?.state !== "resolved") return undefined;
     if (!decision.response || (decision.status !== "resolved" &&
         !(decision.status === "cancelled" && decision.response.skipped))) return undefined;

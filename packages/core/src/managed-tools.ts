@@ -26,6 +26,21 @@ export const PONDEROSA_WORKSPACE_TOOLS: RuntimeDynamicToolSpec[] = [
  {name:'ponderosa_assistant_check',description:"Current Assistant speaker: check granted Projects for explicit completed work and issues. Publish at most one bounded, deduplicated digest per interval under quiet/unread and notification settings; no changes means no message. Do not repeat it via ponderosa_message. Returns evidence IDs and publication status.",inputSchema:{type:'object',additionalProperties:false,properties:{steeringInjectionId:{type:'string'}}}},
 ];
 
+export const PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL: RuntimeDynamicToolSpec = {
+  name: "ponderosa_workspace_delete_chats",
+  description: "Current Assistant only. Resolve exact Chat IDs with workspace discovery, then request a single native approval for permanent deletion. Use chatIds and a fresh idempotencyKey for each human request. Use decisionId alone to check the same plan and batch receipts. No deletion occurs before approval. The host performs the approved batch in the background. Obtain a native Decision before other destructive actions, including actions delegated to another Agent.",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    oneOf: [{ required: ["chatIds", "idempotencyKey"] }, { required: ["decisionId"] }],
+    properties: {
+      chatIds: { type: "array", minItems: 1, maxItems: 20, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 200 } },
+      idempotencyKey: { type: "string", minLength: 1, maxLength: 128 },
+      decisionId: { type: "string", minLength: 1, maxLength: 200 },
+      steeringInjectionId: { type: "string" },
+    },
+  },
+};
+
 /** Communication V3 provider surface. Common delegation forms keep Request and
  * Join mechanics server-owned; advanced forms remain available for unusual
  * lifetimes, quorum conditions, and exact recovery. */

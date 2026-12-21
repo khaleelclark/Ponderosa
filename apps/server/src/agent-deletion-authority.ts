@@ -1,3 +1,4 @@
+import { assistantDeletionRequiresApproval } from "./assistant-chat-deletion.js";
 import {isMemoryCleanupHold} from './local-memory-authority.js';
 import { withSourceMutation } from "@ponderosa/agents";
 import {
@@ -325,6 +326,13 @@ export function createAgentDeletionAuthority(
         replayed: true,
       };
     }
+    const requireManagedApproval = () => {
+      if (authorization && !authorization.approvalDecisionId &&
+          assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, authorization.runId)) {
+        throw new Error("Assistant-initiated Agent deletion requires an exact human approval.");
+      }
+    };
+    requireManagedApproval();
     const current = store.previewAgentDeletion(rootAgentIds);
     if (current.previewHash !== previewHash) throw new AgentDeletionConflictError(current);
     if (authorization) store.sqlite.transaction(() => store.authorizeAgentManagementPlan(
@@ -394,6 +402,7 @@ export function createAgentDeletionAuthority(
             sourceDirectory: `projects/${decision.projectId}/agents/${decision.agentId}/attachments` });
         }
       }
+      requireManagedApproval();
       committed = store.deleteAgentSubtrees(
         current.rootAgentIds,
         previewHash,

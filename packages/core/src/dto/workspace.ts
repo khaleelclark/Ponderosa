@@ -736,6 +736,18 @@ export interface DecisionDto {
     previewHash?: string;
     scopeHash: string;
   } | {
+    kind: "assistant_chat_deletion";
+    assistantEpoch: number;
+    review: Array<{
+      id: string;
+      projectId: string;
+      title: string;
+      branchId: string | null;
+      agents: Array<{ id: string; title: string }>;
+      pendingDecisionIds: string[];
+      openRequestIds: string[];
+    }>;
+  } | {
     kind: "saved_browser";
     profileId: string;
     projectId: string;

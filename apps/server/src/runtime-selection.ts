@@ -5,6 +5,7 @@ import {
   PONDEROSA_RUNTIME_TOOLS,
   PONDEROSA_BRANCHES_TOOL,
   PONDEROSA_ASSISTANT_TASK_TOOL,
+  PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,
   PONDEROSA_COMPUTER_USE_TOOL,
   type WorkspacePreferencesDto,
   PONDEROSA_HISTORY_TOOL,
@@ -32,7 +33,7 @@ export function assistantToolsEnabled(preferences: Pick<WorkspacePreferencesDto,
 export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false, assistantEnabled=false): RuntimeDynamicToolSpec[] {
   return [...PONDEROSA_RUNTIME_TOOLS, ...(localMemoryEnabled ? localMemoryTools : []),
     ...(computerUseEnabled ? [PONDEROSA_COMPUTER_USE_TOOL] : []),
-    ...(assistantEnabled ? [PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL] : [])];
+    ...(assistantEnabled ? [PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL] : [])];
 }
 
 export function effectiveConnectedToolApprovals(engineId: string, rules: readonly ConnectedToolApproval[] | undefined,

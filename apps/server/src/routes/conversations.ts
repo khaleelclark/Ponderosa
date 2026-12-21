@@ -106,7 +106,7 @@ export type ConversationDeleter=(conversationId:string,expectedAgentIds?:string[
 export function registerConversationRoutes(
   app: FastifyInstance,
   dependencies: ConversationRouteDependencies,
-): {deleteConversation:ConversationDeleter} {
+): {deleteConversation:ConversationDeleter;chatDeletionBatches:ReturnType<typeof registerChatDeletionBatches>} {
   const {
     store,
     workspace,
@@ -446,7 +446,7 @@ export function registerConversationRoutes(
     if (store.getConversation(request.params.id)) return { state: "available" };
     return reply.code(404).send({ error: "Chat deletion outcome is unavailable." });
   });
-  registerChatDeletionBatches(app, {
+  const chatDeletionBatches = registerChatDeletionBatches(app, {
     store,
     admit: admitConversationDeletion,
     registerPending: id => { deletingConversationIds.add(id); },
@@ -477,6 +477,6 @@ export function registerConversationRoutes(
         ...(failure.retryable===undefined?{}:{retryable:failure.retryable})});
     }
   });
-  return {deleteConversation};
+  return {deleteConversation, chatDeletionBatches};
 
 }
