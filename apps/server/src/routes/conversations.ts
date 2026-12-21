@@ -1,3 +1,4 @@
+import { registerChatDeletionBatches } from "./chat-deletion-batches.js";
 import { chatArchiveHeldWork } from "./chat-archives.js";
 import { chatArchiveBlocksChat } from "@ponderosa/agents";
 import {redactProviderDiagnostic} from "../provider-failure-event.js";
@@ -93,6 +94,7 @@ export interface ConversationRouteDependencies {
   deletingConversationIds: Set<string>;
   agentCreationConversationLeases: ReadonlyMap<string, number>;
   conversationDeliveryLeases: ReadonlyMap<string, number>;
+  wakeConversationDeletionCleanup?(): void;
   processConversationDeletionCleanup(
     receipt: ConversationDeletionReceipt,
   ): Promise<boolean>;
@@ -381,72 +383,75 @@ export function registerConversationRoutes(
     return conversation;
   });
 
-  const deleteConversation:ConversationDeleter=async(conversationId,expectedAgentIds)=>{
+  const admitConversationDeletion = (conversationId: string, expectedAgentIds?: string[]) => {
     const current = store.getConversation(conversationId);
     const pending = store.getConversationDeletionReceipt(conversationId);
     if (projectDeletionInProgress(current?.projectId ?? pending?.projectId ?? "")) {
-      throw Object.assign(new Error("Project deletion is already in progress"),{statusCode:409});
+      throw Object.assign(new Error("Project deletion is already in progress"), { statusCode: 409 });
     }
-    if (!current) {
-      if (!pending) throw Object.assign(new Error("conversation not found"),{statusCode:404});
-      await processConversationDeletionCleanup(pending);
-      const refreshed = store.getConversationDeletionReceipt(pending.conversationId)!;
-      const deleted = refreshed.canonicalDeletionCompleted;
-      return {
-        deleted,
-        deletionReceiptId: refreshed.conversationId,
-        cleanupPending: !deleted ||
-          !(refreshed.storageCleanupCompleted && refreshed.serverCleanupCompleted),
-        ...(!deleted ? { deletionPending: true, retryable: true } : {}),
-        replayed: true,
-      };
-    }
-    if (!pending && store.sqlite.prepare("SELECT 1 FROM chat_archives WHERE conversation_id=? AND archived_at IS NULL").get(current.id)) {
+    if (pending) return pending;
+    if (!current) throw Object.assign(new Error("conversation not found"), { statusCode: 404 });
+    if (store.sqlite.prepare("SELECT 1 FROM chat_archives WHERE conversation_id=? AND archived_at IS NULL").get(current.id)) {
       throw Object.assign(new Error("Finish archiving this Chat before deleting it"), { statusCode: 409 });
     }
-    if (deletingConversationIds.has(current.id) && !pending) {
-      throw Object.assign(new Error("Chat deletion is already in progress"),{statusCode:409});
+    if (deletingConversationIds.has(current.id)) {
+      throw Object.assign(new Error("Chat deletion is already in progress"), { statusCode: 409 });
     }
-    if (!pending && (agentCreationConversationLeases.get(current.id) ?? 0) > 0) {
-      throw Object.assign(new Error("Wait for Agent creation to finish before deleting this Chat"),{statusCode:409});
+    if ((agentCreationConversationLeases.get(current.id) ?? 0) > 0) {
+      throw Object.assign(new Error("Wait for Agent creation to finish before deleting this Chat"), { statusCode: 409 });
     }
-    if (!pending && (conversationDeliveryLeases.get(current.id) ?? 0) > 0) {
-      throw Object.assign(new Error("Wait for message delivery to finish before deleting this Chat"),{statusCode:409});
+    if ((conversationDeliveryLeases.get(current.id) ?? 0) > 0) {
+      throw Object.assign(new Error("Wait for message delivery to finish before deleting this Chat"), { statusCode: 409 });
     }
-    const linkedAgents = pending ? [] : store.listAgents(current.projectId)
-      .filter((agent) => agent.conversationId === current.id);
-    if (!pending && expectedAgentIds) {
-      const actual = linkedAgents.map(agent => agent.id).sort();
+    const linkedAgents = store.sqlite.prepare(`
+      SELECT id FROM agents WHERE project_id = ? AND conversation_id = ? AND deleted_at IS NULL ORDER BY id
+    `).all(current.projectId, current.id) as { id: string }[];
+    if (expectedAgentIds) {
       const expected = [...expectedAgentIds].sort();
-      if (actual.length !== expected.length || actual.some((id, index) => id !== expected[index])) {
-        throw Object.assign(new Error("Assigned Agents changed. Review the current list before deleting this Chat."),{statusCode:409});
+      if (linkedAgents.length !== expected.length || linkedAgents.some(({ id }, index) => id !== expected[index])) {
+        throw Object.assign(new Error("Assigned Agents changed. Review the current list before deleting this Chat."), { statusCode: 409 });
       }
     }
-    const active = !pending && linkedAgents.some((agent) => hasActiveRun(agent.id));
-    if (active) throw Object.assign(new Error("stop active agents before deleting this Project chat"),{statusCode:409});
-
-    let receipt = pending;
-    if (!receipt) {
-      try {
-        receipt = store.markConversationDeletionPending(current.id);
-      } catch (error) {
-        throw Object.assign(new Error(describeChatDeletionIntentFailure(error), {cause:error}),{statusCode:503,cleanupPending:false,retryable:true});
-      }
+    if (linkedAgents.some(({ id }) => hasActiveRun(id))) {
+      throw Object.assign(new Error("Stop active Agents before deleting this Chat."), { statusCode: 409 });
     }
-    if (!receipt) throw new Error("Chat deletion intent was not persisted");
-    deletingConversationIds.add(current.id);
-    await processConversationDeletionCleanup(receipt);
-    const refreshed = store.getConversationDeletionReceipt(receipt.conversationId)!;
-    const deleted = refreshed.canonicalDeletionCompleted;
+    try {
+      return store.markConversationDeletionPending(current.id);
+    } catch (error) {
+      throw Object.assign(new Error(describeChatDeletionIntentFailure(error), { cause: error }), {
+        statusCode: 503, cleanupPending: false, retryable: true,
+      });
+    }
+  };
+  const deletionResult = (receipt: ConversationDeletionReceipt, replayed: boolean): ConversationDeletionResult => {
+    const deleted = receipt.canonicalDeletionCompleted;
     return {
       deleted,
-      deletionReceiptId: refreshed.conversationId,
-      cleanupPending: !deleted ||
-        !(refreshed.storageCleanupCompleted && refreshed.serverCleanupCompleted),
+      deletionReceiptId: receipt.conversationId,
+      cleanupPending: !deleted || !(receipt.storageCleanupCompleted && receipt.serverCleanupCompleted),
       ...(!deleted ? { deletionPending: true, retryable: true } : {}),
-      ...(pending ? { replayed: true } : {}),
+      ...(replayed ? { replayed: true } : {}),
     };
   };
+  const deleteConversation: ConversationDeleter = async (conversationId, expectedAgentIds) => {
+    const replayed = Boolean(store.getConversationDeletionReceipt(conversationId));
+    const receipt = admitConversationDeletion(conversationId, expectedAgentIds);
+    deletingConversationIds.add(conversationId);
+    await processConversationDeletionCleanup(receipt);
+    return deletionResult(store.getConversationDeletionReceipt(conversationId)!, replayed);
+  };
+  app.get<{ Params: { id: string } }>("/api/conversations/:id/deletion", async (request, reply) => {
+    const receipt = store.getConversationDeletionReceipt(request.params.id);
+    if (receipt) return deletionResult(receipt, true);
+    if (store.getConversation(request.params.id)) return { state: "available" };
+    return reply.code(404).send({ error: "Chat deletion outcome is unavailable." });
+  });
+  registerChatDeletionBatches(app, {
+    store,
+    admit: admitConversationDeletion,
+    registerPending: id => { deletingConversationIds.add(id); },
+    wake: () => dependencies.wakeConversationDeletionCleanup?.(),
+  });
   app.delete<{ Params: { id: string }; Body: unknown }>("/api/conversations/:id", async (request, reply) => {
     const body = request.body;
     if (body !== undefined && (

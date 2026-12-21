@@ -41,6 +41,7 @@ export function SidebarConversationDialogs({
       if (message) notify({ message, severity: "warning", persistent: true, key: `chat-cleanup:${conversation.id}` });
       void queryClient.invalidateQueries({ queryKey: queryKeys.conversations.project(conversation.projectId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.project(conversation.projectId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaceDirectory.kind("conversation") });
       if (result.deleted) onDeleted(conversation);
       else onClose();
     },

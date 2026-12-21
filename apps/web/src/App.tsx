@@ -194,6 +194,12 @@ export default function App({
   };
   const workspaceConnection = useWorkspaceStream({
     onProjectDeleted: reconcileDeletedProject,
+    onConversationDeleted: (projectId, conversationId) => {
+      const current = routeRef.current;
+      if (current.kind === "conversation" && current.projectId === projectId && current.conversationId === conversationId) {
+        navigate({ kind: "home" }, { replace: true });
+      }
+    },
     projectPreferences: value => preferencesWriter.current!.projectCanonical(value),
   });
   const [sidebarPresentation, setSidebarPresentation] = useState(() => {

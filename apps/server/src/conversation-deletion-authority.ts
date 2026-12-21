@@ -71,6 +71,16 @@ export function createConversationDeletionAuthority(context: {
           await context.closeChatBrowsers?.(conversation.id);
           const linkedAgents = context.store.listAgents(conversation.projectId)
             .filter((agent) => agent.conversationId === conversation.id);
+          const approved = context.store.sqlite.prepare(`
+            SELECT expected_agent_ids_json FROM chat_deletion_batch_members
+            WHERE conversation_id = ? AND refusal IS NULL
+          `).get(conversation.id) as { expected_agent_ids_json: string } | undefined;
+          if (approved) {
+            const reviewed = new Set<string>(JSON.parse(approved.expected_agent_ids_json));
+            if (linkedAgents.some(agent => !reviewed.has(agent.id))) {
+              throw new Error("Assigned Agents changed after the reviewed Chat deletion.");
+            }
+          }
           if (linkedAgents.length > 0) {
             const preview = context.store.previewAgentDeletion(
               linkedAgents.map((agent) => agent.id),

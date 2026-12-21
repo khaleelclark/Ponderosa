@@ -207,6 +207,7 @@ export function registerApplicationRoutes(
     commitAgentDeletion,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    wakeConversationDeletionCleanup,
     contextCursors,
     browserScopeForRun,
     browserProfiles,
@@ -406,6 +407,7 @@ const conversations=registerConversationRoutes(app, {
   agentCreationConversationLeases,
   conversationDeliveryLeases,
   processConversationDeletionCleanup,
+  wakeConversationDeletionCleanup,
 });
 
 registerConversationDeliveryRoutes(app, {

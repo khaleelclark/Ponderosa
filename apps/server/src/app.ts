@@ -1305,7 +1305,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
 
-  registerServerLifecycle(app, {
+  const { wakeConversationDeletionCleanup } = registerServerLifecycle(app, {
     appendWorkspace,
     drainAttachmentUploads,
     opts,
@@ -1527,6 +1527,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     commitAgentDeletion,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    wakeConversationDeletionCleanup,
     contextCursors,
     browserScopeForRun,
     browserProfiles,

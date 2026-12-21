@@ -1,0 +1,171 @@
+import type { FastifyInstance } from "fastify";
+import {
+  maxChatSelection,
+  type ChatDeletionBatchDto,
+  type ChatDeletionBatchRequest,
+  type ChatDeletionReviewItemDto,
+} from "@ponderosa/core";
+import { activeAgentOwnerSql, withSourceMutation, type AgentStore, type ConversationDeletionReceipt } from "@ponderosa/agents";
+import { isMemoryCleanupHold } from "../local-memory-authority.js";
+import { requestProduct, resourceInProduct } from "../product-scope.js";
+
+const batchPath = "/api/workspace/chat-deletion-batches";
+const validId = (id: unknown): id is string =>
+  typeof id === "string" && id.length > 0 && id.length <= 200;
+const validIds = (ids: unknown, max: number): ids is string[] =>
+  Array.isArray(ids) && ids.length <= max && ids.every(validId) && new Set(ids).size === ids.length;
+
+interface BatchMember {
+  conversation_id: string;
+  title: string;
+  refusal: string | null;
+  canonical_deletion_completed: number | null;
+  storage_cleanup_completed: number | null;
+  server_cleanup_completed: number | null;
+  last_error: string | null;
+}
+
+function batchMembers(store: AgentStore, id: string): BatchMember[] {
+  return store.sqlite.prepare(`
+    SELECT member.conversation_id, member.title, member.refusal,
+      receipt.canonical_deletion_completed, receipt.storage_cleanup_completed,
+      receipt.server_cleanup_completed, receipt.last_error
+    FROM chat_deletion_batch_members member
+    LEFT JOIN conversation_deletion_receipts receipt ON receipt.conversation_id = member.conversation_id
+    WHERE member.batch_id = ? ORDER BY member.conversation_id
+  `).all(id) as BatchMember[];
+}
+
+function batchResult(store: AgentStore, id: string): ChatDeletionBatchDto {
+  return { id, items: batchMembers(store, id).map(row => ({
+    id: row.conversation_id,
+    title: row.title,
+    state: row.refusal ? "refused"
+      : !row.canonical_deletion_completed ? "pending"
+      : row.storage_cleanup_completed && row.server_cleanup_completed ? "removed"
+      : "cleanup_pending",
+    ...(row.refusal ? { refusal: row.refusal } : {}),
+  })) };
+}
+
+export function registerChatDeletionBatches(app: FastifyInstance, options: {
+  store: AgentStore;
+  admit(id: string, expectedAgentIds: string[]): ConversationDeletionReceipt;
+  registerPending(id: string): void;
+  wake(): void;
+}): void {
+  const { store } = options;
+  const findBatch = store.sqlite.prepare("SELECT reviewed_json FROM chat_deletion_batches WHERE id = ?");
+  const available = (id: string) => resourceInProduct(store, "conversation", id, "dev");
+  const unavailable = "Chat is unavailable for deletion.";
+
+  app.post<{ Body: { ids?: unknown } }>("/api/workspace/chat-deletion-review", async (request, reply) => {
+    if (requestProduct(request) !== "dev") return reply.code(404).send({ error: unavailable });
+    const ids = request.body?.ids;
+    if (!validIds(ids, maxChatSelection) || !ids.length) return reply.code(400).send({ error: "Select distinct Chat IDs." });
+    const agents = store.sqlite.prepare(`
+      SELECT a.conversation_id, a.id, a.title, a.handle
+      FROM json_each(?) selected JOIN agents a ON a.conversation_id = selected.value
+      WHERE ${activeAgentOwnerSql("a")} ORDER BY a.title COLLATE NOCASE, a.id
+    `).all(JSON.stringify(ids)) as { conversation_id: string; id: string; title: string; handle: string }[];
+    const byChat = new Map<string, ChatDeletionReviewItemDto["agents"]>();
+    for (const { conversation_id, ...agent } of agents) {
+      const roster = byChat.get(conversation_id) ?? [];
+      roster.push(agent);
+      byChat.set(conversation_id, roster);
+    }
+    return ids.map(id => available(id)
+      ? { id, agents: byChat.get(id) ?? [] }
+      : { id, agents: [], refusal: unavailable }) satisfies ChatDeletionReviewItemDto[];
+  });
+
+  app.get<{ Params: { batchId: string } }>(batchPath + "/:batchId", async (request, reply) => {
+    const { batchId } = request.params;
+    if (requestProduct(request) !== "dev" || !validId(batchId) || !findBatch.get(batchId)) {
+      return reply.code(404).send({ error: "Chat deletion batch is unavailable." });
+    }
+    return batchResult(store, batchId);
+  });
+
+  app.post<{ Body: ChatDeletionBatchRequest }>(batchPath, {
+    bodyLimit: 4 * 1024 * 1024,
+    onResponse: async (_request, reply) => { if (reply.statusCode === 202) options.wake(); },
+  }, async (request, reply) => withSourceMutation(async () => {
+    if (requestProduct(request) !== "dev") return reply.code(404).send({ error: unavailable });
+    const id = request.headers["idempotency-key"];
+    const items = request.body?.items;
+    if (!validId(id) || !Array.isArray(items) || !items.length || items.length > maxChatSelection ||
+        items.some(item => !item || !validId(item.id) || !validIds(item.expectedAgentIds, 1000)) ||
+        new Set(items.map(item => item.id)).size !== items.length) {
+      return reply.code(400).send({ error: "Provide a batch identity and distinct reviewed Chats and Agents." });
+    }
+    const reviewed = JSON.stringify(items.map(item => ({
+      id: item.id, expectedAgentIds: [...item.expectedAgentIds].sort(),
+    })).sort((a, b) => a.id.localeCompare(b.id)));
+    const prior = findBatch.get(id) as { reviewed_json: string } | undefined;
+    if (prior) {
+      if (prior.reviewed_json !== reviewed) return reply.code(409).send({ error: "This batch was already confirmed with a different review." });
+      return reply.code(202).send(batchResult(store, id));
+    }
+
+    const insertMember = store.sqlite.prepare(`INSERT INTO chat_deletion_batch_members
+      (batch_id, conversation_id, title, expected_agent_ids_json, refusal) VALUES (?, ?, ?, ?, ?)`);
+    const getTitle = store.sqlite.prepare("SELECT title FROM conversations WHERE id = ?");
+    const admitted: string[] = [];
+    store.sqlite.transaction(() => {
+      store.sqlite.prepare("INSERT INTO chat_deletion_batches (id, reviewed_json, created_at) VALUES (?, ?, ?)")
+        .run(id, reviewed, new Date().toISOString());
+      for (const item of items) {
+        const visible = available(item.id);
+        const title = visible ? (getTitle.get(item.id) as { title: string } | undefined)?.title : undefined;
+        let refusal: string | undefined;
+        if (!visible) {
+          refusal = unavailable;
+        } else {
+          try {
+            options.admit(item.id, item.expectedAgentIds);
+            admitted.push(item.id);
+          } catch (error) {
+            const failure = error as Error & { statusCode?: number };
+            if (failure.statusCode !== 409 && failure.statusCode !== 404) throw error;
+            refusal = failure.message;
+          }
+        }
+        insertMember.run(id, item.id, title ?? "Unavailable Chat", JSON.stringify(item.expectedAgentIds), refusal ?? null);
+      }
+    })();
+    for (const chatId of admitted) options.registerPending(chatId);
+    return reply.code(202).send(batchResult(store, id));
+  }));
+}
+
+export function publishCompletedChatDeletionBatches(
+  store: AgentStore,
+  notify: (input: { dedupeKey: string; title: string; body: string; severity: "info" | "attention" }) => void,
+): void {
+  const pending = store.sqlite.prepare("SELECT id FROM chat_deletion_batches WHERE notified_at IS NULL ORDER BY created_at, id")
+    .all() as { id: string }[];
+  for (const { id } of pending) {
+    const items = batchMembers(store, id);
+    if (items.some(row => !row.refusal && !isMemoryCleanupHold(row.last_error) &&
+        (!row.canonical_deletion_completed ||
+          (!row.last_error && !(row.storage_cleanup_completed && row.server_cleanup_completed))))) continue;
+    const removed = items.filter(row => row.canonical_deletion_completed).length;
+    const issues = items.flatMap(row => {
+      if (row.refusal) return [`${row.title}: ${row.refusal}`];
+      if (!row.canonical_deletion_completed) return [`${row.title}: removal is held for review.`];
+      if (!row.storage_cleanup_completed || !row.server_cleanup_completed) return [`${row.title}: removed. Cleanup is still pending.`];
+      return [];
+    });
+    const needsReview = items.some(row => row.refusal || isMemoryCleanupHold(row.last_error));
+    notify({
+      dedupeKey: `chat-deletion-batch:${id}`,
+      severity: needsReview ? "attention" : "info",
+      title: needsReview ? "Chat deletion needs review" : "Chat deletion finished",
+      body: `${removed} of ${items.length} Chats removed.${issues.length ? "\n" + issues.slice(0, 12).join("\n") : ""}${
+        issues.length > 12 ? `\n${issues.length - 12} more items need review.` : ""}`,
+    });
+    store.sqlite.prepare("UPDATE chat_deletion_batches SET notified_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
+  }
+}

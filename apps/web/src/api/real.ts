@@ -1,3 +1,4 @@
+import { publishChatRemoval } from "../chatRemoval.js";
 import {AgentPackageDownloadRequired,readAgentPackageClipboard} from "../agent-package-clipboard.js";
 import {downloadBlob} from "../downloads.js";
 import {productApiPath} from './productScope.js';
@@ -53,6 +54,11 @@ import type {
   CommunicationDocumentContentDto,
   ConversationDetailDto,
   ConversationDeletionResponseDto,
+  ConversationDeletionReadbackDto,
+  ChatDeletionBatchDto,
+  ChatDeletionBatchRequest,
+  ChatDeletionReviewItemDto,
+  ChatSelectionItemDto,
   ConversationMessageDto,
   ConversationDraftConflictListDto,
   ConversationDraftDto,
@@ -274,6 +280,20 @@ export function requestJson<T>(path: string, init?: RequestInit & { foreground?:
   return coalescible && acceptedErrorStatuses.length === 0
     ? coalesceBackgroundRead(`json:${method}:${path}:${request.body ?? ""}`, load)
     : load();
+}
+
+function uncertainDeletionResponse(error: unknown): boolean {
+  return error instanceof ApiTransportError || error instanceof SyntaxError ||
+    (error instanceof ApiRequestError && error.status >= 500);
+}
+
+async function deletionReadback<T>(path: string): Promise<T | undefined> {
+  try {
+    return await requestJson<T>(path, { cache: "no-store" });
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) return undefined;
+    throw new Error("Ponderosa could not verify the deletion outcome. Check the original Chat or retry this same confirmation.");
+  }
 }
 
 export interface CollectionPage<T> extends CollectionPageDto<T> {
@@ -604,11 +624,56 @@ export const realApi = {
       body: JSON.stringify(patch satisfies UpdateConversationRequest),
     });
   },
-  deleteConversation(conversationId: string, expectedAgentIds?: string[]): Promise<ConversationDeletionResponseDto> {
-    return requestJson<ConversationDeletionResponseDto>("/api/conversations/" + encodeURIComponent(conversationId), {
+  async deleteConversation(conversationId: string, expectedAgentIds?: string[]): Promise<ConversationDeletionResponseDto> {
+    const path = "/api/conversations/" + encodeURIComponent(conversationId);
+    const remove = () => requestJson<ConversationDeletionResponseDto>(path, {
       method: "DELETE",
       ...(expectedAgentIds ? { body: JSON.stringify({ expectedAgentIds }) } : {}),
     });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const outcome = await remove();
+        if (outcome.deleted) publishChatRemoval(conversationId);
+        return outcome;
+      } catch (error) {
+        const outcome = await deletionReadback<ConversationDeletionReadbackDto>(path + "/deletion");
+        if (outcome && "deletionReceiptId" in outcome) {
+          if (outcome.deleted) publishChatRemoval(conversationId);
+          return outcome;
+        }
+        if (!attempt && outcome?.state === "available" && error instanceof ApiRequestError && error.status === 429) continue;
+        if (uncertainDeletionResponse(error)) {
+          throw new Error(outcome?.state === "available"
+            ? "This Chat is still available. No deletion receipt was found. You can review and retry."
+            : "Ponderosa could not verify this Chat’s deletion. No removal was confirmed.");
+        }
+        throw error;
+      }
+    }
+  },
+  selectWorkspaceChats(search: string, signal?: AbortSignal): Promise<ChatSelectionItemDto[]> {
+    return requestJson(`/api/workspace/chat-selection${toQuery({ search })}`, { signal, foreground: true });
+  },
+  reviewChatDeletion(ids: string[], signal?: AbortSignal): Promise<ChatDeletionReviewItemDto[]> {
+    return requestJson("/api/workspace/chat-deletion-review", {
+      method: "POST", body: JSON.stringify({ ids }), signal, foreground: true,
+    });
+  },
+  async admitChatDeletionBatch(id: string, body: ChatDeletionBatchRequest): Promise<ChatDeletionBatchDto> {
+    const path = "/api/workspace/chat-deletion-batches";
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await requestJson<ChatDeletionBatchDto>(path, {
+          method: "POST", headers: { "idempotency-key": id }, body: JSON.stringify(body),
+        });
+      } catch (error) {
+        const retryable = uncertainDeletionResponse(error) || error instanceof ApiRequestError && error.status === 429;
+        if (!retryable) throw error;
+        const outcome = await deletionReadback<ChatDeletionBatchDto>(path + "/" + encodeURIComponent(id));
+        if (outcome) return outcome;
+        if (attempt) throw new Error("No deletion batch was confirmed. Retry this same confirmation.");
+      }
+    }
   },
   sendConversationMessage(
     conversationId: string,

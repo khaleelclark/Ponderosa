@@ -1,3 +1,4 @@
+import { publishChatRemoval } from "../chatRemoval";
 import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -93,6 +94,7 @@ export type PhaseResource = "Agent Statuses" | "Agent Organization" | "Agent Dir
 
 export interface WorkspaceStreamOptions {
   onProjectDeleted?(projectId: string, at: string): void;
+  onConversationDeleted?(projectId: string, conversationId: string): void;
   projectPreferences?(preferences: WorkspacePreferencesDto): WorkspacePreferencesDto;
 }
 
@@ -465,6 +467,8 @@ export function useWorkspaceStream(
   const [retryGeneration, setRetryGeneration] = useState(0);
   const onProjectDeleted = useRef(options.onProjectDeleted);
   onProjectDeleted.current = options.onProjectDeleted;
+  const onConversationDeleted = useRef(options.onConversationDeleted);
+  onConversationDeleted.current = options.onConversationDeleted;
   const cursor = useRef(initialCursor());
   const instanceId = useRef(initialInstanceId());
   const [connection, setConnection] = useState<WorkspaceConnectionState>({
@@ -882,6 +886,11 @@ export function useWorkspaceStream(
         directoryInvalidator.schedule("project", event.projectId);
         if (event.action !== "used") directoryInvalidator.schedule("agent", event.projectId);
       } else if (event.type === "conversation_changed") {
+        if (event.action === "deleted") {
+          publishChatRemoval(event.conversationId);
+          onConversationDeleted.current?.(event.projectId, event.conversationId);
+          communicationRefresh.schedule(["chat-archives"]);
+        }
         directoryInvalidator.schedule("conversation", event.projectId);
         directoryInvalidator.schedule("project", event.projectId);
         if (event.action === "updated" || event.action === "deleted") directoryInvalidator.schedule("agent", event.projectId, true);

@@ -1,7 +1,7 @@
 import {activeChatProductSql,activeAgentProductSql,projectProductSql,type ProductScope} from '@ponderosa/agents';
 import {requestProduct} from '../product-scope.js';
 import {workspaceRecencyCte} from '@ponderosa/agents';
-import { agentDisplayStatus, summarizeWorkspaceActivity } from "@ponderosa/core";
+import { agentDisplayStatus, maxChatSelection, summarizeWorkspaceActivity, type ChatSelectionItemDto } from "@ponderosa/core";
 import { createHash } from "node:crypto";
 import type {
   WorkspaceActivityProjectionRequestDto,
@@ -567,6 +567,23 @@ export function registerWorkspaceDirectoryRoutes(
   app: FastifyInstance,
   context: WorkspaceDirectoryRoutesContext,
 ): void {
+  app.get<{ Querystring: { search?: string } }>("/api/workspace/chat-selection", async (request, reply) => {
+    const product = requestProduct(request);
+    if (product !== "dev") return reply.code(404).send({ error: "Chat selection is unavailable." });
+    const search = request.query.search;
+    if (search !== undefined && typeof search !== "string") return reply.code(400).send({ error: "Invalid search." });
+    const base = baseDirectoryQuery("conversation", {}, search?.trim().toLocaleLowerCase() ?? "", [], [], [], product);
+    const rows = context.store.sqlite.prepare(`
+      SELECT chat.id, chat.title, project.label AS projectLabel
+      FROM (${base.sql}) chat JOIN projects project ON project.id = chat.project_id
+      ORDER BY chat.title COLLATE NOCASE, chat.id LIMIT ?
+    `).all(...base.params, maxChatSelection + 1) as ChatSelectionItemDto[];
+    if (rows.length > maxChatSelection) {
+      return reply.code(413).send({ error: "Narrow the search to select at most 10,000 Chats at a time." });
+    }
+    return rows;
+  });
+
   // Presentation scopes are bounded separately from directory pagination. Read
   // canonical health in bounded batches and dedupe Agents shared by member Chats.
   app.post<{ Body: WorkspaceActivityProjectionRequestDto }>("/api/workspace/directory/activity", {

@@ -1,3 +1,4 @@
+import { publishCompletedChatDeletionBatches } from "./routes/chat-deletion-batches.js";
 import {withProjectImportLock} from './project-import-lock.js';
 import {isMemoryCleanupHold} from './local-memory-authority.js';
 import {localMemoryFor} from './local-memory.js';
@@ -291,7 +292,7 @@ export function leaseAgentAssetReconciliation(
 export function registerServerLifecycle(
   app: PonderosaServer,
   context: ServerLifecycleContext,
-): void {
+): { wakeConversationDeletionCleanup(): void } {
   const {
     opts,
     store,
@@ -459,6 +460,9 @@ export function registerServerLifecycle(
         if (isClosed()) break;
         if(!isMemoryCleanupHold(receipt.lastError))await processConversationDeletionCleanup(receipt);
       }
+      if (!isClosed()) publishCompletedChatDeletionBatches(store, input => {
+        createOperationalNotification({ ...input, category: "system", informational: input.severity === "info" });
+      });
     })().catch((error) => {
       if (!isClosed()) app.log.error({ err: error }, "Chat deletion cleanup retry failed");
     }).finally(() => {
@@ -1303,4 +1307,5 @@ export function registerServerLifecycle(
   app.addHook("onClose", async () => {
     await finalizeShutdownCleanup();
   });
+  return { wakeConversationDeletionCleanup: () => { if (!isClosed()) void runConversationDeletionCleanup(); } };
 }

@@ -48,6 +48,7 @@ export function ProjectRail({
   onOpenSearch,
   onOpenNotifications,
   onOpenSettings,
+  beforeProfile,
   onCollapse,
   onClose,
 }: {
@@ -64,6 +65,7 @@ export function ProjectRail({
   onOpenSearch(): void;
   onOpenNotifications(): void;
   onOpenSettings(): void;
+  beforeProfile?: React.ReactNode;
   onCollapse?(): void;
   onClose?(): void;
 }): JSX.Element {
@@ -217,7 +219,10 @@ export function ProjectRail({
         </Menu>
       </Box>
 
-      <SidebarOperatorFooter profile={profile} drawer={drawer} onSettings={onOpenSettings} />
+      <Box sx={{ gridRow: 4, minWidth: 0 }}>
+        {beforeProfile}
+        <SidebarOperatorFooter profile={profile} drawer={drawer} onSettings={onOpenSettings} />
+      </Box>
     </>
   );
 }

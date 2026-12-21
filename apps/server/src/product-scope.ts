@@ -272,7 +272,9 @@ export function registerProductScope(app:FastifyInstance,store:AgentStore,worksp
     const runtimeChat=typeof owner==='string'?owner:owner?.conversationId;
     const retained=retainedRuntimeResources(store,owner);
     const receiptId=(request.params as {id?:string}).id;
-    const chatRemoval=request.method==='DELETE'&&request.routeOptions.url==='/api/conversations/:id'&&receiptId?store.getConversationDeletionReceipt(receiptId):undefined;
+    const chatDeletionReceiptRoute=(request.method==='DELETE'&&request.routeOptions.url==='/api/conversations/:id')
+      || (request.method==='GET'&&request.routeOptions.url==='/api/conversations/:id/deletion');
+    const chatRemoval=chatDeletionReceiptRoute&&receiptId?store.getConversationDeletionReceipt(receiptId):undefined;
     const projectRemoval=request.method==='DELETE'&&request.routeOptions.url==='/api/projects/:id'&&receiptId?store.getProjectDeletionReceipt(receiptId):undefined;
     // Quarantine hides ordinary Project resources, but the exact Core deletion
     // retry must still reach its drain and memory-uncertainty checks.

@@ -110,6 +110,7 @@ export function useWorkspaceDirectory<T extends WorkspaceDirectoryItemDto>(
   const hasResolved = Boolean(query.data);
   return {
     data: query.data,
+    snapshotSearch: query.isPlaceholderData ? undefined : search,
     error: query.error,
     isSuccess: query.isSuccess,
     fetchStatus: query.fetchStatus,

@@ -100,6 +100,7 @@ const schemaExtensions = [
   "0060_prompt_injection_membership.sql",
   "0061_assistant_intake_inputs.sql",
   "0062_assistant_branch_drafts.sql",
+  "0063_chat_deletion_batches.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

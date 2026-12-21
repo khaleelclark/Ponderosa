@@ -1,0 +1,262 @@
+// After server and web builds: node --import ./tests/shared/workspace-resolution.mjs tests/chats/sidebar-bulk-qualification.mjs
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { AgentStore } from "../../packages/agents/dist/index.js";
+import { fixture, until } from "../shared/fixture.mjs";
+
+const { chromium } = createRequire(new URL("../../apps/server/package.json", import.meta.url))("playwright-core");
+const builtWeb = fileURLToPath(new URL("../../apps/web/dist/", import.meta.url));
+const batchPath = "/api/workspace/chat-deletion-batches";
+const reviewPath = "/api/workspace/chat-deletion-review";
+const endpoint = chat => "/api/conversations/" + chat.id;
+const chatPath = chat => "/projects/" + chat.projectId + "/chats/" + chat.id;
+const receipt = (store, chat) => store.getConversationDeletionReceipt(chat.id);
+
+let browser, store, delayedChat;
+const f = await fixture({
+  webDist: process.env.BASELINE_WEB_DIST ?? builtWeb,
+  storeFactory: dir => {
+    store = new AgentStore(dir);
+    const commit = store.commitConversationDeletion.bind(store);
+    store.commitConversationDeletion = (id, ...args) => {
+      // Keep a real admitted receipt pending during reload. The native
+      // maintenance sweep recovers the same receipt after the fault clears.
+      if (id === delayedChat) throw new Error("Controlled transient commit failure");
+      return commit(id, ...args);
+    };
+    return store;
+  },
+});
+try {
+  const origin = await f.listen();
+  browser = await chromium.launch({
+    executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE ?? "/usr/bin/google-chrome",
+    headless: true,
+  });
+  const anchor = await f.createChat("Unrelated open Chat");
+  const notices = () => f.api("GET", "/api/notifications").then(f.ok);
+  const pages = process.env.TEST_WIDTH ? [Number(process.env.TEST_WIDTH)] : [1440, 390];
+  for (const width of pages) {
+    const phone = width < 600;
+    const context = await browser.newContext({
+      viewport: { width, height: phone ? 844 : 900 },
+      isMobile: phone, hasTouch: phone, serviceWorkers: "block",
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const traffic = [];
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith("/api/")) traffic.push([request.method(), path]);
+    });
+    const sample = suffix => f.createChat(`${width} ${suffix}`);
+    const confirm = (dialog, label) => dialog.getByRole("button", { name: label, exact: true }).click();
+    const manage = async () => {
+      await page.goto(origin + "/manage/chats");
+      await page.getByRole("heading", { name: "Manage Chats", exact: true }).waitFor();
+    };
+    const measureNormal = async () => {
+      const start = traffic.length;
+      await page.goto(origin + chatPath(anchor));
+      await page.getByRole("textbox", { name: "Message", exact: true }).waitFor();
+      await page.waitForTimeout(2500);
+      return traffic.slice(start).filter(([, path]) => !path.includes("/stream")).length;
+    };
+    const measured = [await sample("Manage control A"), await sample("Manage control B"), await sample("Manage control C")];
+    const normal = await measureNormal();
+    await manage();
+    for (const chat of measured) await page.getByRole("checkbox", { name: "Select " + chat.title, exact: true }).check();
+    const before = traffic.length;
+    await page.getByRole("button", { name: /Delete Selected \(3\)|Delete 3 Selected Chats/ }).filter({ visible: true }).click();
+    const manageReview = page.getByRole("dialog", { name: "Delete 3 selected Chats?" });
+    await manageReview.getByText(/Manage control A/).waitFor();
+    await confirm(manageReview, "Delete 3 Chats");
+    await manageReview.waitFor({ state: "hidden" });
+    await until(() => measured.every(chat => receipt(store, chat)?.serverCleanupCompleted), "Manage Chats receipts");
+    const effects = traffic.slice(before).filter(([method, path]) => method === "DELETE" || path.endsWith("/members") || path === batchPath || path === reviewPath);
+    console.log(JSON.stringify({ width, baseline: Boolean(process.env.BASELINE_WEB_DIST), normalRequests: normal, managementRequests: effects.length, methods: effects.map(([method]) => method) }));
+    assert.equal(effects.length, process.env.BASELINE_WEB_DIST ? 6 : 2);
+    if (process.env.BASELINE_WEB_DIST || process.env.MEASURE_ONLY) { await context.close(); continue; }
+    assert.deepEqual(errors, []);
+
+    const folderChat = await sample("Scoped 00");
+    const scoped = [folderChat];
+    for (let number = 1; number < 28; number += 1) scoped.push(await sample(`Scoped ${String(number).padStart(2, "0")}`));
+    const preferences = f.ok(await f.api("GET", "/api/workspace/preferences"));
+    const keepFolders = (preferences.chatFolders ?? []).filter(folder => !folder.id.startsWith("fixture-"));
+    f.ok(await f.api("PATCH", "/api/workspace/preferences", {
+      chatFoldersRevision: preferences.revision,
+      chatFolders: [...keepFolders, { id: "fixture-source", name: "Source folder", expanded: true, conversationIds: [folderChat.id] },
+        { id: "fixture-target", name: "Target folder", expanded: true, conversationIds: [anchor.id] }],
+    }));
+    await page.goto(origin + chatPath(anchor));
+    if (phone) await page.getByRole("button", { name: "Open Workspace Navigation", exact: true }).click();
+    const sidebar = page.locator('aside[aria-label="Workspace Navigation"]:visible');
+    const search = sidebar.getByRole("textbox", { name: "Search Chats", exact: true });
+    await search.fill(`${width} Scoped`);
+    const chatRow = sidebar.getByRole("link", { name: `Open Chat ${scoped.at(-1).title}`, exact: true });
+    await chatRow.waitFor();
+    if (phone) {
+      const cdp = await context.newCDPSession(page);
+      const { x, y, width: rowWidth, height } = await chatRow.boundingBox();
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x + rowWidth / 2, y: y + height / 2 }] });
+      await page.getByRole("menuitem", { name: "Select", exact: true }).waitFor();
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await cdp.detach();
+    } else {
+      await chatRow.focus();
+      await page.keyboard.press("Shift+F10");
+    }
+    await page.getByRole("menuitem", { name: "Select", exact: true }).click();
+    const toolbar = sidebar.getByRole("group", { name: "Chat selection" });
+    await toolbar.getByText("1 selected", { exact: true }).waitFor();
+    await search.fill(scoped.at(-1).title);
+    await toolbar.getByRole("button", { name: "Clear All", exact: true }).waitFor();
+    await search.fill(`${width} Scoped`);
+    assert.equal(await toolbar.evaluate(element => {
+      const profile = element.nextElementSibling;
+      return profile?.hasAttribute("data-workspace-sidebar-profile") &&
+        element.getBoundingClientRect().bottom <= profile.getBoundingClientRect().top + 1;
+    }), true);
+    await toolbar.getByRole("button", { name: "Select All", exact: true }).click();
+    await toolbar.getByText("28 selected", { exact: true }).waitFor();
+    await toolbar.getByRole("button", { name: "Clear All", exact: true }).click();
+    await toolbar.getByText("0 selected", { exact: true }).waitFor();
+    await toolbar.getByRole("button", { name: "Select All", exact: true }).click();
+    await toolbar.getByText("28 selected", { exact: true }).waitFor();
+    await toolbar.getByRole("button", { name: "Move", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "Move To", exact: true });
+    await picker.getByText("Target folder", { exact: true }).click();
+    await until(async () => {
+      const state = f.ok(await f.api("GET", "/api/workspace/preferences"));
+      const target = state.chatFolders.find(folder => folder.id === "fixture-target");
+      return target?.conversationIds.length === 29 && scoped.every(chat => target.conversationIds.includes(chat.id));
+    }, "bulk move, including the off-page member");
+    await toolbar.getByRole("button", { name: "Move", exact: true }).click();
+    await picker.getByText("Remove From Folders", { exact: true }).click();
+    await until(async () => {
+      const state = f.ok(await f.api("GET", "/api/workspace/preferences"));
+      const target = state.chatFolders.find(folder => folder.id === "fixture-target");
+      return target?.conversationIds.length === 1 && target.conversationIds[0] === anchor.id;
+    }, "bulk remove from folders");
+    await toolbar.getByRole("button", { name: "Delete", exact: true }).click();
+    const cancelReview = page.getByRole("dialog", { name: "Delete 28 selected Chats?" });
+    await cancelReview.getByText(folderChat.title, { exact: false }).first().waitFor();
+    await confirm(cancelReview, "Cancel");
+    assert.ok(scoped.every(chat => !receipt(store, chat)));
+    await toolbar.getByRole("button", { name: "Done", exact: true }).click();
+
+    const selected = [scoped.at(-1), scoped.at(-2), scoped.at(-3)];
+    await f.createIdleAgent(selected[0], "Reviewed Agent");
+    delayedChat = selected[0].id;
+    const first = sidebar.getByRole("link", { name: `Open Chat ${selected[0].title}`, exact: true });
+    await first.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Select", exact: true }).click();
+    for (const chat of selected.slice(1)) await sidebar.getByRole("checkbox", { name: `Select ${chat.title}`, exact: true }).check();
+    await toolbar.getByRole("button", { name: "Delete", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Delete 3 selected Chats?" });
+    await dialog.getByText("Reviewed Agent", { exact: false }).waitFor();
+    await dialog.getByText(selected[2].title, { exact: false }).first().waitFor();
+    const lateAgent = await f.createIdleAgent(selected[2], "Unreviewed Agent");
+    let attempts = 0, batchId, recoveryReads = 0, rateLimitedAt;
+    await context.route(url => url.pathname === batchPath || url.pathname.startsWith(batchPath + "/"), async route => {
+      if (route.request().method() === "GET") {
+        recoveryReads += 1;
+        return route.continue();
+      }
+      attempts += 1;
+      const key = route.request().headers()["idempotency-key"];
+      batchId ??= key;
+      assert.equal(key, batchId);
+      if (attempts === 1) {
+        rateLimitedAt = Date.now();
+        return route.fulfill({ status: 429, headers: { "retry-after": "1" }, json: { error: "Controlled admission rate limit" } });
+      }
+      assert.ok(Date.now() - rateLimitedAt >= 1000, "admission retry respected Retry-After");
+      const response = await route.fetch({ maxRetries: 0 });
+      assert.equal(response.status(), 202);
+      await route.abort();
+    });
+    await confirm(dialog, "Delete 3 Chats");
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(attempts, 2);
+    assert.equal(recoveryReads, 2);
+    assert.ok(batchId);
+    if (phone) await page.getByRole("button", { name: "Close Workspace Navigation", exact: true }).click();
+    await page.reload();
+    await page.getByRole("textbox", { name: "Message", exact: true }).waitFor();
+    const duringCleanup = f.ok(await f.api("GET", batchPath + "/" + batchId));
+    assert.equal(duringCleanup.items.find(item => item.id === selected[0].id).state, "pending");
+    delayedChat = undefined;
+    await until(() => selected.slice(0, 2).every(chat => receipt(store, chat)?.serverCleanupCompleted), "exact selected Chat receipts", 38_000);
+    const batch = f.ok(await f.api("GET", batchPath + "/" + batchId));
+    assert.equal(batch.items.find(item => item.id === selected[2].id).state, "refused");
+    assert.match(batch.items.find(item => item.id === selected[2].id).refusal, /Assigned Agents changed/);
+    assert.ok(store.getAgent(lateAgent.id));
+    assert.ok(!receipt(store, anchor) && !receipt(store, selected[2]));
+    assert.ok(scoped.filter(chat => !selected.includes(chat)).every(chat => !receipt(store, chat)));
+    const notification = await until(async () => {
+      const result = await notices();
+      const list = Array.isArray(result) ? result : result.items ?? result.notifications;
+      return list?.filter(item => item.dedupeKey === `chat-deletion-batch:${batchId}`).length === 1
+        ? list.find(item => item.dedupeKey === `chat-deletion-batch:${batchId}`) : undefined;
+    }, "single batch completion notification");
+    assert.match(notification.body, /2 of 3 Chats removed/);
+    assert.match(notification.body, /Assigned Agents changed/);
+    if (!phone) {
+      for (const surface of ["sidebar", "detail", "archive"]) {
+        const chat = await sample("Response loss " + surface);
+        let reads = 0, deletes = 0;
+        await page.route(url => [endpoint(chat), endpoint(chat) + "/deletion"].includes(url.pathname), async route => {
+          if (route.request().method() !== "DELETE") {
+            if (new URL(route.request().url()).pathname.endsWith("/deletion")) reads += 1;
+            return route.continue();
+          }
+          deletes += 1;
+          const response = await route.fetch({ maxRetries: 0 });
+          assert.equal(response.status(), 200);
+          await route.abort();
+        });
+        if (surface === "archive") {
+          f.ok(await f.api("POST", endpoint(chat) + "/archive", { stopRunIds: [] }));
+          await manage();
+          await page.getByRole("button", { name: "Archived Chats", exact: true }).click();
+          const archived = page.getByRole("dialog", { name: "Archived Chats", exact: true });
+          await archived.getByRole("button", { name: "Delete permanently", exact: true }).click();
+        } else if (surface === "detail") {
+          await page.goto(origin + chatPath(chat));
+          await page.getByRole("button", { name: "Chat Settings And Actions", exact: true }).click();
+          await page.getByRole("menuitem", { name: "Delete permanently", exact: true }).click();
+        } else {
+          await page.goto(origin + chatPath(chat));
+          await sidebar.getByRole("link", { name: "Open Chat " + chat.title, exact: true }).click({ button: "right" });
+          await page.getByRole("menuitem", { name: "Select", exact: true }).click();
+          await sidebar.getByRole("link", { name: "Toggle selection for " + chat.title, exact: true }).click({ button: "right" });
+          await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+        }
+        const single = page.getByRole("dialog", { name: `Delete Chat “${chat.title}”?`, exact: true });
+        await confirm(single, "Delete permanently");
+        await single.waitFor({ state: "hidden" });
+        assert.equal(deletes, 1);
+        await until(() => reads === 1, `receipt readback from ${surface}`);
+        assert.ok(receipt(store, chat)?.serverCleanupCompleted);
+        if (surface === "archive") await page.getByText("No archived Chats.", { exact: true }).waitFor();
+        else await page.waitForURL(url => url.pathname === "/home" || url.pathname === "/");
+        if (surface === "sidebar") {
+          await toolbar.getByText("0 selected", { exact: true }).waitFor();
+          await toolbar.getByRole("button", { name: "Done", exact: true }).click();
+        }
+        console.log(`PASS interrupted single deletion through ${surface}`);
+      }
+    }
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log(`PASS ${width}: selection, exact scope and movement, cancellation, 429, lost admission, and blocked member`);
+  }
+} finally {
+  await browser?.close();
+  await f.dispose();
+}

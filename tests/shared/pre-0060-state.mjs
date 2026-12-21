@@ -1,6 +1,9 @@
 // Restore the published predecessor schema in a disposable current-state fixture
 // before adding historical injection rows or reopening for upgrade.
 export const removeAssistantIntakeSql = `
+  DROP TABLE chat_deletion_batch_members;
+  DROP TABLE chat_deletion_batches;
+  DELETE FROM _schema_version WHERE name='0063_chat_deletion_batches.sql';
   ALTER TABLE branches DROP COLUMN assistant_draft_json;
   ALTER TABLE branches DROP COLUMN assistant_draft_revision;
   ALTER TABLE branches DROP COLUMN assistant_author_id;
