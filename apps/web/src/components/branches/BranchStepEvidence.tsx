@@ -54,7 +54,7 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
  const terminalId=evidence.sealedResult?.terminalAttemptId??attempts.at(-1)?.id;
  const terminal=attempts.find(attempt=>attempt.id===terminalId);
  const separateOutput=output&&output!==terminal?.result?.output;
- const {reconciliation,retiredResource}=evidence;
+ const {reconciliation,retiredResource,resultRecovery}=evidence;
  return <Stack spacing={1.5} sx={{minWidth:0,overflowWrap:'anywhere'}}>
   {reconciliation&&<Alert severity="warning">
    <Typography fontWeight={650}>Outcome still needs verification</Typography>
@@ -72,6 +72,16 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
     {reconciliation.notificationId&&<Typography variant="body2">Notification receipt {reconciliation.notificationId}</Typography>}
    </Box>}
   </Alert>}
+  {resultRecovery&&<Box component="section" aria-label="Result recovery">
+   <Typography fontWeight={650}>{resultRecovery.kind==='report_only'?'Result reported after a report-only retry':'Saved result recovered after review'}</Typography>
+   <Box component="details">
+    <Typography component="summary" variant="body2">Result receipt</Typography>
+    <Typography variant="body2">Original Run {resultRecovery.sourceRunId}</Typography>
+    <Typography variant="body2">Agent Request {resultRecovery.requestId}</Typography>
+    <Typography variant="body2">Receipt {resultRecovery.receiptId}</Typography>
+    <Typography variant="body2">Output SHA-256 {resultRecovery.outputHash}</Typography>
+   </Box>
+  </Box>}
   {retiredResource&&<Box component="section" aria-label="Retired Agent record">
    <Typography fontWeight={650}>Temporary Agents retired</Typography>
    <Typography variant="body2">{retiredResource.agentIds.length} saved Agent records{retiredResource.retiredAt?` · Retired ${new Date(retiredResource.retiredAt).toLocaleString()}`:''}</Typography>

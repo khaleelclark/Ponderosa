@@ -594,3 +594,22 @@ test('a recorded cancellation reason is visible beside the canceled run action',
  assert.ok(html.indexOf(f.execution.waitReason)<html.indexOf('<details'));
  assert.ok(f.button('Run again with edited input'));
 });
+
+test('saved temporary Agent results show their recovery receipt after retirement', () => {
+ const step={id:'visit',executionId:'execution',stepId:'work',pathId:'path',invocation:1,state:'completed'};
+ for(const [kind,label] of [
+  ['report_only','Result reported after a report-only retry'],
+  ['reviewed_saved_result','Saved result recovered after review'],
+ ]){
+  const html=renderToStaticMarkup(React.createElement(stepEvidence.BranchStepEvidence,{hasReadableResult:true,evidence:{
+   stepExecutionId:step.id,step,input:'',attempts:[],
+   retiredResource:{templateRef:'worker',agentIds:['retired-agent']},
+   resultRecovery:{kind,receiptId:7,requestId:'exact-request',sourceRunId:'original-run',outputHash:'abc'},
+  }}));
+  assert.ok(html.includes(label));
+  assert.match(html,/Temporary Agents retired/);
+  assert.match(html,/Original Run original-run/);
+  assert.match(html,/Agent Request exact-request/);
+  assert.match(html,/Output SHA-256 abc/);
+ }
+});

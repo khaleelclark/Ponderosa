@@ -202,6 +202,13 @@ export interface BranchStepEvidenceDto {
   result?: BranchResult;
   attempts: BranchAttemptDto[];
   sealedResult?: BranchSealedResultDto;
+  resultRecovery?: {
+    kind: 'report_only' | 'reviewed_saved_result';
+    receiptId: number;
+    requestId: string;
+    sourceRunId: string;
+    outputHash: string;
+  };
   reconciliation?: {
     lastConfirmed?: { action:string; at:string };
     request?: { id:string; state?:string };

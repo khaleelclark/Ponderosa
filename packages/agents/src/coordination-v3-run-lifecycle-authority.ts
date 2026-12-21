@@ -1379,12 +1379,15 @@ export class CoordinationV3RunLifecycleAuthority {
         WHERE source.source_kind = 'request' AND source.source_id = ?
           AND json_extract(activation.payload_json, '$.resultRepair.sourceRunId') IS NOT NULL`).get(row.id) as { n: number }).n;
       if (prior >= MAX_RESULT_REPAIR_ATTEMPTS) continue;
-      const { resultRepair: _previous, ...original } = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const { resultRepair: previous, ...original } = JSON.parse(row.payload_json) as {
+        resultRepair?: { sourceRunId: string };
+        [key: string]: unknown;
+      };
       this.createActivation({
         projectId: row.project_id, agentId: row.agent_id, scopeKey: row.scope_key,
         kind: "coordination_request", priority: PRIORITY.request, dispatchPolicy: "next_run", promptClass: "coordination",
         dedupeKey: `request:${row.id}:result-repair:${runId}`,
-        payload: { ...original, resultRepair: { sourceRunId: runId, attempt: prior + 1, instruction: RESULT_REPAIR_INSTRUCTION } },
+        payload: { ...original, resultRepair: { sourceRunId: previous?.sourceRunId ?? runId, attempt: prior + 1, instruction: RESULT_REPAIR_INSTRUCTION } },
         sourceKind: "request", sourceId: row.id, now,
       });
       repairing.add(row.id);

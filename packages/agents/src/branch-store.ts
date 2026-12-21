@@ -3025,6 +3025,11 @@ export class BranchStore {
     const execution=this.execution(executionId)!,definition=this.definition(execution);
     const history=attempts.map(attempt=>this.attemptDto(execution,definition,attempt));
     const uncertain=history.filter(attempt=>attempt.state==='outcome_unknown'||attempt.requestOutcomeUnknown).at(-1);
+    const resultAttempt = sealed ? attempts.find(attempt => attempt.id === sealed.terminal_attempt_id) : attempts.at(-1);
+    const recovery = resultAttempt?.request_id && this.row(`SELECT id,kind,evidence_json FROM branch_checkpoints
+      WHERE execution_id=? AND transition_key IN (?,?) AND kind IN ('agent_result_reported_after_repair','saved_agent_result_recovered')
+      ORDER BY id DESC LIMIT 1`,executionId,`reported-result:${resultAttempt.id}`,`saved-result:${resultAttempt.request_id}`);
+    const recoveryFacts = recovery && JSON.parse(recovery.evidence_json);
     const resource=this.row("SELECT template_ref,generation FROM branch_resources WHERE execution_id=? AND step_execution_id=? AND state='retired'",executionId,stepExecutionId);
     const retiredAt=resource&&this.row('SELECT created_at FROM branch_checkpoints WHERE execution_id=? AND transition_key=?',executionId,`resource-retired:${stepExecutionId}:${resource.generation}`)?.created_at;
     return {stepExecutionId,input:step.input_text,step:{
@@ -3032,6 +3037,11 @@ export class BranchStore {
     },
       ...(step.result_json?{result:JSON.parse(step.result_json)}:{}),
       attempts:history,
+      ...(recovery && recoveryFacts.requestId === resultAttempt?.request_id ? {resultRecovery:{
+        kind: recovery.kind === 'saved_agent_result_recovered' ? 'reviewed_saved_result' : 'report_only',
+        receiptId:recovery.id, requestId:recoveryFacts.requestId, sourceRunId:recoveryFacts.sourceRunId,
+        outputHash:recoveryFacts.outputHash,
+      }} : {}),
       ...(uncertain?{reconciliation:this.stepReconciliation(executionId,step,definition,uncertain)}:{}),
       ...(resource?{retiredResource:{templateRef:resource.template_ref,retiredAt,agentIds:this.rows(
         'SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id',stepExecutionId).map(member=>member.agent_id)}}:{}),
@@ -3500,6 +3510,25 @@ export class BranchStore {
     if(!result.failed&&step.stateWrites?.length){
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);}
       catch(error){this.waitPath(attempt.path_id);this.run('UPDATE branch_attempts SET error=? WHERE id=?',`State update rejected: ${(error as Error).message}; explicit reconciliation required`,attempt.id);return;}
+    }
+    if (!result.failed && output !== undefined && update.actor_kind === 'agent' && update.actor_id === request.recipient_agent_id) {
+      const repair = this.row(`SELECT json_extract(report.payload_json,'$.resultRepair.sourceRunId') AS sourceRunId
+        FROM activation_sources link
+        JOIN agent_activations report ON report.id=link.activation_id AND report.kind='coordination_request'
+          AND report.agent_id=? AND report.project_id=?
+        JOIN scheduler_run_activations attached ON attached.activation_id=report.id
+        JOIN scheduler_prompt_injections delivery ON delivery.run_id=attached.run_id AND delivery.kind='turn'
+          AND delivery.state='acknowledged' AND delivery.acknowledged_at<=?
+          AND EXISTS (SELECT 1 FROM json_each(delivery.activation_ids_json) member WHERE member.value=report.id)
+        WHERE link.source_kind='request' AND link.source_id=?
+          AND json_type(report.payload_json,'$.resultRepair.sourceRunId')='text'
+        ORDER BY delivery.acknowledged_at DESC, report.id LIMIT 1`,
+      request.recipient_agent_id, request.project_id, update.created_at, attempt.request_id);
+      if (repair) this.checkpoint(execution.id, `reported-result:${attempt.id}`, 'agent_result_reported_after_repair', {
+        requestId: attempt.request_id, sourceRunId: repair.sourceRunId, updateId: update.id,
+        outputHash: createHash('sha256').update(output).digest('hex'),
+        reason: 'run_completed_without_request_update',
+      }, now);
     }
     this.finish(attempt.id,result,now,undefined,admit);
   }

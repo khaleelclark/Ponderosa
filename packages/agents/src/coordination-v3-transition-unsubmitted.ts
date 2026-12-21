@@ -1,16 +1,58 @@
-function runUnsubmittedSql(run:string):string {
-  return `(${run}.prompt_injection_state='not_injected' AND ${run}.started_at IS NULL
-    AND NOT EXISTS(SELECT 1 FROM provider_inputs input WHERE input.scheduler_run_id=${run}.id OR input.execution_id=${run}.id)
+function noSubmissionSql(run:string):string {
+  return `(${run}.prompt_injection_state='not_injected'
     AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection WHERE injection.run_id=${run}.id
       AND (injection.state NOT IN ('pending','cancelled') OR injection.submitted_at IS NOT NULL
         OR injection.acknowledged_at IS NOT NULL OR injection.provider_turn_id IS NOT NULL)))`;
 }
 
-/** Exact queued work can be resumed after pre-injection failures only if
- * every historical attachment belongs to a terminal unstarted Run. This
- * contains the scheduler's canRetryUninjectedRun checks and additionally
- * rejects contradictory submission evidence and cross-scope Run bindings.
- * A definite steering refusal can also leave the exact input unsubmitted. */
+function runUnsubmittedSql(run:string):string {
+  return `(${noSubmissionSql(run)} AND ${run}.started_at IS NULL
+    AND NOT EXISTS(SELECT 1 FROM provider_inputs input WHERE input.scheduler_run_id=${run}.id OR input.execution_id=${run}.id))`;
+}
+
+// A prepared packet is not a submission. Only an exact report-only Branch
+// activation can use this proof, and every prior attempt must pass it.
+function branchResultRepairUnsubmittedSql(activation:string, run:string):string {
+  return `(${noSubmissionSql(run)}
+    AND EXISTS (
+      SELECT 1 FROM activation_sources link
+      JOIN coordination_requests request ON request.id=link.source_id
+      JOIN branch_attempts attempt ON attempt.request_id=request.id AND attempt.cancel_requested=0
+      JOIN branch_step_executions step ON step.id=attempt.step_execution_id
+      JOIN branch_executions execution ON execution.id=step.execution_id AND execution.cancel_requested=0
+      JOIN scheduler_runs original ON original.id=json_extract(${activation}.payload_json,'$.resultRepair.sourceRunId')
+        AND original.status='completed' AND original.prompt_injection_state='injected' AND original.terminal_at IS NOT NULL
+        AND original.project_id=request.project_id AND original.agent_id=request.recipient_agent_id
+        AND original.scope_key=${activation}.scope_key
+      JOIN scheduler_run_activations consumed ON consumed.run_id=original.id AND consumed.consumed_at IS NOT NULL
+      JOIN activation_sources origin ON origin.activation_id=consumed.activation_id
+        AND origin.source_kind='request' AND origin.source_id=request.id
+      WHERE link.activation_id=${activation}.id AND link.source_kind='request'
+        AND request.id=json_extract(${activation}.payload_json,'$.requestId')
+        AND request.project_id=${activation}.project_id AND request.recipient_agent_id=${activation}.agent_id
+        AND ${activation}.scope_key='conversation:'||request.conversation_id
+        AND request.state IN ('open','in_progress') AND attempt.state='waiting' AND step.state='waiting'
+        AND execution.state IN ('queued','running','waiting')
+        AND NOT EXISTS (SELECT 1 FROM branch_attempts newer
+          WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
+    )
+    AND NOT EXISTS (SELECT 1 FROM scheduler_run_activations shared
+      WHERE shared.run_id=${run}.id AND shared.activation_id<>${activation}.id)
+    AND NOT EXISTS (SELECT 1 FROM provider_inputs packet
+      WHERE (packet.scheduler_run_id=${run}.id OR packet.execution_id=${run}.id)
+        AND (packet.scheduler_run_id<>${run}.id OR packet.execution_id<>${run}.id
+          OR packet.agent_id<>${run}.agent_id OR packet.project_id<>${run}.project_id
+          OR json_extract(packet.source_manifest_json,'$.activationIds') IS NOT json_array(${activation}.id)))
+    AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections delivery WHERE delivery.run_id=${run}.id
+      AND (delivery.kind<>'turn' OR delivery.activation_ids_json<>json_array(${activation}.id)))
+    AND NOT ${runExitUnprovenSql(`${run}.id`,`${run}.prompt_injection_state`)}
+    AND NOT EXISTS (SELECT 1 FROM provider_operation_outbox operation
+      WHERE operation.run_id=${run}.id AND operation.state<>'completed'))`;
+}
+
+/** Exact queued work after a failure requires terminal unstarted Runs,
+ * except for the narrower report-only proof above and definite steering
+ * refusals. Contradictory submission evidence or ownership blocks retry. */
 export function transitionUnsubmittedActivationSql(activation:string):string {
   return `((${activation}.state='pending' AND NOT EXISTS (
       SELECT 1 FROM scheduler_run_activations attached WHERE attached.activation_id=${activation}.id))
@@ -23,7 +65,10 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
           run.id IS NULL OR run.project_id<>${activation}.project_id OR run.agent_id<>${activation}.agent_id
           OR run.scope_key<>${activation}.scope_key OR run.status NOT IN ('failed','cancelled')
           OR run.terminal_at IS NULL OR attached.consumed_at IS NOT NULL
-          OR NOT ${runUnsubmittedSql('run')}
+          OR NOT CASE WHEN ${activation}.kind='coordination_request' AND ${activation}.dispatch_policy='next_run'
+            AND json_type(${activation}.payload_json,'$.resultRepair.sourceRunId')='text'
+            THEN ${branchResultRepairUnsubmittedSql(activation,'run')}
+            ELSE ${runUnsubmittedSql('run')} END
         )
       ))
     OR CASE WHEN ${activation}.state='retry_pending' THEN
