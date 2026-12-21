@@ -214,6 +214,7 @@ export const queryKeys = {
   },
   providerUsage: {
     all: ["provider-usage"] as const,
+    creditInvalidatedAt: ["provider-credit-invalidated-at"] as const,
     agent: (agentId: string | undefined) => ["provider-usage", "agent", agentId] as const,
   },
   globalSearch: {

@@ -331,11 +331,14 @@ test('a reused Codex session can select Fast then Standard without changing ordi
       const m=JSON.parse(line);if(m.id===undefined)return;seen.requests.push(m);fs.writeFileSync('seen.json',JSON.stringify(seen));
       const result=m.method==='initialize'?{userAgent:'ponderosa/0.143.0 (Ubuntu 26.4.0; x86_64) unknown (ponderosa; 1.0.0)'}:m.method==='turn/start'?{turn:{id:'turn'}}:{thread:{id:'thread'},model:'fixture'};
       console.log(JSON.stringify({id:m.id,result}));
+      if(m.method==='thread/start')console.log(JSON.stringify({method:'account/updated'}));
     });
   `);
+  let accountChanges = 0;
   const session = await new CodexAdapter({ bin: process.execPath, killGraceMs: 50 }).openSession({ cwd: root, model: 'fixture', history: [],
-    signal: new AbortController().signal, onRuntimeSpawned: handle => handles.push(handle) });
+    signal: new AbortController().signal, onRuntimeSpawned: handle => handles.push(handle), onProviderAccountChanged: () => accountChanges++ });
   try {
+    await until(()=>accountChanges===1,'managed native account update');
     for (const speed of ['standard', 'fast', 'standard']) await session.startTurn({ prompt: 'Fixture', speed });
     const seen = JSON.parse(await readFile(path.join(root, 'seen.json'), 'utf8'));
     assert.ok(seen.args.includes('features.fast_mode=true'));
@@ -1499,20 +1502,26 @@ test('Codex credit account checks use only read-only account RPC and close the o
       appendFileSync('methods',JSON.stringify({method,params})+'\\n');
       let result;
       if(method==='initialize')result={userAgent:'codex/0.170.0'};
-      else if(method==='account/read'&&params.refreshToken===false)result=JSON.parse(readFileSync('account','utf8'));
+      else if(method==='account/read'&&params.refreshToken===false){
+        result=JSON.parse(readFileSync('account','utf8'));
+        if(result.account.id==='fixture-b')console.log(JSON.stringify({method:'account/updated'}));
+      }
       else process.exit(1);
       console.log(JSON.stringify({id,result}));
     });
   `);
   const adapter = new CodexAdapter({ bin:process.execPath, sandboxMode:'read-only', killGraceMs:50 });
   const handles = [];
-  const options = {cwd:root, signal:new AbortController().signal, onRuntimeSpawned:handle=>handles.push(handle)};
+  let accountChanges = 0;
+  const options = {cwd:root, signal:new AbortController().signal, onRuntimeSpawned:handle=>handles.push(handle),
+    onProviderAccountChanged:()=>accountChanges++};
   await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-a'}}));
   const first = await adapter.readProviderUsageAccountIdentity(options);
   await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-b'}}));
   const second = await adapter.readProviderUsageAccountIdentity(options);
   assert.notEqual(first.fingerprint,second.fingerprint);
   assert.equal(second.accountLabel,undefined);
+  assert.equal(accountChanges,1);
   await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'apiKey'}}));
   await assert.rejects(adapter.readProviderUsageAccountIdentity(options), { code:'invalid_provider_response' });
   const requests = (await readFile(path.join(root,'methods'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
@@ -1523,14 +1532,20 @@ test('Codex credit account checks use only read-only account RPC and close the o
 test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
   const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
   const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');
-  const cache = new ProviderUsageCache(process.cwd());
+  let invalidations = 0;
+  const cache = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,()=>invalidations++);
   t.after(() => cache.shutdown());
   let identity = {fingerprint:'fixture-account-a', accountLabel:'A'};
   let checkIdentity = async () => identity;
   let balance = '1234.5678', fail = false, reads = 0;
+  let accountReads = 0, reportAccountChanged;
   const adapter = {
     id:'codex',
-    readProviderUsageAccountIdentity: () => checkIdentity(),
+    readProviderUsageAccountIdentity: ({onProviderAccountChanged}) => {
+      reportAccountChanged = onProviderAccountChanged;
+      ++accountReads;
+      return checkIdentity();
+    },
     async readProviderUsageSnapshot({onAccountIdentity}) {
       ++reads;
       onAccountIdentity(identity);
@@ -1553,10 +1568,24 @@ test('Codex usage verifies the current account even when login status and quota 
   assert.equal((await cache.read(target(),'stale')).data.credits.balance, '1234.5678');
   assert.equal(reads,1,'existing freshness floor suppresses extra reads');
 
+  const simultaneous = Promise.withResolvers();
+  checkIdentity = () => simultaneous.promise;
+  const beforeSimultaneous = accountReads;
+  const header = cache.read(target());
+  const card = cache.read(target(),'stale');
+  simultaneous.resolve(identity);
+  const states = await Promise.all([header, card]);
+  assert.deepEqual(states[0],states[1]);
+  assert.equal(states[0].data.credits.balance,'1234.5678');
+  assert.equal(accountReads - beforeSimultaneous,1);
+  assert.equal(reads,1);
+  t.diagnostic('2 concurrent consumers, 1 shared account check, 0 additional quota reads, matching projections');
+
   checkIdentity = async () => undefined;
   const unknown = await cache.read(target());
   assert.equal(unknown.data.credits,undefined);
   assert.equal(unknown.data.windows[0].usedPercent,100);
+  assert.equal(invalidations,1);
   checkIdentity = async () => { throw Error('account read unavailable'); };
   assert.equal((await cache.read(target(),'stale')).data.credits,undefined);
   checkIdentity = async () => identity;
@@ -1571,6 +1600,7 @@ test('Codex usage verifies the current account even when login status and quota 
   checkIdentity = () => delayed.promise;
   const admittedBeforeSwitch = cache.read(target());
   identity = {fingerprint:'fixture-account-b',accountLabel:'B'};
+  reportAccountChanged();
   checkIdentity = async () => identity;
   const ordinary = await cache.read(target());
   const automatic = await cache.read(target(),'stale');
@@ -1582,6 +1612,7 @@ test('Codex usage verifies the current account even when login status and quota 
     assert.equal(state.data.windows[0].usedPercent,100);
   }
   assert.equal(reads,2,'the same login output and automatic freshness floor do not authorize old credits');
+  assert.equal(invalidations,2,'the native change revoked the previous exposed authority');
   assert.equal((await admittedBeforeSwitch).data.credits,undefined,'an older in-flight account check cannot republish credits');
 
   assert.equal((await refresh()).status,'unavailable');
@@ -1594,12 +1625,16 @@ test('Codex usage verifies the current account even when login status and quota 
   const heldDuringRefresh = Promise.withResolvers();
   checkIdentity = () => heldDuringRefresh.promise;
   const admittedBeforeRefresh = cache.read(target());
+  const lateNotice = reportAccountChanged;
   balance = '3.00';
   checkIdentity = async () => identity;
   const refreshing = await cache.read(target(),'force');
   await until(() => cache.pendingCount() === 0, 'new quota snapshot during cached account check');
+  const beforeLateNotice = invalidations;
+  lateNotice();
   heldDuringRefresh.resolve(identity);
   assert.equal(refreshing.data?.credits,undefined);
+  assert.equal(invalidations,beforeLateNotice,'a retired check cannot invalidate the new generation');
   assert.equal((await admittedBeforeRefresh).data.credits,undefined,'old checks cannot authorize a newer quota snapshot');
   assert.equal((await cache.read(target())).data.credits.balance,'3.00');
 });

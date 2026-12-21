@@ -421,6 +421,8 @@ export interface OpenRuntimeSessionOptions {
   onRuntimeRootExit: (detail?: ProviderRootExitDetail) => void;
   /** Provider-native catalog notifications invalidate the host projection. */
   onCapabilitiesChanged?: () => void;
+  /** Signals an observed native account change without exposing identity or credentials. */
+  onProviderAccountChanged?: () => void;
   signal: AbortSignal;
 }
 
@@ -511,6 +513,7 @@ export interface EngineModelDiscoveryOptions {
 }
 
 export const PROVIDER_USAGE_FRESH_MS = 5 * 60_000;
+export const PROVIDER_CREDIT_AUTHORITY_MS = 30_000;
 
 export interface ProviderUsageCredits {
   hasCredits?: boolean;
@@ -598,6 +601,7 @@ export interface ProviderUsageReadOptions {
    * retrieval finishes. `undefined` invalidates the observation when ownership
    * can no longer be verified. */
   onAccountIdentity?: (identity: ProviderUsageAccountIdentity | undefined) => void;
+  onProviderAccountChanged?: () => void;
   timeoutMs?: number;
 }
 

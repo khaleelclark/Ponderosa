@@ -366,6 +366,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       const target = await providerUsageTarget(registration);
       return await providerUsage.read(target, refresh);
     } catch (error) {
+      if (registration.adapter.id === "codex") providerUsage.invalidateCreditAuthority();
       const target: ProviderUsageTarget = {
         adapter: registration.adapter,
         displayName: registration.adapter.displayName,
@@ -399,6 +400,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
           engineId,
         }, "provider usage refresh after Run failed");
       });
+  };
+  const reportProviderAccountChanged = (engineId: string): void => {
+    if (engineId === "codex" && !isClosed()) providerUsage.invalidateCreditAuthority();
   };
   const engineCapabilityCacheTtlMs = 60_000;
   const engineCapabilityCache = new Map<string, {
@@ -1002,6 +1006,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     runtimeStatus,
     runtimeAdmissionBlocker,

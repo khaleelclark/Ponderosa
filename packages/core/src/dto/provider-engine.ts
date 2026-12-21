@@ -242,6 +242,8 @@ interface ProviderUsageStateBaseDto {
   displayName: string;
   authenticated: boolean;
   refreshing: boolean;
+  /** Server time when the current account check began, present only with verified credits. */
+  creditsVerifiedAt?: number;
 }
 
 /** One provider's current quota-cache projection. Failed refreshes preserve a

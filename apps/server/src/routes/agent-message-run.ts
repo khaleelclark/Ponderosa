@@ -139,7 +139,7 @@ export function recoverRequiredReplyPublications(
 export type AgentMessageRunContext =
   Pick<EngineControlPlane,
     "cachedModelOptions" | "discoverEngineCapabilities" | "discoverEngineModelCatalog" | "markEngineModelUnavailable" |
-    "reportRuntimeCapabilitiesChanged" | "refreshProviderUsageAfterRun"> &
+    "reportRuntimeCapabilitiesChanged" | "reportProviderAccountChanged" | "refreshProviderUsageAfterRun"> &
   Pick<RuntimeAuthority,
     "cancelRuntimeIdleClose" | "ownsActiveRun" | "ownsActiveRunForAuditDrain" |
     "persistentRootExited" | "reconcileAgentRuntimeAuthority" |

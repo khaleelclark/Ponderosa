@@ -435,6 +435,9 @@ async function withCodexUsageRpc<T>(input: {
     killGraceMs: input.killGraceMs,
     onRuntimeSpawned: options.onRuntimeSpawned,
     onRuntimeRootExit: () => undefined,
+    onNotification: (notification) => {
+      if (notification.method === "account/updated") options.onProviderAccountChanged?.();
+    },
     maxOutputBytes: 1_048_576,
   });
   try {

@@ -810,6 +810,13 @@ export function useWorkspaceStream(
       const changesPhaseEvidence = workspaceAgentEventChangesPhase(event)
         || event.type === "coordination_changed"
         || (event.type === "notification_changed" && Boolean(event.decisionId));
+      if (event.type === "provider_status_changed" && event.usageCreditsInvalidated) {
+        const at = Date.parse(envelope.ts);
+        if (Number.isFinite(at)) {
+          queryClient.setQueryData<number>(queryKeys.providerUsage.creditInvalidatedAt,
+            current => Math.max(current ?? 0, at));
+        }
+      }
       if (reconciliation.gap && !awaitingRecovery) beginRecovery();
       if (reconciliation.gap || envelope.replayed || changesPhaseEvidence) {
         const interruptedContinuity = Boolean(reconciliation.gap || envelope.replayed);
@@ -903,7 +910,10 @@ export function useWorkspaceStream(
           directoryInvalidator.schedule("conversation", event.projectId);
         }
       }
-      if (event.type === "provider_status_changed") { engineStatusRefresh.schedule(); return; }
+      if (event.type === "provider_status_changed") {
+        if (!event.usageCreditsInvalidated) engineStatusRefresh.schedule();
+        return;
+      }
       if (event.type === "preferences_updated") return;
       if (event.type === "project_changed") {
         if (event.action !== "used") { invalidate(["assistant-status"]); invalidate(["output-app"]); }

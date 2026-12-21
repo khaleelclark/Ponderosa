@@ -4,6 +4,7 @@ import {
   type ProviderUsage,
   type ProviderUsageAccountIdentity,
   type ProviderUsageReadOptions,
+  PROVIDER_CREDIT_AUTHORITY_MS,
   ProviderUsageReadError,
   PROVIDER_USAGE_FRESH_MS,
   type ProviderUsageFailureCode,
@@ -34,6 +35,13 @@ interface ProviderUsageOperation {
   authority: ProviderUsageAuthority;
   promise: Promise<void>;
   observedAccountKey?: string;
+}
+
+interface CreditAccountCheck {
+  usageGeneration: number | undefined;
+  accountGeneration: number;
+  startedAt: number;
+  result: Promise<ProviderUsageAccountIdentity | undefined>;
 }
 
 const FAILURE_MESSAGES: Record<ProviderUsageFailureCode, string> = {
@@ -111,7 +119,9 @@ export class ProviderUsageCache {
   private readonly cleanupTimers = new Map<ProviderUsageAuthority, NodeJS.Timeout>();
   private readonly cleanupInFlight = new Map<ProviderUsageAuthority, Promise<void>>();
   private readonly identityChecks = new Set<Promise<ProviderUsageAccountIdentity | undefined>>();
-  private identityCheckVersion = 0;
+  private creditCheck?: CreditAccountCheck;
+  private creditAccountGeneration = 0;
+  private creditsExposed = false;
   private closed = false;
 
   constructor(
@@ -120,6 +130,7 @@ export class ProviderUsageCache {
     private readonly timeoutMs = 15_000,
     private readonly registerProcess?: (handle: RuntimeProcessHandle, providerId: string) => void,
     private readonly reportFailure?: (event: ProviderUsageFailureEvent) => void,
+    private readonly reportCreditInvalidation?: () => void,
   ) {}
 
   async read(
@@ -134,24 +145,59 @@ export class ProviderUsageCache {
       return this.state(target);
     }
 
-    // Login status only reports the sign-in method. Never reuse a prior
-    // account observation as evidence for a new request's cached credits.
-    const version = ++this.identityCheckVersion;
-    const generation = this.generations.get(key);
-    const check = this.readAccountIdentity(target);
-    this.identityChecks.add(check);
-    try {
-      const identity = await check;
-      const verifiedAccount = !this.closed && version === this.identityCheckVersion
-        && generation === this.generations.get(key) && entry === this.activeEntry(key)
-        && identity?.fingerprint === entry.accountKey ? entry.accountKey : undefined;
-      return this.state(target, verifiedAccount);
-    } finally {
-      this.identityChecks.delete(check);
+    const check = this.checkCreditAccount(target);
+    const identity = await check.result;
+    if (this.closed || check.accountGeneration !== this.creditAccountGeneration
+      || check.usageGeneration !== this.generations.get(key) || entry !== this.activeEntry(key)) {
+      return this.state(target);
     }
+    if (identity?.fingerprint !== entry.accountKey || Date.now() - check.startedAt >= PROVIDER_CREDIT_AUTHORITY_MS) {
+      this.invalidateCreditAuthority();
+      return this.state(target);
+    }
+    this.creditsExposed = true;
+    return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt });
   }
 
-  private state(target: ProviderUsageTarget, verifiedAccount?: string): ProviderUsageStateDto {
+  private checkCreditAccount(target: ProviderUsageTarget): CreditAccountCheck {
+    const usageGeneration = this.generations.get(target.adapter.id);
+    const accountGeneration = this.creditAccountGeneration;
+    const pending = this.creditCheck;
+    if (pending && pending.usageGeneration === usageGeneration && pending.accountGeneration === accountGeneration) {
+      return pending;
+    }
+
+    // Share only an in-flight observation. A later request must check the
+    // account again even while the cached quota itself is still fresh.
+    const startedAt = Date.now();
+    const result = this.readAccountIdentity(target, () =>
+      usageGeneration === this.generations.get(target.adapter.id) && accountGeneration === this.creditAccountGeneration);
+    const check = { usageGeneration, accountGeneration, startedAt, result };
+    this.creditCheck = check;
+    this.identityChecks.add(result);
+    const settled = () => {
+      this.identityChecks.delete(result);
+      if (this.creditCheck === check) this.creditCheck = undefined;
+    };
+    void result.then(settled, settled);
+    return check;
+  }
+
+  invalidateCreditAuthority(): void {
+    this.creditAccountGeneration++;
+    this.clearExposedCredits();
+  }
+
+  private clearExposedCredits(): void {
+    if (!this.creditsExposed) return;
+    this.creditsExposed = false;
+    this.reportCreditInvalidation?.();
+  }
+
+  private state(
+    target: ProviderUsageTarget,
+    verifiedAccount?: { accountKey: string; verifiedAt: number },
+  ): ProviderUsageStateDto {
     const staticFailureCode: ProviderUsageFailureCode | undefined = !target.enabled
       ? "provider_disabled"
       : !target.authenticated
@@ -186,7 +232,7 @@ export class ProviderUsageCache {
       try {
         projectedReading = projectProviderUsage(entry.reading, target.adapter.id);
         if (key === "codex" && projectedReading.credits
-          && (verifiedAccount === undefined || verifiedAccount !== entry.accountKey)) {
+          && verifiedAccount?.accountKey !== entry.accountKey) {
           delete projectedReading.credits;
           delete projectedReading.rateLimitReachedType;
           delete projectedReading.accountLabel;
@@ -209,6 +255,7 @@ export class ProviderUsageCache {
     if (data && entry?.failure) {
       return {
         ...base,
+        ...(data.credits && verifiedAccount ? { creditsVerifiedAt: verifiedAccount.verifiedAt } : {}),
         status: "stale",
         data: { ...data, stale: true },
         retrievedAt: data.fetchedAt,
@@ -216,7 +263,11 @@ export class ProviderUsageCache {
       };
     }
     if (data) {
-      return { ...base, status: "fresh", data, retrievedAt: data.fetchedAt };
+      return {
+        ...base,
+        ...(data.credits && verifiedAccount ? { creditsVerifiedAt: verifiedAccount.verifiedAt } : {}),
+        status: "fresh", data, retrievedAt: data.fetchedAt,
+      };
     }
     if (!entry?.failure) return { ...base, status: "loading" };
     return {
@@ -246,6 +297,7 @@ export class ProviderUsageCache {
     this.lastStartedAt.set(key, Date.now());
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
+    const creditAccountGeneration = this.creditAccountGeneration;
     const startedAt = Date.now();
     let observedIdentity: { fingerprint: string; accountLabel?: string } | undefined;
     const observeIdentity = (
@@ -255,6 +307,9 @@ export class ProviderUsageCache {
         this.generations.get(key) !== generation
         || this.operations.get(key)?.generation !== generation
       ) return;
+      if (key === "codex" && identity?.fingerprint !== this.activeAccounts.get(key)) {
+        this.clearExposedCredits();
+      }
       const currentOperation = this.operations.get(key);
       if (!identity) {
         observedIdentity = undefined;
@@ -272,7 +327,10 @@ export class ProviderUsageCache {
     };
     const operation = Promise.resolve()
       .then(async () => {
-        const options = { ...this.readOptions(authority), onAccountIdentity: observeIdentity };
+        const options = {
+          ...this.readOptions(authority, () => this.generations.get(key) === generation),
+          onAccountIdentity: observeIdentity,
+        };
         if (target.adapter.readProviderUsageSnapshot) {
           return target.adapter.readProviderUsageSnapshot(options);
         }
@@ -295,6 +353,10 @@ export class ProviderUsageCache {
         this.activeAccounts.set(key, identity.fingerprint);
         const reading = usage;
         const projected = projectProviderUsage(reading, target.adapter.id);
+        if (key === "codex" && creditAccountGeneration !== this.creditAccountGeneration) {
+          delete projected.credits;
+          delete projected.rateLimitReachedType;
+        }
         committedEntry.reading = {
           ...projected,
           ...(!projected.accountLabel && identity.accountLabel
@@ -317,6 +379,7 @@ export class ProviderUsageCache {
             this.bindAccount(key, target.accountKey);
             this.entryForAccount(key, target.accountKey);
             this.activeAccounts.set(key, target.accountKey);
+            if (key === "codex") this.clearExposedCredits();
           }
           const failedEntry = observedIdentity
             ? this.entryForAccount(key, observedIdentity.fingerprint)
@@ -358,6 +421,7 @@ export class ProviderUsageCache {
   }
 
   invalidateUnavailable(provider: string): void {
+    if (provider === "codex") this.invalidateCreditAuthority();
     for (const [key, entry] of this.entries) {
       if (entry.provider === provider) {
         entry.authority?.controller.abort();
@@ -448,7 +512,7 @@ export class ProviderUsageCache {
     return authority;
   }
 
-  private readOptions(authority: ProviderUsageAuthority): ProviderUsageReadOptions {
+  private readOptions(authority: ProviderUsageAuthority, isCurrent: () => boolean): ProviderUsageReadOptions {
     return {
       cwd: this.cwd,
       signal: authority.controller.signal,
@@ -461,14 +525,22 @@ export class ProviderUsageCache {
           void handle.close().catch(() => undefined);
         }
       },
+      onProviderAccountChanged: () => {
+        if (authority.provider === "codex" && !this.closed && !authority.controller.signal.aborted && isCurrent()) {
+          this.invalidateCreditAuthority();
+        }
+      },
     };
   }
 
-  private async readAccountIdentity(target: ProviderUsageTarget): Promise<ProviderUsageAccountIdentity | undefined> {
+  private async readAccountIdentity(
+    target: ProviderUsageTarget,
+    isCurrent: () => boolean,
+  ): Promise<ProviderUsageAccountIdentity | undefined> {
     const startedAt = Date.now();
     const authority = this.openAuthority(target.adapter.id);
     try {
-      return await target.adapter.readProviderUsageAccountIdentity!(this.readOptions(authority));
+      return await target.adapter.readProviderUsageAccountIdentity!(this.readOptions(authority, isCurrent));
     } catch {
       return undefined;
     } finally {

@@ -17,7 +17,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { PROVIDER_USAGE_FRESH_MS } from "@ponderosa/core";
+import { PROVIDER_CREDIT_AUTHORITY_MS, PROVIDER_USAGE_FRESH_MS } from "@ponderosa/core";
 import type {
   ProviderUsageFailureCode,
   ProviderUsageStateDto,
@@ -107,6 +107,31 @@ const formatCreditBalance = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 2,
 });
 
+function useCreditAuthorityDeadline(state: ProviderUsageStateDto | undefined, receivedAt: number): number {
+  const { data: invalidatedAt } = useQuery<number>({
+    queryKey: queryKeys.providerUsage.creditInvalidatedAt,
+    enabled: false,
+    initialData: 0,
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+  const verifiedAt = state?.creditsVerifiedAt ?? 0;
+  return verifiedAt > (invalidatedAt ?? 0) && receivedAt > 0
+    ? Math.min(verifiedAt, receivedAt) + PROVIDER_CREDIT_AUTHORITY_MS
+    : 0;
+}
+
+function useBeforeDeadline(deadline: number): boolean {
+  const [expired, expire] = useState(0);
+  useEffect(() => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    const timer = globalThis.setTimeout(() => expire(deadline), remaining);
+    return () => globalThis.clearTimeout(timer);
+  }, [deadline]);
+  return deadline !== expired && deadline > Date.now();
+}
+
 function creditEligibilityEnds(state: ProviderUsageStateDto | undefined): number {
   if (state?.provider !== "codex" || !state.authenticated || state.status !== "fresh" || state.refreshing || state.data.stale ||
       state.data.rateLimitReachedType !== "rate_limit_reached") return 0;
@@ -139,6 +164,7 @@ export function ProviderUsageCard({
   compact = false,
   requestPending = false,
   usageRequestFailed = false,
+  creditAuthorityDeadline = 0,
 }: {
   state: ProviderUsageStateDto;
   onRefresh?: () => void;
@@ -147,13 +173,16 @@ export function ProviderUsageCard({
   compact?: boolean;
   requestPending?: boolean;
   usageRequestFailed?: boolean;
+  creditAuthorityDeadline?: number;
 }): JSX.Element {
   const now = useClock();
   const notify = useMutationNotification();
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const reading = usageData(state);
-  const credits = state.provider === "codex" && !usageRequestFailed && !requestPending && !state.refreshing
+  const creditAuthorityActive = useBeforeDeadline(creditAuthorityDeadline);
+  const credits = state.provider === "codex" && creditAuthorityActive && !usageRequestFailed && !requestPending && !state.refreshing
     ? reading?.credits : undefined;
+  const accountLabel = reading?.credits && !credits ? undefined : reading?.accountLabel;
   const creditBalance = credits?.unlimited === true ? credits.hasCredits === false ? "Not reported" : "Unlimited"
     : credits?.balance !== undefined ? formatCreditBalance.format(credits.balance)
     : credits?.hasCredits === false ? "None" : credits ? "Not reported" : undefined;
@@ -192,8 +221,8 @@ export function ProviderUsageCard({
             <Typography variant="subtitle2" fontWeight={800}>{state.displayName} Usage</Typography>
             {state.refreshing ? <CircularProgress size={14} aria-label={`Refreshing ${state.displayName} Usage`} /> : null}
           </Stack>
-          {reading?.accountLabel ? (
-            <Typography variant="caption" color="text.secondary" noWrap>{reading.accountLabel}</Typography>
+          {accountLabel ? (
+            <Typography variant="caption" color="text.secondary" noWrap>{accountLabel}</Typography>
           ) : null}
         </Box>
         <Stack direction="row" spacing={0.5}>
@@ -381,15 +410,9 @@ export function ProviderQuotaIndicator({
   const maximum = selectedData
     ? Math.max(...selectedData.windows.map((window) => window.usedPercent ?? -1))
     : undefined;
-  const creditExpiry = creditEligibilityEnds(selected);
-  const [, setExpiredCredit] = useState(0);
-  useEffect(() => {
-    const remaining = creditExpiry - Date.now();
-    if (remaining <= 0) return;
-    const timer = globalThis.setTimeout(() => setExpiredCredit(creditExpiry), remaining);
-    return () => globalThis.clearTimeout(timer);
-  }, [creditExpiry]);
-  const hasCurrentCredits = creditExpiry > Date.now() && !query.isFetching && !query.isError && !load.isError && !load.isPending &&
+  const creditAuthorityDeadline = useCreditAuthorityDeadline(selected, query.dataUpdatedAt);
+  const creditEligible = useBeforeDeadline(Math.min(creditAuthorityDeadline, creditEligibilityEnds(selected)));
+  const hasCurrentCredits = creditEligible && !query.isFetching && !query.isError && !load.isError && !load.isPending &&
     !(refreshRequest.variables === selected?.provider && (refreshRequest.isError || refreshRequest.isPending));
   const label = selected && hasCurrentCredits
     ? `${selected.displayName} · Credits`
@@ -535,6 +558,7 @@ export function ProviderQuotaIndicator({
                 onOpenProviderSettings();
               } : undefined}
               compact
+              creditAuthorityDeadline={creditAuthorityDeadline}
               usageRequestFailed={Boolean(requestError)}
               requestPending={load.isPending || (selected.provider === "codex" && query.isFetching) || (
                 refreshRequest.isPending &&
@@ -602,6 +626,7 @@ export function AgentProviderUsageCard({
     refetchOnReconnect: "always",
   });
   const state = query.data ?? initialState;
+  const creditAuthorityDeadline = useCreditAuthorityDeadline(state, query.dataUpdatedAt);
   const refreshRequest = useMutation({
     mutationFn: () => refreshLatestAgentProviderUsage(
       queryClient,
@@ -618,6 +643,7 @@ export function AgentProviderUsageCard({
     <Box sx={{ mx: 1.5, mt: 1 }}>
       <ProviderUsageCard
         state={state}
+        creditAuthorityDeadline={creditAuthorityDeadline}
         onClose={onClose}
         onOpenProviderSettings={() => globalThis.location.assign("/settings/providers")}
         onRefresh={() => refreshRequest.mutate()}

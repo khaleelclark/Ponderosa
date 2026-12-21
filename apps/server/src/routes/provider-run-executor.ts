@@ -197,6 +197,7 @@ export function startProviderRunExecution(
     discoverEngineModelCatalog,
     markEngineModelUnavailable,
     reportRuntimeCapabilitiesChanged,
+    reportProviderAccountChanged,
     refreshProviderUsageAfterRun,
     ownsActiveRunForAuditDrain,
     ownsActiveRun,
@@ -744,6 +745,7 @@ export function startProviderRunExecution(
             persistentRootExited(agent.id, identity, observation);
           },
           onCapabilitiesChanged: () => reportRuntimeCapabilitiesChanged(project.id, engine.adapter.id),
+          onProviderAccountChanged: () => reportProviderAccountChanged(engine.adapter.id),
           signal: controller.signal,
         }));
         const session = providerSessionFacade(rawSession);

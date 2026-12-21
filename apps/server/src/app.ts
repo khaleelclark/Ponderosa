@@ -480,7 +480,6 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     ...(process.env.PONDEROSA_RESOURCE_STARTUP_MIB ? { startupBytes: Number(process.env.PONDEROSA_RESOURCE_STARTUP_MIB) * 1024 * 1024 } : {}),
   }, opts.resourceAdmissionObservation?.sample, opts.resourceAdmissionObservation?.now,
   opts.resourceAdmissionObservation?.platform, () => providerStatusChanged());
-  const engineAuthStatuses = new EngineAuthStatusCache(providerStatusChanged);
   const engineAvailability = new EngineAvailabilityStore(
     opts.dataDir,
     opts.buildRevision?.trim() || "development",
@@ -492,6 +491,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     providerProcessAuthority.register(handle, { purpose: `${providerId} provider usage` });
   }, (event) => {
     app.log.warn(event, "provider usage retrieval failed");
+  }, () => {
+    appendWorkspace({ type: "provider_status_changed", engineId: "codex", usageCreditsInvalidated: true });
+  });
+  const engineAuthStatuses = new EngineAuthStatusCache((id) => {
+    const auth = engineAuthStatuses.snapshot(id);
+    if (id === "codex" && (auth.authenticated !== true || auth.billingMode === "api")) {
+      providerUsage.invalidateCreditAuthority();
+    }
+    providerStatusChanged(id);
   });
   const providerEnabled = (engineId: string): boolean => workspace.getPreferences().providerAvailability[engineId] !== false;
   const {
@@ -1042,6 +1050,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     runtimeStatus,
     runtimeAdmissionBlocker,
@@ -1642,6 +1651,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     validateEngineModel,
     reconcileRuntimeCommunicationProjections,

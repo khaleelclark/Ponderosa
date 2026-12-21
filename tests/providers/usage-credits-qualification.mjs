@@ -7,6 +7,7 @@ import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {PROVIDER_CREDIT_AUTHORITY_MS} from '@ponderosa/core';
 import {createServer} from '../../apps/server/dist/app.js';
 import {normalizeCodexProviderUsage} from '../../packages/engines/dist/provider-usage.js';
 import {parseCodexLoginStatus} from '../../packages/engines/dist/auth.js';
@@ -16,6 +17,7 @@ const {chromium}=createRequire(new URL('../../apps/server/package.json',import.m
 const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-qualification-'));
 const reads={codex:0,claude:0};
 let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false, identityKnown=true;
+let accountReads=0, identityHold;
 const accountLabel=()=>account+'@example.invalid';
 const accountIdentity=()=>({fingerprint:account,accountLabel:accountLabel()});
 const adapter=id=>({
@@ -27,6 +29,8 @@ const adapter=id=>({
 const codex={
   ...adapter('codex'),
   async readProviderUsageAccountIdentity(){
+    accountReads++;
+    if(identityHold)await identityHold.promise;
     return identityKnown ? accountIdentity() : undefined;
   },
   async readProviderUsageSnapshot({onAccountIdentity}){
@@ -87,12 +91,15 @@ try {
     try{
       const page=await context.newPage();
       page.setDefaultTimeout(15000);
+      await page.clock.install();
       const errors=[],refreshRequests=[];
       page.on('pageerror',error=>errors.push(error.message));
       page.on('request',request=>{
         if(request.method()==='POST'&&new URL(request.url()).pathname.includes('/provider-usage/'))refreshRequests.push(request.url());
       });
+      const stream=page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/workspace/stream'));
       await page.goto(origin+url);
+      await stream;
       await page.getByLabel('Message',{exact:true}).waitFor();
       const badge=page.getByRole('button',{name:'Open Provider Usage: Codex · Credits',exact:true});
       const openUsage=async()=>{
@@ -109,6 +116,54 @@ try {
       await page.getByText('7 days',{exact:true}).waitFor();
       await page.getByText(/^Resets /).waitFor();
       await page.getByText(/eligible additional Codex usage/).waitFor();
+
+      const balanceText=page.getByText('1,234.57',{exact:true});
+      const creditLabel=page.locator('[aria-label="Open Provider Usage: Codex · Credits"]');
+      const beforeIdle=accountReads;
+      account='fixture-b';
+      await page.clock.fastForward(PROVIDER_CREDIT_AUTHORITY_MS+1_000);
+      await balanceText.waitFor({state:'hidden'});
+      assert.equal(await creditLabel.count(),0);
+      assert.equal(accountReads,beforeIdle,'the mounted card and badge expire without account polling');
+      await page.getByText('100% used',{exact:true}).waitFor();
+
+      await page.clock.setSystemTime(new Date());
+      const reconnect=()=>page.evaluate(()=>{
+        window.dispatchEvent(new Event('offline'));
+        window.dispatchEvent(new Event('online'));
+      });
+      account='fixture-a';
+      await reconnect();
+      await balanceText.waitFor();
+      account='fixture-b';
+      const beforeFocus=accountReads;
+      const hold=Promise.withResolvers();
+      identityHold=hold;
+      try{
+        await page.evaluate(()=>window.dispatchEvent(new Event('visibilitychange')));
+        await until(()=>accountReads>beforeFocus,'focus account check');
+        await balanceText.waitFor({state:'hidden'});
+      }finally{
+        identityHold=undefined;
+        hold.resolve();
+      }
+      await until(()=>page.getByRole('button',{name:'Refresh',exact:true}).isEnabled(),'focus check settled');
+      assert.equal(await balanceText.count(),0);
+      account='fixture-a';
+      await reconnect();
+      await balanceText.waitFor();
+
+      account='fixture-b';
+      const beforeObservedSwitch=accountReads;
+      assert.equal((await codexState()).data.credits,undefined);
+      await balanceText.waitFor({state:'hidden'});
+      assert.equal(await page.getByText('fixture-a@example.invalid',{exact:true}).count(),0);
+      assert.equal(await creditLabel.count(),0);
+      const observedSwitchAccountReads=accountReads-beforeObservedSwitch;
+      assert.equal(observedSwitchAccountReads,1,'the workspace signal clears mounted credits without a browser read');
+      account='fixture-a';
+      await reconnect();
+      await balanceText.waitFor();
       await page.getByRole('button',{name:'Claude',exact:true}).click();
       await page.getByText('17% used',{exact:true}).waitFor();
       assert.equal(await page.getByText('Credits remaining',{exact:true}).count(),0);
@@ -161,6 +216,17 @@ try {
         await page.getByText(/ · stale$/).waitFor();
         await page.getByText('1,234.57',{exact:true}).waitFor();
         assert.equal(await page.getByText(/eligible additional Codex usage/).count(),0);
+        const staleReads={...reads};
+        await page.clock.fastForward(PROVIDER_CREDIT_AUTHORITY_MS+1_000);
+        await balanceText.waitFor({state:'hidden'});
+        await page.getByText(/ · stale$/).waitFor();
+        assert.deepEqual(reads,staleReads);
+        await page.clock.setSystemTime(new Date());
+        await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
+        await openUsage();
+        await balanceText.waitFor();
+        await page.getByText(/ · stale$/).waitFor();
+        assert.deepEqual(reads,staleReads);
 
         const retry=()=>page.getByRole('button',{name:'Try Again',exact:true}).click();
         account='fixture-b';
@@ -182,11 +248,12 @@ try {
         await refresh();
         await page.getByText('Unlimited',{exact:true}).waitFor();
         await page.getByText(/eligible additional Codex usage/).waitFor();
-        console.log(JSON.stringify({sameAccountStale:true,changedAccountCleared:true,zeroAndNegative:true,unlimited:true}));
+        console.log(JSON.stringify({sameAccountStale:true,staleCreditExpiry:true,changedAccountCleared:true,zeroAndNegative:true,unlimited:true}));
       }
       assert.deepEqual(errors,[]);
       assert.equal(turns,0);
       console.log(JSON.stringify({product,viewport:phone?'390x844':'1365x900',codexAndClaude:true,
+        idleCreditExpiry:true,idleAccountReads:0,observedSwitchCleared:true,observedSwitchAccountReads,focusAndReconnect:true,
         localizedBalance:true,directAccountSwitch:true,unknownIdentity:true,oneSharedRefresh:true,additionalQuotaReads:0,modelTurns:turns}));
     }finally{await context.close();}
   }
