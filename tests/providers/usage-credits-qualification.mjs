@@ -134,8 +134,28 @@ try {
         const beforeCheck=accountReads;
         const probe={starts:0,result:Promise.withResolvers()};
         const check=Promise.withResolvers();
+        const newerContext=await browser.newContext({locale:'en-US',serviceWorkers:'block',viewport:{width:1365,height:900}});
+        const readWorkspaceStream=async cursor=>{
+          const response=await fetch(origin+'/api/workspace/stream',{
+            signal:AbortSignal.timeout(5_000),
+            ...(cursor ? {headers:{'Last-Event-ID':String(cursor)}} : {}),
+          });
+          assert.equal(response.status,200);
+          const reader=response.body.getReader();
+          const decoder=new TextDecoder();
+          let trace='';
+          try{
+            while(!trace.slice(0,trace.lastIndexOf('\n\n')).includes(cursor ? '"creditRevokedThrough"' : 'event: heartbeat')){
+              const chunk=await reader.read();
+              assert.equal(chunk.done,false);
+              trace+=decoder.decode(chunk.value,{stream:true});
+            }
+            return trace;
+          }finally{await reader.cancel();}
+        };
         proactiveProbe=probe;
         identityHold=check;
+        let newerPage, replayCursor, beforeRevocation;
         try{
           await page.evaluate(()=>window.dispatchEvent(new Event('visibilitychange')));
           await until(()=>accountReads>beforeCheck,'older account check started');
@@ -154,26 +174,47 @@ try {
           check.resolve();
           await balanceText.waitFor();
           assert.equal(await creditLabel.count(),1);
+          const initialStream=await readWorkspaceStream();
+          replayCursor=JSON.parse(initialStream.match(/event: workspace_status\ndata: (.+)\n/u)[1]).cursor;
+
+          newerPage=await newerContext.newPage();
+          const connected=newerPage.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/workspace/stream'));
+          await newerPage.goto(origin+url);
+          await connected;
+          await newerPage.getByRole('button',{name:'Open Provider Usage: Codex · Credits',exact:true}).click();
+          await newerPage.getByText('1,234.57',{exact:true}).waitFor();
+          beforeRevocation=accountReads;
         }finally{
           identityHold=undefined;
           check.resolve();
           probe.result.resolve({authenticated:false,status:'unknown',reason:'probe_failed',source:'cli_status'});
         }
-        await balanceText.waitFor({state:'hidden',timeout:5_000});
-        assert.equal(await creditLabel.count(),0);
-        await page.getByText('100% used',{exact:true}).waitFor();
-        const fallback=await codexAuth();
-        assert.equal(fallback.authentication,'authenticated');
-        assert.equal(fallback.authObservedAt,initial.authObservedAt);
-        const additionalAccountReadsBeforeClearing=accountReads-beforeCheck-1;
-        assert.equal(additionalAccountReadsBeforeClearing,0);
+        try{
+          await balanceText.waitFor({state:'hidden',timeout:5_000});
+          assert.equal(await creditLabel.count(),0);
+          await page.getByText('100% used',{exact:true}).waitFor();
+          const replay=await readWorkspaceStream(replayCursor);
+          const events=[...replay.matchAll(/^data: (.+)$/gmu)].map(match=>JSON.parse(match[1]));
+          const revocations=events.filter(envelope=>envelope.event?.creditRevokedThrough);
+          assert.equal(revocations.length,1,'the workspace reconnect replays one cutoff');
+          assert.equal(revocations[0].replayed,true);
+          assert.ok(revocations[0].id>replayCursor);
+          await newerPage.waitForFunction(id=>Number(sessionStorage.getItem('ponderosa.workspace.cursor.v2'))>=id,revocations[0].id);
+          await newerPage.getByText('1,234.57',{exact:true}).waitFor();
+          assert.equal(await newerPage.locator('[aria-label="Open Provider Usage: Codex · Credits"]').count(),1);
+          const fallback=await codexAuth();
+          assert.equal(fallback.authentication,'authenticated');
+          assert.equal(fallback.authObservedAt,initial.authObservedAt);
+          assert.equal(accountReads,beforeRevocation,'the cutoff clears old projections without a browser read');
+          assert.deepEqual(reads,before,'neither proof nor replay refreshes the quota');
+        }finally{await newerContext.close();}
         assert.equal(probe.starts,1);
         proactiveProbe=undefined;
         await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
         await openUsage();
         await balanceText.waitFor();
-        console.log(JSON.stringify({olderCheckFinishedBeforeUnknown:true,proactiveUnknownClearedBeforeExpiry:true,cachedAuthPreserved:true,
-          proactiveProbes:probe.starts,additionalAccountReadsBeforeClearing}));
+        console.log(JSON.stringify({olderCardAndBadgeCleared:true,newerCardAndBadgePreserved:true,replayedCutoffs:1,cachedAuthPreserved:true,
+          proactiveProbes:probe.starts,accountReadsForMountedProofs:beforeRevocation-beforeCheck,accountReadsForCutoff:0,additionalQuotaReads:0}));
       }
       const beforeIdle=accountReads;
       account='fixture-b';

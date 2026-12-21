@@ -1576,12 +1576,13 @@ test('a proactive Codex auth failure revokes its captured credit proof while pre
   assert.equal(newer.data.credits.balance,'12.00');
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(changes.length,4);
-  assert.deepEqual(changes[3],{id:'codex',authenticated:false,revoked:false});
+  assert.deepEqual(changes[3],{id:'codex',authenticated:false,revoked:true});
+  assert.ok(newer.creditsObservation.order>usage.creditRevocationCursor().order);
   assert.equal(auth.snapshot('codex').authenticated,true);
   assert.equal(probes,2);
   assert.equal(quotaReads,1);
   assert.equal(duplicateRevocations,0);
-  t.diagnostic('2 proactive probes, 1 combined credit revocation, 0 duplicate revocations, 1 quota read');
+  t.diagnostic('2 proactive probes, 2 combined cutoffs, newer proof survives, 0 duplicate revocations, 1 quota read');
 });
 
 test('Codex credit authority follows observation start order regardless of completion order', async t => {
@@ -1590,6 +1591,7 @@ test('Codex credit authority follows observation start order regardless of compl
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   const drain = () => new Promise(resolve=>setImmediate(resolve));
   const unknown = {authenticated:false,status:'unknown',reason:'probe_failed'};
+  const observedScopes = new Set();
   for (const checkStartsFirst of [true,false]) for (const checkFinishesFirst of [true,false]) {
     const usage = new ProviderUsageCache(process.cwd());
     const revocations = [];
@@ -1619,6 +1621,9 @@ test('Codex credit authority follows observation start order regardless of compl
       await drain();
       const initial = await usage.read(target);
       assert.equal(initial.data.credits.balance,'12.00');
+      assert.ok(!observedScopes.has(initial.creditsObservation.scope),'a fresh cache starts a new cutoff scope');
+      observedScopes.add(initial.creditsObservation.scope);
+      const olderRevocation = usage.captureCreditRevocation();
       t.mock.timers.tick(26_000);
       holdAccount = true;
       let read;
@@ -1636,7 +1641,8 @@ test('Codex credit authority follows observation start order regardless of compl
       const projected = await read;
       assert.deepEqual(await concurrent,projected,'the same in-flight observation gives both consumers the same result');
       assert.equal(projected.data.credits?.balance,checkStartsFirst&&!checkFinishesFirst ? undefined : '12.00');
-      assert.equal(revocations.length,checkStartsFirst||!checkFinishesFirst ? 1 : 0);
+      assert.equal(revocations.length,1,'the cutoff is delivered even when a newer proof survives');
+      assert.equal(olderRevocation(),false,'a late older cutoff cannot move the cursor backward');
       if (revocations.length) {
         assert.equal(revocations[0].scope,initial.creditsObservation.scope);
         assert.ok(initial.creditsObservation.order < revocations[0].order);
@@ -1660,8 +1666,8 @@ test('Codex credit authority follows observation start order regardless of compl
 test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
   const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
   const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');
-  let invalidations = 0;
-  const cache = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,()=>invalidations++);
+  const invalidations = [];
+  const cache = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,cursor=>invalidations.push(cursor));
   t.after(() => cache.shutdown());
   let identity = {fingerprint:'fixture-account-a', accountLabel:'A'};
   let checkIdentity = async () => identity;
@@ -1713,7 +1719,7 @@ test('Codex usage verifies the current account even when login status and quota 
   const unknown = await cache.read(target());
   assert.equal(unknown.data.credits,undefined);
   assert.equal(unknown.data.windows[0].usedPercent,100);
-  assert.equal(invalidations,1);
+  assert.equal(invalidations.length,1);
   checkIdentity = async () => { throw Error('account read unavailable'); };
   assert.equal((await cache.read(target(),'stale')).data.credits,undefined);
   checkIdentity = async () => identity;
@@ -1728,7 +1734,9 @@ test('Codex usage verifies the current account even when login status and quota 
   checkIdentity = () => delayed.promise;
   const admittedBeforeSwitch = cache.read(target());
   identity = {fingerprint:'fixture-account-b',accountLabel:'B'};
+  const beforeSwitch = invalidations.length;
   reportAccountChanged();
+  assert.equal(invalidations.length,beforeSwitch+1,'the native change revoked the previous exposed authority');
   checkIdentity = async () => identity;
   const ordinary = await cache.read(target());
   const automatic = await cache.read(target(),'stale');
@@ -1740,7 +1748,8 @@ test('Codex usage verifies the current account even when login status and quota 
     assert.equal(state.data.windows[0].usedPercent,100);
   }
   assert.equal(reads,2,'the same login output and automatic freshness floor do not authorize old credits');
-  assert.equal(invalidations,2,'the native change revoked the previous exposed authority');
+  assert.ok(invalidations.every((cursor,index)=>index===0 ||
+    (cursor.scope===invalidations[index-1].scope && cursor.order>invalidations[index-1].order)));
   assert.equal((await admittedBeforeSwitch).data.credits,undefined,'an older in-flight account check cannot republish credits');
 
   assert.equal((await refresh()).status,'unavailable');
@@ -1758,11 +1767,11 @@ test('Codex usage verifies the current account even when login status and quota 
   checkIdentity = async () => identity;
   const refreshing = await cache.read(target(),'force');
   await until(() => cache.pendingCount() === 0, 'new quota snapshot during cached account check');
-  const beforeLateNotice = invalidations;
+  const beforeLateNotice = invalidations.length;
   lateNotice();
   heldDuringRefresh.resolve(identity);
   assert.equal(refreshing.data?.credits,undefined);
-  assert.equal(invalidations,beforeLateNotice,'a retired check cannot invalidate the new generation');
+  assert.equal(invalidations.length,beforeLateNotice,'a retired check cannot invalidate the new generation');
   assert.equal((await admittedBeforeRefresh).data.credits,undefined,'old checks cannot authorize a newer quota snapshot');
   assert.equal((await cache.read(target())).data.credits.balance,'3.00');
 });

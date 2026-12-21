@@ -127,7 +127,6 @@ export class ProviderUsageCache {
   private creditObservationOrder = 0;
   private latestCreditProof = 0;
   private revokedCreditThrough = 0;
-  private creditsExposed = false;
   private closed = false;
 
   constructor(
@@ -162,7 +161,6 @@ export class ProviderUsageCache {
       this.invalidateCreditAuthority();
       return this.state(target);
     }
-    this.creditsExposed = true;
     this.latestCreditProof = Math.max(this.latestCreditProof, check.order);
     return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt, order: check.order });
   }
@@ -199,9 +197,8 @@ export class ProviderUsageCache {
     const generation = this.creditAccountGeneration;
     const order = ++this.creditObservationOrder;
     return (publish = true) => {
-      if (this.closed || generation !== this.creditAccountGeneration || order <= this.revokedCreditThrough) return false;
-      this.revokedCreditThrough = order;
-      return this.latestCreditProof <= order && this.clearExposedCredits(publish);
+      if (this.closed || generation !== this.creditAccountGeneration) return false;
+      return this.advanceCreditCutoff(order, publish);
     };
   }
 
@@ -211,14 +208,13 @@ export class ProviderUsageCache {
 
   invalidateCreditAuthority(publish = true): boolean {
     this.creditAccountGeneration++;
-    this.revokedCreditThrough = this.creditObservationOrder;
-    return this.clearExposedCredits(publish);
+    return this.advanceCreditCutoff(this.creditObservationOrder, publish);
   }
 
-  private clearExposedCredits(publish = true): boolean {
-    if (!this.creditsExposed) return false;
-    this.creditsExposed = false;
-    this.revokedCreditThrough = Math.max(this.revokedCreditThrough, this.latestCreditProof);
+  private advanceCreditCutoff(order: number, publish = true): boolean {
+    if (order <= this.revokedCreditThrough) return false;
+    // Mounted clients may still hold an older proof even if the newest one survives.
+    this.revokedCreditThrough = order;
     if (publish) this.reportCreditInvalidation?.(this.creditRevocationCursor());
     return true;
   }
@@ -342,7 +338,7 @@ export class ProviderUsageCache {
         || this.operations.get(key)?.generation !== generation
       ) return;
       if (key === "codex" && identity?.fingerprint !== this.activeAccounts.get(key)) {
-        this.clearExposedCredits();
+        this.advanceCreditCutoff(this.latestCreditProof);
       }
       const currentOperation = this.operations.get(key);
       if (!identity) {
@@ -414,7 +410,7 @@ export class ProviderUsageCache {
             this.bindAccount(key, target.accountKey);
             this.entryForAccount(key, target.accountKey);
             this.activeAccounts.set(key, target.accountKey);
-            if (key === "codex") this.clearExposedCredits();
+            if (key === "codex") this.advanceCreditCutoff(this.latestCreditProof);
           }
           const failedEntry = observedIdentity
             ? this.entryForAccount(key, observedIdentity.fingerprint)
