@@ -59,3 +59,5 @@ export * from "./dto/computer-use.js";
 export * from './assistant-branches.js';
 export * from "./assistant-tasks.js";
 export * from "./assistant-task-api.js";
+
+export * from "./resource-links.js";

@@ -10,12 +10,12 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 function assertContextReview(items, agent, chat, held, reason) {
- const matching=items.filter(item=>item.kind==='operational'&&item.category==='coordination'&&item.severity==='attention'
+ const matching=items.filter(item=>item.kind==='information'&&item.category==='coordination'&&item.severity==='info'
   &&item.status==='open'&&!item.recoveredAt&&item.projectId===agent.projectId&&item.agentId===agent.id
   &&item.conversationId===agent.conversationId&&item.workContext?.kind==='activation'
   &&(item.workContext.recordId===held.id||item.workContext.activationIds?.includes(held.id))
   &&item.workContext.state==='blocked'&&item.action?.kind==='open_agent'&&item.action.targetId===agent.id);
- assert.equal(matching.length,1,'one actionable incident names this exact owner and held work');
+ assert.equal(matching.length,1,'one diagnostic update names this exact owner and held work');
  assert.equal(matching[0].title,`${agent.title}${chat.title?` · ${chat.title}`:''} · Context Needs Review`);
  assert.ok(matching[0].body.includes(reason));
 }

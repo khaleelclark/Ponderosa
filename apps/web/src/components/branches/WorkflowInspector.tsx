@@ -8,10 +8,11 @@ const canvasWidth=380;
 const dividerWidth=12;
 const limitWidth=(width:number,max:number)=>Math.min(max,Math.max(minimumWidth,Math.round(width)));
 
-export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,restoredFocus,children,content}:{
- open:boolean;pane?:string;mobile?:boolean;fallbackFocus():HTMLElement|null;restoredFocus:MutableRefObject<HTMLElement|undefined>;children:ReactNode;content:ReactNode;
+export function WorkflowInspector({open,pane,mobile=false,focusOwner,fallbackFocus,restoredFocus,children,content}:{
+ open:boolean;pane?:string;mobile?:boolean;focusOwner:object;fallbackFocus():HTMLElement|null;restoredFocus:MutableRefObject<HTMLElement|undefined>;children:ReactNode;content:ReactNode;
 }):JSX.Element {
  const root=useRef<HTMLDivElement>(null),panel=useRef<HTMLDivElement>(null),previous=useRef<HTMLElement>(),wasOpen=useRef(false);
+ const owner=useRef(focusOwner);
  const drag=useRef<{start:number;width:number}>();
  const [workspaceWidth,setWorkspaceWidth]=useState(0);
  const [preferred,setPreferred]=useState(()=>{
@@ -31,11 +32,14 @@ export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,restored
 
  },[restoredFocus]);
  useLayoutEffect(()=>{
+  const sameOwner=owner.current===focusOwner;
+  owner.current=focusOwner;
+  if(!sameOwner)previous.current=undefined;
   if(open&&!wasOpen.current&&document.activeElement instanceof HTMLElement&&document.activeElement!==document.body&&!panel.current?.contains(document.activeElement))previous.current=document.activeElement;
-  if(!open&&wasOpen.current){
+  if(!open&&wasOpen.current&&sameOwner){
    const target=previous.current;previous.current=undefined;
    queueMicrotask(()=>{
-    if(wasOpen.current)return;
+    if(wasOpen.current||owner.current!==focusOwner)return;
     const active=document.activeElement;
     if(active!==document.body&&!panel.current?.contains(active))return;
     const destination=target?.isConnected&&target.getClientRects().length?target:fallbackFocus();
@@ -49,7 +53,7 @@ export function WorkflowInspector({open,pane,mobile=false,fallbackFocus,restored
    const back=Array.from(panel.current?.querySelectorAll<HTMLElement>('[data-inspector-back]:not(:disabled)')??[]).find(button=>button.getClientRects().length>0);
    (back??panel.current)?.focus({preventScroll:true});
   }
- },[open,pane,wide]);
+ },[open,pane,wide,focusOwner]);
  return <Box ref={root} data-workflow-workspace sx={{position:'relative',display:'grid',minWidth:0,minHeight:0,flex:1,gridTemplateColumns:open&&wide?`minmax(0,1fr) ${dividerWidth}px ${width}px`:'minmax(0,1fr)'}}>
   <Box sx={{display:'flex',minWidth:0,minHeight:0,flexDirection:'column'}}>{children}</Box>
   {open&&wide&&<Box role="separator" aria-label="Resize workflow inspector" aria-orientation="vertical" aria-valuemin={minimumWidth} aria-valuemax={max} aria-valuenow={width} aria-valuetext={`${width} pixels`} tabIndex={0}

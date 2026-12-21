@@ -1,8 +1,9 @@
+import { MAX_VOICE_TRANSCRIPT_BYTES } from "@ponderosa/core";
 import { retainedChatAttachmentContent, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { retireAttachmentUpload } from "../attachment-upload-lifecycle.js";
 import { ATTACHMENT_UPLOAD_KEY, recoverableUploadId, recoverableUploadName } from "../asset-contracts.js";
-import { AssetError, type AssetStore, contentDisposition } from "../assets.js";
+import { AssetError, type AssetStore, contentDisposition, unpackAttachmentUpload } from "../assets.js";
 
 /** Serve only bytes already acquired and fully verified by the attachment owner.
  * Single ranges support browser media seeking; unsupported and malformed
@@ -97,7 +98,7 @@ export function registerAttachmentRoutes(
         .header("cache-control", "private, no-store").header("x-content-type-options", "nosniff")
         .header("content-security-policy", "default-src 'none'; sandbox").send(content.body);
     });
-  app.post<{ Params: { id: string }; Body: Buffer }>("/api/conversations/:id/attachments", { bodyLimit: 80 * 1024 * 1024 }, async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: Buffer }>("/api/conversations/:id/attachments", { bodyLimit: 80 * 1024 * 1024 + MAX_VOICE_TRANSCRIPT_BYTES }, async (request, reply) => {
     try {
       const conversation = store.getConversation(request.params.id);
       if (!conversation || conversationDeletionInProgress(conversation.id)) {
@@ -115,7 +116,7 @@ export function registerAttachmentRoutes(
           agentId: conversation.id,
           conversationId: conversation.id,
           uploadId: key ? recoverableUploadId(["conversation", conversation.id], key) : undefined,
-          body: request.body,
+          ...unpackAttachmentUpload(request.body, request.headers["x-ponderosa-voice-transcript-bytes"]),
           name: key ? recoverableUploadName(request.headers["x-ponderosa-filename"]) : request.headers["x-ponderosa-filename"],
           declaredType: String(request.headers["x-ponderosa-media-type"] ?? ""),
         });
@@ -175,7 +176,7 @@ export function registerAttachmentRoutes(
       deletingAttachmentKeys.delete(key);
     }
   });
-  app.post<{ Params: { id: string }; Body: Buffer }>("/api/agents/:id/attachments", { bodyLimit: 80 * 1024 * 1024 }, async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: Buffer }>("/api/agents/:id/attachments", { bodyLimit: 80 * 1024 * 1024 + MAX_VOICE_TRANSCRIPT_BYTES }, async (request, reply) => {
     try {
       const agent = store.getAgent(request.params.id);
       if (!agent) return reply.code(404).send({ error: "agent not found" });
@@ -190,7 +191,7 @@ export function registerAttachmentRoutes(
         const asset = await assets.stage({
           projectId: agent.projectId,
           agentId: agent.id,
-          body: request.body,
+          ...unpackAttachmentUpload(request.body, request.headers["x-ponderosa-voice-transcript-bytes"]),
           name: request.headers["x-ponderosa-filename"],
           declaredType: String(
             request.headers["x-ponderosa-media-type"] ??

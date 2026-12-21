@@ -3,7 +3,7 @@ import {workspaceRead} from "../../workspaceAvailability";
 import {useReportWorkspaceRead} from "../WorkspaceRefreshContext";
 import {useBranchDraftGuard} from './BranchNavigation';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from "react";
-import {useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
+import {useIsMutating,useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
 import {Accordion,AccordionDetails,AccordionSummary,Alert,Box,Button,Checkbox,FormControlLabel,Paper,Stack,Switch,TextField,Typography} from "@mui/material";
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import type {BranchConfiguration,BranchDefinition,BranchDto,BranchLifecycleDto} from "@ponderosa/core";
@@ -18,32 +18,40 @@ import {ExecutionControlHelp} from './ExecutionControlHelp';
 
 export function useBranchAvailability(branchId?:string) {
  const client=useQueryClient();
+ const mutationKey=['branch-availability',branchId];
+ const pending=useIsMutating({mutationKey,exact:true})>0;
  const availability=useMutation({
-  mutationKey:['branch-availability',branchId],
-  mutationFn:({id,enabled}:{id:string;enabled:boolean})=>requestJson<BranchDto>(`/api/branches/${id}/availability`,{method:"PUT",body:JSON.stringify({enabled})}),
+  mutationKey,
+  mutationFn:({id,enabled}:{id:string;enabled:boolean;confirmation?:object})=>requestJson<BranchDto>(`/api/branches/${id}/availability`,{method:"PUT",body:JSON.stringify({enabled})}),
   onSuccess:next=>{client.setQueryData(["branch",next.id],next)},
   onSettled:(_data,_error,{id})=>Promise.all([client.invalidateQueries({queryKey:["branch",id],exact:true}),client.invalidateQueries({queryKey:["branches"]}),client.invalidateQueries({queryKey:["branch-lifecycle-summary",id]})]),
  });
- useBranchDraftGuard(`branch-availability:${branchId}`,availability.isPending);
- return availability;
+ return {...availability,pending};
 }
 
-export function BranchAvailability({branch,mutation,disabled,onDisable}:{branch:BranchDto;mutation:ReturnType<typeof useBranchAvailability>;disabled:boolean;onDisable():void}):JSX.Element {
+export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<typeof useBranchAvailability>,disabled:boolean,onToggle:(compact?:boolean)=>void) {
  const enabled=branch.enabled!==false;
  const schedule=branch.triggerKind==='schedule'
   ? branch.triggerEnabled===false?'Schedule paused'
    : !enabled?'Schedule off'
    : branch.triggerEnabled?'Scheduled':'Schedule status unavailable'
   : undefined;
- const pending=mutation.isPending&&mutation.variables?.id===branch.id;
- const error=mutation.variables?.id===branch.id?mutation.error:undefined;
+ const ownFeedback=mutation.variables?.id===branch.id&&!mutation.variables.confirmation;
+ const pending=ownFeedback&&mutation.isPending;
+ const error=ownFeedback?mutation.error?.message:undefined;
+ return {checked:enabled,description:schedule,pending,error,disabled:disabled||mutation.pending&&!pending,onToggle};
+}
+
+export function BranchAvailability({control:{checked:enabled,description:schedule,pending,error,disabled,onToggle}}:{
+ control:ReturnType<typeof branchAvailabilityControl>;
+}):JSX.Element {
  return <Stack sx={{alignSelf:'start',minWidth:0}}>
   <FormControlLabel sx={{m:0,gap:.5,minHeight:32,'& .MuiFormControlLabel-label':{fontSize:12}}}
    label={[enabled?'Enabled':'Disabled',schedule].filter(Boolean).join(' · ')}
    control={<Switch size="small" checked={enabled} disabled={pending||disabled} inputProps={{role:'switch','aria-label':'Workflow availability','aria-describedby':!enabled||pending||error?'branch-availability-feedback':undefined}}
-    onChange={(_,next)=>{if(next)mutation.mutate({id:branch.id,enabled:true});else onDisable()}}/>}/>
+    onChange={()=>onToggle()}/>}/>
   {(pending||error||!enabled)&&<Typography id="branch-availability-feedback" role={error?'alert':'status'} variant="caption" color={error?'error.main':'text.secondary'} sx={{overflowWrap:'anywhere'}}>
-   {pending?'Saving availability…':error?error.message:'Enable to run once.'}
+   {pending?'Saving availability…':error??'Enable to run once.'}
   </Typography>}
  </Stack>;
 }

@@ -21,14 +21,14 @@ export function BranchDisclosureReview({branchId,executionId,enabled,onChanged,r
  const [receipt,setReceipt]=useState<BranchDisclosureReceipt|BranchIssuedDestinationDto>(),[notice,setNotice]=useState('');
  const [generationOne,setGenerationOne]=useState<GenerationOneSelection>();
  const fence=useRef(false),epoch=useRef(0);
- const list=useQuery({queryKey:['branch-issued-destinations',branchId,executionId],queryFn:()=>requestJson<BranchIssuedDestinationDto[]>(base),enabled:open,retry:false,refetchOnWindowFocus:false,refetchOnReconnect:false});
+ const list=useQuery({queryKey:['branch-issued-destinations',branchId,executionId],queryFn:()=>requestJson<BranchIssuedDestinationDto[]>(base,{foreground:true}),enabled:open,retry:false,refetchOnWindowFocus:false,refetchOnReconnect:false});
  const checkpoints=useInfiniteQuery({queryKey:['branch-disclosure-checkpoints',branchId,executionId],initialPageParam:undefined as number|undefined,queryFn:({pageParam})=>requestJson<BranchHistoricalCheckpointDto[]>(`/api/branches/${encodeURIComponent(branchId)}/executions/${encodeURIComponent(executionId)}/historical-checkpoints${pageParam===undefined?'':`?before=${pageParam}`}`),getNextPageParam:page=>page.length?Math.min(...page.map(item=>item.id)):undefined,enabled:open,retry:false,refetchOnWindowFocus:false});
  const target=list.data?.find(item=>item.commandKey===selected);
  const discardReview=()=>{epoch.current++;setReview(undefined);setReviewed(false);setEffects(false);setConfirm(undefined);};
  const refresh=async()=>{discardReview();setGenerationOne(undefined);setCheckpoint(undefined);await list.refetch();};
  const preview=useMutation({retry:false,mutationFn:async()=>{
   if(!target||!['awaiting_disclosure','admitted'].includes(target.state))throw Error('Choose a staged destination.');
-  const token=epoch.current,value=await requestJson<BranchDisclosureReviewDto>(`${base}/${encodeURIComponent(target.admissionId)}/disclosure`);
+  const token=epoch.current,value=await requestJson<BranchDisclosureReviewDto>(`${base}/${encodeURIComponent(target.admissionId)}/disclosure`,{foreground:true});
   if(!disclosureReviewMatches(value,target,branchId,executionId))throw Error('Disclosure source/destination changed · refresh destinations');
   return {token,value};
  },onSuccess:({token,value})=>{if(token===epoch.current){setReview(value);setReviewed(false);setConfirm(undefined);}},onError:error=>{setReview(undefined);setReviewed(false);setConfirm(undefined);if(error instanceof ApiRequestError&&error.status===409)void list.refetch();}});
@@ -61,7 +61,7 @@ export function BranchDisclosureReview({branchId,executionId,enabled,onChanged,r
  const inspect=useMutation({retry:false,mutationFn:async()=>{
   if(!pending)throw Error('No retained command.');
   const path=pending.kind==='choice'?`${base}/${encodeURIComponent(pending.admissionId)}/disclosure?commandKey=${encodeURIComponent(pending.body.commandKey)}`:`${base}?commandKey=${encodeURIComponent(pending.body.commandKey)}`;
-  await accept(pending,await requestJson<BranchDisclosureReceipt|BranchIssuedDestinationDto>(path));
+  await accept(pending,await requestJson<BranchDisclosureReceipt|BranchIssuedDestinationDto>(path,{cache:'no-store',foreground:true}));
  }});
  const readDestination=useMutation({retry:false,mutationFn:async()=>{
   if(!target)throw Error('Choose a destination.');

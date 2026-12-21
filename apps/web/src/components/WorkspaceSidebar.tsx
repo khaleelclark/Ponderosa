@@ -1,3 +1,5 @@
+import { subscribeToChatRemoval } from "../chatRemoval";
+import { BulkChatDeletionDialog } from "./BulkChatDeletionDialog";
 import { SidebarResourceRow } from "./SidebarResourceRow";
 import {assistantReturnPath} from "../assistantRouting";
 import AddIcon from "@mui/icons-material/Add";
@@ -8,6 +10,7 @@ import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import {
   Box,
   Button,
+  Checkbox,
   IconButton,
   List,
   ListItemButton,
@@ -18,6 +21,7 @@ import {
 import type {
   AgentDto,
   ConversationDto,
+  ChatSelectionItemDto,
   ProjectDto,
   ProjectSort,
   WorkspaceAgentDirectoryItemDto,
@@ -28,7 +32,7 @@ import type {
   WorkspaceProjectDirectoryItemDto,
 } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { isOpenAttention, isUnreadNotificationUpdate } from "../attention";
 import {
@@ -359,6 +363,90 @@ export function WorkspaceSidebar({
     setActiveItem(section);
     if (collapsed) onCollapsedChange?.(false);
   };
+  const [selection, setSelection] = useState<Map<string, ChatSelectionItemDto>>();
+  const [resolvedScope, setResolvedScope] = useState<{ search: string; ids: string[] }>();
+  const [selectionRead, setSelectionRead] = useState(false);
+  const [selectionError, setSelectionError] = useState<string>();
+  const [moveTargets, setMoveTargets] = useState<string[]>();
+  const closeBulkMove = useCallback(() => setMoveTargets(undefined), []);
+  const [deleteTargets, setDeleteTargets] = useState<ChatSelectionItemDto[]>();
+  const selectionLookup = useRef<AbortController>();
+  const selectionSearch = filters.chats.trim();
+  const scopeRef = useRef(selectionSearch);
+  scopeRef.current = selectionSearch;
+  useEffect(() => () => selectionLookup.current?.abort(), []);
+  useEffect(() => subscribeToChatRemoval(id => {
+    setSelection(current => {
+      if (!current?.has(id)) return current;
+      const next = new Map(current);
+      next.delete(id);
+      return next;
+    });
+  }), []);
+  const completeScope = selection && chatDirectoryQuery.snapshotSearch === selectionSearch &&
+    chatDirectoryQuery.isSuccess && !chatDirectoryQuery.hasNextPage && chatItems.length === chatDirectory.total;
+  const scopeIds = completeScope ? chatItems.map(item => item.conversation.id)
+    : resolvedScope?.search === selectionSearch ? resolvedScope.ids : undefined;
+  const allSelected = Boolean(selection && scopeIds?.length && scopeIds.every(id => selection.has(id)));
+  const changeSelection = (item: WorkspaceConversationDirectoryItemDto, select = false) => {
+    const { conversation, project } = item;
+    setSelection(current => {
+      const next = new Map(current);
+      if (next.has(conversation.id) && !select) next.delete(conversation.id);
+      else next.set(conversation.id, { id: conversation.id, title: conversation.title, projectLabel: project.label });
+      return next;
+    });
+  };
+  const exitSelection = () => {
+    selectionLookup.current?.abort();
+    setSelection(undefined);
+    setResolvedScope(undefined);
+    setSelectionError(undefined);
+  };
+  const toggleScope = async () => {
+    if (allSelected && scopeIds) {
+      setSelection(current => {
+        const next = new Map(current);
+        for (const id of scopeIds) next.delete(id);
+        return next;
+      });
+      return;
+    }
+    if (selectionLookup.current && !selectionLookup.current.signal.aborted) return;
+    const lookup = new AbortController();
+    selectionLookup.current = lookup;
+    setSelectionRead(true);
+    setSelectionError(undefined);
+    try {
+      const matches = await api.selectWorkspaceChats(selectionSearch, lookup.signal);
+      if (lookup.signal.aborted || scopeRef.current !== selectionSearch) return;
+      setResolvedScope({ search: selectionSearch, ids: matches.map(item => item.id) });
+      setSelection(current => current && new Map([...current, ...matches.map(item => [item.id, item] as const)]));
+    } catch (error) {
+      if (!lookup.signal.aborted && scopeRef.current === selectionSearch) {
+        setSelectionError(error instanceof Error ? error.message : "Could not select matching Chats.");
+      }
+    } finally {
+      if (selectionLookup.current === lookup) {
+        selectionLookup.current = undefined;
+        setSelectionRead(false);
+      }
+    }
+  };
+  const selectionBar = showingChats && selection ? <Stack
+    role="group" aria-label="Chat selection" sx={{ px: 1, py: 0.5, borderTop: 1, borderColor: "divider" }}
+  >
+    <Stack direction="row" alignItems="center" justifyContent="space-between">
+      <Typography variant="body2" role="status">{selectionRead ? "Selecting matching Chats…" : `${selection.size} selected`}</Typography>
+      <Button size="small" color="inherit" onClick={exitSelection} sx={{ minHeight: { xs: 44, md: 32 } }}>Done</Button>
+    </Stack>
+    <Stack direction="row" gap={0.5} flexWrap="wrap" sx={{ "& .MuiButton-root": { minHeight: { xs: 44, md: 32 } } }}>
+      <Button size="small" color="inherit" disabled={selectionRead} onClick={() => void toggleScope()}>{allSelected ? "Clear All" : "Select All"}</Button>
+      <Button size="small" disabled={!selection.size || selectionRead} onClick={() => setMoveTargets([...selection.keys()])}>Move</Button>
+      <Button size="small" color="error" disabled={!selection.size || selectionRead} onClick={() => setDeleteTargets([...selection.values()])}>Delete</Button>
+    </Stack>
+    {selectionError ? <Typography variant="caption" color="error.main" role="alert">{selectionError}</Typography> : null}
+  </Stack> : undefined;
   const rail = (
     <ProjectRail
       sections={{ active: showingSettings ? undefined : activeItem, agentsActivity, agentsActivityFresh: !workspaceConnection.prolongedDisconnect, onSelect: selectSidebar }}
@@ -377,6 +465,7 @@ export function WorkspaceSidebar({
       )}
       onOpenSearch={() => onSearch?.()}
       onOpenNotifications={() => onOpenNotifications?.()}
+      beforeProfile={selectionBar}
       onOpenSettings={() => onNavigate({ kind: "settings", section: "general" })}
       onCollapse={!drawer && onCollapsedChange ? () => {
         onCollapsedChange(true);
@@ -432,7 +521,8 @@ export function WorkspaceSidebar({
       : undefined;
   const chatRows = chatItems;
   const globalChatResourceRows = (items: typeof chatRows) =>
-    items.map(({ project: chatProject, conversation }) => {
+    items.map(item => {
+      const { project: chatProject, conversation } = item;
       const starred = starredResourceIds.has(
         resourcePreferenceKey("conversation", conversation.id),
       );
@@ -443,9 +533,12 @@ export function WorkspaceSidebar({
           direction="row"
           sx={{ alignItems: "center", mb: 0.25 }}
         >
-          <SidebarResourceRow href={routeToPath({ kind: "conversation", projectId: chatProject.id, conversationId: conversation.id })} id={`sidebar-conversation:${conversation.id}`} label={`Open Chat ${conversation.title}`} title={conversation.title} icon={<ChatBubbleOutlineIcon fontSize="small" />}
-            starred={starred} emphasis={Boolean(unread.totalCount || unread.quietUnreadCount)} boldWhenStarred={false} selected={route.kind === "conversation" && route.conversationId === conversation.id}
-            onOpen={() => openChat(chatProject, conversation)} onStar={() => toggleStar("conversation", conversation.id)}
+          {selection ? <Checkbox size="small" checked={selection.has(conversation.id)}
+            inputProps={{ "aria-label": `Select ${conversation.title}` }} onChange={() => changeSelection(item)}
+            sx={{ p: 0.5, width: { xs: 44, md: 30 }, height: { xs: 44, md: 30 }, flexShrink: 0 }} /> : null}
+          <SidebarResourceRow href={routeToPath({ kind: "conversation", projectId: chatProject.id, conversationId: conversation.id })} id={`sidebar-conversation:${conversation.id}`} label={selection ? `Toggle selection for ${conversation.title}` : `Open Chat ${conversation.title}`} title={conversation.title} icon={<ChatBubbleOutlineIcon fontSize="small" />}
+            starred={starred} emphasis={Boolean(unread.totalCount || unread.quietUnreadCount)} boldWhenStarred={false} selected={selection ? selection.has(conversation.id) : route.kind === "conversation" && route.conversationId === conversation.id}
+            onOpen={() => selection ? changeSelection(item) : openChat(chatProject, conversation)} onStar={() => toggleStar("conversation", conversation.id)}
             status={<>
               <SidebarNotificationBadge unread={notificationProjectionQuery.data?.conversations[conversation.id]} />
               <SidebarActivityBadge activity={activityQuery.data?.conversations[conversation.id]} fresh={activityFresh} /></>} />
@@ -460,6 +553,9 @@ export function WorkspaceSidebar({
       openItems={activeChatRow ? [activeChatRow] : []}
       starredIds={starredResourceIds} filtering={Boolean(filter.trim())}
       renderRow={item => globalChatResourceRows([item])}
+      onSelect={item => changeSelection(item, true)}
+      selecting={Boolean(selection)}
+      bulkMove={moveTargets ? { ids: moveTargets, onClose: closeBulkMove } : undefined}
       onChange={(chatFolders, customOrder) => onPreferences({ chatFolders, ...(customOrder ? {
         chatSort: "custom",
         ...(chatSort === "custom" ? {} : { chatOrder: customOrderSeed(preferences.chatOrder, inboxRows.map(row => row.conversation.id)) }),
@@ -827,6 +923,16 @@ export function WorkspaceSidebar({
           if (renamingAgent) renameAgent.mutate({ agent: renamingAgent, title: title.trim() });
         }}
       />
+      {deleteTargets ? <BulkChatDeletionDialog chats={deleteTargets} onClose={() => setDeleteTargets(undefined)}
+        onAdmitted={ids => {
+          setSelection(current => {
+            if (!current) return current;
+            const next = new Map(current);
+            for (const id of ids) next.delete(id);
+            return next.size ? next : undefined;
+          });
+          setDeleteTargets(undefined);
+        }} /> : null}
       {deletingAgent ? <AgentDeletionDialog
         open
         projectId={deletingAgent.projectId}

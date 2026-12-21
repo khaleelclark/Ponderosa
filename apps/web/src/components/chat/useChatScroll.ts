@@ -1,7 +1,7 @@
 import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { readChatScrollPosition, writeChatState } from "../../chatState";
 import { CHAT_MESSAGE_NAVIGATION_EVENT } from "../../messageFocus";
-import { revealChatScrollbar, scrollChatToBottom } from "./scroll";
+import { CHAT_PRESERVE_READING_POSITION_EVENT, revealChatScrollbar, scrollChatToBottom } from "./scroll";
 import type { ChatFollowLatest } from "./contracts";
 
 const anchorSelector = ".chat-message-frame[id], [data-chat-scroll-row][id]";
@@ -179,9 +179,19 @@ export function useChatScroll(
       readingAnchor.current = [];
       setShowScrollToLatest(!followLatest.current);
     };
+    const preserveReadingPosition = () => {
+      followLatest.current = false;
+      recordPosition(element);
+      captureAnchor();
+      setShowScrollToLatest(true);
+    };
     element.addEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
-    return () => element.removeEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
-  }, []);
+    element.addEventListener(CHAT_PRESERVE_READING_POSITION_EVENT, preserveReadingPosition);
+    return () => {
+      element.removeEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
+      element.removeEventListener(CHAT_PRESERVE_READING_POSITION_EVENT, preserveReadingPosition);
+    };
+  }, [captureAnchor]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;

@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import {
   type Adapter,
   type ProviderUsage,
+  type ProviderCreditObservationDto,
+  type ProviderUsageAccountIdentity,
+  type ProviderUsageReadOptions,
+  PROVIDER_CREDIT_AUTHORITY_MS,
   ProviderUsageReadError,
+  PROVIDER_USAGE_FRESH_MS,
   type ProviderUsageFailureCode,
   type ProviderUsageFailureDto,
   type ProviderUsageStateDto,
@@ -10,8 +15,6 @@ import {
 } from "@ponderosa/core";
 import { projectProviderUsage } from "./provider-success-projection.js";
 import { providerProcessHandleFacade } from "./provider-session-facade.js";
-
-const DEFAULT_STALE_MS = 5 * 60_000;
 
 interface ProviderUsageCacheEntry {
   provider: string;
@@ -33,6 +36,14 @@ interface ProviderUsageOperation {
   authority: ProviderUsageAuthority;
   promise: Promise<void>;
   observedAccountKey?: string;
+}
+
+interface CreditAccountCheck {
+  order: number;
+  usageGeneration: number | undefined;
+  accountGeneration: number;
+  startedAt: number;
+  result: Promise<ProviderUsageAccountIdentity | undefined>;
 }
 
 const FAILURE_MESSAGES: Record<ProviderUsageFailureCode, string> = {
@@ -94,7 +105,7 @@ export interface ProviderUsageTarget {
   displayName: string;
   enabled: boolean;
   authenticated: boolean;
-  /** Stable identity from the provider auth projection; prevents cross-account cache reuse. */
+  /** Cache key for providers without an account identity from the usage snapshot. */
   accountKey: string;
   /** Human account identity used only when the provider result omits one. */
   accountLabel?: string;
@@ -109,17 +120,109 @@ export class ProviderUsageCache {
   private readonly liveAuthorities = new Set<ProviderUsageAuthority>();
   private readonly cleanupTimers = new Map<ProviderUsageAuthority, NodeJS.Timeout>();
   private readonly cleanupInFlight = new Map<ProviderUsageAuthority, Promise<void>>();
+  private readonly identityChecks = new Set<Promise<ProviderUsageAccountIdentity | undefined>>();
+  private creditCheck?: CreditAccountCheck;
+  private creditAccountGeneration = 0;
+  private readonly creditObservationScope = randomUUID();
+  private creditObservationOrder = 0;
+  private latestCreditProof = 0;
+  private revokedCreditThrough = 0;
   private closed = false;
 
   constructor(
     private readonly cwd: string,
-    private readonly staleMs = DEFAULT_STALE_MS,
+    private readonly staleMs = PROVIDER_USAGE_FRESH_MS,
     private readonly timeoutMs = 15_000,
     private readonly registerProcess?: (handle: RuntimeProcessHandle, providerId: string) => void,
     private readonly reportFailure?: (event: ProviderUsageFailureEvent) => void,
+    private readonly reportCreditInvalidation?: (through: ProviderCreditObservationDto) => void,
   ) {}
 
-  state(target: ProviderUsageTarget): ProviderUsageStateDto {
+  async read(
+    target: ProviderUsageTarget,
+    refresh: "none" | "stale" | "force" = "none",
+  ): Promise<ProviderUsageStateDto> {
+    if (refresh !== "none") this.refresh(target, refresh === "force");
+    const key = target.adapter.id;
+    const entry = this.activeEntry(key);
+    if (key !== "codex" || !entry?.reading?.credits || !target.adapter.readProviderUsageAccountIdentity
+      || !target.enabled || !target.authenticated || this.closed || this.operations.has(key)) {
+      return this.state(target);
+    }
+
+    const check = this.checkCreditAccount(target);
+    const identity = await check.result;
+    if (this.closed || check.accountGeneration !== this.creditAccountGeneration
+      || check.order <= this.revokedCreditThrough
+      || check.usageGeneration !== this.generations.get(key) || entry !== this.activeEntry(key)) {
+      return this.state(target);
+    }
+    if (identity?.fingerprint !== entry.accountKey || Date.now() - check.startedAt >= PROVIDER_CREDIT_AUTHORITY_MS) {
+      this.invalidateCreditAuthority();
+      return this.state(target);
+    }
+    this.latestCreditProof = Math.max(this.latestCreditProof, check.order);
+    return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt, order: check.order });
+  }
+
+  private checkCreditAccount(target: ProviderUsageTarget): CreditAccountCheck {
+    const usageGeneration = this.generations.get(target.adapter.id);
+    const accountGeneration = this.creditAccountGeneration;
+    const pending = this.creditCheck;
+    if (pending && pending.order > this.revokedCreditThrough
+      && pending.usageGeneration === usageGeneration && pending.accountGeneration === accountGeneration) {
+      return pending;
+    }
+
+    // Share only an in-flight observation. A later request must check the
+    // account again even while the cached quota itself is still fresh.
+    const startedAt = Date.now();
+    const order = ++this.creditObservationOrder;
+    const result = this.readAccountIdentity(target, () =>
+      usageGeneration === this.generations.get(target.adapter.id) && accountGeneration === this.creditAccountGeneration
+      && order > this.revokedCreditThrough);
+    const check = { order, usageGeneration, accountGeneration, startedAt, result };
+    this.creditCheck = check;
+    this.identityChecks.add(result);
+    const settled = () => {
+      this.identityChecks.delete(result);
+      if (this.creditCheck === check) this.creditCheck = undefined;
+    };
+    void result.then(settled, settled);
+    return check;
+  }
+
+  /** Revoke observations started no later than the authentication probe. */
+  captureCreditRevocation(): (publish?: boolean) => boolean {
+    const generation = this.creditAccountGeneration;
+    const order = ++this.creditObservationOrder;
+    return (publish = true) => {
+      if (this.closed || generation !== this.creditAccountGeneration) return false;
+      return this.advanceCreditCutoff(order, publish);
+    };
+  }
+
+  creditRevocationCursor(): ProviderCreditObservationDto {
+    return { scope: this.creditObservationScope, order: this.revokedCreditThrough };
+  }
+
+  invalidateCreditAuthority(publish = true): boolean {
+    this.creditAccountGeneration++;
+    return this.advanceCreditCutoff(this.creditObservationOrder, publish);
+  }
+
+  private advanceCreditCutoff(order: number, publish = true): boolean {
+    if (order <= this.revokedCreditThrough) return false;
+    // Mounted clients may still hold an older proof even if the newest one survives.
+    this.revokedCreditThrough = order;
+    if (publish) this.reportCreditInvalidation?.(this.creditRevocationCursor());
+    return true;
+  }
+
+  private state(
+    target: ProviderUsageTarget,
+    verifiedAccount?: { accountKey: string; verifiedAt: number; order: number },
+  ): ProviderUsageStateDto {
     const staticFailureCode: ProviderUsageFailureCode | undefined = !target.enabled
       ? "provider_disabled"
       : !target.authenticated
@@ -127,7 +230,8 @@ export class ProviderUsageCache {
       : !target.adapter.readProviderUsage && !target.adapter.readProviderUsageSnapshot
       ? "usage_not_supported"
       : undefined;
-    const operation = this.operations.get(target.adapter.id);
+    const key = target.adapter.id;
+    const operation = this.operations.get(key);
     const base = {
       provider: target.adapter.id,
       displayName: target.displayName,
@@ -152,6 +256,12 @@ export class ProviderUsageCache {
     if (entry?.reading) {
       try {
         projectedReading = projectProviderUsage(entry.reading, target.adapter.id);
+        if (key === "codex" && projectedReading.credits
+          && verifiedAccount?.accountKey !== entry.accountKey) {
+          delete projectedReading.credits;
+          delete projectedReading.rateLimitReachedType;
+          delete projectedReading.accountLabel;
+        }
       } catch {
         invalidReading = true;
       }
@@ -167,9 +277,14 @@ export class ProviderUsageCache {
             : {}),
         }
       : undefined;
+    const creditProof = data?.credits && verifiedAccount ? {
+      creditsVerifiedAt: verifiedAccount.verifiedAt,
+      creditsObservation: { scope: this.creditObservationScope, order: verifiedAccount.order },
+    } : {};
     if (data && entry?.failure) {
       return {
         ...base,
+        ...creditProof,
         status: "stale",
         data: { ...data, stale: true },
         retrievedAt: data.fetchedAt,
@@ -177,7 +292,11 @@ export class ProviderUsageCache {
       };
     }
     if (data) {
-      return { ...base, status: "fresh", data, retrievedAt: data.fetchedAt };
+      return {
+        ...base,
+        ...creditProof,
+        status: "fresh", data, retrievedAt: data.fetchedAt,
+      };
     }
     if (!entry?.failure) return { ...base, status: "loading" };
     return {
@@ -187,32 +306,28 @@ export class ProviderUsageCache {
     };
   }
 
-  /** Start a refresh and return immediately. Automatic callers respect the
+  /** Start a refresh without waiting. Automatic callers respect the
    * five-minute floor; explicit manual refreshes may bypass it. */
-  refresh(target: ProviderUsageTarget, force = false): ProviderUsageStateDto {
-    const state = this.state(target);
+  refresh(target: ProviderUsageTarget, force = false): void {
     if (
       this.closed
       || !target.enabled
       || !target.authenticated
       || (!target.adapter.readProviderUsage && !target.adapter.readProviderUsageSnapshot)
-    ) return state;
+    ) return;
     const key = target.adapter.id;
     const existing = this.operations.get(key);
     // Manual refresh bypasses the freshness floor, not the single-flight
     // contract. Every concurrent caller joins the authoritative operation.
-    if (existing) return this.state(target);
-    if (!force && !this.isStale(key)) return this.state(target);
+    if (existing) return;
+    if (!force && !this.isStale(key)) return;
 
-    const authority: ProviderUsageAuthority = {
-      provider: key,
-      controller: new AbortController(),
-      processes: new Set(),
-    };
-    this.liveAuthorities.add(authority);
+    const authority = this.openAuthority(key);
     this.lastStartedAt.set(key, Date.now());
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
+    const creditAccountGeneration = this.creditAccountGeneration;
+    const creditObservationOrder = key === "codex" ? ++this.creditObservationOrder : 0;
     const startedAt = Date.now();
     let observedIdentity: { fingerprint: string; accountLabel?: string } | undefined;
     const observeIdentity = (
@@ -222,6 +337,9 @@ export class ProviderUsageCache {
         this.generations.get(key) !== generation
         || this.operations.get(key)?.generation !== generation
       ) return;
+      if (key === "codex" && identity?.fingerprint !== this.activeAccounts.get(key)) {
+        this.advanceCreditCutoff(this.latestCreditProof);
+      }
       const currentOperation = this.operations.get(key);
       if (!identity) {
         observedIdentity = undefined;
@@ -240,17 +358,7 @@ export class ProviderUsageCache {
     const operation = Promise.resolve()
       .then(async () => {
         const options = {
-          cwd: this.cwd,
-          signal: authority.controller.signal,
-          timeoutMs: this.timeoutMs,
-          onRuntimeSpawned: (handle: RuntimeProcessHandle) => {
-            handle = providerProcessHandleFacade(handle);
-            authority.processes.add(handle);
-            this.registerProcess?.(handle, target.adapter.id);
-            if (this.closed || authority.controller.signal.aborted) {
-              void handle.close().catch(() => undefined);
-            }
-          },
+          ...this.readOptions(authority, () => this.generations.get(key) === generation),
           onAccountIdentity: observeIdentity,
         };
         if (target.adapter.readProviderUsageSnapshot) {
@@ -275,6 +383,11 @@ export class ProviderUsageCache {
         this.activeAccounts.set(key, identity.fingerprint);
         const reading = usage;
         const projected = projectProviderUsage(reading, target.adapter.id);
+        if (key === "codex" && (creditAccountGeneration !== this.creditAccountGeneration
+          || creditObservationOrder <= this.revokedCreditThrough)) {
+          delete projected.credits;
+          delete projected.rateLimitReachedType;
+        }
         committedEntry.reading = {
           ...projected,
           ...(!projected.accountLabel && identity.accountLabel
@@ -297,6 +410,7 @@ export class ProviderUsageCache {
             this.bindAccount(key, target.accountKey);
             this.entryForAccount(key, target.accountKey);
             this.activeAccounts.set(key, target.accountKey);
+            if (key === "codex") this.advanceCreditCutoff(this.latestCreditProof);
           }
           const failedEntry = observedIdentity
             ? this.entryForAccount(key, observedIdentity.fingerprint)
@@ -326,7 +440,6 @@ export class ProviderUsageCache {
         if (this.operations.get(key)?.promise === operation) this.operations.delete(key);
       });
     this.operations.set(key, { generation, authority, promise: operation });
-    return this.state(target);
   }
 
   bindAccount(provider: string, accountKey: string): void {
@@ -339,6 +452,7 @@ export class ProviderUsageCache {
   }
 
   invalidateUnavailable(provider: string): void {
+    if (provider === "codex") this.invalidateCreditAuthority();
     for (const [key, entry] of this.entries) {
       if (entry.provider === provider) {
         entry.authority?.controller.abort();
@@ -357,7 +471,10 @@ export class ProviderUsageCache {
     for (const timer of this.cleanupTimers.values()) clearTimeout(timer);
     this.cleanupTimers.clear();
     for (const authority of this.liveAuthorities) authority.controller.abort();
-    await Promise.allSettled([...this.operations.values()].map((operation) => operation.promise));
+    await Promise.allSettled([
+      ...[...this.operations.values()].map((operation) => operation.promise),
+      ...this.identityChecks,
+    ]);
     for (let attempt = 0; attempt < 3 && this.liveAuthorities.size; attempt += 1) {
       await Promise.all([...this.liveAuthorities].map((authority) =>
         this.cleanupAuthority(authority, false, Date.now())
@@ -418,6 +535,49 @@ export class ProviderUsageCache {
     const startedAt = this.lastStartedAt.get(provider);
     if (!startedAt) return true;
     return Date.now() - startedAt >= this.staleMs;
+  }
+
+  private openAuthority(provider: string): ProviderUsageAuthority {
+    const authority = { provider, controller: new AbortController(), processes: new Set<RuntimeProcessHandle>() };
+    this.liveAuthorities.add(authority);
+    return authority;
+  }
+
+  private readOptions(authority: ProviderUsageAuthority, isCurrent: () => boolean): ProviderUsageReadOptions {
+    return {
+      cwd: this.cwd,
+      signal: authority.controller.signal,
+      timeoutMs: this.timeoutMs,
+      onRuntimeSpawned: (runtimeHandle) => {
+        const handle = providerProcessHandleFacade(runtimeHandle);
+        authority.processes.add(handle);
+        this.registerProcess?.(handle, authority.provider);
+        if (this.closed || authority.controller.signal.aborted) {
+          void handle.close().catch(() => undefined);
+        }
+      },
+      onProviderAccountChanged: () => {
+        if (authority.provider === "codex" && !this.closed && !authority.controller.signal.aborted && isCurrent()) {
+          this.invalidateCreditAuthority();
+        }
+      },
+    };
+  }
+
+  private async readAccountIdentity(
+    target: ProviderUsageTarget,
+    isCurrent: () => boolean,
+  ): Promise<ProviderUsageAccountIdentity | undefined> {
+    const startedAt = Date.now();
+    const authority = this.openAuthority(target.adapter.id);
+    try {
+      return await target.adapter.readProviderUsageAccountIdentity!(this.readOptions(authority, isCurrent));
+    } catch {
+      return undefined;
+    } finally {
+      authority.controller.abort();
+      await this.cleanupAuthority(authority, true, startedAt);
+    }
   }
 
   private cleanupAuthority(

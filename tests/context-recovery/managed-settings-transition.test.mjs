@@ -8,6 +8,7 @@ import { ownedChroma } from '../memory/portability-fixture.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { CAPABILITY_IDS } from '@ponderosa/core';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import {localMemoryFor} from '../../apps/server/dist/local-memory.js';
 import {runtimeManagedRules, runtimePromptCompatibilityHash, runtimeSystemPrompt} from '../../apps/server/dist/prompts.js';
 import {environmentFactsPrompt} from '../../apps/server/dist/runtime-environment-facts.js';
@@ -1368,11 +1369,15 @@ for(const damage of ['tools','version','hash'])test(`incomplete retained ${damag
   const damaged=JSON.parse(saved);if(damage==='tools')delete damaged.normalRuntimeContract.dynamicTools;else if(damage==='version')damaged.normalRuntimeContract.version=999;else damaged.normalRuntimeContract.dynamicTools[0].description+=' Unverified alteration.';
   store.sqlite.prepare('UPDATE provider_inputs SET source_manifest_json=? WHERE execution_id=?').run(JSON.stringify(damaged),packet.executionId);
   f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'New controlled instructions.'}));await f.send(agent.id,'The exact remaining objective.');
-  await until(()=>store.sqlite.prepare("SELECT 1 FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id WHERE a.agent_id=? AND s.source_kind='settings_transition_reservation_wait'").get(agent.id),'safe internal reservation');
+  const held = await until(()=>store.sqlite.prepare("SELECT a.id FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id WHERE a.agent_id=? AND s.source_kind='settings_transition_reservation_wait'").get(agent.id),'safe internal reservation');
   assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,1,'No unverified old-session submission');assert.equal(f.ok(await f.api('GET','/api/notifications')).items.some(item=>item.agentId===agent.id&&['attention','urgent'].includes(item.severity)),false,'Incomplete evidence is not a user-repairable attention incident');
-  const notice = f.ok(await f.api('GET','/api/notifications')).items.find(item=>
-    item.agentId===agent.id&&item.workContext?.state==='contract_evidence_pending');
-  assert.equal(notice?.action?.kind,'open_agent','the evidence hold is visible with a way to inspect it');
+  const notice = readFileSync(path.join(f.dataDir,'workspace-events.jsonl'),'utf8').trim().split('\n')
+   .map(line=>JSON.parse(line).mutation?.notification)
+   .findLast(item=>item?.agentId===agent.id&&item.projectId===chat.projectId&&item.conversationId===chat.id&&
+    item.workContext?.state==='contract_evidence_pending'&&item.workContext.activationIds?.includes(held.id));
+  assert.equal(notice?.kind,'information','the evidence hold retains its internal diagnostic');
+  assert.ok(notice.readAt,'the internal diagnostic does not require human attention');
+  assert.deepEqual(notice.action,{kind:'open_agent',targetId:agent.id});
   store.sqlite.prepare('UPDATE provider_inputs SET source_manifest_json=? WHERE execution_id=?').run(saved,packet.executionId);
   await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===2,'Changed exact evidence releases reservation for verified admission',15000);await native.sendAnswer('Research is complete; the remaining objective is open.');await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===3,'replacement confirmation');await native.sendAnswer('Continuity context received.');await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===4,'original task admitted once');await native.sendTool('ponderosa_message',{text:'Remaining objective completed.'});await f.settled(agent.id);
   assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,4,'No replay or duplicate task');

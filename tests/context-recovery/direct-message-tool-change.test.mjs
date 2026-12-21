@@ -276,9 +276,16 @@ test(`Branches direct messages: ${shape} browser-tool transition`,{timeout:80000
   }finally{CoordinationV3Store.prototype.peekNextRunnable=blockDelivery;}
   await f.restartAfterProductShutdown();
   if(revokeAfter||documentRevokedAfter||shape==='document-changed-after-handoff'){
-   await until(async()=> (await notices()).some(item=>item.status==='open'&&
-    (revokeAfter?/Tool approvals changed after the context handoff/:documentRevokedAfter?/Access changed after the context handoff/:/document no longer matches the verified handoff/).test(item.body)),
-   'changed authority keeps the questions held');
+   const reason = revokeAfter ? /Tool approvals changed after the context handoff/
+    : documentRevokedAfter ? /Access changed after the context handoff/ : /document no longer matches the verified handoff/;
+   const held = store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'");
+   await until(()=>saved.every(item=>held.get(item.activationId)),'changed authority keeps the exact questions held');
+   const diagnostic = readFileSync(path.join(f.dataDir,'workspace-events.jsonl'),'utf8').trim().split('\n')
+    .map(line=>JSON.parse(line).mutation?.notification)
+    .findLast(item=>item?.projectId===chat.projectId&&item.agentId===agent.id&&item.conversationId===chat.id&&
+      item.status==='open'&&item.kind==='information'&&reason.test(item.body)&&
+      item.workContext?.activationIds?.some(id=>saved.some(question=>question.activationId===id)));
+   assert.ok(diagnostic,'the action-free diagnostic retains the exact authority-change reason');
    for(const item of saved)assert.deepEqual(admissions(item.activationId),[]);
    assert.equal((await providerTurns()).length,3);
    return;

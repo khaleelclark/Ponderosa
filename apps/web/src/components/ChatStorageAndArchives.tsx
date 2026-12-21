@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api";
 import { queryKeys } from "../queryKeys";
+import { deletionCleanupNotice } from "./deletionCleanupNotice";
 import { ChatArchiveDialog } from "./ChatArchiveDialog";
 import { ChatDeletionDialog } from "./ChatDeletionDialog";
 import { ResourceDeletionDialog } from "./ConfirmationDialogs";
@@ -35,7 +36,7 @@ export function ArchivedChats({ onClose, onOpen }: {
   const remove = useMutation({
     mutationFn: ({ chatId, agentIds }: { chatId: string; agentIds: string[] }) => api.deleteConversation(chatId, agentIds),
     onSuccess: result => {
-      if (result.cleanupPending) setNotice("Deletion cleanup is pending.");
+      setNotice(deletionCleanupNotice("Chat", result));
       setDeleting(undefined);
       refresh();
     },

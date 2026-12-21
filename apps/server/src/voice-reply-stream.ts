@@ -1,4 +1,4 @@
-import { canonicalizeProviderText, voicePlainPrefix, voiceSentenceBoundary, LONG_TEXT_MAX_UTF8_BYTES, INLINE_TEXT_MAX_CODE_POINTS, utf8ByteLength, type AgentEvent, type VoiceReplySnapshot } from "@ponderosa/core";
+import { canonicalizeProviderText, voicePlainPrefix, voiceSentenceBoundary, LONG_TEXT_MAX_UTF8_BYTES, MESSAGE_ARTIFACT_MIN_CODE_POINTS, utf8ByteLength, type AgentEvent, type VoiceReplySnapshot } from "@ponderosa/core";
 
 /** The tool chooses the reply route before any candidate bytes can be exposed.
  * Candidate events alone never authorize publication. State belongs to one ActiveRun. */
@@ -11,9 +11,26 @@ export class VoiceReplyStream {
   private acknowledged = false;
   private rawText = "";
   private textPreviewFrozen = false;
+  private previewTimer?: ReturnType<typeof setTimeout>;
+  private lastPreviewAt = -Infinity;
+  private checkpointAt = -Infinity;
+  private checkpointSequence = 0;
+  private readonly textSubscribers = new Set<() => void>();
   private firstSentenceEnd = 0;
   private firstSentenceConfirmed = false;
   constructor(initial: VoiceReplySnapshot, private readonly steeringIds: readonly string[] = [], private readonly authorizingOperationId?: string, private readonly acknowledgementText?: string) { this.snapshot = initial; }
+  subscribeText(listener: () => void): (() => void) | undefined {
+    if (this.textSubscribers.size >= 8) return;
+    this.textSubscribers.add(listener);
+    return () => { this.textSubscribers.delete(listener); };
+  }
+  private publishText(): void {
+    for (const listener of this.textSubscribers) listener();
+  }
+  private clearPreviewTimer(): void {
+    clearTimeout(this.previewTimer);
+    this.previewTimer = undefined;
+  }
   receiptAccepted(): boolean { return this.acknowledged && !this.broken; }
   matchesAuthorization(operationId: string | undefined, acknowledgement: string | undefined): boolean {
     return this.authorizingOperationId === operationId && this.acknowledgementText === acknowledgement;
@@ -50,7 +67,7 @@ export class VoiceReplyStream {
     }
     return ["work_start", "command", "file_change", "tool_call", "tool_result", "error"].includes(event.type) && this.invalidate();
   }
-  accept(event: Extract<AgentEvent, { type: "response_text" }>, now: string, publishingAt = now): boolean {
+  accept(event: Extract<AgentEvent, { type: "response_text" }>, now: string, publishingAt = now, canFlush?: () => boolean): boolean {
     const s = this.snapshot;
     if (this.snapshot.purpose === "acknowledgement" || event.phase === "commentary" || this.broken) return false;
     if (!this.acknowledged) return this.invalidate();
@@ -59,7 +76,7 @@ export class VoiceReplyStream {
       s.itemId = event.itemId; s.providerTurnId = event.providerTurnId;
     }
     if (s.itemId !== event.itemId || s.providerTurnId !== event.providerTurnId) return false;
-    if (s.presentation === "text") return this.acceptTextPreview(event, now);
+    if (s.presentation === "text") return this.acceptTextPreview(event, now, canFlush);
     if (event.kind === "delta") {
       if (s.state === "failed") return false;
       if (this.completeText !== undefined) return false;
@@ -106,57 +123,68 @@ export class VoiceReplyStream {
     if (s.sequence >= 255) { this.failTransport(); return true; }
     this.emittedLength = s.text.length; s.sequence++; return true;
   }
-  private acceptTextPreview(event: Extract<AgentEvent, { type: "response_text" }>, now: string): boolean {
+  private acceptTextPreview(event: Extract<AgentEvent, { type: "response_text" }>, now: string, canFlush?: () => boolean): boolean {
     if (this.completeText !== undefined || event.kind === "start") return false;
     if (event.kind === "complete") {
       if (utf8ByteLength(event.text) > LONG_TEXT_MAX_UTF8_BYTES) return this.invalidate();
       const final = canonicalizeProviderText(event.text, this.steeringIds).trim();
       if (!final || utf8ByteLength(final) > LONG_TEXT_MAX_UTF8_BYTES) return this.invalidate();
       this.completeText = final;
+      this.clearPreviewTimer();
     }
 
-    // Preview exhaustion is a presentation limit. Only the complete native
-    // item supplies the canonical answer, and its authority can still be revoked.
-    if (this.textPreviewFrozen || event.phase !== "final_answer") return false;
-    const s = this.snapshot;
-    let text: string;
-    if (event.kind === "delta") {
-      // Two UTF-16 units fit one code point. Bound retained raw input even
-      // when normalization or leading whitespace produces a smaller preview.
-      const remaining = INLINE_TEXT_MAX_CODE_POINTS * 2 - this.rawText.length;
-      this.rawText += event.text.slice(0, remaining);
-      const completeScalars = this.rawText.replace(/[\uD800-\uDBFF]$/u, "");
-      text = canonicalizeProviderText(completeScalars, this.steeringIds).trimStart();
-      this.textPreviewFrozen = event.text.length >= remaining;
-    } else {
-      text = this.completeText!;
+    if (event.phase !== "final_answer") return false;
+    if (event.kind === "delta" && !this.textPreviewFrozen) {
+      // Bound raw UTF-16 separately from the displayed code-point limit.
+      this.rawText += event.text.slice(0, MESSAGE_ARTIFACT_MIN_CODE_POINTS * 2 - this.rawText.length);
     }
+    if (event.kind === "complete" || !canFlush || performance.now() - this.lastPreviewAt >= 40) {
+      this.clearPreviewTimer();
+      this.flushTextPreview(now);
+    } else if (!this.previewTimer && !this.textPreviewFrozen) {
+      this.previewTimer = setTimeout(() => {
+        this.previewTimer = undefined;
+        if (!this.broken && canFlush()) this.flushTextPreview(now);
+      }, Math.max(0, 40 - (performance.now() - this.lastPreviewAt)));
+    }
+    // Live frames are independent of durable recovery checkpoints.
+    if (this.snapshot.sequence > this.checkpointSequence && (event.kind === "complete" || performance.now() - this.checkpointAt >= 1000)) {
+      this.checkpointAt = performance.now();
+      this.checkpointSequence = this.snapshot.sequence;
+      return true;
+    }
+    return false;
+  }
+
+  private flushTextPreview(now: string): void {
+    if (this.textPreviewFrozen && this.completeText === undefined) return;
+    const text = this.completeText ?? canonicalizeProviderText(
+      this.rawText.replace(/[\uD800-\uDBFF]$/u, ""), this.steeringIds,
+    ).trimStart();
     let units = 0, points = 0;
     for (const point of text) {
       units += point.length;
-      if (++points === INLINE_TEXT_MAX_CODE_POINTS) break;
+      if (++points === MESSAGE_ARTIFACT_MIN_CODE_POINTS) break;
     }
-    this.textPreviewFrozen ||= points === INLINE_TEXT_MAX_CODE_POINTS;
+    this.textPreviewFrozen = points === MESSAGE_ARTIFACT_MIN_CODE_POINTS
+      || this.rawText.length === MESSAGE_ARTIFACT_MIN_CODE_POINTS * 2;
+    if (this.textPreviewFrozen || this.completeText !== undefined) this.rawText = "";
     const capped = text.slice(0, units);
-    if (!this.textPreviewFrozen && event.kind === "delta" && this.emittedLength &&
-        text.length - this.emittedLength < 80 && !/[.!?;]["”']?\s*$/u.test(text)) return false;
-    if (!capped || capped === s.text || s.sequence >= 255) return false;
+    const s = this.snapshot;
+    if (!capped || capped === s.text) return;
     Object.assign(s, { text: capped, state: "streaming", firstTextAt: s.firstTextAt ?? now });
-    this.emittedLength = capped.length;
+    this.lastPreviewAt = performance.now();
     s.sequence++;
-    if (s.sequence === 255 || this.textPreviewFrozen) {
-      this.textPreviewFrozen = true;
-      this.rawText = "";
-    }
-    return true;
+    this.publishText();
   }
   private failTransport(): void { this.snapshot.state = "failed"; this.snapshot.sequence++; this.rawText = ""; }
   invalidate(reason?: "context_changed"): boolean {
     if (this.broken && (!reason || this.snapshot.failureReason === reason)) return false;
+    this.clearPreviewTimer();
     this.broken = true; this.snapshot.state = "failed";
     if (reason) this.snapshot.failureReason = reason;
-    this.snapshot.sequence++; return true;
+    this.snapshot.sequence++; this.publishText(); return true;
   }
   finalText(): string | undefined { return this.broken ? undefined : this.completeText?.trim(); }
-  complete(at: string, publication?: {eventId?:string;updateId?:string}): void { if (this.broken) return; if(publication?.eventId)this.snapshot.canonicalReplyEventId=publication.eventId;if(publication?.updateId)this.snapshot.canonicalRequestUpdateId=publication.updateId;this.snapshot.state = "completed"; this.snapshot.completedAt = at; this.snapshot.sequence++; }
+  complete(at: string, publication?: {eventId?:string;updateId?:string}): void { if (this.broken) return; if(publication?.eventId)this.snapshot.canonicalReplyEventId=publication.eventId;if(publication?.updateId)this.snapshot.canonicalRequestUpdateId=publication.updateId;this.snapshot.state = "completed"; this.snapshot.completedAt = at; this.snapshot.sequence++; this.publishText(); }
 }

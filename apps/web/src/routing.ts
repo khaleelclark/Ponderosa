@@ -1,3 +1,4 @@
+import { navigateChatMoveRoute, replaceChatMoveRoute, settleChatMoveHistory } from "./chatMoveHistory";
 import { preloadAssistantRuntime } from "./assistantRuntime";
 // Lightweight URL-driven navigation (no router dependency). Durable URLs let a
 // refresh or browser back/forward restore the Chat or Agent selection:
@@ -317,28 +318,47 @@ export function useRoute(): {
   currentRoute.current = route;
   const acceptedLocation = useRef(`${window.location.pathname}${window.location.search}`);
   useEffect(() => {
-    const onPop = () => {
+    let startup: number | undefined;
+    const syncHistory = (restoringDocument = false) => {
+      const movement = settleChatMoveHistory(restoringDocument);
+      if (movement === "traversing") return;
+      const location = `${window.location.pathname}${window.location.search}`;
+      if ((restoringDocument || movement === "normalized") && acceptedLocation.current === location) return;
       const next = parseRouteLocation(
         window.location.pathname,
         window.location.search,
       );
-      if (!navigationPreservesSettings(currentRoute.current, next.route) && !confirmUnsavedNavigation()) {
+      if (movement !== "normalized" && !navigationPreservesSettings(currentRoute.current, next.route) && !confirmUnsavedNavigation()) {
         window.history.pushState(null, "", acceptedLocation.current);
         return;
       }
-      acceptedLocation.current = next.replacement ?? `${window.location.pathname}${window.location.search}`;
+      acceptedLocation.current = next.replacement ?? location;
       if (next.replacement) {
-        window.history.replaceState(null, "", next.replacement);
+        replaceChatMoveRoute(next.replacement);
       }
       if (next.route.kind === "assistant") preloadAssistantRuntime();
       setRoute(next.route);
     };
+    const onPop = () => {
+      window.clearTimeout(startup);
+      syncHistory();
+    };
+    window.addEventListener("popstate", onPop);
     const initial = initialWorkspaceLocation();
-    if (initial.replacement) window.history.replaceState(null, "", initial.replacement);
+    if (initial.replacement) replaceChatMoveRoute(initial.replacement);
     acceptedLocation.current = `${window.location.pathname}${window.location.search}`;
     setRoute(initial.route);
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    // Defer traversal until this mount owns the popstate listener.
+    startup = window.setTimeout(() => syncHistory(true), 0);
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) syncHistory(true);
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.clearTimeout(startup);
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, []);
 
   useEffect(() => {
@@ -363,11 +383,7 @@ export function useRoute(): {
     }
     if (!navigationPreservesSettings(currentRoute.current, next) && !confirmUnsavedNavigation()) return false;
     acceptedLocation.current = path;
-    if (options?.replace) {
-      window.history.replaceState(null, "", path);
-    } else {
-      window.history.pushState(null, "", path);
-    }
+    navigateChatMoveRoute(path, options?.replace);
     if (next.kind === "assistant") preloadAssistantRuntime();
     setRoute(next);
     return true;

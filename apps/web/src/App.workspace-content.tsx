@@ -2,6 +2,8 @@ import {WorkspaceQueryError,WorkspaceQueryErrors} from "./components/WorkspaceQu
 import type {WorkspaceReadIssue} from "./workspaceAvailability";
 import {useInitializeAssistant} from './components/AssistantEntry';
 import {AssistantSurface} from './AssistantSurface';
+import {useConversation} from './hooks/queries';
+import {ApiRequestError} from './api/types';
 import { useEffect } from "react";
 import { loadProjectShell } from "./projectShellLoader";
 import { Alert, Box, Button } from "@mui/material";
@@ -112,6 +114,8 @@ export function WorkspaceRouteOutlet({
   onOpenAssistantNavigation,
 }: WorkspaceRouteOutletProps): JSX.Element {
   useInitializeAssistant();
+  const openingChat=useConversation(route.kind==="conversation"?route.conversationId:undefined,100,false);
+  const chatRetrying=!openingChat.data&&openingChat.isFetching&&openingChat.failureReason instanceof ApiRequestError&&openingChat.failureReason.status===429;
   // Fetch the existing route chunk while its Project metadata resolves. The
   // route boundary still owns its loading, failure and explicit retry states.
   const projectRoute = isProjectRoute(route);
@@ -129,6 +133,7 @@ export function WorkspaceRouteOutlet({
       }}
     >
       <WorkspaceQueryErrors reads={workspaceReads} reportOnly={loadError&&route.kind!=="assistant"}/>
+      {chatRetrying&&<Alert severity="info" role="status">Chat loading is temporarily limited. Retrying shortly.</Alert>}
       <Box sx={{ flex:1,minHeight: 0, minWidth: 0, display: "flex", flexDirection:"column" }}>
       <Box sx={{flex:1,minHeight:0,display:"grid"}}>
       {loadError && route.kind!=="assistant" ? (

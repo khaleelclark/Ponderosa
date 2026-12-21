@@ -20,6 +20,27 @@ for(const [mediaType,name,body] of [['audio/ogg','recording.ogg',opus],['audio/w
  });
 }
 
+test('audio container aliases require matching verified bytes and extension', async () => {
+ const aliases = [
+  ['video/webm', 'audio/webm', 'recording.webm', webm],
+  ['application/ogg', 'audio/ogg', 'recording.ogg', opus],
+  ['audio/opus', 'audio/ogg', 'recording.ogg', opus],
+  ['audio/x-m4a', 'audio/mp4', 'recording.m4a', mp4],
+  ['video/mp4', 'audio/mp4', 'recording.mp4', mp4],
+ ];
+ for (const [declaredType, mediaType, name, body] of aliases) {
+  assert.equal((await prepareAssetUpload({ body, name, declaredType })).mediaType, mediaType);
+  await assert.rejects(prepareAssetUpload({ body: Buffer.from('not audio'), name, declaredType }), { statusCode: 415 });
+  await assert.rejects(prepareAssetUpload({ body, name: 'wrong.txt', declaredType }), { statusCode: 415 });
+ }
+ const mixed = Buffer.from(mp4);
+ mixed.write('vide', mixed.indexOf('mp4a'));
+ await assert.rejects(prepareAssetUpload({ body: mixed, name: 'mixed.mp4', declaredType: 'video/mp4' }), { statusCode: 415 });
+ const otherStream = Buffer.from(opus);
+ otherStream[14] = 1;
+ await assert.rejects(prepareAssetUpload({ body: Buffer.concat([opus, otherStream]), name: 'mixed.ogg', declaredType: 'application/ogg' }), { statusCode: 415 });
+});
+
 
 test('verified audio downloads support browser ranges without changing ordinary downloads or owner scope',options,t=>withFixture(t,async f=>{
  const chat=await f.createChat('Voice playback'),other=await f.createChat('Other owner');
@@ -75,4 +96,29 @@ test('duplicate wire-level Range headers never expose an unchecked multipart res
  assert.equal(response.status,200);assert.deepEqual(response.body,opus);
  assert.equal(response.headers['content-type'],'audio/ogg');
  assert.equal(response.headers['content-range'],undefined);
+}));
+
+test('voice metadata is bound to a draft upload receipt without changing audio bytes', options, t => withFixture(t, async f => {
+ const chat = await f.createChat('Voice transcript draft'), other = await f.createChat('Other draft');
+ const upload = '/api/conversations/' + chat.id + '/draft-attachments';
+ const headers = {
+  'content-type': 'application/octet-stream',
+  'x-ponderosa-filename': 'recording.webm',
+  'x-ponderosa-media-type': 'video/webm',
+  'x-ponderosa-draft-owner': 'voice-review-owner',
+  'idempotency-key': 'a'.repeat(64),
+ };
+ const send = (text, body = webm, name = 'recording.webm') => {
+  const prefix = Buffer.from(text);
+  return f.api('POST', upload, Buffer.concat([prefix, body]), {
+   ...headers, 'x-ponderosa-filename': name, 'x-ponderosa-voice-transcript-bytes': String(prefix.length),
+  });
+ };
+ const first = f.ok(await send('Reviewed café.'));
+ assert.equal(first.voiceTranscript, 'Reviewed café.');
+ assert.deepEqual(f.ok(await send('Reviewed café.')), first);
+ assert.equal((await send('Different transcript.')).status, 409);
+ assert.equal((await send('Reviewed café.', Buffer.from('not audio'), 'wrong.txt')).status, 415);
+ assert.deepEqual((await f.api('GET', first.downloadUrl)).rawBody, webm);
+ assert.equal((await f.api('GET', first.downloadUrl.replace(chat.id, other.id))).status, 404);
 }));

@@ -1,3 +1,4 @@
+import { registerResourceNavigation } from "./resource-navigation.js";
 import { registerChatArchiveRoutes } from "./chat-archives.js";
 import {activeAgentProductSql} from '@ponderosa/agents';
 import {decisionInProduct,requestProduct} from '../product-scope.js';
@@ -125,6 +126,7 @@ type ApplicationRoutesContext =
     agentMessages: Parameters<typeof registerAgentPackageRoutes>[1]["agentMessages"];
     authoritativeCommunicationDocument: Parameters<typeof registerCommunicationDocumentRoutes>[1];
     projectCommunicationToAgentAudit: Parameters<typeof registerCollaborationRoutes>[1]["projectCommunicationToAgentAudit"];
+    reconcileChatDeletionReviewActions(projectId: string, conversationId: string): void;
     ensureDecisionResponseActivation(decision: DecisionDto): string | undefined;
     applyResolvedSavedBrowserApproval(decision: DecisionDto): boolean;
     vapid: {
@@ -157,7 +159,7 @@ type ApplicationRoutesContext =
 export function registerApplicationRoutes(
   app: PonderosaServer,
   context: ApplicationRoutesContext,
-): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
+): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];chatDeletionBatches: ReturnType<typeof registerConversationRoutes>["chatDeletionBatches"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
   const {
     opts,
     store,
@@ -207,6 +209,7 @@ export function registerApplicationRoutes(
     commitAgentDeletion,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    wakeConversationDeletionCleanup,
     contextCursors,
     browserScopeForRun,
     browserProfiles,
@@ -295,6 +298,7 @@ export function registerApplicationRoutes(
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     validateEngineModel,
     reconcileRuntimeCommunicationProjections,
@@ -406,6 +410,7 @@ const conversations=registerConversationRoutes(app, {
   agentCreationConversationLeases,
   conversationDeliveryLeases,
   processConversationDeletionCleanup,
+  wakeConversationDeletionCleanup,
 });
 
 registerConversationDeliveryRoutes(app, {
@@ -722,7 +727,7 @@ registerAgentMessageRunRoute(app, {
   notifyManagerOfChildFailure, notifyScheduler: notifyScheduler,
   cachedModelOptions, discoverEngineModelCatalog, markEngineModelUnavailable,
   discoverEngineCapabilities,
-  reportRuntimeCapabilitiesChanged, refreshProviderUsageAfterRun, ownsActiveRunForAuditDrain,
+  reportRuntimeCapabilitiesChanged, reportProviderAccountChanged, refreshProviderUsageAfterRun, ownsActiveRunForAuditDrain,
   persistentRootExited, scheduleRuntimeIdleClose, teardownOneShotRuntime, teardownOpeningRuntime,
   teardownPersistentRuntime, teardownPersistentRuntimeInBackground, claimActiveRun,
   persistRuntimeEvent, receiveRuntimeEvent, releaseActiveRun, renewExecutionLease,
@@ -769,6 +774,7 @@ const appApprovals = {
   },
 };
 const notificationRoutesOptions = {
+  isNotificationPushCurrent: context.isNotificationPushCurrent,
   workspace,
   store,
   publishWorkspaceSince,
@@ -831,6 +837,13 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
       return reply.code(409).send({ error: "This Job Radar approval changed. Review the current Decision." });
     }
     return reply.code(503).send({ error: "Job Radar could not verify the approval. Check the Decision for a receipt before trying again." });
+  }
+  if (current.approvalScope?.kind === "assistant_chat_deletion") {
+    if (!decisionInProduct(store, current, requestProduct(request))) return reply.code(404).send({ error: "Decision not found" });
+    if (!body || (body.skip !== true && body.optionId !== "approve" && body.optionId !== "decline") ||
+        Object.keys(body).some(key => key !== "skip" && key !== "optionId")) {
+      return reply.code(400).send({ error: "Approve or decline this exact Chat deletion plan." });
+    }
   }
   if (!body || typeof body !== "object" || Array.isArray(body) ||
       Object.keys(body).some(key => !["skip", "text", "optionId", "content", "attachmentIds", "answers"].includes(key)) ||
@@ -1038,6 +1051,7 @@ registerPushRoutes(app, {
 });
 
 registerStreamRoutes(app, {
+  shareWorkspaceActivity: opts.shareWorkspaceActivity,
   store,
   workspace,
   serverClosed: isClosed,
@@ -1139,6 +1153,7 @@ const providerCommands = registerProviderCommandRoutes(app, {
   closeCapabilityDiscoveryAuthority,
   closeCapabilityDiscoveryProcess,
   providerUsageState,
+  reportProviderAccountChanged,
   reportRuntimeCapabilitiesChanged,
   providerProcessAuthority,
   workingCopies,
@@ -1163,7 +1178,10 @@ registerChatArchiveRoutes(app, {
   hasIntake: id => deletingConversationIds.has(id) || (agentCreationConversationLeases.get(id) ?? 0) > 0 ||
     (conversationDeliveryLeases.get(id) ?? 0) > 0,
   notifyScheduler,
-  publishChanged: (projectId, conversationId) => appendWorkspace({ type: "conversation_changed", action: "updated", projectId, conversationId }),
+  publishChanged: (projectId, conversationId) => {
+    appendWorkspace({ type: "conversation_changed", action: "updated", projectId, conversationId });
+    context.reconcileChatDeletionReviewActions(projectId, conversationId);
+  },
 });
 
 registerCommunicationDocumentRoutes(app, authoritativeCommunicationDocument);
@@ -1203,6 +1221,8 @@ registerEngineRoutes(app, {
   discoverCapabilities: discoverEngineCapabilities,
   readCapabilities: readEngineCapabilities,
 });
+
+registerResourceNavigation(app, store);
 
 if (opts.webDist) {
   app.get("/*", async (request, reply) => {
@@ -1246,5 +1266,5 @@ if (opts.webDist) {
     }
   });
 }
-  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation};
+  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation,chatDeletionBatches:conversations.chatDeletionBatches};
 }

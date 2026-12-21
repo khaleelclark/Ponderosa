@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {readFile,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {fixture,until} from '../shared/fixture.mjs';
 
 const {chromium,webkit}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
@@ -17,7 +19,10 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
     const branch=f.ok(await f.api('POST','/api/branches',{name:'Audit fixture workflow',idempotencyKey:randomUUID()}));
     const branchId=branch.id;
     const chat=f.ok(await f.api('POST',`/api/branches/${branchId}/chats`,{label:'Audit fixture Chat',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
-    let links;
+    const assistantChat=f.ok(await f.api('GET',prefix+'/conversations/'+app.chatId)).conversation;
+    const fileBytes='Readable disposable workspace file.';
+    await writeFile(join(assistantChat.workingDirectory,'link-fixture.txt'),fileBytes);
+    let links, artifact;
     f.plans.set(app.agentId,[{run:async(session,input)=>{
       const [communicationEventId]=JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
       const tool=async(name,args)=>{
@@ -37,22 +42,56 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
         return value.gates.some(gate=>gate.state==='waiting')&&value;
       },'waiting gate');
       const step=detail.steps.find(step=>step.stepId==='review');
+      const branchRead=await tool('ponderosa_branches',{operation:'inspect',branchId});
+      const executionRead=await tool('ponderosa_branches',{operation:'execution',branchId,executionId});
+      const {chat:core}=await tool('ponderosa_workspace_create_chat',{label:'Ponderosa Branding',engine:'codex',idempotencyKey:'branding-chat'});
+      const {chat:located}=await tool('ponderosa_workspace_chat_status',{chatId:core.id});
+      const list=await tool('ponderosa_workspace_projects',{chatId:core.id});
+      const work=await tool('ponderosa_workspace_start_work',{chatId:core.id,title:'Branding Worker',engine:'codex',
+        text:'Inspect the controlled Branding brief.',idempotencyKey:'branding-work'});
+      const {artifact:imported}=await tool('ponderosa_import_file',{path:'link-fixture.txt'});
+      artifact=imported;
       const base=`/branches?branch=${branchId}`;
+      const corePath=`/projects/${core.projectId}/chats/${core.id}`;
+      assert.equal(core.href,corePath);
+      assert.equal(located.href,corePath);
+      assert.equal(list.items[0].href,corePath);
+      assert.equal(work.chatHref,corePath);
+      assert.ok(work.agentHref.endsWith('/agents/'+work.agentId));
+      assert.ok(new URL(work.requestHref,origin).searchParams.get('focus')==='request:'+work.requestId);
       links=[
-        ['Workflow link',base+'&tab=workflow'],
+        ['Workflow link',branchRead.href],
         ['Executions link',origin+base+'&tab=executions'],
-        ['Exact step link',base+`&tab=executions&execution=${executionId}&step=${step.id}`],
+        ['Exact step link',executionRead.steps.find(item=>item.id===step.id).href],
         ['Branch Chat link',base+`&tab=chats&chat=${chat.id}`],
         ['Foreign Branch link','https://fixture.invalid'+base+'&tab=workflow'],
         ['Unavailable workflow link','/branches?branch='+randomUUID()+'&tab=workflow'],
         ['Run without owner link','branches?execution='+executionId],
+        ['Ponderosa Branding','/chat/'+core.id,corePath],
+        ['Branch Chat without tab',`/branches?chat=${chat.id}`,`/branches?chat=${chat.id}&branch=${branchId}&tab=chats`],
+        ['Branch Chat with explicit Workflow tab',base+`&tab=workflow&chat=${chat.id}`],
+        ['Branch Chat with conflicting owner',`/branches?chat=${chat.id}&branch=${randomUUID()}`,null,'Workflow unavailable.'],
+        ['Branch Chat with conflicting execution',`/branches?chat=${chat.id}&execution=${executionId}`,null,'Workflow unavailable.'],
+        ['Branding canonical Chat',origin+located.href+'?view=team',corePath+'?view=team'],
+        ['Legacy project Chat',`/projects/${core.projectId}?chat=${core.id}&view=agents`,corePath+'?view=agents'],
+        ['Workspace Agent',work.agentHref],
+        ['Workspace Request trace',work.requestHref],
+        ['Plain Branch Agent',`/projects/${app.projectId}/agents/${app.agentId}?view=activity`,
+          `/branches?${new URLSearchParams({branch:app.branchId,tab:'chats',chat:app.chatId,workspace:`/projects/${app.projectId}/agents/${app.agentId}?view=activity`})}`],
+        ['Missing Chat','/chat/'+randomUUID(),null,'Chat unavailable.'],
+        ['Conflicting Chat owner',`/projects/${app.projectId}?chat=${core.id}`,null,'Chat unavailable.'],
+        ['Unavailable artifact',`/projects/${core.projectId}/artifacts/missing`,null,'Artifact unavailable.'],
+        ['Unavailable step',base+`&tab=executions&execution=${executionId}&step=${randomUUID()}`,null,'Workflow unavailable.'],
+        ['Legacy artifact',`/projects/${app.projectId}/artifacts/${encodeURIComponent(artifact.id)}/download`,null,'download'],
+        ['Canonical artifact',origin+artifact.downloadUrl,null,'download'],
+        ['Owned working file','link-fixture.txt',null,'file'],
       ];
       const text=[
         ...Array.from({length:9},(_,index)=>'Introduction paragraph '+index),
         ...links.map(([label,href])=>`[${label}](${href})`),
         ...Array.from({length:55},(_,index)=>'Transcript paragraph '+index),
       ].map(item=>'1. '+item).join('\n');
-      const response=await session.tool('ponderosa_message',{text});
+      const response=await session.tool('ponderosa_message',{text,artifactIds:[artifact.id]});
       assert(response.success,response.text);
     }}]);
     await send('Create mounted audit link evidence');
@@ -140,8 +179,13 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
       await page.waitForFunction(top=>document.querySelector('.chat-scroll-region').scrollTop===top,sourceTop);
       await settle();
       const before=await region.evaluate(node=>node.scrollTop);
-      for(const [index,[label,href]] of links.entries()){
+      for(const [index,[label,href,canonical,outcome]] of links.entries()){
         console.log(width,label);
+        if(index>=7){
+          const expand=region.getByRole('button',{name:'See more',exact:true}).first();
+          if(await expand.isVisible()) await expand.click();
+          await link(label).evaluate(el=>el.scrollIntoView({block:'center'}));
+        }
         if(index===4){
           const foreign=region.locator('a').filter({hasText:label});
           assert.equal(await foreign.getAttribute('href'),href);
@@ -154,12 +198,38 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
           await modified.close();
           assert.equal(page.url(),assistantUrl);
         }
+        const activate = () => index>=7 && label!=='Ponderosa Branding' ? link(label).press('Enter')
+          : width<600 ? link(label).tap() : link(label).click();
+        if(outcome==='download'){
+          const [download]=await Promise.all([page.waitForEvent('download'),activate()]);
+          assert.equal(await readFile(await download.path(),'utf8'),fileBytes);
+          assert.equal(download.suggestedFilename(),'link-fixture.txt');
+          continue;
+        }
+        if(outcome==='file'){
+          assert.deepEqual(previews,[],'application links should never invoke file or web preview');
+          const [file]=await Promise.all([context.waitForEvent('page'),activate()]);
+          await file.getByText(fileBytes,{exact:true}).first().waitFor();
+          await file.close();
+          continue;
+        }
         if(index===0&&width===1440) await link(label).press('Enter');
-        else if(width<600) await link(label).tap();
-        else await link(label).click();
-        await page.waitForURL(index===6
-          ? url=>url.pathname==='/branches'&&url.searchParams.get('branch')===branchId&&url.searchParams.get('execution')===new URL(href,origin).searchParams.get('execution')
-          : new URL(href,origin).href);
+        else await activate();
+        if (outcome || index===5) {
+          await page.getByText(outcome ?? 'Workflow unavailable.',{exact:true}).waitFor();
+        } else {
+          await page.waitForURL(index===6
+            ? url=>url.pathname==='/branches'&&url.searchParams.get('branch')===branchId&&url.searchParams.get('execution')===new URL(href,origin).searchParams.get('execution')
+            : new URL(canonical ?? href,origin).href);
+        }
+        if(label==='Ponderosa Branding'){
+          await page.getByText('Ponderosa Branding',{exact:true}).first().waitFor();
+          await page.reload();
+          assert.equal(new URL(page.url()).pathname,canonical);
+          await page.getByText('Ponderosa Branding',{exact:true}).first().waitFor();
+        }
+        if(label==='Workspace Agent' || label==='Workspace Request trace')
+          await page.getByText('Branding Worker',{exact:true}).first().waitFor();
         if(index===2){
           const tray=page.locator('[data-branch-step-tray]:visible');
           await tray.getByRole('heading',{name:'Why you’re here'}).waitFor();
@@ -167,18 +237,25 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
           const step=new URL(href,origin).searchParams.get('step');
           await tray.getByText('Step visit ID '+step,{exact:true}).waitFor();
         }
-        if(index===3){
-          await page.locator('input[title="Audit fixture Chat"]:visible').waitFor();
+        if(index===3 || label==='Branch Chat without tab'){
+          const chatTitle=page.locator('input[title="Audit fixture Chat"]:visible');
+          await chatTitle.waitFor();
           await editor.waitFor();
+          if(label==='Branch Chat without tab'){
+            await page.reload();
+            await page.waitForURL(origin+canonical);
+            await chatTitle.waitFor();
+            await editor.waitFor();
+          }
         }
-        if(index===5) await page.getByText('Workflow unavailable · retry loading',{exact:true}).waitFor();
         await page.goBack();
+        await page.waitForURL(assistantUrl);
         await editor.waitFor();
         await page.waitForFunction(text=>document.querySelector('.composer-editor-input').textContent===text,retained);
         await page.getByRole('button',{name:/Remove audit-fixture/}).waitFor();
-        await page.waitForFunction(top=>Math.abs(document.querySelector('.chat-scroll-region').scrollTop-top)<=3,before);
+        if(index<7) await page.waitForFunction(top=>Math.abs(document.querySelector('.chat-scroll-region').scrollTop-top)<=3,before);
       }
-      assert.deepEqual(previews,[]);
+      assert.ok(previews.every(url=>decodeURIComponent(url).includes('link-fixture.txt')),JSON.stringify(previews));
 
       let release;
       const held=new Promise(resolve=>{release=resolve;});

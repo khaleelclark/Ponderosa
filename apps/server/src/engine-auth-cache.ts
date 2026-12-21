@@ -13,6 +13,8 @@ interface CachedStatus {
   lastKnown?: { authenticated: boolean; observedAt: number };
 }
 
+type PublishAuthProbe = (authenticated: boolean, billingMode?: EngineAuthStatus["billingMode"]) => void;
+
 /**
  * Bounds expensive CLI-backed authentication probes and coalesces concurrent
  * readiness/API requests. A short TTL keeps login changes visible without
@@ -21,7 +23,10 @@ interface CachedStatus {
 export class EngineAuthStatusCache {
   private readonly entries = new Map<string, CachedStatus>();
   private readonly authentication = new Map<string, { authenticated: boolean; billingMode?: EngineAuthStatus["billingMode"] }>();
-  constructor(private readonly changed: (id: string) => void = () => {}) {}
+  constructor(
+    private readonly changed: (id: string) => void = () => {},
+    private readonly prepareProbePublication?: (id: string) => PublishAuthProbe | undefined,
+  ) {}
 
   get(id: string, load: () => Promise<EngineAuthStatus>): Promise<EngineAuthStatus> {
     return this.load(id, load);
@@ -45,13 +50,18 @@ export class EngineAuthStatusCache {
     const entry: CachedStatus = proactive && current
       ? { ...current, refreshAttempted: true }
       : { expiresAt: now, ...(lastKnown ? { lastKnown } : {}) };
+    const publishProbe = this.prepareProbePublication?.(id);
+    const publish = (outcome?: EngineAuthStatus): void => {
+      if (publishProbe) publishProbe(outcome?.authenticated === true && outcome.status !== "unknown", outcome?.billingMode);
+      else this.changed(id);
+    };
     const failed = (error: unknown): never => {
       if (this.entries.get(id) === entry) {
         const failedAt = Date.now();
         this.entries.set(id, entry.value && entry.expiresAt > failedAt
           ? { ...entry, pending: undefined }
           : { error, observedAt: failedAt, expiresAt: failedAt + AUTH_RETRY_BACKOFF_MS, lastKnown });
-        this.changed(id);
+        publish();
       }
       throw error;
     };
@@ -66,7 +76,7 @@ export class EngineAuthStatusCache {
         if (this.entries.get(id) === entry) {
           if (value.status === "unknown" && value.reason !== "cleanup_failed" && entry.value && entry.expiresAt > Date.now()) {
             this.entries.set(id, { ...entry, pending: undefined });
-            this.changed(id);
+            publish(value);
             return value;
           }
           if (value.status !== "unknown") {
@@ -78,7 +88,7 @@ export class EngineAuthStatusCache {
           const observedAt = Date.now();
           this.entries.set(id, { value, observedAt, expiresAt: observedAt + (value.status === "unknown" ? AUTH_RETRY_BACKOFF_MS : 30_000),
             ...(value.status === "unknown" ? lastKnown ? { lastKnown } : {} : { lastKnown: { authenticated: value.authenticated, observedAt } }) });
-          this.changed(id);
+          publish(value);
         }
         return value;
       },

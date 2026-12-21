@@ -7,14 +7,16 @@ import {AgentStore,BranchStore,CoordinationV3Store} from '../../packages/agents/
 const {fixture}=await import('../shared/fixture.mjs');
 import {serveFixture} from '../shared/serve-ui-fixture.mjs';
 
-const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+const {chromium,webkit}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
 let store;
 const f=await fixture({storeFactory:directory=>(store=new AgentStore(directory))});
 let web,browser,passed=false;
 try{
  web=await serveFixture(f);
- browser=await chromium.launch({executablePath:process.env.CHROME_BIN??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
- for(const mobile of [false,true]){
+ browser=process.env.PONDEROSA_MOUNTED_BROWSER==='webkit'
+  ?await webkit.launch({executablePath:process.env.PONDEROSA_WEBKIT_PATH})
+  :await chromium.launch({executablePath:process.env.CHROME_BIN??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
+ for(const mobile of [true,false]){
   const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1440,height:900},isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'});
   const page=await context.newPage();
   page.setDefaultTimeout(12000);
@@ -33,10 +35,25 @@ try{
    const url=`${web.origin}/branches?branch=${branch.id}`;
    const inspector=page.getByRole(mobile?'dialog':'region',{name:'Workflow inspector',exact:true});
    const start=page.getByRole('button',{name:/Every \d+ minutes/});
-   const availability=page.getByRole('switch',{name:'Workflow availability'});
-   const run=page.getByRole('button',{name:'Run once',exact:true});
+   const overflow=page.getByRole('button',{name:'Workflow Actions'});
+   const menu=page.getByRole('menu',{name:'Workflow Actions',exact:true});
+   const availability=mobile?menu.getByRole('menuitemcheckbox',{name:'Workflow enabled',exact:true}):page.getByRole('switch',{name:'Workflow availability'});
+   const run=mobile?menu.getByRole('menuitem',{name:'Run once',exact:true}):page.getByRole('button',{name:'Run once',exact:true});
    const back=inspector.getByRole('button',{name:'Back to workflow',exact:true});
    const activate=control=>mobile?control.tap():control.click();
+   const openMenu=async()=>{if(mobile&&!await menu.isVisible()){await activate(overflow);await menu.waitFor()}};
+   const closeMenu=async()=>{if(mobile){await page.touchscreen.tap(1,1);await menu.waitFor({state:'hidden'})}};
+   const expectAvailability=async(checked,status)=>{
+    await openMenu();
+    if(mobile)await menu.getByRole('menuitemcheckbox',{name:'Workflow enabled',checked,exact:true}).waitFor();
+    else assert.equal(await availability.isChecked(),checked);
+    if(mobile&&status)await availability.getByText(status,{exact:true}).waitFor();
+    await closeMenu();
+   };
+   const openAction=async(label)=>{
+    await openMenu();
+    await activate(page.getByRole(mobile?'menuitem':'button',{name:label,exact:true}));
+   };
    const heading=inspector.getByRole('heading',{name:'Trigger settings',exact:true});
    const starts=inspector.getByRole('radiogroup',{name:'How it starts',exact:true});
    const startOptions=['Manually with Run once','On a schedule','When a webhook arrives','When files change'];
@@ -72,7 +89,7 @@ try{
    const busy=inspector.getByRole('radiogroup',{name:'When already running',exact:true});
    await page.goto(url);
    await start.waitFor();
-   assert.equal(await availability.isChecked(),true);
+   await expectAvailability(true,'Scheduled');
    await checkDirectory(/^Next /);
    await activate(start);
    await inspector.getByText('Published · Every 10 minutes',{exact:true}).waitFor();
@@ -153,7 +170,7 @@ try{
    await stepHeader.getByRole('button',{name:'Expand Workflow',exact:true}).waitFor();
    await inspector.getByRole('textbox',{name:'Name',exact:true}).fill('Review edited request');
    await back.click();
-   await activate(page.getByRole('button',{name:'Run published version',exact:true}));
+   await openAction('Run published version');
    await inspector.getByText('This run uses the last published version. Your edits are still a draft.',{exact:true}).waitFor();
    await back.press('Escape');
    const reviewButton=page.getByRole('button',{name:'Review changes',exact:true});
@@ -170,7 +187,6 @@ try{
    await inspector.getByRole('button',{name:'Pause schedule',exact:true}).click();
    await inspector.getByRole('button',{name:'Resume schedule',exact:true}).waitFor();
    await live.getByText('Automatic runs paused',{exact:true}).waitFor();
-   assert.equal(await availability.isChecked(),true);
    const paused=f.ok(await f.api('GET',path+'/trigger'));
    assert.equal(paused.enabled,false);
    assert.deepEqual(paused.sourceConfig,{...schedule,everyMs:900000},'Cadence edit preserves the saved phase and legacy overlap behavior');
@@ -197,8 +213,10 @@ try{
    await back.click();
    await checkDirectory('Schedule paused');
    const beforeManual=f.ok(await f.api('GET',path+'/trigger'));
+   await expectAvailability(true,'Schedule paused');
+   await openMenu();
    assert.equal(await run.isEnabled(),true);
-   await run.click();
+   await activate(run);
    await inspector.getByRole('textbox',{name:'Run Input'}).fill('Run while paused');
    await inspector.getByRole('button',{name:'Run once',exact:true}).click();
    await page.waitForURL(next=>next.searchParams.has('execution'));
@@ -211,33 +229,91 @@ try{
    assert.equal((await execution()).input,'Run while paused');
    assert.deepEqual(f.ok(await f.api('GET',path+'/trigger')),beforeManual,'Run once leaves the paused schedule intact');
 
-   let completeFailure,fail=true;
+   let completeFailure,completeEnable,puts=[];
    const failedAvailability=new Promise(resolve=>{completeFailure=resolve});
+   const pendingEnable=new Promise(resolve=>{completeEnable=resolve});
    await page.route('**'+path+'/availability',async route=>{
-    if(route.request().method()!=='PUT'||!fail)return route.continue();
-    fail=false;
-    await failedAvailability;
-    await route.fulfill({status:400,json:{error:'Fixture availability failed'}});
+    if(route.request().method()!=='PUT')return route.continue();
+    const {enabled}=route.request().postDataJSON();
+    puts.push(enabled);
+    if(puts.length===1){
+     await failedAvailability;
+     return route.fulfill({status:409,json:{error:'Fixture availability failed'}});
+    }
+    if(enabled)await pendingEnable;
+    await route.continue();
    });
-   await availability.click();
-   await inspector.getByText('Disabling blocks new manual and automatic runs. Runs already in progress continue.').waitFor();
-   await inspector.getByRole('button',{name:'Disable workflow',exact:true}).click();
-   await page.getByText('Saving availability…',{exact:true}).waitFor();
-   assert.equal(await availability.isDisabled(),true);
-   assert.equal(await run.isDisabled(),true);
+   const beginDisable=async(key)=>{
+    await openMenu();
+    if(key)await availability.press(key);else await activate(availability);
+    await inspector.getByText('Disabling blocks new manual and automatic runs. Runs already in progress continue.').waitFor();
+   };
+   const confirmDisable=inspector.getByRole('button',{name:'Disable workflow',exact:true});
+   // A save notification takes the first Escape while it is visible.
+   await page.locator('.MuiSnackbar-root').waitFor({state:'hidden'});
+   await beginDisable(mobile?'Space':undefined);
+   await page.keyboard.press('Escape');
+   await inspector.waitFor({state:'hidden'});
+   if(mobile)await overflow.evaluate(assertFocus);
+   await beginDisable();
+   await activate(back);
+   await inspector.waitFor({state:'hidden'});
+   assert.deepEqual(puts,[],'Cancel sends no availability write');
+   await beginDisable();
+   await activate(confirmDisable);
+   if(mobile){
+    const saving=inspector.getByRole('button',{name:'Saving availability…'});
+    await saving.waitFor();
+    assert.equal(await back.isDisabled(),true);
+    assert.equal(await saving.isDisabled(),true);
+    await saving.dispatchEvent('click');
+    await page.keyboard.press('Escape');
+    assert.equal(await inspector.isVisible(),true);
+   }else{
+    await inspector.waitFor({state:'hidden'});
+    await page.getByText('Saving availability…',{exact:true}).waitFor();
+    assert.equal(await availability.isDisabled(),true);
+    assert.equal(await run.isDisabled(),true);
+   }
+   assert.deepEqual(puts,[false],'Repeating the action while pending sends no second mutation');
    completeFailure();
-   await page.getByText('Fixture availability failed',{exact:true}).waitFor();
-   assert.equal(await availability.isChecked(),true);
-   await availability.click();
-   await inspector.getByRole('button',{name:'Disable workflow',exact:true}).click();
-   await page.getByText('Enable to run once.',{exact:true}).waitFor();
-   assert.equal(await availability.isChecked(),false);
+   if(mobile){
+    await inspector.getByRole('alert').getByText('Fixture availability failed',{exact:true}).waitFor();
+    assert.equal(await menu.isVisible(),false,'A refused disable is visible without reopening Actions');
+    assert.equal(f.ok(await f.api('GET',path)).enabled,true);
+   }else{
+    await page.getByText('Fixture availability failed',{exact:true}).waitFor();
+    await expectAvailability(true,'Schedule paused');
+    await beginDisable();
+   }
+   await activate(confirmDisable);
+   await inspector.waitFor({state:'hidden'});
+   await openMenu();
+   if(mobile)await menu.getByRole('menuitemcheckbox',{name:'Workflow enabled',checked:false}).waitFor();
+   else await page.getByText('Enable to run once.',{exact:true}).waitFor();
    assert.equal(await run.isDisabled(),true);
+   await closeMenu();
    await checkDirectory('Disabled');
    assert.equal((await execution()).state,'waiting');
-   assert.equal(f.ok(await f.api('GET',path+'/trigger')).enabled,false);
-   await availability.click();
-   await page.waitForFunction(()=>document.querySelector('[aria-label="Workflow availability"]')?.checked===true);
+   assert.deepEqual(f.ok(await f.api('GET',path+'/trigger')),beforeManual,'Disabling keeps the paused schedule');
+   const blocked=await f.api('POST',path+'/executions',{input:'Blocked manual run',occurrenceKey:randomUUID(),expectedVersionId:(await execution()).versionId});
+   assert.equal(blocked.status,400);
+   await page.reload();
+   await expectAvailability(false,'Schedule paused');
+   await openMenu();
+   if(mobile){
+    const visual=await availability.locator('.MuiSwitch-root').boundingBox();
+    await page.touchscreen.tap(visual.x+visual.width/2,visual.y+visual.height/2);
+    await menu.getByText('Saving availability…',{exact:true}).waitFor();
+    await page.touchscreen.tap(visual.x+visual.width/2,visual.y+visual.height/2);
+   }else await availability.click();
+   completeEnable();
+   if(mobile)await menu.getByRole('menuitemcheckbox',{name:'Workflow enabled',checked:true}).waitFor();
+   else await page.waitForFunction(()=>document.querySelector('[aria-label="Workflow availability"]')?.checked===true);
+   assert.deepEqual(puts,[false,false,true],'The row and switch hit regions each activate exactly once');
+   await run.click({trial:true});
+   await closeMenu();
+   await checkDirectory('Schedule paused');
    await details.getByRole('button',{name:'Approve',exact:true}).click();
    await details.getByRole('region',{name:'Results'}).waitFor();
    const technical=details.locator('summary').filter({hasText:'Technical Details'});
@@ -245,7 +321,6 @@ try{
    await activate(technical);
    await details.getByRole('button',{name:'Copy Run ID',exact:true}).waitFor();
 
-   const overflow=page.getByRole('button',{name:'Workflow Actions'});
    await overflow.click();
    await page.getByRole('menuitem',{name:'Version History',exact:true}).click();
    await inspector.getByRole('heading',{name:'Version history',exact:true}).waitFor();
@@ -271,9 +346,20 @@ try{
 
    const publishedBeforeRepair=f.ok(await f.api('GET',path));
    const beforeDefinition=f.ok(await f.api('GET',path+'/versions/'+publishedBeforeRepair.versionId)).definition;
-   const settingsTab=page.getByRole('tab',{name:'Settings',exact:true});
-   const workflowTab=page.getByRole('tab',{name:'Workflow',exact:true});
-   await settingsTab.click();
+   const views=page.getByRole('button',{name:/^Workflow Views:/});
+   const selectedView=label=>page.getByRole('tab',{name:label,exact:true,selected:true})
+    .or(page.getByRole('button',{name:'Workflow Views: '+label,exact:true}));
+   const selectView=async(label,keyboard=false)=>{
+    const tab=page.getByRole('tab',{name:label,exact:true});
+    await tab.or(views).first().waitFor();
+    if(await views.isVisible()){
+     await activate(views);
+     await activate(page.getByRole('menuitem',{name:label,exact:true}));
+    }else if(keyboard)await tab.press('Enter');
+    else await activate(tab);
+    await selectedView(label).waitFor();
+   };
+   await selectView('Settings');
    const advanced=page.getByRole('button',{name:'Advanced execution settings',exact:true});
    assert.equal(await advanced.getAttribute('aria-expanded'),'false');
    await activate(advanced);
@@ -282,10 +368,11 @@ try{
    const issues=page.getByRole('region',{name:'Publication Issues',exact:true});
    const repair=async(field,issue,value)=>{
     await activate(advanced);
-    await activate(workflowTab);
-    await activate(reviewButton);
+    await selectView('Workflow');
+    // A prior validation notification can cover the canvas action on a phone.
+    await reviewButton.press('Enter');
     await activate(issues.getByRole('button',{name:issue}));
-    assert.equal(await settingsTab.getAttribute('aria-selected'),'true');
+    await selectedView('Settings').waitFor();
     await field.waitFor();
     await page.waitForFunction(id=>document.activeElement?.id===id,await field.getAttribute('id'));
     assert.equal(await advanced.getAttribute('aria-expanded'),'true');
@@ -304,7 +391,7 @@ try{
    await repair(attempts,/retry attempts/,'4');
    assert.equal(f.ok(await f.api('GET',path)).versionId,publishedBeforeRepair.versionId);
    assert.deepEqual(f.ok(await f.api('GET',path+'/versions/'+publishedBeforeRepair.versionId)).definition,beforeDefinition);
-   await activate(workflowTab);
+   await selectView('Workflow');
    await page.getByRole('button',{name:'Every 15 minutes',exact:true}).click();
    await activate(live.getByRole('button',{name:'Resume schedule',exact:true}));
    await live.getByText('Automatic runs on',{exact:true}).waitFor();
@@ -324,7 +411,7 @@ try{
    assert.deepEqual(afterDefinition.policy,{
     ...beforeDefinition.policy,maxConcurrentExecutions:3,maxPathInstances:500,failure:{action:'retry',maxAttempts:4,delayMs:1000}
    });
-   await settingsTab.click();
+   await selectView('Settings');
    assert.equal(await advanced.getAttribute('aria-expanded'),'true');
    const localLimit=page.getByRole('spinbutton',{name:'Graph Traversals',exact:true});
    await localLimit.fill('0');
@@ -393,7 +480,7 @@ try{
    assert.equal(f.ok(await f.api('GET',path)).id,branch.id);
 
    const beforeTriggerChoice=f.ok(await f.api('GET',path+'/trigger'));
-   await workflowTab.press('Enter');
+   await selectView('Workflow',true);
    await activate(page.getByRole('button',{name:'Every 15 minutes',exact:true}));
    await back.focus();
    await page.keyboard.press('Tab');
@@ -424,7 +511,10 @@ try{
     const saved=await readTrigger(),occurrences=await readOccurrences();
     assert.equal(saved.lastFiredAt,onceState==='fired'?at:undefined);
     await page.goto(web.origin+'/branches?branch='+deployed.id);
-    await activate(page.getByRole('button',{name:/^Once on /}));
+    // The Canvas can pan its trigger under the header. Use the Outline's fixed control.
+    if(mobile)await activate(page.getByRole('button',{name:'Outline',exact:true}));
+    const triggerArea=mobile?page.getByRole('region',{name:'Workflow Outline',exact:true}):page;
+    await activate(triggerArea.getByRole('button',{name:/^Once on /}));
     const resume=live.getByRole('button',{name:'Resume schedule',exact:true});
     if(onceState==='future'){
      await live.getByText('Automatic runs paused',{exact:true}).waitFor();
@@ -437,6 +527,57 @@ try{
     }
     assert.deepEqual(await readTrigger(),saved);
     assert.deepEqual(await readOccurrences(),occurrences);
+   }
+   if(mobile){
+    const readBranch=id=>f.api('GET','/api/branches/'+id).then(f.ok);
+    const manual=f.ok(await f.api('POST','/api/branches',{name:'Unpublished workflow',idempotencyKey:randomUUID()}));
+    const ownerChat=await f.createChat('Draft fixture');
+    const assistant=await f.createIdleAgent(ownerChat,'Assistant workflow author');
+    const assistantDraft=branches.create('Assistant draft',randomUUID(),assistant.id);
+    const inactive=branches.deploy({...deployment,branchId:assistantDraft.id,expectedVersionId:'',expectedDraftRevision:assistantDraft.assistantDraftRevision,
+     idempotencyKey:randomUUID(),definition:{...deployment.definition,name:assistantDraft.name,trigger:{kind:'manual'}},bindings:{agents:{},directories:{}}});
+    for(const fixture of [manual,inactive]){
+     const before=await readBranch(fixture.id);
+     await page.goto(web.origin+'/branches?branch='+fixture.id);
+     await page.getByRole('heading',{name:fixture.name,exact:true}).waitFor();
+     if(fixture.versionId){
+      await page.getByText('Published · inactive',{exact:true}).waitFor();
+      await page.getByRole('button',{name:'Test once',exact:true}).waitFor();
+      await page.getByRole('button',{name:'Enable',exact:true}).waitFor();
+     }
+     await openMenu();
+     assert.equal(await availability.count(),0,'Drafts and inactive Assistant workflows use their existing lifecycle actions');
+     await closeMenu();
+     assert.deepEqual(await readBranch(fixture.id),before);
+     assert.deepEqual(branches.listExecutions(fixture.id),[]);
+    }
+    // The mounted control must honor the lifecycle read used by the settings and desktop controls.
+    for(const lifecycle of [{deleting:true},{updates:[{id:'fixture-update',state:'applying',retry:'none'}]}]){
+     const routePattern='**'+path+'/lifecycle';
+     const holdLifecycle=async route=>{
+      const response=await route.fetch();
+      await route.fulfill({response,json:{...await response.json(),...lifecycle}});
+     };
+     await page.route(routePattern,holdLifecycle);
+     await page.goto(url);
+     await openMenu();
+     await availability.waitFor();
+     assert.equal(await availability.isDisabled(),true);
+     await closeMenu();
+     await page.unroute(routePattern,holdLifecycle);
+    }
+    assert.deepEqual(puts,[false,false,true],'Lifecycle locks and viewing drafts send no availability writes');
+    const scheduled=f.ok(await f.api('GET',path+'/trigger'));
+    const due=()=>branches.triggers.listDueScheduleTriggers(scheduled.nextFireAt).some(trigger=>trigger.id===scheduled.id);
+    assert.equal(due(),true,'The resumed schedule is eligible when due');
+    await page.goto(url);
+    await beginDisable();
+    await activate(confirmDisable);
+    await inspector.waitFor({state:'hidden'});
+    await expectAvailability(false,'Schedule off');
+    assert.equal(due(),false,'A disabled workflow blocks automatic admission even with its schedule enabled');
+    assert.equal(f.ok(await f.api('GET',path+'/trigger')).enabled,true);
+    assert.deepEqual(puts,[false,false,true,false]);
    }
    assert.deepEqual(pageErrors,[]);
    console.log(`Trigger layout, Canvas/Outline focus, draft retention, schedule draft/live review, overlap, pause/resume, approval, technical evidence, Settings repair and one-time schedule states passed at ${mobile?'390 × 844 touch':'1440 × 900 desktop'}`);

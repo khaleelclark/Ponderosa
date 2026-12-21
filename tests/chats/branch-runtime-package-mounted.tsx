@@ -1,3 +1,4 @@
+import {waitForMountedCondition} from '../shared/mounted-controls';
 import {readPackageCommand,savePackageCommand} from '../../apps/web/src/components/branches/branchPackageJournal';
 // Deferred DOM fixture. No Node/browser/provider execution or preparation authorized.
 import {createRoot} from 'react-dom/client';
@@ -27,6 +28,24 @@ export async function branchRuntimeReadbackRegression(){
   await click('Read Saved Runtime Data');assert(document.body.textContent?.includes('differs'),'foreign receipt held');assert(acknowledged===0,'cannot acknowledge wrong receipt');
   wrong=false;await click('Read Saved Runtime Data');assert(document.body.textContent?.includes('Unknown native effects')&&document.body.textContent?.includes('source-chat')&&document.body.textContent?.includes('fresh-chat'),'exact maps and evidence-only reason');assert(document.body.textContent?.includes('All retained bytes')&&document.body.textContent?.includes('traversals'),'every private fact byte retained in reveal');
   await click('Acknowledge Held Runtime Receipt');assert(acknowledged===1&&requests===2,'deliberate readback acknowledgment only');
+  let releaseRead!: (value:Response)=>void;
+  const lateRead=new Promise<Response>(resolve=>{releaseRead=resolve;});
+  globalThis.fetch=async(input,init)=>{
+   assert(!init?.method||init.method==='GET','held old scope cannot dispatch a write');
+   assert(String(input)==='/api/branches/installations/plan/runtime-data?branchId=destination','pending read retains original owner');
+   requests++;
+   return lateRead;
+  };
+  await click('Read Saved Runtime Data');
+  assert(requests===3,'one read is held for the old owner');
+  root.render(<><RuntimePrivateFacts data={data}/><BranchRuntimeReadback planId="plan" branchId="new-destination" manifestSha256={sha} expected={data} onVerified={()=>acknowledged++}/></>);
+  await settle();
+  assert(document.body.textContent?.includes('destination workflow new-destination'),'new owner is mounted before delivery');
+  releaseRead(new Response(JSON.stringify({receipt,data})));
+  await settle();
+  assert(!Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Acknowledge Held Runtime Receipt'),'late old-owner result cannot authorize the new view');
+  assert(requests===3&&acknowledged===1,'scope change neither replays the read nor acknowledges the result');
+
   const compressed:any={...data,schema:'ponderosa.branch-runtime-data.v2',owners:[{...data.owners[0],facts:[{kind:'import',key:'original',sha256:'e'.repeat(64),json:JSON.stringify({schema:'ponderosa.runtime-import-bytes.v1',dataEncoding:'gzip',dataBase64:'opaque-exact-bytes'})}]}]};
   let reads=0;
   globalThis.fetch=async(input,init)=>{
@@ -44,11 +63,19 @@ export async function branchRuntimeReadbackRegression(){
  }finally{root.unmount();host.remove();globalThis.fetch=original;}
 }
 
-import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
+import {QueryClient,QueryClientProvider,focusManager,onlineManager} from '@tanstack/react-query';
 import {BranchPackageDialog} from '../../apps/web/src/components/branches/BranchPackageDialog';
 import {BranchRuntimeOwnerReadback} from '../../apps/web/src/components/branches/BranchRuntimePackageReview';
 import {currentProductScope} from '../../apps/web/src/api/productScope';
 export async function branchTreePackageRecoveryRegression(){
+ await runBranchTreePackageRecovery(false);
+}
+
+export async function branchPackageStatusCooldownRegression(){
+ await runBranchTreePackageRecovery(true);
+}
+
+async function runBranchTreePackageRecovery(checkCooldown:boolean){
  const host=document.createElement('div');document.body.append(host);let root=createRoot(host);const original=globalThis.fetch;
  const sha='a'.repeat(64),treeSha='b'.repeat(64),digest='c'.repeat(64),definition:any={name:'Tree',trigger:{kind:'manual'},steps:[],parameters:{root:{type:'string',default:'must-not-rewrite'}}};
  const rootNode:any={sourceBranchId:'root-source',sourceVersionId:'v',sourceBindingRevisionId:'b',packageId:'tree-fixture',definition,agentBindings:{},chatRefs:[],limits:{},configuration:{limits:{}},dependencies:{child:'child-source'}};
@@ -59,7 +86,10 @@ export async function branchTreePackageRecoveryRegression(){
  const pkg:any={schema:'ponderosa.branch-installation.v1',packageId:'tree-fixture-'+crypto.randomUUID(),mode:'full',exportedAt:'2026-11-01T00:00:00Z',definition,parameters:{root:'original'},chats:[],agentBindings:{},limits:{},definitionTree:{rootSourceBranchId:'root-source',packageSha256:sha,sha256:treeSha,nodes:[rootNode,childNode]},executionTree:data};
  const receipt:any={schema:'ponderosa.branch-runtime-tree-import.v1',planId:'tree-plan',rootBranchId:'fresh-root',manifestSha256:sha,held:true,currentAuthority:false,dispatched:false,branchMap:{'root-source':'fresh-root','child-source':'fresh-child'},executionMap:{'source-owner':'fresh-owner'},chatMap:{},agentMap:{},frontiers:{'source-owner':{disposition:'evidence_only',reason:'Unknown native effects',idMap:{}}},reservedFrontiers:{'source-owner':{}},ownerPins:{'source-owner':{versionId:'fresh-v',bindingRevisionId:'fresh-b'}}};
  const key=`branch-package-command:${JSON.stringify([window.location.origin,currentProductScope(),pkg.packageId,null,treeSha,sha])}`,prior=localStorage.getItem(key);localStorage.removeItem(key);
+ const cooldownKey='ponderosa.background-retry-after.v1',priorCooldown=localStorage.getItem(cooldownKey);
+ const statusTimes:number[]=[];
  let posts=0,previews=0,statusReads=0,reads=0,opened=0,known=false,reviewed:any,definitionReceipt:any;
+ let releaseDestination:((value:Response)=>void)|undefined;
  const click=async(text:string)=>{const deadline=performance.now()+6000;let button:HTMLButtonElement|undefined;while(performance.now()<deadline){button=Array.from(document.querySelectorAll('button')).find(b=>b.textContent===text&&!b.disabled);if(button)break;await new Promise(resolve=>requestAnimationFrame(resolve));}assert(button,text);button!.click();await settle();};
  const acknowledge=async(text:string)=>{const label=Array.from(document.querySelectorAll('label')).find(l=>l.textContent?.includes(text));assert(label,text);(label!.querySelector('input') as HTMLInputElement).click();await settle();};
  globalThis.fetch=async(input,init)=>{
@@ -72,8 +102,18 @@ export async function branchTreePackageRecoveryRegression(){
   }
   if(url.endsWith('/tree-plan/confirm')){posts++;const body=JSON.parse(String(init?.body)),saved=await readPackageCommand(key) as any;assert(saved.preview.id==='tree-plan'&&saved.body.acknowledgeDefinitionTreeSha256===digest&&saved.body.acknowledgeRuntimeDataSha256===sha,'original plan/body saved before effect');assert(body.acknowledgeDefinitionTreeSha256===digest&&body.acknowledgeRuntimeDataSha256===sha&&body.acknowledgeFullImport,'independent digests and full context');throw Error('Lost confirmation response');}
   if(url.includes('/runtime-data?branchId=fresh-root')){reads++;assert(!init?.method||init.method==='GET','saved readback is GET');return new Response(JSON.stringify({receipt,data}));}
-  if(url.endsWith('/installations/tree-plan')){statusReads++;assert(!init?.method||init.method==='GET','unknown recovery is GET');if(!known)throw Error('Status temporarily unavailable');return new Response(JSON.stringify({state:'completed',branchId:'fresh-root',definitionTreeReceipt:definitionReceipt,runtimeTreeReceipt:receipt}));}
-  if(url.endsWith('/branches/fresh-root'))return new Response(JSON.stringify({id:'fresh-root',name:'Tree',enabled:false}));
+  if(url==='/api/branches/installations/tree-plan'){
+   statusReads++;
+   assert(!init?.method||init.method==='GET','unknown recovery is GET');
+   if(!known)throw Error('Status temporarily unavailable');
+   statusTimes.push(Date.now());
+   if(checkCooldown&&statusTimes.length===1)return new Response(JSON.stringify({error:'Synthetic installation status backoff'}),{status:429,headers:{'Retry-After':'6'}});
+   return new Response(JSON.stringify({state:'completed',branchId:'fresh-root',definitionTreeReceipt:definitionReceipt,runtimeTreeReceipt:receipt}));
+  }
+  if(url.endsWith('/branches/fresh-root')){
+   if(!checkCooldown)return new Response(JSON.stringify({id:'fresh-root',name:'Tree',enabled:false}));
+   return new Promise<Response>(resolve=>{releaseDestination=resolve;});
+  }
   throw Error(`Unexpected request ${url}`);
  };
  const mount=async()=>{const client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});root.render(<QueryClientProvider client={client}><BranchPackageDialog pkg={pkg} branches={[]} engines={[{id:'claude'}] as any} onClose={()=>{}} onInstalled={()=>{opened++;return true}}/></QueryClientProvider>);await settle();};
@@ -82,7 +122,40 @@ export async function branchTreePackageRecoveryRegression(){
   for(const [source,directory] of [['root-source','/root-destination'],['child-source','/child-destination']]){const field=document.querySelector(`textarea[aria-label="Destination bindings JSON: ${source}"]`)??Array.from(document.querySelectorAll('textarea')).find(t=>t.id===document.querySelector(`label[for="${t.id}"]`)?.getAttribute('for')&&document.querySelector(`label[for="${t.id}"]`)?.textContent?.includes(source));assert(field,source);const value=JSON.stringify({agents:{},directories:{workspace:directory},engines:{default:'claude'}});Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(field,value);field!.dispatchEvent(new Event('input',{bubbles:true}));await settle();}
   await click('Review Changes');const confirm=()=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Confirm Import')!;assert(confirm().disabled,'independent consents required');
   await acknowledge('every Branch definition');assert(confirm().disabled,'definition alone is insufficient');await acknowledge('all private runtime facts');assert(confirm().disabled,'runtime hashes do not replace full context');await acknowledge('imported Agent context and files');await click('Confirm Import');assert(posts===1&&Boolean(await readPackageCommand(key)),'unknown original retained');assert(opened===0,'unknown cannot open');
-  root.unmount();root=createRoot(host);known=true;await mount();assert(posts===1&&previews===1&&statusReads>0,'remount original status GET without preview/confirm replay');assert(opened===0,'completion does not adopt or open runtime data');await click('Acknowledge Saved Definition-Tree Receipt');assert(opened===0,'definition receipt alone cannot open');await click('Read Saved Runtime Data');assert(reads===1&&document.body.textContent?.includes('complete retained generation'),'exact tree facts available');await click('Acknowledge Held Runtime Receipt');assert(opened===1&&posts===1,'deliberate exact saved receipts permit navigation only');
+  root.unmount();root=createRoot(host);known=true;
+  const initialDeadline=Date.now()+4_000;
+  if(checkCooldown)localStorage.setItem(cooldownKey,String(initialDeadline));
+  await mount();
+  if(checkCooldown){
+   await waitForMountedCondition(()=>statusTimes.length>0,'first exact retained installation read dispatches');
+   assert(statusTimes[0]<initialDeadline,'the first exact read is foreground despite the existing cooldown');
+   await waitForMountedCondition(()=>Number(localStorage.getItem(cooldownKey))>=statusTimes[0]+6_000,'first 429 installs the shared Retry-After deadline');
+   const retryDeadline=Number(localStorage.getItem(cooldownKey));
+   await new Promise(resolve=>setTimeout(resolve,3_350));
+   assert(Date.now()<retryDeadline&&statusTimes.length===1,'interval read honors Retry-After before it has any data: '+JSON.stringify(statusTimes.map(time=>time-statusTimes[0])));
+   focusManager.setFocused(false);focusManager.setFocused(true);
+   onlineManager.setOnline(false);onlineManager.setOnline(true);
+   await settle();
+   assert(statusTimes.length===1,'focus and reconnect do not bypass the pending background read');
+   await waitForMountedCondition(()=>statusTimes.length>1,'exact status resumes after Retry-After');
+   assert(statusTimes.length===2&&statusTimes[1]>=retryDeadline,'one automatic retry, after the shared deadline');
+  }
+  assert(posts===1&&previews===1&&statusReads>0,'remount original status GET without preview/confirm replay');
+  assert(opened===0,'completion does not adopt or open runtime data');
+  await click('Acknowledge Saved Definition-Tree Receipt');assert(opened===0,'definition receipt alone cannot open');
+  await click('Read Saved Runtime Data');
+  assert(reads===1&&document.body.textContent?.includes('complete retained generation'),'exact tree facts available');
+  await click('Acknowledge Held Runtime Receipt');
+  if(checkCooldown){
+   await waitForMountedCondition(()=>releaseDestination,'read the exact destination before navigating');
+   root.unmount();root=createRoot(host);
+   releaseDestination!(new Response(JSON.stringify({id:'fresh-root',name:'Tree',enabled:false})));
+   await settle();
+   assert(opened===0&&posts===1&&previews===1,'late destination read cannot open the closed owner or replay a write');
+   return;
+  }
+  await waitForMountedCondition(()=>opened>0,'acknowledged destination read completes');
+  assert(opened===1&&posts===1,'deliberate exact saved receipts permit navigation only');
   for(const target of [undefined,'existing-caption-target']){
    root.unmount();root=createRoot(host);
    const planId=target?'caption-update':'caption-import',destination=target??'fresh-caption-target';let confirmations=0,captionOpened=0;
@@ -99,11 +172,18 @@ export async function branchTreePackageRecoveryRegression(){
    root.render(<QueryClientProvider client={client}><BranchPackageDialog pkg={template} branchId={target} branches={[]} engines={[{id:'codex'}] as any} onClose={()=>{}} onInstalled={branch=>{assert(branch.id===destination,'Completed destination remains exact');captionOpened++;return true}}/></QueryClientProvider>);await settle();
    assert(!Array.from(document.querySelectorAll('label')).some(l=>l.textContent==='Default Working Folder'),'Approval-only import does not request an unused folder');
    await click('Review Changes');await click(target?'Confirm Update':'Confirm Import');
-   const noun=target?'update':'import',other=target?'import':'update';assert(document.body.textContent?.includes(`Workflow ${noun} completed. Review the mapped Settings and retained folders before opening it.`),'Completed caption matches the original target and keeps review guidance');assert(!document.body.textContent?.includes(`Workflow ${other} completed.`),'Result branchId cannot turn a fresh import into an update');assert(confirmations===1&&captionOpened>0,'One explicit confirmation per mode and completed readback reached');
+   const noun=target?'update':'import',other=target?'import':'update';await waitForMountedCondition(()=>captionOpened>0,'exact completed destination opens');assert(document.body.textContent?.includes(`Workflow ${noun} completed. Review the mapped Settings and retained folders before opening it.`),'Completed caption matches the original target and keeps review guidance');assert(!document.body.textContent?.includes(`Workflow ${other} completed.`),'Result branchId cannot turn a fresh import into an update');assert(confirmations===1&&captionOpened>0,'One explicit confirmation per mode and completed readback reached');
    root.unmount();client.clear();root=createRoot(host);
   }
 
- }finally{root.unmount();host.remove();globalThis.fetch=original;if(prior===null)localStorage.removeItem(key);else localStorage.setItem(key,prior);}
+ }finally{
+  root.unmount();host.remove();globalThis.fetch=original;
+  if(checkCooldown){
+   focusManager.setFocused(undefined);onlineManager.setOnline(undefined);
+   if(priorCooldown===null)localStorage.removeItem(cooldownKey);else localStorage.setItem(cooldownKey,priorCooldown);
+  }
+  if(prior===null)localStorage.removeItem(key);else localStorage.setItem(key,prior);
+ }
 }
 
 export async function reopenedTreeOwnerReadbackRegression(){

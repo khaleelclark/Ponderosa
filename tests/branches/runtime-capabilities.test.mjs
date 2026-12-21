@@ -56,7 +56,7 @@ test('new restricted sessions omit blocked tools while unsupported policy handof
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(held.id).n,0);
   assert.deepEqual(store.resumeSessionState(agent.id),accepted);assert.deepEqual(store.acceptedProviderSessionInput(agent.id),packet);
   assert.deepEqual((await f.detail(agent.id)).runs.map(r=>r.id),previous);assert.equal(f.turns.length,turns,'unsupported migration cannot silently reseed broader context');
-  const notice=f.ok(await f.api('GET','/api/notifications')).items.find(item=>item.agentId===agent.id&&item.projectId===chat.projectId&&item.status==='open'&&item.severity==='attention'&&(item.workContext?.recordId===held.id||item.workContext?.activationIds?.includes(held.id)));
+  const notice=f.ok(await f.api('GET','/api/notifications')).items.find(item=>item.agentId===agent.id&&item.projectId===chat.projectId&&item.status==='open'&&item.kind==='information'&&item.severity==='info'&&(item.workContext?.recordId===held.id||item.workContext?.activationIds?.includes(held.id)));
   assert.ok(notice);assert.match(notice.body,/does not support the verified context handoff/);assert.deepEqual(notice.action,{kind:'open_agent',targetId:agent.id});
   const fresh=await f.createIdleAgent(chat,'Initially restricted worker');
   policies.put({scopeKind:'agent',scopeId:fresh.id,expectedRevision:0,restrictedCapabilityIds:restrictions});

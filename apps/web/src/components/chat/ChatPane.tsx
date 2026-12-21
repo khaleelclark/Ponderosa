@@ -24,7 +24,7 @@ import { buildActivityStream, groupActivityByRun } from "../activity/activityStr
 import { AgentWorkReceipt } from "./AgentWorkReceipt";
 import { hasVisibleReceiptActivity } from "./receiptActivityEntries";
 import { ChatMessageFrame } from "./ChatMessageFrame";
-import {useTextReplyProjection,ReplyReadFeedback} from "./useTextReplyProjection";
+import {useTextReplyProjection,ReplyReadFeedback,LiveReplyText} from "./useTextReplyProjection";
 import { LiveAgentProgress } from "./LiveAgentProgress";
 import { ChatSurface } from "./ChatSurface";
 import {
@@ -531,7 +531,7 @@ function ChatPaneComponent({
                   onOpen={onOpenMessageSource!}
                 />
               ) : undefined,
-              body: (
+              body: item.provisional ? <LiveReplyText text={visibleText} /> : (
                 <ChatMessageBody
                   artifactSource={message}
                   document={message.document}
@@ -561,11 +561,11 @@ function ChatPaneComponent({
               afterBody: (
                 <>
                   {message.document ? (
-                    <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileOwnerForMessage(message, fileOwnerAgentId)} />
+                    <CommunicationDocumentCard document={message.document} attachments={message.attachments} projectId={projectId} fileScope={fileOwnerForMessage(message, fileOwnerAgentId)} />
                   ) : null}
                 </>
               ),
-              attachments: attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
+              attachments: item.provisional ? undefined : attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
               belowBody: <>{assistantMessages&&focusId?workReceipt:null}{!assistantMessages && message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{item.feedback?.length?<ReplyReadFeedback entry={item.feedback} agentTitle={id=>agentNameForId?.(id)??agentName}/>:null}</>,
               attachmentDensity: "compact",
               status:

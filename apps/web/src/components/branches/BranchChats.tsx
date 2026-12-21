@@ -9,16 +9,16 @@ import {ChatCreationRecovery} from "../ChatCreationRecovery";
 import {readCreationAttempts, sameCreationOwner, isOrdinaryPendingChatAttempt} from "../chatCreationAttempts";
 import {PrimaryHeaderActionsScope} from '../PrimaryHeaderActions';
 import {BranchNotifications} from "./BranchNotifications";
-import {useWorkspacePreferences,useWorkspacePreferencesWriter,useNotificationProjection,useRoutedAgent,useBranchChatOwner} from '../../hooks/queries';
+import {useWorkspacePreferences,useWorkspacePreferencesWriter,useNotificationProjection,useRoutedAgent,useBranchChatOwner,useRoutedProject} from '../../hooks/queries';
 import {createClientId} from '../../clientId';
 import type {BranchRoute} from '../../branchesRouting';
 import {useBranchDraftGuard,useBranchNavigationGuard} from './BranchNavigation';
 import {ResourceSettingsContext} from '../ResourceSettingsContext';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
-import {useQuery,useQueryClient,useInfiniteQuery} from '@tanstack/react-query';
+import {useQueryClient,useInfiniteQuery} from '@tanstack/react-query';
 import {Alert,Box,Button,Dialog,DialogContent,DialogTitle,Autocomplete,CircularProgress,Paper,type PaperProps,Stack,TextField,Typography,useMediaQuery} from '@mui/material';
 import type {BranchContextDto,EngineDto} from '@ponderosa/core';
-import {realApi,requestCollectionPage} from '../../api/real';
+import {requestCollectionPage} from '../../api/real';
 import type {ProjectRoute} from '../../routeRegistry';
 import type {Route} from '../../routing';
 import {ProjectShell} from '../ProjectShell';
@@ -67,8 +67,8 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
   (!routeAgentId||exactAgent?.conversationId===chatId&&exactAgent.projectId===route?.projectId);
  const chat=linkedOwner?(linkedOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
  const projectId=standalone?route?.projectId:chat?.projectId;
- const project=useQuery({queryKey:['project',projectId],queryFn:()=>realApi.getProject(projectId!),enabled:Boolean(projectId)});
- const preferences=useWorkspacePreferences(),preferenceWriter=useWorkspacePreferencesWriter();
+ const project=useRoutedProject(projectId);
+ const preferences=useWorkspacePreferences(undefined,standalone),preferenceWriter=useWorkspacePreferencesWriter();
  useEffect(()=>{if(!branchRoute.creationKey&&!routeAgentId&&!chatId&&chats.data?.length===1){const c=chats.data[0]!;openChat(c.id,c.projectId,true)}},[chatId,chats.data,branchRoute.creationKey,routeAgentId]);
  useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!linkedOwner&&!owner.isError&&!branchRoute.creationKey&&chatId&&context?.id===chatId&&context.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
   ? {...route,projectId:context.projectId,...('conversationId' in route?{conversationId:context.id}:{})}

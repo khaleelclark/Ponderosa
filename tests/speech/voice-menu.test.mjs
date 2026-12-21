@@ -243,9 +243,11 @@ for(const mode of ['unavailable','failed','empty'])test(`recorded voice ${mode} 
 test('recorded transcript staging refusal preserves the words and original audio for retry',async()=>{
  const f=recorderFixture({attachmentError:'Draft is busy'});await f.flush();f.emit('Keep these exact words');f.finish();await f.flush();f.settle();f.find(n=>n.type==='Button'&&n.props.children==='Use Recording').props.onClick();f.render();assert.equal(f.closed(),0);assert.equal(f.attached.length,1);assert.equal(f.attached[0].transcript,'Keep these exact words');assert(f.all().some(n=>n.type==='Alert'&&n.props.children==='Draft is busy'));f.unmount();
 });
-test('toolbar inserts a recorded transcript only after the same owned attachment is admitted',()=>{
- let reject=true;const files=[],insertions=[],f=menuFixture({onVoiceAttachment:file=>{files.push(file);return reject?'Draft busy':undefined;},onFinalTranscript:(words,focusEditor)=>insertions.push({words,focusEditor})});f.open();f.item('Record Voice Message').props.onClick();f.render();const recorder=f.find(n=>n.type===f.VoiceMessageRecorder);
- assert.equal(recorder.props.onAttach('recording','Spoken instruction'),'Draft busy');assert.deepEqual(f.calls,[]);reject=false;assert.equal(recorder.props.onAttach('recording','Spoken instruction'),undefined);assert.deepEqual(insertions,[{words:'Spoken instruction',focusEditor:false}],'Recorded transcript insertion preserves waveform focus restoration');f.unmount();
+test('toolbar passes the reviewed transcript with the exact owned recording',()=>{
+ let reject=true;const files=[],insertions=[],f=menuFixture({onVoiceAttachment:(file,transcript)=>{files.push({file,transcript});return reject?'Draft busy':undefined;},onFinalTranscript:words=>insertions.push(words)});f.open();f.item('Record Voice Message').props.onClick();f.render();const recorder=f.find(n=>n.type===f.VoiceMessageRecorder);
+ assert.equal(recorder.props.onAttach('recording','Spoken instruction'),'Draft busy');reject=false;assert.equal(recorder.props.onAttach('recording','Spoken instruction'),undefined);
+ assert.deepEqual(files,[{file:'recording',transcript:'Spoken instruction'},{file:'recording',transcript:'Spoken instruction'}]);
+ assert.deepEqual(insertions,[],'The recorded transcript stays on its attachment until submission');f.unmount();
 });
 
 test('recognition ending before recording does not silently stage an incomplete transcript',async()=>{

@@ -1,3 +1,4 @@
+import {waitForMountedCondition} from '../shared/mounted-controls';
 // Deferred browser-harness fixture. No execution/preparation authorized.
 import {createRoot} from 'react-dom/client';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
@@ -52,7 +53,7 @@ export async function memoryPreserveUnknownRegression():Promise<void>{
   button('Inspect Original Disposition').click();await settle();assert(localStorage.getItem(key)===original&&posts.length===1,'changed hash cannot replace pending input');
   button('Repeat Exact Preserve Unknown Command').click();await settle();assert(posts.length===1,'explicit repeat still requires separate confirmation');
   button('Confirm Preserve Unknown').click();await settle();assert(posts.length===2&&JSON.stringify(posts[0])===JSON.stringify(posts[1]),'explicit repeat sends unchanged command only');
-  root.render(<QueryClientProvider client={client}><LifecycleReview kind="memory" id={id}/></QueryClientProvider>);await settle();button('Review Memory Hold').click();await settle();assert(button('Reconcile And Preserve Evidence').disabled,'preserve action does not enable Reconcile');
+  root.render(<QueryClientProvider client={client}><LifecycleReview kind="memory" id={id}/></QueryClientProvider>);await settle();button('Review Memory Hold').click();await waitForMountedCondition(()=>button('Reconcile And Preserve Evidence'),'ordinary hold review renders');assert(button('Reconcile And Preserve Evidence').disabled,'preserve action does not enable Reconcile');
   assert(getReviews===1,'no ordinary review needed by preserve path');
  }finally{root.unmount();client.clear();host.remove();globalThis.fetch=originalFetch;if(saved===null)localStorage.removeItem(key);else localStorage.setItem(key,saved);}
 }

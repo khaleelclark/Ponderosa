@@ -1,3 +1,4 @@
+import { ownedChatPath, projectAgentPath } from "@ponderosa/core";
 import type { AgentStore } from "@ponderosa/agents";
 import { requestUpdateCommunicationEventId } from "./request-update-communication.js";
 
@@ -29,10 +30,8 @@ export function assistantEditorialRequest(store: AgentStore, speaker: string, re
 
 export function assistantWorkLink(chat: {id: string; projectId: string; branchId?: string | null; executionId?: string | null},
   agentId: string, focus: string): string {
-  const destination = `/projects/${encodeURIComponent(chat.projectId)}/agents/${encodeURIComponent(agentId)}?` +
-    new URLSearchParams({view:"technical", focus});
-  return chat.branchId ? "/branches?" + new URLSearchParams({branch:chat.branchId, tab:"chats", chat:chat.id,
-    workspace:destination, ...(chat.executionId ? {execution:chat.executionId} : {})}) : destination;
+  return ownedChatPath(chat, projectAgentPath(chat.projectId, agentId) + "?" +
+    new URLSearchParams({ view: "technical", focus }));
 }
 
 export function assistantProjectTitle(outcome: string): string {

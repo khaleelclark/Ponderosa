@@ -1,3 +1,4 @@
+import { publishChatRemoval } from "../chatRemoval";
 import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -10,7 +11,7 @@ import type {
   WorkspacePreferencesDto,
 } from "@ponderosa/core";
 import { api } from "../api";
-import type { StreamSubscription } from "../api/types";
+import { ApiRequestError, type StreamSubscription } from "../api/types";
 import { queryKeys } from "../queryKeys";
 import {
   workspaceEventInvalidatesInbox,
@@ -92,7 +93,9 @@ export interface WorkspaceConnectionState {
 export type PhaseResource = "Agent Statuses" | "Agent Organization" | "Agent Directory";
 
 export interface WorkspaceStreamOptions {
+  paused?: boolean;
   onProjectDeleted?(projectId: string, at: string): void;
+  onConversationDeleted?(projectId: string, conversationId: string): void;
   projectPreferences?(preferences: WorkspacePreferencesDto): WorkspacePreferencesDto;
 }
 
@@ -462,9 +465,12 @@ export function useWorkspaceStream(
   options: WorkspaceStreamOptions = {},
 ): WorkspaceConnectionState {
   const queryClient = useQueryClient();
+  const paused = options.paused ?? false;
   const [retryGeneration, setRetryGeneration] = useState(0);
   const onProjectDeleted = useRef(options.onProjectDeleted);
   onProjectDeleted.current = options.onProjectDeleted;
+  const onConversationDeleted = useRef(options.onConversationDeleted);
+  onConversationDeleted.current = options.onConversationDeleted;
   const cursor = useRef(initialCursor());
   const instanceId = useRef(initialInstanceId());
   const [connection, setConnection] = useState<WorkspaceConnectionState>({
@@ -474,6 +480,7 @@ export function useWorkspaceStream(
   });
 
   useEffect(() => {
+    if (paused) return;
     const invalidate = (queryKey: readonly unknown[]) => invalidateForBrowserPage(queryClient, queryKey);
     // Live Chat/search changes can arrive in a synchronous metadata burst.
     // Keep all affected projections fresh without cancelling/restarting their
@@ -806,6 +813,11 @@ export function useWorkspaceStream(
       const changesPhaseEvidence = workspaceAgentEventChangesPhase(event)
         || event.type === "coordination_changed"
         || (event.type === "notification_changed" && Boolean(event.decisionId));
+      if (event.type === "provider_status_changed" && event.creditRevokedThrough) {
+        const { scope, order } = event.creditRevokedThrough;
+        queryClient.setQueryData<number>(queryKeys.providerUsage.creditRevokedThrough(scope),
+          current => Math.max(current ?? 0, order));
+      }
       if (reconciliation.gap && !awaitingRecovery) beginRecovery();
       if (reconciliation.gap || envelope.replayed || changesPhaseEvidence) {
         const interruptedContinuity = Boolean(reconciliation.gap || envelope.replayed);
@@ -882,17 +894,27 @@ export function useWorkspaceStream(
         directoryInvalidator.schedule("project", event.projectId);
         if (event.action !== "used") directoryInvalidator.schedule("agent", event.projectId);
       } else if (event.type === "conversation_changed") {
+        if (event.action === "deleted") {
+          publishChatRemoval(event.conversationId);
+          onConversationDeleted.current?.(event.projectId, event.conversationId);
+          communicationRefresh.schedule(["chat-archives"]);
+          // The notice can lose product visibility as soon as its owner is deleted.
+          communicationRefresh.schedule(queryKeys.notifications.all);
+          communicationRefresh.schedule(queryKeys.branchesHome.all);
+        }
         directoryInvalidator.schedule("conversation", event.projectId);
         directoryInvalidator.schedule("project", event.projectId);
         if (event.action === "updated" || event.action === "deleted") directoryInvalidator.schedule("agent", event.projectId, true);
       } else if (workspaceAgentEventChangesPhase(event)) {
         if (event.category === "lifecycle") {
-          directoryInvalidator.schedule("agent", event.projectId, true);
           directoryInvalidator.schedule("project", event.projectId);
           directoryInvalidator.schedule("conversation", event.projectId);
         }
       }
-      if (event.type === "provider_status_changed") { engineStatusRefresh.schedule(); return; }
+      if (event.type === "provider_status_changed") {
+        if (!event.usageCreditsInvalidated || event.authenticationObserved) engineStatusRefresh.schedule();
+        return;
+      }
       if (event.type === "preferences_updated") return;
       if (event.type === "project_changed") {
         if (event.action !== "used") { invalidate(["assistant-status"]); invalidate(["output-app"]); }
@@ -1103,11 +1125,14 @@ export function useWorkspaceStream(
             cursor.current = status.cursor;
             // A pre-baseline HTTP request may still be in flight. Cancel it
             // before refreshing, so an older response cannot win the bootstrap.
-            void queryClient.cancelQueries().then(() => {
+            const phaseOwned = new Set(phaseQueries());
+            const bootstrapReads = { predicate: (query: Query) => !query.meta?.skipStreamRefresh && !phaseOwned.has(query) };
+            void queryClient.cancelQueries({predicate: query => bootstrapReads.predicate(query)
+              && !(query.state.fetchFailureReason instanceof ApiRequestError && query.state.fetchFailureReason.status === 429)}).then(() => {
               if (stopped) return;
               // Include bootstrap queries such as preferences, not just the
               // event-specific projections covered by invalidateAll.
-              void queryClient.invalidateQueries({ refetchType: browserPageIsVisible() ? "active" : "none" });
+              void queryClient.invalidateQueries({ ...bootstrapReads, refetchType: browserPageIsVisible() ? "active" : "none" }, {cancelRefetch:false});
               schedulePhaseReconciliation(true);
             });
           } else if (status.reset || cursor.current > status.cursor) {
@@ -1155,7 +1180,8 @@ export function useWorkspaceStream(
       capabilityRefresh.dispose();
       pendingCapabilityProjects.clear();
     };
-  }, [queryClient, retryGeneration]);
+  }, [paused, queryClient, retryGeneration]);
+  if (paused) return { status: "connecting", phaseEvidenceFresh: false, prolongedDisconnect: false };
   return { ...connection, retry: () => {
     if (connection.retrying) return;
     setConnection(current => ({ ...current, status: "reconnecting", phaseEvidenceFresh: false,

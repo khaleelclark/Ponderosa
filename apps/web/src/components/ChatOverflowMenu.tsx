@@ -14,10 +14,12 @@ import {
   MenuItem,
   MenuList,
   Popover,
+  Switch,
+  Typography,
   Tooltip,
 } from "@mui/material";
 import type { ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { copyText } from "../clipboard";
 import { downloadMarkdownTranscript } from "../chatTranscript";
 import { useMutationNotification } from "./MutationNotifications";
@@ -29,6 +31,16 @@ export interface ChatOverflowAction {
   disabled?: boolean;
   destructive?: boolean;
 }
+
+type ChatOverflowToggle = {
+  label: string;
+  checked: boolean;
+  disabled: boolean;
+  pending: boolean;
+  description?: string;
+  error?: string;
+  onToggle(): void;
+};
 
 const CHAT_EXPORT_ACTION_LABELS = ["Copy", "Download", "Chat Transcript"] as const;
 const menuRowSx = { minHeight: { xs: 44, sm: 36 }, py: 0.75 } as const;
@@ -42,6 +54,7 @@ export function ChatOverflowMenu({
   transcriptFileName,
   details,
   detailsLabel = "Setup",
+  leadingToggle,
   showExports = true,
 }: {
   label?: string;
@@ -52,8 +65,11 @@ export function ChatOverflowMenu({
   transcriptFileName: string;
   details?: ReactNode;
   detailsLabel?: string;
+  leadingToggle?: ChatOverflowToggle;
   showExports?: boolean;
 }): JSX.Element {
+  const toggleDescriptionId = useId();
+  const toggleFeedbackId = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [detailsAnchor, setDetailsAnchor] = useState<HTMLElement | null>(null);
   const [exportMenu, setExportMenu] = useState<{ kind: "copy" | "download"; anchor: HTMLElement }>();
@@ -89,7 +105,10 @@ export function ChatOverflowMenu({
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={anchor ? "true" : undefined}
-        onClick={(event) => setAnchor(event.currentTarget)}
+        onClick={(event) => {
+          if (leadingToggle) event.currentTarget.focus();
+          setAnchor(event.currentTarget);
+        }}
         sx={{ display: "inline-flex" }}
       >
         {copied ? <CheckIcon color="success" /> : <MoreVertIcon />}
@@ -104,6 +123,36 @@ export function ChatOverflowMenu({
       MenuListProps={{ "aria-label": label, dense: true }}
       slotProps={{ paper: { sx: { minWidth: 240, maxWidth: "min(360px, calc(100vw - 24px))", "& .MuiMenuItem-root": { minHeight: { xs: 44, sm: 36 }, py: 0.75 } } } }}
     >
+      {leadingToggle ? <MenuItem
+        role="menuitemcheckbox"
+        aria-label={leadingToggle.label}
+        aria-checked={leadingToggle.checked}
+        aria-busy={leadingToggle.pending || undefined}
+        aria-disabled={leadingToggle.disabled || leadingToggle.pending || undefined}
+        aria-describedby={[
+          leadingToggle.description && toggleDescriptionId,
+          (leadingToggle.pending || leadingToggle.error) && toggleFeedbackId,
+        ].filter(Boolean).join(" ") || undefined}
+        disabled={leadingToggle.disabled}
+        sx={{ "&&": { minHeight: 44 }, gap: 1, whiteSpace: "normal" }}
+        onClick={() => {
+          if (leadingToggle.disabled || leadingToggle.pending) return;
+          // Close before showing the disable confirmation. Enable can report progress in the menu.
+          if (leadingToggle.checked) run(leadingToggle.onToggle);
+          else leadingToggle.onToggle();
+        }}
+      >
+        <ListItemText sx={{ overflowWrap: "anywhere" }} primary={leadingToggle.label}
+          secondary={leadingToggle.description && <span id={toggleDescriptionId}>{leadingToggle.description}</span>} />
+        <Switch aria-hidden size="small" checked={leadingToggle.checked}
+          inputProps={{ disabled: true, tabIndex: -1 }} sx={{ pointerEvents: "none", flexShrink: 0 }} />
+      </MenuItem> : null}
+      {leadingToggle && (leadingToggle.pending || leadingToggle.error) ? <Typography
+        component="li" variant="caption" id={toggleFeedbackId} role={leadingToggle.error && !leadingToggle.pending ? "alert" : "status"}
+        color={leadingToggle.error && !leadingToggle.pending ? "error.main" : "text.secondary"}
+        sx={{ px: 2, pb: 1, overflowWrap: "anywhere", listStyle: "none" }}
+      >{leadingToggle.pending ? "Saving availability…" : leadingToggle.error}</Typography> : null}
+      {leadingToggle ? <Divider /> : null}
       {details ? <MenuItem sx={menuRowSx} onClick={() => run(setDetailsAnchor)}>
         <ListItemIcon><TuneOutlinedIcon fontSize="small" /></ListItemIcon>
         <ListItemText>{detailsLabel}</ListItemText>

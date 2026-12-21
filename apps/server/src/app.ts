@@ -78,6 +78,7 @@ import {
 } from "./engine-control-plane.js";
 import { createLinkPreviewService } from "./link-preview-service.js";
 
+import { createAssistantChatDeletion } from "./assistant-chat-deletion.js";
 import { createOperationalNotifications } from "./operational-notifications.js";
 import {
   descriptorRelativeFilesystemCapability
@@ -279,11 +280,23 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   let assistantTasks: AssistantTaskStore | undefined;
   let gmailArrival: ReturnType<typeof createAssistantGmailArrival> | undefined;
   let reconcileAssistantTasks: (event?: WorkspaceEventEnvelope["event"], includeDue?: boolean) => void = () => {};
+  let observeAssistantChatDeletion = (_id: string): void => {};
+  let reconcileAssistantChatDeletions = async (): Promise<void> => {};
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
     reconcileAssistantTasks(change);
+    if (change.type === "notification_changed" && change.decisionId) observeAssistantChatDeletion(change.decisionId);
     if (((change.type === "notification_changed" && change.decisionId) ||
+         (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
+      if (change.type === "notification_changed" && change.decisionId) {
+        try {
+          const chatId = workspace.getDecision(change.decisionId)?.conversationId;
+          if (chatId) coordinationV3.enqueueCoordinationAttentionChat(change.projectId, chatId);
+        } catch (err) {
+          app.log.warn({ err }, "Workflow notification change could not be queued.");
+        }
+      }
       void scheduleCoordinationAttentionNotifications(change.projectId);
     }
     publishWorkspaceEvent(workspaceSubscribers, event, error => {
@@ -314,7 +327,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createWebPushConfiguration(opts.dataDir, workspace, publishWorkspaceSince, store, () => {
       reconcileCommunicationFailureNotifications();
       pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
-    }, error => app.log.error({ err: error }, "notification reconciliation before push failed"));
+    }, error => app.log.error({ err: error }, "notification reconciliation before push failed"),
+    notice => reconcileNotificationPushEligibility(notice));
   store.recoverInterruptedExecutions();
   let closed = false;
   const diagnosticOperations = new Map<Promise<unknown>, string>();
@@ -458,7 +472,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const organizationEnvelopeStates = new Map<string, { sessionId: string; hash: string }>();
   let wakeProviderScheduler: (() => void) | undefined;
   let wakeAssistantSetup: (() => void) | undefined;
-  const providerStatusChanged = (engineId?: string) => { appendWorkspace({ type: "provider_status_changed", ...(engineId ? { engineId } : {}) }); wakeProviderScheduler?.(); wakeAssistantSetup?.(); };
+  const providerStatusChanged = (engineId?: string, creditRevokedThrough?: import("@ponderosa/core").ProviderCreditObservationDto) => {
+    appendWorkspace({
+      type: "provider_status_changed",
+      ...(engineId ? { engineId } : {}),
+      ...(creditRevokedThrough ? { usageCreditsInvalidated: true, authenticationObserved: true, creditRevokedThrough } : {}),
+    });
+    wakeProviderScheduler?.();
+    wakeAssistantSetup?.();
+  };
   const resourceAdmission = new ResourceAdmission(opts.resourceAdmission ?? {
     enabled: process.env.PONDEROSA_RESOURCE_ADMISSION !== "off",
     strictDiskPressure: process.env.PONDEROSA_RESOURCE_DISK_PRESSURE === "strict",
@@ -466,7 +488,6 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     ...(process.env.PONDEROSA_RESOURCE_STARTUP_MIB ? { startupBytes: Number(process.env.PONDEROSA_RESOURCE_STARTUP_MIB) * 1024 * 1024 } : {}),
   }, opts.resourceAdmissionObservation?.sample, opts.resourceAdmissionObservation?.now,
   opts.resourceAdmissionObservation?.platform, () => providerStatusChanged());
-  const engineAuthStatuses = new EngineAuthStatusCache(providerStatusChanged);
   const engineAvailability = new EngineAvailabilityStore(
     opts.dataDir,
     opts.buildRevision?.trim() || "development",
@@ -478,6 +499,16 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     providerProcessAuthority.register(handle, { purpose: `${providerId} provider usage` });
   }, (event) => {
     app.log.warn(event, "provider usage retrieval failed");
+  }, (creditRevokedThrough) => {
+    appendWorkspace({ type: "provider_status_changed", engineId: "codex", usageCreditsInvalidated: true, creditRevokedThrough });
+  });
+  const engineAuthStatuses = new EngineAuthStatusCache(providerStatusChanged, (id) => {
+    if (id !== "codex") return undefined;
+    const revoke = providerUsage.captureCreditRevocation();
+    return (authenticated, billingMode) => {
+      const revoked = (!authenticated || billingMode === "api") && revoke(false);
+      providerStatusChanged(id, revoked ? providerUsage.creditRevocationCursor() : undefined);
+    };
   });
   const providerEnabled = (engineId: string): boolean => workspace.getPreferences().providerAvailability[engineId] !== false;
   const {
@@ -485,7 +516,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createOperationalNotification,
     reconcileCommunicationFailureNotifications,
     reconcileContextRolloverFormatNotifications,
-    reconcileCoordinationAttentionNotifications,
+    reconcileChatDeletionReviewActions,
+    reconcileNotificationPushEligibility,
+    reconcileOperationalActionClassification,
+    startCoordinationAttentionNotifications,
+    reconcileLegacyOperationalActions,
     scheduleCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
     reconcileProjectDeletionOperationalNotifications,
@@ -1000,7 +1035,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   // reconciliation is driven by canonical coordination/delivery mutations.
   reconcileCommunicationFailureNotifications();
   reconcileContextRolloverFormatNotifications();
-  reconcileCoordinationAttentionNotifications();
+  reconcileOperationalActionClassification();
+  app.addHook("onReady", async () => { startCoordinationAttentionNotifications(); });
   const limits = { ...ASSET_LIMITS, maxAttachmentsPerMessage: ASSET_LIMITS.maxAssetsPerMessage };
   const serverContext: ServerContext = { opts, limits, agentDetail, store, tokenUsage };
   const {
@@ -1024,6 +1060,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     runtimeStatus,
     runtimeAdmissionBlocker,
@@ -1055,6 +1092,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     processAgentDeletionCleanup,
     commitAgentDeletion,
   } = createAgentDeletionAuthority({
+    onDeletionCommitted: projectId => { void scheduleCoordinationAttentionNotifications(projectId); },
     purgeAgentMemory:receipt=>localMemoryFor(app)?.purgeAgents(receipt)??Promise.resolve(),
     opts,
     store,
@@ -1100,6 +1138,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
+        reconcileLegacyOperationalActions();
         for (const [id, engine] of engines) {
           const purposes = [`${id} authentication diagnostic`, `${id} availability diagnostic`];
           const cleanup = `${id} diagnostic cleanup`;
@@ -1251,6 +1290,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       projectCommunicationToAgentAudit(agentId, event, renderedText, attachments),
   });
   const { processConversationDeletionCleanup } = createConversationDeletionAuthority({
+    onDeletionCommitted: projectId => { void scheduleCoordinationAttentionNotifications(projectId); },
     purgeChatMemory:id=>localMemoryFor(app)?.purgeChat(id)??Promise.resolve(),
     closeChatBrowsers: async conversationId => {
       await browserSessions.closeChat(conversationId, "chat_deleted", [projectBrowserSessions]);
@@ -1305,7 +1345,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
 
-  registerServerLifecycle(app, {
+  const { wakeConversationDeletionCleanup } = registerServerLifecycle(app, {
     appendWorkspace,
     drainAttachmentUploads,
     opts,
@@ -1338,6 +1378,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     coordinationV3Scheduler,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    reconcileAssistantChatDeletions: () => reconcileAssistantChatDeletions(),
     reconcileRuntimeCommunicationProjections,
     retireCompletedContextRolloverSession,
     clearRunLeaseTimer,
@@ -1387,6 +1428,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     managedProjectArtifactAgreesWithRuntime,
   } = registerAgentSurface(app, {
     pocketVoice,
+    liveSseClosures,
     providerEnabled,
     opts,
     store,
@@ -1467,6 +1509,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
 
   const application=registerApplicationRoutes(app, {
+    reconcileChatDeletionReviewActions,
+    isNotificationPushCurrent: notice => reconcileNotificationPushEligibility(notice) === true,
     pocketVoice,
     assistantTaskStore: () => assistantTasks,
     assistantAssignmentWait,
@@ -1527,6 +1571,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     commitAgentDeletion,
     processAgentDeletionCleanup,
     processConversationDeletionCleanup,
+    wakeConversationDeletionCleanup,
     contextCursors,
     browserScopeForRun,
     browserProfiles,
@@ -1617,6 +1662,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     providerUsageState,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
+    reportProviderAccountChanged,
     reportRuntimeCapabilitiesChanged,
     validateEngineModel,
     reconcileRuntimeCommunicationProjections,
@@ -1932,7 +1978,15 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
   application.packageEngine.setOutputApps(outputApps);
   branchInstallations.setOutputApps(outputApps);
-  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
+  const assistantChatDeletion = createAssistantChatDeletion({
+    store, workspace, outputApps, batches: application.chatDeletionBatches, publishWorkspaceSince,
+    report: err => app.log.warn({ err }, "Approved Assistant Chat deletion is queued for retry"),
+  });
+  reconcileAssistantChatDeletions = assistantChatDeletion.reconcile;
+  observeAssistantChatDeletion = id => {
+    if (assistantChatDeletion.observe(id)) wakeConversationDeletionCleanup();
+  };
+  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,assistantChatDeletion,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
   dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
     availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
     readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),

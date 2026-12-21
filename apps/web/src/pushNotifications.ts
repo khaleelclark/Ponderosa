@@ -237,6 +237,16 @@ function displayedPushInProduct(notification: Notification, product: ReturnType<
   }catch{return false;}
 }
 
+function displayedPushRequestId(notification: Notification): string | undefined {
+  try {
+    const outer = new URL(notification.data.url, location.origin);
+    const workspace = outer.searchParams.get("workspace");
+    const focus = (isBranchesPath(outer.pathname) && workspace ? new URL(workspace, location.origin) : outer)
+      .searchParams.get("focus");
+    return focus?.startsWith("request:") ? focus.slice("request:".length) : undefined;
+  } catch { return undefined; }
+}
+
 async function waitForDisplayedPushRetry(delayMs: number): Promise<void> {
   await new Promise<void>((resolve) => window.setTimeout(resolve, delayMs));
 }
@@ -251,12 +261,20 @@ async function reconcileDisplayedPushChunk(
     if (remainingIds.length === 0) return true;
     if (currentProductScope() !== product) return false;
     try {
-      const activeIds = new Set(await api.activeNotificationIds(remainingIds));
+      const candidates = new Set(remainingIds);
+      const observed = new Map((await registration.getNotifications())
+        .filter(item => candidates.has(item.tag) && displayedPushInProduct(item, product))
+        .map(item => [item.tag, item]));
+      const targets = Object.fromEntries([...observed].flatMap(([id, item]) => {
+        const requestId = displayedPushRequestId(item);
+        return requestId ? [[id, requestId]] : [];
+      }));
+      const activeIds = new Set(await api.activeNotificationIds(remainingIds, targets));
       const displayed = await registration.getNotifications();
       if (currentProductScope() !== product) return false;
-      const candidates = new Set(remainingIds);
       for (const notification of displayed) {
-        if (notification.tag && candidates.has(notification.tag) && !activeIds.has(notification.tag) && displayedPushInProduct(notification,product)) {
+        const prior = observed.get(notification.tag);
+        if (prior && prior.data?.url === notification.data?.url && !activeIds.has(notification.tag) && displayedPushInProduct(notification,product)) {
           notification.close();
         }
       }

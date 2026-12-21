@@ -157,13 +157,11 @@ function GeneralSettingsSection({
   onLimit,
   onSaveAgentDefaults,
   agentDefaultsSaving,
-  agentDefaultsSaved,
   agentDefaultsSaveError,
   onRolloverTokens,
   onRolloverFraction,
   onSaveRollover,
   rolloverSaving,
-  rolloverSaved,
   rolloverSaveError,
 }: {
   preferences: WorkspacePreferencesDto;
@@ -180,13 +178,11 @@ function GeneralSettingsSection({
   onLimit(value: string): void;
   onSaveAgentDefaults(): void;
   agentDefaultsSaving: boolean;
-  agentDefaultsSaved: boolean;
   agentDefaultsSaveError?: string;
   onRolloverTokens(value: string): void;
   onRolloverFraction(value: string): void;
   onSaveRollover(tokens: number, fraction: number): void;
   rolloverSaving: boolean;
-  rolloverSaved: boolean;
   rolloverSaveError?: string;
 }): JSX.Element {
   const parsedRolloverTokens = Number(rolloverTokens);
@@ -269,7 +265,6 @@ function GeneralSettingsSection({
             >
               {agentDefaultsSaving ? "Saving…" : "Save Agent Defaults"}
             </Button>
-            {agentDefaultsSaved ? <Typography role="status" variant="body2" color="text.secondary">Settings Saved</Typography> : null}
           </Stack>
           <MutationErrorDetails title="Agent Defaults Need Review" error={agentDefaultsSaveError}/>
         </Stack>
@@ -327,7 +322,6 @@ function GeneralSettingsSection({
             >
               {rolloverSaving ? "Saving…" : "Save Rollover Limits"}
             </Button>
-            {rolloverSaved ? <Typography role="status" variant="body2" color="text.secondary">Settings Saved</Typography> : null}
           </Stack>
           <MutationErrorDetails title="Rollover Limits Need Review" error={rolloverSaveError}/>
         </Stack>
@@ -893,7 +887,7 @@ function useSettingsSaveFeedback(){
   const notify=useMutationNotification();
   return async<T,>(operation:string,title:string,work:()=>Promise<T>):Promise<T>=>{
     const key=JSON.stringify([productApiPath("/api/workspace/preferences"),operation]),incident=createClientId("settings-save-feedback-");
-    try{const saved=await work();notify({key,message:"",dismiss:true});return saved;}
+    try{const saved=await work();notify({key,message:"Settings Saved"});return saved;}
     catch(error){notify({key,incident,severity:"error",message:title,description:"Your original settings draft remains available for review.",details:error instanceof Error?error.message:String(error)});throw error;}
   };
 }
@@ -1127,14 +1121,14 @@ export function WorkspaceSettingsView({
             onToggleColorMode={onToggleColorMode}
             onPreferences={onPreferences}
             onInstructions={value => {
-              saveAgentDefaults.reset();
+              if (!saveAgentDefaults.isPending) saveAgentDefaults.reset();
               setInstructionsDirty(true);
               setInstructions(value);
             }}
             instructionsInputRef={attachInstructionsTextarea}
             onInstructionsSelection={captureInstructionsSelection}
             onLimit={value => {
-              saveAgentDefaults.reset();
+              if (!saveAgentDefaults.isPending) saveAgentDefaults.reset();
               setLimitDirty(true);
               setLimit(value);
             }}
@@ -1146,11 +1140,6 @@ export function WorkspaceSettingsView({
               })
             }
             agentDefaultsSaving={saveAgentDefaults.isPending}
-            agentDefaultsSaved={
-              saveAgentDefaults.isSuccess && !instructionsDirty && !limitDirty &&
-              instructions === saveAgentDefaults.variables.globalInstructions &&
-              limit === String(saveAgentDefaults.variables.maxConcurrentAgentRuns)
-            }
             agentDefaultsSaveError={
               saveAgentDefaults.isError
                 ? saveAgentDefaults.error instanceof Error
@@ -1173,11 +1162,6 @@ export function WorkspaceSettingsView({
               });
             }}
             rolloverSaving={saveRollover.isPending}
-            rolloverSaved={
-              saveRollover.isSuccess && !rolloverTokensDirty && !rolloverFractionDirty &&
-              rolloverTokens === String(saveRollover.variables.contextRolloverTokens) &&
-              rolloverFraction === String(saveRollover.variables.contextRolloverWindowFraction)
-            }
             rolloverSaveError={saveRollover.isError ? saveRollover.error instanceof Error ? saveRollover.error.message : "Rollover limits could not be saved. Try again." : undefined}
           />
         ) : null}
@@ -1283,20 +1267,12 @@ function OperatorProfileSettingsSection({
   onSavePreferences(patch: Partial<WorkspacePreferencesDto>): Promise<WorkspacePreferencesDto>;
 }): JSX.Element {
   const form = useOperatorProfileForm(preferences.profile);
-  const notify = useMutationNotification();
   const saveFeedback=useSettingsSaveFeedback();
-  const currentProfile = useRef(form.profile);
-  currentProfile.current = form.profile;
   const save = useMutation({
     mutationFn: (profile: WorkspacePreferencesDto["profile"]) => saveFeedback("operator-profile","Profile Not Saved",()=>onSavePreferences({ profile })),
     onMutate: () => form.beginSave(),
     onError: (_error, submitted) => form.finishSave(submitted, false),
-    onSuccess: (_saved, submitted) => {
-      form.finishSave(submitted, true);
-      if (JSON.stringify(submitted) === JSON.stringify(currentProfile.current)) {
-        notify({ key: "operator-profile", message: "Settings Saved" });
-      }
-    },
+    onSuccess: (_saved, submitted) => form.finishSave(submitted, true),
   });
   return (
     <Paper variant="outlined" sx={{ p: { xs: 2, md: 3 } }}>

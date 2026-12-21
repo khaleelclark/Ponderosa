@@ -284,6 +284,10 @@ export function ProjectShell({
         conversationId={route.conversationId}
         focusMessageId={route.focusMessageId}
         initialAction={route.initialAction}
+        onInitialActionHandled={() => {
+          const { initialAction, ...rest } = route;
+          navigate(rest, { replace: true });
+        }}
         initialView={route.urlDriven
           ? (route.view ?? route.channel ?? "main")
           : (route.view ?? route.channel)}

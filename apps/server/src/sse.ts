@@ -29,10 +29,11 @@ class BoundedSseWriter {
   constructor(
     private readonly res: NodeJS.WritableStream,
     private readonly onFailure: () => void,
+    private readonly canWrite?: () => boolean,
   ) {}
 
   write(name: string, id: number | undefined, data: unknown): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || this.canWrite?.() === false) return false;
     const frame = `${id === undefined ? "" : `id: ${id}\n`}event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     const bytes = Buffer.byteLength(frame);
     if (bytes > MAX_PENDING_SSE_BYTES) return false;
@@ -65,6 +66,12 @@ class BoundedSseWriter {
   private readonly onDrain = (): void => {
     this.blocked = false;
     while (!this.disposed && this.pending.length > 0) {
+      // Queue admission is not authority to release a frame after a drain.
+      if (this.canWrite?.() === false) {
+        this.dispose();
+        this.onFailure();
+        return;
+      }
       const frame = this.pending.shift()!;
       this.pendingBytes -= Buffer.byteLength(frame);
       try {

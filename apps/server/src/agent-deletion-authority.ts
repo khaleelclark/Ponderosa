@@ -1,3 +1,4 @@
+import { assistantDeletionRequiresApproval } from "./assistant-chat-deletion.js";
 import {isMemoryCleanupHold} from './local-memory-authority.js';
 import { withSourceMutation } from "@ponderosa/agents";
 import {
@@ -55,6 +56,7 @@ type AgentDeletionAuthorityContext =
     contextCursors: ContextCursorStore;
     appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): WorkspaceEventEnvelope;
     publishWorkspaceSince(cursor: number): void;
+    onDeletionCommitted?(projectId: string): void;
     closeLinkPreviewsForAgent(agentId: string, reason: string): void;
     detachPersistentRuntime(
       agentId: string,
@@ -303,6 +305,7 @@ export function createAgentDeletionAuthority(
     rootAgentIds: string[],
     previewHash: string,
     authorization?: AgentManagementAuthorization,
+    applyingRunId = authorization?.runId,
   ): Promise<CommitAgentDeletionResponse> => {
     const previous = store.getAgentDeletionReceiptByPreviewHash(previewHash);
     if (previous) {
@@ -324,6 +327,15 @@ export function createAgentDeletionAuthority(
         replayed: true,
       };
     }
+    const requireManagedApproval = () => {
+      if (authorization && !authorization.approvalDecisionId &&
+          (assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, authorization.runId) ||
+           (applyingRunId !== undefined && applyingRunId !== authorization.runId &&
+            assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, applyingRunId)))) {
+        throw new Error("Assistant-initiated Agent deletion requires an exact human approval.");
+      }
+    };
+    requireManagedApproval();
     const current = store.previewAgentDeletion(rootAgentIds);
     if (current.previewHash !== previewHash) throw new AgentDeletionConflictError(current);
     if (authorization) store.sqlite.transaction(() => store.authorizeAgentManagementPlan(
@@ -393,6 +405,7 @@ export function createAgentDeletionAuthority(
             sourceDirectory: `projects/${decision.projectId}/agents/${decision.agentId}/attachments` });
         }
       }
+      requireManagedApproval();
       committed = store.deleteAgentSubtrees(
         current.rootAgentIds,
         previewHash,
@@ -404,6 +417,7 @@ export function createAgentDeletionAuthority(
       expectedAgentIds.forEach((agentId) => deletingAgentIds.delete(agentId));
       throw error;
     }
+    context.onDeletionCommitted?.(current.projectId);
     const deletedAgentIds = new Set(committed.affectedAgents.map((agent) => agent.id));
     try {
       const receipt = store.getAgentDeletionReceiptByPreviewHash(previewHash)!;

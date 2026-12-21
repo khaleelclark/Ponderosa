@@ -1,5 +1,5 @@
 import type { WorkspaceNotificationDto } from "@ponderosa/core";
-import { notificationPreviewText } from "@ponderosa/core";
+import { branchPagePath, notificationPreviewText, projectAgentPath, projectChatPath } from "@ponderosa/core";
 import type { AgentStore, PushDeliveryRecord, WorkspaceStore } from "@ponderosa/agents";
 
 export interface PushSendError extends Error {
@@ -10,11 +10,15 @@ export interface WebPushSender {
   send(subscription: { endpoint: string; expirationTime?: number | null; keys: { p256dh: string; auth: string } }, payload: string, options: { TTL: number; urgency: "normal"; topic: string; timeout: number }): Promise<void>;
 }
 
+export type NotificationPushEligibility = boolean | "suppress";
+
 export interface WebPushDeliveryOptions {
   store: WorkspaceStore;
   sender: WebPushSender;
   owners?: Pick<AgentStore,"getConversation"|"getAgent">;
   reconcileNotifications?(): void;
+  // Suppression stops delivery while the source's own lifecycle settles the notice.
+  notificationPushEligibility?(notification: WorkspaceNotificationDto): NotificationPushEligibility;
   onReconciliationError?(error: unknown): void;
   onWorkspaceEvents(cursor: number): void;
 }
@@ -86,7 +90,10 @@ export class WebPushDeliveryManager {
         const current = this.options.store.eligiblePushDelivery(delivery.notificationId, delivery.deviceId, new Date());
         if (!current) return;
         const { notification, subscription } = current;
-        await this.options.sender.send(subscription, JSON.stringify(pushPayload(notification,this.options.owners)), {
+        if (!this.actionCurrent(notification, delivery.deviceId)) return;
+        const verified = this.options.store.getNotification(notification.id);
+        if (!verified) return;
+        await this.options.sender.send(subscription, JSON.stringify(pushPayload(verified,this.options.owners)), {
           TTL: 60 * 60,
           urgency: "normal",
           topic: pushTopic(notification.id),
@@ -100,13 +107,29 @@ export class WebPushDeliveryManager {
           deliveredAt: new Date().toISOString(),
         });
         this.options.onWorkspaceEvents(cursor);
+        this.actionCurrent(notification, delivery.deviceId);
       } catch (error) {
-        this.recordFailure(delivery, error as PushSendError);
+        const notification = this.options.store.getNotification(delivery.notificationId);
+        if (notification && this.actionCurrent(notification, delivery.deviceId)) this.recordFailure(delivery, error as PushSendError);
       } finally {
         this.inFlight.delete(key);
       }
     }));
     this.scheduleNext();
+  }
+
+  private actionCurrent(sent: WorkspaceNotificationDto, deviceId: string): boolean {
+    const current = this.options.store.getNotification(sent.id);
+    const eligibility = current && this.options.notificationPushEligibility?.(current);
+    if (current && eligibility !== false && eligibility !== "suppress") return true;
+    const cursor = this.options.store.cursor();
+    if (current?.kind === "operational" && eligibility !== "suppress") this.options.store.classifyNotificationAsUpdate(current.id);
+    else this.options.store.updatePushDelivery({
+      notificationId: sent.id, deviceId, status: "abandoned",
+      lastError: eligibility === "suppress" ? "Notification source is being retired" : "Notification action is no longer current",
+    });
+    this.options.onWorkspaceEvents(cursor);
+    return false;
   }
 
   private recordFailure(delivery: PushDeliveryRecord, error: PushSendError): void {
@@ -149,11 +172,11 @@ export function pushPayload(notification: WorkspaceNotificationDto, owners?: Pic
     ? `?message=${encodeURIComponent(notification.communicationEventId)}`
     : "";
   const recovery = notification.kind === "operational" && notification.action?.kind === "open_agent" && notification.action.targetId;
-  const recoveryQuery = new URLSearchParams({ view: "technical", ...(notification.workContext ? { focus: `${notification.workContext.kind}:${notification.workContext.recordId}` } : {}) });
-  const recoveryUrl = recovery && notification.projectId ? `/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(recovery)}?${recoveryQuery}` : undefined;
+  const recoveryQuery = new URLSearchParams({ view: "technical", ...(notification.workContext ? { focus: notification.heldContextRequestId ? `request:${notification.heldContextRequestId}` : `${notification.workContext.kind}:${notification.workContext.recordId}` } : {}) });
+  const recoveryUrl = recovery && notification.projectId ? projectAgentPath(notification.projectId,recovery) + "?" + recoveryQuery : undefined;
   const workspace=recoveryUrl ?? (notification.projectId&&chatId
-    ?`/projects/${encodeURIComponent(notification.projectId)}/chats/${encodeURIComponent(chatId)}${message}`
-    :notification.projectId&&notification.agentId?`/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(notification.agentId)}${message}`:undefined);
+    ?projectChatPath(notification.projectId,chatId) + message
+    :notification.projectId&&notification.agentId?projectAgentPath(notification.projectId,notification.agentId) + message:undefined);
   const branchQuery=branchId?new URLSearchParams({branch:branchId,tab:workspace?'chats':'executions',...(executionId?{execution:executionId}:{}),...(chatId?{chat:chatId}:{}),...(workspace?{workspace}:{})}):undefined;
   // Preserve individual receipts and inbox entries, but replace the visible OS
   // notification for ordinary activity of the same kind across Chats.
@@ -172,10 +195,10 @@ export function pushPayload(notification: WorkspaceNotificationDto, owners?: Pic
     projectId: notification.projectId,
     conversationId: notification.conversationId,
     agentId: notification.agentId,
-    url: branchQuery?`/branches?${branchQuery}`:recoveryUrl ?? (notification.projectId && notification.conversationId
-      ? `/projects/${encodeURIComponent(notification.projectId)}/chats/${encodeURIComponent(notification.conversationId)}${message}`
+    url: branchQuery?branchPagePath(branchQuery):recoveryUrl ?? (notification.projectId && notification.conversationId
+      ? projectChatPath(notification.projectId,notification.conversationId) + message
       : notification.projectId && notification.agentId
-      ? `/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(notification.agentId)}${message}`
+      ? projectAgentPath(notification.projectId,notification.agentId) + message
       : notification.projectId ? `/projects/${encodeURIComponent(notification.projectId)}` : "/"),
   };
 }

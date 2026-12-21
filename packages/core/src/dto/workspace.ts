@@ -272,6 +272,7 @@ export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreference
 };
 
 export interface DraftAttachmentDto {
+  voiceTranscript?: string;
   id: string;
   conversationId: string;
   ownerId?: string;
@@ -554,6 +555,10 @@ export interface WorkspaceNotificationDto {
   category?: "communication" | "provider" | "coordination" | "decision" | "system";
   severity?: "info" | "attention" | "urgent";
   status?: "open" | "resolved" | "dismissed";
+  /** Exact Request Details locator for a retryable held context. */
+  heldContextRequestId?: string;
+  /** The former action push should close while its unread Update remains. */
+  actionPushWithdrawn?: true;
   /** Stable key used to converge repeated reports of the same operational problem. */
   dedupeKey?: string;
   action?: { kind: "open_branch" | "open_settings" | "open_project" | "open_conversation" | "open_agent" | "open_decision"; targetId?: string };
@@ -730,6 +735,18 @@ export interface DecisionDto {
     targetAgentIds: string[];
     previewHash?: string;
     scopeHash: string;
+  } | {
+    kind: "assistant_chat_deletion";
+    assistantEpoch: number;
+    review: Array<{
+      id: string;
+      projectId: string;
+      title: string;
+      branchId: string | null;
+      agents: Array<{ id: string; title: string }>;
+      pendingDecisionIds: string[];
+      openRequestIds: string[];
+    }>;
   } | {
     kind: "saved_browser";
     profileId: string;

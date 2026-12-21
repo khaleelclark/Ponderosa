@@ -10,6 +10,37 @@ export const ASSET_MEDIA_TYPES = [
   "application/octet-stream",
 ] as const;
 
+/** A declaration is a hint. Upload admission still verifies the bytes and filename. */
+export function declaredAudioContainer(mediaType: string | undefined): "audio/webm" | "audio/ogg" | "audio/mp4" | undefined {
+  switch (mediaType?.split(";", 1)[0]?.trim().toLowerCase()) {
+    case "audio/webm":
+    case "video/webm":
+      return "audio/webm";
+    case "audio/ogg":
+    case "application/ogg":
+    case "audio/x-ogg":
+    case "audio/opus":
+      return "audio/ogg";
+    case "audio/mp4":
+    case "video/mp4":
+    case "application/mp4":
+    case "audio/m4a":
+    case "audio/x-m4a":
+      return "audio/mp4";
+  }
+}
+
+/** Reviewed voice transcript metadata has a separate bounded upload budget. */
+export const MAX_VOICE_TRANSCRIPT_BYTES = 16 * 1024;
+
+export function voiceTranscriptIsValid(transcript: unknown, mediaType: unknown): boolean {
+  return transcript === undefined || (
+    typeof transcript === "string" &&
+    typeof mediaType === "string" && mediaType.startsWith("audio/") &&
+    new TextEncoder().encode(JSON.stringify(transcript)).length <= MAX_VOICE_TRANSCRIPT_BYTES
+  );
+}
+
 export type AssetMediaType = typeof ASSET_MEDIA_TYPES[number];
 
 /** A bounded original-byte asset staged for or associated with a message.
@@ -23,6 +54,8 @@ export interface AssetDto {
   conversationId?: string;
   name: string;
   mediaType: AssetMediaType;
+  /** Present only for recorded voice. Empty means no transcript was supplied. */
+  voiceTranscript?: string;
   size: number;
   width?: number;
   height?: number;

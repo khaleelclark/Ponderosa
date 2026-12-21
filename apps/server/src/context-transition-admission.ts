@@ -180,7 +180,7 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
   FROM activation_sources s JOIN runtime_communications m ON m.id=s.source_id WHERE s.activation_id=? AND s.source_kind='communication' LIMIT 1`).get(activationId) as {event_id:string}|undefined;
  const assignment=(continuing&&existing.workContext?.assignment?existing.workContext.assignment:source?ctx.store.getCommunicationEvent(projectId,source.event_id)?.text:typeof work?.text==='string'?work.text:undefined)?.replace(/\s+/gu,' ').trim().slice(0,220);
  const activationIds=[...new Set([...(existing&&(existing.status??'open')==='open'?existing.workContext?.activationIds??[existing.workContext?.recordId??activationId]:[]),activationId])];
- const notice=ctx.createOperationalNotification({dedupeKey:existing?.dedupeKey??boundaryKey,renewAfterRecovery:true,informational:internal,category:'coordination',severity:internal?'info':'attention',
+ const notice=ctx.createOperationalNotification({dedupeKey:existing?.dedupeKey??boundaryKey,renewAfterRecovery:true,internal,category:'coordination',severity:internal?'info':'attention',
   title:`${agent?.title??'Agent'}${chat?.title?` · ${chat.title}`:''} · ${uncertain?'Cannot Respond Yet':'Context Needs Review'}`,body:reason.slice(0,1000),projectId,agentId,...(agent?.conversationId?{conversationId:agent.conversationId}:{}),
   ...(assignment?{contextPreview:assignment.slice(0,120)}:{}),
   workContext:{kind:'activation',recordId:continuing?existing.workContext?.recordId??activationId:activationId,activationIds,traceId:boundaryKey,state:evidencePending?'contract_evidence_pending':internal?'recovering':'blocked',occurredAt:continuing?existing.workContext?.occurredAt??new Date().toISOString():new Date().toISOString(),...(assignment?{assignment}:{})},
@@ -327,7 +327,8 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   if(row.last_delivery_error===repeatedClaimReturnReason){
    if(stillHeld){
     const incident=ctx.workspace.getNotificationByDedupeKey(transitionIncidentKey(ctx,row.project_id,row.agent_id,row.id));
-    if(!incident || incident.status==='resolved' || incident.recoveredAt)
+    if(!incident || incident.status==='resolved' || incident.recoveredAt ||
+       !incident.workContext?.activationIds?.includes(row.id))
      transitionNotice(ctx,row.project_id,row.agent_id,row.id,repeatedClaimReturnReason);
    }else ctx.store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=NULL WHERE id=? AND last_delivery_error=?")
     .run(row.id,repeatedClaimReturnReason);
@@ -368,7 +369,7 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   }
   if(recovered)ctx.resolveOperationalNotification(notice.dedupeKey,true);
   else if(recovering)transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,notice.body,true);
-  else if(requiresAction&&notice.kind==='information')transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,
+  else if(notice.heldContextRequestId||(requiresAction&&notice.kind==='information'))transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,
    'The queued work still has a context or access hold. Review Context recovery and the Agent’s activity before continuing; earlier uncertain effects will not be replayed.');
  },true);
 }

@@ -26,6 +26,7 @@ export function classifyOperatorRequest(method: string, url: string): "stop" | "
     path === "/api/workspace/stream"
     || path === "/api/computer-use/cursor"
     || /^\/api\/agents\/[^/]+\/stream$/u.test(path)
+    || /^\/api\/conversations\/[^/]+\/reply-streams\/[^/]+\/[^/]+\/live$/u.test(path)
     || path === "/api/streams/probe"
   )) return "stream";
   if (method === "PUT" && /^\/api\/conversations\/[^/]+\/draft$/u.test(path)) return "critical";
@@ -246,7 +247,7 @@ export function registerRequestSecurityHooks(
     }
     inflight += 1;
     admitted.add(request.raw);
-    if (!/^\/api\/(?:workspace\/stream|agents\/[^/?]+\/stream)(?:\?|$)/u.test(request.url)) {
+    if (!/^\/api\/(?:workspace\/stream|agents\/[^/?]+\/stream|conversations\/[^/?]+\/reply-streams\/[^/?]+\/[^/?]+\/live)(?:\?|$)/u.test(request.url)) {
       const packageOperation=(request.routeOptions.config as {agentPackageOperation?:boolean}).agentPackageOperation===true;
       const deadlineMs=packageOperation?Math.min(20*60_000,Math.max(1,opts.requestLimits.packageHandlerDeadlineMs??20*60_000)):opts.requestLimits.handlerDeadlineMs??60_000;
       handlerDeadlines.set(request.raw, setTimeout(() => {

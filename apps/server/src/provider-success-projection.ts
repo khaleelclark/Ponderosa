@@ -16,7 +16,7 @@ import type {
   RuntimeCommandResult,
   RuntimeSteerResult,
 } from "@ponderosa/core";
-import { normalizeProviderFailureCategory } from "@ponderosa/core";
+import { isProviderCreditBalance, isProviderUsageLimitState, normalizeProviderFailureCategory } from "@ponderosa/core";
 import { isProxy } from "node:util/types";
 
 const MAX_CAPABILITY_ROWS = 1_000;
@@ -716,8 +716,27 @@ export function projectProviderSessionIdentifier(value: unknown): string {
   );
 }
 
-function usageWindow(value: unknown, budget: ProjectionBudget, depth: number): ProviderUsageWindow {
-  const record = dataRecord(value, ["id", "label", "usedPercent", "resetsAt"], "usage", budget, depth);
+function usageCredits(value: unknown, budget: ProjectionBudget): ProviderUsage["credits"] {
+  let record: Map<string, unknown>;
+  try {
+    record = dataRecord(value, ["hasCredits", "unlimited", "balance"], "usage", budget, 1);
+  } catch {
+    return undefined;
+  }
+  const hasCredits = record.get("hasCredits"), unlimited = record.get("unlimited");
+  const rawBalance = record.get("balance");
+  const balance = isProviderCreditBalance(rawBalance) ? rawBalance : undefined;
+  const result = {
+    ...(typeof hasCredits === "boolean" ? { hasCredits } : {}),
+    ...(typeof unlimited === "boolean" ? { unlimited } : {}),
+    ...(balance !== undefined ? { balance } : {}),
+  };
+  if (balance !== undefined) budget.string(balance, 2);
+  return Object.keys(result).length ? result : undefined;
+}
+
+function usageWindow(value: unknown, budget: ProjectionBudget, depth: number, codex: boolean): ProviderUsageWindow {
+  const record = dataRecord(value, ["id", "label", "usedPercent", "resetsAt", "limitId"], "usage", budget, depth);
   const resetsAt = optionalString(record, "resetsAt", MAX_IDENTIFIER_CHARACTERS, "usage", budget, depth + 1);
   return {
     id: requiredString(record, "id", MAX_IDENTIFIER_CHARACTERS, "usage", budget, depth + 1),
@@ -726,6 +745,7 @@ function usageWindow(value: unknown, budget: ProjectionBudget, depth: number): P
       ? { usedPercent: finiteNumber(record, "usedPercent", 0, 100, "usage", budget, depth + 1) }
       : {}),
     ...(resetsAt === undefined ? {} : { resetsAt }),
+    ...(codex && record.get("limitId") === "codex" ? { limitId: "codex" } : {}),
   };
 }
 
@@ -734,16 +754,20 @@ export function projectProviderUsage(value: unknown, expectedProvider: string): 
   const budget = new ProjectionBudget("usage");
   try {
     const record = dataRecord(value, [
-      "provider", "windows", "accountLabel", "source", "fetchedAt", "stale",
+      "provider", "windows", "accountLabel", "source", "fetchedAt", "stale", "credits", "rateLimitReachedType",
     ], "usage", budget, 0);
     const provider = requiredString(record, "provider", MAX_IDENTIFIER_CHARACTERS, "usage", budget, 1);
     if (provider !== expectedProvider) reject("usage");
     const accountLabel = optionalString(record, "accountLabel", MAX_LABEL_CHARACTERS, "usage", budget, 1);
     const stale = optionalBoolean(record, "stale", "usage", budget, 1);
+    const credits = provider === "codex" ? usageCredits(record.get("credits"), budget) : undefined;
+    const limitState = record.get("rateLimitReachedType");
     return {
       provider,
+      ...(credits ? { credits } : {}),
+      ...(provider === "codex" && isProviderUsageLimitState(limitState) ? { rateLimitReachedType: limitState } : {}),
       windows: projectedArray(record.get("windows"), MAX_USAGE_WINDOWS, "usage", budget, 1,
-        (entry, depth) => usageWindow(entry, budget, depth)),
+        (entry, depth) => usageWindow(entry, budget, depth, provider === "codex")),
       ...(accountLabel === undefined ? {} : { accountLabel }),
       source: enumString(record, "source", ["provider-command", "provider-rpc"] as const, "usage", budget, 1),
       fetchedAt: requiredString(record, "fetchedAt", MAX_IDENTIFIER_CHARACTERS, "usage", budget, 1),

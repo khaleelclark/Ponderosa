@@ -1,3 +1,4 @@
+import { MAX_VOICE_TRANSCRIPT_BYTES } from "@ponderosa/core";
 import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import type { FastifyInstance, FastifyRequest } from "fastify";
@@ -133,7 +134,11 @@ export function registerAttachmentUploadLifecycle(app: FastifyInstance, maxBytes
     }
     upload.phase = "receiving";
     const stream = payload as Readable & { receivedEncodedLength?: number };
-    const limit = Math.min(maxBytes, request.routeOptions.bodyLimit);
+    const transcriptLength = request.headers["x-ponderosa-voice-transcript-bytes"];
+    const prefixBytes = typeof transcriptLength === "string" && /^\d{1,5}$/u.test(transcriptLength)
+      ? Math.min(Number(transcriptLength), MAX_VOICE_TRANSCRIPT_BYTES)
+      : 0;
+    const limit = Math.min(maxBytes + prefixBytes, request.routeOptions.bodyLimit);
     const contentLength = Number(request.headers["content-length"]);
     let chunks: Buffer[] = [];
     let size = 0;

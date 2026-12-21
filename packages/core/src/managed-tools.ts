@@ -19,12 +19,27 @@ const REQUEST_LIFETIME_SCHEMA = {
 
 /** Installation workspace actions retain their source Run and recheck human policy. */
 export const PONDEROSA_WORKSPACE_TOOLS: RuntimeDynamicToolSpec[] = [
- {name:'ponderosa_workspace_projects',description:"List readable Chats/Projects and Agents, with stable IDs and pagination (up to 50 each); no private history. For Chats pass afterId while hasMore. For a Chat with hasMoreAgents pass chatId and afterAgentId; omit afterAgentId to restart. Never combine chatId with afterId.",inputSchema:{type:'object',additionalProperties:false,properties:{afterId:{type:'string'},chatId:{type:'string'},afterAgentId:{type:'string'}}}},
- {name:'ponderosa_workspace_chat_status',description:"Read current Agent health and pending Decisions in an authorized Chat. Pass an exact chatId or title. Ambiguous titles return candidate Chats. This is an on-demand read.",inputSchema:{type:'object',additionalProperties:false,oneOf:[{required:['chatId']},{required:['title']}],properties:{chatId:{type:'string'},title:{type:'string'}}}},
- {name:'ponderosa_workspace_create_chat',description:"Create an empty managed Chat using the user's workspace/provider settings; access stays unchanged. Use the same idempotencyKey after uncertainty. Returns Chat/Project and source receipt.",inputSchema:{type:'object',additionalProperties:false,required:['label','engine','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},label:{type:'string'},engine:{type:'string'},idempotencyKey:{type:'string'}}}},
+ {name:'ponderosa_workspace_projects',description:"List readable Chats/Projects and Agents, with stable IDs, canonical hrefs and pagination (up to 50 each); no private history. For Chats pass afterId while hasMore. For a Chat with hasMoreAgents pass chatId and afterAgentId; omit afterAgentId to restart. Never combine chatId with afterId.",inputSchema:{type:'object',additionalProperties:false,properties:{afterId:{type:'string'},chatId:{type:'string'},afterAgentId:{type:'string'}}}},
+ {name:'ponderosa_workspace_chat_status',description:"Read current Agent health and pending Decisions in an authorized Chat. Pass an exact chatId or title. Ambiguous titles return candidate Chats. Use returned hrefs when linking to resources. This is an on-demand read.",inputSchema:{type:'object',additionalProperties:false,oneOf:[{required:['chatId']},{required:['title']}],properties:{chatId:{type:'string'},title:{type:'string'}}}},
+ {name:'ponderosa_workspace_create_chat',description:"Create an empty managed Chat using the user's workspace/provider settings; access stays unchanged. Use the same idempotencyKey after uncertainty. Returns Chat/Project, the canonical Chat href and source receipt.",inputSchema:{type:'object',additionalProperties:false,required:['label','engine','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},label:{type:'string'},engine:{type:'string'},idempotencyKey:{type:'string'}}}},
  {name:'ponderosa_workspace_start_work',description:"Start ordinary next-Run work in a registered Chat, including another Project, under human source and destination settings; never interrupts. Supply chatId, text, idempotencyKey, and either agentId or title/engine. Returns task/activation and source provenance; reuse the key after uncertainty.",inputSchema:{type:'object',additionalProperties:false,required:['chatId','text','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},chatId:{type:'string'},agentId:{type:'string'},title:{type:'string'},engine:{type:'string'},text:{type:'string'},idempotencyKey:{type:'string'}}}},
  {name:'ponderosa_assistant_check',description:"Current Assistant speaker: check granted Projects for explicit completed work and issues. Publish at most one bounded, deduplicated digest per interval under quiet/unread and notification settings; no changes means no message. Do not repeat it via ponderosa_message. Returns evidence IDs and publication status.",inputSchema:{type:'object',additionalProperties:false,properties:{steeringInjectionId:{type:'string'}}}},
 ];
+
+export const PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL: RuntimeDynamicToolSpec = {
+  name: "ponderosa_workspace_delete_chats",
+  description: "Current Assistant only. Resolve exact Chat IDs with workspace discovery, then request a single native approval for permanent deletion. Use chatIds and a fresh idempotencyKey for each human request. Use decisionId alone to check the same plan and batch receipts. No deletion occurs before approval. The host performs the approved batch in the background. Obtain a native Decision before other destructive actions, including actions delegated to another Agent.",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    oneOf: [{ required: ["chatIds", "idempotencyKey"] }, { required: ["decisionId"] }],
+    properties: {
+      chatIds: { type: "array", minItems: 1, maxItems: 20, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 200 } },
+      idempotencyKey: { type: "string", minLength: 1, maxLength: 128 },
+      decisionId: { type: "string", minLength: 1, maxLength: 200 },
+      steeringInjectionId: { type: "string" },
+    },
+  },
+};
 
 /** Communication V3 provider surface. Common delegation forms keep Request and
  * Join mechanics server-owned; advanced forms remain available for unusual

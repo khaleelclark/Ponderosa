@@ -1,4 +1,4 @@
-import {BRANCH_RUN_STATUSES,type BranchAttentionDto,type BranchContextDto,type BranchRunStatus} from "@ponderosa/core";
+import {branchPagePath,BRANCH_RUN_STATUSES,type BranchAttentionDto,type BranchContextDto,type BranchRunStatus} from "@ponderosa/core";
 import { parseRoute, navigationPreservesSettings, type Route } from './routing.js';
 import { routeToPath, type ProjectRoute } from './routeRegistry.js';
 
@@ -73,7 +73,7 @@ export function branchRoutePath(route: BranchRoute): string {
   if (route.global) query.set('settings', route.global);
   for (const state of BRANCH_RUN_STATUSES) if (route.executionFilters?.includes(state)) query.append('state', state);
   if (route.tab === 'settings' && route.settingsSection) query.set('section', route.settingsSection);
-  return `/branches${query.size ? `?${query}` : ''}`;
+  return branchPagePath(query);
 }
 
 /** Wrap a shared destination only after resolving its canonical Chat owner. */

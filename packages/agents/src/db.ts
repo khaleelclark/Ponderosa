@@ -100,6 +100,12 @@ const schemaExtensions = [
   "0060_prompt_injection_membership.sql",
   "0061_assistant_intake_inputs.sql",
   "0062_assistant_branch_drafts.sql",
+  "0063_chat_deletion_batches.sql",
+  "0064_chat_deletion_batch_receipt_ownership.sql",
+  "0065_project_coordination_attention.sql",
+  "0066_coordination_attention_generations.sql",
+  "0067_coordination_attention_scope.sql",
+  "0068_coordination_attention_changes.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";
@@ -1072,12 +1078,6 @@ function establishReadIndexes(sqlite: Database.Database): void {
       ON coordination_request_updates (request_id, created_at, id);
     CREATE INDEX IF NOT EXISTS idx_coordination_requests_communication
       ON coordination_requests (project_id, communication_event_id, created_at, id);
-    CREATE INDEX IF NOT EXISTS coordination_requests_attention
-      ON coordination_requests (updated_at DESC, id DESC)
-      WHERE state IN ('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable');
-    CREATE INDEX IF NOT EXISTS coordination_joins_attention
-      ON coordination_joins (updated_at DESC, id DESC)
-      WHERE state IN ('impossible', 'expired');
     CREATE INDEX IF NOT EXISTS agent_activations_communication_attention
       ON agent_activations (updated_at DESC, id DESC)
       WHERE state IN ('failed', 'outcome_unknown')

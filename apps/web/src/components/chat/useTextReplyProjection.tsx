@@ -4,7 +4,7 @@ import {Typography} from '@mui/material';
 import {useEffect,useReducer,useRef,useState} from 'react';
 import {TERMINAL_REQUEST_STATES,type CoordinationRequestState,type CoordinationRequestUpdateDto,type VoiceReplySnapshot,type VoiceReplyStatus,type ReplyStreamCorrelation,type WorkspaceEvent} from '@ponderosa/core';
 import {api} from '../../api';
-import {ApiRequestError} from '../../api/types';
+import {ApiRequestError,type StreamSubscription} from '../../api/types';
 import {browserPageIsVisible} from '../../queryVisibility';
 import {availabilityFailure} from '../../workspaceAvailability';
 import {WorkspaceQueryError} from '../WorkspaceQueryError';
@@ -39,9 +39,9 @@ function settledSource(source:Source,item:Canonical){
 
 /** One view-local projection of the existing authorized stream, never Communication.
  * Receipt changes update the read fence without replacing the stream owner. */
-const HINT_DELAY_MS = 300;
 const FIRST_STALL_MS = 1500;
 const MAX_STALL_MS = 8000;
+const MAX_RECONNECT_MS = 30_000;
 
 function useReplyStreams(projectId:string,owner:string,sources:Source[],canonical:Canonical[],active=true){
  const queryClient=useQueryClient();
@@ -67,6 +67,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
    let disposed=false,busy=false,pendingHint=false;
    let scheduled: ReturnType<typeof setTimeout> | undefined;
    let hintScheduled=false, stall=FIRST_STALL_MS, canonicalPending=false, liveRun=false;
+   let live:StreamSubscription|undefined, reconnectAfter=0, reconnectDelay=FIRST_STALL_MS;
    // Active Runs can stall indefinitely, but unconfirmed or completed reads
    // use a finite catch-up burst until an explicit wake or a fresh view.
    let idleRetries=3;
@@ -80,17 +81,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
    const controller=new AbortController();
    const invalidate=(reason:'authority'|'access'='authority')=>{entry.reply=undefined;entry.blocked=reason;entry.close();render();};
    const rejectSnapshot=()=>{if(entry.reply)invalidate();else render();};
-   const refresh=async()=>{
-    if(disposed||busy||entry.blocked||entry.settled||!browserPageIsVisible())return;
-    const latest=current.current;
-    if(latest.owner!==owner||!latest.active)return;
-    const source=latest.sources.find(item=>sourceKey(item)===key);
-    if(!source||!sourceAllowed(source,Boolean(entry.reply))){invalidate();return;}
-    if(entry.reply&&latest.canonical.some(item=>sameCanonical(item,entry.reply!))){entry.close();return;}
-    entry.source=source;busy=true;
-    try{
-     if(canonicalPending){await refetchCanonical();return;}
-     const status=await api.getTextReplyStatus(source.conversationId,source.sourceId,source.agentId,controller.signal);
+   const applyStatus=async(status:VoiceReplyStatus)=>{
      if(disposed||current.current.owner!==owner||!current.current.active)return;
      const liveSource=current.current.sources.find(item=>sourceKey(item)===key);
      if(!liveSource||changedAttempt(entry.attempt,sourceAttempt(liveSource),entry.reply)||!sourceAllowed(liveSource,Boolean(entry.reply))){invalidate();return;}
@@ -127,14 +118,43 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
      render();
      if(next.state==='completed'){
       canonicalPending=true;
+      live?.close();live=undefined;
       liveRun=false;
       idleRetries=3;
       await refetchCanonical();
+      scheduleRead(FIRST_STALL_MS,false);
      }
-    }catch(error){if(!disposed&&current.current.owner===owner){entry.error=error;entry.success=false;if(error instanceof ApiRequestError&&[401,403,404].includes(error.status))invalidate('access');else render();}}
+     return liveRun && (next.state==='open'||next.state==='streaming');
+   };
+   const refresh=async()=>{
+    if(disposed||busy||entry.blocked||entry.settled||!browserPageIsVisible())return;
+    const latest=current.current;
+    if(latest.owner!==owner||!latest.active)return;
+    const source=latest.sources.find(item=>sourceKey(item)===key);
+    if(!source||!sourceAllowed(source,Boolean(entry.reply))){invalidate();return;}
+    if(entry.reply&&latest.canonical.some(item=>sameCanonical(item,entry.reply!))){entry.close();return;}
+    entry.source=source;busy=true;
+    try{
+     if(canonicalPending){await refetchCanonical();return;}
+     const eligible=await applyStatus(await api.getTextReplyStatus(source.conversationId,source.sourceId,source.agentId,controller.signal));
+     const reply=entry.reply;
+     if(eligible&&!disposed&&!live&&reply&&Date.now()>=reconnectAfter){
+      const connectingAt=Date.now();
+      live=api.subscribeTextReply?.(source.conversationId,source.sourceId,source.agentId,reply.streamId,
+       status=>{void applyStatus(status).catch(readFailed);},
+       ()=>{
+        live=undefined;
+        if(Date.now()-connectingAt>=10_000)reconnectDelay=FIRST_STALL_MS;
+        reconnectAfter=Date.now()+reconnectDelay;
+        reconnectDelay=Math.min(reconnectDelay*2,MAX_RECONNECT_MS);
+        scheduleRead(FIRST_STALL_MS,false);
+       });
+     }
+    }catch(error){readFailed(error);}
     finally{
      busy=false;
-     if(pendingHint){pendingHint=false;scheduleRead(HINT_DELAY_MS,true);}
+     if(live){pendingHint=false;return;}
+     if(pendingHint){pendingHint=false;scheduleRead(0,true);}
      else if(liveRun||idleRetries>0){
       if(!liveRun)idleRetries--;
       scheduleRead(stall,false);
@@ -142,6 +162,9 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
      }
     }
    };
+   function readFailed(error:unknown){
+    if(!disposed&&current.current.owner===owner){entry.error=error;entry.success=false;if(error instanceof ApiRequestError&&[401,403,404].includes(error.status))invalidate('access');else render();}
+   }
    entry.refresh=refresh;
    entry.retry=async()=>{
     if(current.current.owner!==owner||!current.current.active||entries.current.get(key)!==entry)return;
@@ -149,7 +172,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     else if(!entry.blocked)await refresh();
    };
    function scheduleRead(delay:number,hint:boolean){
-    if(disposed||entry.settled||!browserPageIsVisible())return;
+    if(disposed||live||entry.settled||!browserPageIsVisible())return;
     if(busy){pendingHint||=hint;return;}
     if(scheduled!==undefined){
      if(!hint||hintScheduled)return;
@@ -162,7 +185,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
      void refresh();
     },Math.max(delay,entry.error instanceof ApiRequestError ? entry.error.retryAfterMs??0 : 0));
    }
-   const wake=()=>{idleRetries=3;scheduleRead(HINT_DELAY_MS,true);};
+   const wake=()=>{idleRetries=3;stall=FIRST_STALL_MS;scheduleRead(0,true);};
    const onHint = (raw: Event) => {
     const hint = (raw as CustomEvent<Extract<WorkspaceEvent, { type: 'agent_event' }>>).detail;
     if (!hint) return wake();
@@ -171,7 +194,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     else wake();
    };
    window.addEventListener('ponderosa:reply-hint', onHint);
-   entry.close=()=>{disposed=true;controller.abort();clearTimeout(scheduled);window.removeEventListener('ponderosa:reply-hint', onHint);};
+   entry.close=()=>{disposed=true;live?.close();live=undefined;controller.abort();clearTimeout(scheduled);window.removeEventListener('ponderosa:reply-hint', onHint);};
    void refresh();
   }
   for(const [key,entry]of entries.current)if(entry.owner!==owner||!current.current.sources.some(source=>sourceKey(source)===key)){entry.close();entries.current.delete(key);}
@@ -221,4 +244,9 @@ export function useRequestReplyProjection(updates:CoordinationRequestUpdateDto[]
   rows.push({key:replyPresentationKey(snapshotBinding(reply),reply.agentId),provisional:true,update:{id:reply.streamId,kind:reply.publication.updateKind,actorKind:'agent',actorId:reply.agentId,text:reply.text,refs:[],artifacts:[],resultingState:'in_progress',resultingVersion:0,createdAt:reply.firstTextAt??reply.acceptedAt}});
  }
  return {rows,feedback:entries.filter(entry=>entry.error)};
+}
+
+/** Provisional text has no settled link or artifact authority. */
+export function LiveReplyText({text}:{text:string}){
+ return <Typography component="div" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{text}</Typography>;
 }

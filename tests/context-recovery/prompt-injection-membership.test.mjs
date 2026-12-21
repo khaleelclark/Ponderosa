@@ -8,7 +8,7 @@ import {CAPABILITY_IDS} from '@ponderosa/core';
 import {backfillPromptInjectionMembership} from '../../packages/agents/dist/prompt-injection-membership.js';
 import {transitionUnsubmittedActivationSql} from '../../packages/agents/dist/coordination-v3-transition-unsubmitted.js';
 import {ContextTransitionWake} from '../../apps/server/dist/context-transition-wake.js';
-import {removePromptInjectionMembershipSql} from '../shared/pre-0060-state.mjs';
+import {removePromptInjectionMembershipSql, restorePreAttentionSchema} from '../shared/pre-0060-state.mjs';
 
 const now = new Date().toISOString();
 const chat = 'conversation:chat';
@@ -36,6 +36,7 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   let store=new AgentStore(dir);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
   let db=store.sqlite;
+  restorePreAttentionSchema(db);
   db.exec(removePromptInjectionMembershipSql);
   for (const id of ['unsubmitted','pending','detached','attached','acknowledged','unknown','other-chat','mixed','only-new']) {
     activation(db,id,id==='pending'?'pending':'retry_pending');

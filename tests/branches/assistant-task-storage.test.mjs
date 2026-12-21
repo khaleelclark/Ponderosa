@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
-import { removeAssistantIntakeSql, removePromptInjectionMembershipSql } from "../shared/pre-0060-state.mjs";
+import { removeAssistantIntakeSql, removePromptInjectionMembershipSql, restorePreAttentionSchema } from "../shared/pre-0060-state.mjs";
 import { AgentStore, AssistantTaskStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
 function fixture(t, gmailArrival) {
@@ -166,6 +166,7 @@ test("Watch reads exclude revoked or foreign evidence, and external cadence only
 test("Exact Assistant predecessors upgrade without discarding task ownership",t=>{
   const f=fixture(t);
   const input=f.draft();
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(removeAssistantIntakeSql);
   f.reopen();
   assert.equal(f.store.sqlite.prepare("SELECT count(*) n FROM assistant_intake_inputs").get().n,0);
@@ -173,6 +174,7 @@ test("Exact Assistant predecessors upgrade without discarding task ownership",t=
     DROP TABLE assistant_gmail_subscriptions;
     DELETE FROM _schema_version WHERE name='0059_assistant_gmail_subscriptions.sql';
   `;
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(`${removeGmailSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches; DROP TABLE assistant_tasks;
     DELETE FROM _schema_version WHERE name IN ('0055_assistant_tasks.sql','0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql','0058_assistant_arrival_checkpoints.sql')`);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 1 did not reopen",{cause:error}); }
@@ -183,15 +185,19 @@ test("Exact Assistant predecessors upgrade without discarding task ownership",t=
   const removeArrivalSchema=`${removeGmailSchema} DROP TABLE assistant_task_watch_evidence; DROP TABLE assistant_task_watches;
     CREATE TABLE assistant_task_watches${watchSchema}
     DELETE FROM _schema_version WHERE name='0058_assistant_arrival_checkpoints.sql';`;
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(`${removeArrivalSchema} DROP TABLE assistant_worker_retirements; DROP TABLE assistant_host_actions; DELETE FROM _schema_version WHERE name IN ('0056_assistant_host_actions.sql','0057_assistant_worker_retirements.sql')`);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 2 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(removeArrivalSchema+"DROP TABLE assistant_worker_retirements; DELETE FROM _schema_version WHERE name='0057_assistant_worker_retirements.sql'");
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 3 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(removeArrivalSchema);
   try { f.reopen() } catch (error) { throw Error("Predecessor fixture 4 did not reopen",{cause:error}); }
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);
+  restorePreAttentionSchema(f.store.sqlite);
   f.store.sqlite.exec(removeGmailSchema);
   f.reopen();
   assert.deepEqual(f.tasks.get(f.owner,task.id),task);

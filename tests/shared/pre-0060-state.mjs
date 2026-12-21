@@ -1,6 +1,34 @@
+export function restorePreAttentionSchema(sqlite) {
+  // Admission requires the exact historical schema, including derived indexes and triggers.
+  for (const {name} of sqlite.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
+    AND (name GLOB 'coordination_*_attention_*' OR name GLOB '*_coordination_attention_*' OR name GLOB 'coordination_attention_*')`).all()) {
+    sqlite.exec(`DROP TRIGGER "${name.replaceAll('"', '""')}"`);
+  }
+  sqlite.exec(`
+    DROP INDEX coordination_requests_attention_scope;
+    DROP INDEX coordination_joins_attention_scope;
+    DROP INDEX coordination_requests_attention_requester;
+    DROP INDEX coordination_requests_attention_chatless_recipient;
+    DROP INDEX coordination_joins_attention_owner;
+    DROP TABLE coordination_attention_changes;
+CREATE INDEX coordination_requests_attention
+  ON coordination_requests(updated_at DESC, id DESC)
+  WHERE state IN ('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable');
+CREATE INDEX coordination_joins_attention
+  ON coordination_joins(updated_at DESC, id DESC)
+  WHERE state IN ('impossible', 'expired');
+    DELETE FROM _schema_version WHERE name IN (
+      '0065_project_coordination_attention.sql', '0066_coordination_attention_generations.sql', '0067_coordination_attention_scope.sql', '0068_coordination_attention_changes.sql'
+    );
+  `);
+}
+
 // Restore the published predecessor schema in a disposable current-state fixture
 // before adding historical injection rows or reopening for upgrade.
 export const removeAssistantIntakeSql = `
+  DROP TABLE chat_deletion_batch_members;
+  DROP TABLE chat_deletion_batches;
+  DELETE FROM _schema_version WHERE name IN ('0063_chat_deletion_batches.sql','0064_chat_deletion_batch_receipt_ownership.sql');
   ALTER TABLE branches DROP COLUMN assistant_draft_json;
   ALTER TABLE branches DROP COLUMN assistant_draft_revision;
   ALTER TABLE branches DROP COLUMN assistant_author_id;

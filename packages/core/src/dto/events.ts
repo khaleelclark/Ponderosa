@@ -32,7 +32,7 @@ export type WorkspaceEvent =
   | { type: "usage_changed"; projectId: string; agentId: string; conversationIds: string[]; seq: number; executionId?: string }
   | { type: "agent_event"; projectId: string; agentId: string; conversationIds: string[]; seq: number; eventType: string; category: "lifecycle" | "message" | "task" | "artifact" | "file" | "state" | "usage" | "progress"; executionId?: string }
   | { type: "runtime_capabilities_changed"; projectId: string; engineId: EngineId }
-  | { type: "provider_status_changed"; engineId?: EngineId }
+  | { type: "provider_status_changed"; engineId?: EngineId; usageCreditsInvalidated?: true; authenticationObserved?: true; creditRevokedThrough?: import("./provider-engine.js").ProviderCreditObservationDto }
   | { type: "push_subscription_changed"; deviceId: string; action: "upserted" | "deleted" }
   | { type: "push_delivery_changed"; notificationId: string; deviceId: string; action: "delivered" | "retry_scheduled" | "abandoned" };
 
@@ -50,6 +50,8 @@ export interface WorkspaceStreamStatusDto {
   reset: boolean;
   /** Client must refresh current projections instead of replaying pre-baseline events. */
   snapshot?: boolean;
+  /** Server explicitly serves one stable operator authority without proxy authentication. */
+  shareWorkspaceActivity?: true;
 }
 
 export interface ContextRolloverTriggeredEvent {

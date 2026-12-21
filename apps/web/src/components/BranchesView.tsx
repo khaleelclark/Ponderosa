@@ -43,7 +43,7 @@ import FileUploadOutlinedIcon from '@mui/icons-material/FileUploadOutlined';
 import AddIcon from '@mui/icons-material/Add';
 import {BranchPackageDialog} from './branches/BranchPackageDialog';
 import {AGENT_PACKAGE_MAX_BYTES,AGENT_PACKAGE_LIMIT_LABEL,INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength,type InstalledBranchPackage} from '@ponderosa/core';
-import {BranchSettings,BranchAvailability,useBranchAvailability} from './branches/BranchSettings';
+import {BranchSettings,BranchAvailability,branchAvailabilityControl,useBranchAvailability} from './branches/BranchSettings';
 import {BranchChats} from './branches/BranchChats';
 import {WorkspaceConnectionProvider} from './WorkspaceConnectionContext';
 import {useWorkspaceStream} from '../hooks/useWorkspaceStream';
@@ -144,6 +144,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   onError:reason=>setError(`Could not save sidebar preferences: ${(reason as Error).message}`),
  });
  const connection=useWorkspaceStream({projectPreferences:value=>preferenceWriter.current!.projectCanonical(value)});
+ const directoryRefreshMs=connection.status==='live'?30_000:10_000;
  const preferences=useWorkspacePreferences(preferenceWriter.current);
  useWorkspaceFont(preferences.data?.fontFamily);
  const onGlobal=(global:NonNullable<BranchRoute['global']>)=>{navigate({...route,global},false,()=>{if(!route.global)setProviderReturn(undefined);setMobileNavOpen(false)})};
@@ -188,20 +189,22 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const [preview,setPreview]=useState<DeploymentReview>();
  const [inspectorPane,setInspectorPane]=useState<'trigger'|'step'|'json'|'variables'>();
  const [inspectorTarget,setInspectorTarget]=useState<HTMLDivElement|null>(null);
- const [disableId,setDisableId]=useState<string>();
+ const [disableIntent,setDisableIntent]=useState<{id:string;compact:boolean;route:BranchRoute}>();
+ // The router changes identity only when it accepts a destination, including Back and Forward.
+ if(disableIntent&&disableIntent.route!==incomingRoute)setDisableIntent(undefined);
  const currentDraft=useRef(draft);currentDraft.current=draft;
  const workflowLeave=useRef<{kind:'save'|'discard';branchId:string;draft:Draft;revision:string;complete(success:boolean):void;attempt?:NonNullable<typeof preview>;discard?:DiscardIntent}>();
  const finishWorkflowLeave=(success=false,intent=workflowLeave.current)=>{if(!intent||workflowLeave.current!==intent)return;workflowLeave.current=undefined;intent.complete(success&&routeOwner.current.branchId===intent.branchId&&!routeOwner.current.global&&currentDraft.current.branchId===intent.branchId&&!pendingAdvanced.current&&draftRevision.current===savedDraft.current)};
  const draftHistory=useRef(emptyWorkflowHistory()),canvasViews=useRef(new Map<string,CanvasViewState>());
  const setDraft=(value:Draft|((draft:Draft)=>Draft),record=true)=>{const before=currentDraft.current,next=typeof value==='function'?value(before):value;if(record)draftHistory.current=recordWorkflowEdit(draftHistory.current,before,next);currentDraft.current=next;draftRevision.current=branchDraftRevision(next);workflowEdits.current++;updateDraft(next)};
  draftRevision.current=branchDraftRevision(draft);pendingAdvanced.current=advancedDirty;
- const branchPages=useInfiniteQuery({queryKey:['branches',search.trim(),preferences.data?.branchSort,preferences.data?.branchOrder],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestCollectionPage<BranchDto>('/api/branches?search='+encodeURIComponent(search.trim())+(pageParam?'&cursor='+encodeURIComponent(pageParam):'')),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,refetchInterval:5000});
+ const branchPages=useInfiniteQuery({queryKey:['branches',search.trim(),preferences.data?.branchSort,preferences.data?.branchOrder],initialPageParam:undefined as string|undefined,queryFn:({pageParam,signal})=>requestCollectionPage<BranchDto>('/api/branches?search='+encodeURIComponent(search.trim())+(pageParam?'&cursor='+encodeURIComponent(pageParam):''),true,signal),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,refetchInterval:directoryRefreshMs});
  const organizedIds=[...new Set([...(preferences.data?.starredResourceIds??[]).filter(id=>id.startsWith('branch:')),...(preferences.data?.branchFolders??[]).flatMap(folder=>folder.branchIds.map(id=>`branch:${id}`))])].sort();
  const organizedKey=JSON.stringify([organizedIds,preferences.data?.branchSort,preferences.data?.branchOrder]);
- const organized=useQuery({queryKey:['branches','organized',search.trim(),organizedKey],enabled:Boolean(preferences.data&&organizedIds.length),queryFn:()=>requestJson<BranchDto[]>('/api/branches?section=organized&search='+encodeURIComponent(search.trim())),refetchInterval:5000});
+ const organized=useQuery({queryKey:['branches','organized',search.trim(),organizedKey],enabled:Boolean(preferences.data&&organizedIds.length),queryFn:({signal})=>requestJson<BranchDto[]>('/api/branches?section=organized&search='+encodeURIComponent(search.trim()),{signal}),refetchInterval:directoryRefreshMs});
  const branches={...branchPages,data:branchPages.data?Array.from(new Map([...(organized.data??[]),...branchPages.data.pages.flatMap(page=>page.items)].map(branch=>[branch.id,branch])).values()):undefined};
  const branchUnread=useNotificationProjection([],[],[],Boolean(branches.data),branches.data?.map(branch=>branch.id)??[]);
- const contextList=useQuery({queryKey:['branch-chats',draft.branchId],queryFn:()=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const contextList=useQuery({queryKey:['branch-chats',draft.branchId],queryFn:({signal})=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats`,{signal}),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const selectedContext=useQuery({queryKey:['branch-context',draft.chatId],queryFn:()=>requestJson<Context>(`/api/branches/contexts/${draft.chatId}`),enabled:Boolean(draft.chatId)});
  const setTab=(next:BranchRoute['tab'])=>{
   const owner=route.chatId?client.getQueryData<Context>(['branch-chat-owner',route.chatId]):undefined;
@@ -212,7 +215,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  };
  const contexts={...contextList,data:[...(contextList.data??[]),...(selectedContext.data&&!contextList.data?.some(c=>c.id===selectedContext.data!.id)?[selectedContext.data]:[])]};
  const engines=useQuery({queryKey:['engines'],queryFn:()=>realApi.listEngines()});
- const agents=useQuery({queryKey:['branch-agents',draft.branchId],queryFn:()=>requestCollectionPage<import('@ponderosa/core').AgentDto>(`/api/branches/${draft.branchId}/agents?limit=100`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const agents=useQuery({queryKey:['branch-agents',draft.branchId],queryFn:({signal})=>requestCollectionPage<import('@ponderosa/core').AgentDto>(`/api/branches/${draft.branchId}/agents?limit=100`,true,signal),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const attention=useBranchAttention(route,navigate);
  const filterKey=route.executionFilters?.join(',')??'';
  const [historyFilter,setHistoryFilter]=useState({key:filterKey,revision:0});
@@ -222,10 +225,10 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const histories=useInfiniteQuery({
   queryKey:['branch-executions',draft.branchId,filterKey,filterRevision],
   initialPageParam:undefined as string|undefined,
-  queryFn:({pageParam})=>{
+  queryFn:({pageParam,signal})=>{
    const params=new URLSearchParams(pageParam?{before:pageParam}:undefined);
    for(const state of route.executionFilters??[])params.append('state',state);
-   return requestJson<BranchExecutionDto[]>(`/api/branches/${draft.branchId}/executions?${params}`);
+   return requestJson<BranchExecutionDto[]>(`/api/branches/${draft.branchId}/executions?${params}`,{signal});
   },
   getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId),refetchInterval:3000,
  });
@@ -243,9 +246,9 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const executionChats=useQuery({queryKey:['branch-execution-chats',draft.branchId,executionId],queryFn:()=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats?executionId=${encodeURIComponent(executionId)}`),enabled:Boolean(draft.branchId&&executionId&&tab==='executions'&&detail.data?.execution.id===executionId&&detail.data.execution.branchId===draft.branchId),refetchInterval:5000});
  const pinned=useQuery({queryKey:['branch-version',detail.data?.execution.versionId],queryFn:()=>requestJson<BranchVersionDto>(`/api/branches/${detail.data!.execution.branchId}/versions/${detail.data!.execution.versionId}`),enabled:Boolean(detail.data?.execution.versionId)});
  const [historyBranch,setHistoryBranch]=useState<string>(),[validationRequest,setValidationRequest]=useState(0);
- useEffect(()=>{setHistoryBranch(undefined);setInspectorPane(undefined);setDisableId(undefined);setValidationRequest(0);setProviderReturn(undefined)},[draft.branchId]);
+ useEffect(()=>{setHistoryBranch(undefined);setInspectorPane(undefined);setDisableIntent(undefined);setValidationRequest(0);setProviderReturn(undefined)},[draft.branchId]);
  const versions=useInfiniteQuery({queryKey:['branch-versions',draft.branchId],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestJson<BranchVersionSummaryDto[]>(`/api/branches/${draft.branchId}/versions${pageParam?'?before='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId)&&historyBranch===draft.branchId});
- const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:()=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:({signal})=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`,{signal}),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const current=selectedBranch.data;
  const inactiveDraft=current?.assistantDraftRevision!==undefined&&current.enabled===false;
  const [activationOpen,setActivationOpen]=useState(false);
@@ -263,6 +266,10 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  });
  useEffect(()=>{setActivationOpen(false);setTestBinding(undefined);setTestTaskId('')},[draft.branchId]);
  const availability=useBranchAvailability(current?.id);
+ const availabilityPending=availability.pending;
+ const disableFeedback=disableIntent?.compact&&availability.variables?.confirmation===disableIntent?availability:undefined;
+ useBranchDraftGuard(`branch-availability:${current?.id}`,Boolean(availability.isPending&&
+  availability.variables?.id===route.branchId&&!route.global&&(!availability.variables?.confirmation||disableFeedback)));
  useEffect(()=>{if(current)void client.invalidateQueries({queryKey:['branch-settings',current.id]})},[current?.id,current?.versionId,client]);
  const publishedVersion=useQuery({queryKey:['branch-version',current?.versionId],queryFn:()=>requestJson<BranchVersionDto>(`/api/branches/${current!.id}/versions/${current!.versionId}`),enabled:Boolean((preview||tab==='settings')&&current?.versionId)});
  const dirty=advancedDirty||Boolean(savedDraft.current&&savedDraft.current!==draftRevision.current);
@@ -295,9 +302,11 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   useEffect(()=>{if(loading||!current||current.id!==draft.branchId||current.versionId===draft.expectedVersionId||deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===current.id)return;if(renameId===current.id)return;if(dirty){setDeployedUpdate({branch:current,reason:'dirty'});return;}setDeployedUpdate(undefined);void select(current,true,draftRevision.current)},[current?.id,current?.versionId,draft.branchId,draft.expectedVersionId,dirty,deployedUpdate?.reason,renameId,loading]);
  useEffect(()=>{let cancelled=false,stopOwner:(()=>void)|undefined;
   if(!route.branchId&&!route.executionId){selection.current++;draftHistory.current=emptyWorkflowHistory();setDraft(emptyDraft(),false);savedDraft.current=undefined;setAdvancedDirty(false);setLoading(false);setOpeningLink(false);return;}
+  const controller=new AbortController();
+  const openingRead={signal:controller.signal,foreground:true};
   setOpeningLink(Boolean(route.executionId&&!draft.branchId)||route.branchId!==draft.branchId);
   void(async()=>{try{
-   const executionBranchId=route.executionId?(await requestJson<BranchExecutionDetailDto>(`/api/branch-executions/${encodeURIComponent(route.executionId)}`)).execution.branchId:undefined;
+   const executionBranchId=route.executionId?(await requestJson<BranchExecutionDetailDto>(`/api/branch-executions/${encodeURIComponent(route.executionId)}`,openingRead)).execution.branchId:undefined;
    if(cancelled)return;
    const id=executionBranchId??route.branchId!;
    if(route.branchId!==id){navigate({...route,branchId:id},true);return;}
@@ -310,7 +319,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    if(chatId&&(!route.workspace||route.workspace.kind==="conversation"&&route.workspace.conversationId===chatId)){
     // Remain active across the workspace snapshot's cancel/invalidate fence.
     // Consume its signal so the generic GET coalescer cannot reuse pre-baseline HTTP.
-    const observer=new QueryObserver<BranchContextDto>(client,{queryKey:["branch-chat-owner",chatId],queryFn:({signal})=>requestJson<BranchContextDto>(`/api/branches/contexts/${chatId}`,{signal}),retry:false});
+    const observer=new QueryObserver<BranchContextDto>(client,{queryKey:["branch-chat-owner",chatId],queryFn:({signal})=>requestJson<BranchContextDto>(`/api/branches/contexts/${chatId}`,{signal,foreground:true}),retry:false});
     let generation:number|undefined,dispatch:((chat:BranchContextDto)=>void)|undefined;
     const observe=()=>{
      const result=observer.getCurrentResult();
@@ -324,11 +333,11 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     stopOwner=()=>{unsubscribe();observer.destroy();stopOwner=undefined;};
     ownerReady=()=>{
      generation=selection.current;
-     dispatch=chat=>{void Promise.all([client.prefetchQuery({queryKey:queryKeys.projects.detail(chat.projectId),queryFn:()=>realApi.getProject(chat.projectId)}),prefetchConversationWorkspace(client,chat.id,chat.projectId,realApi)]).catch(()=>{/* Existing workspace queries display their normal errors. */});};
+     dispatch=chat=>{void Promise.all([client.prefetchQuery({queryKey:queryKeys.projects.detail(chat.projectId),queryFn:({signal})=>realApi.getProject(chat.projectId,{signal:AbortSignal.any([signal,controller.signal]),foreground:true})}),prefetchConversationWorkspace(client,chat.id,chat.projectId,realApi)]).catch(()=>{/* Existing workspace queries display their normal errors. */});};
      observe();
     };
    }
-   const branch=await requestJson<BranchDto>(`/api/branches/${encodeURIComponent(id)}`);
+   const branch=await requestJson<BranchDto>(`/api/branches/${encodeURIComponent(id)}`,openingRead);
    if(!cancelled){
     const selected=select(branch,true);
     ownerReady?.();
@@ -337,7 +346,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     }else stopOwner?.();
    }
   }catch(e){stopOwner?.();if(!cancelled){setLoading(false);setWorkflowReadError({owner:route.branchId??`execution:${route.executionId??''}`,error:e});setOpeningLink(false)}}})();
-  return()=>{cancelled=true;stopOwner?.();selection.current++};
+  return()=>{cancelled=true;controller.abort();stopOwner?.();selection.current++};
  },[route.branchId,route.executionId,openingAttempt,diagnosticId]);
  const deploymentPayload=(startedDraft:Draft):DeployBranchRequest=>{
   const {persistedDraft,...input}=startedDraft;
@@ -432,7 +441,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const runAccepted=Boolean(run.isSuccess&&run.data?.branchId===draft.branchId);
  const runUnconfirmed=Boolean(run.isError&&run.variables?.branchId===draft.branchId&&!(run.error instanceof ApiRequestError&&run.error.status>=400&&run.error.status<500));
  const runInputError=unicodeCodePointLength(normalizeCanonicalText(input))>INLINE_TEXT_MAX_CODE_POINTS?'Run Input · maximum 10,000 characters · larger input: managed artifact reference':undefined;
- const runUnavailable=!current&&selectedBranch.isPending?'Checking workflow availability…':selectedBranch.error?'Workflow availability could not be verified. Retry loading the workflow.':availability.isPending?'Workflow availability is changing.':!current?.versionId?'Publish the workflow before running it.':inactiveDraft&&(dirty||draft.persistedDraft)?'Publish the current draft before testing.':current.enabled===false&&!inactiveDraft?'Enable the workflow to run it.':lifecycle.data?.deleting?'This workflow is being deleted.':undefined;
+ const runUnavailable=!current&&selectedBranch.isPending?'Checking workflow availability…':selectedBranch.error?'Workflow availability could not be verified. Retry loading the workflow.':availabilityPending?'Workflow availability is changing.':!current?.versionId?'Publish the workflow before running it.':inactiveDraft&&(dirty||draft.persistedDraft)?'Publish the current draft before testing.':current.enabled===false&&!inactiveDraft?'Enable the workflow to run it.':lifecycle.data?.deleting?'This workflow is being deleted.':undefined;
  const needsFirstStep=!draft.definition.steps.length&&!draft.definition.controls.length;
  const requestFirstStep=()=>setFirstStepRequest(previous=>({selection:selection.current,count:previous.count+1}));
  const openRun=()=>{
@@ -684,12 +693,34 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const sidebarPanel=(drawer:boolean)=>route.global?<SettingsSidebarPanel route={{kind:'settings',section:branchSettingsSection(route.global)}} version={health.data?.version} onNavigate={next=>{if(next.kind==='settings')onGlobal(next.section??'general')}} hrefForRoute={next=>branchRoutePath({...route,global:next.kind==='settings'?next.section??'general':undefined})}/>:workflowPanel(drawer);
  const ownedInspector=Boolean(draft.branchId&&route.branchId===draft.branchId&&!route.global);
  const availabilityLocked=!current||Boolean(selectedBranch.error||lifecycle.error)||!lifecycle.data||lifecycle.data.deleting||lifecycle.data.updates.length>0;
+ const availabilityAction=`availability:${current?.id}`;
+ const changeAvailability=(enabled:boolean,confirmation?:NonNullable<typeof disableIntent>)=>{
+  if(!current||inactiveDraft||availabilityLocked||availabilityPending||current.enabled===enabled)return;
+  const id=current.id;
+  return once(availabilityAction,()=>availability.mutateAsync({id,enabled,confirmation}).then(branch=>{
+   const present=currentDraft.current;
+   if(!enabled&&routeOwner.current.branchId===id&&present.branchId===id&&
+    branch.assistantDraftRevision!==undefined&&present.expectedDraftRevision===draft.expectedDraftRevision){
+    const next={...present,expectedDraftRevision:branch.assistantDraftRevision};
+    if(draftRevision.current!==savedDraft.current||pendingAdvanced.current)setDraft(next,false);else resetWorkflowBaseline(next,true);
+   }
+   if(confirmation)setDisableIntent(active=>active===confirmation?undefined:active);
+  }).catch(()=>{}).finally(()=>actionLocks.current.delete(availabilityAction)));
+ };
+ const availabilityControl=!inactiveDraft&&current?.versionId?branchAvailabilityControl(
+  trigger.data?.id===current.triggerId&&trigger.data?{...current,triggerEnabled:trigger.data.enabled}:current,
+  availability,availabilityLocked,(compact=false)=>{
+   if(availabilityLocked||availabilityPending||actionLocks.current.has(availabilityAction))return;
+   if(current.enabled===false)changeAvailability(true);
+   else setDisableIntent({id:current.id,compact,route:incomingRoute});
+  },
+ ):undefined;
  const externalPane=
   discardIntent&&discardIntent.branchId===route.branchId?'discard':
   preview?'review':
   activationOpen&&inactiveDraft?'activate':
   runOpen?'run':
-  disableId&&disableId===current?.id?'disable':
+  disableIntent&&disableIntent.id===current?.id?'disable':
   renameId&&renameId===draft.branchId?'rename':
   historyBranch&&historyBranch===draft.branchId?'history':undefined;
  const variablesSettingsRoute={...route,tab:'settings',settingsSection:'variables'} as const;
@@ -808,7 +839,16 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    </Stack>
   </ConfirmDialog>;
  const disableForm=(
-  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow" confirmDisabled={availabilityLocked||current?.enabled===false} onCancel={()=>setDisableId(undefined)} onConfirm={()=>{if(!current||availabilityLocked||current.enabled===false||availability.isPending)return;setDisableId(undefined);availability.mutate({id:current.id,enabled:false},{onSuccess:branch=>{if(routeOwner.current.branchId===branch.id&&branch.assistantDraftRevision!==undefined){const next={...currentDraft.current,expectedDraftRevision:branch.assistantDraftRevision};if(dirty)setDraft(next,false);else resetWorkflowBaseline(next,true)}}})}}>
+  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow"
+   pending={disableFeedback?.isPending} pendingLabel="Saving availability…"
+   error={disableFeedback?.error?.message}
+   confirmDisabled={availabilityLocked||current?.enabled===false||availabilityPending}
+   onCancel={()=>setDisableIntent(active=>active===disableIntent?undefined:active)}
+   onConfirm={()=>{
+    if(!disableIntent||availabilityLocked||availabilityPending||actionLocks.current.has(availabilityAction))return;
+    if(!disableIntent.compact){setDisableIntent(undefined);return changeAvailability(false);}
+    return changeAvailability(false,disableIntent);
+   }}>
    <Typography>Disabling blocks new manual and automatic runs. Runs already in progress continue.</Typography>
   </ConfirmDialog>);
  const renameForm=<TextInputDialog inWorkflowInspector key={renameId} open title="Rename Workflow" label="Workflow Name" confirmLabel="Apply To Draft" initialValue={draft.definition.name} pending={review.isPending||deploy.isPending} validate={validateWorkflowName} helperText="Review and publish to apply this name." onCancel={()=>setRenameId(undefined)} onConfirm={applyRename}/>;
@@ -849,7 +889,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   <input ref={workflowImportInput} hidden type="file" accept=".json,application/json" onChange={e=>{if(mobileNavOpen)closeMobileNavigation();void importFile(e.target.files?.[0]);e.target.value=''}}/>
   <Box component="a" href="#main-content" sx={{position:'absolute',left:8,top:-80,zIndex:1500,p:1,bgcolor:'background.paper','&:focus':{top:8}}}>Skip to main content</Box>
   <Box component="main" id="main-content" tabIndex={-1} sx={{position:'relative',minWidth:0,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',...(dirty&&!route.global&&route.branchId===draft.branchId?{'&::after':{content:'""',position:'absolute',inset:0,border:'1px solid',borderColor:'warning.main',pointerEvents:'none',zIndex:1}}:{})}}>
-   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={!inactiveDraft&&current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={!inactiveDraft&&current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&(inactiveDraft||runUnconfirmed&&run.variables?.test)?'Test once':current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={inactiveDraft?undefined:current?.versionId?<BranchAvailability branch={trigger.data?.id===current.triggerId&&trigger.data?{...current,triggerEnabled:trigger.data.enabled}:current} mutation={availability} disabled={availabilityLocked} onDisable={()=>setDisableId(current.id)}/>:current&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
+   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={!inactiveDraft&&current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={!inactiveDraft&&current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&(inactiveDraft||runUnconfirmed&&run.variables?.test)?'Test once':current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={availabilityControl?<BranchAvailability control={availabilityControl}/>:!inactiveDraft&&current&&!current.versionId&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} availabilityToggle={availabilityControl&&{label:'Workflow enabled',...availabilityControl,onToggle:()=>availabilityControl.onToggle(true)}} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
    {inactiveDraft&&!diagnosticId&&!route.global&&route.branchId===current.id&&!openingWorkspace&&<Stack direction="row" gap={.5} useFlexGap flexWrap="wrap" alignItems="center" sx={{px:1.5,py:.5,borderBottom:1,borderColor:"divider",flexShrink:0}}>
     <Chip size="small" label={current.versionId&&!draft.persistedDraft&&!dirty?'Published · inactive':'Draft'}/>
     {tab==='workflow'&&dirty&&<Button size="small" disabled={advancedDirty||savedAssistantDraft.isPending||review.isPending||deploy.isPending||discard.isPending||loading}
@@ -866,7 +906,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    <WorkspaceQueryError initial={failedOpening} read={{owner:`workflow:${workflowReadOwner}`,resource:"Workflow",error:workflowReadError&&workflowReadError.owner===workflowReadOwner?workflowReadError.error:undefined,hasData:Boolean(route.branchId&&draft.branchId===route.branchId),success:Boolean(route.branchId&&draft.branchId===route.branchId&&!workflowReadError),retry:()=>{if(failedOpening){setOpeningLink(true);setOpeningAttempt(value=>value+1);return;}return reloadWorkflow(route.branchId!)}}}/>
 
 
-   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)??document.getElementById('branch-view-picker')}
+   <WorkflowInspector open={Boolean(activePane)} pane={activePane} mobile={mobileWorkspace} focusOwner={incomingRoute} restoredFocus={restoredInspectorFocus} fallbackFocus={()=>document.getElementById(`branch-${tab}-tab`)??document.getElementById('branch-view-picker')}
     content={<><Box ref={setInspectorTarget} hidden={!localInspector} sx={{height:'100%',minHeight:0}}/>{externalPane&&<Box key={externalPane} sx={{height:'100%',minHeight:0}}>{inspectorContent}</Box>}</>}>
    {route.global&&(preferences.data?<LazyBranchGlobalSettings view={route.global} preferences={preferences.data} engines={engines.data??[]} colorMode={colorMode} onToggleColorMode={onToggleColorMode} onClose={()=>navigate({...route,global:undefined})} returnToStep={Boolean(providerReturn&&providerReturn===draft.branchId)}/>:preferences.error?<WorkspaceQueryError initial read={workspaceRead("workspace","Preferences",preferences,false)}/>:<Typography role="status">Loading settings…</Typography>)}
    {(!route.global||Boolean(providerReturn&&providerReturn===draft.branchId))&&<Stack hidden={Boolean(route.global)} spacing={home||tab==='workflow'||tab==='executions'?0:{xs:1.5,md:2}} sx={{display:route.global?'none':undefined,p:home||tab==='workflow'||tab==='executions'?0:tab==='chats'?1:{xs:1.5,sm:2,md:3},flex:1,minWidth:0,minHeight:0,overflowY:home||tab==='workflow'||tab==='chats'||tab==='executions'?'hidden':'auto',overflowX:'hidden'}}>

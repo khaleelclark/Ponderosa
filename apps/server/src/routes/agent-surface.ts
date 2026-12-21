@@ -24,6 +24,7 @@ type CommunicationRoutes = Parameters<typeof registerAgentCommunicationRoutes>[1
 
 interface AgentSurfaceContext {
   opts: CreateServerOptions;
+  liveSseClosures: Set<() => void>;
   pocketVoice: Parameters<typeof registerVoiceReplyRoutes>[1]["pocketVoice"];
   store: AgentEventsInput["store"];
   coordinationV3: AgentEventsInput["coordinationV3"];
@@ -251,7 +252,7 @@ registerAgentRequestCommandRoutes(app, {
   notifyScheduler: notifyScheduler,
 });
 
-registerVoiceReplyRoutes(app, {pocketVoice: context.pocketVoice, store, coordinationV3, activeRuns, agentMessageCapabilities, capabilityOwnsAuthoritativeRun, publish,
+registerVoiceReplyRoutes(app, {liveSseClosures: context.liveSseClosures, pocketVoice: context.pocketVoice, store, coordinationV3, activeRuns, agentMessageCapabilities, capabilityOwnsAuthoritativeRun, publish,
   memoryPorts: {store, opts, unavailable: (projectId, agentId, conversationId) => deletingProjectIds.has(projectId) ||
     !!agentId && deletingAgentIds.has(agentId) || !!conversationId && deletingConversationIds.has(conversationId)},
 });

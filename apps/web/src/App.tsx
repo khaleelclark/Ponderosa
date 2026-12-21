@@ -10,7 +10,7 @@ import {
   useTheme,
 } from "@mui/material";
 import type { ConversationDto } from "@ponderosa/core";
-import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { createClientId } from "./clientId";
@@ -40,6 +40,7 @@ import {
   useAgent,
   useNotifications,
   useProjects,
+  useRoutedProject,
   useWorkspacePreferences,
 } from "./hooks/queries";
 import { reconcileDeletedProjectClientState, useWorkspaceStream } from "./hooks/useWorkspaceStream";
@@ -191,8 +192,17 @@ export default function App({
       navigate({ kind: "home" }, { replace: true });
     }
   };
+  const assistantRoute = route.kind === "assistant";
   const workspaceConnection = useWorkspaceStream({
+    // The embedded Assistant owns the live Branches feed while this route is open.
+    paused: assistantRoute,
     onProjectDeleted: reconcileDeletedProject,
+    onConversationDeleted: (projectId, conversationId) => {
+      const current = routeRef.current;
+      if (current.kind === "conversation" && current.projectId === projectId && current.conversationId === conversationId) {
+        navigate({ kind: "home" }, { replace: true });
+      }
+    },
     projectPreferences: value => preferencesWriter.current!.projectCanonical(value),
   });
   const [sidebarPresentation, setSidebarPresentation] = useState(() => {
@@ -207,16 +217,13 @@ export default function App({
   const projectsQuery = useProjects();
   const routedAgentQuery = useAgent(route.kind === "agent" ? route.agentId : undefined);
   const projectPage = projectsQuery.data ?? [];
-  const routedProjectQuery = useQuery({
-    queryKey: queryKeys.projects.detail(routedProjectId),
-    queryFn: () => api.getProject(routedProjectId ?? ""),
-    enabled: Boolean(routedProjectId) &&
-      !projectPage.some(project => project.id === routedProjectId),
+  const routedProjectQuery = useRoutedProject(routedProjectId, {
+    enabled: !projectPage.some(project => project.id === routedProjectId),
     retry: false,
   });
   const enginesQuery = useEngines();
   const preferencesQuery = useWorkspacePreferences(preferencesWriter.current);
-  const notificationsQuery = useNotifications();
+  const notificationsQuery = useNotifications(assistantRoute ? 15_000 : false);
   const triggerPushCleanup = useRef<() => void>(() => undefined);
   const projectOrder = preferencesQuery.data?.projectOrder ?? [];
   const projects = [
@@ -496,7 +503,7 @@ export default function App({
         engine.enabled !== false && Boolean(engine.providerUsageCommand)
       )?.id;
   const preferenceFeedback = useRef(new PreferenceSaveFeedback());
-  const reportPreferenceSave = () => preferenceSaveReporter({notify,namespace:productApiPath("/api/workspace/preferences"),incident:createClientId("preference-feedback-"),acknowledge:true});
+  const reportPreferenceSave = () => preferenceSaveReporter({notify,namespace:productApiPath("/api/workspace/preferences"),incident:createClientId("preference-feedback-")});
   const savePreferences = (patch: Partial<typeof preferences>) => {
     void preferenceFeedback.current.track(patch,
       preferencesWriter.current!.enqueueAndWait(patch), reportPreferenceSave(), true, preferences).catch(() => {});

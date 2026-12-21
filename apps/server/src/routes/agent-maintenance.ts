@@ -132,7 +132,7 @@ export function registerAgentMaintenanceRoutes(
       const current = store.getAgent(request.params.id);
       if (!current) return reply.code(404).send({ error: "agent not found" });
       const body = request.body ?? {};
-      const allowedFields = new Set(["title", "expectedTitle", "role", "activeEngine", "model", "effort", "speed", "workingCopyMode", "managementPermissions", "expectedRuntimeSettings"]);
+      const allowedFields = new Set(["title", "expectedTitle", "role", "expectedRole", "activeEngine", "model", "effort", "speed", "workingCopyMode", "managementPermissions", "expectedRuntimeSettings"]);
       if (Object.keys(body).some((key) => !allowedFields.has(key))) {
         return reply.code(400).send({ error: "unknown agent field" });
       }
@@ -153,6 +153,14 @@ export function registerAgentMaintenanceRoutes(
       if (body.expectedTitle !== undefined) {
         if (typeof body.expectedTitle !== "string" || typeof body.title !== "string") return reply.code(400).send({error:"An exact saved name and a name change are required"});
         if (body.expectedTitle !== current.title) return reply.code(409).send({error:"Name changed. Reload saved settings before saving."});
+      }
+      if (body.expectedRole !== undefined) {
+        if ((body.expectedRole !== null && typeof body.expectedRole !== "string") || body.role === undefined) {
+          return reply.code(400).send({ error: "An exact saved role and a role change are required" });
+        }
+        if (body.expectedRole !== (current.role ?? null)) {
+          return reply.code(409).send({ error: "Agent Role changed. Reload saved settings before saving." });
+        }
       }
       if (body.role !== undefined) {
         try { body.role = normalizeAgentRole(body.role) ?? null; }
@@ -258,7 +266,7 @@ export function registerAgentMaintenanceRoutes(
         if (speedError) return reply.code(400).send({ error: speedError });
         runtimePatch = { activeEngine, model: model ?? null, effort: effort ?? null, speed: speed ?? null };
       }
-      const { expectedRuntimeSettings: _baseline, expectedTitle: _titleBaseline, ...patch } = body;
+      const { expectedRuntimeSettings: _baseline, expectedTitle: _titleBaseline, expectedRole: _roleBaseline, ...patch } = body;
       const agent = store.updateAgent(request.params.id, {
         ...patch,
         workingCopyMode: undefined,

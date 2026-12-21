@@ -331,11 +331,14 @@ test('a reused Codex session can select Fast then Standard without changing ordi
       const m=JSON.parse(line);if(m.id===undefined)return;seen.requests.push(m);fs.writeFileSync('seen.json',JSON.stringify(seen));
       const result=m.method==='initialize'?{userAgent:'ponderosa/0.143.0 (Ubuntu 26.4.0; x86_64) unknown (ponderosa; 1.0.0)'}:m.method==='turn/start'?{turn:{id:'turn'}}:{thread:{id:'thread'},model:'fixture'};
       console.log(JSON.stringify({id:m.id,result}));
+      if(m.method==='thread/start')console.log(JSON.stringify({method:'account/updated'}));
     });
   `);
+  let accountChanges = 0;
   const session = await new CodexAdapter({ bin: process.execPath, killGraceMs: 50 }).openSession({ cwd: root, model: 'fixture', history: [],
-    signal: new AbortController().signal, onRuntimeSpawned: handle => handles.push(handle) });
+    signal: new AbortController().signal, onRuntimeSpawned: handle => handles.push(handle), onProviderAccountChanged: () => accountChanges++ });
   try {
+    await until(()=>accountChanges===1,'managed native account update');
     for (const speed of ['standard', 'fast', 'standard']) await session.startTurn({ prompt: 'Fixture', speed });
     const seen = JSON.parse(await readFile(path.join(root, 'seen.json'), 'utf8'));
     assert.ok(seen.args.includes('features.fast_mode=true'));
@@ -826,6 +829,7 @@ test('cold Compact uses a future retained normal contract without task replay',{
   f.capabilities.commands.push({name:'compact',description:'Controlled structured compaction',source:'adapter-implemented',acceptsArguments:false,insertText:'/compact',status:'available',invocation:'runtime'});
   const turns=f.turns.length;
   await f.reopen();
+  f.ok(await f.api('POST','/api/engines/codex/recheck'));
   const result=f.ok(await f.api('POST',`/api/agents/${agent.id}/provider-commands`,{name:'compact'}));
   assert.equal(result.outcome,'completed');assert.equal(f.commands.at(-1).sessionId,session.sessionId);
   assert.equal(f.turns.length,turns);assert.equal(store.resumeSessionState(agent.id).sessionId,session.sessionId);
@@ -1425,4 +1429,350 @@ test('UI026 later uncertain generation reconstructs past an unaccepted historica
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM context_rollovers WHERE agent_id=?').get(agent.id).n,2);assert.equal(f.commands.length,1);assert.equal(f.turns.length,4);
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,onProviderOpen:()=>{if(failOpen){failOpen=false;throw Error('Controlled historical replacement open failure');}},
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},providerCommandResult:()=>({outcome:'completed'})});
+});
+
+test('Codex credits preserve exact decimals and accept only the authoritative bucket', async () => {
+  const { projectProviderUsage } = await import('../../apps/server/dist/provider-success-projection.js');
+  const { PROVIDER_USAGE_LIMIT_STATES } = await import('@ponderosa/core');
+  const primary = { usedPercent: 100, windowDurationMins: 10080, resetsAt: 2000000000 };
+  const credits = { hasCredits: true, unlimited: false, balance: '+001234.5678' };
+  const bucket = { limitId: 'codex', primary, credits, rateLimitReachedType: 'rate_limit_reached' };
+  const normalize = data => normalizeCodexProviderUsage({account: {email: 'fixture@example.invalid'}}, data);
+  const read = data => projectProviderUsage(normalize(data), 'codex');
+  for (const extras of [credits, {...credits, balance: '-2.00'}]) {
+    const data = read({
+      rateLimits: {...bucket, credits: {...credits, balance: '7.00'}},
+      rateLimitsByLimitId: {codex: bucket, codex_other: {primary, credits: extras}},
+      rateLimitResetCredits: {availableCount: 94},
+    });
+    assert.deepEqual(data.credits, credits, 'a canonical balance stays exact and is never added or replaced');
+    assert.equal(data.rateLimitReachedType, 'rate_limit_reached');
+    assert.deepEqual(data.windows.map(window => window.limitId), ['codex', undefined]);
+  }
+  for (const value of [credits, {...credits, balance: '0'}, {...credits, balance: '-4.15'},
+      {hasCredits: true, unlimited: true, balance: null}, {hasCredits: false},
+      null, false, {hasCredits: 'yes', unlimited: 0, balance: 'Infinity'}]) {
+    const result = read({rateLimits: {...bucket, credits: value}});
+    assert.equal(result.windows[0].usedPercent, 100);
+    if (value?.balance === null) assert.deepEqual(result.credits, {hasCredits:true, unlimited:true});
+    else if (value && typeof value.hasCredits === 'boolean') assert.deepEqual(result.credits, value);
+    else assert.equal(result.credits, undefined);
+  }
+  for (const balance of ['1e6', '12\n', '9'.repeat(81), 7, null, '<not money>']) {
+    const result = read({rateLimits: {...bucket, credits: {...credits, balance}}});
+    assert.deepEqual(result.credits, {hasCredits:true, unlimited:false});
+  }
+  for (const classification of [...PROVIDER_USAGE_LIMIT_STATES, null, 'unknown', 7]) {
+    const result = read({rateLimits: {...bucket, rateLimitReachedType: classification}});
+    assert.equal(result.rateLimitReachedType, PROVIDER_USAGE_LIMIT_STATES.includes(classification) ? classification : undefined);
+  }
+  for (const rateLimitsByLimitId of [
+    {other: {limitId:'other', primary, credits}},
+    {codex: {...bucket, limitId:'other'}},
+    {codex: bucket, alias: bucket},
+  ]) {
+    const data = read({rateLimits: bucket, rateLimitsByLimitId});
+    assert.ok(data.windows.length);
+    assert.equal(data.credits, undefined);
+    assert.equal(data.rateLimitReachedType, undefined);
+  }
+  assert.equal(read({rateLimits: {...bucket, spendControlReached: true}}).rateLimitReachedType, undefined);
+  const clean = normalize({rateLimits: bucket});
+  for (const unsafe of [
+    5, {unknown: 'private'},
+    Object.defineProperty({}, 'balance', { enumerable:true, get: () => assert.fail('accessor invoked') }),
+  ]) {
+    const result = projectProviderUsage({...clean, credits:unsafe}, 'codex');
+    assert.equal(result.credits, undefined);
+    assert.deepEqual(result.windows, clean.windows);
+  }
+  const claude = projectProviderUsage({...clean, provider:'claude'}, 'claude');
+  assert.equal(claude.credits, undefined);
+  assert.equal(claude.rateLimitReachedType, undefined);
+  assert.equal(claude.windows[0].limitId, undefined);
+});
+
+test('Codex credit account checks use only read-only account RPC and close the owned process', { timeout: 15000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-credit-account-rpc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root,'app-server'), `
+    const {appendFileSync,readFileSync}=require('node:fs');
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      const {id,method,params}=JSON.parse(line);
+      if(id===undefined)return;
+      appendFileSync('methods',JSON.stringify({method,params})+'\\n');
+      let result;
+      if(method==='initialize')result={userAgent:'codex/0.170.0'};
+      else if(method==='account/read'&&params.refreshToken===false){
+        result=JSON.parse(readFileSync('account','utf8'));
+        if(result.account.id==='fixture-b')console.log(JSON.stringify({method:'account/updated'}));
+      }
+      else process.exit(1);
+      console.log(JSON.stringify({id,result}));
+    });
+  `);
+  const adapter = new CodexAdapter({ bin:process.execPath, sandboxMode:'read-only', killGraceMs:50 });
+  const handles = [];
+  let accountChanges = 0;
+  const options = {cwd:root, signal:new AbortController().signal, onRuntimeSpawned:handle=>handles.push(handle),
+    onProviderAccountChanged:()=>accountChanges++};
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-a'}}));
+  const first = await adapter.readProviderUsageAccountIdentity(options);
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'chatgpt',id:'fixture-b'}}));
+  const second = await adapter.readProviderUsageAccountIdentity(options);
+  assert.notEqual(first.fingerprint,second.fingerprint);
+  assert.equal(second.accountLabel,undefined);
+  assert.equal(accountChanges,1);
+  await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'apiKey'}}));
+  await assert.rejects(adapter.readProviderUsageAccountIdentity(options), { code:'invalid_provider_response' });
+  const requests = (await readFile(path.join(root,'methods'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','initialize','account/read']);
+  assert.ok(handles.every(handle=>!handle.isAlive()));
+});
+
+test('a proactive Codex auth failure revokes its captured credit proof while preserving the auth fallback', async t => {
+  const { EngineAuthStatusCache } = await import('../../apps/server/dist/engine-auth-cache.js');
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const changes = [];
+  let duplicateRevocations = 0, probes = 0, quotaReads = 0;
+  const usage = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,()=>duplicateRevocations++);
+  t.after(() => usage.shutdown());
+  const auth = new EngineAuthStatusCache(id=>changes.push({id}), id=>{
+    const revoke = usage.captureCreditRevocation();
+    return (authenticated,billingMode) => changes.push({id,authenticated,revoked:(!authenticated||billingMode==='api')&&revoke(false)});
+  });
+  const identity = {fingerprint:'fixture-account'};
+  const target = {displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login',
+    adapter:{id:'codex', async readProviderUsageAccountIdentity(){return identity;},
+      async readProviderUsageSnapshot(){
+        ++quotaReads;
+        return {identity,usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+          credits:{hasCredits:true,unlimited:false,balance:'12.00'},rateLimitReachedType:'rate_limit_reached'}})};
+      }}};
+  const signedIn = async () => ({authenticated:true,billingMode:'subscription'});
+  const unknown = {authenticated:false,status:'unknown',reason:'probe_failed'};
+  await auth.get('codex',signedIn);
+  usage.refresh(target,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(usage.pendingCount(),0);
+  t.mock.timers.tick(26_000);
+  assert.equal((await usage.read(target)).data.credits.balance,'12.00');
+  auth.refreshBeforeExpiry('codex',async()=>{++probes;return unknown;});
+  auth.refreshBeforeExpiry('codex',async()=>{++probes;return unknown;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(changes.length,2);
+  assert.equal(auth.snapshot('codex').authenticated,true);
+  assert.deepEqual(changes[1],{id:'codex',authenticated:false,revoked:true});
+  assert.equal(probes,1);
+
+  t.mock.timers.tick(5_000);
+  await auth.get('codex',signedIn);
+  t.mock.timers.tick(26_000);
+  await usage.read(target);
+  const pending = Promise.withResolvers();
+  auth.refreshBeforeExpiry('codex',()=>{++probes;return pending.promise;});
+  const newer = await usage.read(target);
+  pending.resolve(unknown);
+  assert.equal(newer.data.credits.balance,'12.00');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(changes.length,4);
+  assert.deepEqual(changes[3],{id:'codex',authenticated:false,revoked:true});
+  assert.ok(newer.creditsObservation.order>usage.creditRevocationCursor().order);
+  assert.equal(auth.snapshot('codex').authenticated,true);
+  assert.equal(probes,2);
+  assert.equal(quotaReads,1);
+  assert.equal(duplicateRevocations,0);
+  t.diagnostic('2 proactive probes, 2 combined cutoffs, newer proof survives, 0 duplicate revocations, 1 quota read');
+});
+
+test('Codex credit authority follows observation start order regardless of completion order', async t => {
+  const { EngineAuthStatusCache } = await import('../../apps/server/dist/engine-auth-cache.js');
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const drain = () => new Promise(resolve=>setImmediate(resolve));
+  const unknown = {authenticated:false,status:'unknown',reason:'probe_failed'};
+  const observedScopes = new Set();
+  for (const checkStartsFirst of [true,false]) for (const checkFinishesFirst of [true,false]) {
+    const usage = new ProviderUsageCache(process.cwd());
+    const revocations = [];
+    const auth = new EngineAuthStatusCache(undefined, () => {
+      const revoke = usage.captureCreditRevocation();
+      return authenticated => {
+        if (!authenticated && revoke(false)) revocations.push(usage.creditRevocationCursor());
+      };
+    });
+    const identity = {fingerprint:'fixture-account'};
+    const accountHold = Promise.withResolvers();
+    const authHold = Promise.withResolvers();
+    let accountReads = 0, quotaReads = 0, holdAccount = false;
+    const target = {displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login',
+      adapter:{id:'codex', async readProviderUsageAccountIdentity(){
+        ++accountReads;
+        if (holdAccount) await accountHold.promise;
+        return identity;
+      }, async readProviderUsageSnapshot(){
+        ++quotaReads;
+        return {identity,usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+          credits:{hasCredits:true,unlimited:false,balance:'12.00'}}})};
+      }}};
+    try {
+      await auth.get('codex',async()=>({authenticated:true,billingMode:'subscription'}));
+      usage.refresh(target,true);
+      await drain();
+      const initial = await usage.read(target);
+      assert.equal(initial.data.credits.balance,'12.00');
+      assert.ok(!observedScopes.has(initial.creditsObservation.scope),'a fresh cache starts a new cutoff scope');
+      observedScopes.add(initial.creditsObservation.scope);
+      const olderRevocation = usage.captureCreditRevocation();
+      t.mock.timers.tick(26_000);
+      holdAccount = true;
+      let read;
+      if (checkStartsFirst) read = usage.read(target);
+      auth.refreshBeforeExpiry('codex',()=>authHold.promise);
+      if (!checkStartsFirst) read = usage.read(target);
+      const concurrent = usage.read(target,'stale');
+      if (checkFinishesFirst) {
+        accountHold.resolve();
+        await read;
+      }
+      authHold.resolve(unknown);
+      await drain();
+      accountHold.resolve();
+      const projected = await read;
+      assert.deepEqual(await concurrent,projected,'the same in-flight observation gives both consumers the same result');
+      assert.equal(projected.data.credits?.balance,checkStartsFirst&&!checkFinishesFirst ? undefined : '12.00');
+      assert.equal(revocations.length,1,'the cutoff is delivered even when a newer proof survives');
+      assert.equal(olderRevocation(),false,'a late older cutoff cannot move the cursor backward');
+      if (revocations.length) {
+        assert.equal(revocations[0].scope,initial.creditsObservation.scope);
+        assert.ok(initial.creditsObservation.order < revocations[0].order);
+        if (projected.creditsObservation) {
+          assert.equal(projected.creditsObservation.order < revocations[0].order,checkStartsFirst);
+        }
+      }
+      assert.equal(auth.snapshot('codex').authenticated,true);
+      assert.equal(accountReads,2);
+      assert.equal(quotaReads,1);
+      t.diagnostic(JSON.stringify({checkStartsFirst,checkFinishesFirst,revocations:revocations.length,
+        projectedCredits:Boolean(projected.data.credits),sharedAccountReads:accountReads-1,additionalQuotaReads:quotaReads-1}));
+    } finally {
+      accountHold.resolve();
+      authHold.resolve(unknown);
+      await usage.shutdown();
+    }
+  }
+});
+
+test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');
+  const invalidations = [];
+  const cache = new ProviderUsageCache(process.cwd(),undefined,undefined,undefined,undefined,cursor=>invalidations.push(cursor));
+  t.after(() => cache.shutdown());
+  let identity = {fingerprint:'fixture-account-a', accountLabel:'A'};
+  let checkIdentity = async () => identity;
+  let balance = '1234.5678', fail = false, reads = 0;
+  let accountReads = 0, reportAccountChanged;
+  const adapter = {
+    id:'codex',
+    readProviderUsageAccountIdentity: ({onProviderAccountChanged}) => {
+      reportAccountChanged = onProviderAccountChanged;
+      ++accountReads;
+      return checkIdentity();
+    },
+    async readProviderUsageSnapshot({onAccountIdentity}) {
+      ++reads;
+      onAccountIdentity(identity);
+      if (fail) throw new Error('synthetic refresh failure');
+      return {identity, usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+        credits:{hasCredits:true, unlimited:false, balance}, rateLimitReachedType:'rate_limit_reached'}})};
+    },
+  };
+  const target = () => {
+    const auth = parseCodexLoginStatus('Logged in using ChatGPT');
+    return {adapter, displayName:'Codex', enabled:true, authenticated:auth.authenticated, accountKey:auth.detail};
+  };
+  const refresh = async () => {
+    await Promise.all([cache.read(target(),'force'), cache.read(target(),'force')]);
+    await until(() => cache.pendingCount() === 0, 'single shared usage refresh');
+    return cache.read(target());
+  };
+  assert.equal((await refresh()).data.credits.balance, '1234.5678');
+  assert.equal(reads,1);
+  assert.equal((await cache.read(target(),'stale')).data.credits.balance, '1234.5678');
+  assert.equal(reads,1,'existing freshness floor suppresses extra reads');
+
+  const simultaneous = Promise.withResolvers();
+  checkIdentity = () => simultaneous.promise;
+  const beforeSimultaneous = accountReads;
+  const header = cache.read(target());
+  const card = cache.read(target(),'stale');
+  simultaneous.resolve(identity);
+  const states = await Promise.all([header, card]);
+  assert.deepEqual(states[0],states[1]);
+  assert.equal(states[0].data.credits.balance,'1234.5678');
+  assert.equal(accountReads - beforeSimultaneous,1);
+  assert.equal(reads,1);
+  t.diagnostic('2 concurrent consumers, 1 shared account check, 0 additional quota reads, matching projections');
+
+  checkIdentity = async () => undefined;
+  const unknown = await cache.read(target());
+  assert.equal(unknown.data.credits,undefined);
+  assert.equal(unknown.data.windows[0].usedPercent,100);
+  assert.equal(invalidations.length,1);
+  checkIdentity = async () => { throw Error('account read unavailable'); };
+  assert.equal((await cache.read(target(),'stale')).data.credits,undefined);
+  checkIdentity = async () => identity;
+
+  fail = true;
+  const stale = await refresh();
+  assert.equal(stale.status,'stale');
+  assert.equal(stale.data.stale,true);
+  assert.equal(stale.data.credits.balance,'1234.5678');
+  const previous = identity;
+  const delayed = Promise.withResolvers();
+  checkIdentity = () => delayed.promise;
+  const admittedBeforeSwitch = cache.read(target());
+  identity = {fingerprint:'fixture-account-b',accountLabel:'B'};
+  const beforeSwitch = invalidations.length;
+  reportAccountChanged();
+  assert.equal(invalidations.length,beforeSwitch+1,'the native change revoked the previous exposed authority');
+  checkIdentity = async () => identity;
+  const ordinary = await cache.read(target());
+  const automatic = await cache.read(target(),'stale');
+  delayed.resolve(previous);
+  for (const state of [ordinary,automatic]) {
+    assert.equal(state.data.credits,undefined);
+    assert.equal(state.data.rateLimitReachedType,undefined);
+    assert.equal(state.data.accountLabel,undefined);
+    assert.equal(state.data.windows[0].usedPercent,100);
+  }
+  assert.equal(reads,2,'the same login output and automatic freshness floor do not authorize old credits');
+  assert.ok(invalidations.every((cursor,index)=>index===0 ||
+    (cursor.scope===invalidations[index-1].scope && cursor.order>invalidations[index-1].order)));
+  assert.equal((await admittedBeforeSwitch).data.credits,undefined,'an older in-flight account check cannot republish credits');
+
+  assert.equal((await refresh()).status,'unavailable');
+  assert.equal((await cache.read(target())).data,undefined);
+  balance = '0';
+  fail = false;
+  assert.equal((await refresh()).data.credits.balance,'0');
+  assert.equal(reads,4);
+
+  const heldDuringRefresh = Promise.withResolvers();
+  checkIdentity = () => heldDuringRefresh.promise;
+  const admittedBeforeRefresh = cache.read(target());
+  const lateNotice = reportAccountChanged;
+  balance = '3.00';
+  checkIdentity = async () => identity;
+  const refreshing = await cache.read(target(),'force');
+  await until(() => cache.pendingCount() === 0, 'new quota snapshot during cached account check');
+  const beforeLateNotice = invalidations.length;
+  lateNotice();
+  heldDuringRefresh.resolve(identity);
+  assert.equal(refreshing.data?.credits,undefined);
+  assert.equal(invalidations.length,beforeLateNotice,'a retired check cannot invalidate the new generation');
+  assert.equal((await admittedBeforeRefresh).data.credits,undefined,'old checks cannot authorize a newer quota snapshot');
+  assert.equal((await cache.read(target())).data.credits.balance,'3.00');
 });

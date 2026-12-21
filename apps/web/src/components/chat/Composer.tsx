@@ -1,3 +1,5 @@
+import { ordinaryAttachmentFile, reviewedVoiceTranscript, voiceRecordingFile } from "../speech/voiceRecording";
+import { normalizeCanonicalText, voiceTranscriptIsValid } from "@ponderosa/core";
 import {useMutationNotification} from "../MutationNotifications";
 import {productApiPath} from "../../api/productScope.js";
 import {
@@ -653,30 +655,27 @@ export function Composer({
     },
     [markDraftEdited, replaceText, saveLocalText],
   );
+  const [interimDictation, setInterimDictation] = useState("");
   const insertDictatedText = useCallback(
     (transcript: string, focusEditor = true) => {
       if (draftMutationLockedRef.current) return;
-      const selection = inputRef.current?.getSelectionOffsets() ?? {
-        start: textRef.current.length,
-        end: textRef.current.length,
-      };
-      const insertion = insertSpeechText(
-        textRef.current,
-        transcript,
-        selection.start,
-        selection.end,
-      );
-      inputRef.current?.replaceCanonicalRange(
-        0,
-        textRef.current.length,
-        insertion.text,
+      const editor = inputRef.current;
+      if (!editor) return;
+      const current = editor.getCanonicalText();
+      const selection = editor.getSelectionOffsets();
+      const start = Math.min(selection.start, selection.end);
+      const end = Math.max(selection.start, selection.end);
+      const insertion = insertSpeechText(current, transcript, start, end);
+      editor.replaceCanonicalRange(
+        start,
+        end,
+        insertion.text.slice(start, insertion.caret),
         { caret: insertion.caret, focus: focusEditor },
       );
       setSendError(undefined);
       setCaret(insertion.caret);
       setHighlighted(0);
       setSuppressMenu(false);
-      if(focusEditor)requestAnimationFrame(() => inputRef.current?.focus());
     },
     [],
   );
@@ -811,7 +810,7 @@ export function Composer({
     uploadStates: draftUploadStates,
   } = draftAttachments;
   const addFiles = useCallback((candidates: File[]) => {
-    if (!draftMutationLockedRef.current) addDraftFiles(candidates);
+    if (!draftMutationLockedRef.current) addDraftFiles(candidates.map(ordinaryAttachmentFile));
   }, [addDraftFiles]);
   const folderImports = useFolderImports({
     scope: attachmentImportScope,
@@ -2523,10 +2522,13 @@ export function Composer({
           NEW_AGENT_DESTINATION_HANDLE,
         )
       : normalizedDraft;
-    const safeComposedText = composerSubmissionText(
+    const note = composerSubmissionText(
       safeVisibleText,
       usesLocalDraft ? undefined : pastedTextRef.current,
     );
+    // Leave reviewed transcripts on their owning files until this exact
+    // submission captures the note and ordered recordings together.
+    const safeComposedText = [note, ...files.map(reviewedVoiceTranscript)].filter(Boolean).join("\n\n");
     const safeDefaultDestination = safeNewAgentSelected || hasBroadcastMention(safeVisibleText)
       ? undefined
       : destinationMode === "target-required"
@@ -3738,14 +3740,25 @@ export function Composer({
           ) : null}
           {enableVoiceDictation ? <DictationControls
             inlineVoiceOptions={assistantMessages}
-            key={JSON.stringify([projectId, conversationDraftId, voiceContext?.conversationId])}
+            key={JSON.stringify([projectId, conversationDraftId, draftStorageKey, voiceContext?.conversationId, voiceContext?.selectedAgentId])}
             voiceContext={voiceContext && {...voiceContext, steeringOnly:assistantMessages}}
             recordingContainer={voiceRecordingContainer}
             onActiveChange={handleVoiceCaptureActiveChange}
-            onVoiceAttachment={composerAttachmentsEnabled?file=>{if(draftMutationLockedRef.current)return "The draft is busy. Try attaching again.";const selection=selectComposerFiles(files,[file],assetLimits);if(selection.error)return selection.error;addFiles([file]);return undefined;}:undefined}
+            onVoiceAttachment={composerAttachmentsEnabled ? (file, transcript) => {
+              if (draftMutationLockedRef.current) return "The draft is busy. Try attaching again.";
+              const reviewed = normalizeCanonicalText(transcript ?? "");
+              if (!voiceTranscriptIsValid(reviewed, file.type)) {
+                return "The reviewed transcript is too long. Copy any extra text into the message, then shorten the transcript to attach the recording.";
+              }
+              const selection = selectComposerFiles(files, [file], assetLimits);
+              if (selection.error) return selection.error;
+              addDraftFiles([voiceRecordingFile(file, reviewed)]);
+              return undefined;
+            } : undefined}
             maxRecordingBytes={Math.max(0,Math.min(assetLimits?.maxFileBytes??COMPOSER_MAX_FILE_BYTES,(assetLimits?.maxMessageBytes??COMPOSER_MAX_FILE_BYTES)-files.reduce((sum,file)=>sum+file.size,0)))}
             disabled={disabled || composerLocked || sending}
             onFinalTranscript={insertDictatedText}
+            onInterimTranscript={setInterimDictation}
             onSettlingChange={handleDictationSettlingChange}
           /> : null}
           {assistantMessages ? sendActions : null}
@@ -3990,6 +4003,13 @@ export function Composer({
             onClearRequiredRecipient={clearRequiredRecipient}
             onSend={send}
           />
+          {interimDictation && <Typography
+            component="div"
+            role="status"
+            aria-label="Provisional dictation"
+            color="text.secondary"
+            sx={{ px: 1.5, pb: 0.5, fontStyle: "italic", overflowWrap: "anywhere" }}
+          >{interimDictation}</Typography>}
           <ComposerAutocompleteMenu
             open={menuOpen && !draftMutationLocked}
             anchor={anchorRef.current}

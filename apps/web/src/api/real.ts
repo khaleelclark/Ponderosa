@@ -1,3 +1,5 @@
+import { attachmentUpload, voiceRecordingFile } from "../components/speech/voiceRecording";
+import { publishChatRemoval } from "../chatRemoval.js";
 import {AgentPackageDownloadRequired,readAgentPackageClipboard} from "../agent-package-clipboard.js";
 import {downloadBlob} from "../downloads.js";
 import {productApiPath} from './productScope.js';
@@ -53,6 +55,11 @@ import type {
   CommunicationDocumentContentDto,
   ConversationDetailDto,
   ConversationDeletionResponseDto,
+  ConversationDeletionReadbackDto,
+  ChatDeletionBatchDto,
+  ChatDeletionBatchRequest,
+  ChatDeletionReviewItemDto,
+  ChatSelectionItemDto,
   ConversationMessageDto,
   ConversationDraftConflictListDto,
   ConversationDraftDto,
@@ -165,17 +172,21 @@ import {
   backgroundCooldownRemaining,
   noteBackgroundRateLimit,
   parseRetryAfter,
+  prioritizeForegroundWork,
   waitForBackgroundCooldown,
 } from "./backgroundCooldown.js";
 
+import { setActivitySharingScope, sharedWorkspaceActivity } from "./sharedWorkspaceActivity.js";
+
 const API_BASE = "";
+type RouteRead = { signal?: AbortSignal; foreground?: boolean };
 const pendingBackgroundReads = new Map<string, Promise<unknown>>();
 
 function backgroundRead(method: string, path: string): boolean {
-  path=path.replace(/^\/api\/branches\/engine\//,"/api/");
   if (method === "GET") return true;
   if (method !== "POST") return false;
   return path === "/api/notifications/projection"
+    || path === "/api/workspace/directory/activity"
     || /^\/api\/conversations\/[^/]+\/message-delivery-receipts(?:\?|$)/u.test(path);
 }
 
@@ -189,13 +200,13 @@ function coalesceBackgroundRead<T>(key: string, load: () => Promise<T>): Promise
   return result;
 }
 
-async function probeStreamRateLimit(): Promise<void> {
+async function probeStreamRateLimit(signal?: AbortSignal): Promise<void> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2_000);
   try {
     const response = await fetch(productApiPath("/api/streams/probe"), {
       cache: "no-store",
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
     if (response.status === 429) noteBackgroundRateLimit(response.headers.get("retry-after"));
     await response.body?.cancel();
@@ -205,11 +216,11 @@ async function probeStreamRateLimit(): Promise<void> {
 }
 
 /** Decode one error body for every response format; success handling stays local. */
-async function decodeHttpError(response: Response, isBackground: boolean): Promise<ApiRequestError> {
+async function decodeHttpError(response: Response): Promise<ApiRequestError> {
   const retryAfterMs = response.status === 429 || response.status === 503
     ? parseRetryAfter(response.headers.get("retry-after"))
     : undefined;
-  if (response.status === 429 && isBackground) noteBackgroundRateLimit(response.headers.get("retry-after"));
+  if (response.status === 429) noteBackgroundRateLimit(response.headers.get("retry-after"));
   let message = `${response.status} ${response.statusText}`;
   let body: unknown;
   try {
@@ -222,20 +233,28 @@ async function decodeHttpError(response: Response, isBackground: boolean): Promi
   return new ApiRequestError(response.status, message, body, retryAfterMs);
 }
 
-export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorStatuses: number[] = []): Promise<T> {
+export function requestJson<T>(path: string, init?: RequestInit & { foreground?: boolean }, acceptedErrorStatuses: number[] = []): Promise<T> {
+  const { foreground, ...request } = init ?? {};
+  const method = (request.method ?? "GET").toUpperCase();
+  const read = backgroundRead(method, path.replace(/^\/api\/branches\/engine\//, "/api/"));
+  if (foreground || !read) prioritizeForegroundWork();
   path=productApiPath(path);
-  const method = (init?.method ?? "GET").toUpperCase();
-  const isBackground = backgroundRead(method, path);
   const load = async (): Promise<T> => {
-    const headers = new Headers(init?.headers);
-    if (init?.body != null && !headers.has("content-type")) {
+    const headers = new Headers(request.headers);
+    if (request.body != null && !headers.has("content-type")) {
       headers.set("content-type", "application/json");
     }
 
-    if (isBackground) await waitForBackgroundCooldown(init?.signal ?? undefined);
+    const workspaceActivity = method === "POST" && !foreground && typeof request.body === "string"
+      && Object.keys(request).every(key => key === "body" || key === "method" || key === "signal")
+      && acceptedErrorStatuses.length === 0;
+    const shared = workspaceActivity
+      ? await sharedWorkspaceActivity(path, request.body as string, request.signal ?? undefined)
+      : undefined;
+    if (!shared && read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined);
 
-    const response = await fetch(`${API_BASE}${path}`, {
-      ...init,
+    const response = shared ?? await fetch(`${API_BASE}${path}`, {
+      ...request,
       headers,
     }).catch(error => {
       if (error instanceof Error && error.name === 'AbortError') throw error;
@@ -243,7 +262,7 @@ export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorSt
     });
 
     if (!response.ok && !acceptedErrorStatuses.includes(response.status)) {
-      throw await decodeHttpError(response, isBackground);
+      throw await decodeHttpError(response);
     }
 
     if (response.status === 204 || response.headers.get("content-length") === "0") {
@@ -255,9 +274,37 @@ export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorSt
     });
     return (body ? JSON.parse(body) : undefined) as T;
   };
-  return isBackground && init === undefined && acceptedErrorStatuses.length === 0
-    ? coalesceBackgroundRead(`json:${path}`, load)
+  // Preserve independent cancellation and caller-specific headers/cache.
+  const coalescible = read && !foreground && !request.signal && !request.headers
+    && (init === undefined || method === "POST" && typeof request.body === "string"
+      && Object.keys(request).every(key => key === "method" || key === "body"));
+  return coalescible && acceptedErrorStatuses.length === 0
+    ? coalesceBackgroundRead(`json:${method}:${path}:${request.body ?? ""}`, load)
     : load();
+}
+
+function uncertainDeletionResponse(error: unknown): boolean {
+  return error instanceof ApiTransportError || error instanceof SyntaxError ||
+    (error instanceof ApiRequestError && error.status >= 500);
+}
+
+async function deletionReadback<T>(
+  path: string,
+  isMissing: (error: ApiRequestError) => boolean = error => error.status === 404,
+): Promise<T | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const outcome = await requestJson<T>(path, { cache: "no-store" });
+      if (outcome) return outcome;
+      break;
+    } catch (error) {
+      if (!(error instanceof ApiRequestError)) break;
+      if (isMissing(error)) return undefined;
+      // requestJson waits on the shared Retry-After deadline before each read.
+      if (error.status !== 429) break;
+    }
+  }
+  throw new Error("Ponderosa could not verify the deletion outcome. Check the original Chat or retry this same confirmation.");
 }
 
 export interface CollectionPage<T> extends CollectionPageDto<T> {
@@ -271,16 +318,16 @@ function withoutCursor(path: string): string {
   return `${parsed.pathname}${parsed.search}`;
 }
 
-export function requestCollectionPage<T>(path: string, resetOnStale = true): Promise<CollectionPage<T>> {
+export function requestCollectionPage<T>(path: string, resetOnStale = true, signal?: AbortSignal): Promise<CollectionPage<T>> {
   path=productApiPath(path);
-  return coalesceBackgroundRead(`page:${path}:${resetOnStale}`, async () => {
-    await waitForBackgroundCooldown();
-    const response = await fetch(`${API_BASE}${path}`);
+  const load = async () => {
+    await waitForBackgroundCooldown(signal);
+    const response = await fetch(`${API_BASE}${path}`, {signal});
     if (!response.ok) {
-      const error = await decodeHttpError(response, true);
+      const error = await decodeHttpError(response);
       const code = error.body && typeof error.body === "object" ? (error.body as { code?: unknown }).code : undefined;
       if (resetOnStale && response.status === 409 && code === "stale_collection_cursor") {
-        return { ...(await requestCollectionPage<T>(withoutCursor(path), false)), reset: true };
+        return { ...(await requestCollectionPage<T>(withoutCursor(path), false, signal)), reset: true };
       }
       throw error;
     }
@@ -290,7 +337,8 @@ export function requestCollectionPage<T>(path: string, resetOnStale = true): Pro
     const hasMore = response.headers.get("x-collection-has-more") === "true";
     const cursor = response.headers.get("x-next-cursor") ?? undefined;
     return { items, total, limit, hasMore, ...(cursor ? { cursor } : {}) };
-  });
+  };
+  return signal ? load() : coalesceBackgroundRead(`page:${path}:${resetOnStale}`, load);
 }
 
 async function collectCollectionPages<T>(path: string): Promise<T[]> {
@@ -318,7 +366,7 @@ async function readUnstagedPackage(path: string, input: Record<string, unknown>)
   headers: {'content-type':'application/json'},
   body: JSON.stringify({...input,download:false}),
  });
- if (!response.ok) throw await decodeHttpError(response,false);
+ if (!response.ok) throw await decodeHttpError(response);
  try { return await readAgentPackageClipboard(response); }
  catch (error) {
   if (!(error instanceof AgentPackageDownloadRequired)) throw error;
@@ -366,7 +414,7 @@ async function requestAgentPackageText(path:string,input:Record<string,unknown>,
  onPrepared?.(prepared);
  const url=preparedPackageExportUrl(prepared);
  try{
-  const response=await fetch(url);if(!response.ok)throw await decodeHttpError(response,false);
+  const response=await fetch(url);if(!response.ok)throw await decodeHttpError(response);
   return await readAgentPackageClipboard(response);
  }catch(error){
   // A bounded clipboard or interrupted read must keep the first source capture.
@@ -439,6 +487,60 @@ export const realApi = {
     return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/reply-streams/${encodeURIComponent(messageId)}/${encodeURIComponent(agentId)}`,{cache:"no-store",signal});
   },
 
+  subscribeTextReply(
+    conversationId: string, messageId: string, agentId: string, streamId: string,
+    onStatus: (status: import("@ponderosa/core").VoiceReplyStatus) => void,
+    onInterrupted: () => void,
+  ): StreamSubscription | undefined {
+    // A status response can race another tab's admission failure.
+    if (typeof EventSource === "undefined" || backgroundCooldownRemaining() > 0) return;
+    const pathname = [conversationId, messageId, agentId].map(encodeURIComponent);
+    const source = new EventSource(productApiPath(
+      `/api/conversations/${pathname[0]}/reply-streams/${pathname[1]}/${pathname[2]}/live${toQuery({streamId})}`,
+    ));
+    let previous: import("@ponderosa/core").VoiceReplySnapshot | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    let interruptedOnce = false;
+    const close = () => { controller.abort(); clearTimeout(timer); source.close(); };
+    const interrupted = () => {
+      if (controller.signal.aborted || interruptedOnce) return;
+      interruptedOnce = true;
+      clearTimeout(timer);
+      source.close();
+      // Native EventSource does not expose the HTTP status or Retry-After.
+      const probe = navigator.onLine && backgroundCooldownRemaining() === 0
+        ? probeStreamRateLimit(controller.signal)
+        : Promise.resolve();
+      void probe.catch(() => undefined).then(() => {
+        if (!controller.signal.aborted) onInterrupted();
+      });
+    };
+    const arm = () => {
+      if (controller.signal.aborted || interruptedOnce) return;
+      clearTimeout(timer);
+      timer = setTimeout(interrupted, 7_000);
+    };
+    source.onerror = interrupted;
+    source.addEventListener("heartbeat", arm);
+    source.addEventListener("reply", event => {
+      if (controller.signal.aborted || interruptedOnce) return;
+      try {
+        const { appendAfter, ...frame } = JSON.parse(event.data) as import("@ponderosa/core").TextReplyFrame;
+        const next = frame.reply;
+        if (!next || next.streamId !== streamId ||
+            (previous && next.sequence <= previous.sequence) ||
+            (appendAfter !== undefined && (!previous || previous.sequence !== appendAfter))) return interrupted();
+        if (appendAfter !== undefined) next.text = previous!.text + next.text;
+        previous = next;
+        arm();
+        onStatus(frame);
+      } catch { interrupted(); }
+    });
+    arm();
+    return { close };
+  },
+
   getAssetLimits(): Promise<AssetLimitsDto> { return requestJson<AssetLimitsDto>("/api/asset-limits"); },
   listProjects(): Promise<ProjectDto[]> {
     return collectCollectionPages<ProjectDto>("/api/projects");
@@ -446,8 +548,8 @@ export const realApi = {
   listProjectsPage(options: { limit?: number; cursor?: string; search?: string } = {}): Promise<CollectionPage<ProjectDto>> {
     return requestCollectionPage<ProjectDto>(`/api/projects${toQuery({ limit: options.limit, cursor: options.cursor, search: options.search })}`);
   },
-  getProject(projectId: string): Promise<ProjectDto> {
-    return requestJson<ProjectDto>(`/api/projects/${encodeURIComponent(projectId)}`);
+  getProject(projectId: string, read?: RouteRead): Promise<ProjectDto> {
+    return requestJson<ProjectDto>(`/api/projects/${encodeURIComponent(projectId)}`, read);
   },
   listArchivedChats(): Promise<import("@ponderosa/core").ChatArchivesDto> {
     return requestJson("/api/chat-archives");
@@ -573,8 +675,8 @@ export const realApi = {
       method: "POST", headers: { "idempotency-key": idempotencyKey }, body: JSON.stringify(request),
     });
   },
-  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string): Promise<ConversationDetailDto> {
-    return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }));
+  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, read?: RouteRead): Promise<ConversationDetailDto> {
+    return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }), read);
   },
   getCollaborationView(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, operationCursor?: string): Promise<CollaborationViewDto> {
     return requestJson<CollaborationViewDto>(
@@ -587,11 +689,71 @@ export const realApi = {
       body: JSON.stringify(patch satisfies UpdateConversationRequest),
     });
   },
-  deleteConversation(conversationId: string, expectedAgentIds?: string[]): Promise<ConversationDeletionResponseDto> {
-    return requestJson<ConversationDeletionResponseDto>("/api/conversations/" + encodeURIComponent(conversationId), {
+  async deleteConversation(conversationId: string, expectedAgentIds?: string[]): Promise<ConversationDeletionResponseDto> {
+    const path = "/api/conversations/" + encodeURIComponent(conversationId);
+    const remove = () => requestJson<ConversationDeletionResponseDto>(path, {
       method: "DELETE",
       ...(expectedAgentIds ? { body: JSON.stringify({ expectedAgentIds }) } : {}),
     });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const outcome = await remove();
+        if (outcome.deleted) publishChatRemoval(conversationId);
+        return outcome;
+      } catch (error) {
+        const outcome = await deletionReadback<ConversationDeletionReadbackDto>(path + "/deletion");
+        if (outcome && "deletionReceiptId" in outcome) {
+          if (outcome.deleted) publishChatRemoval(conversationId);
+          return outcome;
+        }
+        if (!attempt && outcome?.state === "available" && error instanceof ApiRequestError && error.status === 429) continue;
+        if (uncertainDeletionResponse(error)) {
+          throw new Error(outcome?.state === "available"
+            ? "This Chat is still available. No deletion receipt was found. You can review and retry."
+            : "Ponderosa could not verify this Chat’s deletion. No removal was confirmed.");
+        }
+        throw error;
+      }
+    }
+  },
+  selectWorkspaceChats(search: string, signal?: AbortSignal): Promise<ChatSelectionItemDto[]> {
+    return requestJson(`/api/workspace/chat-selection${toQuery({ search })}`, { signal, foreground: true });
+  },
+  reviewChatDeletion(ids: string[], signal?: AbortSignal): Promise<ChatDeletionReviewItemDto[]> {
+    return requestJson("/api/workspace/chat-deletion-review", {
+      method: "POST", body: JSON.stringify({ ids }), signal, foreground: true,
+    });
+  },
+  async admitChatDeletionBatch(id: string, body: ChatDeletionBatchRequest, reconcileFirst = false): Promise<ChatDeletionBatchDto> {
+    const path = "/api/workspace/chat-deletion-batches";
+    const exact = (outcome: ChatDeletionBatchDto | undefined) =>
+      outcome?.id === id && Array.isArray(outcome.items);
+    const readback = async () => {
+      const outcome = await deletionReadback<ChatDeletionBatchDto>(path + "/" + encodeURIComponent(id),
+        error => error.status === 404 && (error.body as { state?: unknown } | null)?.state === "missing");
+      if (outcome && !exact(outcome)) throw new Error("Ponderosa could not verify this Chat deletion batch.");
+      return outcome;
+    };
+    if (reconcileFirst) {
+      const outcome = await readback();
+      if (outcome) return outcome;
+    }
+    const serialized = JSON.stringify(body);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const outcome = await requestJson<ChatDeletionBatchDto>(path, {
+          method: "POST", headers: { "idempotency-key": id }, body: serialized,
+        });
+        if (exact(outcome)) return outcome;
+        throw new SyntaxError("The Chat deletion admission response was incomplete.");
+      } catch (error) {
+        const retryable = uncertainDeletionResponse(error) || error instanceof ApiRequestError && error.status === 429;
+        if (!retryable) throw error;
+        const outcome = await readback();
+        if (outcome) return outcome;
+        if (attempt) throw new Error("No deletion batch was confirmed. Retry this same confirmation.");
+      }
+    }
   },
   sendConversationMessage(
     conversationId: string,
@@ -637,22 +799,24 @@ export const realApi = {
     );
   },
   uploadDraftAttachment(conversationId: string, ownerId: string, file: File, shouldRetry?: () => boolean, uploadKey?: string): Promise<DraftAttachmentDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<DraftAttachmentDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft-attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
         "x-ponderosa-draft-owner": ownerId,
         ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
-      body: file,
+      body: upload.body,
     }), shouldRetry);
   },
   async downloadDraftAttachment(attachment: DraftAttachmentDto, signal?: AbortSignal): Promise<File> {
     const response = await fetch(productApiPath(attachment.downloadUrl), { cache: "no-store", signal });
     if (!response.ok) throw new ApiRequestError(response.status, `${response.status} ${response.statusText}`);
-    return new File([await response.blob()], attachment.name, { type: attachment.mediaType });
+    const file = new File([await response.blob()], attachment.name, { type: attachment.mediaType });
+    return attachment.voiceTranscript === undefined ? file : voiceRecordingFile(file, attachment.voiceTranscript);
   },
   async deleteDraftAttachment(conversationId: string, ownerId: string, attachmentId: string): Promise<void> {
     const response = await fetch(productApiPath(`/api/conversations/${encodeURIComponent(conversationId)}/draft-attachments/${encodeURIComponent(attachmentId)}?ownerId=${encodeURIComponent(ownerId)}`), { method: "DELETE" });
@@ -661,7 +825,7 @@ export const realApi = {
   generateConversationTitle(conversationId: string): Promise<GenerateConversationTitleResponse> {
     return requestJson<GenerateConversationTitleResponse>(`/api/conversations/${encodeURIComponent(conversationId)}/generate-title`, { method: "POST" });
   },
-  getWorkspacePreferences(): Promise<WorkspacePreferencesDto> { return requestJson<WorkspacePreferencesDto>("/api/workspace/preferences"); },
+  getWorkspacePreferences(read?: RouteRead): Promise<WorkspacePreferencesDto> { return requestJson<WorkspacePreferencesDto>("/api/workspace/preferences", read); },
   setNotificationMode(kind: "agent" | "conversation", id: string, mode: "all" | "attention" | "muted" | "inherit"): Promise<WorkspacePreferencesDto> {
     return requestJson<WorkspacePreferencesDto>(`/api/notification-settings/${kind}/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ mode }) });
   },
@@ -724,11 +888,11 @@ export const realApi = {
       signal,
     });
   },
-  async activeNotificationIds(notificationIds: string[]): Promise<string[]> {
+  async activeNotificationIds(notificationIds: string[], displayedRequestIds?: Record<string, string>): Promise<string[]> {
     if (!notificationIds.length) return [];
     const response = await requestJson<{ activeNotificationIds: string[] }>("/api/notifications/active", {
       method: "POST",
-      body: JSON.stringify({ notificationIds }),
+      body: JSON.stringify({ notificationIds, displayedRequestIds }),
     });
     return response.activeNotificationIds;
   },
@@ -917,8 +1081,8 @@ export const realApi = {
       body: JSON.stringify(request satisfies CommitAgentDeletionRequest),
     });
   },
-  getAgent(agentId: string, limit: number = AGENT_DETAIL_PAGE_SIZE, cursor?: string, focusId?: string): Promise<AgentDetailDto> {
-    return requestJson<AgentDetailDto>(`/api/agents/${encodeURIComponent(agentId)}${toQuery({ limit: String(limit), cursor, focusId })}`);
+  getAgent(agentId: string, limit: number = AGENT_DETAIL_PAGE_SIZE, cursor?: string, focusId?: string, read?: RouteRead): Promise<AgentDetailDto> {
+    return requestJson<AgentDetailDto>(`/api/agents/${encodeURIComponent(agentId)}${toQuery({ limit: String(limit), cursor, focusId })}`, read);
   },
   getAgentHistory(agentId: string, stream: AgentTelemetryStream, limit: number = AGENT_HISTORY_PAGE_SIZE, cursor?: string, focusId?: string): Promise<AgentTelemetryPageDto> {
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}/history/${encodeURIComponent(stream)}${toQuery({ limit: String(limit), cursor, focusId })}`);
@@ -1112,26 +1276,28 @@ export const realApi = {
     });
   },
   uploadAttachment(agentId: string, file: File): Promise<AssetDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<AssetDto>(`/api/agents/${encodeURIComponent(agentId)}/attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
       },
-      body: file,
+      body: upload.body,
     }));
   },
   uploadConversationAttachment(conversationId: string, file: File, uploadKey?: string): Promise<AssetDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<AssetDto>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
         ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
-      body: file,
+      body: upload.body,
     }));
   },
   async deleteConversationAttachment(conversationId: string, attachmentId: string): Promise<void> {
@@ -1391,12 +1557,15 @@ export const realApi = {
   },
   subscribeWorkspace(lastSeenId: number | undefined, handlers: WorkspaceStreamHandlers): StreamSubscription {
     let cursor = lastSeenId;
-    return createResilientEventSource({
+    const activityPath = productApiPath("/api/workspace/directory/activity");
+    const streamPath = productApiPath("/api/workspace/stream");
+    const clearActivityScope = () => setActivitySharingScope(activityPath);
+    const subscription = createResilientEventSource({
       probeRateLimit: probeStreamRateLimit,
       reconnectCooldownMs: backgroundCooldownRemaining,
-      createSource: () => new EventSource(productApiPath(`/api/workspace/stream${toQuery({ lastEventId: cursor })}`)),
+      createSource: () => new EventSource(`${streamPath}${toQuery({ lastEventId: cursor })}`),
       onOpen: () => handlers.onOpen?.(),
-      onError: (event) => handlers.onError?.(event),
+      onError: (event) => { clearActivityScope(); handlers.onError?.(event); },
       configure(source, isCurrent) {
         source.addEventListener("message", (event) => {
           if (!isCurrent()) return;
@@ -1414,11 +1583,13 @@ export const realApi = {
         source.addEventListener("workspace_status", (event) => {
           if (!isCurrent()) return;
           const status = JSON.parse(event.data as string) as WorkspaceStreamStatusDto;
+          setActivitySharingScope(activityPath, status.shareWorkspaceActivity === true ? status.instanceId : undefined);
           if (status.snapshot) cursor = status.cursor;
           else if (status.reset) cursor = 0;
           handlers.onStatus?.(status);
         });
       },
     });
+    return { close() { clearActivityScope(); subscription.close(); } };
   },
 };

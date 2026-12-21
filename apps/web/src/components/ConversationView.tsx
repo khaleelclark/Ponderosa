@@ -119,6 +119,7 @@ export function ConversationView({
   initialView,
   historySnapshot,
   initialAction,
+  onInitialActionHandled,
   onViewChange,
   onClearMessageFocus,
   engines,
@@ -145,6 +146,7 @@ export function ConversationView({
   initialView?: ConversationDetailView;
   historySnapshot: React.MutableRefObject<ConversationHistorySnapshot | undefined>;
   initialAction?: ConversationHeaderAction;
+  onInitialActionHandled(): void;
   onViewChange?(view: ConversationDetailView): void;
   onClearMessageFocus(): void;
   engines: EngineDto[];
@@ -233,8 +235,13 @@ export function ConversationView({
   };
   const continuedAction = useRef<ConversationHeaderAction>();
   useEffect(() => {
-    if (!initialAction || !conversation || continuedAction.current === initialAction) return;
+    if (!initialAction) {
+      continuedAction.current = undefined;
+      return;
+    }
+    if (!conversation || continuedAction.current === initialAction) return;
     continuedAction.current = initialAction;
+    onInitialActionHandled();
     handleHeaderAction(initialAction);
   }, [conversation, initialAction]);
   const agentWorkOpen = agentWorkRequested && !auditOnly;

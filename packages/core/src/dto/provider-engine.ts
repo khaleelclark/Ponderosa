@@ -65,6 +65,8 @@ export interface RetainedNormalRuntimeContract {
 }
 
 export interface ProviderInputSourceManifestV3 {
+  /** Speaker identity observed by the host when authorizing this packet. */
+  assistantSpeakerAgentId?: string | null;
   /** Exact additional structured input submitted alongside this accepted packet. */
   nativeAction?: import("../native-turn.js").NativeTurnAction;
   /** Exact original/representation digests; bytes stay in managed storage, not logs. */
@@ -235,11 +237,20 @@ export interface ProviderUsageFailureDto {
   runtimeVersion?: string;
 }
 
+/** Observation order is comparable only within one server's usage cache. */
+export interface ProviderCreditObservationDto {
+  scope: string;
+  order: number;
+}
+
 interface ProviderUsageStateBaseDto {
   provider: EngineId;
   displayName: string;
   authenticated: boolean;
   refreshing: boolean;
+  /** Server time when the current account check began, present only with verified credits. */
+  creditsVerifiedAt?: number;
+  creditsObservation?: ProviderCreditObservationDto;
 }
 
 /** One provider's current quota-cache projection. Failed refreshes preserve a

@@ -44,13 +44,13 @@ function NativeHistoryPanel({scope,agent,onOpenAgent}:{scope:string;agent:AgentD
  };
  const inspectInventory=()=>void guarded(async()=>{
   setInventory(undefined);setCheckpoint('');setCut('');setTarget('');setRewindAck(false);setForkAck(false);
-  const value=await requestJson<unknown>(path,{cache:'no-store'});
+  const value=await requestJson<unknown>(path,{cache:'no-store',foreground:true});
   if(!await nativeInventoryValid(value,agent))throw Error('Exact native boundary/catalog unavailable');
   if(current()){setInventory(value as NativeHistoryInventory);setNotice('Canonical catalog loaded · server revalidates all actions');}
  });
  const inspectOriginal=()=>void guarded(async()=>{
   if(!saved)throw Error('No saved original command');setReceipt(undefined);
-  const value=await requestJson<NativeHistoryOperationResponse>(`${path}?key=${encodeURIComponent(saved.body.idempotencyKey)}`,{cache:'no-store'});
+  const value=await requestJson<NativeHistoryOperationResponse>(`${path}?key=${encodeURIComponent(saved.body.idempotencyKey)}`,{cache:'no-store',foreground:true});
   await accept(saved,value?.receipt);
  });
  const send=(command:SavedNativeHistoryCommand)=>void guarded(async()=>{
@@ -72,7 +72,7 @@ function NativeHistoryPanel({scope,agent,onOpenAgent}:{scope:string;agent:AgentD
   catch(error){throw Error(`Cancellation unconfirmed · inspect original key · no replay · ${error instanceof Error?error.message:String(error)}`);}
  });
  const readTracking=()=>void guarded(async()=>{
-  const value=await requestJson<unknown>(`${path}/tracking`,{cache:'no-store'});if(!nativeTrackingValid(value))throw Error('Tracking preference evidence unavailable');
+  const value=await requestJson<unknown>(`${path}/tracking`,{cache:'no-store',foreground:true});if(!nativeTrackingValid(value))throw Error('Tracking preference evidence unavailable');
   let raw:string|null;try{raw=localStorage.getItem(trackingKey);if(raw){const input:unknown=JSON.parse(raw);if(!validTrackingInput(input))throw Error('invalid');if(input.enabled===value.preference.enabled){localStorage.removeItem(trackingKey);setTrackingPending(false);}else setTrackingPending(true);}else setTrackingPending(false);}catch{setTrackingError('Saved tracking preference unavailable · changes held');throw Error('Tracking command storage unavailable');}
   if(current()){setTracking(value);setTrackingChoice(value.preference.enabled);setNotice(raw?'Current preference observed · previous save has no operation receipt':'Tracking preference loaded · next native session only');}
  });

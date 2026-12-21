@@ -22,6 +22,7 @@ export function createConversationDeletionAuthority(context: {
   ): Promise<number>;
   closeChatBrowsers?(conversationId: string): Promise<void>;
   purgeChatMemory?(conversationId:string):Promise<void>;
+  onDeletionCommitted?(projectId: string): void;
   commitAgentDeletion(
     rootAgentIds: string[],
     previewHash: string,
@@ -51,6 +52,7 @@ export function createConversationDeletionAuthority(context: {
             throw new Error("Chat deletion intent lost its canonical Chat");
           }
           receipt = superseded;
+          context.onDeletionCommitted?.(receipt.projectId);
         } else if (conversation.projectId !== receipt.projectId) {
           throw new Error("Chat deletion intent lost its canonical Chat");
         } else {
@@ -71,6 +73,16 @@ export function createConversationDeletionAuthority(context: {
           await context.closeChatBrowsers?.(conversation.id);
           const linkedAgents = context.store.listAgents(conversation.projectId)
             .filter((agent) => agent.conversationId === conversation.id);
+          const approved = context.store.sqlite.prepare(`
+            SELECT expected_agent_ids_json FROM chat_deletion_batch_members
+            WHERE conversation_id = ? AND refusal IS NULL
+          `).get(conversation.id) as { expected_agent_ids_json: string } | undefined;
+          if (approved) {
+            const reviewed = new Set<string>(JSON.parse(approved.expected_agent_ids_json));
+            if (linkedAgents.some(agent => !reviewed.has(agent.id))) {
+              throw new Error("Assigned Agents changed after the reviewed Chat deletion.");
+            }
+          }
           if (linkedAgents.length > 0) {
             const preview = context.store.previewAgentDeletion(
               linkedAgents.map((agent) => agent.id),
@@ -90,6 +102,7 @@ export function createConversationDeletionAuthority(context: {
             throw new Error("Chat deletion could not commit its canonical receipt");
           }
           receipt = committed;
+          context.onDeletionCommitted?.(receipt.projectId);
         }
       } catch (error) {
         try {

@@ -106,6 +106,7 @@ interface ProviderCommandRoutesContext {
     refresh?: "none" | "stale" | "force",
   ): Promise<ProviderUsageStateDto>;
   reportRuntimeCapabilitiesChanged(projectId: string, engineId: string): void;
+  reportProviderAccountChanged(engineId: string): void;
   providerProcessAuthority: ProviderProcessAuthority;
   workingCopies: AgentWorkingCopyService;
 }
@@ -180,6 +181,7 @@ export function registerProviderCommandRoutes(
     closeCapabilityDiscoveryProcess,
     providerUsageState,
     reportRuntimeCapabilitiesChanged,
+    reportProviderAccountChanged,
     providerProcessAuthority,
     workingCopies,
   } = context;
@@ -900,6 +902,7 @@ app.post<{
       onRuntimeSpawned: registerProcess,
       onRuntimeRootExit: () => undefined,
       onCapabilitiesChanged: () => reportRuntimeCapabilitiesChanged(project.id, engineId),
+      onProviderAccountChanged: () => reportProviderAccountChanged(engineId),
       signal: authority.controller.signal,
     }));
     const session = providerSessionFacade(rawSession);
@@ -1208,6 +1211,7 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
         onRuntimeSpawned: registerProcess,
         onRuntimeRootExit: () => undefined,
         onCapabilitiesChanged: () => reportRuntimeCapabilitiesChanged(project.id, engine.adapter.id),
+        onProviderAccountChanged: () => reportProviderAccountChanged(engine.adapter.id),
         signal: authority.controller.signal,
       }));
       const session = providerSessionFacade(rawSession);

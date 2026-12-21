@@ -1,8 +1,9 @@
 import {isContextMenuKey} from "./contextMenuKeys";
+import {openChatMoveHistory} from "../chatMoveHistory";
 import {restoreOverlayFocus} from "../overlayFocus";
 import {createClientId} from '../clientId';
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, Menu, MenuItem, Paper, Popper, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
+import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import { Box, Dialog, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, Menu, MenuItem, Paper, Popper, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import StarBorderRoundedIcon from "@mui/icons-material/StarBorderRounded";
 import StarRoundedIcon from "@mui/icons-material/StarRounded";
@@ -24,7 +25,7 @@ const initialStarredExpansion = (kind: string, folder: ResourceFolder): boolean 
 };
 
 /** Shared presentation-only grouping for Chats and Branch workflows. */
-export function ResourceFolders<Item extends FolderResource>({ resourceKind, resourceLabel, items, starredItems = items, openItems = [], folders, sort, starredIds, filtering, folderUnread, notificationState, renderFolderStatus, renderRow, onChange, onRename, renameLabel = "Rename", onDelete, onOpenInNewTab, rowActions, onReorder, children }: {
+export function ResourceFolders<Item extends FolderResource>({ resourceKind, resourceLabel, items, starredItems = items, openItems = [], folders, sort, starredIds, filtering, folderUnread, notificationState, renderFolderStatus, renderRow, onChange, onRename, renameLabel = "Rename", onDelete, onOpenInNewTab, rowActions, onSelect, selecting, bulkMove, onReorder, children }: {
   resourceKind: "conversation" | "branch"; resourceLabel: string;
   starredItems?: Item[];
   items: Item[]; folders: ResourceFolder[]; sort: ProjectSort; starredIds: ReadonlySet<string>; filtering: boolean;
@@ -34,6 +35,9 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   renderFolderStatus?(folder: ResourceFolder): ReactNode;
   renderRow(item: Item, openMenu: (anchor: HTMLElement) => void): ReactNode;
   rowActions?(item: Item): {id: string; label: string; run(): void; restoreFocus?: boolean}[];
+  onSelect?(item: Item): void;
+  selecting?: boolean;
+  bulkMove?: { ids: readonly string[]; onClose(): void };
   onChange(folders: ResourceFolder[], customOrder?: boolean): void;
   renameLabel?: string;
   onRename?(item: Item): void; onDelete?(item: Item): void; onOpenInNewTab?(item: Item): void;
@@ -63,24 +67,85 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   const [folderTarget, setFolderTarget] = useState<{ id: string; position: "before" | "after" }>();
   const [menu, setMenu] = useState<{ anchor: HTMLElement; item?: Item; folder?: ResourceFolder }>();
   const restoreAfterMenu = useRef<() => void>();
+  const press = useRef<{ timer: number; x: number; y: number }>();
+  const suppressPressClick = useRef(false);
+  const stopPress = () => {
+    window.clearTimeout(press.current?.timer);
+    press.current = undefined;
+  };
+  useEffect(() => stopPress, []);
+  const suppressReleaseClick = (event: MouseEvent) => {
+    if (!suppressPressClick.current || !event.detail) return;
+    suppressPressClick.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const menuOpen = Boolean(menu);
+  useEffect(() => {
+    if (!menuOpen || !suppressPressClick.current) return;
+    // A held touch can release over a newly opened menu item or its backdrop.
+    // A fresh pointer press belongs to the next interaction.
+    const newPress = () => { suppressPressClick.current = false; };
+    window.addEventListener("pointerdown", newPress, { capture: true, once: true });
+    return () => window.removeEventListener("pointerdown", newPress, true);
+  }, [menuOpen]);
   const [renaming, setRenaming] = useState<ResourceFolder>();
   const [moving, setMoving] = useState<Item>();
   const [folderSearch, setFolderSearch] = useState("");
   const desktopHover = useMediaQuery("(min-width: 600px) and (hover: hover) and (pointer: fine)");
   const [moveAnchor, setMoveAnchor] = useState<HTMLElement>();
+  const pickerReturnFocus = useRef<() => void>();
+  const endPickerHistory = useRef<() => void>();
+  const pickerPaper = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>();
   const stopTimer = () => { clearTimeout(hoverTimer.current); };
-  const closePicker = () => { stopTimer(); setMoving(undefined); setMoveAnchor(undefined); };
+  const closePicker = () => {
+    stopTimer();
+    setMoving(undefined);
+    setMoveAnchor(undefined);
+    bulkMove?.onClose();
+    endPickerHistory.current?.();
+    endPickerHistory.current = undefined;
+  };
   const closeMenu = () => { closePicker(); setMenu(undefined); };
-  useEffect(() => () => clearTimeout(hoverTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(hoverTimer.current);
+    endPickerHistory.current?.();
+  }, []);
   const openPicker = (anchor: HTMLElement, focus = false) => {
-    stopTimer(); setFolderSearch(""); setMoving(menu?.item);
+    if (!menu?.item) return;
+    stopTimer(); setFolderSearch(""); setMoving(menu.item);
     if (desktopHover) {
       setMoveAnchor(anchor);
-      if (focus) requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#move-folder-search")?.focus());
-    } else setMenu(undefined);
+      if (focus) requestAnimationFrame(() => pickerPaper.current?.querySelector("input")?.focus());
+    } else {
+      const opener = menu.anchor;
+      pickerReturnFocus.current = () => restoreOverlayFocus(opener);
+      if (resourceKind === "conversation") {
+        endPickerHistory.current = openChatMoveHistory(restoreFocus => {
+          if (!restoreFocus) pickerReturnFocus.current = undefined;
+          endPickerHistory.current = undefined;
+          setMoving(undefined);
+        });
+      }
+      setMenu(undefined);
+    }
   };
-  const leavePicker = () => { stopTimer(); hoverTimer.current = setTimeout(closePicker, 250); };
+  const closeBulkMove = bulkMove?.onClose;
+  useEffect(() => {
+    if (!closeBulkMove) return;
+    setFolderSearch("");
+    if (resourceKind === "conversation" && !desktopHover && !endPickerHistory.current) {
+      endPickerHistory.current = openChatMoveHistory(() => {
+        endPickerHistory.current = undefined;
+        closeBulkMove();
+      });
+    }
+  }, [closeBulkMove, desktopHover, resourceKind]);
+  const leavePicker = () => {
+    stopTimer();
+    if (!pickerPaper.current?.contains(document.activeElement)) hoverTimer.current = setTimeout(closePicker, 250);
+  };
   const folderFor = (id: string) => folders.find(folder => folder.memberIds.includes(id));
   const destinations = folders.filter(folder => folder.memberIds.length
     && folder.id !== (moving ? folderFor(moving.id)?.id : undefined)
@@ -116,14 +181,44 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     onChange(next, true);
   };
   const action = (run: () => void) => { closeMenu(); run(); };
+  const moveSelection = (destination?: string) => {
+    if (!bulkMove) return;
+    const ids = new Set(bulkMove.ids);
+    onChange(folders.map(folder => {
+      if (folder.id !== destination) return { ...folder, memberIds: folder.memberIds.filter(id => !ids.has(id)) };
+      const existing = new Set(folder.memberIds);
+      return { ...folder, memberIds: [...folder.memberIds, ...bulkMove.ids.filter(id => !existing.has(id))] };
+    }));
+    closeMenu();
+  };
   const row = (item: Item) => {
     const id = item.id;
     const openMenu = (anchor: HTMLElement) => {
       restoreAfterMenu.current = undefined;
-      if (rowActions) anchor.focus({preventScroll: true});
+      if (rowActions || onSelect) anchor.focus({preventScroll: true});
       setMenu({anchor, item});
     };
-    return <Box component="li" key={id} {...{[resourceKind === "conversation" ? "data-chat-folder-row" : "data-branch-folder-row"]: id}} draggable
+    return <Box component="li" key={id} {...{[resourceKind === "conversation" ? "data-chat-folder-row" : "data-branch-folder-row"]: id}} draggable={!selecting}
+      onPointerDown={onSelect ? event => {
+        stopPress();
+        suppressPressClick.current = false;
+        const anchor = (event.target as Element).closest<HTMLElement>("a,button");
+        if (!anchor || event.pointerType !== "touch" || selecting) return;
+        const { clientX: x, clientY: y } = event;
+        press.current = { x, y, timer: window.setTimeout(() => {
+          stopPress();
+          suppressPressClick.current = true;
+          openMenu(anchor);
+        }, 500) };
+      } : undefined}
+      onPointerMove={onSelect ? event => {
+        const start = press.current;
+        if (start && Math.hypot(start.x - event.clientX, start.y - event.clientY) > 8) stopPress();
+      } : undefined}
+      onPointerUp={onSelect ? stopPress : undefined}
+      onPointerCancel={onSelect ? stopPress : undefined}
+      onPointerLeave={onSelect ? stopPress : undefined}
+      onClickCapture={onSelect ? suppressReleaseClick : undefined}
       onDragStart={event => { setDragged(id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData(dragType, id); }}
       onDragEnd={endDrag}
       onDragOver={event => { if (dragged && dragged !== id) { event.preventDefault(); setTarget({ id, zone: zone(event) }); } }}
@@ -149,7 +244,11 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       }}
       onContextMenu={event => {
         event.preventDefault();
-        const anchor = rowActions
+        if (onSelect) {
+          stopPress();
+          if (suppressPressClick.current) return;
+        }
+        const anchor = rowActions || onSelect
           ? (event.target as Element).closest<HTMLElement>("a,button,[tabindex]") ?? event.currentTarget.querySelector<HTMLElement>("a")
           : event.currentTarget;
         openMenu(anchor ?? event.currentTarget);
@@ -157,7 +256,7 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       onKeyDown={event => {
         if (!isContextMenuKey(event)) return;
         event.preventDefault();
-        openMenu(rowActions ? event.target as HTMLElement : event.currentTarget);
+        openMenu(rowActions || onSelect ? event.target as HTMLElement : event.currentTarget);
       }}
       sx={{ position: "relative", minWidth: 0, borderRadius: 1, opacity: dragged === id ? .5 : 1,
         outline: target?.id === id && target.zone === "group" ? "2px solid" : "none", outlineColor: "info.main",
@@ -237,25 +336,43 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   const allRows = sort === "last_used"
     ? recentResourceRows(visibleFolders, items, loose).map(entry => entry.folder ? folderRow(entry.folder, "all") : row(entry.item!))
     : [...visibleFolders.map(folder => folderRow(folder, "all")), ...loose.map(row)];
+  const pickerFolders = bulkMove ? folders.filter(folder => folder.name.toLocaleLowerCase().includes(folderSearch.trim().toLocaleLowerCase())) : destinations;
   const pickerContent = <>
     <TextField id="move-folder-search" autoFocus={!moveAnchor} fullWidth size="small" label="Search Folders" value={folderSearch} onChange={event => setFolderSearch(event.target.value)} sx={{ mt: .5 }} />
     <List sx={{ mt: 1, maxHeight: "min(45dvh, 320px)", overflowY: "auto", overflowX: "hidden" }}>
-      {destinations.map(folder => <Box component="li" key={folder.id}><ListItemButton onClick={() => { if (moving) move(moving.id, folder.id); closeMenu(); }} sx={{ minHeight: 44, gap: 1 }}>
+      {bulkMove && !folderSearch.trim() ? <Box component="li"><ListItemButton onClick={() => moveSelection()} sx={{ minHeight: 44 }}>Remove From Folders</ListItemButton></Box> : null}
+      {pickerFolders.map(folder => <Box component="li" key={folder.id}><ListItemButton onClick={() => {
+        if (bulkMove) moveSelection(folder.id);
+        else if (moving) {
+          const kind = resourceKind === "conversation" ? "chat" : "branch";
+          const target = `[data-${kind}-folder="${CSS.escape(folder.id)}"]`;
+          const row = `[data-${kind}-folder-row="${CSS.escape(moving.id)}"] [data-resource-id]`;
+          const restore = () => restoreOverlayFocus(undefined, [
+            `${target} ${row}`,
+            `${target} > :first-child > [aria-expanded]`,
+          ]);
+          if (moveAnchor) restoreAfterMenu.current = restore;
+          else pickerReturnFocus.current = restore;
+          move(moving.id, folder.id);
+          closeMenu();
+        }
+      }} sx={{ minHeight: 44, gap: 1 }}>
         <FolderOutlinedIcon fontSize="small" /><ListItemText primary={folder.name} primaryTypographyProps={{ sx: { overflowWrap: "anywhere" } }} />
       </ListItemButton></Box>)}
-      {!destinations.length ? <Typography component="li" color="text.secondary" sx={{ p: 1 }}>{folderSearch.trim() ? "No matching folders." : "No other folders available."}</Typography> : null}
+      {!pickerFolders.length ? <Typography component="li" color="text.secondary" sx={{ p: 1 }}>{folderSearch.trim() ? "No matching folders." : "No other folders available."}</Typography> : null}
     </List>
   </>;
   return <>
     {children({ openRows: openItems.map(row), starredRows: [...sortResourceFolders(visibleFolders.filter(folder => folder.starred), starredItems, sort).map(folder => folderRow(folder, "starred")), ...starredItems.filter(starred).map(row)], allRows })}
-    <Menu open={Boolean(menu)} anchorEl={menu?.anchor} onClose={closeMenu} disableEnforceFocus={Boolean(moveAnchor)}
+    <Menu open={Boolean(menu)} anchorEl={menu?.anchor} onClose={closeMenu}
+      onClickCapture={onSelect ? suppressReleaseClick : undefined} disableEnforceFocus={Boolean(moveAnchor)}
       slotProps={{
         transition:{onExited: () => {
           const restore = restoreAfterMenu.current;
           restoreAfterMenu.current = undefined;
           restore?.();
         }},
-        ...(rowActions && menu?.item ? {list:{'aria-label':`Actions for ${menu.item.title}`},paper:{sx:{'& .MuiMenuItem-root':{minHeight:44}}}} : {}),
+        ...((rowActions || onSelect) && menu?.item ? {list:{'aria-label':`Actions for ${menu.item.title}`},paper:{sx:{'& .MuiMenuItem-root':{minHeight:44}}}} : {}),
       }}>
       {menu?.item ? [
         ...(onOpenInNewTab ? [<MenuItem key="open-tab" onClick={() => action(() => onOpenInNewTab(menu.item!))}>Open In New Tab</MenuItem>] : []),
@@ -277,6 +394,7 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
             ]);
           }
         })}>{entry.label}</MenuItem>) ?? []),
+        ...(onSelect ? [<MenuItem key="select" onClick={() => action(() => onSelect(menu.item!))}>Select</MenuItem>] : []),
         <MenuItem key="create" onClick={() => action(() => onChange([...remove(menu.item!.id), { id: createClientId(), name: "New folder", expanded: true, memberIds: [menu.item!.id] }]))}>Create Folder</MenuItem>,
         <MenuItem key="move" aria-haspopup="dialog" aria-expanded={Boolean(moving)}
           onMouseEnter={event => { if (!desktopHover) return; stopTimer(); const anchor = event.currentTarget; hoverTimer.current = setTimeout(() => openPicker(anchor), 180); }}
@@ -291,18 +409,36 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       ] : null}
     </Menu>
     <Popper open={Boolean(moving && moveAnchor && menu)} anchorEl={moveAnchor} placement="right-start" modifiers={[{ name: "offset", options: { offset: [0, 2] } }, { name: "flip", options: { fallbackPlacements: ["left-start"] } }]} sx={{ zIndex: theme => theme.zIndex.modal + 1 }}>
-      <Paper role="dialog" aria-label="Move To" elevation={8} onMouseEnter={stopTimer} onMouseLeave={leavePicker}
-        onKeyDown={event => { if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) { event.preventDefault(); const anchor = moveAnchor; closePicker(); anchor?.focus(); } }}
+      <Paper ref={pickerPaper} role="dialog" aria-label="Move To" elevation={8} data-prioritize-escape onMouseEnter={stopTimer} onMouseLeave={leavePicker}
+        onKeyDown={event => {
+          if (event.key === "Tab") {
+            const controls = event.currentTarget.querySelectorAll<HTMLElement>('input, [tabindex="0"]');
+            const first = controls[0], last = controls[controls.length - 1];
+            if (event.target === (event.shiftKey ? first : last)) {
+              event.preventDefault();
+              (event.shiftKey ? last : first)?.focus();
+            }
+          } else if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) {
+            event.preventDefault();
+            event.stopPropagation();
+            closePicker();
+            moveAnchor?.focus();
+          }
+        }}
         sx={{ p: 1.5, width: 280, maxWidth: "calc(100vw - 32px)" }}>
-        {pickerContent}<Button size="small" onClick={closeMenu}>Cancel</Button>
+        {pickerContent}
       </Paper>
     </Popper>
-    <Dialog open={Boolean(moving && !moveAnchor)} onClose={closePicker} fullWidth maxWidth="xs" aria-labelledby="move-chat-title">
+    <Dialog open={Boolean(bulkMove || moving && !moveAnchor)} onClose={closePicker} fullWidth maxWidth="xs" aria-labelledby="move-chat-title"
+      data-prioritize-escape disableRestoreFocus={Boolean(moving && !bulkMove)} slotProps={{transition:{onExited:()=>{
+        const restore = pickerReturnFocus.current;
+        pickerReturnFocus.current = undefined;
+        restore?.();
+      }}}}>
       <DialogTitle id="move-chat-title">Move To</DialogTitle>
       <DialogContent sx={{ overflow: "hidden" }}>
         {pickerContent}
       </DialogContent>
-      <DialogActions><Button onClick={closePicker}>Cancel</Button></DialogActions>
     </Dialog>
     <TextInputDialog open={Boolean(renaming)} title="Rename Folder" label="Folder Name" initialValue={renaming?.name ?? ""} confirmLabel="Rename"
       onCancel={() => setRenaming(undefined)} onConfirm={name => { if (renaming) onChange(folders.map(folder => folder.id === renaming.id ? { ...folder, name: name.trim().slice(0, 100) || folder.name } : folder)); setRenaming(undefined); }} />

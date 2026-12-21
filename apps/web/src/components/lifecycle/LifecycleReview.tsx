@@ -26,7 +26,7 @@ export function LifecycleReview({kind,id,enabled=true}:{kind:LifecycleKind;id:st
  const [receipt,setReceipt]=useState<unknown>();
  const fence=useRef(false);
  const review=useQuery({queryKey:['lifecycle-review',path],queryFn:async()=>{
-  const value=await requestJson<Review>(path+(destination?'/review':''));
+  const value=await requestJson<Review>(path+(destination?'/review':''),{foreground:true});
   const actual='custodyId' in value?value.custodyId:'hold' in value?value.hold.id:'operationId' in value?value.operationId:value.admissionId;
   if(kind==='group'&&(!('groupChats' in value)||!Array.isArray(value.groupChats)||!('reservation' in value)||!Array.isArray(value.reservation.resources)||(value.reservation.resources.length<2||value.reservation.resources.length>32)))throw Error('Whole-group evidence or slots unavailable.');
   if(actual!==id)throw Error('Lifecycle identity changed · refresh review');return value;
@@ -57,7 +57,7 @@ export function LifecycleReview({kind,id,enabled=true}:{kind:LifecycleKind;id:st
  },onSettled:()=>{fence.current=false;setConfirm(undefined);setAck(false);}});
  const lookup=useMutation({retry:false,mutationFn:async()=>{
   if(!destination||pending&&(pending.id!==id||pending.path!==path))throw Error('Retirement scope unavailable.');
-  const value=await requestJson<Record<string,unknown>>(`${path}/receipt`,{cache:'no-store'});
+  const value=await requestJson<Record<string,unknown>>(`${path}/receipt`,{cache:'no-store',foreground:true});
   if(pending)accept({...pending,action:'retire'},value);
   else {
    if(value.admissionId!==id||typeof value.commandKey!=='string'||typeof value.retiredAt!=='string'||kind==='group'&&(!Array.isArray(value.resources)||value.resources.length<2||value.resources.length>32||!Array.isArray(value.groupChats)||typeof value.evidenceSha256!=='string'||!/^[a-f0-9]{64}$/.test(value.evidenceSha256)))throw Error('Retirement receipt identity or group evidence differs.');

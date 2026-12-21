@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto } from "@ponderosa/core";
+import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto, WorkspacePreferencesDto } from "@ponderosa/core";
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
 import { requestJson } from "../api/real";
@@ -7,6 +7,8 @@ import { AGENT_DETAIL_PAGE_SIZE } from "../agentHistoryPagination";
 import { queryKeys } from "../queryKeys";
 import { WorkspacePreferencesWriter } from "../workspacePreferencesWriter";
 import {changedWorkspaceDirectoryKinds} from '../resourcePreferences';
+import { useWorkspaceConnection } from "../components/WorkspaceConnectionContext";
+import { shouldRetryQuery, queryRetryDelay } from "../api/queryRetry";
 
 const workspacePreferenceWriters = new WeakMap<QueryClient, WorkspacePreferencesWriter>();
 
@@ -33,17 +35,31 @@ export function useProjects() {
   });
 }
 
-export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter) {
+export function useRoutedProject(projectId: string | undefined, options?: { enabled?: boolean; retry?: false }) {
+  const client = useQueryClient();
+  const key = queryKeys.projects.detail(projectId);
+  return useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => api.getProject(projectId!, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
+    ...options,
+    enabled: Boolean(projectId) && options?.enabled !== false,
+  });
+}
+
+export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter, foregroundFirstRead = false) {
   const queryClient = useQueryClient();
   if (writer) workspacePreferenceWriters.set(queryClient, writer);
-  return useQuery({
+  return useQuery<WorkspacePreferencesDto>({
     queryKey: queryKeys.workspacePreferences.all,
     refetchInterval: query => query.state.data?.pocketVoiceStatus?.state === "checking" ? 1_500 : false,
-    queryFn: () => {
+    queryFn: context => {
       const activeWriter = workspacePreferenceWriters.get(queryClient);
-      return activeWriter
-        ? activeWriter.fetchCanonical(() => api.getWorkspacePreferences())
+      const read = () => foregroundFirstRead && queryClient.getQueryData(queryKeys.workspacePreferences.all) === undefined
+        ? api.getWorkspacePreferences({ signal: context.signal, foreground: true })
         : api.getWorkspacePreferences();
+      return activeWriter ? activeWriter.fetchCanonical(read) : read();
     },
   });
 }
@@ -82,7 +98,7 @@ function notificationFetchRevisionStore(queryClient: QueryClient): NotificationF
   return store;
 }
 
-export function useNotifications() {
+export function useNotifications(refetchInterval: number | false = false) {
   const queryClient = useQueryClient();
   const revisionStore = notificationFetchRevisionStore(queryClient);
   const successfulFetchRevision = useSyncExternalStore(
@@ -90,7 +106,7 @@ export function useNotifications() {
     revisionStore.getSnapshot,
     revisionStore.getSnapshot,
   );
-  const query = useQuery({ queryKey: queryKeys.notifications.all, queryFn: () => api.listNotifications() });
+  const query = useQuery({ queryKey: queryKeys.notifications.all, queryFn: () => api.listNotifications(), refetchInterval });
   return {
     ...query,
     successfulFetchRevision,
@@ -184,11 +200,15 @@ export function useConversations(projectId: string | undefined, enabled = true) 
 }
 
 export function useAgentHealth(projectId: string | undefined, enabled = true) {
+  const connected = useWorkspaceConnection().status === "live";
   return useQuery({
     queryKey: queryKeys.agents.health(projectId),
     queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(projectId) && enabled,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchInterval: (query) => {
+      if (connected) return 60_000;
       const agents = query.state.data?.agents ?? [];
       return agents.some((agent) => agent.status === "running" || agent.status === "preparing" || agent.status === "waiting" || agent.status === "compacting")
         ? 5_000 : 30_000;
@@ -197,16 +217,25 @@ export function useAgentHealth(projectId: string | undefined, enabled = true) {
 }
 
 export function useConversation(conversationId: string | undefined, limit = 100, poll = true) {
+  const client = useQueryClient();
+  const connected = useWorkspaceConnection().status === "live";
+  const key = queryKeys.conversations.detail(conversationId, limit);
   return useQuery({
-    queryKey: queryKeys.conversations.detail(conversationId, limit),
-    queryFn: () => api.getConversation(conversationId ?? "", limit),
+    queryKey: key,
+    queryFn: ({signal}) => api.getConversation(conversationId ?? "", limit, undefined, undefined, {
+      signal,
+      foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(conversationId),
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
     // SSE remains the prompt path. A mounted-Chat fallback keeps a missed
     // delivery/reply event from leaving the visible timeline stale. Only a
     // recently active Chat uses the five-second cadence; old receipts cannot
     // hold every open tab on that cadence forever.
     refetchInterval: query => {
       if (!poll) return false;
+      if (connected) return 60_000;
       const messages = query.state.data?.messages ?? [];
       const newest = messages.at(-1);
       const recent = newest && Date.now() - Date.parse(newest.createdAt) < 120_000;
@@ -242,9 +271,13 @@ export function useAgent(
   limit = AGENT_DETAIL_PAGE_SIZE,
   reconcileTranscript = false,
 ) {
+  const client = useQueryClient();
+  const key = queryKeys.agents.detail(agentId, limit);
   return useQuery({
-    queryKey: queryKeys.agents.detail(agentId, limit),
-    queryFn: () => api.getAgent(agentId ?? "", limit),
+    queryKey: key,
+    queryFn: ({ signal }) => api.getAgent(agentId ?? "", limit, undefined, undefined, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(agentId),
     // An open SSE connection can still miss the event that invalidates the transcript.
     refetchInterval: query => {
@@ -257,9 +290,13 @@ export function useAgent(
 
 /** Bounded, exact reads used to authorize a route independently of navigation lists. */
 export function useRoutedAgent(agentId: string | undefined, checkAccess = false) {
+  const client = useQueryClient();
+  const key = queryKeys.agents.detail(agentId, 1);
   return useQuery({
-    queryKey: queryKeys.agents.detail(agentId, 1),
-    queryFn: () => api.getAgent(agentId!, 1),
+    queryKey: key,
+    queryFn: ({ signal }) => api.getAgent(agentId!, 1, undefined, undefined, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(agentId),
     retry: false,
     refetchInterval: checkAccess ? 5000 : false,
@@ -267,9 +304,13 @@ export function useRoutedAgent(agentId: string | undefined, checkAccess = false)
 }
 
 export function useBranchChatOwner(chatId: string | undefined) {
+  const client = useQueryClient();
+  const key = ['branch-chat-owner', chatId];
   return useQuery({
-    queryKey: ['branch-chat-owner', chatId],
-    queryFn: ({ signal }) => requestJson<BranchContextDto>(`/api/branches/contexts/${encodeURIComponent(chatId!)}`, { signal }),
+    queryKey: key,
+    queryFn: ({ signal }) => requestJson<BranchContextDto>(`/api/branches/contexts/${encodeURIComponent(chatId!)}`, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(chatId),
     retry: false,
     refetchInterval: 5000,

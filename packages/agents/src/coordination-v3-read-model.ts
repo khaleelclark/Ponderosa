@@ -12,7 +12,6 @@ import {
   publicActivationDeliveryError,
 } from "./coordination-v3-provider-failure-projection.js";
 import type {
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateKind,
   CoordinationAttentionCandidateV3View,
   CoordinationWaitCycleV3,
@@ -93,81 +92,139 @@ function boundedRequestPreview(payloadJson: string | null): string | undefined {
     : text;
 }
 
+const requestAttentionStates = "('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable')";
+const joinAttentionStates = "('impossible', 'expired')";
+
+function attentionSourceChatSql(kind: CoordinationAttentionCandidateKind): string {
+  const owner = kind === "request" ? "work.requester_agent_id" : "work.owner_agent_id";
+  return `COALESCE(work.conversation_id, (SELECT tombstone.conversation_id FROM agent_deletion_tombstones tombstone
+    WHERE tombstone.agent_id = ${owner} AND tombstone.project_id = work.project_id))`;
+}
+
+function retiredAttentionSourceSql(kind: CoordinationAttentionCandidateKind): string {
+  const owner = kind === "request" ? "work.requester_agent_id" : "work.owner_agent_id";
+  return `(
+    EXISTS (
+      SELECT 1 FROM conversation_deletion_receipts receipt
+      WHERE receipt.project_id = work.project_id AND receipt.canonical_deletion_completed = 1
+        AND receipt.conversation_id = ${attentionSourceChatSql(kind)}
+        AND NOT EXISTS (SELECT 1 FROM conversations chat WHERE chat.id = receipt.conversation_id)
+    )
+    OR (work.conversation_id IS NULL AND EXISTS (
+      SELECT 1 FROM agent_deletion_tombstones tombstone
+      WHERE tombstone.agent_id = ${owner} AND tombstone.project_id = work.project_id
+        AND tombstone.conversation_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agents owner WHERE owner.id = tombstone.agent_id AND owner.deleted_at IS NULL)
+        ${kind === "request" ? `AND NOT EXISTS (SELECT 1 FROM agents recipient WHERE recipient.id = work.recipient_agent_id
+          AND recipient.project_id = work.project_id AND recipient.deleted_at IS NULL)` : ""}
+    ))
+  )`;
+}
+
+// Chat deletion removes Agents before committing the Chat receipt. That
+// intermediate state must not create a new ownerless alert.
+function deletingAttentionSourceSql(kind: CoordinationAttentionCandidateKind): string {
+  return `EXISTS (SELECT 1 FROM conversation_deletion_receipts receipt
+    WHERE receipt.project_id = work.project_id AND receipt.canonical_deletion_completed = 0
+      AND receipt.conversation_id = ${attentionSourceChatSql(kind)})`;
+}
+
 export class CoordinationV3ReadModel {
   constructor(private readonly sqlite: Database.Database) {}
 
-  /** Exact canonical records that can currently contribute a coordination
-   * attention trace. Pages use a stable keyset so recurring reconciliation
-   * never depends on an unbounded DISTINCT/ORDER BY history scan. */
-  coordinationAttentionCandidates(
-    limit = 200,
-    cursor?: CoordinationAttentionCandidateCursor,
-  ): CoordinationAttentionCandidateV3View[] {
-    const ranks: Record<CoordinationAttentionCandidateKind, number> = {
-      request: 0,
-      join: 1,
-    };
-    const cursorRank = cursor ? ranks[cursor.kind] : null;
+  /** Seek one source identity at a time. The retirement predicate is constant
+   * for an explicit Chat, or for the exact owner/recipient of Chatless work. */
+  *coordinationAttentionCandidatePages(projectId: string, limit: number, conversationId?: string): Generator<CoordinationAttentionCandidateV3View[]> {
     const pageLimit = Math.max(1, Math.min(limit, 500));
-    const boundary = (kindRank: number): string => cursor ? `
-      AND (
-        updated_at < @cursorUpdatedAt
-        OR (
-          updated_at = @cursorUpdatedAt
-          AND (
-            ${kindRank} > @cursorKindRank
-            OR (${kindRank} = @cursorKindRank AND id < @cursorRecordId)
-          )
-        )
-      )
-    ` : "";
-    const rows = this.sqlite.prepare(`
-      WITH request_candidates AS (
-        SELECT 0 AS kind_rank, 'request' AS kind, id AS record_id,
-          project_id, recipient_agent_id AS agent_id, updated_at
-        FROM coordination_requests
-        WHERE state IN ('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable')
-          ${boundary(0)}
-        ORDER BY updated_at DESC, id DESC
-        LIMIT @branchLimit
-      ), join_candidates AS (
-        SELECT 1 AS kind_rank, 'join' AS kind, id AS record_id,
-          project_id, owner_agent_id AS agent_id, updated_at
-        FROM coordination_joins
-        WHERE state IN ('impossible', 'expired')
-          ${boundary(1)}
-        ORDER BY updated_at DESC, id DESC
-        LIMIT @branchLimit
-      ), attention_candidates AS (
-        SELECT * FROM request_candidates
-        UNION ALL SELECT * FROM join_candidates
-      )
-      SELECT kind, record_id, project_id, agent_id, updated_at
-      FROM attention_candidates
-      ORDER BY updated_at DESC, kind_rank, record_id DESC
-      LIMIT @pageLimit
-    `).all({
-      branchLimit: pageLimit,
-      pageLimit,
-      ...(cursor ? {
-        cursorUpdatedAt: cursor.updatedAt,
-        cursorKindRank: cursorRank,
-        cursorRecordId: cursor.recordId,
-      } : {}),
-    }) as Array<{
-      kind: CoordinationAttentionCandidateKind;
-      record_id: string;
-      project_id: string;
-      agent_id: string;
-      updated_at: string;
-    }>;
-    return rows.map((row) => ({
-      kind: row.kind,
-      recordId: row.record_id,
-      projectId: row.project_id,
-      agentId: row.agent_id,
-      updatedAt: row.updated_at,
-    }));
+    for (const kind of ["request", "join"] as const) {
+      const request = kind === "request";
+      const table = request ? "coordination_requests" : "coordination_joins";
+      const states = request ? requestAttentionStates : joinAttentionStates;
+      const agent = request ? "recipient_agent_id" : "owner_agent_id";
+      // These expressions must match the indexed keys in migration 0067.
+      const scope = request
+        ? "json_array(conversation_id, CASE WHEN conversation_id IS NULL THEN requester_agent_id END, CASE WHEN conversation_id IS NULL THEN recipient_agent_id END)"
+        : "json_array(conversation_id, CASE WHEN conversation_id IS NULL THEN owner_agent_id END)";
+      const source = `FROM ${table} work INDEXED BY ${table}_attention_scope
+        WHERE project_id = @projectId AND state IN ${states}`;
+      const scopeStatus = `SELECT ${scope} AS scope,
+        (${retiredAttentionSourceSql(kind)} OR ${deletingAttentionSourceSql(kind)}) AS skip ${source}`;
+      const nextScope = this.sqlite.prepare(`${scopeStatus} AND ${scope} > @scope ORDER BY ${scope} LIMIT 1`);
+      const currentScope = this.sqlite.prepare(`${scopeStatus} AND ${scope} = @scope LIMIT 1`);
+      const pageSql = `SELECT id AS recordId, ${agent} AS agentId, updated_at AS updatedAt
+        ${source} AND ${scope} = @scope`;
+      const order = "ORDER BY updated_at DESC, id DESC LIMIT @pageLimit";
+      const firstPage = this.sqlite.prepare(`${pageSql} ${order}`);
+      const nextPage = this.sqlite.prepare(`${pageSql} AND (updated_at, id) < (@updatedAt, @recordId) ${order}`);
+      let scopeCursor = "";
+      for (;;) {
+        if (conversationId !== undefined && scopeCursor) break;
+        const group = (conversationId === undefined
+          ? nextScope.get({ projectId, scope: scopeCursor })
+          : currentScope.get({ projectId, scope: JSON.stringify(request ? [conversationId, null, null] : [conversationId, null]) })) as { scope: string; skip: number } | undefined;
+        if (!group) break;
+        scopeCursor = group.scope;
+        if (group.skip) {
+          yield []; // Rotate Projects even when whole source groups can be skipped.
+          continue;
+        }
+        const params = { projectId, scope: scopeCursor, pageLimit };
+        let page = firstPage.all(params) as Array<Omit<CoordinationAttentionCandidateV3View, "kind" | "projectId">>;
+        for (;;) {
+          yield page.map(row => ({ ...row, kind, projectId }));
+          if (page.length < pageLimit) break;
+          // A Chat can retire while its current page is yielded.
+          const current = currentScope.get(params) as typeof group | undefined;
+          if (!current || current.skip) break;
+          const { updatedAt, recordId } = page.at(-1)!;
+          page = nextPage.all({ ...params, updatedAt, recordId }) as typeof page;
+        }
+      }
+    }
+  }
+
+  coordinationAttentionCandidate(projectId: string, kind: "request" | "join", recordId: string):
+    CoordinationAttentionCandidateV3View | undefined {
+    const request = kind === "request";
+    const row = this.sqlite.prepare(`SELECT ${request ? "recipient_agent_id" : "owner_agent_id"} AS agentId, updated_at AS updatedAt
+      FROM ${request ? "coordination_requests" : "coordination_joins"} WHERE id = ? AND project_id = ?`)
+      .get(recordId, projectId) as { agentId: string; updatedAt: string } | undefined;
+    return row && { ...row, projectId, kind, recordId };
+  }
+
+  *coordinationAttentionOwnerPages(projectId: string, ownerId: string, limit: number): Generator<CoordinationAttentionCandidateV3View[]> {
+    const roles = [
+      { kind: "request", table: "coordination_requests", index: "coordination_requests_attention_requester",
+        key: "requester_agent_id", agent: "recipient_agent_id", filter: `state IN ${requestAttentionStates}` },
+      { kind: "request", table: "coordination_requests", index: "coordination_requests_attention_chatless_recipient",
+        key: "recipient_agent_id", agent: "recipient_agent_id", filter: `conversation_id IS NULL AND state IN ${requestAttentionStates}` },
+      { kind: "join", table: "coordination_joins", index: "coordination_joins_attention_owner",
+        key: "owner_agent_id", agent: "owner_agent_id", filter: `state IN ${joinAttentionStates}` },
+    ] as const;
+    for (const role of roles) {
+      const statement = this.sqlite.prepare(`SELECT id AS recordId, ${role.agent} AS agentId, updated_at AS updatedAt
+        FROM ${role.table} INDEXED BY ${role.index}
+        WHERE project_id = ? AND ${role.key} = ? AND id > ? AND ${role.filter} ORDER BY id LIMIT ?`);
+      let after = "";
+      for (;;) {
+        const page = statement.all(projectId, ownerId, after, limit) as Array<Omit<CoordinationAttentionCandidateV3View, "kind" | "projectId">>;
+        if (!page.length) break;
+        yield page.map(row => ({ ...row, projectId, kind: role.kind }));
+        if (page.length < limit) break;
+        after = page.at(-1)!.recordId;
+      }
+    }
+  }
+
+  coordinationAttentionSourceStatus(kind: CoordinationAttentionCandidateKind, projectId: string, recordId: string):
+    "eligible" | "retired" | "deleting" | undefined {
+    const table = kind === "request" ? "coordination_requests" : "coordination_joins";
+    const states = kind === "request" ? requestAttentionStates : joinAttentionStates;
+    const row = this.sqlite.prepare(`SELECT CASE WHEN ${retiredAttentionSourceSql(kind)} THEN 'retired'
+      WHEN ${deletingAttentionSourceSql(kind)} THEN 'deleting' ELSE 'eligible' END AS status
+      FROM ${table} work WHERE work.id = ? AND work.project_id = ? AND work.state IN ${states}`)
+      .get(recordId, projectId) as { status: "eligible" | "retired" | "deleting" } | undefined;
+    return row?.status;
   }
 
   schedulerMetrics(): {

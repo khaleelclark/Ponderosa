@@ -1,6 +1,6 @@
 import {attachmentsOutsideVisualizations} from "./chat/messageMarkdown";
 import { OutgoingMessageRow } from "./chat/OutgoingMessage";
-import {useTextReplyProjection,ReplyReadFeedback} from './chat/useTextReplyProjection';
+import {useTextReplyProjection,ReplyReadFeedback,LiveReplyText} from './chat/useTextReplyProjection';
 import {useWorkspaceReadOnly} from "./WorkspaceReadOnlyContext";
 import AddIcon from "@mui/icons-material/Add";
 import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutline";
@@ -165,7 +165,7 @@ function ConversationMessageComponent({
             <Chip size="small" variant="outlined" label="Broadcast" />
           ) : undefined,
         onVisible: !provisional&&onVisible ? reportVisibility : undefined,
-        body: (
+        body: provisional ? <LiveReplyText text={visibleText} /> : (
           <ChatMessageBody
             artifactSource={message}
             document={message.document}
@@ -194,7 +194,7 @@ function ConversationMessageComponent({
               />
             ) : null}
             {message.document ? (
-              <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileScope} />
+              <CommunicationDocumentCard document={message.document} attachments={message.attachments} projectId={projectId} fileScope={fileScope} />
             ) : null}
             {message.fileActivity?.length ? (
               <ResponseFileActivity
@@ -218,7 +218,7 @@ function ConversationMessageComponent({
             ) : null}
           </>
         ),
-        attachments: attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
+        attachments: provisional ? undefined : attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
         belowBody: <>{message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{replyFeedback}</>,
         status:
           (message.role === "user" || message.communicationIntent === "collaboration") && message.deliveryReceipts?.length ? (

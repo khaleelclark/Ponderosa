@@ -6,6 +6,9 @@ import {createRequire} from 'node:module';
 import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
+import {inertCodex} from '../shared/inert-codex.mjs';
+import {inertClaudeHandoff} from '../shared/inert-claude-handoff.mjs';
+import {createServer as createTcpServer} from 'node:net';
 
 async function assistant(f){return f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;}
 async function run(f,store,agent,work){
@@ -63,6 +66,121 @@ test('Assistant waits for provider setup and provisions once when the provider b
  },{providerInstalled:()=>installed});
 });
 
+for(const engine of ['codex','claude'])test(`Assistant standing instructions preserve active, queued and restarted ${engine} work`,{timeout:90000},async t=>{
+ let store,native;
+ const codex=engine==='codex';
+ const socket=createTcpServer();
+ await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));
+ const {port}=socket.address();
+ await new Promise(resolve=>socket.close(resolve));
+ const agentBaseUrl=`http://127.0.0.1:${port}`;
+ await withFixture(t,async f=>{
+  await f.listen({host:'127.0.0.1',port});
+  const app=await assistant(f),id=app.agentId,prefix='/api/branches/engine';
+  const status=async()=>f.ok(await f.api('GET','/api/branches/assistant')).app;
+  const rolePath=`${prefix}/agents/${id}`;
+  const setRole=async (role,expectedRole)=>f.ok(await f.api('PATCH',rolePath,{role,expectedRole}));
+  const send=async (text,activeRunDelivery)=>f.ok(await f.api('POST',rolePath+'/messages',{text,activeRunDelivery,idempotencyKey:randomUUID()}));
+  const current=()=>new CoordinationV3Store(store.sqlite).activeAgentRun(id);
+  const replies=async()=> (await f.detail(id,prefix)).messages.map(message=>message.text);
+  const readTurns=async()=>codex
+   ? (await native.requests()).filter(event=>event.method==='turn/start').map(event=>({session:event.params.threadId,text:JSON.stringify(event.params.input)}))
+   : (await native.frames()).filter(event=>event.kind==='input'&&event.frame.type==='user').map(event=>({session:event.session,text:JSON.stringify(event.frame.message)}));
+  const turn=async(index,label)=>until(async()=> (await readTurns())[index],label,20000);
+  const accepted=async label=>until(()=>{
+   const run=current();
+   return run?.promptInjectionState==='injected'&&store.getProviderInput(run.id,true);
+  },label,20000);
+  const answer=text=>codex?native.sendAnswer(text):native.answer(text);
+  const publish=async packet=>{
+   const match=packet.exactSystemPrompt.match(/Start the reply with (ALPHA|BRAVO)/);
+   assert.ok(match,'the accepted provider input contains the standing role');
+   const text=`${match[1]} — controlled reply`;
+   if(codex)await native.sendTool('ponderosa_message',{text});
+   else await native.publishAnswer(text);
+  };
+  const originals='Start the reply with ALPHA.\nGive one sentence.';
+  const revised='Start the reply with BRAVO.\nGive one sentence.';
+  assert.equal(app.engine,engine);
+  assert.match(app.role,/user’s personal assistant/);
+  assert.equal(store.getAgent(id).role,app.role);
+  assert.equal((await setRole('   Start the reply with ALPHA.\r\nGive one sentence.  ',app.role)).role,originals);
+  assert.equal((await status()).role,originals);
+  assert.equal((await f.detail(id,prefix)).agent.role,originals);
+  assert.equal((await f.api('PATCH',rolePath,{role:'stale edit',expectedRole:app.role})).status,409);
+  assert.equal((await f.api('PATCH',rolePath,{role:'a'.repeat(8001),expectedRole:originals})).status,400);
+  assert.equal((await f.api('PATCH',`/api/agents/${id}`,{role:'wrong scope'})).status,404);
+  const global='Fixture global guidance.', chat='Fixture Chat guidance.';
+  f.ok(await f.api('PATCH','/api/workspace/preferences',{globalInstructions:global}));
+  f.ok(await f.api('PATCH',`${prefix}/conversations/${app.chatId}`,{instructions:chat}));
+
+  await send('Controlled opening with current role');
+  const first=await turn(0,'opening native turn');
+  const before=await accepted('first accepted provider input');
+  const positions=['POLICY · SESSION SNAPSHOT',global,chat,originals].map(text=>before.exactSystemPrompt.indexOf(text));
+  assert.ok(positions.every((position,index)=>position>=0&&(index===0||position>positions[index-1])));
+  assert.ok(before.exactPrompt.includes('Controlled opening with current role'));
+  if(codex){
+   await native.sendWorkResult('Synthetic private observation for continuity.');
+   await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(id),'first native occupancy');
+  }
+  const queuedText='Separate queued work must run once';
+  const queue=await send(queuedText,'queue');
+  const queued=store.sqlite.prepare("SELECT id,state,dispatch_policy FROM agent_activations WHERE id=?").get(queue.deliveryId);
+  assert.deepEqual(queued,{id:queue.deliveryId,state:'pending',dispatch_policy:'next_run'});
+  assert.equal((await setRole(revised,originals)).role,revised);
+  assert.equal(current().id,before.executionId);
+  assert.deepEqual(store.getProviderInput(before.executionId,true),before,'accepted active input remains intact');
+  await publish(before);
+
+  const handoff=await turn(1,'managed handoff on the accepted session');
+  assert.equal(handoff.session,first.session);
+  assert.ok(!handoff.text.includes(queuedText));
+  const summary='Retain the finished opening and the current objective.';
+  await answer(summary);
+  const replacement=await turn(2,'verified replacement turn');
+  assert.notEqual(replacement.session,first.session);
+  assert.ok(replacement.text.includes(summary));
+  assert.ok(!replacement.text.includes(queuedText));
+  await answer('Retained context confirmed.');
+  const next=await turn(3,'the original queued instruction reaches the replacement');
+  assert.equal(next.session,replacement.session);
+  assert.ok(next.text.includes(queuedText));
+  const queuedInput=await accepted('accepted queued provider input');
+  assert.ok(queuedInput.exactPrompt.includes(queuedText));
+  assert.ok(queuedInput.exactSystemPrompt.includes(revised));
+  await publish(queuedInput);
+  await until(async()=> (await replies()).includes('BRAVO — controlled reply'),'queued reply uses revised role');
+  const settled=await f.settled(id,[],prefix);
+  assert.equal((await replies()).filter(text=>text==='ALPHA — controlled reply').length,1);
+  assert.equal((await replies()).filter(text=>text==='BRAVO — controlled reply').length,1);
+  assert.deepEqual(store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(queued.id),[{run_id:queuedInput.executionId}]);
+  assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(queued.id).state,'consumed');
+  assert.equal((await readTurns()).filter(turn=>turn.text.includes(queuedText)).length,1);
+
+  await f.reopen();
+  await f.listen({host:'127.0.0.1',port});
+  assert.equal((await status()).role,revised);
+  await send('Follow-up after disposable server restart');
+  const restarted=await turn(4,'native work after restart');
+  assert.ok(restarted.text.includes('Follow-up after disposable server restart'));
+  const after=await accepted('accepted provider input after restart');
+  assert.ok(after.exactSystemPrompt.includes(revised));
+  await publish(after);
+  await f.settled(id,settled.runs.map(run=>run.id),prefix);
+  assert.equal((await replies()).filter(text=>text==='BRAVO — controlled reply').length,2);
+  t.diagnostic(JSON.stringify({engine,originalRun:before.executionId,queuedRun:queuedInput.executionId,
+   restartRun:after.executionId,originalSession:first.session,revisedSession:replacement.session}));
+
+  await setRole('  ',revised);
+  await f.reopen();
+  assert.equal((await status()).role,undefined);
+  assert.equal((await f.detail(id,prefix)).agent.role,undefined);
+ },{agentBaseUrl,storeFactory:dir=>(store=new AgentStore(dir)),nativeAdapterForEngine:async root=>
+  (native=codex?await inertCodex(root,{advertiseModels:true,uniqueThreads:true})
+   :await inertClaudeHandoff(root,{expectedOrigin:agentBaseUrl})).adapter});
+});
+
 test('Assistant creates Chat and starts cross-project work with exact durable source provenance, replay and conflict checks',options,t=>{
  let store;return withFixture(t,async f=>{
   const app=await assistant(f),key=randomUUID();let created,started;
@@ -79,6 +197,19 @@ test('Assistant creates Chat and starts cross-project work with exact durable so
    started=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{chatId:created.chat.id,title:'Worker',engine:'codex',text:'Build the requested report',idempotencyKey:key}));
    const again=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{chatId:created.chat.id,title:'Worker',engine:'codex',text:'Build the requested report',idempotencyKey:key}));assert.equal(again.agentId,started.agentId);assert.equal(again.replayed,true);
   });
+  const resolvePath=path=>f.api('GET','/api/workspace/open-resource?'+new URLSearchParams({path}));
+  const canonical=`/projects/${created.chat.projectId}/chats/${created.chat.id}`;
+  assert.equal(created.chat.href,canonical);
+  for(const path of ['/chat/'+created.chat.id,`/projects/${created.chat.projectId}?chat=${created.chat.id}`]){
+   const resolved=await resolvePath(path);
+   assert.equal(resolved.status,302);
+   assert.equal(resolved.headers.location,canonical);
+  }
+  assert.equal((await resolvePath(started.requestHref)).headers.location,started.requestHref);
+  assert.equal((await resolvePath(`/projects/${app.projectId}?chat=${created.chat.id}`)).status,404);
+  assert.equal((await resolvePath(`/projects/${app.projectId}/agents/${started.agentId}`)).status,404);
+  assert.equal((await resolvePath('/chat/'+randomUUID())).status,404);
+  assert.equal((await resolvePath('//foreign.invalid/chat/'+created.chat.id)).status,404);
   assert.notEqual(created.chat.projectId,app.projectId);const target=store.getAgent(started.agentId);assert.equal(target.conversationId,created.chat.id);assert.equal(target.spawnedByAgentId,app.agentId);assert.equal(target.spawnedByExecutionId,started.sourceRunId);
   const row=store.sqlite.prepare('SELECT * FROM workspace_agent_actions WHERE id=?').get(started.actionId);assert.equal(row.source_agent_id,app.agentId);assert.equal(row.source_run_id,started.sourceRunId);
   const communication=JSON.parse(store.sqlite.prepare('SELECT payload_json FROM runtime_communications WHERE id=?').get(started.communicationId).payload_json);
@@ -168,7 +299,24 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
   const own=coordination.coordinate({projectId:app.projectId,conversationId:app.chatId,actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:colleague.id,payload:{text:'Finish local work'},lifetime:{kind:'indefinite'}}]});
   await until(()=>coordination.getRequest(own.requestIds[0])?.state==='completed','same-Project colleague result');
 
-  let digest;f.plans.set(app.agentId,[{output:false,run:async s=>{
+  const {BranchStore}=await import('@ponderosa/agents'),branches=new BranchStore(store.sqlite,coordination),trigger=branches.trigger(app.branchId);
+  const standing='Use the audit tone for the scheduled digest.';
+  const definition=branches.version(app.branchId,app.versionId);
+  f.ok(await f.api('PATCH',`/api/branches/engine/agents/${app.agentId}`,{role:standing,expectedRole:app.role}));
+  assert.deepEqual(branches.trigger(app.branchId),trigger);
+  const confirmed=f.ok(await f.api('GET','/api/branches/assistant')).app;
+  assert.equal(confirmed.versionId,app.versionId);
+  assert.equal(confirmed.bindingRevisionId,app.bindingRevisionId);
+  assert.equal(confirmed.settingsRevision,app.settingsRevision);
+  assert.equal(branches.versions(app.branchId).length,1);
+  let digest;f.plans.set(app.agentId,[{output:false,run:async (s,input)=>{
+   const run=coordination.activeAgentRun(app.agentId);
+   const packet=store.getProviderInput(run.id,true);
+   assert.ok(packet.exactSystemPrompt.includes(standing));
+   assert.ok(input.prompt.includes(definition.definition.steps[0].instructions));
+   const [requestId]=coordination.requestIdsAttachedToRun(run.id,app.agentId);
+   assert.ok(requestId);
+   assert.equal(coordination.getRequest(requestId).recipientAgentId,app.agentId);
    digest=f.ok(await f.tool(s,'ponderosa_assistant_check',{}));assert.equal(digest.published,true);
    f.plans.set(completed.id,[{output:false,run:async worker=>{f.ok(await f.tool(worker,'ponderosa_update_request',{kind:'completed',text:'Additional work finished after the digest'}));}}]);
    const extra=coordination.coordinate({projectId:chat.projectId,conversationId:chat.id,actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:completed.id,payload:{text:'Follow-up task'},lifetime:{kind:'indefinite'}}]});
@@ -178,7 +326,6 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
    for(let i=0;i<30;i++)assert.equal(f.ok(await f.tool(s,'ponderosa_assistant_check',{})).published,false);
    f.ok(await f.tool(s,'ponderosa_update_request',{kind:'completed',text:'Scheduled check finished.'}));
   }}]);
-  const {BranchStore}=await import('@ponderosa/agents'),branches=new BranchStore(store.sqlite,coordination),trigger=branches.trigger(app.branchId);
   branches.triggers.updateTriggerDefinition(trigger.id,{nextFireAt:new Date(Date.now()-1).toISOString()});
   await until(()=>digest,'automatic scheduled digest',20000);
   await until(()=>store.sqlite.prepare("SELECT 1 FROM branch_executions WHERE branch_id=? AND state='completed'").get(app.branchId),'scheduled report execution completes',20000);
@@ -401,17 +548,18 @@ test('workspace schema upgrade refuses hybrid predecessors and preserves malform
 
 test('bundled MCP forwards every workspace tool through the dedicated Run-capability endpoint',options,async()=>{
  const {createServer}=await import('node:http'),{spawn}=await import('node:child_process'),{createInterface}=await import('node:readline'),{once}=await import('node:events'),{fileURLToPath}=await import('node:url');
- const {PONDEROSA_WORKSPACE_TOOLS}=await import('@ponderosa/core'),{encodeSessionTools}=await import('../../packages/engines/dist/ponderosa-mcp-contract.js');
+ const {PONDEROSA_WORKSPACE_TOOLS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL}=await import('@ponderosa/core'),{encodeSessionTools}=await import('../../packages/engines/dist/ponderosa-mcp-contract.js');
+ const workspaceTools = [...PONDEROSA_WORKSPACE_TOOLS, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL];
  const requests=[],pending=new Map();let child,exited;
  const server=createServer(async(req,res)=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);requests.push({url:req.url,authorization:req.headers.authorization,body:JSON.parse(Buffer.concat(chunks).toString())});res.setHeader('content-type','application/json');res.end(JSON.stringify({forwarded:true}));});
  try{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  child=spawn(process.execPath,[fileURLToPath(new URL('../../packages/engines/dist/ponderosa-mcp.js',import.meta.url))],{env:{PATH:process.env.PATH,PONDEROSA_AGENT_MESSAGE_URL:`http://127.0.0.1:${server.address().port}/api/agent-messages`,PONDEROSA_AGENT_MESSAGE_TOKEN:'inert-test-only',PONDEROSA_AGENT_TOOL_DEFINITIONS:encodeSessionTools(PONDEROSA_WORKSPACE_TOOLS)},stdio:['pipe','pipe','pipe']});exited=once(child,'exit');let errors='';child.stderr.on('data',b=>{errors+=b;});
+  child=spawn(process.execPath,[fileURLToPath(new URL('../../packages/engines/dist/ponderosa-mcp.js',import.meta.url))],{env:{PATH:process.env.PATH,PONDEROSA_AGENT_MESSAGE_URL:`http://127.0.0.1:${server.address().port}/api/agent-messages`,PONDEROSA_AGENT_MESSAGE_TOKEN:'inert-test-only',PONDEROSA_AGENT_TOOL_DEFINITIONS:encodeSessionTools(workspaceTools)},stdio:['pipe','pipe','pipe']});exited=once(child,'exit');let errors='';child.stderr.on('data',b=>{errors+=b;});
   createInterface({input:child.stdout}).on('line',line=>{const value=JSON.parse(line);pending.get(value.id)?.(value);});
   const rpc=(id,method,params)=>new Promise(resolve=>{pending.set(id,resolve);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
-  const list=await rpc('list','tools/list');assert.deepEqual(list.result.tools.map(t=>t.name),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name.replace('ponderosa_','')));
-  for(const tool of PONDEROSA_WORKSPACE_TOOLS){const response=await rpc(tool.name,'tools/call',{name:tool.name.replace('ponderosa_',''),arguments:{fixtureMarker:tool.name}});assert.notEqual(response.result.isError,true);}
-  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),PONDEROSA_WORKSPACE_TOOLS.map(t=>t.name));assert.equal(errors,'');
+  const list=await rpc('list','tools/list');assert.deepEqual(list.result.tools.map(t=>t.name),workspaceTools.map(t=>t.name.replace('ponderosa_','')));
+  for(const tool of workspaceTools){const response=await rpc(tool.name,'tools/call',{name:tool.name.replace('ponderosa_',''),arguments:{fixtureMarker:tool.name}});assert.notEqual(response.result.isError,true);}
+  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check','delete_chats']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),workspaceTools.map(t=>t.name));assert.equal(errors,'');
   child.stdin.end();await exited;child=undefined;
  }finally{if(child){child.kill();await exited;}server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
@@ -506,4 +654,358 @@ test('normal Assistant reply covers the exact result before a native replay and 
         nativeReplay = await session.tool('ponderosa_update_request',{requestId,updateId,text:workerText});
       }} : undefined,
   });
+});
+
+test('Assistant Chat deletion uses one exact Decision and resumes the approved batch after restart', options, async t => {
+ const webDist = process.env.PONDEROSA_TEST_ASSISTANT_DELETION_WEB_DIST;
+ let store;
+ await withFixture(t, async f => {
+  const app = await assistant(f);
+  const [single, first, second, stale, declined, pending, untouched, queued, queuedSibling] = await Promise.all(
+   ['Single', 'Batch first', 'Batch second', 'Stale review', 'Declined', 'Unanswered', 'Unrelated', 'Queued change', 'Queued sibling'].map(title => f.createChat(title)));
+  const affected = await f.createIdleAgent(first, 'Reviewed Agent');
+  const queuedAgent = await f.createIdleAgent(queued, 'Queued worker');
+  const decisionUrl = id => `/api/branches/engine/decisions/${id}/respond`;
+  const decisionStatus = id => `/api/branches/engine/decisions?id=${id}`;
+  const batchId = id => 'assistant-chat-deletion:' + id;
+  const createPlan = (session, chats, key = randomUUID()) =>
+   f.tool(session, 'ponderosa_workspace_delete_chats', { chatIds: chats.map(chat => chat.id), idempotencyKey: key });
+  let plans;
+  await run(f, store, app, async session => {
+   const key = randomUUID();
+   const batch = f.ok(await createPlan(session, [first, second], key));
+   assert.equal(batch.state, 'awaiting_approval');
+   assert.deepEqual(f.ok(await createPlan(session, [second, first], key)), batch);
+   assert.equal((await createPlan(session, [untouched], key)).status, 409);
+   assert.equal((await createPlan(session, [{ id: app.chatId }])).status, 409);
+   plans = { batch, single: f.ok(await createPlan(session, [single])),
+    stale: f.ok(await createPlan(session, [stale, untouched])), declined: f.ok(await createPlan(session, [declined])),
+    pending: f.ok(await createPlan(session, [pending])),
+    queued: f.ok(await createPlan(session, [queued, queuedSibling])) };
+  });
+  const [decision] = f.ok(await f.api('GET', decisionStatus(plans.batch.decisionId)));
+  assert.equal(decision.blocking, false);
+  assert.equal(decision.allowOther, false);
+  assert.deepEqual(decision.options.map(x => x.id), ['approve', 'decline']);
+  assert.equal(decision.approvalScope.kind, 'assistant_chat_deletion');
+  for (const id of [first.id, second.id, affected.id]) assert.ok(decision.context.includes(id));
+  assert.match(decision.context, /Reviewed Agent/);
+  const inbox = '/api/branches/engine/notifications';
+  const open = await f.api('GET', inbox);
+  assert.equal(f.ok(open).items.filter(item => item.decision?.id === decision.id).length, 1);
+  assert.equal(f.ok(open).openActionCount, 6);
+  for (const chat of [single, first, second, stale, declined, pending]) assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+
+  await run(f, store, app, async session => {
+   const known = f.ok(await f.tool(session, 'ponderosa_workspace_chat_status', { chatId: untouched.id }));
+   assert.equal(known.chat.id, untouched.id, 'pending deletion Decisions do not block unrelated work');
+  });
+  assert.equal((await f.api('POST', '/api/decisions/' + decision.id + '/respond', { optionId: 'approve' })).status, 404);
+  f.ok(await f.api('POST', decisionUrl(plans.declined.decisionId), { optionId: 'decline' }));
+  const staleWorker = await f.createIdleAgent(stale, 'Joined after review');
+  f.ok(await f.api('POST', decisionUrl(plans.stale.decisionId), { optionId: 'approve' }));
+  await until(() => store.sqlite.prepare("SELECT 1 FROM chat_deletion_batch_members WHERE batch_id=? AND refusal IS NOT NULL").get(batchId(plans.stale.decisionId)), 'changed membership refused');
+  assert.ok(store.getAgent(staleWorker.id));
+  assert.equal(store.getConversationDeletionReceipt(stale.id), undefined);
+  assert.equal(store.getConversationDeletionReceipt(untouched.id), undefined, 'one stale member refuses the whole batch');
+
+  const queuedSource = randomUUID();
+  new CoordinationV3Store(store.sqlite).enqueueMessageActivation({
+   projectId: queued.projectId, agentId: queuedAgent.id, scopeKey: 'conversation:' + queued.id,
+   messageId: queuedSource, kind: 'ordinary', dispatchPolicy: 'next_run', payload: { text: 'New queued work after review' },
+   now: '2090-01-01T00:00:00.000Z',
+  });
+  await run(f, store, app, async session => assert.equal((await createPlan(session, [queued])).status, 409));
+  f.ok(await f.api('POST', decisionUrl(plans.queued.decisionId), { optionId: 'approve' }));
+  await until(() => store.sqlite.prepare("SELECT count(*) n FROM chat_deletion_batch_members WHERE batch_id=? AND refusal LIKE '%queued work%'")
+   .get(batchId(plans.queued.decisionId)).n === 2, 'post-review queued work refused the entire batch');
+  for (const chat of [queued, queuedSibling]) assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+  assert.ok(store.getAgent(queuedAgent.id));
+
+  if (webDist) {
+   const origin = await f.listen();
+   const { chromium } = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
+   const browser = await chromium.launch({ executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE ?? '/usr/bin/google-chrome', headless: true });
+   try {
+    for (const width of [390, 1440]) {
+     const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390, serviceWorkers: 'block' });
+     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+     const page = await context.newPage();
+     await page.goto(origin + '/assistant', { waitUntil: 'domcontentloaded' });
+     const card = page.getByRole('region', { name: 'Decision', exact: true }).filter({ hasText: single.id });
+     const approve = card.getByRole('button', { name: 'Approve', exact: true });
+     await approve.waitFor({ timeout: 12_000 });
+     assert.ok(await card.getByRole('button', { name: 'Decline', exact: true }).isVisible());
+     if (width === 1440) {
+      const [posted] = await Promise.all([
+       page.waitForResponse(response => new URL(response.url()).pathname === decisionUrl(plans.single.decisionId)),
+       approve.click(),
+      ]);
+      assert.equal(posted.status(), 200);
+      assert.deepEqual(posted.request().postDataJSON(), { optionId: 'approve' });
+     }
+     t.diagnostic(`Mounted exact Assistant Decision at ${width}px`);
+     await context.close();
+    }
+   } finally { await browser.close(); }
+  } else f.ok(await f.api('POST', decisionUrl(plans.single.decisionId), { optionId: 'approve' }));
+  await until(() => store.getConversationDeletionReceipt(single.id)?.serverCleanupCompleted, 'single Chat removed');
+  store.sqlite.exec(`CREATE TEMP TRIGGER hold_assistant_delete BEFORE INSERT ON chat_deletion_batches
+    WHEN NEW.id='${batchId(decision.id)}' BEGIN SELECT RAISE(ABORT,'controlled interruption before batch admission'); END`);
+  const authorized = f.ok(await f.api('POST', decisionUrl(decision.id), { optionId: 'approve' }));
+  assert.equal(authorized.response.optionId, 'approve');
+  assert.equal(store.getConversationDeletionReceipt(first.id), undefined);
+  assert.equal(store.getConversationDeletionReceipt(second.id), undefined);
+  await f.reopen();
+  await until(() => [first, second].every(chat => store.getConversationDeletionReceipt(chat.id)?.serverCleanupCompleted), 'approved batch recovered on startup');
+  const replay = f.ok(await f.api('POST', decisionUrl(decision.id), { optionId: 'approve' }));
+  assert.deepEqual(replay.response, authorized.response);
+  assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM chat_deletion_batch_members WHERE batch_id=?').get(batchId(decision.id)).n, 2);
+  for (const chat of [stale, declined, pending, untouched, queued, queuedSibling]) assert.ok(store.getConversation(chat.id));
+  assert.equal(store.getAgent(affected.id), undefined);
+  const completion = await until(async () => f.ok(await f.api('GET', inbox)).items
+   .filter(item => item.dedupeKey === 'chat-deletion-batch:' + batchId(decision.id)).length || false, 'completion notice');
+  assert.equal(completion, 1);
+  const after = f.ok(await f.api('GET', inbox));
+  assert.equal(after.openActionCount, 1);
+  assert.equal(after.items.find(item => item.kind === 'decision').decision.id, plans.pending.decisionId);
+  await run(f, store, app, async session => {
+   const result = f.ok(await f.tool(session, 'ponderosa_workspace_delete_chats', { decisionId: decision.id }));
+   assert.equal(result.decisionId, decision.id);
+   assert.ok(result.batch.items.every(item => item.state === 'removed'));
+  });
+ }, { webDist, storeFactory: dir => store = new AgentStore(dir) });
+});
+
+test('Assistant and delegated Agent deletion require a plan-bound approval even with automatic permission', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app = await assistant(f);
+  const delegate = store.createAgent(app.projectId, { title: 'Delegated manager', engine: 'codex', conversationId: app.chatId, managerAgentId: app.agentId });
+  const delegatedChild = store.createAgent(app.projectId, { title: 'Delegated child', engine: 'codex', conversationId: app.chatId, managerAgentId: delegate.id });
+  const ordinaryChat = await f.createChat('Ordinary automatic permissions');
+  const ordinary = await f.createIdleAgent(ordinaryChat, 'Ordinary manager');
+  const ordinaryChild = await f.createIdleAgent(ordinaryChat, 'Ordinary child', ordinary.id);
+  const permissions = { allowAutomaticDescendantDeletion: true, allowAutomaticDescendantReorganization: false };
+  for (const [agentId, prefix] of [[app.agentId, '/api/branches/engine'], [delegate.id, '/api/branches/engine'], [ordinary.id, '/api']]) {
+   f.ok(await f.api('PATCH', `${prefix}/agents/${agentId}`, { managementPermissions: permissions }));
+  }
+  const planDeletion = (session, targetAgentId) => f.tool(session, 'ponderosa_manage', {
+   action: 'plan', idempotencyKey: randomUUID(), operations: [{ kind: 'delete_agent', targetAgentId }],
+  });
+  let delegatedPlan, delegatedProblem;
+  f.plans.set(delegate.id, [{ output: false, run: async session => {
+   try {
+    const description = f.ok(await f.tool(session, 'ponderosa_manage', { action: 'describe' }));
+    assert.ok(description.permissions.requiresApprovalDecision.includes('delete_agent'));
+    delegatedPlan = f.ok(await planDeletion(session, delegatedChild.id));
+    const early = await f.tool(session, 'ponderosa_manage', { action: 'apply', planId: delegatedPlan.planId });
+    assert.equal(early.status, 409);
+   } catch (error) { delegatedProblem = error; }
+  } }]);
+  await run(f, store, app, async session => {
+   const plan = f.ok(await planDeletion(session, delegate.id));
+   assert.equal(plan.approvalStatus, 'pending');
+   assert.equal((await f.tool(session, 'ponderosa_manage', { action: 'apply', planId: plan.planId })).status, 409);
+   f.ok(await f.tool(session, 'ponderosa_coordinate', {
+    recipientAgentId: delegate.id, text: 'Review deletion of your exact child and request confirmation.',
+   }));
+  });
+  await until(() => delegatedPlan || delegatedProblem, 'delegated destruction plan');
+  if (delegatedProblem) throw delegatedProblem;
+  assert.equal(delegatedPlan.approvalStatus, 'pending');
+  assert.ok(store.getAgent(delegatedChild.id));
+  assert.ok(store.getAgent(delegate.id));
+  let delegatedResult;
+  f.plans.set(delegate.id, [{ output: false, run: async session => {
+   try { delegatedResult = f.ok(await f.tool(session, 'ponderosa_manage', { action: 'apply', planId: delegatedPlan.planId })); }
+   catch (error) { delegatedProblem = error; }
+  } }]);
+  f.ok(await f.api('POST', `/api/branches/engine/decisions/${delegatedPlan.approvalDecisionId}/respond`, { optionId: 'approve' }));
+  await until(() => delegatedResult || delegatedProblem, 'exact approved delegated deletion');
+  if (delegatedProblem) throw delegatedProblem;
+  assert.deepEqual(delegatedResult.result.deletedAgentIds, [delegatedChild.id]);
+  assert.equal(store.getAgent(delegatedChild.id), undefined);
+  await run(f, store, ordinary, async session => {
+   assert.equal((await f.tool(session, 'ponderosa_workspace_delete_chats', {
+    chatIds: [ordinaryChat.id], idempotencyKey: randomUUID(),
+   })).status, undefined, 'ordinary Agent has no Assistant deletion tool in its runtime contract');
+   const plan = f.ok(await planDeletion(session, ordinaryChild.id));
+   assert.equal(plan.approvalDecisionId, undefined);
+   const applied = f.ok(await f.tool(session, 'ponderosa_manage', { action: 'apply', planId: plan.planId }));
+   assert.deepEqual(applied.result.deletedAgentIds, [ordinaryChild.id]);
+  });
+  assert.equal(store.getAgent(ordinaryChild.id), undefined);
+ }, { storeFactory: dir => store = new AgentStore(dir) });
+});
+
+test('automatic deletion stays gated through an indirect durable workspace relay after speaker removal', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f), middleChat=await f.createChat('Middle relay'), leafChat=await f.createChat('Final relay');
+  const middle=await f.createIdleAgent(middleChat,'Middle worker'), leaf=await f.createIdleAgent(leafChat,'Final manager');
+  const child=await f.createIdleAgent(leafChat,'Protected child',leaf.id);
+  f.ok(await f.api('PATCH',`/api/agents/${leaf.id}`,{managementPermissions:{allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false}}));
+  let finalPlan, issue, middleRelay;
+  f.plans.set(leaf.id,[{output:false,run:async session=>{
+   try {
+    finalPlan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(finalPlan.approvalStatus,'pending');
+    assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:finalPlan.planId})).status,409);
+   } catch(error){issue=error;}
+  }}]);
+  f.plans.set(middle.id,[{output:false,run:async session=>{
+   try{
+    middleRelay=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+     chatId:leafChat.id,agentId:leaf.id,text:'Controlled indirect relay',idempotencyKey:randomUUID(),
+    }));
+   }catch(error){issue=error;}
+  }}]);
+  await run(f,store,app,async session=>{
+   assert.equal(f.ok(await f.api('POST','/api/branches/assistant',{enabled:false})).enabled,false);
+   f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+    chatId:middleChat.id,agentId:middle.id,text:'Controlled first relay',idempotencyKey:randomUUID(),
+   }));
+  });
+  await until(()=>issue||finalPlan,'indirect relay approval');
+  if(issue)throw issue;
+  assert.ok(finalPlan.approvalDecisionId);
+  await until(()=>middleRelay,'middle workspace receipt');
+  assert.equal(middleRelay.sourceAgentId,middle.id);
+  assert.equal(store.sqlite.prepare("SELECT source_run_id FROM workspace_agent_actions WHERE id=?").get(middleRelay.actionId).source_run_id,middleRelay.sourceRunId);
+  assert.ok(store.getAgent(child.id));
+  assert.equal(store.sqlite.prepare('SELECT 1 FROM agent_deletion_tombstones WHERE agent_id=?').get(child.id),undefined);
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('ordinary workspace delegation keeps its configured policy when the Assistant is disabled', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  await assistant(f);
+  const disabled = f.ok(await f.api('POST','/api/branches/assistant',{enabled:false}));
+  assert.equal(disabled.enabled,false);
+  const sourceChat = await f.createChat('Ordinary sender');
+  const targetChat = await f.createChat('Ordinary destination');
+  const source = await f.createIdleAgent(sourceChat,'Sender without Output designation');
+  const target = await f.createIdleAgent(targetChat,'Manager with automatic permission');
+  const child = await f.createIdleAgent(targetChat,'Disposable child',target.id);
+  f.ok(await f.api('PATCH','/api/agents/'+target.id,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  let plan, problem, applied;
+  f.plans.set(target.id,[{output:false,run:async session=>{
+   try {
+    plan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+     operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(plan.approvalDecisionId,undefined);
+    const result=f.ok(await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId}));
+    assert.deepEqual(result.result.deletedAgentIds,[child.id]);
+    applied=true;
+   } catch(error) { problem=error; }
+  }}]);
+  await run(f,store,source,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+   chatId:targetChat.id,agentId:target.id,text:'Check policy for a disposable management plan only.',idempotencyKey:randomUUID()
+  })));
+  await until(()=>applied||problem,'ordinary destination policy');
+  if(problem) throw problem;
+  assert.equal(plan.approvalDecisionId,undefined,
+   'a verified ordinary relay must keep the ordinary automatic permission when no speaker is designated');
+  assert.equal(store.getAgent(child.id),undefined);
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('a canonical Next Run delivery after review refuses the whole approved batch', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f);
+  const chat=await f.createChat('Next Run work');
+  const sibling=await f.createChat('Batch sibling');
+  const sender=await f.createIdleAgent(chat,'Information sender');
+  const recipient=await f.createIdleAgent(chat,'Information recipient');
+  const createPlan=(session, ids)=>f.tool(session,'ponderosa_workspace_delete_chats',{chatIds:ids,idempotencyKey:randomUUID()});
+  const plan=await run(f,store,app,async session=>f.ok(await createPlan(session,[chat.id,sibling.id])));
+  await run(f,store,sender,async session=>f.ok(await f.tool(session,'ponderosa_message',{
+   delivery:'next_run',recipientAgentIds:[recipient.id],text:'Retain this pending information.',idempotencyKey:randomUUID()
+  })));
+  const delivered=store.sqlite.prepare('SELECT state FROM communication_v4_next_run_recipients WHERE agent_id=?').get(recipient.id);
+  assert.equal(delivered.state,'pending');
+  await run(f,store,app,async session=>assert.equal((await createPlan(session,[chat.id])).status,409));
+  f.ok(await f.api('POST','/api/branches/engine/decisions/'+plan.decisionId+'/respond',{optionId:'approve'}));
+  const batch='assistant-chat-deletion:'+plan.decisionId;
+  await until(()=>store.sqlite.prepare(
+   "SELECT count(*) n FROM chat_deletion_batch_members WHERE batch_id=? AND refusal LIKE '%queued work%' AND receipt_ownership_token IS NULL"
+  ).get(batch).n===2,'whole batch refusal');
+  for(const target of [chat,sibling]) {
+   assert.equal(store.getConversationDeletionReceipt(target.id),undefined);
+   assert.ok(store.getConversation(target.id));
+  }
+  assert.ok(store.getAgent(recipient.id));
+  assert.equal(store.sqlite.prepare('SELECT state FROM communication_v4_next_run_recipients WHERE agent_id=?').get(recipient.id).state,'pending');
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('an already running Assistant never gains automatic descendant deletion on speaker removal', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f);
+  const child=store.createAgent(app.projectId,{title:'Protected child',engine:'codex',conversationId:app.chatId,managerAgentId:app.agentId});
+  f.ok(await f.api('PATCH','/api/branches/engine/agents/'+app.agentId,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  await restrict(f,`/api/branches/${app.branchId}/agents/${app.agentId}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  await run(f,store,app,async session=>{
+   const {source_manifest_json}=store.sqlite.prepare(`SELECT source_manifest_json FROM provider_inputs
+    WHERE agent_id=? ORDER BY created_at DESC LIMIT 1`).get(app.agentId);
+   const packet=JSON.parse(source_manifest_json);
+   assert.equal(packet.assistantSpeakerAgentId,app.agentId);
+   assert.ok(!packet.normalRuntimeContract.dynamicTools.some(tool=>tool.name==='ponderosa_assistant_task'));
+   const before=f.ok(await f.tool(session,'ponderosa_manage',{action:'describe'}));
+   assert.ok(before.permissions.requiresApprovalDecision.includes('delete_agent'));
+   const disabled=f.ok(await f.api('POST','/api/branches/assistant',{enabled:false}));
+   assert.equal(disabled.enabled,false);
+   const current=await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+    operations:[{kind:'delete_agent',targetAgentId:child.id}]});
+   const plan=f.ok(current);
+   assert.equal(plan.approvalStatus,'pending');
+   assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId})).status,409);
+   assert.ok(store.getAgent(child.id));
+   assert.equal(store.sqlite.prepare('SELECT 1 FROM agent_deletion_tombstones WHERE agent_id=?').get(child.id),undefined);
+  });
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('management holds an ordinary relay when its durable source binding does not match', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  await assistant(f);
+  const sourceChat=await f.createChat('Ordinary relay origin');
+  const targetChat=await f.createChat('Ordinary relay reception');
+  const source=await f.createIdleAgent(sourceChat,'Sender');
+  const target=await f.createIdleAgent(targetChat,'Automatic manager');
+  const child=await f.createIdleAgent(targetChat,'Protected child',target.id);
+  f.ok(await f.api('PATCH','/api/agents/'+target.id,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  let checked, problem;
+  f.plans.set(target.id,[{output:false,run:async session=>{
+   try {
+    const describe=async()=>f.ok(await f.tool(session,'ponderosa_manage',{action:'describe'})).permissions;
+    assert.ok((await describe()).autonomous.includes('delete_agent'));
+    const changed=store.sqlite.prepare("UPDATE workspace_agent_actions SET result_json=json_set(result_json,'$.sourceRunId',?) WHERE source_agent_id=? AND operation='start_work'").run(randomUUID(),source.id);
+    assert.equal(changed.changes,1);
+    assert.ok((await describe()).requiresApprovalDecision.includes('delete_agent'));
+    const plan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+     operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(plan.approvalStatus,'pending');
+    assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId})).status,409);
+    assert.ok(store.getAgent(child.id));
+    checked=true;
+   } catch(error) { problem=error; }
+  }}]);
+  await run(f,store,source,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+   chatId:targetChat.id,agentId:target.id,text:'Check normal permissions in a disposable fixture.',idempotencyKey:randomUUID()
+  })));
+  await until(()=>checked||problem,'verified and uncertain relay checks');
+  if(problem) throw problem;
+ },{storeFactory:dir=>store=new AgentStore(dir)});
 });

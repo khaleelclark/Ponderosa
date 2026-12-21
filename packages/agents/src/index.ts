@@ -75,7 +75,6 @@ export type {
   TerminalActivationV3View,
   CommunicationAttentionActivationCursor,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateKind,
   CoordinationAttentionCandidateV3View,
   SettleUnavailableActivationResult,

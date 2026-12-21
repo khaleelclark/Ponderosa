@@ -631,6 +631,9 @@ export class CodexAppServerSession implements RuntimeSession {
         opts.onRuntimeRootExit(detail);
       },
       onNotification: (notification) => {
+        if (notification.method === "account/updated" && !opts.signal.aborted) {
+          opts.onProviderAccountChanged?.();
+        }
         const params = object(notification.params);
         const turn = object(params?.turn);
         if (session && params?.threadId === session.engineAgentId && notification.method === "turn/completed") {

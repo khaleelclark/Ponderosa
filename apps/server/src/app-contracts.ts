@@ -78,6 +78,8 @@ export interface CreateServerOptions {
   networkSecurity?: ReadinessDto["networkSecurity"];
   /** Exact browser-facing origins admitted by Host/Origin validation. */
   operatorOrigins?: string[];
+  /** Opt-in for deployments with one operator authority and no external authentication. */
+  shareWorkspaceActivity?: boolean;
   /** Global admission limits. Tests and embedded servers may omit them. */
   requestLimits?: {
     maxRequestsPerMinute: number;

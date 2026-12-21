@@ -476,43 +476,57 @@ async function settingsFeedbackFixture(component, names, overrides={}){
  return {scope,notices,writes,feedback(name){const expression=feedbackProps.get(name);assert.ok(expression,'Exercise actual '+component+'.'+name+' presentation');return vm.runInNewContext(expression.getText(ast),scope);}};
 }
 
-test('workspace inline confirmations require settled exact values while newer edits and failed saves retain protection',async()=>{
- const f=await settingsFeedbackFixture('WorkspaceSettingsView',['saveAgentDefaults','saveRollover']),submitted={globalInstructions:'Saved instructions',maxConcurrentAgentRuns:3},defaults=f.scope.saveAgentDefaults;
- assert.equal(f.feedback('agentDefaultsSaved'),false,'No confirmation before a save');
- const saved=await defaults.mutationFn(submitted);defaults.variables=submitted;
- assert.equal(f.feedback('agentDefaultsSaved'),false,'A pending write is not confirmed');defaults.onSuccess(saved,submitted);
- defaults.isSuccess=true;assert.equal(f.feedback('agentDefaultsSaved'),true);assert.equal(f.scope.instructionsDirty,false);assert.equal(f.scope.limitDirty,false);
- f.scope.instructionsRef.current='Newer unsaved instructions';assert.equal(f.feedback('agentDefaultsSaved'),false,'A changed value cannot inherit an earlier confirmation even while pristine');
- defaults.onSuccess(saved,submitted);assert.equal(f.scope.instructionsDirty,true,'An older save cannot clear newer instructions');assert.equal(f.feedback('agentDefaultsSaved'),false);
- f.scope.instructionsRef.current=submitted.globalInstructions;f.scope.limitRef.current='4';defaults.onSuccess(saved,submitted);
- assert.equal(f.scope.instructionsDirty,false);assert.equal(f.scope.limitDirty,true,'An older save cannot clear newer concurrency edits');assert.equal(f.feedback('agentDefaultsSaved'),false);
- const rollover={contextRolloverTokens:150000,contextRolloverWindowFraction:0.75},limits=f.scope.saveRollover;
- limits.variables=rollover;assert.equal(f.feedback('rolloverSaved'),false);limits.onSuccess(rollover,rollover);limits.isSuccess=true;
- assert.equal(f.feedback('rolloverSaved'),true);assert.equal(f.scope.rolloverTokensDirty,false);assert.equal(f.scope.rolloverFractionDirty,false);
- f.scope.rolloverFractionRef.current='0.8';assert.equal(f.feedback('rolloverSaved'),false,'A changed fraction is not the confirmed value');limits.onSuccess(rollover,rollover);
- assert.equal(f.scope.rolloverFractionDirty,true,'An older save cannot acknowledge a newer rollover draft');
- f.scope.rolloverFractionRef.current='0.75';f.scope.rolloverTokensRef.current='160000';limits.onSuccess(rollover,rollover);
- assert.equal(f.scope.rolloverTokensDirty,true,'An older save cannot clear a newer token limit');assert.equal(f.scope.rolloverFractionDirty,false);assert.equal(f.feedback('rolloverSaved'),false);
- const failure=new Error('controlled settings save outage');f.scope.onSavePreferences=async()=>{throw failure};
- for(const [mutation,patch,confirmation,error] of [[defaults,submitted,'agentDefaultsSaved','agentDefaultsSaveError'],[limits,rollover,'rolloverSaved','rolloverSaveError']]){
-  mutation.isSuccess=false;mutation.isError=false;mutation.variables=patch;
-  await assert.rejects(mutation.mutationFn(patch),value=>value===failure);mutation.isError=true;mutation.error=failure;
-  assert.equal(f.feedback(confirmation),false,'A failed write must never show saved confirmation');assert.equal(f.feedback(error),failure.message,'The actual inline error retains its cause');
+test('explicit settings report one success and preserve a newer draft and failed retries',async()=>{
+ const f=await settingsFeedbackFixture('WorkspaceSettingsView',['saveAgentDefaults','saveRollover']);
+ const defaults=f.scope.saveAgentDefaults, submitted={globalInstructions:'Saved instructions',maxConcurrentAgentRuns:3};
+ const limits=f.scope.saveRollover, rollover={contextRolloverTokens:150000,contextRolloverWindowFraction:0.75};
+ const committed=Promise.withResolvers();
+ f.scope.onSavePreferences=()=>committed.promise;
+ const pending=defaults.mutationFn(submitted);
+ assert.equal(f.notices.length,0,'Pending writes publish no confirmation');
+ f.scope.instructionsRef.current='Newer unsaved instructions';
+ committed.resolve(submitted);
+ defaults.onSuccess(await pending,submitted);
+ assert.equal(f.scope.instructionsDirty,true);
+ assert.equal(f.scope.limitDirty,false);
+ f.scope.onSavePreferences=async patch=>patch;
+ f.scope.rolloverFractionRef.current='0.8';
+ limits.onSuccess(await limits.mutationFn(rollover),rollover);
+ assert.equal(f.scope.rolloverFractionDirty,true);
+ assert.equal(f.scope.rolloverTokensDirty,false);
+ assert.deepEqual(f.notices.map(n=>n.message),['Settings Saved','Settings Saved']);
+ assert.notEqual(f.notices[0].key,f.notices[1].key);
+ const failure=new Error('controlled settings save outage');
+ f.scope.onSavePreferences=async()=>{throw failure};
+ for(const [mutation,patch,error] of [[defaults,submitted,'agentDefaultsSaveError'],[limits,rollover,'rolloverSaveError']]){
+  await assert.rejects(mutation.mutationFn(patch),value=>value===failure);
+  mutation.isError=true;mutation.error=failure;
+  assert.equal(f.feedback(error),failure.message);
  }
- assert.equal(f.scope.limitRef.current,'4');assert.equal(f.scope.limitDirty,true);assert.equal(f.scope.rolloverTokensRef.current,'160000');assert.equal(f.scope.rolloverTokensDirty,true,'Failed saving does not retire the newer dirty draft');
- assert.deepEqual(f.notices.map(n=>[n.severity,n.message]),[['error','Agent Defaults Not Saved'],['error','Rollover Limits Not Saved']],'Success confirmations stay inline; explicit failed Saves use shared feedback');
+ assert.equal(f.scope.instructionsRef.current,'Newer unsaved instructions');
+ assert.equal(f.scope.rolloverFractionRef.current,'0.8');
+ assert.deepEqual(f.notices.slice(2).map(n=>[n.severity,n.message]),[['error','Agent Defaults Not Saved'],['error','Rollover Limits Not Saved']]);
 });
 
-test('profile success requires the submitted profile to remain current and repeated saves use the same shared operation key',async()=>{
+test('profile sends one shared confirmation for each explicit accepted write',async()=>{
  const lifecycle=[],form={beginSave:()=>lifecycle.push({kind:'begin'}),finishSave:(profile,succeeded)=>lifecycle.push({kind:'finish',profile,succeeded})};
- const f=await settingsFeedbackFixture('OperatorProfileSettingsSection',['save'],{form}),submitted={...f.scope.currentProfile.current};
- f.scope.save.onMutate();const saved=await f.scope.save.mutationFn(submitted);assert.equal(f.notices.length,0);f.scope.save.onSuccess(saved,submitted);f.scope.save.onSuccess(saved,submitted);
- assert.deepEqual(f.notices.map(item=>[item.key,item.message]),[['operator-profile','Settings Saved'],['operator-profile','Settings Saved']]);
- f.scope.currentProfile.current={...submitted,displayName:'Newer name'};f.scope.save.onSuccess(saved,submitted);assert.equal(f.notices.length,2,'A stale profile completion never confirms the newer draft');assert.equal(f.writes.length,1);assert.equal(f.writes[0].profile,submitted);
- assert.deepEqual(lifecycle.map(entry=>entry.kind),['begin','finish','finish','finish']);
- for(const entry of lifecycle.slice(1)){assert.equal(entry.profile,submitted);assert.equal(entry.succeeded,true);}
- f.scope.save.onMutate();f.scope.save.onError(new Error('synthetic save failure'),submitted);
- assert.equal(f.notices.length,2,'A failed save cannot report success');assert.equal(lifecycle.at(-2).kind,'begin');assert.equal(lifecycle.at(-1).profile,submitted);assert.equal(lifecycle.at(-1).succeeded,false);
+ const f=await settingsFeedbackFixture('OperatorProfileSettingsSection',['save'],{form}),submitted={displayName:'Owner',handle:'owner',avatarId:'pine'};
+ for(const profile of [submitted,{...submitted,displayName:'Updated name'}]){
+  f.scope.save.onMutate();
+  f.scope.save.onSuccess(await f.scope.save.mutationFn(profile),profile);
+ }
+ assert.deepEqual(f.notices.map(item=>item.message),['Settings Saved','Settings Saved']);
+ assert.equal(f.notices[0].key,f.notices[1].key);
+ assert.equal(f.writes.length,2);
+ assert.equal(f.writes[0].profile,submitted);
+ const failure=new Error('synthetic save failure');
+ f.scope.onSavePreferences=async()=>{throw failure};
+ f.scope.save.onMutate();
+ await assert.rejects(f.scope.save.mutationFn(submitted),failure);
+ f.scope.save.onError(failure,submitted);
+ assert.equal(f.notices.at(-1).severity,'error');
+ assert.equal(lifecycle.at(-1).profile,submitted);
+ assert.equal(lifecycle.at(-1).succeeded,false);
 });
 
 test('immediate-save capability presentation removes manual actions while preserving inherited/unavailable switches and ordinary defaults',async()=>{
@@ -726,7 +740,7 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
   '../WorkspaceReadOnlyContext':await import('../../apps/web/src/components/WorkspaceReadOnlyContext.tsx'),
   '../ProjectBrowserContext':await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),
   '../PrimaryHeaderActions':await import('../../apps/web/src/components/PrimaryHeaderActions.tsx'),'../ProjectShell':{ProjectShell:'ProjectShell'},
-  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
+  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected}),useRoutedProject:()=>({data:{id:"p",name:"Fixture project",hostPath:"/synthetic/project"}})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
   '../chatCreationAttempts':{readCreationAttempts:()=>[],sameCreationOwner:()=>false},'../../clientId':{createClientId:()=> 'intent'},'../../collections':await import('../../apps/web/src/collections.ts'),
   '../../api/types':{ApiRequestError},'../../api/real':{requestCollectionPage:path=>requests.push(path)},'../../workspaceRecency':{markWorkspaceResourceUsed:async()=>{}}
  };
@@ -853,6 +867,11 @@ test('ordinary Agent navigation preserves a canceled permission draft through th
  const tabHandler=agent.split('\n').find(line=>line.trim().startsWith('const changeTab='));
  const changes=[],history=[],uses=[],speech=[],route={kind:'agent',projectId:'p',agentId:'a',view:'settings'},scope={route,currentRoute:{current:route},acceptedLocation:{current:'/settings'},window:{location:{pathname:'/settings',search:''},history:{replaceState:(_s,_t,p)=>history.push(['replace',p]),pushState:(_s,_t,p)=>history.push(['push',p])}},useCallback:fn=>fn,routeToPath:r=>r.view==='settings'?'/settings':'/chat',navigationPreservesSettings:()=>false,confirmUnsavedNavigation:()=>false,setRoute:r=>changes.push(r),stopSpeech:()=>speech.push(true),recordWorkspaceRouteUse:r=>uses.push(r),setTab:v=>changes.push(v)};
  const run=code=>vm.runInNewContext(ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);
+ const moveHistory=await fs.readFile(new URL('../../apps/web/src/chatMoveHistory.ts',import.meta.url),'utf8'),moveExports={};
+ vm.runInNewContext(ts.transpileModule(moveHistory,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{
+  window:scope.window,exports:moveExports,require:name=>name==='./browserStorage'?{removeBrowserStorage(){}}:{},
+ });
+ scope.navigateChatMoveRoute=moveExports.navigateChatMoveRoute;
  run(routeHandler.replace('const navigate =','globalThis.navigate =')+workspaceHandler.replace('const navigateWorkspace =','globalThis.navigateWorkspace ='));
  scope.onViewChange=view=>scope.navigateWorkspace({...route,view},{replace:true});run(tabHandler.replace('const changeTab=','globalThis.changeTab='));scope.changeTab('chat');
  assert.equal(changes.length,0);assert.equal(history.length,0);assert.equal(uses.length,0);assert.equal(speech.length,0);
@@ -1249,13 +1268,20 @@ test('Branch notifications stay in the sidebar and drawer rather than the shared
 test('Branch usage reuses its canonical menu and forwards the persistent usage anchor',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchWorkspaceHeader.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('branch.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,quickActions:undefined,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
+ const calls=[],scope={React,Box:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlined:()=>null,quickActions:undefined,compact:false,availabilityToggle:undefined,onHistory:undefined,onEditJson:undefined,onVariables:undefined,onRename:()=>calls.push('rename'),onDiscard:()=>calls.push('discard'),discardDisabled:true,onExport:mode=>calls.push(mode),onUpdate:()=>calls.push('update')};
  const render=vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),menu=render(open).props.children[1],anchor={isConnected:true};
  assert.equal(menu.props.label,'Workflow Actions');assert.equal(menu.props.showExports,false);assert.deepEqual(Array.from(menu.props.actions,item=>item.label),['Provider Usage','Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…']);assert.equal(menu.props.actions[2].disabled,true);
  for(const action of menu.props.actions)action.onSelect(anchor);assert.deepEqual(calls,[anchor,'rename','discard','template','full','update']);
  const inactive=render().props.children[1];const full=React.createElement('button',null,'Full usage'),wide=render(open,full);assert.equal(wide.props.children[0],full);assert.deepEqual(Array.from(wide.props.children[1].props.actions,item=>item.label),['Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…']);assert.deepEqual(Array.from(inactive.props.actions,item=>item.label),['Rename…','Discard Changes','Export Template','Export Full','Apply Package Update…'],'A nested usage owner cannot remove the retained Branch authoring menu');
+ assert.equal(menu.props.leadingToggle,undefined,'Desktop Workflow Actions keep their normal first action');
+ scope.compact=true;scope.availabilityToggle={label:'Workflow enabled',checked:true};
+ const compact=render(open,full).props.children[1];
+ assert.equal(compact.props.leadingToggle,scope.availabilityToggle);
+ assert.equal(compact.props.details,undefined,'Compact availability is direct');
+ assert.equal(compact.props.actions[0].label,'Provider Usage');
+ compact.props.actions[0].onSelect(anchor);assert.equal(calls.at(-1),anchor);
  const header=BranchWorkspaceHeader({name:'Workflow',tab:'workflow',published:true,dirty:false,onTab(){},onRename(){},onExport(){},onUpdate(){}}).props.children;
- assert.equal(header.props.primaryActions.props.children[1].type.name,'BranchHeaderActions','Expanded and collapsed frames reuse the same owner outlet');
+ assert.equal(header.props.primaryActions.props.children[2].type,header.props.compactActions.type,'Desktop and compact frames reuse the same owner outlet');
 });
 
 
@@ -1275,9 +1301,9 @@ test('Workflow header keeps exact labeled actions available in both header state
   name:'Workflow',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},
   onRun:run,onReview:review,
  }).props.children;
- assert.equal(frame.props.actionRow.props.children[0].props.children.props.children.props.onClick,run);
- assert.equal(frame.props.actionRow.props.children[1].props.onClick,review);
- assert.deepEqual(frame.props.collapsedActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
+ assert.equal(frame.props.primaryActions.props.children[0].props.children.props.children.props.onClick,run);
+ assert.equal(frame.props.primaryActions.props.children[1].props.onClick,review);
+ assert.deepEqual(frame.props.compactActions.props.quickActions.map(({label,onSelect})=>[label,onSelect]),[
   ['Run once',run],['Review and publish changes',review],
  ]);
 });
@@ -1624,7 +1650,7 @@ async function workflowRunFixture(t,submit=async()=>({id:'accepted-run',branchId
  const f=await discardActionFixture(),s=f.scope,{createRequire}=await import('node:module'),require=createRequire(new URL('../../apps/web/package.json',import.meta.url));
  const React=require('react'),{renderToStaticMarkup}=require('react-dom/server'),{QueryClient,MutationObserver}=require('@tanstack/react-query'),{readFileSync}=await import('node:fs');
  const {INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength}=await import('../../packages/core/dist/index.js'),navigations=[],buttons=[],fields=[],dialogs=[];
- Object.assign(s,{React,INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength,selectedBranch:{error:null},lifecycle:{data:{deleting:false}},testBinding:undefined,setTestBinding:value=>{s.testBinding=value},testTaskId:"",setTestTaskId:value=>{s.testTaskId=value},testTasks:{data:[]},runOpen:false,runVersion:undefined,setRunVersion:value=>{s.runVersion=value},availability:{isPending:false},rerunVersion:undefined,setRerunVersion:value=>{s.rerunVersion=value},input:'  First line\r\nSecond line 😀  ',occurrenceKey:'original-run-intent',navigate:next=>{navigations.push(next);return true},isCurrentWorkflowResponse:(a,b)=>a.branchId===b.branchId&&a.selection===b.selection});
+ Object.assign(s,{React,INLINE_TEXT_MAX_CODE_POINTS,normalizeCanonicalText,unicodeCodePointLength,selectedBranch:{error:null},lifecycle:{data:{deleting:false}},testBinding:undefined,setTestBinding:value=>{s.testBinding=value},testTaskId:"",setTestTaskId:value=>{s.testTaskId=value},testTasks:{data:[]},runOpen:false,runVersion:undefined,setRunVersion:value=>{s.runVersion=value},availabilityPending:false,rerunVersion:undefined,setRerunVersion:value=>{s.rerunVersion=value},input:'  First line\r\nSecond line 😀  ',occurrenceKey:'original-run-intent',navigate:next=>{navigations.push(next);return true},isCurrentWorkflowResponse:(a,b)=>a.branchId===b.branchId&&a.selection===b.selection});
  let intent=0;s.createClientId=()=>`new-run-intent-${++intent}`;const readWorkflow=s.requestJson;s.currentDraft.current=s.draft;s.requestJson=async(path,init)=>{if(!init?.body)return readWorkflow(path,init);f.requests.push({path,body:JSON.parse(init.body)});return submit()};
  const client=new QueryClient({defaultOptions:{mutations:{retry:false,gcTime:Infinity}}});let observer;
  s.useMutation=options=>{observer=new MutationObserver(client,options);return observer.getCurrentResult()};f.load('run');const unsubscribe=observer.subscribe(()=>{});t.after(()=>{unsubscribe();client.clear()});

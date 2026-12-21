@@ -13,7 +13,6 @@ const {chromium}=require('playwright-core'),output=process.env.QUALIFICATION_DIR
 assert.ok(output,'Set QUALIFICATION_DIRECTORY');await mkdir(output,{recursive:true});
 const fixture=spawn(process.execPath,['--import','./tests/shared/workspace-resolution.mjs','tests/branches/ui-qualification.mjs'],{cwd:root,stdio:['ignore','pipe','inherit']});
 const exited=once(fixture,'exit'),results=[];let browser;
-const overlaps=(a,b)=>a.x<b.x+b.width&&a.x+a.width>b.x&&a.y<b.y+b.height&&a.y+a.height>b.y;
 try{
  let setup;for await(const line of createInterface({input:fixture.stdout}))if(line.startsWith('{"origin":')){setup=JSON.parse(line);break;}
  assert.ok(setup);browser=await chromium.launch({executablePath:process.env.CHROME_PATH??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
@@ -26,29 +25,38 @@ try{
    const prefs=setup.origin+(product==='core'?'/api/workspace/preferences':'/api/branches/engine/workspace/preferences');
    await page.goto(setup.origin+(product==='core'?'/settings/general':'/branches?settings=general'));
    const input=page.getByRole('textbox',{name:'Global Agent Instructions',exact:true}),save=page.getByRole('button',{name:'Save Agent Defaults',exact:true}),rollover=page.getByRole('button',{name:'Save Rollover Limits',exact:true});
-   const saved=save.locator('..').getByRole('status'),rolloverSaved=rollover.locator('..').getByRole('status');
+   const saved=page.locator('.MuiSnackbar-root').filter({hasText:'Settings Saved'});
+   const dismissSaved=async()=>{
+    await saved.waitFor();
+    assert.equal(await page.getByText('Settings Saved',{exact:true}).count(),1);
+    assert.equal(await page.locator('[role=status]').filter({hasText:'Settings Saved'}).count(),0);
+    await saved.getByRole('button',{name:'Close',exact:true}).click();
+    await saved.waitFor({state:'hidden'});
+   };
    await input.fill(product+' '+(mobile?'phone':'desktop')+' saved instructions');
    let response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await save.click();assert.equal((await response).status(),200);
-   await saved.filter({hasText:'Settings Saved'}).waitFor();await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-defaults-saved.png')});assert.equal(await page.locator('.MuiSnackbar-root').filter({hasText:'Settings Saved'}).count(),0);
+   await saved.waitFor();await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-defaults-saved.png')});
+   await dismissSaved();
    await page.getByRole('button',{name:'Provider Session Rollover',exact:true}).click();
-   assert.equal(overlaps(await saved.boundingBox(),await rollover.boundingBox()),false,'Saved feedback must not cover rollover action');
-   await rollover.scrollIntoViewIfNeeded();assert.equal(await rollover.evaluate(el=>{const b=el.getBoundingClientRect();return el.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));}),true,'Other save action remains reachable');
-   row.checks.push('Confirmed save is in flow beside its own action, without covering another save action or a floating toast');
+   await rollover.click({trial:true});
+   row.checks.push('Confirmed defaults save publishes one shared snackbar and no inline copy');
    await input.fill('pending late-edit source');await saved.waitFor({state:'hidden'});
    let release,start;const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>start=resolve);
    const delay=async route=>{if(route.request().method()==='PATCH'&&route.request().postDataJSON()?.globalInstructions){start();await gate;}await route.continue();};
    await page.route(prefs,delay);response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await save.click();await started;
-   assert.equal(await saved.count(),0);await input.fill('newer unsaved draft');release();assert.equal((await response).status(),200);await save.waitFor({state:'visible'});await page.waitForFunction(()=>!Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Saving…'));
-   assert.equal(await input.inputValue(),'newer unsaved draft');assert.equal(await saved.count(),0,'An older acknowledgement must not label a newer draft saved');await page.unroute(prefs,delay);
-   row.checks.push('Edit and pending save clear feedback; late acknowledgement preserves newer draft without claiming it saved');
+   assert.equal(await saved.count(),0);await input.fill('newer unsaved draft');
+   assert.equal(await page.getByRole('button',{name:'Saving…',exact:true}).isDisabled(),true);
+   release();assert.equal((await response).status(),200);await save.waitFor({state:'visible'});await page.waitForFunction(()=>!Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Saving…'));
+   assert.equal(await input.inputValue(),'newer unsaved draft');await dismissSaved();await page.unroute(prefs,delay);
+   row.checks.push('Pending save blocks another click and its eventual receipt preserves newer draft');
    const reject=async route=>route.request().method()==='PATCH'?route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Qualification settings outage'})}):route.continue();
    await page.route(prefs,reject);response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await save.click();assert.equal((await response).status(),503);const failure=page.locator('.MuiSnackbar-root').filter({hasText:'Agent Defaults Not Saved'});await failure.waitFor();assert.equal(await page.getByRole('alert').count(),1,'One shared failure announcement');await failure.getByRole('button',{name:'Close',exact:true}).click();await failure.waitFor({state:'hidden'});assert.equal(await page.getByRole('alert').count(),0,'Close removes feedback without losing recovery state');await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-failure-dismissed.png')});
    assert.equal(await saved.count(),0);assert.equal(await input.inputValue(),'newer unsaved draft');await page.unroute(prefs,reject);
-   response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await save.click();assert.equal((await response).status(),200);await saved.waitFor();row.checks.push('Failed save keeps the draft and error; successful retry alone restores confirmation');
+   response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await save.click();assert.equal((await response).status(),200);await dismissSaved();row.checks.push('Failed save keeps the draft and error; a successful retry displays confirmation');
    const tokens=page.getByRole('spinbutton',{name:'Roll Over Above (Context Tokens)',exact:true});await tokens.fill('160000');
-   response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await rollover.click();assert.equal((await response).status(),200);await rolloverSaved.waitFor();
-   assert.equal(overlaps(await rollover.boundingBox(),await rolloverSaved.boundingBox()),false);await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-rollover-saved.png')});
-   await tokens.fill('170000');await rolloverSaved.waitFor({state:'hidden'});row.checks.push('Rollover confirmation is local to its successful save and clears on editing');
+   response=page.waitForResponse(r=>r.url()===prefs&&r.request().method()==='PATCH');await rollover.click();assert.equal((await response).status(),200);await saved.waitFor();
+   await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-rollover-saved.png')});
+   await dismissSaved();await tokens.fill('170000');row.checks.push('Rollover publishes one shared confirmation after the successful Save');
    await page.screenshot({path:path.join(output,product+'-'+(mobile?'phone':'desktop')+'-settings.png')});
    // Discard this intentionally dirty disposable form only; no provider work exists.
    page.once('dialog',dialog=>dialog.accept());

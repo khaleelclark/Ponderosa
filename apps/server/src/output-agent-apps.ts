@@ -133,7 +133,7 @@ export class OutputAgentApps {
     const revision=this.store.sqlite.prepare('SELECT configuration_revision revision FROM branches WHERE id=?').get(branch.id) as {revision:number};
     const settingsRevision=createHash('sha256').update(stableJson({versionId:branch.versionId,bindingRevisionId:branch.bindingRevisionId,configurationRevision:revision.revision,enabled:branch.enabled,
       trigger:trigger?{id:trigger.id,enabled:trigger.enabled,sourceKind:trigger.sourceKind,sourceConfig:trigger.sourceConfig}:null})).digest('hex');
-    return {agentId:id,branchId:branch.id,projectId:chat.projectId,chatId:chat.id,title:agent.title,url:`/apps/${encodeURIComponent(id)}`,
+    return {agentId:id,branchId:branch.id,projectId:chat.projectId,chatId:chat.id,title:agent.title,role:agent.role,url:`/apps/${encodeURIComponent(id)}`,
       speaker:this.roles().speakerAgentId===id,versionId:branch.versionId,bindingRevisionId:branch.bindingRevisionId,settingsRevision,model:agent.model??undefined,engine:agent.activeEngine,
       runtimeSettings:{activeEngine:agent.activeEngine,model:agent.model??null,effort:agent.effort??null,speed:agent.speed??null},
       pauseOnSpeakerRemoval:Boolean(branch.versionId&&this.branches.version(branch.id,branch.versionId)?.definition.policy.pauseOnSpeakerRemoval),automatic:Boolean(trigger?.enabled&&branch.enabled),triggerKind:trigger?.sourceKind??'manual',...(config?{schedule:config}:{}),...(config?.scheduleKind==='interval'?{everyMs:config.everyMs}:{})};
@@ -237,7 +237,7 @@ export class OutputAgentApps {
     const {key,branchId,engine}=setup;
     const pkg:AgentPortablePackageDto={schema:'ponderosa.agent-package.v1',mode:'template',kind:'agent',exportedAt:setup.createdAt,sourceLabel:'Assistant',rootRef:'speaker',agents:[{
       ref:'speaker',title:'Assistant',engine,...(setup.model?{model:setup.model}:{}),...(setup.effort?{effort:setup.effort}:{}),
-      initialInstructions:'You are Assistant, the user’s personal assistant in Ponderosa. Use only access granted by the human. Report completed work and issues concisely; do not repeat unchanged updates. A scheduled check is a request to inspect available project status, not permission to expand access.',
+      role:'You are Assistant, the user’s personal assistant in Ponderosa. Use only access granted by the human. Report completed work and issues concisely; do not repeat unchanged updates. A scheduled check is a request to inspect available project status, not permission to expand access.',
       managementPermissions:{allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false}}]};
     this.packageEngine.validateAgent(pkg,{[engine]:engine});
     const chat=await this.createChat({label:'Assistant',defaultEngine:engine},`assistant-chat-${key}`,{branchId});

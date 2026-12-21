@@ -582,6 +582,8 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                   receipt.targetAgentId === item.agentId) : undefined;
                 const attention = !replyReview && isOpenAttention(item) ? attentionPresentation(item) : undefined;
                 const branchCard = productScoped && attention ? branchAttentionPresentation(item) : undefined;
+                const chatDeletionReview = isOpenAttention(item) && item.action?.kind === "open_conversation" && item.dedupeKey?.startsWith("chat-deletion-batch:");
+                const workflowApproval = productScoped && isOpenAttention(item) && item.dedupeKey?.startsWith("branch-gate:");
                 return <ListItem key={item.id} disablePadding sx={{ "& > [data-notification-id]": { flex: 1, minWidth: 0 } }}>
                 <Box data-notification-id={item.id}>
                 <ListItemButton selected={filter === "updates" ? !item.readAt : !item.acknowledgedAt} onClick={() => navigateToNotification(item)} aria-busy={openingNotificationId===item.id||undefined} alignItems="flex-start" sx={{ gap: 1, mx: .75, my: .5, py: 1.5, borderRadius: "10px" }}>
@@ -597,13 +599,14 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                     {attention?.evidenceUnavailable ? <Typography variant="caption" color="text.secondary" sx={{ width: "100%" }}>No additional cause details were retained for this older notice.</Typography> : null}
                     {(item.projectId||onOpenNotification&&item.branchId) && (item.kind === "operational" || ["coordination", "decision"].includes(item.category ?? "")) ? <Button size="small" onClick={(event) => {
                       event.stopPropagation();
+                      if (workflowApproval || chatDeletionReview) { navigateToNotification(item); return; }
                       if(onOpenNotification){void onOpenNotification(item,true,positionFor(item));return;}
                       const route = notificationWorkRoute(item, availableProjectIds);
                       if (route) {
                         onClose();
                         onNavigate(route);
                       }
-                    }}>Open Activity</Button> : null}
+                    }}>{chatDeletionReview ? "Review Chat Deletion" : workflowApproval ? "Review Workflow Decision" : (item.heldContextRequestId || item.resolution?.retryAvailable) && isOpenAttention(item) ? "Review Assignment Retry" : "Open Activity"}</Button> : null}
                     {!replyReview && item.decision?.status !== "pending" ? <Button size="small" color="inherit" sx={{ ml: "auto" }} onClick={(event) => {
                       event.stopPropagation();
                       void setStatus(item, "dismissed");

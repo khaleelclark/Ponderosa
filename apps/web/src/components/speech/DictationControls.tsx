@@ -23,6 +23,7 @@ export function DictationControls({
   disabled: suppliedDisabled,
   voiceContext,
   onFinalTranscript,
+  onInterimTranscript,
   onSettlingChange,
   onActiveChange,
   onVoiceAttachment,
@@ -33,9 +34,10 @@ export function DictationControls({
   disabled: boolean;
   voiceContext?: VoiceConversationContext;
   onFinalTranscript(transcript: string, focusEditor?: boolean): void;
+  onInterimTranscript?(transcript: string): void;
   onSettlingChange(settling: boolean): void;
   onActiveChange?(active: boolean): void;
-  onVoiceAttachment?(file:File):string|undefined;
+  onVoiceAttachment?(file:File, transcript?: string):string|undefined;
   maxRecordingBytes?:number;
   recordingContainer?:HTMLElement|null;
   inlineVoiceOptions?:boolean;
@@ -72,6 +74,7 @@ export function DictationControls({
     onFinalTranscript,
     onSettlingChange,
     rootRef,
+    true, false, undefined, undefined, undefined, onInterimTranscript,
   );
   const active = ["starting", "listening", "pausing", "stopping"].includes(
     dictation.status,
@@ -199,7 +202,7 @@ export function DictationControls({
           <ListItemText primary="Dictation" secondary={unavailable ?? (active || paused ? primaryLabel : undefined)} />
         </MenuItem>
       </Menu>
-      {recordingOpen&&!disabled&&onVoiceAttachment&&recordingContainer&&createPortal(<VoiceMessageRecorder onAttach={(file,transcript)=>{const failure=onVoiceAttachment(file);if(!failure&&transcript)onFinalTranscript(transcript,false);return failure;}} maxBytes={maxRecordingBytes} onClose={()=>{restoreRecordingFocus.current=recordingContainer.contains(document.activeElement);setOpenedRecordingOwner(undefined);}}/>,recordingContainer)}
+      {recordingOpen&&!disabled&&onVoiceAttachment&&recordingContainer&&createPortal(<VoiceMessageRecorder onAttach={onVoiceAttachment} maxBytes={maxRecordingBytes} onClose={()=>{restoreRecordingFocus.current=recordingContainer.contains(document.activeElement);setOpenedRecordingOwner(undefined);}}/>,recordingContainer)}
       {voiceContext && callOpen && !disabled && <VoiceConversation {...voiceContext} startOnOpen startRequestedAt={callRequestedAt.current} standalone={voiceContext.standalone??isOutputAppPath(window.location.pathname)} open onClose={closeCall} />}
       {active || paused ? (
         <Tooltip title="Stop Voice Dictation">

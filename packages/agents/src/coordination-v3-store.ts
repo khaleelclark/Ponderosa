@@ -83,7 +83,6 @@ import type {
   TerminalActivationV3View,
   CommunicationAttentionActivationCursor,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateV3View,
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
@@ -130,7 +129,6 @@ export type {
   TerminalActivationV3View,
   CommunicationAttentionActivationCursor,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateKind,
   CoordinationAttentionCandidateV3View,
   SettleUnavailableActivationResult,
@@ -1070,13 +1068,42 @@ export class CoordinationV3Store {
     return this.requestReadModel.directoryWork(input);
   }
 
-  /** Exact canonical records that may still produce an operator-attention
-   * trace, returned in bounded keyset pages. */
-  coordinationAttentionCandidates(
-    limit = 200,
-    cursor?: CoordinationAttentionCandidateCursor,
-  ): CoordinationAttentionCandidateV3View[] {
-    return this.readModel.coordinationAttentionCandidates(limit, cursor);
+  coordinationAttentionCandidatePages(projectId: string, limit: number, conversationId?: string): Generator<CoordinationAttentionCandidateV3View[]> {
+    return this.readModel.coordinationAttentionCandidatePages(projectId, limit, conversationId);
+  }
+
+  coordinationAttentionCandidate(...args: Parameters<CoordinationV3ReadModel["coordinationAttentionCandidate"]>) {
+    return this.readModel.coordinationAttentionCandidate(...args);
+  }
+
+  coordinationAttentionOwnerPages(...args: Parameters<CoordinationV3ReadModel["coordinationAttentionOwnerPages"]>) {
+    return this.readModel.coordinationAttentionOwnerPages(...args);
+  }
+
+  enqueueCoordinationAttentionChat(projectId: string, chatId: string): void {
+    this.sqlite.prepare(`INSERT OR REPLACE INTO coordination_attention_changes(project_id,kind,target_id)
+      VALUES (?,'chat',?)`).run(projectId, chatId);
+  }
+
+  coordinationAttentionPendingProjects(): string[] {
+    const rows = this.sqlite.prepare("SELECT project_id AS projectId FROM coordination_attention_changes ORDER BY sequence LIMIT 200")
+      .all() as Array<{ projectId: string }>;
+    return [...new Set(rows.map(row => row.projectId))];
+  }
+
+  coordinationAttentionChanges(projectId: string, after: number, limit: number) {
+    return this.sqlite.prepare(`SELECT sequence, kind, target_id AS targetId
+      FROM coordination_attention_changes WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT ?`)
+      .all(projectId, after, limit) as Array<{ sequence: number; kind: "request" | "join" | "owner" | "chat"; targetId: string }>;
+  }
+
+  acknowledgeCoordinationAttentionChange(projectId: string, sequence: number): void {
+    this.sqlite.prepare("DELETE FROM coordination_attention_changes WHERE project_id=? AND sequence=?")
+      .run(projectId, sequence);
+  }
+
+  coordinationAttentionSourceStatus(...input: Parameters<CoordinationV3ReadModel["coordinationAttentionSourceStatus"]>) {
+    return this.readModel.coordinationAttentionSourceStatus(...input);
   }
 
   /** Loads one scoped Request and its canonical update history on demand. */

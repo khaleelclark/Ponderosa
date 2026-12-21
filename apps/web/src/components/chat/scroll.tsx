@@ -1,6 +1,8 @@
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import { Button, IconButton, Tooltip } from "@mui/material";
 
+export const CHAT_PRESERVE_READING_POSITION_EVENT = "ponderosa:chat-preserve-reading-position";
+
 const CHAT_BOTTOM_THRESHOLD = 48;
 
 export function isChatNearBottom(

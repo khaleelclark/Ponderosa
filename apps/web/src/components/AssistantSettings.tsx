@@ -3,9 +3,11 @@ import {useQuery,useQueryClient} from '@tanstack/react-query';
 import {Alert,Button,FormControlLabel,Stack,Switch,TextField} from '@mui/material';
 import {normalizeAssistantTimeZone,type AssistantStatusDto} from '@ponderosa/core';
 import {requestJson} from '../api/real';
+import {useMutationNotification} from './MutationNotifications';
 
 export function AssistantSettings():JSX.Element {
  const client=useQueryClient(),pending=useRef(false);
+ const notify=useMutationNotification();
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
  const status=useQuery({queryKey:['assistant-status'],queryFn:()=>requestJson<AssistantStatusDto>('/api/branches/assistant')});
  const change=async(enabled:boolean)=>{
@@ -31,7 +33,12 @@ export function AssistantSettings():JSX.Element {
    });
    client.setQueryData(['assistant-status'],next);
    setEditedZone(undefined);
-  }catch(cause){setError(cause instanceof Error?cause.message:String(cause));}
+   notify({key:'assistant-time-zone',message:'Time Zone Saved'});
+  }catch(cause){
+   const detail=cause instanceof Error?cause.message:String(cause);
+   setError(detail);
+   notify({key:'assistant-time-zone',severity:'error',message:'Time Zone Not Saved',details:detail});
+  }
   finally{pending.current=false;setBusy(false);}
  };
  const name=status.data?.app?.title??'Assistant';

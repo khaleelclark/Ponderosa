@@ -2,6 +2,7 @@ import {
   ASSET_MEDIA_TYPES,
   DEFAULT_ASSET_LIMITS,
   LONG_TEXT_MAX_UTF8_BYTES,
+  voiceTranscriptIsValid,
   type AssetDto,
 } from "@ponderosa/core";
 import type { RuntimeArtifactInputV3 } from "./coordination-v3-types.js";
@@ -11,7 +12,7 @@ const RUNTIME_ATTACHMENT_MEDIA_TYPES = new Set<string>(ASSET_MEDIA_TYPES);
 const RUNTIME_ATTACHMENT_FIELDS = new Set(["id", "name", "mediaType", "size", "sha256", "localPath"]);
 const RUNTIME_CANONICAL_ATTACHMENT_FIELDS = new Set([
   "id", "agentId", "conversationId", "name", "mediaType", "size", "width", "height", "sha256",
-  "state", "createdAt", "url", "downloadUrl", "previewUrl",
+  "state", "createdAt", "url", "downloadUrl", "previewUrl", "voiceTranscript",
 ]);
 const RUNTIME_ARTIFACT_FIELDS = new Set([
   "id", "role", "title", "mediaType", "blobPath", "blobHash", "byteLength",
@@ -89,6 +90,7 @@ function runtimeCanonicalAttachmentsAreValid(value: unknown): value is AssetDto[
             attachment.conversationId !== attachment.agentId)) ||
         typeof attachment.name !== "string" || !attachment.name.trim() ||
         typeof attachment.mediaType !== "string" || !RUNTIME_ATTACHMENT_MEDIA_TYPES.has(attachment.mediaType) ||
+        !voiceTranscriptIsValid(attachment.voiceTranscript, attachment.mediaType) ||
         !Number.isSafeInteger(attachment.size) || (attachment.size as number) < 1 ||
         (attachment.size as number) > RUNTIME_MAX_ATTACHMENT_BYTES ||
         typeof attachment.url !== "string" || !attachment.url.trim() ||

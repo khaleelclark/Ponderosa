@@ -14,10 +14,13 @@ import {GroupJournalAudit} from './GroupJournalAudit';
 import {treeCut,treePreviewSupported,captureResourceIds,type GroupCaptureCut,type GroupCaptureStatus,groupPreviewSupported,groupCaptureMatches,groupDestinationMatches,groupReviewMatches,restoreGroupJournal,type GroupCommand,type GroupJournal} from './branchGroupReviewState';
 type Action='capture'|'prepare'|'approve'|'revoke'|'admit';
 const Evidence=({title,value}:{title:string;value:unknown})=><details><summary>{title}</summary><Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:360,overflow:'auto',fontSize:12}}>{JSON.stringify(value,null,2)}</Typography></details>;
+function requestGroupReview<T>(path:string,init?:RequestInit):Promise<T> {
+ return requestJson<T>(path,{...init,foreground:true});
+}
 /** Whole-group actions use server eligibility and exact retained command identities. */
 export function BranchGroupReview({detail,definition,enabled,onChanged}:{detail:BranchExecutionDetailDto;definition?:BranchDefinition;enabled:boolean;onChanged():void}):JSX.Element {
  const {execution}=detail,branchId=execution.branchId,executionId=execution.id,readOnly=useWorkspaceReadOnly();
- const api=new BranchGroupClient(branchId,executionId,requestJson);
+ const api=new BranchGroupClient(branchId,executionId,requestGroupReview);
  const storageKey=JSON.stringify(['branch-group',window.location.origin,currentProductScope(),branchId,executionId]);
  const [restored]=useState(()=>restoreGroupJournal(storageKey)),[journal,setJournal]=useState<GroupJournal>(restored.journal),[storageError,setStorageError]=useState(restored.error);
  const [open,setOpen]=useState(false),[capture,setCapture]=useState<GroupCaptureStatus>(),[target,setTarget]=useState<BranchIssuedGroupDestinationDto>();
@@ -72,7 +75,7 @@ export function BranchGroupReview({detail,definition,enabled,onChanged}:{detail:
  const recover=useMutation({retry:false,mutationFn:async(row:BranchGroupDiscoveryItem)=>{
   if(journal.pending||storageError||row.discovery!=='exact'||!row.commandKey)throw Error('Resolve any pending command before selecting another.');
   discard();setTarget(undefined);setCapture(undefined);setReceipt(undefined);setAudit(undefined);
-  const scoped=new BranchGroupClient(row.branchId,row.executionId,requestJson),local=row.branchId===branchId&&row.executionId===executionId;
+  const scoped=new BranchGroupClient(row.branchId,row.executionId,requestGroupReview),local=row.branchId===branchId&&row.executionId===executionId;
   if(row.kind==='captures'){
    const value=await scoped.captureStatus(row.commandKey);
    const command:Extract<GroupCommand,{kind:'capture'}>={kind:'capture',body:{commandKey:row.commandKey,reviewHash:row.reviewHash??'',versionId:row.versionId??''},resourceStepIds:value.sources.map(r=>r.resourceStepId)};

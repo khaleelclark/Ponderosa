@@ -1,3 +1,4 @@
+import { authoredResourceFamily, authoredResourceNavigationPath } from "@ponderosa/core";
 import { defaultUrlTransform } from "react-markdown";
 import { productApiPath } from "../../api/productScope.js";
 
@@ -47,3 +48,21 @@ export function chatMarkdownUrlTransform(url: string, key: string, projectId?: s
 export const renderableChatLinkHref = (
   href: string | undefined,
 ): string | undefined => href || undefined;
+
+/** Native routes are rooted at this installation. A similar URL on another
+ * origin keeps normal external-link behavior. */
+export function applicationLinkHref(href: string, origin: string): string | undefined {
+  if (/^#|^\?/.test(href) || href.includes("\\")) return undefined;
+  let url: URL;
+  try { url = new URL(href, origin); } catch { return undefined; }
+  if (url.origin !== origin || url.username || url.password) return undefined;
+  const path = url.pathname + url.search + url.hash;
+  if (authoredResourceFamily(url)) {
+    return authoredResourceNavigationPath + "?" + new URLSearchParams({ path });
+  }
+  if (/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/(?:artifacts|agents\/[^/]+\/(?:generated-artifacts|browser-artifacts))(?:\/|$)/u.test(url.pathname)
+    || /^\/api\/branches\/[^/]+\/results\/[^/]+$/u.test(url.pathname)
+    || /^\/(?:home|messages|assistant|branches|usage|manage\/(?:chats|agents)|apps\/[^/]+|create\/(?:chat|agent)|settings(?:\/(?:general|profile|providers|notifications|activity))?)\/?$/u.test(url.pathname)
+    || /^\/projects\/[^/]+\/(?:files\/view|work|browser)\/?$/u.test(url.pathname)) return path;
+  return undefined;
+}

@@ -421,6 +421,8 @@ export interface OpenRuntimeSessionOptions {
   onRuntimeRootExit: (detail?: ProviderRootExitDetail) => void;
   /** Provider-native catalog notifications invalidate the host projection. */
   onCapabilitiesChanged?: () => void;
+  /** Signals an observed native account change without exposing identity or credentials. */
+  onProviderAccountChanged?: () => void;
   signal: AbortSignal;
 }
 
@@ -510,11 +512,40 @@ export interface EngineModelDiscoveryOptions {
   onRuntimeSpawned: (handle: RuntimeProcessHandle) => void;
 }
 
+export const PROVIDER_USAGE_FRESH_MS = 5 * 60_000;
+export const PROVIDER_CREDIT_AUTHORITY_MS = 30_000;
+
+export interface ProviderUsageCredits {
+  hasCredits?: boolean;
+  unlimited?: boolean;
+  balance?: `${number}`;
+}
+
+export const PROVIDER_USAGE_LIMIT_STATES = [
+  "rate_limit_reached",
+  "workspace_owner_credits_depleted",
+  "workspace_member_credits_depleted",
+  "workspace_owner_usage_limit_reached",
+  "workspace_member_usage_limit_reached",
+] as const;
+
+export type ProviderUsageLimitState = typeof PROVIDER_USAGE_LIMIT_STATES[number];
+
+export function isProviderUsageLimitState(value: unknown): value is ProviderUsageLimitState {
+  return PROVIDER_USAGE_LIMIT_STATES.some(state => state === value);
+}
+
+export function isProviderCreditBalance(value: unknown): value is `${number}` {
+  return typeof value === "string" && value.length <= 80 &&
+    value === value.trim() && /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/u.test(value);
+}
+
 export interface ProviderUsageWindow {
   id: string;
   label: string;
   usedPercent?: number;
   resetsAt?: string;
+  limitId?: string;
 }
 
 /** Provider-account quota read through the authenticated subscription CLI.
@@ -522,6 +553,8 @@ export interface ProviderUsageWindow {
 export interface ProviderUsage {
   provider: EngineId;
   windows: ProviderUsageWindow[];
+  credits?: ProviderUsageCredits;
+  rateLimitReachedType?: ProviderUsageLimitState;
   accountLabel?: string;
   source: "provider-command" | "provider-rpc";
   fetchedAt: string;
@@ -568,6 +601,7 @@ export interface ProviderUsageReadOptions {
    * retrieval finishes. `undefined` invalidates the observation when ownership
    * can no longer be verified. */
   onAccountIdentity?: (identity: ProviderUsageAccountIdentity | undefined) => void;
+  onProviderAccountChanged?: () => void;
   timeoutMs?: number;
 }
 
@@ -651,6 +685,10 @@ export interface Adapter {
   readProviderUsageSnapshot?(
     options: ProviderUsageReadOptions,
   ): Promise<ProviderUsageSnapshot>;
+  /** Read the current account for a cached usage projection, without refreshing quota. */
+  readProviderUsageAccountIdentity?(
+    options: ProviderUsageReadOptions,
+  ): Promise<ProviderUsageAccountIdentity>;
 
   /**
    * Continue the agent's ACTIVE session with the next user message. Resume by

@@ -83,6 +83,8 @@ export interface DecisionEventProjection {
   decision: DecisionDto;
 }
 
+const withdrawnActionPush = "Notice no longer requires a user action";
+
 export interface PushDeliveryRecord {
   notificationId: string;
   deviceId: string;
@@ -257,6 +259,8 @@ export class WorkspaceStore {
   private readonly notifications = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByWork = new Map<string, WorkspaceNotificationDto>();
+  private readonly openCoordinationAttentionByProject = new Map<string | undefined, Map<string, WorkspaceNotificationDto>>();
+  private readonly openUnkeyedOperationalNotifications = new Map<string, WorkspaceNotificationDto>();
   private readonly openOperationalNotificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly activeNotifications: WorkspaceNotificationDto[] = [];
   private notificationOpenActionCount = 0;
@@ -377,9 +381,14 @@ export class WorkspaceStore {
     }
   }
 
-  private unlinkNotificationIndexes(current: WorkspaceNotificationDto): void {
+  private unlinkNotificationIndexes(current: WorkspaceNotificationDto, keepCoordinationPosition = false): void {
     this.updateNotificationSearchIndex(current, false);
     this.removeActiveNotification(current);
+    if (!keepCoordinationPosition) {
+      const coordination = this.openCoordinationAttentionByProject.get(current.projectId);
+      if (coordination?.delete(current.id) && !coordination.size) this.openCoordinationAttentionByProject.delete(current.projectId);
+    }
+    this.openUnkeyedOperationalNotifications.delete(current.id);
     if (current.dedupeKey && this.notificationsByDedupeKey.get(current.dedupeKey)?.id === current.id) {
       this.notificationsByDedupeKey.delete(current.dedupeKey);
     }
@@ -397,11 +406,12 @@ export class WorkspaceStore {
       const { resolvedAt: _resolvedAt, ...pending } = item;
       item = { ...pending, status: "open", decision: { ...item.decision!, status: "pending" } };
     }
+    const openCoordination = item.dedupeKey?.startsWith("coordination-attention:") && (item.status ?? "open") === "open";
     const current = this.notifications.get(item.id);
     if (current) {
       const previousKey = notificationWorkKey(current);
       if (previousKey && previousKey !== notificationWorkKey(item) && this.notificationsByWork.get(previousKey)?.id === current.id) this.notificationsByWork.delete(previousKey);
-      this.unlinkNotificationIndexes(current);
+      this.unlinkNotificationIndexes(current, openCoordination && current.projectId === item.projectId);
     }
     this.notifications.set(item.id, item);
     const workKey = notificationWorkKey(item);
@@ -415,8 +425,15 @@ export class WorkspaceStore {
       }
     }
     if (item.dedupeKey) this.notificationsByDedupeKey.set(item.dedupeKey, item);
-    if (item.kind === "operational" && item.dedupeKey && (item.status ?? "open") === "open") {
+    if (openCoordination) {
+      let coordination = this.openCoordinationAttentionByProject.get(item.projectId);
+      if (!coordination) this.openCoordinationAttentionByProject.set(item.projectId, coordination = new Map());
+      coordination.set(item.id, item);
+    }
+    if ((item.kind === "operational" || item.kind === "information") && item.dedupeKey && (item.status ?? "open") === "open") {
       this.openOperationalNotificationsByDedupeKey.set(item.dedupeKey, item);
+    } else if (item.kind === "operational" && (item.status ?? "open") === "open") {
+      this.openUnkeyedOperationalNotifications.set(item.id, item);
     }
     this.updateNotificationSearchIndex(item, true);
     this.insertActiveNotification(item);
@@ -622,7 +639,8 @@ export class WorkspaceStore {
       for (const target of record.mutation.pushTargets ?? []) {
         if ((notification.status ?? "open") !== "open") continue;
         const key = this.pushDeliveryKey(notification.id, target.deviceId);
-        if (!this.pushDeliveries.has(key)) this.pushDeliveries.set(key, {
+        const previous = this.pushDeliveries.get(key);
+        if (!previous || (previous.status === "abandoned" && previous.lastError === withdrawnActionPush)) this.pushDeliveries.set(key, {
           notificationId: notification.id,
           deviceId: target.deviceId,
           subscriptionUpdatedAt: target.subscriptionUpdatedAt,
@@ -1724,6 +1742,11 @@ export class WorkspaceStore {
             updated.agentIds = existing.agentIds;
           }
         }
+        const restoresAction = updated.kind === "operational" && existing.kind === "information";
+        if (restoresAction) delete updated.actionPushWithdrawn;
+        const pushTargets = restoresAction && queueWebPush && this.notificationAllowed(updated)
+          ? [...this.pushSubscriptions.values()].map(({ deviceId, updatedAt }) => ({ deviceId, subscriptionUpdatedAt: updatedAt }))
+          : undefined;
         if (JSON.stringify(updated) === JSON.stringify(existing)) return existing;
         this.append(
           {
@@ -1732,7 +1755,7 @@ export class WorkspaceStore {
             conversationId: updated.conversationId,
             action: "updated",
           },
-          { kind: "notification", notification: updated },
+          { kind: "notification", notification: updated, ...(pushTargets?.length ? { pushTargets } : {}) },
         );
         return updated;
       }
@@ -1776,19 +1799,59 @@ export class WorkspaceStore {
     return undefined;
   }
 
+  retargetHeldContextNotification(id: string, requestId: string): void {
+    const current = this.notifications.get(id);
+    if (!current || current.kind !== "operational" || (current.status ?? "open") !== "open" ||
+        current.heldContextRequestId === requestId) return;
+    this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" },
+      { kind: "notification", notification: { ...current, heldContextRequestId: requestId } });
+  }
+
+  /** Preserve an open operational outcome as an inbox update. */
+  classifyNotificationAsUpdate(id: string): void {
+    const current = this.notifications.get(id);
+    if (!current || current.kind !== "operational" || (current.status ?? "open") !== "open") return;
+    const notification = { ...current, kind: "information" as const, severity: "info" as const, actionPushWithdrawn: true as const };
+    delete notification.heldContextRequestId;
+    if (notification.resolution?.retryAvailable) {
+      notification.resolution = { ...notification.resolution, retryAvailable: false };
+    }
+    this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" }, { kind: "notification", notification });
+    this.abandonNotificationPush(id, withdrawnActionPush);
+  }
+
+  private abandonNotificationPush(id: string, reason: string): void {
+    for (const delivery of this.pushDeliveries.values()) if (delivery.notificationId === id && delivery.status === "pending") {
+      this.updatePushDelivery({ notificationId: id, deviceId: delivery.deviceId, status: "abandoned", lastError: reason });
+    }
+  }
+
   /** Keep coordination evidence without presenting an internal repair as a human action. */
   classifyNotificationAsInternal(id: string): void {
     const current = this.notifications.get(id);
     if (!current || !["operational", "information"].includes(current.kind) || !["coordination", "communication"].includes(current.category ?? "") || (current.status ?? "open") !== "open") return;
     const notification = { ...current, kind: "information" as const, severity: "info" as const, readAt: current.createdAt };
     if (JSON.stringify(notification) !== JSON.stringify(current)) this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" }, { kind: "notification", notification });
-    for (const delivery of this.pushDeliveries.values()) if (delivery.notificationId === id && delivery.status === "pending") {
-      this.updatePushDelivery({ notificationId: id, deviceId: delivery.deviceId, status: "abandoned", lastError: "Coordination repair is owned by an Agent" });
+    this.abandonNotificationPush(id, "Coordination repair is owned by an Agent");
+  }
+
+  coordinationNotificationProjectIds(): IterableIterator<string | undefined> {
+    return this.openCoordinationAttentionByProject.keys();
+  }
+
+  *coordinationNotifications(projectId: string | undefined): IterableIterator<WorkspaceNotificationDto> {
+    const project = this.openCoordinationAttentionByProject.get(projectId);
+    if (!project) return;
+    // An active iterator can see new inserts. Leave them for the next pass.
+    let remaining = project.size;
+    for (const item of project.values()) {
+      if (remaining-- === 0) break;
+      yield item;
     }
   }
 
-  forEachCoordinationNotification(visitor: (item: WorkspaceNotificationDto) => void): void {
-    for (const [key, item] of this.notificationsByDedupeKey) if (key.startsWith("coordination-attention:") && (item.status ?? "open") === "open") visitor(item);
+  unkeyedOperationalNotifications(): IterableIterator<WorkspaceNotificationDto> {
+    return this.openUnkeyedOperationalNotifications.values();
   }
 
   getNotificationByDedupeKey(key: string) { return this.notificationsByDedupeKey.get(key); }
@@ -1866,7 +1929,7 @@ export class WorkspaceStore {
   activeNotificationIds(notificationIds: readonly string[]): string[] {
     return notificationIds.filter((id) => {
       const notification = this.notifications.get(id);
-      return notification ? this.notificationAllowed(notification) && Boolean(notificationLiveKind(notification)) : false;
+      return notification ? !notification.actionPushWithdrawn && this.notificationAllowed(notification) && Boolean(notificationLiveKind(notification)) : false;
     });
   }
 
@@ -2347,7 +2410,7 @@ export class WorkspaceStore {
     const delivery = this.pushDeliveries.get(this.pushDeliveryKey(notificationId, deviceId));
     if (!delivery || delivery.status !== "pending" || (now && delivery.nextAttemptAt > now.toISOString())) return undefined;
     const notification = this.notifications.get(notificationId), subscription = this.pushSubscriptions.get(deviceId);
-    if (!notification || !notificationLiveKind(notification) || !this.notificationAllowed(notification) || !subscription || subscription.updatedAt !== delivery.subscriptionUpdatedAt) return undefined;
+    if (!notification || notification.actionPushWithdrawn || !notificationLiveKind(notification) || !this.notificationAllowed(notification) || !subscription || subscription.updatedAt !== delivery.subscriptionUpdatedAt) return undefined;
     return { delivery, notification, subscription };
   }
 
@@ -2361,7 +2424,8 @@ export class WorkspaceStore {
   }): PushDeliveryRecord | undefined {
     const key = this.pushDeliveryKey(input.notificationId, input.deviceId);
     const current = this.pushDeliveries.get(key);
-    if (!current || current.status !== "pending") return current;
+    if (!current || (current.status !== "pending" && !(input.status === "delivered" &&
+        current.status === "abandoned" && current.lastError === withdrawnActionPush))) return current;
     const delivery: PushDeliveryRecord = {
       ...current,
       status: input.status,

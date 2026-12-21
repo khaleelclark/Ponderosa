@@ -1,3 +1,4 @@
+import { assistantDeletionRequiresApproval } from "../assistant-chat-deletion.js";
 import {runtimeCapabilityAllows} from "../runtime-capability-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PONDEROSA_MANAGE_TOOL, canonicalizeProviderText, type CommitAgentDeletionResponse, type ModelOption } from "@ponderosa/core";
@@ -18,7 +19,7 @@ interface AgentManagementRoutesContext {
   cachedModelOptions(adapter: EngineRegistration["adapter"], projectId?: string): ModelOption[] | undefined;
   capabilityOwnsAuthoritativeRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   publicManagementOperations(operations: ManagementOperation[]): ManagementOperation[];
-  commitAgentDeletion(rootAgentIds: string[], previewHash: string, authorization?: AgentManagementAuthorization): Promise<CommitAgentDeletionResponse>;
+  commitAgentDeletion(rootAgentIds: string[], previewHash: string, authorization?: AgentManagementAuthorization, applyingRunId?: string): Promise<CommitAgentDeletionResponse>;
   appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): unknown;
   publishWorkspaceSince(cursor: number): void;
   notifyScheduler(): void;
@@ -142,6 +143,8 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
     const action = body.action as keyof typeof ACTION_FIELDS;
     if (!hasOnlyFields(body, ACTION_FIELDS[action])) return reply.code(400).send({ error: `${action} request contains an unknown field` });
 
+    const requiresAssistantApproval = assistantDeletionRequiresApproval(store, workspace, coordinationV3, owner.id, capability.v3SchedulerRunId);
+    const canDelete = owner.managementPermissions.allowAutomaticDescendantDeletion && !requiresAssistantApproval;
     const canReorganize = store.canAutomaticallyReorganize?.(owner) ??
       owner.managementPermissions.allowAutomaticDescendantReorganization;
     if (action === "describe") {
@@ -154,10 +157,10 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
           managerAgentId: agent.managerAgentId, engine: agent.activeEngine, state: agent.state })),
         permissions: {
           autonomous: [...(creationAllowed?["create_agent"]:[]), "rename_agent", "stop_agent",
-            ...(owner.managementPermissions.allowAutomaticDescendantDeletion ? ["delete_agent"] : []),
+            ...(canDelete ? ["delete_agent"] : []),
             ...(canReorganize ? ["set_manager"] : [])],
           requiresApprovalDecision: [
-            ...(!owner.managementPermissions.allowAutomaticDescendantDeletion ? ["delete_agent"] : []),
+            ...(!canDelete ? ["delete_agent"] : []),
             ...(!canReorganize ? ["set_manager"] : [])],
           bounds: { deleteAgent: "descendant roots and their full subtrees; active work is cancelled",
             setManager: "rearrange descendants within this subtree only; detaching and promotion are unavailable" },
@@ -174,7 +177,7 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
       }
       let plan: ManagementPlan = loadedPlan;
       if (plan.status === "completed" || plan.appliedAt) return { planId: plan.id, replayed: true, result: plan.result };
-      if (plan.approvalRequired && !plan.approvalDecisionId) {
+      if ((plan.approvalRequired || (plan.deletionPreview && requiresAssistantApproval)) && !plan.approvalDecisionId) {
         return reply.code(409).send({ error: "this exact management plan still requires the user's approval" });
       }
       if (plan.approvalDecisionId) {
@@ -218,7 +221,7 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
             planId: plan.id, projectId: plan.projectId, conversationId: plan.conversationId,
             ownerAgentId: owner.id, runId: plan.runId, scopeHash: plan.scopeHash, permission: "deletion",
             ...(plan.approvalDecisionId ? { approvalDecisionId: plan.approvalDecisionId } : {}),
-          });
+          }, capability.v3SchedulerRunId);
           deletion.deletedAgentIds.forEach((id) => changed.add(id));
           const result = { changedAgentIds: [...changed], deletedAgentIds: deletion.deletedAgentIds, refs: {} };
           plan = updatePlan(plan.id, { status: "completed", appliedAt: new Date().toISOString(), result, changedAgentIds: [...changed] });
@@ -420,7 +423,7 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
       operations: planned.map((op) => ({ kind: op.kind, targetAgentId: op.targetAgentId ?? null,
         targetRunId: op.targetRunId ?? null, managerAgentId: op.managerAgentId ?? null })),
       previewHash: deletionPreview?.previewHash ?? null })).digest("hex");
-    const requiresApproval = deletions.length ? !owner.managementPermissions.allowAutomaticDescendantDeletion
+    const requiresApproval = deletions.length ? !canDelete
       : reorg.length ? !canReorganize : false;
     let plan: ManagementPlan = { id: planId, agentId: owner.id, runId: active.runId,
       conversationId: capability.conversationId, projectId: owner.projectId, idempotencyKey, requestHash,

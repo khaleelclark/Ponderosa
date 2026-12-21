@@ -1,8 +1,8 @@
-import {envelope} from '../../apps/server/dist/sse.js';
+import {BoundedSseWriter,envelope} from '../../apps/server/dist/sse.js';
 import assert from 'node:assert/strict';
 import test,{after} from 'node:test';
 import {spawn,spawnSync} from 'node:child_process';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import net from 'node:net';
 import {CapabilityPolicyStore} from '../../packages/agents/dist/index.js';
 import {CAPABILITY_IDS} from '../../packages/core/dist/index.js';
@@ -29,6 +29,31 @@ test('candidate bytes cannot precede an exact explicit-success normalized acknow
  assert.equal(s.snapshot.state,'failed');
  s.observeWork({type:'tool_result',id:'authorize',output:'',isError:false,voiceReplyStreamId:'s'});
  assert.equal(s.accept(candidate('complete','Forbidden'),'at'),false);assert.equal(s.finalText(),undefined);
+});
+test('scoped SSE checks current authority at drain and discards every unsent frame on revocation', () => {
+ for (const revoked of [false,true]) {
+  const raw=new EventEmitter(), frames=[];
+  raw.write=frame=>{frames.push(frame);return frames.length>1;};
+  let allowed=true, failures=0;
+  const writer=new BoundedSseWriter(raw,()=>failures++,()=>allowed);
+  assert.ok(writer.write('reply',0,{text:'synthetic first frame'}));
+  assert.ok(writer.write('reply',1,{text:'synthetic pending frame'}));
+  assert.ok(writer.write('heartbeat',undefined,{}));
+  assert.equal(frames.length,1,'nothing queued reaches the writable before drain');
+  allowed=!revoked;
+  raw.emit('drain');
+  if(revoked){
+   assert.equal(frames.length,1,'revocation discards queued application frames');
+   assert.equal(failures,1);
+   assert.equal(raw.listenerCount('drain'),0);
+   assert.equal(writer.write('reply',2,{text:'synthetic late frame'}),false);
+  }else{
+   assert.match(frames[1],/synthetic pending frame/);
+   assert.match(frames[2],/event: heartbeat/);
+   assert.equal(failures,0);
+  }
+  writer.dispose();
+ }
 });
 test('voice publishes the first sentence while the next sentence is partial',()=>{
  const stream=armedStream();stream.accept(candidate('start'),'start');
@@ -170,7 +195,10 @@ async function fixture(options={},runCheck){
     // A duplicate original acknowledgement and new candidates cannot restore authority.
     yield* mapCodexAppServerNotification({method:'item/completed',params:{item:{type:'dynamicToolCall',id:'voice-authorize',tool:replyTool.name,success:true,contentItems:[{text:authorization.text,type:'inputText'}]}}},dir);
    }
-   if(options.overflow)yield candidate('delta','x'.repeat(10001));
+   if(options.overflow){
+    yield candidate('delta','x'.repeat(options.textStream?15001:10001));
+    if(options.textStream)await new Promise(resolve=>setTimeout(resolve,80));
+   }
    if(options.workAt==='afterOverflow')yield* work();
    reached=true; await gate;
    // Deliberately yield late bytes even after abort; host must fence them.
@@ -897,7 +925,8 @@ test('frozen text preview still loses canonical publication on native work inval
 },async f=>{
  const early=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();
  assert.equal(early.reply.state,'failed');
- assert.equal([...early.reply.text].length,10000);
+ assert.equal(early.reply.text,'','failed text status withholds the former preview');
+ assert.equal([...f.store.latestVoiceReply(f.agent.id,f.messageId,early.runId).text].length,15000);
  f.release();await f.done;
  await boundedWait(()=>f.coord.activeAgentRun(f.agent.id)===undefined,'invalidated text Run completed');
  assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&
@@ -911,46 +940,61 @@ test('text preview freezes at a Unicode-safe cap and publishes only the complete
  assert.equal(send('start','',{phase:'commentary'}),false);
  assert.equal(send('delta','private progress',{phase:'commentary'}),false);
  send('start');
- assert.equal(send('delta','x'.repeat(9999)+'\uD83D'),true);
- assert.equal(initial.text,'x'.repeat(9999));
- assert.equal(send('delta','\uDE00'),true);
- assert.equal(initial.text,'x'.repeat(9999)+'😀');
+ assert.equal(send('delta','x'.repeat(14999)+'\uD83D'),true);
+ assert.equal(initial.text,'x'.repeat(14999));
+ send('delta','\uDE00');
+ assert.equal(initial.text,'x'.repeat(14999)+'😀');
  const frozen={...initial};
  assert.equal(send('delta','ignore'),false);
  assert.equal(send('complete','different item',{itemId:'other'}),false);
- const final='😀'.repeat(10102)+' authoritative final.';
- assert.ok(final.length>20191);
- assert.equal(send('complete',final),false);
- assert.deepEqual(initial,frozen);
+ const final='😀'.repeat(15102)+' authoritative final.';
+ assert.ok(final.length>30_000);
+ send('complete',final);
+ assert.equal(initial.text,'😀'.repeat(15_000));
+ assert.ok(initial.sequence>frozen.sequence);
  assert.equal(stream.finalText(),final);
  stream.invalidate('context_changed');
  assert.equal(stream.finalText(),undefined);
  assert.equal(initial.state,'failed');
 });
 
-test('small text deltas change snapshots only on emitted sequence and the 255th update freezes the preview',()=>{
+test('small text deltas flush by time while durable checkpoints stay bounded',async()=>{
  const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
  stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
  stream.accept(candidate('start'),'now');
- assert.equal(stream.accept(candidate('delta','First.'),'now'),true);
- assert.equal(stream.accept(candidate('delta',' short'),'now'),false);
- assert.equal(initial.text,'First.');
- for(let i=1;i<300;i++)stream.accept(candidate('delta','.'),'now');
- assert.equal(initial.sequence,255);
- const frozen={...initial};
- stream.accept(candidate('complete','Exact canonical replacement.'),'now');
- assert.deepEqual(initial,frozen);
+ const observed=[];
+ const off=stream.subscribeText(()=>observed.push(initial.text));
+ const send=(kind,text)=>stream.accept(candidate(kind,text),'now','now',()=>true);
+ assert.equal(send('delta','First'),true);
+ assert.equal(send('delta',' small'),false);
+ assert.deepEqual(observed,['First']);
+ await boundedWait(()=>observed.length===2,'time-based text flush');
+ assert.deepEqual(observed,['First','First small']);
+ send('delta',' fragment');
+ send('complete','Exact canonical replacement.');
+ assert.equal(initial.text,'Exact canonical replacement.');
  assert.equal(stream.finalText(),'Exact canonical replacement.');
  stream.complete('settled',{eventId:'canonical-id'});
  assert.equal(initial.canonicalReplyEventId,'canonical-id');
- assert.equal(initial.state,'completed');
- assert.equal(initial.sequence,256);
+ off();
+});
+
+test('a delayed flush is fenced and more than 255 eligible updates fit the preview',async()=>{
+ const initial={...snapshot(),presentation:'text'},stream=new VoiceReplyStream(initial,[],'authorize');
+ stream.observeWork({type:'tool_result',id:'authorize',isError:false,voiceReplyStreamId:initial.streamId});
+ stream.accept(candidate('start'),'now');
+ for(let i=0;i<300;i++)stream.accept(candidate('delta','x'),'now');
+ assert.equal(initial.text.length,300);
+ assert.equal(initial.sequence,300);
+ stream.accept(candidate('delta','late'),'now','now',()=>false);
+ await new Promise(resolve=>setTimeout(resolve,60));
+ assert.equal(initial.text.length,300);
 });
 
 for(const lostAck of [false,true])test('first public Chat opening streams and publishes exactly one canonical shared reply'+(lostAck?' after lost ACK':''), async () => {
  const root=await realpath(await mkdtemp(path.join(tmpdir(),'first-chat-stream-'))),dataDir=path.join(root,'data');
  const store=new AgentStore(dataDir),coord=new CoordinationV3Store(store.sqlite);
- const answer=lostAck?'A controlled first Chat '+('😀'.repeat(10101))+' final.':'A controlled first Chat reply.';
+ const answer=lostAck?'A controlled first Chat '+('😀'.repeat(15101))+' final.':'A controlled first Chat reply.';
  let publicationAttempts=0,app,authorization,providerError,capability,runId,starts=0,release,completed;
  const gate=new Promise(resolve=>release=resolve),done=new Promise(resolve=>completed=resolve);
  const adapter={id:'codex',displayName:'Controlled opening',trustedSystemPromptChannel:'developer',supportsVoiceReplyStream:true,
@@ -1005,7 +1049,7 @@ for(const lostAck of [false,true])test('first public Chat opening streams and pu
   const settled=(await app.inject({method:'GET',url:statusUrl})).json().reply;
   assert.equal(settled.state,'completed');
   assert.equal(settled.canonicalReplyEventId,messages[0].communicationEventId);
-  if(lostAck)assert.equal([...settled.text].length,10000);
+  if(lostAck)assert.equal([...settled.text].length,15000);
   const replies=coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent');assert.equal(replies.length,1);assert.equal(replies[0].payload.communication.conversationId,chat.id);assert.equal(replies[0].payload.communication.sender.executionId,runId);
   const replay=await app.inject({method:'POST',url:`/api/projects/${chat.projectId}/agents`,payload:body});assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().id,agent.id);assert.equal(starts,1);
   const late=await app.inject({method:'POST',url:'/api/agent-reply-stream',headers:{authorization:`Bearer ${capability}`},payload:{}});assert.equal(late.statusCode,401,late.body);assert.equal(coord.runtimeCommunications(chat.projectId).filter(row=>row.payload.communication?.sender.kind==='agent').length,1);

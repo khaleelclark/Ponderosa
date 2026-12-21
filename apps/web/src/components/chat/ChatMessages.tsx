@@ -22,7 +22,9 @@ import { useProjectBrowser } from "../ProjectBrowserContext";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api";
 import { ChatDocumentCard } from "./ChatDocumentCard";
+import { CHAT_PRESERVE_READING_POSITION_EVENT } from "./scroll";
 import {
+  applicationLinkHref,
   chatMarkdownUrlTransform,
   parseChatProjectFileHref,
   renderableChatLinkHref,
@@ -189,39 +191,15 @@ export function linkPreviewScopeForMessage(
   return activeScope;
 }
 
-/** Branch records and scoped Request traces are application destinations. */
-function applicationLinkHref(href: string): string | undefined {
-  if (typeof window === "undefined" || (!href.includes("branches") && !href.includes("/agents/"))) return;
-  const origin = window.location.origin;
-  let url: URL;
-  try { url = new URL(href, window.location.href); } catch { return; }
-  if (url.origin !== origin || url.username || url.password) return;
-  if (/^\/projects\/[a-z\d_-]+\/agents\/[a-z\d_-]+$/iu.test(url.pathname)) {
-    const views = url.searchParams.getAll("view");
-    const focuses = url.searchParams.getAll("focus");
-    if (url.searchParams.size === 2 && views.length === 1 && views[0] === "technical" &&
-        focuses.length === 1 && /^request:[a-z\d_.:-]{1,255}$/iu.test(focuses[0] ?? "") && !url.hash) {
-      return url.pathname + url.search;
-    }
-    return;
-  }
-  if (!/^\/branches\/?$/u.test(url.pathname)) return;
-  if (!url.searchParams.has("branch") && !url.searchParams.has("execution")) return;
-  for (const key of ["branch", "execution", "step", "chat"]) {
-    const ids = url.searchParams.getAll(key);
-    if (ids.length > 1 || ids.some(id => !/^[a-z\d_-]+$/iu.test(id))) return;
-  }
-  return url.pathname + url.search + url.hash;
-}
-
 function ChatLink({ href, children, previewScope, projectId, fileScope, openWebLinksExternally = false }: { href: string; children: ReactNode; previewScope?: LinkPreviewScope; projectId?: string; fileScope?: WorkspaceFileOwnerDto; openWebLinksExternally?: boolean }): JSX.Element {
   const projectBrowser = useProjectBrowser();
   const [chooserOpen, setChooserOpen] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
 
-  const applicationHref = applicationLinkHref(href);
-  if (applicationHref) return <a className="chat-text-navigation" href={applicationHref}>{children}</a>;
+  const applicationHref = typeof window === "undefined" ? undefined : applicationLinkHref(href, window.location.origin);
+  if (applicationHref) return <a className="chat-text-navigation" href={applicationHref}
+    download={/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/artifacts\/[^/?#]+\/download$/u.test(applicationHref) || undefined}>{children}</a>;
   const projectFilePreview = projectFileViewerHref(projectId, href, fileScope);
   const link = linkPresentation(href);
   if (projectFilePreview) return <a className="chat-text-navigation" href={projectFilePreview} target="_blank" rel="noreferrer">{children}</a>;
@@ -620,8 +598,13 @@ const ChatMarkdown = memo(function ChatMarkdown({
   );
 });
 
-export function CommunicationDocumentCard({ document, projectId, fileScope }: { document: CommunicationDocumentReference; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
-  if (document.presentation === "inline") return <></>;
+function hasReviewedVoiceTranscript(attachments: MessageDto["attachments"]): boolean {
+  return attachments?.some(attachment =>
+    attachment.mediaType.startsWith("audio/") && Boolean(attachment.voiceTranscript)) ?? false;
+}
+
+export function CommunicationDocumentCard({ document, attachments, projectId, fileScope }: { document: CommunicationDocumentReference; attachments?: MessageDto["attachments"]; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
+  if (document.presentation === "inline" || hasReviewedVoiceTranscript(attachments)) return <></>;
   const displayDocument = document.title === "Pasted text" && document.authorUserId
     ? { ...document, title: "Full message" }
     : document;
@@ -630,7 +613,7 @@ export function CommunicationDocumentCard({ document, projectId, fileScope }: { 
 
 type ChatMessageBodyProps = {
   text: string;
-  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds">;
+  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds"|"attachments">;
   collaborationRecipients?: readonly CollaborationRecipientDto[];
   agentMentions?: readonly AgentMentionBindingDto[];
   citations?: VerifiedCitationDto[];
@@ -650,20 +633,64 @@ type ChatMessageBodyProps = {
 };
 
 export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
+  return <MessageText {...props} />;
+}
+
+function VoiceTranscript({ body }: { body: ChatMessageBodyProps }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  return <Box component="details" onToggle={event => setOpen(event.currentTarget.open)}>
+    <Box component="summary"
+      onClick={event => event.currentTarget.dispatchEvent(new Event(CHAT_PRESERVE_READING_POSITION_EVENT, { bubbles: true }))}
+      sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}
+    >
+      {open ? "Hide Transcript" : "Show Transcript"}
+    </Box>
+    {open && <MarkdownMessageBody {...body} collapseLongMessage={false} />}
+  </Box>;
+}
+
+function AuthoredMessageText(body: ChatMessageBodyProps): JSX.Element {
+  const recorded = body.artifactSource?.attachments?.filter(attachment =>
+    attachment.mediaType.startsWith("audio/") && typeof attachment.voiceTranscript === "string");
+  if (!recorded?.length) return <MarkdownMessageBody {...body} />;
+
+  let note = body.text;
+  const transcripts: Array<{ id: string; text: string }> = [];
+  // Submit appends the reviewed text in attachment order. Only an exact
+  // suffix is eligible for collapse, so a matching typed note stays visible.
+  const reviewed = recorded.flatMap(attachment => attachment.voiceTranscript
+    ? [{ id: attachment.id, text: attachment.voiceTranscript }]
+    : []);
+  const suffix = reviewed.map(item => item.text).join("\n\n");
+  if (suffix && (note === suffix || note.endsWith("\n\n" + suffix))) {
+    note = note.slice(0, -suffix.length).trimEnd();
+    transcripts.push(...reviewed);
+  }
+  return <>
+    {note.trim() && <MarkdownMessageBody {...body} text={note.trim()} />}
+    {transcripts.map(({ id, text }) => <VoiceTranscript key={id} body={{ ...body, text }} />)}
+    {recorded.every(attachment => attachment.voiceTranscript === "") &&
+      <Typography variant="caption" color="text.secondary">No transcript available</Typography>}
+  </>;
+}
+
+function MessageText(props: ChatMessageBodyProps): JSX.Element {
   const document = props.document;
-  if (document?.presentation === "inline") {
-    return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />;
+  const reviewedVoice = hasReviewedVoiceTranscript(props.artifactSource?.attachments);
+  // A bounded preview can end inside the reviewed transcript and cannot prove the split.
+  if (document && (document.presentation === "inline" || reviewedVoice)) {
+    return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} label={reviewedVoice ? "message" : "reply"} />;
   }
   const pointer = document && `\n\nFull message: ponderosa://artifact/${document.artifactId}`;
   const text = pointer && props.text.endsWith(pointer)
     ? props.text.slice(0, -pointer.length).replace(/^Message preview \(first [\d,]+ UTF-8 bytes\):\n/u, "")
     : props.text;
-  return <MarkdownMessageBody {...props} text={text} />;
+  return <AuthoredMessageText {...props} text={text} />;
 }
 
-function StoredMarkdownMessage({ document, body }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps }): JSX.Element {
+function StoredMarkdownMessage({ document, body, label }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps; label: "reply" | "message" }): JSX.Element {
   const query = useQuery({
-    queryKey: ["inline-communication-text", document.previewUrl],
+    queryKey: ["inline-communication-text", document.previewUrl, document.id, document.artifactId],
     queryFn: async () => {
       const result = await api.getCommunicationDocument(document.previewUrl);
       if (result.id !== document.id || result.artifactId !== document.artifactId) {
@@ -672,12 +699,12 @@ function StoredMarkdownMessage({ document, body }: { document: CommunicationDocu
       return result.content;
     },
   });
-  if (query.isPending) return <Typography role="status" variant="body2">Loading reply…</Typography>;
+  if (query.isPending) return <Typography role="status" variant="body2">Loading {label}…</Typography>;
   if (query.isError) return <Alert severity="error" action={<Button onClick={() => void query.refetch()}>Try again</Button>}>
-    Reply text is unavailable.
+    {label === "message" ? "Message" : "Reply"} text is unavailable.
   </Alert>;
   return <>
-    <MarkdownMessageBody {...body} text={query.data} collapseLongMessage />
+    <AuthoredMessageText {...body} text={query.data} collapseLongMessage />
     <Button className="chat-text-navigation" size="small" component="a" href={document.downloadUrl} download>
       Download full message
     </Button>

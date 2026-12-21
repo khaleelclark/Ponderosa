@@ -1078,6 +1078,14 @@
       "origin": "F11 clipboard error handling and support report feedback"
     },
     {
+      "path": "tests/chats/chat-deletion-batch.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built workspaces; disposable deletion, archive and restart fixtures; no provider account",
+      "origin": "Sidebar batch deletion and exact receipt recovery"
+    },
+    {
       "path": "tests/chats/deletion-cleanup-feedback.test.mjs",
       "feature": "chats",
       "lane": "web",
@@ -1092,6 +1100,14 @@
       "moduleBase": "apps/web/package.json",
       "requirements": "Node24, built workspace packages; no provider account",
       "origin": "Exact reviewed continuation command hash across browser and server"
+    },
+    {
+      "path": "tests/chats/background-request-rate.test.mjs",
+      "feature": "chats",
+      "lane": "web",
+      "moduleBase": "apps/web/package.json",
+      "requirements": "Node24 and built workspace packages; controlled HTTP; no provider",
+      "origin": "Protect Chat navigation and cancel redundant reads during shared Retry-After cooldown"
     },
     {
       "path": "tests/chats/delivery-recovery.test.mjs",
@@ -3377,11 +3393,42 @@
   "alignedConsolidationHead": "43372a05f211917051f877bce2ed12cea373e03b",
   "helpers": [
     {
+      "path": "tests/branches/held-request-attention.browser.mjs",
+      "feature": "branches",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web/server, Chrome, disposable loopback provider and held Request"
+    },
+    {
+      "path": "tests/speech/voice-message.browser.mjs",
+      "feature": "speech",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium, synthetic microphone and controlled speech recognition",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/chats/new-chat-local-draft.browser.mjs",
       "feature": "chats",
       "lane": "manual",
       "moduleBase": "apps/server/package.json",
       "requirements": "Built server and web, local Chromium, disposable controlled data",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/chats/native-reply-performance.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, local Chromium, inert timed provider and SQLite fixture",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/chats/request-rate.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium, disposable HTTP fault and two-tab fixtures",
       "classification": "manual-qualification-entrypoint"
     },
     {
@@ -3513,6 +3560,27 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Built web/server and installed Chromium; actual organization and Branch dialogs on controlled disposable providers",
       "origin": "A21 collision dialog and role publication/restart browser qualification"
+    },
+    {
+      "path": "tests/workspace-navigation/chat-deletion-refusal.browser.mjs",
+      "feature": "workspace-navigation",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web/server, Chrome and a disposable loopback Engine"
+    },
+    {
+      "path": "tests/branches/retired-attention.browser.mjs",
+      "feature": "branches",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web/server, Chrome and a disposable loopback Engine"
+    },
+    {
+      "path": "tests/branches/assistant-instructions.browser.mjs",
+      "feature": "branches",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web and server, installed Chrome, disposable loopback runtime"
     },
     {
       "path": "tests/branches/output-settings-accessibility.mjs",
@@ -3700,6 +3768,14 @@
       "lane": "manual",
       "moduleBase": "apps/server/package.json",
       "requirements": "Owned disposable desktop/phone inactive-panel first-use and explicit chunk retry; normal built web/server/packages and sandboxed Chrome; no provider account, load or timing",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/providers/usage-credits-qualification.mjs",
+      "feature": "providers",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built Web and Server with installed Chromium; disposable loopback Ponderosa and Branches, inert account snapshots, no inference",
       "classification": "manual-qualification-entrypoint"
     },
     {

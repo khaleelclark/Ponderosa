@@ -139,7 +139,7 @@ export function recoverRequiredReplyPublications(
 export type AgentMessageRunContext =
   Pick<EngineControlPlane,
     "cachedModelOptions" | "discoverEngineCapabilities" | "discoverEngineModelCatalog" | "markEngineModelUnavailable" |
-    "reportRuntimeCapabilitiesChanged" | "refreshProviderUsageAfterRun"> &
+    "reportRuntimeCapabilitiesChanged" | "reportProviderAccountChanged" | "refreshProviderUsageAfterRun"> &
   Pick<RuntimeAuthority,
     "cancelRuntimeIdleClose" | "ownsActiveRun" | "ownsActiveRunForAuditDrain" |
     "persistentRootExited" | "reconcileAgentRuntimeAuthority" |
@@ -1185,6 +1185,8 @@ export function registerAgentMessageRunRoute(
         capabilityRestrictions,
         connectedToolApprovals,
         availableRuntimeToolNames,
+        assistantSpeakerAtPreparation,
+        replayingExactProviderPacket,
         historyRetrievalBoundary,
         importedHistoryArchiveVersion,
         historyRetrievalFrozenExclusions,
@@ -1282,6 +1284,13 @@ export function registerAgentMessageRunRoute(
         return reply.code(409).send(response);
       }
       try {
+        const speaker = assistantSpeakerAtPreparation ||
+          workspace.getPreferences().outputApps?.speakerAgentId === agent.id ? agent.id : null;
+        for (const manifest of [providerInputManifest, freshProviderInputManifest]) {
+          if (manifest.schemaVersion === 3 && !replayingExactProviderPacket) {
+            manifest.assistantSpeakerAgentId = speaker;
+          }
+        }
         coordinationV3.markRunStarted(runId, v3FencingToken!);
         coordinationV3.setRunContextDisposition(
           runId,

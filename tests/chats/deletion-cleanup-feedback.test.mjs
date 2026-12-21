@@ -89,25 +89,34 @@ test('Agent deletion keeps logical removal and reports pending cleanup',()=>{
   assert.equal(notices.length,1);
 });
 
-test('bulk Chat deletion reports pending removal separately from retained cleanup',async()=>{
-  const mutations=[],notices=[],requests=[];
-  const responses={one:{deleted:true,cleanupPending:true},two:{deleted:false,cleanupPending:true},three:{deleted:true,cleanupPending:false}};
-  const m=load('components/ManageChatsWorkspace.tsx',{
-    './ChatStorageAndArchives':{}, './ChatArchiveDialog':{}, '../routeRegistry':{}, '../nativeNavigation':{},
-    react:stateReact,'@mui/material':mui,
-    '@tanstack/react-query':{useMutation:options=>(mutations.push(options),{}),useQueryClient:()=>client,useQuery:()=>({})},
-    '../api':{api:{deleteConversation:async id=>(requests.push(id),responses[id])}},
-    '../hooks/useManagedWorkspaceCollection':{useManagedWorkspaceCollection:()=>({rows:[],total:0,selected:new Map(),setSelected(){},visibleSelectedCount:0,allVisibleSelected:false,collectionComplete:true,toggleSelected(){},toggleSelectAll(){}})},
-    '../hooks/useWorkspaceDirectory':{useWorkspaceDirectory:()=>({requestState:{}})},
-    '../queryKeys':{queryKeys},'./CollectionPrimitives':{CollectionStateFeedback:widget('Feedback'),CollectionToolbar:widget('Toolbar'),CollectionWorkspace:widget('Workspace')},
-    './ConfirmationDialogs':resource,'./MutationNotifications':{useMutationNotification:()=>notice=>notices.push(notice)},
-  });
-  m.ManageChatsWorkspace({onNavigate(){}});
-  const previews=['one','two','three'].map(id=>({row:{conversation:{id},project:{id:'project'}},agents:[]}));
-  const result=await mutations[0].mutationFn(previews);mutations[0].onSuccess(result);
-  assert.deepEqual(requests,['one','two','three']);
-  assert.deepEqual(Array.from(result.deleted,item=>item.row.conversation.id),['one','three']);
-  assert.deepEqual(Array.from(result.pending,item=>item.row.conversation.id),['two']);
-  assert.equal(notices.length,2);assert.match(notices[0].message,/deletion is still pending/i);assert.match(notices[1].message,/removed.*cleanup is pending/i);
-  assert.ok(notices.every(notice=>notice.persistent));
+test("lost single deletion responses reconcile the exact owner receipt, including pending cleanup", async () => {
+  const previous = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (path, init) => {
+    calls.push([path, init.method ?? "GET"]);
+    if (init.method === "DELETE") throw new TypeError("connection lost after commit");
+    return new Response(JSON.stringify({ deleted: true, deletionReceiptId: "chat", cleanupPending: true }));
+  };
+  try {
+    assert.deepEqual(await realApi.deleteConversation("chat", []), {
+      deleted: true, deletionReceiptId: "chat", cleanupPending: true,
+    });
+    assert.deepEqual(calls, [["/api/conversations/chat", "DELETE"], ["/api/conversations/chat/deletion", "GET"]]);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("a missing Chat without a receipt cannot verify a single deletion", async () => {
+  const previous = globalThis.fetch;
+  let writes = 0;
+  globalThis.fetch = async (_path, init) => {
+    if (init.method === "DELETE") {
+      writes += 1;
+      throw new TypeError("connection lost");
+    }
+    return new Response(JSON.stringify({ error: "Unavailable" }), { status: 404 });
+  };
+  try {
+    await assert.rejects(realApi.deleteConversation("missing", []), /No removal was confirmed/);
+    assert.equal(writes, 1);
+  } finally { globalThis.fetch = previous; }
 });

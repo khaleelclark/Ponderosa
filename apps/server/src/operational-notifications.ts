@@ -1,3 +1,4 @@
+import { chatDeletionReviewTarget } from "./routes/chat-deletion-batches.js";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import { outcomeCauseExplanation, type WorkspaceNotificationDto } from "@ponderosa/core";
 import type {
@@ -7,8 +8,10 @@ import type {
   CoordinationV3Store,
   WorkspaceStore,
 } from "@ponderosa/agents";
+import { branchAttentionRun } from "./branch-attention.js";
 import { AgentWorkProjection } from "./routes/agent-work.js";
 import { setImmediate } from "node:timers/promises";
+import type { NotificationPushEligibility } from "./web-push-delivery.js";
 
 interface OperationalNotificationsContext {
   contextRecoveryRunning?(agentId:string):boolean;
@@ -32,6 +35,159 @@ export function createOperationalNotifications(context: OperationalNotifications
       const last = page.at(-1)!;
       cursor = { updatedAt: last.updatedAt, id: last.id };
     }
+  };
+
+  const canRetryAssignment = (projectId: string, requestId: string): boolean => {
+    const request = coordinationV3.getRequest(requestId);
+    if (!request || request.projectId !== projectId ||
+        !["blocked", "expired", "outcome_unknown", "failed", "recipient_unavailable"].includes(request.state) ||
+        coordinationV3.requestRetryStatus(request.id).successorRequestId ||
+        coordinationV3.settingsTransitionRequestHold({ projectId, requestId })) return false;
+    const requester = request.requesterAgentId && store.getAgent(request.requesterAgentId);
+    const recipient = store.getAgent(request.recipientAgentId);
+    return Boolean(requester && requester.projectId === projectId && recipient?.projectId === projectId &&
+      (!request.conversationId || (store.getConversation(request.conversationId)?.projectId === projectId &&
+        requester.conversationId === request.conversationId && recipient.conversationId === request.conversationId)));
+  };
+
+  const heldContextRequestId = (notice: Partial<WorkspaceNotificationDto>): string | undefined => {
+    const { projectId, agentId, workContext: work } = notice;
+    if (!projectId || !agentId || !work || notice.category !== "coordination") return undefined;
+    const sourceFor = work.kind === "activation" ? store.sqlite.prepare(`
+      SELECT r.id FROM activation_sources source
+      JOIN coordination_requests r ON r.id=source.source_id
+      WHERE source.activation_id=? AND source.source_kind='request' AND r.project_id=? AND r.recipient_agent_id=?
+      LIMIT 2`) : undefined;
+    const recipient = store.getAgent(agentId);
+    if (recipient?.projectId !== projectId) return undefined;
+    const members = work.kind === "activation"
+      ? new Set([work.recordId, ...(notice.dedupeKey?.startsWith("settings-transition:") ? work.activationIds ?? [] : [])])
+      : [work.recordId];
+    for (const member of members) {
+      const sources = sourceFor?.all(member, projectId, agentId) as { id: string }[] | undefined;
+      const requestId = work.kind === "request" ? member : sources?.length === 1 ? sources[0]?.id : undefined;
+      const request = requestId && coordinationV3.getRequest(requestId);
+      if (!request || request.projectId !== projectId || request.recipientAgentId !== agentId ||
+          (notice.conversationId && request.conversationId && request.conversationId !== notice.conversationId) ||
+          coordinationV3.requestRetryStatus(request.id).successorRequestId) continue;
+      const requester = request.requesterAgentId && store.getAgent(request.requesterAgentId);
+      if ((request.requesterAgentId && (!requester || requester.projectId !== projectId)) ||
+          (request.conversationId && store.getConversation(request.conversationId)?.projectId !== projectId)) continue;
+      const hold = coordinationV3.settingsTransitionRequestHold({ projectId, requestId: request.id });
+      if (hold?.retryable && (!sourceFor || hold.activationId === member)) return request.id;
+    }
+    return undefined;
+  };
+
+  const managedAction = (notice: Partial<WorkspaceNotificationDto>): boolean => Boolean(
+    notice.dedupeKey || notice.decision || notice.workContext ||
+    (notice.category === "provider" && !notice.action && !notice.resolution),
+  );
+
+  const hasOperatorAction = (notice: Partial<WorkspaceNotificationDto>): boolean => {
+    if (notice.dedupeKey?.startsWith("chat-deletion-batch:") && notice.action?.kind === "open_conversation" &&
+        notice.conversationId === notice.action.targetId) {
+      const target = chatDeletionReviewTarget(store, notice.dedupeKey, notice.action.targetId);
+      return Boolean(target && target.projectId === notice.projectId);
+    }
+    if (notice.decision) {
+      const decision = workspace.getDecision(notice.decision.id);
+      return decision?.status === "pending" && decision.projectId === notice.projectId &&
+        decision.agentId === notice.agentId && decision.appApproval?.state !== "superseded";
+    }
+    if (notice.dedupeKey?.startsWith("branch-gate:")) {
+      const run = branchAttentionRun(store, notice);
+      return run?.gateState === "open" && run.branchId === notice.branchId &&
+        run.executionId === notice.branchExecutionId;
+    }
+    if (heldContextRequestId(notice)) return true;
+    const work = notice.workContext;
+    if (notice.projectId && work?.kind === "request" && notice.resolution?.requestId === work.recordId) {
+      const request = coordinationV3.getRequest(work.recordId);
+      return Boolean(request && request.recipientAgentId === notice.resolution.recipientAgentId &&
+        (!notice.conversationId || !request.conversationId || request.conversationId === notice.conversationId) &&
+        canRetryAssignment(notice.projectId, work.recordId));
+    }
+    if (notice.projectId && notice.communicationEventId && work?.kind === "activation" &&
+        notice.category === "communication") {
+      const agent = notice.agentId && store.getAgent(notice.agentId);
+      if (!agent || agent.projectId !== notice.projectId) return false;
+      const receipt = coordinationV3.deliveryReceiptsForCommunication(notice.projectId, notice.communicationEventId)
+        .find(row => row.targetAgentId === agent.id);
+      return Boolean(receipt?.canRetry && !receipt.contextRecoveryRequired && !receipt.taskDecisionRepairHold &&
+        receipt.settingsTransitionHold !== "review_required");
+    }
+    return false;
+  };
+
+  const coordinationNoticeSource = (notice: WorkspaceNotificationDto) => {
+    const work = notice.workContext;
+    if (notice.projectId && (work?.kind === "request" || work?.kind === "join")) {
+      return coordinationV3.coordinationAttentionSourceStatus(work.kind, notice.projectId, work.recordId);
+    }
+    return undefined;
+  };
+
+  const isNotificationPushCurrent = (notice: WorkspaceNotificationDto): boolean =>
+    !notice.actionPushWithdrawn &&
+    ((notice.kind !== "operational" && notice.kind !== "decision") || !managedAction(notice) || hasOperatorAction(notice)) &&
+    (!notice.dedupeKey?.startsWith("coordination-attention:") ||
+      !["deleting", "retired"].includes(coordinationNoticeSource(notice) ?? ""));
+
+  const reconcileAction = (notice: WorkspaceNotificationDto): void => {
+    if (notice.kind !== "operational" || !managedAction(notice) || (notice.status ?? "open") !== "open") return;
+    const target = heldContextRequestId(notice);
+    if (target && target !== notice.heldContextRequestId) {
+      workspace.retargetHeldContextNotification(notice.id, target);
+      return;
+    }
+    if (target || hasOperatorAction(notice)) return;
+    const gate = notice.dedupeKey?.startsWith("branch-gate:") ? branchAttentionRun(store, notice) : undefined;
+    if (gate?.gateState && gate.gateState !== "open" && gate.branchId === notice.branchId &&
+        gate.executionId === notice.branchExecutionId) workspace.setNotificationStatus(notice.id, "resolved");
+    else workspace.classifyNotificationAsUpdate(notice.id);
+  };
+  const reconcileChatDeletionReviewActions = (projectId: string, conversationId: string): void => {
+    const cursor = workspace.cursor();
+    workspace.forEachOpenOperationalNotification("chat-deletion-batch:", notice => {
+      if (notice.projectId === projectId && notice.conversationId === conversationId) reconcileAction(notice);
+    });
+    publishWorkspaceSince(cursor);
+  };
+  const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): NotificationPushEligibility => {
+    if (notice.dedupeKey?.startsWith("coordination-attention:")) {
+      const source = coordinationNoticeSource(notice);
+      if (source === "deleting" || source === "retired") return "suppress";
+    }
+    const cursor = workspace.cursor();
+    reconcileAction(notice);
+    publishWorkspaceSince(cursor);
+    const current = workspace.getNotification(notice.id);
+    return Boolean(current && (current.status ?? "open") === "open" && isNotificationPushCurrent(current));
+  };
+  const legacyCandidates = workspace.unkeyedOperationalNotifications();
+  let legacyComplete = false;
+  const reconcileLegacyOperationalActions = (): void => {
+    if (legacyComplete) return;
+    const cursor = workspace.cursor();
+    for (let count = 0; count < 200; count++) {
+      const next = legacyCandidates.next();
+      if (next.done) {
+        legacyComplete = true;
+        break;
+      }
+      reconcileAction(next.value);
+    }
+    publishWorkspaceSince(cursor);
+  };
+  const reconcileOperationalActionClassification = (): void => {
+    const cursor = workspace.cursor();
+    workspace.forEachOpenOperationalNotification("", notice => {
+      // The scoped coordination pass checks deletion receipts and lifecycle first.
+      if (!notice.dedupeKey?.startsWith("coordination-attention:")) reconcileAction(notice);
+    });
+    publishWorkspaceSince(cursor);
+    reconcileLegacyOperationalActions();
   };
 
   const createOperationalNotification = (input: {
@@ -58,9 +214,19 @@ export function createOperationalNotifications(context: OperationalNotifications
     resolution?: WorkspaceNotificationDto["resolution"];
   }): WorkspaceNotificationDto => {
     const cursor = workspace.cursor();
-    const { informational, internal, push, renewAfterRecovery, ...notificationInput } = input;
-    const notification = workspace.createNotification({ kind: internal || informational ? "information" : "operational", status: "open", ...notificationInput,
-      ...(internal ? { severity: "info", readAt: workspace.getNotificationByDedupeKey(input.dedupeKey)?.createdAt ?? new Date().toISOString() } : {}) }, !internal && (push ?? input.severity !== "info"), renewAfterRecovery);
+    const { informational, internal: ownedRecovery, push, renewAfterRecovery, ...notificationInput } = input;
+    const internal = ownedRecovery || input.dedupeKey.startsWith("provider-silence:");
+    const actionable = !internal && !informational && hasOperatorAction(notificationInput);
+    const existing = workspace.notificationForWork(notificationInput) ?? workspace.getNotificationByDedupeKey(input.dedupeKey);
+    if (!actionable && existing) workspace.classifyNotificationAsUpdate(existing.id);
+    const notification = workspace.createNotification({
+      ...notificationInput,
+      ...(actionable ? { heldContextRequestId: heldContextRequestId(notificationInput) } : {}),
+      kind: actionable ? "operational" : "information",
+      severity: actionable ? input.severity : "info",
+      status: "open",
+      ...(internal ? { readAt: existing?.createdAt ?? new Date().toISOString() } : {}),
+    }, !internal && (push ?? actionable) && (actionable || input.severity === "info"), renewAfterRecovery);
     if (internal) workspace.classifyNotificationAsInternal(notification.id);
     publishWorkspaceSince(cursor);
     return workspace.getNotification(notification.id)!;
@@ -159,46 +325,46 @@ export function createOperationalNotifications(context: OperationalNotifications
       if(!activation)return;
       const receipt=notification.communicationEventId?receiptFor(notification.projectId,notification.communicationEventId,activation.agentId):undefined;
       if(activation.state==='cancelled'||receipt&&['processed','recovered','cancelled'].includes(receipt.state))resolveOperationalNotification(key,true);
-      else if(recovering(receipt)){const cursor=workspace.cursor();workspace.classifyNotificationAsInternal(notification.id);publishWorkspaceSince(cursor);}
+      else if (recovering(receipt) || !hasOperatorAction(notification)) {
+        const cursor = workspace.cursor();
+        if (recovering(receipt)) workspace.classifyNotificationAsInternal(notification.id);
+        else workspace.classifyNotificationAsUpdate(notification.id);
+        publishWorkspaceSince(cursor);
+      }
     },true);
   };
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
-  const dirtyCoordinationProjects = new Set<string>();
+  const dirtyCoordinationProjects = new Set<string | undefined>();
+  type CoordinationSlice = "page" | "retained-page" | void;
+  const coordinationPasses = new Map<string | undefined, Generator<CoordinationSlice> | undefined>();
+  const coordinationRepairReady = new Map<string | undefined, () => void>();
+  let activeCoordinationProject: string | undefined | null = null;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
-  function* coordinationAttentionNotifications(projectId?: string): Generator<void> {
-    const pageSize = 200;
-    let candidateCursor: Pick<
-      CoordinationAttentionCandidateV3View,
-      "updatedAt" | "kind" | "recordId"
-    > | undefined;
-    for (;;) {
-      const candidates = coordinationV3.coordinationAttentionCandidates(
-        pageSize,
-        candidateCursor,
-      );
+  let coordinationRepairWork: Promise<void> | undefined;
+  let attentionTimer: ReturnType<typeof setInterval> | undefined;
+  const attentionPageSize = 200;
+  function* inspectCoordinationCandidates(
+    projectId: string,
+    pages: Iterable<CoordinationAttentionCandidateV3View[]>,
+  ): Generator<"page" | void> {
+    let seenPage = false;
+    for (const candidates of pages) {
+      if (seenPage) yield "page";
+      seenPage = true;
       for (const candidate of candidates) {
         yield;
-        if (projectId && candidate.projectId !== projectId) continue;
+        if (coordinationNotificationsStopped) return;
+        if (!projectId || candidate.projectId !== projectId) continue;
+        // The page may precede a canonical deletion. Recheck after yielding,
+        // in the same synchronous turn that can publish a notice.
+        const status = coordinationV3.coordinationAttentionSourceStatus(candidate.kind, projectId, candidate.recordId);
+        if (status !== "eligible") continue;
         const project = store.getProject(candidate.projectId);
         if (!project) continue;
-        const focusId = `${candidate.kind}:${candidate.recordId}`;
-        const inspector = agentWorkProjection.inspect({
-          projectId: project.id,
-          agentId: candidate.agentId,
-          focusId,
-          limit: 200,
-        });
-        const items = new Map(inspector.items.map((item) => [item.id, item]));
         const candidateRequest = candidate.kind === "request"
           ? coordinationV3.getRequest(candidate.recordId)
           : undefined;
-        // The exact Request/Join owns the outcome; a graph's display state or
-        // unrelated completed Run cannot establish recovery.
-        const trace = inspector.traces.find(entry => entry.itemIds.includes(focusId));
-        const failedWork = items.get(focusId);
-        if (!trace || !failedWork || !["blocked", "failed", "outcome_unknown", "expired", "recipient_unavailable", "impossible"].includes(failedWork.state)) continue;
-        if (trace.itemIds.some(id => items.get(id)?.kind === "decision" && items.get(id)?.state === "pending")) continue;
         const retry = candidateRequest ? coordinationV3.requestRetryStatus(candidateRequest.id) : undefined;
         if ((retry?.recoveryState ?? retry?.successorState) === "completed") continue;
         if (retry?.successorRequestId) continue;
@@ -211,6 +377,21 @@ export function createOperationalNotifications(context: OperationalNotifications
         // explicit recovery or missing owner needs an operator's intervention.
         const operatorRecovery = candidateRequest ? coordinationV3.requestIsOperatorRecovery(candidateRequest.id) : false;
         if (internallyOwned && !operatorRecovery) continue;
+        // Only potentially actionable failures need the broader work graph.
+        const focusId = `${candidate.kind}:${candidate.recordId}`;
+        const inspector = agentWorkProjection.inspect({
+          projectId: project.id,
+          agentId: candidate.agentId,
+          focusId,
+          limit: 200,
+        });
+        const items = new Map(inspector.items.map((item) => [item.id, item]));
+        // The exact Request/Join owns the outcome; a graph's display state or
+        // unrelated completed Run cannot establish recovery.
+        const trace = inspector.traces.find(entry => entry.itemIds.includes(focusId));
+        const failedWork = items.get(focusId);
+        if (!trace || !failedWork || !["blocked", "failed", "outcome_unknown", "expired", "recipient_unavailable", "impossible"].includes(failedWork.state)) continue;
+        if (trace.itemIds.some(id => items.get(id)?.kind === "decision" && items.get(id)?.state === "pending")) continue;
         const failedRequest = failedWork.kind === "request" ? failedWork : undefined;
         const responsibleAgentId = failedRequest?.recipientAgentId ?? failedRequest?.requesterAgentId
           ?? failedWork.agentIds[0] ?? trace.agentIds[0];
@@ -260,14 +441,15 @@ export function createOperationalNotifications(context: OperationalNotifications
                   ? "The Agent reported that the assignment failed."
                   : "The coordinated workflow could not finish automatically.";
         const key = `coordination-attention:${failedWork.kind}:${failedWork.recordId}`;
+        const retryAvailable = Boolean(failedRequest && canRetryAssignment(project.id, failedRequest.recordId));
         createOperationalNotification({
           dedupeKey: key,
           category: "coordination",
           severity: "attention",
-          title: operatorRecovery ? "Assignment Recovery Needs Your Review" : "Assignment Has No Available Recovery Owner",
-          body: operatorRecovery
-            ? "The recovery attempt did not finish. Review its activity before deciding whether to repeat work."
-            : `${outcomeExplanation} Review the activity and choose who should continue this work.`,
+          title: retryAvailable ? "Assignment Can Be Retried" : "Assignment Could Not Finish",
+          body: retryAvailable
+            ? `${outcomeExplanation} Open the assignment to review its outcome and choose whether to retry.`
+            : outcomeExplanation,
           ...(rawAssignment ? { contextPreview: assignment.slice(0, 120) } : {}),
           workContext: {
             kind: failedWork.kind as "request" | "join", recordId: failedWork.recordId,
@@ -290,74 +472,157 @@ export function createOperationalNotifications(context: OperationalNotifications
               recipientTitle: recipient.title,
               assignment,
               outcome,
-              retryAvailable: Boolean(requestRecord?.requesterAgentId
-                && store.getAgent(requestRecord.requesterAgentId)
-                && ["blocked", "expired", "outcome_unknown", "failed", "recipient_unavailable"].includes(outcome)),
+              retryAvailable,
             },
           } : {}),
         });
       }
-      if (candidates.length < pageSize) break;
-      const last = candidates.at(-1)!;
-      candidateCursor = {
-        updatedAt: last.updatedAt,
-        kind: last.kind,
-        recordId: last.recordId,
-      };
     }
-    // A yielded pass may have observed different revisions. Let its queued
-    // follow-up finish before resolving notices from an incomplete retained set.
-    if (coordinationNotificationsStopped || (projectId && dirtyCoordinationProjects.has(projectId))) return;
-    const retained: WorkspaceNotificationDto[] = [];
-    workspace.forEachCoordinationNotification(notification => {
-      if (!projectId || notification.projectId === projectId) retained.push(notification);
-    });
-    for (const notification of retained) {
-      yield;
-      if (coordinationNotificationsStopped || (projectId && dirtyCoordinationProjects.has(projectId))) return;
-      const work = notification.workContext;
-      let resolved = false, internal = !work;
-      if (work?.kind === "request") {
-        const request = coordinationV3.getRequest(work.recordId);
-        const retry = request ? coordinationV3.requestRetryStatus(request.id) : undefined;
-        resolved = !request || ["completed", "cancelled"].includes(request.state) || (retry?.recoveryState ?? retry?.successorState) === "completed";
-        const owner = request?.requesterAgentId ? store.getAgent(request.requesterAgentId) : undefined;
-        internal = Boolean(retry?.successorRequestId
-          || (request && !coordinationV3.requestIsOperatorRecovery(request.id) && owner?.projectId === request.projectId && (!request?.conversationId || owner?.conversationId === request.conversationId)));
-      } else if (work?.kind === "join") {
-        const join = coordinationV3.getJoin(work.recordId);
-        resolved = !join || ["satisfied", "cancelled"].includes(join.state);
-        const owner = join ? store.getAgent(join.ownerAgentId) : undefined;
-        internal = Boolean(owner?.projectId === join?.projectId && (!join?.conversationId || owner?.conversationId === join.conversationId));
-      }
-      if (resolved && notification.dedupeKey) resolveOperationalNotification(notification.dedupeKey);
-      else if (internal) { const cursor = workspace.cursor(); workspace.classifyNotificationAsInternal(notification.id); publishWorkspaceSince(cursor); }
-    }
-
   }
-  const reconcileCoordinationAttentionNotifications = (): void => {
-    for (const _ of coordinationAttentionNotifications()) { /* synchronous startup repair */ }
-  };
-  const scheduleCoordinationAttentionNotifications = (projectId: string): Promise<void> => {
+  function* reconcileRetainedCoordinationNotices(projectId: string | undefined, retiredOnly = false): Generator<CoordinationSlice> {
+    let examined = 0;
+    let retiredNoticeUpdated = false;
+    const refreshRetiredNotices = () => {
+      if (!retiredNoticeUpdated) return;
+      const cursor = workspace.cursor();
+      // The retired owner's notification envelope can no longer enter its
+      // product stream. Revalidate scoped feeds without exposing the record.
+      workspace.append({ type: "notification_changed", action: "resolved" });
+      publishWorkspaceSince(cursor);
+      retiredNoticeUpdated = false;
+    };
+    try {
+      for (const retained of workspace.coordinationNotifications(projectId)) {
+        if (examined++ === attentionPageSize) {
+          refreshRetiredNotices();
+          examined = 1;
+          yield retiredOnly ? "retained-page" : "page";
+        }
+        yield;
+        if (coordinationNotificationsStopped) return;
+        const notification = workspace.getNotification(retained.id);
+        if (!notification || notification.projectId !== projectId || notification.dedupeKey !== retained.dedupeKey ||
+            (notification.status ?? "open") !== "open") continue;
+        const work = notification.workContext;
+        const source = coordinationNoticeSource(notification);
+        if (source === "deleting") continue;
+        if (source === "retired") {
+          const cursor = workspace.cursor();
+          const resolved = workspace.setNotificationStatus(notification.id, "resolved");
+          publishWorkspaceSince(cursor);
+          retiredNoticeUpdated ||= resolved?.status === "resolved";
+          continue;
+        }
+        // A receipt-backed closure is independent of candidate paging. For
+        // other changes, finish the queued follow-up before reclassifying.
+        if (retiredOnly || projectId && dirtyCoordinationProjects.has(projectId)) continue;
+        let resolved = false, internal = !work;
+        if (work?.kind === "request") {
+          const request = coordinationV3.getRequest(work.recordId);
+          const retry = request ? coordinationV3.requestRetryStatus(request.id) : undefined;
+          resolved = !request || ["completed", "cancelled"].includes(request.state) || (retry?.recoveryState ?? retry?.successorState) === "completed";
+          const owner = request?.requesterAgentId ? store.getAgent(request.requesterAgentId) : undefined;
+          internal = Boolean(retry?.successorRequestId
+            || (request && !coordinationV3.requestIsOperatorRecovery(request.id) && owner?.projectId === request.projectId && (!request?.conversationId || owner?.conversationId === request.conversationId)));
+        } else if (work?.kind === "join") {
+          const join = coordinationV3.getJoin(work.recordId);
+          resolved = !join || ["satisfied", "cancelled"].includes(join.state);
+          const owner = join ? store.getAgent(join.ownerAgentId) : undefined;
+          internal = Boolean(owner?.projectId === join?.projectId && (!join?.conversationId || owner?.conversationId === join.conversationId));
+        }
+        if (resolved && notification.dedupeKey) resolveOperationalNotification(notification.dedupeKey);
+        else if (internal) {
+          const cursor = workspace.cursor();
+          if (notification.kind === "operational" && (notification.resolution?.retryAvailable || notification.heldContextRequestId)) {
+            workspace.classifyNotificationAsUpdate(notification.id);
+          } else workspace.classifyNotificationAsInternal(notification.id);
+          publishWorkspaceSince(cursor);
+        }
+        else if (notification.kind === "operational" && !hasOperatorAction(notification)) {
+          const cursor = workspace.cursor();
+          workspace.classifyNotificationAsUpdate(notification.id);
+          publishWorkspaceSince(cursor);
+        }
+      }
+    } finally {
+      refreshRetiredNotices();
+    }
+  }
+  function* coordinationAttentionNotifications(projectId: string | undefined): Generator<CoordinationSlice> {
+    yield* reconcileRetainedCoordinationNotices(projectId, true);
+    let failed = false;
+    if (projectId) {
+      let after = 0;
+      for (;;) {
+        const changes = coordinationV3.coordinationAttentionChanges(projectId, after, attentionPageSize);
+        if (!changes.length) break;
+        if (after) yield "page";
+        for (const change of changes) {
+          yield;
+          if (coordinationNotificationsStopped) return;
+          after = change.sequence;
+          try {
+            if (change.kind === "owner") {
+              yield* inspectCoordinationCandidates(projectId,
+                coordinationV3.coordinationAttentionOwnerPages(projectId, change.targetId, attentionPageSize));
+            } else if (change.kind === "chat") {
+              yield* inspectCoordinationCandidates(projectId,
+                coordinationV3.coordinationAttentionCandidatePages(projectId, attentionPageSize, change.targetId));
+            } else {
+              const candidate = coordinationV3.coordinationAttentionCandidate(projectId, change.kind, change.targetId);
+              if (candidate) yield* inspectCoordinationCandidates(projectId, [[candidate]]);
+            }
+            if (coordinationNotificationsStopped) return;
+            coordinationV3.acknowledgeCoordinationAttentionChange(projectId, change.sequence);
+          } catch (err) {
+            failed = true;
+            context.logError({ err, projectId }, "Exact workflow notification reconciliation failed");
+          }
+        }
+      }
+    }
+    if (!failed) yield* reconcileRetainedCoordinationNotices(projectId);
+  }
+  const scheduleCoordinationAttentionNotifications = (projectId: string | undefined): Promise<void> => {
     if (coordinationNotificationsStopped) return Promise.resolve();
-    dirtyCoordinationProjects.add(projectId);
+    if (activeCoordinationProject === projectId || coordinationPasses.get(projectId)) {
+      dirtyCoordinationProjects.add(projectId);
+    } else {
+      coordinationPasses.set(projectId, undefined);
+    }
     if (!coordinationNotificationWork) {
       coordinationNotificationWork = (async () => {
         try {
           await setImmediate();
-          while (!coordinationNotificationsStopped && dirtyCoordinationProjects.size) {
-            const nextProject = dirtyCoordinationProjects.values().next().value!;
-            dirtyCoordinationProjects.delete(nextProject);
+          while (!coordinationNotificationsStopped && coordinationPasses.size) {
+            const [nextProject, previous] = coordinationPasses.entries().next().value!;
+            coordinationPasses.delete(nextProject);
+            activeCoordinationProject = nextProject;
+            const pass = previous ?? coordinationAttentionNotifications(nextProject);
+            let next;
             try {
-              // ponytail: one synchronous inspection per turn. If one inspection
-              // outgrows this ceiling, bound the inspector's graph traversal.
-              for (const _ of coordinationAttentionNotifications(nextProject)) {
+              // Yield between inspections and rotate Projects between pages.
+              next = pass.next();
+              while (!next.done && next.value === undefined && !coordinationNotificationsStopped) {
                 await setImmediate();
-                if (coordinationNotificationsStopped) break;
+                if (!coordinationNotificationsStopped) next = pass.next();
               }
             } catch (err) {
               context.logError({ err, projectId: nextProject }, "Workflow notification reconciliation failed");
+            } finally {
+              activeCoordinationProject = null;
             }
+            if (coordinationNotificationsStopped) {
+              pass.return(undefined);
+              break;
+            }
+            if (next?.value !== "retained-page") {
+              coordinationRepairReady.get(nextProject)?.();
+              coordinationRepairReady.delete(nextProject);
+            }
+            if (next && !next.done) coordinationPasses.set(nextProject, pass);
+            else if (dirtyCoordinationProjects.delete(nextProject)) coordinationPasses.set(nextProject, undefined);
+            await setImmediate();
           }
         } finally {
           coordinationNotificationWork = undefined;
@@ -366,10 +631,79 @@ export function createOperationalNotifications(context: OperationalNotifications
     }
     return coordinationNotificationWork;
   };
+  // Startup and periodic repair use a separate yielding sweep. Routine work
+  // can complete between repair items without waiting for historical scopes.
+  const reconcileCoordinationAttentionNotifications = (): Promise<void> => {
+    if (coordinationNotificationsStopped) return Promise.resolve();
+    if (!coordinationRepairWork) {
+      coordinationRepairWork = (async () => {
+        try {
+          const projects = store.listProjects().map(project => project.id);
+          const initialProjects = new Set([...projects, ...workspace.coordinationNotificationProjectIds(),
+            ...coordinationV3.coordinationAttentionPendingProjects()]);
+          // Close retained notices first and allow one exact slice per Project.
+          // New exact changes can keep arriving throughout the historical sweep.
+          await Promise.all([...initialProjects].map(projectId => new Promise<void>(resolve => {
+            coordinationRepairReady.set(projectId, resolve);
+            void scheduleCoordinationAttentionNotifications(projectId);
+          })));
+          if (coordinationNotificationsStopped) return;
+          const repairs = new Map(projects.map(projectId => [projectId, inspectCoordinationCandidates(projectId,
+            coordinationV3.coordinationAttentionCandidatePages(projectId, attentionPageSize))]));
+          while (!coordinationNotificationsStopped && repairs.size) {
+            const [projectId, pass] = repairs.entries().next().value!;
+            repairs.delete(projectId);
+            try {
+              let next = pass.next();
+              while (!next.done && next.value !== "page" && !coordinationNotificationsStopped) {
+                await setImmediate();
+                if (!coordinationNotificationsStopped) next = pass.next();
+              }
+              if (!next.done && !coordinationNotificationsStopped) repairs.set(projectId, pass);
+              else pass.return(undefined);
+            } catch (err) {
+              context.logError({ err, projectId }, "Workflow notification repair failed");
+            }
+            await setImmediate();
+          }
+          for (const pass of repairs.values()) pass.return(undefined);
+        } finally {
+          coordinationRepairWork = undefined;
+        }
+      })();
+    }
+    return coordinationRepairWork;
+  };
+  const startCoordinationAttentionNotifications = (): void => {
+    if (attentionTimer || coordinationNotificationsStopped) return;
+    const repair = () => void reconcileCoordinationAttentionNotifications()
+      .catch(err => context.logError({ err }, "Workflow notification repair failed"));
+    repair();
+    let nextRepairAt = Date.now() + 5 * 60_000;
+    attentionTimer = setInterval(() => {
+      try {
+        for (const projectId of coordinationV3.coordinationAttentionPendingProjects()) {
+          void scheduleCoordinationAttentionNotifications(projectId);
+        }
+        if (Date.now() >= nextRepairAt) {
+          nextRepairAt = Date.now() + 5 * 60_000;
+          repair();
+        }
+      } catch (err) {
+        context.logError({ err }, "Workflow notification backstop failed");
+      }
+    }, 1_000);
+    attentionTimer.unref();
+  };
   const stopCoordinationAttentionNotifications = async (): Promise<void> => {
     coordinationNotificationsStopped = true;
+    if (attentionTimer) clearInterval(attentionTimer);
+    for (const pass of coordinationPasses.values()) pass?.return(undefined);
+    coordinationPasses.clear();
     dirtyCoordinationProjects.clear();
-    await coordinationNotificationWork;
+    for (const ready of coordinationRepairReady.values()) ready();
+    coordinationRepairReady.clear();
+    await Promise.allSettled([coordinationNotificationWork, coordinationRepairWork]);
   };
   const reconcileContextRolloverFormatNotifications = (): void => {
     // An episode observes this host's retained handles. After a host restart
@@ -422,6 +756,14 @@ export function createOperationalNotifications(context: OperationalNotifications
     });
   };
   const reconcileProjectDeletionOperationalNotifications = (): void => {
+    workspace.forEachOpenOperationalNotification("agent-deletion:", notification => {
+      const match = notification.dedupeKey?.match(/^agent-deletion:([^:]+):cleanup-pending$/u);
+      if (!match || !notification.projectId) return;
+      const done = store.sqlite.prepare(`SELECT 1 FROM agent_deletion_receipts
+        WHERE id = ? AND project_id = ? AND storage_cleanup_completed = 1 AND server_cleanup_completed = 1`)
+        .get(match[1], notification.projectId);
+      if (done) resolveOperationalNotification(notification.dedupeKey!);
+    });
     for (const receipt of store.listPendingProjectDeletionReceipts()) {
       createOperationalNotification({
         dedupeKey: `project-deletion:${receipt.projectId}`,
@@ -448,9 +790,15 @@ export function createOperationalNotifications(context: OperationalNotifications
     createOperationalNotification,
     projectWorkspaceNotificationKey,
     reconcileCommunicationFailureNotifications,
+    isNotificationPushCurrent,
+    reconcileChatDeletionReviewActions,
+    reconcileNotificationPushEligibility,
+    reconcileOperationalActionClassification,
+    reconcileLegacyOperationalActions,
     reconcileContextRolloverFormatNotifications,
     reconcileCoordinationAttentionNotifications,
     scheduleCoordinationAttentionNotifications,
+    startCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
     reconcileProjectDeletionOperationalNotifications,
     reconcileProjectWorkspace,

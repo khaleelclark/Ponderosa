@@ -29,6 +29,38 @@ export interface ConversationDeletionResponseDto {
   replayed?: boolean;
 }
 
+export const maxChatSelection = 10_000;
+
+export interface ChatSelectionItemDto {
+  id: string;
+  title: string;
+  projectLabel: string;
+}
+
+export interface ChatDeletionReviewItemDto {
+  id: string;
+  agents: Pick<AgentDto, "id" | "title" | "handle">[];
+  refusal?: string;
+}
+
+export interface ChatDeletionBatchRequest {
+  items: { id: string; expectedAgentIds: string[] }[];
+}
+
+export interface ChatDeletionBatchDto {
+  id: string;
+  items: {
+    id: string;
+    title: string;
+    state: "refused" | "pending" | "cleanup_pending" | "removed";
+    refusal?: string;
+  }[];
+}
+
+export type ConversationDeletionReadbackDto =
+  | ConversationDeletionResponseDto
+  | { state: "available" };
+
 /** A model-agnostic project conversation that can include many agents. */
 export interface ConversationDto {
   id: string;

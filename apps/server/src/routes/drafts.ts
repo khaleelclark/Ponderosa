@@ -16,9 +16,11 @@ import type {
 } from "@ponderosa/core";
 import {
   INLINE_TEXT_MAX_CODE_POINTS,
+  MAX_VOICE_TRANSCRIPT_BYTES,
   LONG_TEXT_MAX_UTF8_BYTES,
   MESSAGE_ARTIFACT_MIN_CODE_POINTS,
   normalizeCanonicalText,
+  voiceTranscriptIsValid,
   draftPendingSubmissionError,
   draftPendingSubmissionRetired,
   unicodeCodePointLength,
@@ -29,6 +31,7 @@ import {
   AssetError,
   contentDisposition,
   prepareAssetUpload,
+  unpackAttachmentUpload,
   writeAtomic,
   type AssetStore,
   type PreparedAssetUpload,
@@ -623,6 +626,7 @@ export class DraftService {
         typeof parsed.name !== "string" ||
         !parsed.name ||
         !ASSET_LIMITS.acceptedMediaTypes.includes(parsed.mediaType) ||
+        !voiceTranscriptIsValid(parsed.voiceTranscript, parsed.mediaType) ||
         !Number.isFinite(Date.parse(parsed.createdAt)) ||
         !preparedManifestIsValid
       ) {
@@ -684,7 +688,7 @@ export class DraftService {
     const stored = await this.readStored(draftId, ownerId, id);
     if (!stored) return undefined;
     if (stored.name !== prepared.name || stored.mediaType !== prepared.mediaType ||
-        stored.sha256 !== prepared.sha256 || stored.size !== body.length) {
+        stored.sha256 !== prepared.sha256 || stored.voiceTranscript !== prepared.voiceTranscript || stored.size !== body.length) {
       throw new AssetError(409, "draft upload key already belongs to different content");
     }
     const storedBody = await fs.readFile(this.files(draftId, ownerId, id).body);
@@ -710,6 +714,7 @@ export class DraftService {
       ? {
           name: stored.name,
           mediaType: stored.mediaType,
+          voiceTranscript: stored.voiceTranscript,
           sha256: stored.sha256,
           ...(stored.width !== undefined ? { width: stored.width } : {}),
           ...(stored.height !== undefined ? { height: stored.height } : {}),
@@ -724,6 +729,7 @@ export class DraftService {
           body,
           name: stored.name,
           declaredType: stored.mediaType,
+          voiceTranscript: stored.voiceTranscript,
         });
     return {
       attachment: this.publicAttachment(draftId, ownerId, stored),
@@ -1152,7 +1158,7 @@ export function registerDraftRoutes(
 
   app.post<{ Params: { id: string }; Body: Buffer }>(
     "/api/conversations/:id/draft-attachments",
-    { bodyLimit: ASSET_LIMITS.maxFileBytes },
+    { bodyLimit: ASSET_LIMITS.maxFileBytes + MAX_VOICE_TRANSCRIPT_BYTES },
     async (request, reply) => {
       try {
         const releaseMutation = service.acquireMutationLease(request.params.id);
@@ -1166,7 +1172,8 @@ export function registerDraftRoutes(
           if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
             return reply.code(400).send({ error: "attachment body is required" });
           }
-          if (request.body.length > ASSET_LIMITS.maxFileBytes) {
+          const { body, voiceTranscript } = unpackAttachmentUpload(request.body, request.headers["x-ponderosa-voice-transcript-bytes"]);
+          if (body.length > ASSET_LIMITS.maxFileBytes) {
             return reply
               .code(413)
               .send({ error: "draft attachment exceeds 80 MiB" });
@@ -1188,7 +1195,7 @@ export function registerDraftRoutes(
           const draftId = request.params.id;
           const id = key ? recoverableUploadId(["draft", draftId, ownerId], key) : randomUUID();
           let reservationId: string | undefined;
-          const reserve = () => service.reserveAttachment(draftId, ownerId, id, request.body.length);
+          const reserve = () => service.reserveAttachment(draftId, ownerId, id, body.length);
           try {
             if (!key) reservationId = reserve();
             const nameHeader = request.headers["x-ponderosa-filename"];
@@ -1198,7 +1205,8 @@ export function registerDraftRoutes(
             let prepared: PreparedAssetUpload;
             try {
               prepared = await prepareAssetUpload({
-                body: request.body,
+                body,
+                voiceTranscript,
                 name: requestedName,
                 declaredType: declaredMediaType,
               });
@@ -1210,7 +1218,7 @@ export function registerDraftRoutes(
             const attachment = await service.withMutationLock(draftId, ownerId, async () => {
               if (!service.canEditOwner(draftId, ownerId)) throw new AssetError(409, "The Decision answer draft is no longer editable");
               if (key) {
-                const existing = await service.replayUpload(draftId, ownerId, id, request.body, prepared);
+                const existing = await service.replayUpload(draftId, ownerId, id, body, prepared);
                 if (existing) return existing;
               }
               const reservation = reservationId ??= reserve();
@@ -1229,7 +1237,8 @@ export function registerDraftRoutes(
                 ownerId,
                 name,
                 mediaType,
-                size: request.body.length,
+                size: body.length,
+                voiceTranscript: prepared.voiceTranscript,
                 createdAt,
                 sha256,
                 ...(width !== undefined ? { width } : {}),
@@ -1238,7 +1247,7 @@ export function registerDraftRoutes(
               };
               try {
                 await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-                await writeAtomic(files.body, request.body);
+                await writeAtomic(files.body, body);
                 if (preview) {
                   await writeAtomic(files.preview, preview);
                 }

@@ -1,3 +1,4 @@
+import {waitForMountedCondition} from '../shared/mounted-controls';
 // Deferred mounted regression; run only in the existing browser harness when authorized.
 import {createRoot} from 'react-dom/client';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
@@ -38,8 +39,8 @@ export async function lifecycleReviewRegression():Promise<void>{
   assert(JSON.stringify(posts[0].body)===JSON.stringify(posts[1].body),'approval and retirement use identical body and key');
   render('remount','destination','admission');await settle();button('Review Destination Retirement').click();await settle();button('Inspect Retirement Receipt').click();await settle();
   assert(posts.length===2&&!localStorage.getItem(storageKey),'pure exact receipt lookup clears without replay');
-  phase='memory';render('legacy','memory','legacy');await settle();button('Review Memory Hold').click();await settle();assert((button('Reconcile And Preserve Evidence') as HTMLButtonElement).disabled,'legacy unknown effects stay held');
-  phase='custody';render('stale','custody','custody');await settle();button('Review Checkpoint Evidence').click();await settle();check();await settle();button('Reconcile And Preserve Evidence').click();await settle();button('Confirm Exact Command').click();await settle();
+  phase='memory';render('legacy','memory','legacy');await settle();button('Review Memory Hold').click();await waitForMountedCondition(()=>button('Reconcile And Preserve Evidence'),'legacy review renders');assert((button('Reconcile And Preserve Evidence') as HTMLButtonElement).disabled,'legacy unknown effects stay held');
+  phase='custody';render('stale','custody','custody');await settle();button('Review Checkpoint Evidence').click();await waitForMountedCondition(()=>button('Reconcile And Preserve Evidence'),'custody review renders');check();await settle();button('Reconcile And Preserve Evidence').click();await settle();button('Confirm Exact Command').click();await settle();
   assert(posts.length===3,'stale response cannot retry automatically');assert(document.body.textContent?.includes('Exact command retained'),'stale outcome retains original command');
  }finally{root.unmount();client.clear();host.remove();globalThis.fetch=originalFetch;localStorage.removeItem(JSON.stringify(['lifecycle-command',window.location.origin,currentProductScope(),'/api/lifecycle/checkpoint-custody/custody']));if(saved===null)localStorage.removeItem(storageKey);else localStorage.setItem(storageKey,saved);}
 }
