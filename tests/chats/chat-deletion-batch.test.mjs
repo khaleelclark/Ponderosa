@@ -8,7 +8,8 @@ import { AgentStore } from "../../packages/agents/dist/index.js";
 import { publishCompletedChatDeletionBatches } from "../../apps/server/dist/routes/chat-deletion-batches.js";
 import { registerChatArchiveRoutes } from "../../apps/server/dist/routes/chat-archives.js";
 import { registerConversationRoutes } from "../../apps/server/dist/routes/conversations.js";
-import { fixture, fixtureTestOptions } from "../shared/fixture.mjs";
+import { DraftService } from "../../apps/server/dist/routes/drafts.js";
+import { fixture, fixtureTestOptions, until } from "../shared/fixture.mjs";
 
 const Fastify = createRequire(new URL("../../apps/server/package.json", import.meta.url))("fastify");
 const batchPath = "/api/workspace/chat-deletion-batches";
@@ -53,19 +54,6 @@ test("native cleanup restarts an admitted exact Chat batch and emits one complet
     const userFile = path.join(second.workingDirectory, "keep.txt");
     await writeFile(userFile, "User-owned output");
 
-    // Exercise online admission of the exact prior schema while retaining
-    // the Chats, assigned Agent, and working-folder data already saved there.
-    store.sqlite.exec(`
-      DROP TABLE chat_deletion_batch_members;
-      DROP TABLE chat_deletion_batches;
-      DELETE FROM _schema_version WHERE name IN (
-        '0063_chat_deletion_batches.sql', '0064_chat_deletion_batch_receipt_ownership.sql'
-      );
-    `);
-    restorePreAttentionSchema(store.sqlite);
-    await f.reopen();
-    assert.ok(store.getAgent(agent.id));
-
     // Mount the exact admission route without a cleanup wake to model the host
     // losing its response and stopping between commit and worker dispatch.
     registerConversationRoutes(admission, {
@@ -100,7 +88,10 @@ test("native cleanup restarts an admitted exact Chat batch and emits one complet
     `);
     restorePreAttentionSchema(store.sqlite);
     await f.reopen();
-    const batch = f.ok(await f.api("GET", batchPath + "/" + id));
+    const batch = await until(async () => {
+      const result = f.ok(await f.api("GET", batchPath + "/" + id));
+      return result.items.filter(item => item.state === "removed").length === 2 && result;
+    }, "admitted Chat deletion receipts settle");
     assert.deepEqual(batch.items.filter(item => item.state === "removed").map(item => item.id).sort(), [first.id, second.id].sort());
     assert.equal(store.getConversationDeletionReceipt(second.id).ownershipToken, started.ownershipToken);
     assert.equal(store.getConversationDeletionReceipt(first.id).ownershipToken, removed.ownershipToken);
@@ -116,10 +107,16 @@ test("native cleanup restarts an admitted exact Chat batch and emits one complet
     assert.deepEqual(f.ok(await f.api("GET", `/api/conversations/${survivor.id}/deletion`)), { state: "available" });
     assert.equal((await f.api("GET", `/api/conversations/${randomUUID()}/deletion`)).status, 404);
 
-    await f.reopen();
-    const notifications = f.ok(await f.api("GET", "/api/notifications"));
-    const list = Array.isArray(notifications) ? notifications : notifications.items ?? notifications.notifications;
-    assert.equal(list.filter(item => item.dedupeKey === `chat-deletion-batch:${id}`).length, 1);
+    const completionNotices = async () => f.ok(await f.api("GET", "/api/notifications")).items
+      .filter(item => item.dedupeKey === `chat-deletion-batch:${id}`);
+    await until(async () => (await completionNotices()).length === 1, "exact batch completion is published");
+    assert.ok(store.sqlite.prepare("SELECT notified_at FROM chat_deletion_batches WHERE id = ?").get(id)?.notified_at);
+    const repeatNotices = [];
+    publishCompletedChatDeletionBatches(store, notice => repeatNotices.push(notice));
+    assert.deepEqual(repeatNotices, []);
+    const replay = f.ok(await f.api("POST", batchPath, { items }, { "idempotency-key": id }));
+    assert.deepEqual(replay, batch);
+    assert.equal((await completionNotices()).length, 1);
   } finally {
     await admission.close().catch(() => {});
     await f.dispose();
@@ -244,6 +241,62 @@ test("completion notices count only the receipts admitted by their exact batch",
     assert.equal((await submit(oldId, staleReview)).state, "refused");
   } finally {
     await admission.close();
+    await f.dispose();
+  }
+});
+
+test("restart serves unrelated reads while a committed Chat receipt awaits cleanup", fixtureTestOptions, async t => {
+  let store;
+  const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
+  const admission = Fastify();
+  const release = Promise.withResolvers();
+  const deleteSurface = DraftService.prototype.deleteSurface;
+  let reopening;
+  try {
+    const chat = await f.createChat("Pending reviewed Chat");
+    const survivor = await f.createChat("Unrelated surviving Chat");
+    registerConversationRoutes(admission, {
+      store, hasActiveRun: () => false, deletingConversationIds: new Set(),
+      agentCreationConversationLeases: new Map(), conversationDeliveryLeases: new Map(),
+    });
+    const id = randomUUID();
+    const response = await admission.inject({
+      method: "POST", url: batchPath, headers: { "idempotency-key": id },
+      payload: { items: [initial(chat.id)] },
+    });
+    assert.equal(response.statusCode, 202);
+    const admitted = store.getConversationDeletionReceipt(chat.id);
+    assert.equal(admitted.canonicalDeletionCompleted, false);
+
+    let reachedCleanup = false, ready = false;
+    t.mock.method(DraftService.prototype, "deleteSurface", async function(surfaceId) {
+      if (surfaceId === chat.id) {
+        reachedCleanup = true;
+        await release.promise;
+      }
+      return deleteSurface.call(this, surfaceId);
+    });
+    reopening = f.reopen().then(() => { ready = true; });
+    await until(() => reachedCleanup, "the admitted receipt reaches the cleanup barrier");
+    await until(() => ready, "unrelated requests can start while cleanup is still held", 2500);
+    assert.equal((await f.api("GET", "/api/conversations/" + survivor.id)).status, 200);
+    assert.equal((await f.api("PATCH", "/api/conversations/" + chat.id, { title: "Must not change" })).status, 404);
+    assert.equal((await f.api("GET", "/api/branches/engine/workspace/chat-deletion-batches/" + id)).status, 404);
+    const held = store.getConversationDeletionReceipt(chat.id);
+    assert.equal(held.ownershipToken, admitted.ownershipToken);
+    assert.equal(held.canonicalDeletionCompleted, true);
+    assert.equal(held.serverCleanupCompleted, false);
+    assert.equal(f.ok(await f.api("GET", batchPath + "/" + id)).items[0].state, "cleanup_pending");
+
+    release.resolve();
+    await until(() => store.getConversationDeletionReceipt(chat.id)?.serverCleanupCompleted, "exact receipt cleanup completes");
+    const settled = f.ok(await f.api("GET", batchPath + "/" + id));
+    assert.equal(settled.items[0].state, "removed");
+    assert.equal(store.getConversationDeletionReceipt(survivor.id), undefined);
+  } finally {
+    release.resolve();
+    await reopening?.catch(() => {});
+    await admission.close().catch(() => {});
     await f.dispose();
   }
 });

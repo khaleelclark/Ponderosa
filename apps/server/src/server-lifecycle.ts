@@ -977,7 +977,9 @@ export function registerServerLifecycle(
 
     startLifecyclePhase("operational_recovery");
     reconcileProjectDeletionOperationalNotifications();
-    await runConversationDeletionCleanup();
+    // Recheck approved Assistant plans before scheduling work. Their exact
+    // admissions and existing receipts fence Chats independently of cleanup.
+    await reconcileAssistantChatDeletions();
     await runAgentDeletionCleanup();
     completeLifecyclePhase("operational_recovery");
 
@@ -1111,6 +1113,9 @@ export function registerServerLifecycle(
     }, linkPreviewHeartbeatMs);
     linkPreviewSweep.unref();
     completeLifecyclePhase("maintenance_scheduling");
+    setImmediate(() => {
+      if (!isClosed()) void runConversationDeletionCleanup();
+    });
     app.log.info({
       phases: lifecyclePhases,
       totalMs: Math.round((performance.now() - lifecycleStartedAt) * 10) / 10,

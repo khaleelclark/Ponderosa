@@ -9,7 +9,7 @@ import {AgentStore,BranchStore,CoordinationV3Store} from '@ponderosa/agents';
 import {initializePredecessorSchema} from '../../packages/agents/dist/db.js';
 const require=createRequire(new URL('../../packages/agents/package.json',import.meta.url));
 const Database=require('better-sqlite3');
-const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql','0061_assistant_intake_inputs.sql','0064_chat_deletion_batch_receipt_ownership.sql','0065_project_coordination_attention.sql','0066_coordination_attention_generations.sql','0067_coordination_attention_scope.sql','0068_coordination_attention_changes.sql'];
+const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql','0061_assistant_intake_inputs.sql','0062_assistant_branch_drafts.sql','0064_chat_deletion_batch_receipt_ownership.sql','0065_project_coordination_attention.sql','0066_coordination_attention_generations.sql','0067_coordination_attention_scope.sql','0068_coordination_attention_changes.sql'];
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 
 const cases=[...versions.map(version=>({version,shape:'current-prefix'})),
@@ -52,7 +52,7 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   // The predecessor initializer seeds this bookkeeping row. Replace that
   // fixture-only default with the source's actual generation data.
   older.prepare('DELETE FROM collection_generations').run();
-  if(['0061_','0064_','0065_','0066_','0067_','0068_'].some(prefix=>version.startsWith(prefix)))older.prepare('DELETE FROM prompt_injection_backfill').run();
+  if(['0061_','0062_','0064_','0065_','0066_','0067_','0068_'].some(prefix=>version.startsWith(prefix)))older.prepare('DELETE FROM prompt_injection_backfill').run();
   const tableTypes=new Map(older.pragma('table_list').filter(row=>row.schema==='main').map(row=>[row.name,row.type]));
   older.transaction(()=>{
    const tables=older.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='_schema_version'").all();
@@ -94,6 +94,11 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   if (version.startsWith('0059_')) assert.deepEqual(store.sqlite.prepare(
    'SELECT * FROM assistant_gmail_subscriptions WHERE agent_id=? AND grant_id=?',
   ).get(agent.id, gmailLease.grant_id), gmailLease);
+  if(version.startsWith('0062_')){
+   const columns=store.sqlite.pragma('table_info(chat_deletion_batch_members)').map(row=>row.name);
+   assert.ok(columns.includes('receipt_ownership_token'));
+   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM chat_deletion_batches').get().n,0);
+  }
   if(version.startsWith('0064_')) assert.equal(store.sqlite.prepare(
    "SELECT count(*) AS n FROM sqlite_master WHERE name IN ('coordination_requests_attention_scope','coordination_joins_attention_scope')",
   ).get().n,2);
