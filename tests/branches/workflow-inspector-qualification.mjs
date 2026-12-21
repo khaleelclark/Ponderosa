@@ -238,7 +238,7 @@ try{
     puts.push(enabled);
     if(puts.length===1){
      await failedAvailability;
-     return route.fulfill({status:400,json:{error:'Fixture availability failed'}});
+     return route.fulfill({status:409,json:{error:'Fixture availability failed'}});
     }
     if(enabled)await pendingEnable;
     await route.continue();
@@ -261,17 +261,31 @@ try{
    assert.deepEqual(puts,[],'Cancel sends no availability write');
    await beginDisable();
    await activate(confirmDisable);
-   await inspector.waitFor({state:'hidden'});
-   await openMenu();
-   await page.getByText('Saving availability…',{exact:true}).waitFor();
-   assert.equal(await availability.isDisabled(),true);
-   assert.equal(await run.isDisabled(),true);
-   if(mobile)await availability.dispatchEvent('click');
+   if(mobile){
+    const saving=inspector.getByRole('button',{name:'Saving availability…'});
+    await saving.waitFor();
+    assert.equal(await back.isDisabled(),true);
+    assert.equal(await saving.isDisabled(),true);
+    await saving.dispatchEvent('click');
+    await page.keyboard.press('Escape');
+    assert.equal(await inspector.isVisible(),true);
+   }else{
+    await inspector.waitFor({state:'hidden'});
+    await page.getByText('Saving availability…',{exact:true}).waitFor();
+    assert.equal(await availability.isDisabled(),true);
+    assert.equal(await run.isDisabled(),true);
+   }
    assert.deepEqual(puts,[false],'Repeating the action while pending sends no second mutation');
    completeFailure();
-   await page.getByText('Fixture availability failed',{exact:true}).waitFor();
-   await expectAvailability(true,'Schedule paused');
-   await beginDisable();
+   if(mobile){
+    await inspector.getByRole('alert').getByText('Fixture availability failed',{exact:true}).waitFor();
+    assert.equal(await menu.isVisible(),false,'A refused disable is visible without reopening Actions');
+    assert.equal(f.ok(await f.api('GET',path)).enabled,true);
+   }else{
+    await page.getByText('Fixture availability failed',{exact:true}).waitFor();
+    await expectAvailability(true,'Schedule paused');
+    await beginDisable();
+   }
    await activate(confirmDisable);
    await inspector.waitFor({state:'hidden'});
    await openMenu();

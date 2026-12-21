@@ -189,7 +189,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const [preview,setPreview]=useState<DeploymentReview>();
  const [inspectorPane,setInspectorPane]=useState<'trigger'|'step'|'json'|'variables'>();
  const [inspectorTarget,setInspectorTarget]=useState<HTMLDivElement|null>(null);
- const [disableId,setDisableId]=useState<string>();
+ const [disableIntent,setDisableIntent]=useState<{id:string;compact:boolean}>();
  const currentDraft=useRef(draft);currentDraft.current=draft;
  const workflowLeave=useRef<{kind:'save'|'discard';branchId:string;draft:Draft;revision:string;complete(success:boolean):void;attempt?:NonNullable<typeof preview>;discard?:DiscardIntent}>();
  const finishWorkflowLeave=(success=false,intent=workflowLeave.current)=>{if(!intent||workflowLeave.current!==intent)return;workflowLeave.current=undefined;intent.complete(success&&routeOwner.current.branchId===intent.branchId&&!routeOwner.current.global&&currentDraft.current.branchId===intent.branchId&&!pendingAdvanced.current&&draftRevision.current===savedDraft.current)};
@@ -244,7 +244,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const executionChats=useQuery({queryKey:['branch-execution-chats',draft.branchId,executionId],queryFn:()=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats?executionId=${encodeURIComponent(executionId)}`),enabled:Boolean(draft.branchId&&executionId&&tab==='executions'&&detail.data?.execution.id===executionId&&detail.data.execution.branchId===draft.branchId),refetchInterval:5000});
  const pinned=useQuery({queryKey:['branch-version',detail.data?.execution.versionId],queryFn:()=>requestJson<BranchVersionDto>(`/api/branches/${detail.data!.execution.branchId}/versions/${detail.data!.execution.versionId}`),enabled:Boolean(detail.data?.execution.versionId)});
  const [historyBranch,setHistoryBranch]=useState<string>(),[validationRequest,setValidationRequest]=useState(0);
- useEffect(()=>{setHistoryBranch(undefined);setInspectorPane(undefined);setDisableId(undefined);setValidationRequest(0);setProviderReturn(undefined)},[draft.branchId]);
+ useEffect(()=>{setHistoryBranch(undefined);setInspectorPane(undefined);setDisableIntent(undefined);setValidationRequest(0);setProviderReturn(undefined)},[draft.branchId]);
  const versions=useInfiniteQuery({queryKey:['branch-versions',draft.branchId],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestJson<BranchVersionSummaryDto[]>(`/api/branches/${draft.branchId}/versions${pageParam?'?before='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId)&&historyBranch===draft.branchId});
  const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:({signal})=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`,{signal}),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const current=selectedBranch.data;
@@ -687,21 +687,25 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const sidebarPanel=(drawer:boolean)=>route.global?<SettingsSidebarPanel route={{kind:'settings',section:branchSettingsSection(route.global)}} version={health.data?.version} onNavigate={next=>{if(next.kind==='settings')onGlobal(next.section??'general')}} hrefForRoute={next=>branchRoutePath({...route,global:next.kind==='settings'?next.section??'general':undefined})}/>:workflowPanel(drawer);
  const ownedInspector=Boolean(draft.branchId&&route.branchId===draft.branchId&&!route.global);
  const availabilityLocked=!current||Boolean(selectedBranch.error||lifecycle.error)||!lifecycle.data||lifecycle.data.deleting||lifecycle.data.updates.length>0;
- const changeAvailability=(enabled:boolean)=>{
+ const changeAvailability=(enabled:boolean,onComplete?:()=>void)=>{
   if(!current||inactiveDraft||availabilityLocked||availability.isPending||current.enabled===enabled)return;
   const id=current.id;
-  once('availability',()=>availability.mutateAsync({id,enabled},{onSuccess:branch=>{
+  return once('availability',()=>availability.mutateAsync({id,enabled},{onSuccess:branch=>{
    if(!enabled&&routeOwner.current.branchId===branch.id&&branch.assistantDraftRevision!==undefined){
     const next={...currentDraft.current,expectedDraftRevision:branch.assistantDraftRevision};
     if(dirty)setDraft(next,false);else resetWorkflowBaseline(next,true);
    }
-  }}).catch(()=>{}).finally(()=>actionLocks.current.delete('availability')));
+  }}).then(()=>onComplete?.()).catch(()=>{}).finally(()=>actionLocks.current.delete('availability')));
  };
  const availabilityControl=!inactiveDraft&&current?.versionId?branchAvailabilityControl(
   trigger.data?.id===current.triggerId&&trigger.data?{...current,triggerEnabled:trigger.data.enabled}:current,
-  availability,availabilityLocked,()=>{
+  availability,availabilityLocked,(compact=false)=>{
    if(availabilityLocked||availability.isPending||actionLocks.current.has('availability'))return;
-   if(current.enabled===false)changeAvailability(true);else setDisableId(current.id);
+   if(current.enabled===false)changeAvailability(true);
+   else{
+    if(compact)availability.reset();
+    setDisableIntent({id:current.id,compact});
+   }
   },
  ):undefined;
  const externalPane=
@@ -709,7 +713,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   preview?'review':
   activationOpen&&inactiveDraft?'activate':
   runOpen?'run':
-  disableId&&disableId===current?.id?'disable':
+  disableIntent&&disableIntent.id===current?.id?'disable':
   renameId&&renameId===draft.branchId?'rename':
   historyBranch&&historyBranch===draft.branchId?'history':undefined;
  const variablesSettingsRoute={...route,tab:'settings',settingsSection:'variables'} as const;
@@ -827,8 +831,19 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     </Box>}
    </Stack>
   </ConfirmDialog>;
+ const disableFeedback=disableIntent?.compact&&availability.variables?.id===disableIntent.id&&availability.variables.enabled===false
+  ? availability:undefined;
  const disableForm=(
-  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow" confirmDisabled={availabilityLocked||current?.enabled===false||availability.isPending} onCancel={()=>setDisableId(undefined)} onConfirm={()=>{if(availabilityLocked||availability.isPending||actionLocks.current.has('availability'))return;setDisableId(undefined);changeAvailability(false)}}>
+  <ConfirmDialog inWorkflowInspector open title="Disable workflow?" confirmLabel="Disable workflow"
+   pending={disableFeedback?.isPending} pendingLabel="Saving availability…"
+   error={disableFeedback?.error?.message}
+   confirmDisabled={availabilityLocked||current?.enabled===false||availability.isPending}
+   onCancel={()=>setDisableIntent(undefined)}
+   onConfirm={()=>{
+    if(!disableIntent||availabilityLocked||availability.isPending||actionLocks.current.has('availability'))return;
+    if(!disableIntent.compact){setDisableIntent(undefined);return changeAvailability(false);}
+    return changeAvailability(false,()=>setDisableIntent(active=>active===disableIntent?undefined:active));
+   }}>
    <Typography>Disabling blocks new manual and automatic runs. Runs already in progress continue.</Typography>
   </ConfirmDialog>);
  const renameForm=<TextInputDialog inWorkflowInspector key={renameId} open title="Rename Workflow" label="Workflow Name" confirmLabel="Apply To Draft" initialValue={draft.definition.name} pending={review.isPending||deploy.isPending} validate={validateWorkflowName} helperText="Review and publish to apply this name." onCancel={()=>setRenameId(undefined)} onConfirm={applyRename}/>;
@@ -869,7 +884,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   <input ref={workflowImportInput} hidden type="file" accept=".json,application/json" onChange={e=>{if(mobileNavOpen)closeMobileNavigation();void importFile(e.target.files?.[0]);e.target.value=''}}/>
   <Box component="a" href="#main-content" sx={{position:'absolute',left:8,top:-80,zIndex:1500,p:1,bgcolor:'background.paper','&:focus':{top:8}}}>Skip to main content</Box>
   <Box component="main" id="main-content" tabIndex={-1} sx={{position:'relative',minWidth:0,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',...(dirty&&!route.global&&route.branchId===draft.branchId?{'&::after':{content:'""',position:'absolute',inset:0,border:'1px solid',borderColor:'warning.main',pointerEvents:'none',zIndex:1}}:{})}}>
-   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={!inactiveDraft&&current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={!inactiveDraft&&current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&(inactiveDraft||runUnconfirmed&&run.variables?.test)?'Test once':current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={availabilityControl?<BranchAvailability control={availabilityControl}/>:!inactiveDraft&&current&&!current.versionId&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} availabilityToggle={availabilityControl&&{label:'Workflow enabled',...availabilityControl}} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
+   {!diagnosticId&&!route.global&&draft.branchId&&route.branchId===draft.branchId&&!openingWorkspace&&<BranchWorkspaceHeader name={draft.definition.name} tab={route.tab} published={Boolean(current?.versionId)} dirty={dirty} runCounts={lifecycle.data?.runCounts} executionsUnavailable={Boolean(selectedBranch.error||lifecycle.error)} onRun={!inactiveDraft&&current&&(current.versionId||runUnconfirmed||!needsFirstStep||tab!=='workflow')?openRun:undefined} runButton={runButton} onReview={!inactiveDraft&&current?.versionId&&dirty?reviewChanges:undefined} reviewDisabled={saveDisabled} reviewPending={review.isPending||deploy.isPending||discard.isPending} runLabel={current?.versionId&&(inactiveDraft||runUnconfirmed&&run.variables?.test)?'Test once':current?.versionId&&dirty?'Run published version':current?.versionId||runUnconfirmed?'Run once':needsFirstStep?'Add your first step':'Publish to run'} runDisabled={runUnconfirmed?false:current?.versionId?Boolean(runUnavailable):!needsFirstStep&&saveDisabled} runPending={run.isPending} availability={availabilityControl?<BranchAvailability control={availabilityControl}/>:!inactiveDraft&&current&&!current.versionId&&<Typography variant="caption" color="text.secondary">Unpublished</Typography>} availabilityToggle={availabilityControl&&{label:'Workflow enabled',...availabilityControl,onToggle:()=>availabilityControl.onToggle(true)}} onTab={setTab} discardDisabled={discardDisabled} onDiscard={requestDiscard} onRename={()=>current&&requestRename(current)} onHistory={()=>setHistoryBranch(draft.branchId)} onVariables={()=>{setTab('workflow');setInspectorPane('variables')}} onEditJson={()=>{setTab('workflow');setInspectorPane('json')}} onExport={exportFile} onUpdate={()=>{packageUpdateSelection.current=selection.current;packageUpdateInput.current?.click()}}/>}
    {inactiveDraft&&!diagnosticId&&!route.global&&route.branchId===current.id&&!openingWorkspace&&<Stack direction="row" gap={.5} useFlexGap flexWrap="wrap" alignItems="center" sx={{px:1.5,py:.5,borderBottom:1,borderColor:"divider",flexShrink:0}}>
     <Chip size="small" label={current.versionId&&!draft.persistedDraft&&!dirty?'Published · inactive':'Draft'}/>
     {tab==='workflow'&&dirty&&<Button size="small" disabled={advancedDirty||savedAssistantDraft.isPending||review.isPending||deploy.isPending||discard.isPending||loading}

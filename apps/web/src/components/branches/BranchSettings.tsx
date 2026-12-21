@@ -28,7 +28,7 @@ export function useBranchAvailability(branchId?:string) {
  return availability;
 }
 
-export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<typeof useBranchAvailability>,disabled:boolean,onToggle:()=>void) {
+export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<typeof useBranchAvailability>,disabled:boolean,onToggle:(compact?:boolean)=>void) {
  const enabled=branch.enabled!==false;
  const schedule=branch.triggerKind==='schedule'
   ? branch.triggerEnabled===false?'Schedule paused'
@@ -47,7 +47,7 @@ export function BranchAvailability({control:{checked:enabled,description:schedul
   <FormControlLabel sx={{m:0,gap:.5,minHeight:32,'& .MuiFormControlLabel-label':{fontSize:12}}}
    label={[enabled?'Enabled':'Disabled',schedule].filter(Boolean).join(' · ')}
    control={<Switch size="small" checked={enabled} disabled={pending||disabled} inputProps={{role:'switch','aria-label':'Workflow availability','aria-describedby':!enabled||pending||error?'branch-availability-feedback':undefined}}
-    onChange={onToggle}/>}/>
+    onChange={()=>onToggle()}/>}/>
   {(pending||error||!enabled)&&<Typography id="branch-availability-feedback" role={error?'alert':'status'} variant="caption" color={error?'error.main':'text.secondary'} sx={{overflowWrap:'anywhere'}}>
    {pending?'Saving availability…':error??'Enable to run once.'}
   </Typography>}
