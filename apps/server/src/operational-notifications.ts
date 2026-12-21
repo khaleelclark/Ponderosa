@@ -3,6 +3,7 @@ import { outcomeCauseExplanation, type WorkspaceNotificationDto } from "@pondero
 import type {
   AgentStore,
   CommunicationAttentionActivationV3View,
+  CoordinationAttentionCandidateV3View,
   CoordinationV3Store,
   WorkspaceStore,
 } from "@ponderosa/agents";
@@ -162,15 +163,18 @@ export function createOperationalNotifications(context: OperationalNotifications
     },true);
   };
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
-  const dirtyCoordinationProjects = new Set<string>();
-  const coordinationPasses = new Map<string, Generator<"page" | void> | undefined>();
-  let activeCoordinationProject: string | undefined;
+  const dirtyCoordinationProjects = new Set<string | undefined>();
+  const coordinationPasses = new Map<string | undefined, Generator<"page" | void> | undefined>();
+  let activeCoordinationProject: string | undefined | null = null;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
-  function* coordinationAttentionNotifications(projectId: string | undefined): Generator<"page" | void> {
-    const pageSize = 200;
-    const generation = projectId ? coordinationV3.coordinationAttentionGeneration(projectId) : undefined;
-    const pages = projectId ? coordinationV3.coordinationAttentionCandidatePages(projectId, pageSize) : [];
+  let coordinationRepairWork: Promise<void> | undefined;
+  let attentionTimer: ReturnType<typeof setInterval> | undefined;
+  const attentionPageSize = 200;
+  function* inspectCoordinationCandidates(
+    projectId: string,
+    pages: Iterable<CoordinationAttentionCandidateV3View[]>,
+  ): Generator<"page" | void> {
     let seenPage = false;
     for (const candidates of pages) {
       if (seenPage) yield "page";
@@ -302,10 +306,8 @@ export function createOperationalNotifications(context: OperationalNotifications
         });
       }
     }
-    if (projectId && coordinationV3.coordinationAttentionGeneration(projectId) !== generation &&
-        activeCoordinationProject === projectId) {
-      dirtyCoordinationProjects.add(projectId);
-    }
+  }
+  function* reconcileRetainedCoordinationNotices(projectId: string | undefined, retiredOnly = false): Generator<"page" | void> {
     let examined = 0;
     let retiredNoticeUpdated = false;
     const refreshRetiredNotices = () => {
@@ -319,7 +321,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     };
     try {
       for (const retained of workspace.coordinationNotifications(projectId)) {
-        if (examined++ === pageSize) {
+        if (examined++ === attentionPageSize) {
           refreshRetiredNotices();
           examined = 1;
           yield "page";
@@ -343,7 +345,7 @@ export function createOperationalNotifications(context: OperationalNotifications
         }
         // A receipt-backed closure is independent of candidate paging. For
         // other changes, finish the queued follow-up before reclassifying.
-        if (projectId && dirtyCoordinationProjects.has(projectId)) continue;
+        if (retiredOnly || projectId && dirtyCoordinationProjects.has(projectId)) continue;
         let resolved = false, internal = !work;
         if (work?.kind === "request") {
           const request = coordinationV3.getRequest(work.recordId);
@@ -365,16 +367,42 @@ export function createOperationalNotifications(context: OperationalNotifications
       refreshRetiredNotices();
     }
   }
-  const reconcileCoordinationAttentionNotifications = (): void => {
-    const projects = new Set([
-      ...store.listProjects().map(project => project.id),
-      ...workspace.coordinationNotificationProjectIds(),
-    ]);
-    for (const projectId of projects) {
-      for (const _ of coordinationAttentionNotifications(projectId)) { /* synchronous startup repair */ }
+  function* coordinationAttentionNotifications(projectId: string | undefined): Generator<"page" | void> {
+    yield* reconcileRetainedCoordinationNotices(projectId, true);
+    let failed = false;
+    if (projectId) {
+      let after = 0;
+      for (;;) {
+        const changes = coordinationV3.coordinationAttentionChanges(projectId, after, attentionPageSize);
+        if (!changes.length) break;
+        for (const change of changes) {
+          yield;
+          if (coordinationNotificationsStopped) return;
+          after = change.sequence;
+          try {
+            if (change.kind === "owner") {
+              yield* inspectCoordinationCandidates(projectId,
+                coordinationV3.coordinationAttentionOwnerPages(projectId, change.targetId, attentionPageSize));
+            } else if (change.kind === "chat") {
+              yield* inspectCoordinationCandidates(projectId,
+                coordinationV3.coordinationAttentionCandidatePages(projectId, attentionPageSize, change.targetId));
+            } else {
+              const candidate = coordinationV3.coordinationAttentionCandidate(projectId, change.kind, change.targetId);
+              if (candidate) yield* inspectCoordinationCandidates(projectId, [[candidate]]);
+            }
+            if (coordinationNotificationsStopped) return;
+            coordinationV3.acknowledgeCoordinationAttentionChange(projectId, change.sequence);
+          } catch (err) {
+            failed = true;
+            context.logError({ err, projectId }, "Exact workflow notification reconciliation failed");
+          }
+        }
+        yield "page";
+      }
     }
-  };
-  const scheduleCoordinationAttentionNotifications = (projectId: string): Promise<void> => {
+    if (!failed) yield* reconcileRetainedCoordinationNotices(projectId);
+  }
+  const scheduleCoordinationAttentionNotifications = (projectId: string | undefined): Promise<void> => {
     if (coordinationNotificationsStopped) return Promise.resolve();
     if (activeCoordinationProject === projectId || coordinationPasses.get(projectId)) {
       dirtyCoordinationProjects.add(projectId);
@@ -401,7 +429,7 @@ export function createOperationalNotifications(context: OperationalNotifications
             } catch (err) {
               context.logError({ err, projectId: nextProject }, "Workflow notification reconciliation failed");
             } finally {
-              activeCoordinationProject = undefined;
+              activeCoordinationProject = null;
             }
             if (coordinationNotificationsStopped) {
               pass.return(undefined);
@@ -418,12 +446,70 @@ export function createOperationalNotifications(context: OperationalNotifications
     }
     return coordinationNotificationWork;
   };
+  // Startup and periodic repair use a separate yielding sweep. Routine work
+  // can complete between repair items without waiting for historical scopes.
+  const reconcileCoordinationAttentionNotifications = (): Promise<void> => {
+    if (coordinationNotificationsStopped) return Promise.resolve();
+    if (!coordinationRepairWork) {
+      coordinationRepairWork = (async () => {
+        try {
+          const projects = store.listProjects().map(project => project.id);
+          await Promise.all([...new Set([...projects, ...workspace.coordinationNotificationProjectIds(),
+            ...coordinationV3.coordinationAttentionPendingProjects()])].map(scheduleCoordinationAttentionNotifications));
+          const repairs = new Map(projects.map(projectId => [projectId, inspectCoordinationCandidates(projectId,
+            coordinationV3.coordinationAttentionCandidatePages(projectId, attentionPageSize))]));
+          while (!coordinationNotificationsStopped && repairs.size) {
+            const [projectId, pass] = repairs.entries().next().value!;
+            repairs.delete(projectId);
+            try {
+              let next = pass.next();
+              while (!next.done && next.value !== "page" && !coordinationNotificationsStopped) {
+                await setImmediate();
+                if (!coordinationNotificationsStopped) next = pass.next();
+              }
+              if (!next.done && !coordinationNotificationsStopped) repairs.set(projectId, pass);
+              else pass.return(undefined);
+            } catch (err) {
+              context.logError({ err, projectId }, "Workflow notification repair failed");
+            }
+            await setImmediate();
+          }
+          for (const pass of repairs.values()) pass.return(undefined);
+        } finally {
+          coordinationRepairWork = undefined;
+        }
+      })();
+    }
+    return coordinationRepairWork;
+  };
+  const startCoordinationAttentionNotifications = (): void => {
+    if (attentionTimer || coordinationNotificationsStopped) return;
+    const repair = () => void reconcileCoordinationAttentionNotifications()
+      .catch(err => context.logError({ err }, "Workflow notification repair failed"));
+    repair();
+    let nextRepairAt = Date.now() + 5 * 60_000;
+    attentionTimer = setInterval(() => {
+      try {
+        for (const projectId of coordinationV3.coordinationAttentionPendingProjects()) {
+          void scheduleCoordinationAttentionNotifications(projectId);
+        }
+        if (Date.now() >= nextRepairAt) {
+          nextRepairAt = Date.now() + 5 * 60_000;
+          repair();
+        }
+      } catch (err) {
+        context.logError({ err }, "Workflow notification backstop failed");
+      }
+    }, 1_000);
+    attentionTimer.unref();
+  };
   const stopCoordinationAttentionNotifications = async (): Promise<void> => {
     coordinationNotificationsStopped = true;
+    if (attentionTimer) clearInterval(attentionTimer);
     for (const pass of coordinationPasses.values()) pass?.return(undefined);
     coordinationPasses.clear();
     dirtyCoordinationProjects.clear();
-    await coordinationNotificationWork;
+    await Promise.allSettled([coordinationNotificationWork, coordinationRepairWork]);
   };
   const reconcileContextRolloverFormatNotifications = (): void => {
     // An episode observes this host's retained handles. After a host restart
@@ -513,6 +599,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     reconcileContextRolloverFormatNotifications,
     reconcileCoordinationAttentionNotifications,
     scheduleCoordinationAttentionNotifications,
+    startCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
     reconcileProjectDeletionOperationalNotifications,
     reconcileProjectWorkspace,

@@ -285,6 +285,14 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
+      if (change.type === "notification_changed" && change.decisionId) {
+        try {
+          const chatId = workspace.getDecision(change.decisionId)?.conversationId;
+          if (chatId) coordinationV3.enqueueCoordinationAttentionChat(change.projectId, chatId);
+        } catch (err) {
+          app.log.warn({ err }, "Workflow notification change could not be queued.");
+        }
+      }
       void scheduleCoordinationAttentionNotifications(change.projectId);
     }
     publishWorkspaceEvent(workspaceSubscribers, event, error => {
@@ -486,7 +494,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createOperationalNotification,
     reconcileCommunicationFailureNotifications,
     reconcileContextRolloverFormatNotifications,
-    reconcileCoordinationAttentionNotifications,
+    startCoordinationAttentionNotifications,
     scheduleCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
     reconcileProjectDeletionOperationalNotifications,
@@ -1001,7 +1009,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   // reconciliation is driven by canonical coordination/delivery mutations.
   reconcileCommunicationFailureNotifications();
   reconcileContextRolloverFormatNotifications();
-  reconcileCoordinationAttentionNotifications();
+  app.addHook("onReady", async () => { startCoordinationAttentionNotifications(); });
   const limits = { ...ASSET_LIMITS, maxAttachmentsPerMessage: ASSET_LIMITS.maxAssetsPerMessage };
   const serverContext: ServerContext = { opts, limits, agentDetail, store, tokenUsage };
   const {

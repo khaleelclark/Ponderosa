@@ -132,16 +132,9 @@ function deletingAttentionSourceSql(kind: CoordinationAttentionCandidateKind): s
 export class CoordinationV3ReadModel {
   constructor(private readonly sqlite: Database.Database) {}
 
-  coordinationAttentionGeneration(projectId: string): bigint {
-    // A mutation while a pass is yielded may put work behind its cursor.
-    const row = this.sqlite.prepare("SELECT generation FROM collection_generations WHERE name = ?")
-      .safeIntegers().get(`coordination-attention:project:${projectId}`) as { generation: bigint } | undefined;
-    return row?.generation ?? 0n;
-  }
-
   /** Seek one source identity at a time. The retirement predicate is constant
    * for an explicit Chat, or for the exact owner/recipient of Chatless work. */
-  *coordinationAttentionCandidatePages(projectId: string, limit: number): Generator<CoordinationAttentionCandidateV3View[]> {
+  *coordinationAttentionCandidatePages(projectId: string, limit: number, conversationId?: string): Generator<CoordinationAttentionCandidateV3View[]> {
     const pageLimit = Math.max(1, Math.min(limit, 500));
     for (const kind of ["request", "join"] as const) {
       const request = kind === "request";
@@ -165,7 +158,10 @@ export class CoordinationV3ReadModel {
       const nextPage = this.sqlite.prepare(`${pageSql} AND (updated_at, id) < (@updatedAt, @recordId) ${order}`);
       let scopeCursor = "";
       for (;;) {
-        const group = nextScope.get({ projectId, scope: scopeCursor }) as { scope: string; skip: number } | undefined;
+        if (conversationId !== undefined && scopeCursor) break;
+        const group = (conversationId === undefined
+          ? nextScope.get({ projectId, scope: scopeCursor })
+          : currentScope.get({ projectId, scope: JSON.stringify(request ? [conversationId, null, null] : [conversationId, null]) })) as { scope: string; skip: number } | undefined;
         if (!group) break;
         scopeCursor = group.scope;
         if (group.skip) {
@@ -183,6 +179,39 @@ export class CoordinationV3ReadModel {
           const { updatedAt, recordId } = page.at(-1)!;
           page = nextPage.all({ ...params, updatedAt, recordId }) as typeof page;
         }
+      }
+    }
+  }
+
+  coordinationAttentionCandidate(projectId: string, kind: "request" | "join", recordId: string):
+    CoordinationAttentionCandidateV3View | undefined {
+    const request = kind === "request";
+    const row = this.sqlite.prepare(`SELECT ${request ? "recipient_agent_id" : "owner_agent_id"} AS agentId, updated_at AS updatedAt
+      FROM ${request ? "coordination_requests" : "coordination_joins"} WHERE id = ? AND project_id = ?`)
+      .get(recordId, projectId) as { agentId: string; updatedAt: string } | undefined;
+    return row && { ...row, projectId, kind, recordId };
+  }
+
+  *coordinationAttentionOwnerPages(projectId: string, ownerId: string, limit: number): Generator<CoordinationAttentionCandidateV3View[]> {
+    const roles = [
+      { kind: "request", table: "coordination_requests", index: "coordination_requests_attention_requester",
+        key: "requester_agent_id", agent: "recipient_agent_id", filter: `state IN ${requestAttentionStates}` },
+      { kind: "request", table: "coordination_requests", index: "coordination_requests_attention_chatless_recipient",
+        key: "recipient_agent_id", agent: "recipient_agent_id", filter: `conversation_id IS NULL AND state IN ${requestAttentionStates}` },
+      { kind: "join", table: "coordination_joins", index: "coordination_joins_attention_owner",
+        key: "owner_agent_id", agent: "owner_agent_id", filter: `state IN ${joinAttentionStates}` },
+    ] as const;
+    for (const role of roles) {
+      const statement = this.sqlite.prepare(`SELECT id AS recordId, ${role.agent} AS agentId, updated_at AS updatedAt
+        FROM ${role.table} INDEXED BY ${role.index}
+        WHERE project_id = ? AND ${role.key} = ? AND id > ? AND ${role.filter} ORDER BY id LIMIT ?`);
+      let after = "";
+      for (;;) {
+        const page = statement.all(projectId, ownerId, after, limit) as Array<Omit<CoordinationAttentionCandidateV3View, "kind" | "projectId">>;
+        if (!page.length) break;
+        yield page.map(row => ({ ...row, projectId, kind: role.kind }));
+        if (page.length < limit) break;
+        after = page.at(-1)!.recordId;
       }
     }
   }
