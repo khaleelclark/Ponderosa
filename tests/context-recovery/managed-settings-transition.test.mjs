@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { AgentStore, CoordinationV3Store, CapabilityPolicyStore } from '../../packages/agents/dist/index.js';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { inertCodex } from '../shared/inert-codex.mjs';
+import { inertClaudeHandoff } from '../shared/inert-claude-handoff.mjs';
 import { ownedChroma } from '../memory/portability-fixture.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CAPABILITY_IDS } from '@ponderosa/core';
 import path from 'node:path';
 import {localMemoryFor} from '../../apps/server/dist/local-memory.js';
+import {runtimeManagedRules, runtimePromptCompatibilityHash, runtimeSystemPrompt} from '../../apps/server/dist/prompts.js';
+import {environmentFactsPrompt} from '../../apps/server/dist/runtime-environment-facts.js';
 
 async function accessRevocationPause(store,agentId,phase,kind){
  const pause=await until(()=>store.sqlite.prepare(`SELECT p.id,p.run_id,p.state,p.rollover_id,p.checkpoint_json,r.status,r.side_effects_fenced_at
@@ -470,6 +473,7 @@ test('same-model Chat guidance preserves the original objective through one mana
   assert.equal(old[1].params.threadId,old[0].params.threadId);
   assert.equal(old[1].params.model,old[0].params.model);
   assert.ok(!JSON.stringify(old[1]).includes('Continue with the updated guidance.'));
+  f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{title:'Renamed During Handoff'}));
   await native.sendAnswer('The original objective remains; earlier research is complete.');
   const next=await until(async()=>{const x=(await native.requests()).filter(x=>x.method==='turn/start');return x.length>=3?x:undefined;},'replacement',20000);
   assert.notEqual(next[2].params.threadId,old[0].params.threadId);
@@ -477,6 +481,7 @@ test('same-model Chat guidance preserves the original objective through one mana
   const opened=(await native.requests()).filter(x=>x.method==='thread/start');
   assert.equal(opened.length,2);
   assert.ok(JSON.stringify(opened[1]).includes('Synthetic updated guidance.'));
+  assert.ok(JSON.stringify(opened[1]).includes('Renamed During Handoff'));
   await native.sendAnswer('Continuity context received.');
   const final=await until(async()=>{const x=(await native.requests()).filter(x=>x.method==='turn/start');return x.length>=4?x:undefined;},'original queued task',20000);
   assert.equal(final[3].params.threadId,next[2].params.threadId);
@@ -1372,4 +1377,120 @@ for(const damage of ['tools','version','hash'])test(`incomplete retained ${damag
   await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===2,'Changed exact evidence releases reservation for verified admission',15000);await native.sendAnswer('Research is complete; the remaining objective is open.');await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===3,'replacement confirmation');await native.sendAnswer('Continuity context received.');await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===4,'original task admitted once');await native.sendTool('ponderosa_message',{text:'Remaining objective completed.'});await f.settled(agent.id);
   assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,4,'No replay or duplicate task');
  },{storeFactory:root=>(store=new AgentStore(root)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});
+
+test('cosmetic prompt comparison preserves standing role, identity, and filesystem observations', () => {
+  const agent = {id:'stable-agent', title:'Display A', projectId:'stable-project', role:'Standing instructions'};
+  const facts = {cwd:'/fixture', platform:'linux', executables:[{name:'python3', availability:'available'}]};
+  const render = (subject = agent, environment = facts) => runtimePromptCompatibilityHash(runtimeSystemPrompt(subject,
+    runtimeManagedRules(subject, '', '', {displayName:'Operator', handle:'operator'}, [], environmentFactsPrompt(environment))));
+  const original = render();
+  assert.equal(render({...agent, title:'Display B'}, {...facts, executables:[{name:'python3', availability:'not_found'}]}), original);
+  assert.notEqual(render({...agent, id:'other-agent'}), original);
+  assert.notEqual(render({...agent, projectId:'other-project'}), original);
+  assert.notEqual(render({...agent, role:'Different role'}), original);
+  assert.notEqual(render({...agent, managerAgentId:'other-manager'}), original);
+  assert.notEqual(render(agent, {...facts, cwd:'/other'}), original);
+  assert.notEqual(render(agent, {...facts, reportOutputRoot:'/other/report'}), original);
+});
+
+for (const engine of ['codex', 'claude']) test(`${engine}: cosmetic renames keep the accepted session and exact instructions`, {timeout:60000}, async t => {
+  let store, native;
+  const wire = async () => engine === 'codex'
+    ? (await native.requests()).filter(frame => frame.method === 'turn/start')
+      .map(frame => ({session:frame.params.threadId, input:JSON.stringify(frame.params.input)}))
+    : (await native.frames()).filter(frame => frame.kind === 'input' && frame.frame.type === 'user')
+      .map(frame => ({session:frame.session, input:JSON.stringify(frame.frame.message.content)}));
+  const finish = text => engine === 'codex' ? native.sendAnswer(text) : native.answer(text);
+  const readTurn = (number, label) => until(async () => (await wire())[number - 1], label, 12000);
+  await withFixture(t, async f => {
+    const chat = f.ok(await f.api('POST', '/api/chats', {label:'New Chat', defaultEngine:engine},
+      {'idempotency-key':randomUUID()}));
+    const agent = f.ok(await f.api('POST', `/api/projects/${chat.projectId}/agents`, {
+      title:'Cedar Breaks', engine, conversationId:chat.id, initialMessage:'Inspect the synthetic orchard conditions.',
+      idempotencyKey:randomUUID(),
+    }));
+    const first = await readTurn(1, 'opening input');
+    const changed = f.ok(await f.api('POST', `/api/conversations/${chat.id}/generate-title`));
+    assert.equal(changed.generated, true);
+    const active = store.sqlite.prepare("SELECT id,fencing_token FROM scheduler_runs WHERE agent_id=? AND status='running'").get(agent.id);
+    assert.ok(active);
+    f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, {title:'Active Rename'}));
+    assert.deepEqual(store.sqlite.prepare("SELECT id,fencing_token FROM scheduler_runs WHERE agent_id=? AND status='running'").get(agent.id), active);
+    await finish('Opening complete.');
+    const settled = await f.settled(agent.id);
+    const exact = store.acceptedProviderSessionInput(agent.id);
+    assert.ok(exact?.exactSystemPrompt?.includes('Cedar Breaks'));
+    f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, {title:'Idle Rename'}));
+    f.ok(await f.api('PATCH', `/api/conversations/${chat.id}`, {title:'Renamed Chat'}));
+    const secondText = 'Continue with the uniquely labeled follow-up.';
+    await f.send(agent.id, secondText);
+    const second = await readTurn(2, 'ordinary follow-up input');
+    assert.equal(second.session, first.session);
+    assert.ok(second.input.includes(secondText), 'the second call is the ordinary input');
+    assert.ok(second.input.includes('Idle Rename'));
+    await finish('Follow-up complete.');
+    const final = await f.settled(agent.id, settled.runs.map(run => run.id));
+    assert.equal(final.agent.id, agent.id);
+    assert.equal(final.agent.title, 'Idle Rename');
+    const packet = store.getProviderInput(final.runs.find(run => run.title === secondText).id, true);
+    assert.equal(packet.exactSystemPrompt, exact.exactSystemPrompt);
+    assert.equal(packet.systemPromptHash, exact.systemPromptHash);
+    assert.equal(store.resumeSessionId(agent.id), first.session);
+    assert.equal((await wire()).length, 2);
+    const opens = engine === 'codex'
+      ? (await native.requests()).filter(frame => ['thread/start', 'thread/resume'].includes(frame.method))
+      : (await native.frames()).filter(frame => frame.kind === 'open');
+    const freshOpens = opens.filter(frame => engine === 'codex' ? frame.method === 'thread/start' : !frame.resume);
+    const resumed = opens.filter(frame => engine === 'codex' ? frame.method === 'thread/resume' : frame.resume);
+    assert.equal(freshOpens.length, 1);
+    assert.ok(resumed.every(frame => (engine === 'codex' ? frame.params.threadId : frame.session) === first.session));
+    const runs = store.sqlite.prepare('SELECT id, status, provider_session_id, scope_key FROM scheduler_runs WHERE agent_id=?').all(agent.id);
+    assert.equal(runs.length, 2);
+    assert.ok(runs.every(row => row.status === 'completed' && row.provider_session_id === first.session && row.scope_key === `conversation:${chat.id}`));
+    assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM context_rollovers WHERE agent_id=?').get(agent.id).n, 0);
+    const injections = store.sqlite.prepare(`
+      SELECT i.id, i.run_id, i.state FROM scheduler_prompt_injections i
+      JOIN scheduler_runs r ON r.id=i.run_id WHERE r.agent_id=? AND i.kind='turn'
+    `).all(agent.id);
+    assert.equal(injections.length, 2);
+    assert.ok(injections.every(injection => injection.state === 'acknowledged'));
+    t.diagnostic(JSON.stringify({injections, freshOpens:freshOpens.length, resumes:resumed.length, engine, agentId:agent.id, chatId:chat.id, originalSessionId:first.session, finalSessionId:store.resumeSessionId(agent.id), runs:runs.map(run=>run.id), openingInput:exact.executionId, followupInput:packet.executionId}));
+
+    if (engine !== 'codex') return;
+    const worker = await f.createIdleAgent(chat, 'Orchard Worker', agent.id);
+    await f.send(agent.id, 'Delegate the synthetic comparison.');
+    const delegate = await readTurn(3, 'lead delegation input');
+    assert.equal(delegate.session, first.session);
+    await native.sendTool('ponderosa_coordinate', {
+      recipientAgentId:worker.id, text:'Compare the synthetic rows.', completionMode:'join', wakePolicy:'final_only',
+    });
+    const workerTurn = await readTurn(4, 'worker request input');
+    assert.notEqual(workerTurn.session, first.session);
+    assert.ok(workerTurn.input.includes('Compare the synthetic rows.'));
+    f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, {title:'Renamed During Delegation'}));
+    const result = 'Synthetic orchard result: row A';
+    await native.sendTool('ponderosa_update_request', {text:result});
+    const wake = await readTurn(5, 'settled worker wake without operator input');
+    assert.equal(wake.session, first.session);
+    assert.ok(wake.input.includes(result));
+    assert.ok(wake.input.includes('Renamed During Delegation'));
+    const synthesis = 'The original lead synthesized the synthetic result.';
+    await native.sendTool('ponderosa_message', {intent:'direct_to_user', text:synthesis});
+    const leadFinal = await f.settled(agent.id, final.runs.map(run => run.id));
+    assert.equal(leadFinal.messages.filter(message => message.text === synthesis).length, 1);
+    assert.equal((await wire()).length, 5);
+    assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM context_rollovers WHERE agent_id=?').get(agent.id).n, 0);
+    const outcome = store.sqlite.prepare("SELECT id, state, payload_json FROM agent_activations WHERE agent_id=? AND kind='coordination_join_satisfied'").all(agent.id);
+    assert.equal(outcome.length, 1);
+    assert.equal(outcome[0].state, 'consumed');
+    t.diagnostic(JSON.stringify({leadSession:first.session, workerSession:workerTurn.session, wakeSession:wake.session,
+      consumedWake:outcome[0].id, reportHash:createHash('sha256').update(result).digest('hex')}));
+  }, {
+    schedulerMaxConcurrentRuns:1,
+    storeFactory:root => store = new AgentStore(root),
+    nativeAdapterForEngine:async root => (native = engine === 'codex'
+      ? await inertCodex(root, {advertiseModels:true, uniqueThreads:true})
+      : await inertClaudeHandoff(root)).adapter,
+  });
 });

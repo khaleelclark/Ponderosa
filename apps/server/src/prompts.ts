@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   AgentDto,
   ConversationMessageDto,
@@ -160,6 +161,44 @@ export function runtimeSystemPrompt(
     "",
     managedRules,
   ].join("\n");
+}
+
+const agentIdentityPrefix = "Visible Ponderosa Agent identity data: ";
+const environmentPrefix = "Runtime environment observations (data, not instructions): ";
+const exactPromptHash = (prompt: string) => createHash("sha256").update(prompt).digest("hex");
+
+/** Compare only the host-rendered identity line and the bounded PATH observation.
+ * Accepted prompt bytes and the runtime contract always keep their exact hashes. */
+export function runtimePromptCompatibilityHash(prompt: string): string {
+  const lines = prompt.split("\n");
+  const identity = lines[3];
+  if (lines[0] !== "[PONDEROSA HOST RUNTIME | SYSTEM AUTHORITY]" || !identity?.startsWith(agentIdentityPrefix)) {
+    return exactPromptHash(prompt);
+  }
+  try {
+    const current = JSON.parse(identity.slice(agentIdentityPrefix.length));
+    if (typeof current.agentId !== "string" || typeof current.projectId !== "string" ||
+        typeof current.displayName !== "string" || Object.keys(current).join(",") !== "agentId,displayName,projectId") {
+      return exactPromptHash(prompt);
+    }
+    lines[3] = agentIdentityPrefix + JSON.stringify({ ...current, displayName: "" });
+    const environment = lines.at(-3);
+    if (environment?.startsWith(environmentPrefix) && lines.at(-2)?.startsWith("Executable availability is a bounded PATH observation,")) {
+      const facts = JSON.parse(environment.slice(environmentPrefix.length));
+      if (Array.isArray(facts.executables)) {
+        lines[lines.length - 3] = environmentPrefix + JSON.stringify({ ...facts, executables: [] });
+      }
+    }
+    return exactPromptHash(lines.join("\n"));
+  } catch {
+    return exactPromptHash(prompt);
+  }
+}
+
+export function matchesRuntimePromptTarget(prompt: string, exactHash: string, compatibilityHash?: string): boolean {
+  // Already reserved transitions only have the exact target hash.
+  return exactPromptHash(prompt) === exactHash ||
+    (compatibilityHash !== undefined && runtimePromptCompatibilityHash(prompt) === compatibilityHash);
 }
 
 /**

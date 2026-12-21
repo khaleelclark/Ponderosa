@@ -13,7 +13,7 @@ import type { PonderosaServer, CreateServerOptions, EngineRegistration } from '.
 import type { EngineAuthStatusCache } from './engine-auth-cache.js';
 import type { createOperationalNotifications } from './operational-notifications.js';
 import { localMemoryFor } from './local-memory.js';
-import { runtimeManagedRules, runtimeSystemPrompt } from './prompts.js';
+import { runtimeManagedRules, runtimeSystemPrompt, runtimePromptCompatibilityHash } from './prompts.js';
 import { runtimeEnvironmentFacts, environmentFactsPrompt } from './runtime-environment-facts.js';
 import { evaluateContextRolloverPressure } from './context-rollover-pressure.js';
 import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
@@ -34,11 +34,10 @@ export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapt
  return {targetModel,targetEffort,targetSpeed};
 }
 
-async function transitionSystemPromptHash(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions):Promise<string>{
+async function transitionSystemPrompt(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions):Promise<string>{
  const environment=environmentFactsPrompt(await runtimeEnvironmentFacts({cwd:agent.workingCopy.rootPath,agentId:agent.id,allowedImportRoots:opts.allowedImportRoots}));
- const prompt=runtimeSystemPrompt(agent,runtimeManagedRules(agent,preferences.globalInstructions.trim(),
+ return runtimeSystemPrompt(agent,runtimeManagedRules(agent,preferences.globalInstructions.trim(),
   project.instructions?.trim()??'',preferences.profile,communicationV3SessionPrompt(),environment));
- return createHash('sha256').update(prompt).digest('hex');
 }
 
 const unrecordedHolds=new WeakMap<CoordinationV3Store,Map<string,string>>();
@@ -129,7 +128,7 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  // Recheck held Requests now that settings handoff authorization also verifies recovered canceled turns.
  const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,row,session,
-  agent&&[agent.id,agent.projectId,agent.conversationId,agent.title,agent.handle,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
+  agent&&[agent.id,agent.projectId,agent.conversationId,agent.managerAgentId,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
@@ -512,7 +511,7 @@ export async function requestSettingsTransition(input: {
    if(shouldHold&&typeof packet?.exactSystemPrompt!=='string')
     return hold('The saved provider instructions are unavailable. Ponderosa retains this message without repeating earlier work.',true);
    const acceptedPromptChanged=Boolean(row&&agent&&project&&accepted&&typeof packet?.exactSystemPrompt==='string'&&
-    await transitionSystemPromptHash(agent,project,workspace.getPreferences(),opts)!==createHash('sha256').update(packet.exactSystemPrompt).digest('hex'));
+    runtimePromptCompatibilityHash(await transitionSystemPrompt(agent,project,workspace.getPreferences(),opts))!==runtimePromptCompatibilityHash(packet.exactSystemPrompt));
    if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
    shouldHold=queuedModelChanged||acceptedPromptChanged;
    const unchangedOrHold=(reason:string)=>shouldHold?hold(reason+' The original work remains queued for context review.'):true;
@@ -541,9 +540,9 @@ export async function requestSettingsTransition(input: {
    if(!contract && row && agent && project && accepted && typeof packet?.exactSystemPrompt==='string' &&
       agent.projectId===pending.projectId && project.id===pending.projectId &&
       row.scope_key===`conversation:${agent.conversationId}` && agent.workingCopy.state==='ready'){
-    const currentHash=await transitionSystemPromptHash(agent,project,workspace.getPreferences(),opts);
+    const currentHash=runtimePromptCompatibilityHash(await transitionSystemPrompt(agent,project,workspace.getPreferences(),opts));
     if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
-    if(currentHash!==createHash('sha256').update(packet.exactSystemPrompt).digest('hex'))
+    if(currentHash!==runtimePromptCompatibilityHash(packet.exactSystemPrompt))
      return hold('The earlier provider instructions lack complete saved context evidence. Ponderosa retains the queued work.',true);
    }
    // Do not silently reseed an explicitly changed task when the old
@@ -645,9 +644,10 @@ export async function requestSettingsTransition(input: {
    const changed=modelChanged||targetEffort!==contract.effort||targetSpeed!==(contract.speed??'standard');
    // A same-scope instruction change must bridge the old provider context,
    // even when model settings themselves are unchanged.
-   const targetSystemPromptHash=await transitionSystemPromptHash(agent,project,workspace.getPreferences(),opts);
+   const targetSystemPrompt=await transitionSystemPrompt(agent,project,workspace.getPreferences(),opts);
+   const targetSystemPromptCompatibilityHash=runtimePromptCompatibilityHash(targetSystemPrompt);
    if(initialFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
-   const promptChanged=targetSystemPromptHash!==createHash('sha256').update(packet.exactSystemPrompt).digest('hex');
+   const promptChanged=targetSystemPromptCompatibilityHash!==runtimePromptCompatibilityHash(packet.exactSystemPrompt);
    if(stopped&&(changed||promptChanged||toolsChanged||grantExpansion))
     return hold('Recovered context from the stopped task is retained, but the requested settings change lacks a verified handoff. The new instruction remains queued for review.');
    if(grantExpansion&&(changed||promptChanged||toolsChanged))return hold('Access expanded together with other runtime settings. The original work remains queued for context review.');
@@ -732,7 +732,8 @@ export async function requestSettingsTransition(input: {
     ...(measured?{detectedOccupancy:measured.usedTokens,...(measured.aggregateTokens===undefined?{}:{aggregateTokens:measured.aggregateTokens}),...(measured.windowTokens===undefined?{}:{contextWindow:measured.windowTokens})}:{}),
     threshold:pressure.threshold,lowWaterMark:pressure.lowWaterMark,sourceRunId:boundary.executionId,sourceActivationIds:coordinationV3.activationIdsAttachedToRun(boundary.executionId,agent.id),scopeKey:row.scope_key,conversationId:agent.conversationId,
     compactionCutoffOrdinal:frozen.canonicalOrdinal,compactionCutoffEventId:frozen.communicationEventId,recentTail:frozen.recentTail,
-    settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptHash,targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),targetToolApprovalsHash,activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{}),
+    settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptCompatibilityHash,
+      targetSystemPromptHash:grantExpansion?systemPromptHash:createHash('sha256').update(targetSystemPrompt).digest('hex'),targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),targetToolApprovalsHash,activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{}),
       diagnostics:{contractChanges,historyProof:'proof' in direct?direct.code:'existing_tail',...('proof' in direct&&(direct.code==='legacy_recovered'||direct.proof.document)?{derivedDirectMessage:direct.proof}:{}),
         ...(recoveredDirectActivationIds.length?{recoveredDirectActivationIds}:{})}},
    });

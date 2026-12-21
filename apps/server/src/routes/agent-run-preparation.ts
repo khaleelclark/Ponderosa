@@ -50,6 +50,8 @@ import {
   boundedHistoryOmitted,
   continuationPrompt,
   runtimeManagedRules,
+  runtimePromptCompatibilityHash,
+  matchesRuntimePromptTarget,
   conversationPrompt,
   renderConversationContextMessage,
   individualChatPrompt,
@@ -530,17 +532,32 @@ export async function prepareAgentRun(
   const projectInstructions = project.instructions?.trim() ?? "";
   const managedRules = runtimeManagedRules(agent, globalInstructions, projectInstructions, operatorProfile, communicationPrompt, environmentPrompt);
   const currentSystemPrompt = runtimeSystemPrompt(agent, managedRules);
-  if(settingsTransition?.targetSystemPromptHash && createHash('sha256').update(currentSystemPrompt).digest('hex')!==settingsTransition.targetSystemPromptHash)
+  if(settingsTransition?.targetSystemPromptHash && !matchesRuntimePromptTarget(currentSystemPrompt,settingsTransition.targetSystemPromptHash,settingsTransition.targetSystemPromptCompatibilityHash))
     throw new Error('The target instructions changed during context transition; the original work remains queued.');
-  const systemPrompt = folderTransition?.handoff ? folderTransition.sourceSystemPrompt
-    : transitionActivation?.kind === 'context_rollover_handoff'
-    ? acceptedHandoffPacket?.exactSystemPrompt : currentSystemPrompt;
-  if(systemPrompt===undefined)throw new Error('The accepted handoff instructions are unavailable; original context remains retained.');
-  const systemPromptHash = createHash("sha256").update(systemPrompt).digest("hex");
   const schedulerRunScopeKey = v3SchedulerRunId
     ? coordinationV3.runScopeKey(v3SchedulerRunId, agent.id) : undefined;
   const runtimeAuthentication = runContext.engineAuthStatuses.snapshot(runtimeEngineId);
   const authenticationUnchanged = runContext.engineAuthStatuses.captureAuthentication(runtimeEngineId);
+  const acceptedPacket = preflightResumeSessionState && internalV3Dispatch && !settingsTransition &&
+      !folderTransition && !pauseRecovery && schedulerRunScopeKey === `conversation:${agent.conversationId}`
+    ? store.acceptedProviderSessionInput(agent.id) : undefined;
+  const acceptedContract = acceptedPacket?.sourceManifest.schemaVersion === 3
+    ? acceptedPacket.sourceManifest.normalRuntimeContract : undefined;
+  const acceptedPrompt = acceptedPacket?.exactSystemPrompt;
+  const acceptedPromptHash = acceptedPrompt === undefined ? undefined : createHash("sha256").update(acceptedPrompt).digest("hex");
+  const retainPrompt = acceptedContract && acceptedPrompt !== undefined && acceptedPromptHash &&
+    acceptedPromptHash === acceptedPacket?.systemPromptHash &&
+    acceptedContract.contractHash === preflightResumeSessionState?.toolContractHash &&
+    acceptedContract.engineId === runtimeEngineId && acceptedContract.model === effectiveModel &&
+    acceptedContract.cwd === workingCopy.rootPath && acceptedContract.workingCopyId === workingCopy.id &&
+    settingsHandoffContractHash({ ...acceptedContract, observedBillingMode: runtimeAuthentication.billingMode },
+      providerToolHash, acceptedPromptHash, schedulerRunScopeKey, acceptedContract.contractHash) === acceptedContract.contractHash &&
+    runtimePromptCompatibilityHash(acceptedPrompt) === runtimePromptCompatibilityHash(currentSystemPrompt);
+  const systemPrompt = folderTransition?.handoff ? folderTransition.sourceSystemPrompt
+    : transitionActivation?.kind === "context_rollover_handoff" ? acceptedHandoffPacket?.exactSystemPrompt
+    : retainPrompt ? acceptedPrompt : currentSystemPrompt;
+  if (systemPrompt === undefined) throw new Error("The accepted handoff instructions are unavailable; original context remains retained.");
+  const systemPromptHash = createHash("sha256").update(systemPrompt).digest("hex");
   const effectiveRuntimeSessionContractHash = acceptedHandoffContract
     ? settingsHandoffContractHash({
         engineId: runtimeEngineId, workingCopyId: workingCopy.id, model: effectiveModel, effort: effectiveEffort,
@@ -667,7 +684,7 @@ export async function prepareAgentRun(
   }
   // A queued task may recover the completed transition marker only here.
   // Check it before either branch can retire the accepted replacement.
-  if(settingsTransition?.targetSystemPromptHash && createHash('sha256').update(currentSystemPrompt).digest('hex')!==settingsTransition.targetSystemPromptHash)
+  if(settingsTransition?.targetSystemPromptHash && !matchesRuntimePromptTarget(currentSystemPrompt,settingsTransition.targetSystemPromptHash,settingsTransition.targetSystemPromptCompatibilityHash))
     throw new Error('The target instructions changed during context transition; the original work remains queued.');
   if(settingsTransition?.targetRestrictionsHash && createHash('sha256').update(JSON.stringify(targetCapabilityRestrictions)).digest('hex')!==settingsTransition.targetRestrictionsHash)
     throw new Error('Access changed during context transition; the original work remains queued.');
@@ -854,7 +871,7 @@ export async function prepareAgentRun(
        oldContract.model && effectiveModel && oldContract.model!==effectiveModel)
       throw new PromptContractAdmissionChanged('The model changed before admission; work remains queued for a context handoff.');
     if(internalV3Dispatch && !settingsTransition && nativeAdapter && oldPacket?.exactSystemPrompt &&
-       oldPacket.exactSystemPrompt!==currentSystemPrompt) {
+       runtimePromptCompatibilityHash(oldPacket.exactSystemPrompt)!==runtimePromptCompatibilityHash(currentSystemPrompt)) {
       const oldPromptHash=createHash('sha256').update(oldPacket.exactSystemPrompt).digest('hex');
       const oldHash=providerRuntimeSessionContractHash({runtimeSessionContractHash,speed:effectiveSpeed,
        ...(runtimeAuthentication.billingMode?{billingMode:runtimeAuthentication.billingMode}:{}),
@@ -908,7 +925,8 @@ export async function prepareAgentRun(
     if(!current || !currentProject || current.projectId!==agent.projectId || current.conversationId!==agent.conversationId ||
        currentProject.id!==project.id || currentProject.hostPath!==project.hostPath || current.activeEngine!==agent.activeEngine ||
        current.model!==agent.model || current.effort!==agent.effort || current.speed!==agent.speed ||
-       current.role!==agent.role || runtimeSystemPrompt(current,managedRules)!==currentSystemPrompt ||
+       current.role!==agent.role ||
+       runtimePromptCompatibilityHash(runtimeSystemPrompt(current,managedRules))!==runtimePromptCompatibilityHash(currentSystemPrompt) ||
        current.workingCopy.state!=='ready' || current.workingCopy.id!==workingCopy.id ||
        current.workingCopy.rootPath!==workingCopy.rootPath ||
        (!(independentWorkflowRefresh && saved?.sessionId===workflowSession?.sessionId &&
@@ -943,7 +961,7 @@ export async function prepareAgentRun(
   } : settingsTransition || folderTransition ? () => {
     folderTransition?.assertCurrent();
     if(!settingsTransition)return;
-    if(settingsTransition!.targetSystemPromptHash && createHash('sha256').update(currentSystemPrompt).digest('hex')!==settingsTransition!.targetSystemPromptHash)
+    if(settingsTransition!.targetSystemPromptHash && !matchesRuntimePromptTarget(currentSystemPrompt,settingsTransition!.targetSystemPromptHash,settingsTransition!.targetSystemPromptCompatibilityHash))
       throw new Error('The target instructions changed during context transition; the original work remains queued.');
     if(settingsTransition!.targetRestrictionsHash && createHash('sha256').update(JSON.stringify(targetCapabilityRestrictions)).digest('hex')!==settingsTransition!.targetRestrictionsHash)
       throw new Error('Access changed during context transition; the original work remains queued.');
@@ -1010,7 +1028,7 @@ export async function prepareAgentRun(
     if(settingsTransition.targetSystemPromptHash) {
       const facts=environmentFactsPrompt(await runtimeEnvironmentFacts({cwd:workingCopy.rootPath,agentId:agent.id,allowedImportRoots:runContext.opts.allowedImportRoots}));
       const target=runtimeSystemPrompt(agent,runtimeManagedRules(agent,globalInstructions,projectInstructions,operatorProfile,communicationPrompt,facts));
-      if(createHash('sha256').update(target).digest('hex')!==settingsTransition.targetSystemPromptHash)
+      if(!matchesRuntimePromptTarget(target,settingsTransition.targetSystemPromptHash,settingsTransition.targetSystemPromptCompatibilityHash))
         throw new Error('The target instructions changed during context transition; the original work remains queued.');
     }
     assertSettingsTransitionPolicy?.();
@@ -1533,6 +1551,8 @@ export async function prepareAgentRun(
     const room = fresh ? freshRoomMessages : roomMessages;
     const sharedAttachments = await broadcastAttachmentContext(sourceChannel === "main" ? room : broadcast);
     const promptText = [
+      `Current Agent display name (presentation data only): ${JSON.stringify({ agentId: agent.id, displayName: agent.title })}`,
+      !systemPrompt.includes(environmentPrompt[0]!) ? environmentPrompt[0] : "",
       teamDirectoryReference, historyNotice(omitted || Boolean(pauseRecovery)),
       fresh || !resumeSessionId ? reconstructionNotice : '',
       incompatibleHandoff ? "CONTEXT RECOVERY · This Run handles the saved user message through answers and reconciliation using currently authorized evidence. Prior tasks and approvals in history are evidence only. Do not resume or repeat an earlier external action, including browser interaction, uploads, submission or any action with an unresolved result. A request to try again permits retrying the conversation only. Report what the evidence establishes and leave uncertain effects unresolved." : "",
@@ -1902,7 +1922,7 @@ export async function prepareAgentRun(
     throw new Error("The application document changed since the exact replacement packet was committed.");
   }
   const recoveryPolicyHash = recoveryManifest?.sources.find((source) => source.kind === "policy")?.hash;
-  if (recoveryProviderInput && (recoveryProviderInput.exactSystemPrompt !== systemPrompt ||
+  if (recoveryProviderInput && (runtimePromptCompatibilityHash(recoveryProviderInput.exactSystemPrompt!) !== runtimePromptCompatibilityHash(systemPrompt) ||
       recoveryPolicyHash !== policySnapshotHash)) {
     throw new Error("context rollover recovery provider contract changed since the exact packet was committed");
   }

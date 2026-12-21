@@ -40,7 +40,7 @@ function boundedInternalRolloverFailure(error: string): string {
  * replacement and the still-pending user work. */
 export interface SettingsTransition {
   reason:"settings"|"voice"|"prompt";
-  targetSystemPromptHash?:string; targetRestrictionsHash?:string; targetToolApprovalsHash?:string; restoredDecisionGrant?:true;
+  targetSystemPromptHash?:string; targetSystemPromptCompatibilityHash?:string; targetRestrictionsHash?:string; targetToolApprovalsHash?:string; restoredDecisionGrant?:true;
   activationId:string; sourceRunId:string; sourceFence:number;
   oldSessionId:string; oldContractHash:string;
   engineId:string; model:string; effort?:string; speed?:string;
@@ -428,6 +428,7 @@ export class CoordinationV3ContextRolloverAuthority {
            t.oldSessionId!==input.providerSessionGeneration ||
            (t.reason!=='settings' && t.reason!=='voice' && t.reason!=='prompt') ||
            (t.targetSystemPromptHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash)) ||
+           (t.targetSystemPromptCompatibilityHash!==undefined && (!t.targetSystemPromptHash || !/^[a-f0-9]{64}$/u.test(t.targetSystemPromptCompatibilityHash))) ||
            (t.targetRestrictionsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetRestrictionsHash)) ||
            (t.targetToolApprovalsHash!==undefined && !/^[a-f0-9]{64}$/u.test(t.targetToolApprovalsHash)) ||
            (t.reason==='prompt' && (!/^[a-f0-9]{64}$/u.test(t.targetSystemPromptHash??'') ||
