@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { AgentStore, CapabilityPolicyStore, CoordinationV3Store } from '@ponderosa/agents';
+import { AgentStore, CapabilityPolicyStore, CoordinationV3Store, WorkspaceStore } from '@ponderosa/agents';
 import { runtimeRestrictions } from '@ponderosa/core';
 import { boundedFrozenSeedHistory, communicationSeedProvenance, renderSeedHistoryMessage } from '@ponderosa/core/seed-history';
 
@@ -246,7 +246,9 @@ test('settings transition preserves pending work and isolates replacement confir
   const request={projectId:agent.projectId,agentId:agent.id,oldProviderSessionId:session,providerSessionGeneration:session,
     threshold:150000,lowWaterMark:90000,sourceRunId:run,sourceActivationIds:[priorTask],scopeKey:scope,conversationId:agent.conversationId,
     compactionCutoffOrdinal:bound.canonicalOrdinal,compactionCutoffEventId:bound.communicationEventId,recentTail:bound.recentTail,settingsTransition:transition};
-  const coordination=new CoordinationV3Store(db);
+  const workspace = new WorkspaceStore(path.join(f.root, 'settings-transition'));
+  t.after(() => workspace.close());
+  const coordination=new CoordinationV3Store(db,{canonicalTaskDecisions: runIds => workspace.decisionsForRuns(runIds)});
   assert.throws(()=>coordination.requestContextRollover({...request,settingsTransition:{...transition,sourceFence:2}}),/source or pending work changed/);
   assert.throws(()=>coordination.requestContextRollover({...request,settingsTransition:{...transition,authorizationOriginRunId:undefined}}),/Invalid exact/);
   for (const mutation of [
@@ -313,7 +315,11 @@ test('settings transition preserves pending work and isolates replacement confir
   db.prepare("UPDATE context_rollovers SET state='session_retiring', handoff_event_id='synthetic-handoff' WHERE id=?").run(first.rollover.id);
   db.exec('SAVEPOINT decision_rollover');
   try {
-    const decision = randomUUID();
+    const decision = workspace.createDecision({
+      idempotencyKey: 'exact-retirement-decision', projectId: agent.projectId, agentId: agent.id,
+      runId: run, coordinationRunId: run, mode: 'text', question: 'How should the task continue?',
+      options: [], allowOther: true, blocking: true,
+    }).id;
     db.prepare(`INSERT INTO required_reply_obligations
       (run_id,source_activation_id,project_id,agent_id,scope_key,reply_authority_json,attempt_count,state,created_at,updated_at,delivery_phase,blocking_decision_id)
       VALUES(?,?,?,?,?, '{"intent":"direct_to_user"}',0,'pending',?,?,'initial',?)`)
@@ -323,8 +329,31 @@ test('settings transition preserves pending work and isolates replacement confir
     db.prepare("INSERT INTO activation_sources VALUES(?,'task_decision',?)").run(competing,decision);
     db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({decision:{id:decision}}),competing);
     assert.equal(prepare().state,'session_retiring','An unrelated activation cannot release the reserved transition');
+    const response = { text: 'Use the exact approved answer.', respondedAt: now };
+    const messageId = `decision:${decision}:response`;
+    const payload = { decision: { id: decision, response } };
+    db.exec('SAVEPOINT pending_decision');
+    try {
+      db.prepare("INSERT INTO activation_sources VALUES(?,'message',?)").run(competing,messageId);
+      db.prepare('UPDATE agent_activations SET dedupe_key=?,payload_json=? WHERE id=?')
+        .run(`message:${messageId}`,JSON.stringify(payload),competing);
+      assert.equal(prepare().state,'session_retiring','A pending host Decision cannot authorize even a matching delivery identity');
+    } finally { db.exec('ROLLBACK TO pending_decision; RELEASE pending_decision'); }
+    workspace.resolveDecision(decision,response);
     db.prepare("INSERT INTO activation_sources VALUES(?,'task_decision',?)").run(pending,decision);
-    db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({decision:{id:decision}}),pending);
+    db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify(payload),pending);
+    assert.equal(prepare().state,'session_retiring','The reserved activation still lacks the host response delivery identity');
+
+    const answer = coordination.enqueueMessageActivation({
+      projectId: agent.projectId, agentId: agent.id, scopeKey: scope, kind: 'human', messageId, payload, now,
+    });
+    assert.notEqual(answer,pending,'The answer can be queued separately from the original reservation');
+    coordination.attachTaskDecisionWake(decision,answer,now,run);
+    db.prepare("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.decision.response.text','Different answer') WHERE id=?").run(answer);
+    assert.equal(prepare().state,'session_retiring','The answer text must match the canonical response');
+    db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify(payload),answer);
+    assert.equal(new CoordinationV3Store(db).prepareContextRolloverContinuation({id:first.rollover.id}).state,
+      'session_retiring','A reader without canonical Decision authority must stay parked');
     const capability = new CapabilityPolicyStore(db);
     const expanded = runtimeRestrictions(capability.resolveForAgent(agent.id),'codex');
     capability.put({scopeKind:'chat',scopeId:agent.conversationId,expectedRevision:0,restrictedCapabilityIds:['browser.interact']});

@@ -15,7 +15,7 @@ import type Database from "better-sqlite3";
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from "@ponderosa/core/seed-history";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import { REQUEST_SOURCE_LINEAGE_CTE } from "./coordination-v3-request-lineage.js";
-import type { ContextRolloverState, ContextRolloverV3 } from "./coordination-v3-types.js";
+import type { ContextRolloverState, ContextRolloverV3, CoordinationV3StoreOptions } from "./coordination-v3-types.js";
 import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanonicalRefresh } from "./coordination-v3-canonical-refresh.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
@@ -95,6 +95,7 @@ export class CoordinationV3ContextRolloverAuthority {
     private readonly sqlite: Database.Database,
     private readonly createActivation: (input: CreateActivationV3Input) => string,
     private readonly recoveryAuthority: () => CoordinationV3ContextRecoveryAuthority,
+    private readonly canonicalTaskDecisions: CoordinationV3StoreOptions["canonicalTaskDecisions"],
   ) {}
 
   /** The original handoff Activation is retained as durable transition
@@ -1380,7 +1381,8 @@ export class CoordinationV3ContextRolloverAuthority {
    * an answer wake must name that blocker in both provenance and payload. */
   private hasOutstandingDecisionWait(r: ContextRolloverV3, activationId?: string, ignoreQueuedAnswers = false): boolean {
     if (this.inheritedTaskIsTerminal(r)) return false;
-    return Boolean(this.sqlite.prepare(`SELECT 1 FROM required_reply_obligations origin
+    const blockers = this.sqlite.prepare(`SELECT DISTINCT latest.run_id, latest.blocking_decision_id
+      FROM required_reply_obligations origin
       JOIN scheduler_runs source_run ON source_run.id = origin.run_id AND source_run.status <> 'cancelled'
       JOIN agents owner ON owner.id = origin.agent_id AND owner.deleted_at IS NULL
       JOIN required_reply_obligations latest ON latest.source_activation_id = origin.source_activation_id
@@ -1399,14 +1401,40 @@ export class CoordinationV3ContextRolloverAuthority {
           JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
           WHERE wake.id = ? AND wake.agent_id = latest.agent_id AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
             AND provenance.source_id = latest.blocking_decision_id AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id))
-        AND (? = 0 OR NOT EXISTS (SELECT 1 FROM agent_activations wake
-          JOIN activation_sources provenance ON provenance.activation_id = wake.id AND provenance.source_kind = 'task_decision'
-          WHERE wake.kind = 'human_message' AND wake.agent_id = latest.agent_id
-            AND wake.project_id = latest.project_id AND wake.scope_key = latest.scope_key
-            AND provenance.source_id = latest.blocking_decision_id
-            AND json_extract(wake.payload_json, '$.decision.id') = provenance.source_id
-            AND ${transitionUnsubmittedActivationSql('wake')})) LIMIT 1`)
-      .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, activationId ?? null, ignoreQueuedAnswers ? 1 : 0));
+      `).all(r.sourceRunId, r.agentId, r.projectId, r.scopeKey, activationId ?? null, activationId ?? null) as Array<{ run_id: string; blocking_decision_id: string }>;
+    return ignoreQueuedAnswers
+      ? blockers.some(blocker => !this.hasQueuedCanonicalDecisionAnswer(r, blocker.run_id, blocker.blocking_decision_id))
+      : blockers.length > 0;
+  }
+
+  /** A different wake may unblock this reservation only with the exact
+   * response persisted by the host and its canonical delivery identity. */
+  private hasQueuedCanonicalDecisionAnswer(r: ContextRolloverV3, ownerRunId: string, decisionId: string): boolean {
+    if (!this.canonicalTaskDecisions) return false;
+    const messageId = `decision:${decisionId}:response`;
+    const wake = this.sqlite.prepare(`SELECT json_extract(wake.payload_json, '$.decision.response') AS response
+      FROM agent_activations wake
+      JOIN activation_sources task ON task.activation_id = wake.id AND task.source_kind = 'task_decision'
+      JOIN activation_sources message ON message.activation_id = wake.id AND message.source_kind = 'message'
+      WHERE wake.kind = 'human_message' AND wake.agent_id = ? AND wake.project_id = ? AND wake.scope_key = ?
+        AND task.source_id = ? AND json_extract(wake.payload_json, '$.decision.id') = task.source_id
+        AND message.source_id = ? AND wake.dedupe_key = ?
+        AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id = wake.id
+          AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','settings_transition_reservation_wait'))
+        AND ${transitionUnsubmittedActivationSql('wake')}`)
+      .get(r.agentId, r.projectId, r.scopeKey, decisionId, messageId, `message:${messageId}`) as { response: string | null } | undefined;
+    if (!wake?.response) return false;
+    try {
+      const origins = new Set(taskOriginRunIds(this.sqlite, ownerRunId));
+      const decision = this.canonicalTaskDecisions(origins).find(d => d.id === decisionId);
+      if (!decision?.blocking || !decision.coordinationRunId || !origins.has(decision.coordinationRunId) ||
+          decision.agentId !== r.agentId || decision.projectId !== r.projectId ||
+          (decision.conversationId ? `conversation:${decision.conversationId}` : `agent:${decision.agentId}`) !== r.scopeKey ||
+          !decision.response || (decision.status !== 'resolved' && !(decision.status === 'cancelled' && decision.response.skipped))) return false;
+      return stableJson(JSON.parse(wake.response)) === stableJson(decision.response);
+    } catch {
+      return false;
+    }
   }
 
   private hasOwnedDelegation(r: ContextRolloverV3, outstanding = false): boolean {

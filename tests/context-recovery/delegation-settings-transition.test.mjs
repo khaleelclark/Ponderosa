@@ -96,6 +96,7 @@ for (const mode of ['settled','open join','open decision','worker question','rac
    assert.equal((await turns()).length,5);
    holdReplacement=false;
   }
+  let decisionWakeId;
   if(waitForLastWorker){
    await until(()=>store.sqlite.prepare("SELECT id FROM context_rollovers WHERE agent_id=? AND state='session_retiring'").get(lead.id),'durable retirement wait',12_000);
    await f.settled(lead.id);
@@ -124,13 +125,26 @@ for (const mode of ['settled','open join','open decision','worker question','rac
     await f.reopen();
     assert.equal(store.sqlite.prepare("SELECT state FROM context_rollovers WHERE agent_id=?").get(lead.id).state,'session_retiring');
     assert.equal((await turns()).length,5,'unanswered Decision still owns the wait after restart');
-    f.ok(await f.api('POST',`/api/decisions/${decision.id}/respond`,{text:'Exact decision: mark the last result failed.'}));
+    const response=f.ok(await f.api('POST',`/api/decisions/${decision.id}/respond`,{text:'Exact decision: mark the last result failed.'}));
+    const wake=store.sqlite.prepare(`SELECT wake.id,wake.payload_json,json_extract(handoff.payload_json,'$.settingsTransition.activationId') AS reserved
+      FROM agent_activations wake JOIN activation_sources task ON task.activation_id=wake.id AND task.source_kind='task_decision'
+      JOIN activation_sources message ON message.activation_id=wake.id AND message.source_kind='message'
+      JOIN context_rollovers r ON r.agent_id=wake.agent_id
+      JOIN activation_sources source ON source.source_kind='context_rollover' AND source.source_id=r.id
+      JOIN agent_activations handoff ON handoff.id=source.activation_id AND handoff.kind='context_rollover_handoff'
+      WHERE wake.agent_id=? AND task.source_id=? AND message.source_id=? AND wake.dedupe_key=?`)
+     .get(lead.id,decision.id,`decision:${decision.id}:response`,`message:decision:${decision.id}:response`);
+    assert.ok(wake?.reserved);
+    assert.notEqual(wake.id,wake.reserved);
+    assert.deepEqual(JSON.parse(wake.payload_json).decision.response,response.response);
+    decisionWakeId=wake.id;
    }
   }
   const replacement=await nextTurn(6,'replacement verification after dependencies settle');
   assert.notEqual(replacement.params.threadId,leadThread);
   assert.doesNotMatch(JSON.stringify(replacement),/Exact report [1-3] earned/);
   assert.ok(wakes().every(wake=>wake.state==='pending'));
+  if(decisionWakeId)assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(decisionWakeId).state,'pending');
   await native.sendAnswer('Reconstructed and verified.',replacement.params.threadId);
   const delivered=[];
   let next=7;

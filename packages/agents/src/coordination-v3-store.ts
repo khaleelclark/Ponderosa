@@ -281,6 +281,7 @@ export class CoordinationV3Store {
       sqlite,
       input => this.createActivation(input),
       () => this.contextRecovery,
+      options.canonicalTaskDecisions,
     );
     this.support = new CoordinationV3StoreSupport(sqlite);
     this.requestRecoveryAuthority = new CoordinationV3RequestRecoveryAuthority(sqlite);
