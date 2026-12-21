@@ -164,7 +164,9 @@ export function createOperationalNotifications(context: OperationalNotifications
   };
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
   const dirtyCoordinationProjects = new Set<string | undefined>();
-  const coordinationPasses = new Map<string | undefined, Generator<"page" | void> | undefined>();
+  type CoordinationSlice = "page" | "retained-page" | void;
+  const coordinationPasses = new Map<string | undefined, Generator<CoordinationSlice> | undefined>();
+  const coordinationRepairReady = new Map<string | undefined, () => void>();
   let activeCoordinationProject: string | undefined | null = null;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
@@ -307,7 +309,7 @@ export function createOperationalNotifications(context: OperationalNotifications
       }
     }
   }
-  function* reconcileRetainedCoordinationNotices(projectId: string | undefined, retiredOnly = false): Generator<"page" | void> {
+  function* reconcileRetainedCoordinationNotices(projectId: string | undefined, retiredOnly = false): Generator<CoordinationSlice> {
     let examined = 0;
     let retiredNoticeUpdated = false;
     const refreshRetiredNotices = () => {
@@ -324,7 +326,7 @@ export function createOperationalNotifications(context: OperationalNotifications
         if (examined++ === attentionPageSize) {
           refreshRetiredNotices();
           examined = 1;
-          yield "page";
+          yield retiredOnly ? "retained-page" : "page";
         }
         yield;
         if (coordinationNotificationsStopped) return;
@@ -367,7 +369,7 @@ export function createOperationalNotifications(context: OperationalNotifications
       refreshRetiredNotices();
     }
   }
-  function* coordinationAttentionNotifications(projectId: string | undefined): Generator<"page" | void> {
+  function* coordinationAttentionNotifications(projectId: string | undefined): Generator<CoordinationSlice> {
     yield* reconcileRetainedCoordinationNotices(projectId, true);
     let failed = false;
     if (projectId) {
@@ -375,6 +377,7 @@ export function createOperationalNotifications(context: OperationalNotifications
       for (;;) {
         const changes = coordinationV3.coordinationAttentionChanges(projectId, after, attentionPageSize);
         if (!changes.length) break;
+        if (after) yield "page";
         for (const change of changes) {
           yield;
           if (coordinationNotificationsStopped) return;
@@ -397,7 +400,6 @@ export function createOperationalNotifications(context: OperationalNotifications
             context.logError({ err, projectId }, "Exact workflow notification reconciliation failed");
           }
         }
-        yield "page";
       }
     }
     if (!failed) yield* reconcileRetainedCoordinationNotices(projectId);
@@ -422,7 +424,7 @@ export function createOperationalNotifications(context: OperationalNotifications
             try {
               // Yield between inspections and rotate Projects between pages.
               next = pass.next();
-              while (!next.done && next.value !== "page" && !coordinationNotificationsStopped) {
+              while (!next.done && next.value === undefined && !coordinationNotificationsStopped) {
                 await setImmediate();
                 if (!coordinationNotificationsStopped) next = pass.next();
               }
@@ -434,6 +436,10 @@ export function createOperationalNotifications(context: OperationalNotifications
             if (coordinationNotificationsStopped) {
               pass.return(undefined);
               break;
+            }
+            if (next?.value !== "retained-page") {
+              coordinationRepairReady.get(nextProject)?.();
+              coordinationRepairReady.delete(nextProject);
             }
             if (next && !next.done) coordinationPasses.set(nextProject, pass);
             else if (dirtyCoordinationProjects.delete(nextProject)) coordinationPasses.set(nextProject, undefined);
@@ -454,8 +460,15 @@ export function createOperationalNotifications(context: OperationalNotifications
       coordinationRepairWork = (async () => {
         try {
           const projects = store.listProjects().map(project => project.id);
-          await Promise.all([...new Set([...projects, ...workspace.coordinationNotificationProjectIds(),
-            ...coordinationV3.coordinationAttentionPendingProjects()])].map(scheduleCoordinationAttentionNotifications));
+          const initialProjects = new Set([...projects, ...workspace.coordinationNotificationProjectIds(),
+            ...coordinationV3.coordinationAttentionPendingProjects()]);
+          // Close retained notices first and allow one exact slice per Project.
+          // New exact changes can keep arriving throughout the historical sweep.
+          await Promise.all([...initialProjects].map(projectId => new Promise<void>(resolve => {
+            coordinationRepairReady.set(projectId, resolve);
+            void scheduleCoordinationAttentionNotifications(projectId);
+          })));
+          if (coordinationNotificationsStopped) return;
           const repairs = new Map(projects.map(projectId => [projectId, inspectCoordinationCandidates(projectId,
             coordinationV3.coordinationAttentionCandidatePages(projectId, attentionPageSize))]));
           while (!coordinationNotificationsStopped && repairs.size) {
@@ -509,6 +522,8 @@ export function createOperationalNotifications(context: OperationalNotifications
     for (const pass of coordinationPasses.values()) pass?.return(undefined);
     coordinationPasses.clear();
     dirtyCoordinationProjects.clear();
+    for (const ready of coordinationRepairReady.values()) ready();
+    coordinationRepairReady.clear();
     await Promise.allSettled([coordinationNotificationWork, coordinationRepairWork]);
   };
   const reconcileContextRolloverFormatNotifications = (): void => {

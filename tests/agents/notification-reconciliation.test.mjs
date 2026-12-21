@@ -210,7 +210,8 @@ test('stale-notice cleanup yields and stops resolving when the project changes',
 test('stop joins queued or yielded work and prevents any further store reads', async t => {
   const queued = notifications(t); queued.add('p', 'p');
   const work = queued.ops.scheduleCoordinationAttentionNotifications('p');
-  await queued.ops.stopCoordinationAttentionNotifications(); await work;
+  const repair = queued.ops.reconcileCoordinationAttentionNotifications();
+  await queued.ops.stopCoordinationAttentionNotifications(); await Promise.all([work, repair]);
   assert.equal(queued.inspected.length, 0);
   await queued.ops.scheduleCoordinationAttentionNotifications('p'); assert.equal(queued.inspected.length, 0);
   const running = notifications(t); running.add('p', 'a'); running.add('p', 'b');
@@ -1130,20 +1131,98 @@ for(const shape of ['shared Chat','distinct Chats','Chatless recipients']){
   await interrupted;
   workspace.close();store.close();
   store=new AgentStore(root);workspace=new WorkspaceStore(root);bind();reset();
+  const inspectAfterRestart=ops.agentWorkProjection.inspect.bind(ops.agentWorkProjection);
+  ops.agentWorkProjection.inspect=input=>{
+   if(input.focusId==='request:missed-change')assert.equal(note('before-restart')?.status,'open');
+   return inspectAfterRestart(input);
+  };
   let finished=false;
   const start=performance.now();
   const repair=ops.reconcileCoordinationAttentionNotifications().then(()=>{finished=true;});
   await ops.scheduleCoordinationAttentionNotifications(project.id);
   assert.equal(note('before-restart')?.status,'open');
   assert.equal(finished,false);
-  assert.equal(note('missed-change'),undefined);
-  const readyBeforeRepair={...counts(),ms:Math.round(performance.now()-start)};
-  assert.ok(readyBeforeRepair.scopeSeeks<20);
+  const routineWakeComplete={...counts(),ms:Math.round(performance.now()-start)};
+  assert.ok(routineWakeComplete.scopeSeeks<20);
   await repair;
   assert.equal(note('missed-change')?.status,'open');
-  t.diagnostic(JSON.stringify({shape,readyBeforeRepair,finishedRepair:{...counts(),ms:Math.round(performance.now()-start)}}));
+  t.diagnostic(JSON.stringify({shape,routineWakeComplete,finishedRepair:{...counts(),ms:Math.round(performance.now()-start)}}));
   assert.equal(retiredReads,0);
   assert.ok(scopeSeeks>=(shape==='shared Chat'?1:20_000));
   assert.deepEqual(errors,[]);
  });
 }
+
+test('historical repair progresses while another Project keeps producing exact changes', async t => {
+ const root=mkdtempSync(path.join(tmpdir(),'ponderosa-attention-repair-liveness-'));
+ const store=new AgentStore(root), workspace=new WorkspaceStore(root);
+ const coordination=new CoordinationV3Store(store.sqlite);
+ const errors=[];
+ const ops=createOperationalNotifications({store,workspace,coordinationV3:coordination,
+  publishWorkspaceSince(){},logError(meta){errors.push(meta.err);}});
+ t.after(async()=>{
+  await ops.stopCoordinationAttentionNotifications();
+  workspace.close();store.close();rmSync(root,{recursive:true,force:true});
+ });
+ const setup=title=>{
+  const project=store.createProject({label:title,hostPath:root,defaultEngine:'codex'});
+  const chat=store.createConversation(project.id,{title});
+  const owner=store.createAgent(project.id,{title:'Owner',engine:'codex',conversationId:chat.id});
+  const worker=store.createAgent(project.id,{title:'Worker',engine:'codex',conversationId:chat.id});
+  return {project,chat,owner,worker};
+ };
+ const quiet=setup('Quiet Project'), busy=setup('Busy Project');
+ const fail=({project,chat,worker},id,owner)=>{
+  coordination.coordinate({projectId:project.id,conversationId:chat.id,
+   ...(owner?{requesterAgentId:owner.id}:{}),actorScope:owner?'agent:'+owner.id:'user:local-operator',
+   idempotencyKey:randomUUID(),requests:[{requestId:id,recipientAgentId:worker.id,
+    lifetime:{kind:'indefinite'},payload:{text:'Fixture work'}}]},at);
+  assert.equal(coordination.updateRequest({requestId:id,updateId:randomUUID(),kind:'failed',
+   actor:{kind:'agent',id:worker.id},payload:{text:'Fixture failure'},now:at}).state,'failed');
+ };
+ const note=id=>workspace.getNotificationByDedupeKey('coordination-attention:request:'+id);
+ const ack=coordination.acknowledgeCoordinationAttentionChange.bind(coordination);
+ const clearMarkers=projectId=>{
+  for(const change of coordination.coordinationAttentionChanges(projectId,0,200))ack(projectId,change.sequence);
+ };
+ clearMarkers(quiet.project.id);
+ clearMarkers(busy.project.id);
+ fail(quiet,'missing-marker');
+ clearMarkers(quiet.project.id);
+ fail(busy,'busy-0',busy.owner);
+
+ const arrivals=257;
+ let acknowledged=0, whenRepaired;
+ const create=workspace.createNotification.bind(workspace);
+ workspace.createNotification=(input,...args)=>{
+  if(input.workContext?.recordId==='missing-marker'&&whenRepaired===undefined){
+   whenRepaired={acknowledged,pending:coordination.coordinationAttentionPendingProjects().includes(busy.project.id)};
+  }
+  return create(input,...args);
+ };
+ coordination.acknowledgeCoordinationAttentionChange=(projectId,sequence)=>{
+  ack(projectId,sequence);
+  if(projectId!==busy.project.id)return;
+  acknowledged++;
+  if(acknowledged<arrivals)fail(busy,'busy-'+acknowledged,busy.owner);
+ };
+ const repair=ops.reconcileCoordinationAttentionNotifications();
+ await repair;
+ await ops.scheduleCoordinationAttentionNotifications(busy.project.id);
+ assert.equal(note('missing-marker')?.status,'open');
+ t.diagnostic(JSON.stringify({whenRepaired,acknowledged}));
+ assert.ok(whenRepaired?.pending&&whenRepaired.acknowledged<arrivals,
+  'the quiet action is repaired before the busy producer stops');
+ assert.equal(acknowledged,arrivals);
+ assert.deepEqual(coordination.coordinationAttentionPendingProjects(),[]);
+
+ ops.startCoordinationAttentionNotifications();
+ await ops.reconcileCoordinationAttentionNotifications();
+ fail(quiet,'missed-wake');
+ const waitStarted=performance.now();
+ await until(()=>note('missed-wake')?.status==='open'&&coordination.coordinationAttentionPendingProjects().length===0,
+  'durable marker recovers without an explicit wake',4000);
+ t.diagnostic(JSON.stringify({missedWakeRecoveredMs:Math.round(performance.now()-waitStarted)}));
+ assert.equal(workspace.listNotificationPage({limit:10}).openActionCount,2);
+ assert.deepEqual(errors,[]);
+});
