@@ -563,11 +563,18 @@ export function registerArtifactRoutes(
     async (request, reply) => {
       const agent = store.getAgentDetail(request.params.id, 1, false)?.agent;
       if (!agent) return reply.code(404).send({ error: "agent not found" });
-      const artifact = store.getArtifact(agent.id, request.params.aid);
-      if (!artifact) return reply.code(404).send({ error: "artifact not found" });
+      const artifact = store.getArtifact(agent.id, request.params.aid) ??
+        store.getArtifactPage(agent.id, { focusId: request.params.aid, limit: 1 }).items[0];
+      if (!artifact || artifact.id !== request.params.aid) return reply.code(404).send({ error: "artifact not found" });
       const managed = store.getProjectArtifact(agent.projectId, artifact.id);
       if (!managed?.size || !managed.sha256) {
         return reply.code(404).send({ error: "artifact content not found" });
+      }
+      if (artifact.requestResult) {
+        const runtime = assets.authoritativeRuntimeArtifactMetadataById(agent.projectId, artifact.id);
+        if (!runtime || !managedProjectArtifactAgreesWithRuntime(managed, runtime)) {
+          return reply.code(404).send({ error: "artifact content not found" });
+        }
       }
       const transfer = beginArtifactTransfer(
         agent.projectId,

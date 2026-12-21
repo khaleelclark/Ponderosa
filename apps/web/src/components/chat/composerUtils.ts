@@ -1,8 +1,8 @@
 import { parseNativeTurnCommand } from "@ponderosa/core";
 import {
   ASSET_MEDIA_TYPES,
-  INLINE_TEXT_MAX_CODE_POINTS,
-  unicodeCodePointLength,
+  normalizeCanonicalText,
+  shouldBackTextWithArtifact,
 } from "@ponderosa/core";
 import type {
   AssetLimitsDto,
@@ -555,7 +555,7 @@ export function canSubmitComposerText(input: {
 }
 
 export function shouldExtractLongPaste(value: string): boolean {
-  return unicodeCodePointLength(value) > INLINE_TEXT_MAX_CODE_POINTS;
+  return shouldBackTextWithArtifact(normalizeCanonicalText(value).trim());
 }
 
 export function composerSubmissionText(

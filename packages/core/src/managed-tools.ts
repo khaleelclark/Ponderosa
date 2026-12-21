@@ -1,6 +1,6 @@
 import { DECISION_MAX_QUESTIONS, DECISION_QUESTION_MAX_CODE_POINTS } from "./decision-questions.js";
 import type { RuntimeDynamicToolSpec } from "./adapter.js";
-import { LONG_TEXT_MAX_UTF8_BYTES } from "./text-policy.js";
+import { LONG_TEXT_MAX_UTF8_BYTES, MESSAGE_ARTIFACT_MIN_CODE_POINTS } from "./text-policy.js";
 
 export const REQUEST_UPDATE_TOOL_KINDS = ["progress", "waiting_dependency", "dependency_resolved", "question", "answer", "completed", "blocked", "failed", "cancelled", "superseded"] as const;
 
@@ -199,7 +199,7 @@ export const PONDEROSA_UPDATE_REQUEST_TOOL: RuntimeDynamicToolSpec = {
         enum: REQUEST_UPDATE_TOOL_KINDS,
         description: "completed: recipient result/reply; question: recipient blocking follow-up; answer: original requester's correlated response.",
       },
-      text: { type: "string", description: `Canonical report text. UTF-8 content above 10,000 Unicode code points is stored as a durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} bytes.` },
+      text: { type: "string", description: `Canonical report text. Canonical content at or above ${MESSAGE_ARTIFACT_MIN_CODE_POINTS.toLocaleString("en-US")} Unicode code points is stored as a durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} bytes.` },
       question: { type: "string", minLength: 1, description: `Common blocking follow-up to the original requester. Long UTF-8 content is artifact-backed; maximum ${LONG_TEXT_MAX_UTF8_BYTES} bytes.` },
       inReplyToUpdateId: { type: "string", minLength: 1, maxLength: 200, description: "Required for kind answer. Copy the exact inReplyToUpdateId from the coordination_question Activation." },
     },
@@ -276,7 +276,7 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         const: "next_run",
         description: "Omit for immediate communication.",
       },
-      text: { type: "string", minLength: 1, description: `Complete message text. Content above 10,000 Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
+      text: { type: "string", minLength: 1, description: `Complete message text. Canonical content at or above ${MESSAGE_ARTIFACT_MIN_CODE_POINTS.toLocaleString("en-US")} Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
       terminalResults: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
         description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. Write a concise milestone with the project name, change and verification. The server adds exact result links and records coverage atomically. Keep raw worker output in its trace. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",

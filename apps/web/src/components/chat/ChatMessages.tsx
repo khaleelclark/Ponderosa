@@ -622,7 +622,10 @@ const ChatMarkdown = memo(function ChatMarkdown({
 
 export function CommunicationDocumentCard({ document, projectId, fileScope }: { document: CommunicationDocumentReference; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
   if (document.presentation === "inline") return <></>;
-  return <ChatDocumentCard document={document} renderMarkdown={(content) => <ChatMarkdown projectId={projectId} fileScope={fileScope}>{content}</ChatMarkdown>} />;
+  const displayDocument = document.title === "Pasted text" && document.authorUserId
+    ? { ...document, title: "Full message" }
+    : document;
+  return <ChatDocumentCard document={displayDocument} renderMarkdown={(content) => <ChatMarkdown projectId={projectId} fileScope={fileScope}>{content}</ChatMarkdown>} />;
 }
 
 type ChatMessageBodyProps = {
@@ -648,9 +651,14 @@ type ChatMessageBodyProps = {
 
 export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
   const document = props.document;
-  return document?.presentation === "inline"
-    ? <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />
-    : <MarkdownMessageBody {...props} />;
+  if (document?.presentation === "inline") {
+    return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />;
+  }
+  const pointer = document && `\n\nFull message: ponderosa://artifact/${document.artifactId}`;
+  const text = pointer && props.text.endsWith(pointer)
+    ? props.text.slice(0, -pointer.length).replace(/^Message preview \(first [\d,]+ UTF-8 bytes\):\n/u, "")
+    : props.text;
+  return <MarkdownMessageBody {...props} text={text} />;
 }
 
 function StoredMarkdownMessage({ document, body }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps }): JSX.Element {
@@ -668,7 +676,12 @@ function StoredMarkdownMessage({ document, body }: { document: CommunicationDocu
   if (query.isError) return <Alert severity="error" action={<Button onClick={() => void query.refetch()}>Try again</Button>}>
     Reply text is unavailable.
   </Alert>;
-  return <MarkdownMessageBody {...body} text={query.data} collapseLongMessage />;
+  return <>
+    <MarkdownMessageBody {...body} text={query.data} collapseLongMessage />
+    <Button className="chat-text-navigation" size="small" component="a" href={document.downloadUrl} download>
+      Download full message
+    </Button>
+  </>;
 }
 
 function MarkdownMessageBody({ text, citations, collaborationRecipients, agentMentions, collapseLongMessage = true, agentIdForHandle, agentMentionForHandle, onOpenAgent, onOpenBroadcast, previewScope, fileScope, projectId, operatorHandle, openWebLinksExternally, compactMarkdown = false, smallText = false, artifactSource }: ChatMessageBodyProps): JSX.Element {

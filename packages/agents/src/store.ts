@@ -2229,6 +2229,10 @@ export class AgentStore extends AgentEventSessionFacade {
     this.communicationProjectionLedger.configureManagedArtifactAttachmentMetadataAuthority(authority);
   }
 
+  communicationAttachmentsForOperator(projectId: string, artifactIds: readonly string[]) {
+    return this.artifactCatalog.communicationAttachmentsForOperator(projectId, artifactIds);
+  }
+
   getProjectArtifactAccess(projectId: string, artifactIdValue: string): ManagedArtifactAccess | undefined {
     return this.artifactCatalog.getProjectArtifactAccess(projectId, artifactIdValue);
   }

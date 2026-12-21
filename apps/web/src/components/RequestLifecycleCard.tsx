@@ -8,7 +8,6 @@ import {
   Button,
   Chip,
   CircularProgress,
-  Paper,
   Stack,
   Typography,
 } from "@mui/material";
@@ -24,6 +23,7 @@ import { ApiRequestError } from "../api/types";
 import { queryKeys } from "../queryKeys";
 import { useWorkspaceReadOnly } from "./WorkspaceReadOnlyContext";
 import { ConfirmDialog } from "./ConfirmationDialogs";
+import { ChatAttachments } from "./chat/ChatAttachments";
 
 const UPDATE_PREVIEW_CHARACTERS = 900;
 
@@ -59,64 +59,16 @@ function textWithoutArtifactPointer(
   text: string | undefined,
   artifacts: CoordinationRequestArtifactDto[],
 ): string | undefined {
-  if (!text || artifacts.length === 0) return text;
-  const withoutPointer = text
-    .replace(
-      /(?:Full (?:question|result):\s*)?ponderosa:\/\/artifact\/[A-Za-z0-9._:-]+/gu,
-      "",
-    )
-    .trim();
-  return withoutPointer || undefined;
-}
-
-function ResultArtifact({
-  artifact,
-}: {
-  artifact: CoordinationRequestArtifactDto;
-}): JSX.Element {
-  return (
-    <Paper variant="outlined" sx={{ mt: 1, p: 1.25 }}>
-      <Stack
-        direction={{ xs: "column", sm: "row" }}
-        spacing={1}
-        sx={{ alignItems: { xs: "stretch", sm: "center" } }}
-      >
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Typography variant="subtitle2">{artifact.title || "Request Result"}</Typography>
-          <Typography variant="caption" color="text.secondary">
-            {artifact.mediaType} · {artifact.byteLength.toLocaleString()} bytes
-          </Typography>
-        </Box>
-        {artifact.previewUrl ? (
-          <Button color="inherit" variant="text"
-            component="a"
-            href={artifact.previewUrl}
-            target="_blank"
-            rel="noreferrer"
-            size="small"
-            aria-label={`Open Result ${artifact.title || artifact.id}`}
-          >
-            Open Result
-          </Button>
-        ) : null}
-        {artifact.downloadUrl ? (
-          <Button
-            component="a"
-            href={artifact.downloadUrl}
-            size="small"
-            aria-label={`Download Result ${artifact.title || artifact.id}`}
-          >
-            Download
-          </Button>
-        ) : null}
-      </Stack>
-      {!artifact.previewUrl && !artifact.downloadUrl ? (
-        <Alert severity="warning" sx={{ mt: 1 }}>
-          This result artifact is no longer available.
-        </Alert>
-      ) : null}
-    </Paper>
-  );
+  if (!text) return text;
+  for (const artifact of artifacts) {
+    const pointer = `ponderosa://artifact/${artifact.id}`;
+    for (const label of ["Full result: ", "Full question: "]) {
+      const line = label + pointer;
+      if (text === line) return undefined;
+      if (text.endsWith(`\n\n${line}`)) return text.slice(0, -line.length).trimEnd();
+    }
+  }
+  return text;
 }
 
 function RequestUpdate({
@@ -230,9 +182,17 @@ function RequestUpdate({
           {showFullText ? "Show Bounded Preview" : actionLabel}
         </Button>
       ) : null}
-      {update.artifacts.map((artifact) => (
-        <ResultArtifact key={artifact.id} artifact={artifact} />
-      ))}
+      {update.artifacts.length ? <ChatAttachments attachments={update.artifacts.map((artifact) => ({
+        id: artifact.id,
+        agentId: update.actorId ?? "unavailable",
+        artifactKind: artifact.mediaType === "text/markdown" ? "document" : undefined,
+        name: artifact.title || "Request Result",
+        mediaType: artifact.mediaType,
+        size: artifact.byteLength,
+        previewUrl: artifact.previewUrl,
+        downloadUrl: artifact.downloadUrl,
+        unavailable: !artifact.previewUrl && !artifact.downloadUrl,
+      }))} /> : null}
       {unresolvedArtifactRefs.length > 0 && update.artifacts.length === 0 ? (
         <Alert severity="warning" sx={{ mt: 1 }}>
           The referenced result is unavailable.

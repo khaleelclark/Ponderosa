@@ -102,6 +102,8 @@ export interface ArtifactDto {
   origin?: {kind: "operator"; conversationId: string};
   /** Agent that created the artifact; retained after that Agent is deleted. */
   originAgentId?: string;
+  /** Terminal authored Request update that owns this private report. */
+  requestResult?: { requestId: string; updateId: string };
   executionId?: string;
   kind: ArtifactKind;
   /** Logical relative result path; managed result bytes belong to the Project. */

@@ -167,37 +167,59 @@ export class AgentArtifactCatalog {
   ): HistoryPageDto<ArtifactDto> {
     const limit = Math.max(1, Math.min(input.limit, 500));
     if (input.cursor && input.focusId) throw new Error("history cursor and focus cannot be combined");
+    const agent = this.agentById(agentId);
+    if (!agent) return { items: [], history: { limit, hasMore: false } };
+    const catalog = `WITH request_reports AS (
+      SELECT report.id, report.origin_agent_id AS agent_id, report.execution_id,
+        'document' AS kind, report.blob_path AS path, report.title AS summary,
+        report.created_at, NULL AS source_path, report.media_type, NULL AS visibility,
+        NULL AS pinned, report.byte_length AS size, assignment.id AS request_id, update_record.id AS request_update_id
+      FROM runtime_artifacts report
+      JOIN coordination_request_updates update_record ON update_record.id = report.owner_id
+      JOIN coordination_requests assignment ON assignment.id = update_record.request_id
+      JOIN managed_artifact_projection access ON access.project_id = report.project_id
+        AND access.artifact_id = report.id AND access.owner_kind = 'request_update'
+        AND access.owner_id = update_record.id
+      WHERE report.project_id = @projectId AND report.origin_agent_id = @agentId
+        AND report.owner_kind = 'request_update' AND report.role = 'long_text'
+        AND update_record.kind IN ('completed', 'blocked', 'failed')
+        AND update_record.actor_kind = 'agent' AND update_record.actor_id = @agentId
+        AND assignment.project_id = @projectId AND assignment.conversation_id IS @conversationId
+        AND assignment.recipient_agent_id = @agentId
+    ), catalog AS (
+      SELECT id, agent_id, execution_id, kind, path, summary, created_at,
+        source_path, media_type, visibility, pinned, size, NULL AS request_id, NULL AS request_update_id
+      FROM artifacts WHERE agent_id = @agentId
+        AND id NOT IN (SELECT id FROM request_reports)
+      UNION ALL SELECT * FROM request_reports
+    )`;
+    const scope = { agentId, projectId: agent.projectId, conversationId: agent.conversationId ?? null };
     const focusId = input.focusId;
     const focusBoundary = focusId
-      ? this.client.prepare(`
-        SELECT created_at AS orderKey, id AS rowKey FROM artifacts
-        WHERE agent_id = ? AND id = ?
-      `).get(agentId, focusId) as CursorBoundary | undefined
+      ? this.client.prepare(`${catalog}
+        SELECT created_at AS orderKey, id AS rowKey FROM catalog WHERE id = @focusId
+      `).get({ ...scope, focusId }) as CursorBoundary | undefined
       : undefined;
     if (focusId && !focusBoundary) {
       return { items: [], history: { limit, hasMore: false } };
     }
-    const boundary = focusBoundary
-      ?? (
-        input.cursor
-          ? this.decodeHistoryCursor(input.cursor, "agent:artifacts", agentId)
-          : undefined
-      );
-    const rows = this.client.prepare(`
-      SELECT id, agent_id, execution_id, kind, path, summary, created_at,
-        source_path, media_type, visibility, pinned, size
-      FROM artifacts
-      WHERE agent_id = ?
-        ${boundary ? `AND (created_at < ? OR (created_at = ? AND id ${focusBoundary ? "<=" : "<"} ?))` : ""}
-      ORDER BY created_at DESC, id DESC LIMIT ?
-    `).all(...(
-      boundary
-        ? [agentId, boundary.orderKey, boundary.orderKey, boundary.rowKey, limit + 1]
-        : [agentId, limit + 1]
-    )) as ArtifactProjectionReadRow[];
+    const boundary = focusBoundary ?? (input.cursor
+      ? this.decodeHistoryCursor(input.cursor, "agent:artifacts", agentId)
+      : undefined);
+    const rows = this.client.prepare(`${catalog}
+      SELECT * FROM catalog
+      ${boundary ? `WHERE created_at < @orderKey OR (created_at = @orderKey AND id ${focusBoundary ? "<=" : "<"} @rowKey)` : ""}
+      ORDER BY created_at DESC, id DESC LIMIT @limit
+    `).all({ ...scope, ...boundary, limit: limit + 1 }) as (ArtifactProjectionReadRow & { request_id: string | null; request_update_id: string | null })[];
     const hasMore = rows.length > limit;
     const selected = rows.slice(0, limit);
     const items = selected.flatMap((row) => {
+      if (row.request_id && row.request_update_id) {
+        const artifact = this.getProjectArtifact(agent.projectId, row.id);
+        return artifact && this.operatorCanReadProjectArtifact(agent.projectId, row.id)
+          ? [{ ...artifact, requestResult: { requestId: row.request_id, updateId: row.request_update_id } }]
+          : [];
+      }
       const artifact = this.artifactDtoFromProjectionRow(agentId, row);
       return artifact ? [artifact] : [];
     }).reverse();

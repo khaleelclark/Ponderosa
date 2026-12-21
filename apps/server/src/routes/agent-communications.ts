@@ -32,6 +32,7 @@ import type {
 import type { createAgentEventService } from "../agent-event-service.js";
 import {
   cleanupUncommittedCommunicationArtifact,
+  communicationArtifactId,
   type createCommunicationArtifactAuthority,
 } from "../communication-artifacts.js";
 import { derivedRunActionKey } from "../security.js";
@@ -773,7 +774,11 @@ export function registerAgentCommunicationRoutes(
     if (verifiedResults.length && Buffer.byteLength(messageContent, "utf8") > LONG_TEXT_MAX_UTF8_BYTES) {
       return reply.code(413).send({ error: "Milestone with verified result links exceeds the 8 MiB limit" });
     }
-    if (verifiedResults.length && documentContent && documentContent !== messageContent && shouldBackTextWithArtifact(messageContent)) {
+    const priorTextArtifact = replay && coordinationV3.runtimeArtifact(communicationArtifactId(communicationEventId, "long_text"));
+    const messageNeedsArtifact = shouldBackTextWithArtifact(messageContent) ||
+      Boolean(priorTextArtifact && priorTextArtifact.projectId === currentAuthor.projectId &&
+        priorTextArtifact.ownerKind === "communication" && priorTextArtifact.ownerId === communicationEventId);
+    if (verifiedResults.length && documentContent && documentContent !== messageContent && messageNeedsArtifact) {
       return reply.code(400).send({ error: "Send the separate document independently so the verified results remain visible" });
     }
     const releaseDeliveryLease = conversation
@@ -788,7 +793,6 @@ export function registerAgentCommunicationRoutes(
     let artifactsCommitted = false;
     try {
     const createdAt = replay?.createdAt ?? new Date().toISOString();
-    const messageNeedsArtifact = shouldBackTextWithArtifact(messageContent);
     const explicitDocumentMatchesMessage = Boolean(documentContent && documentContent === messageContent);
     let messageArtifact: PreparedCommunicationArtifact | undefined;
     let explicitDocumentArtifact: PreparedCommunicationArtifact | undefined;

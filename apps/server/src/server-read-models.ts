@@ -179,7 +179,20 @@ export function createServerReadModels(context: ReadModelContext) {
     return receipts;
   }
 
-  function withMessagePresentation<T extends { communicationEventId?: string; text: string; deliveryReceipts?: import("@ponderosa/core").MessageDeliveryReceiptDto[]; agentMentions?: import("@ponderosa/core").AgentMentionBindingDto[]; coordinationRequests?: import("@ponderosa/core").CoordinationRequestSummaryDto[] }>(projectId: string, messages: T[], displayedConversationId?: string): T[] {
+  function requestHandoffPresentation(projectId: string, updateId: string, authorAgentId: string, text: string) {
+    const report = coordinationV3.runtimeArtifacts("request_update", updateId).find(
+      (artifact) => artifact.projectId === projectId && artifact.originAgentId === authorAgentId
+        && artifact.role === "long_text",
+    );
+    if (!report || !store.operatorCanReadProjectArtifact(projectId, report.id)) return undefined;
+    const pointer = `Full result: ponderosa://artifact/${report.id}`;
+    if (!text.endsWith(pointer)) return undefined;
+    const attachments = store.communicationAttachmentsForOperator(projectId, [report.id]);
+    if (!attachments.length) return undefined;
+    return { text: text.slice(0, -pointer.length).trimEnd(), attachments };
+  }
+
+  function withMessagePresentation<T extends { communicationEventId?: string; text: string; deliveryReceipts?: import("@ponderosa/core").MessageDeliveryReceiptDto[]; agentMentions?: import("@ponderosa/core").AgentMentionBindingDto[]; coordinationRequests?: import("@ponderosa/core").CoordinationRequestSummaryDto[]; attachments?: import("@ponderosa/core").CommunicationAttachmentDto[] }>(projectId: string, messages: T[], displayedConversationId?: string): T[] {
     const projectAgents = store.listAgents(projectId);
     const communicationEventIds = messages.flatMap((message) =>
       message.communicationEventId ? [message.communicationEventId] : []);
@@ -273,6 +286,10 @@ export function createServerReadModels(context: ReadModelContext) {
             && candidate.communicationEventId === requestUpdateLink.sourceCommunicationEventId
             && candidate.conversationId === communication.conversationId)
         : undefined;
+      const handoff = requestUpdateCommunicationIdentity(communication);
+      const reportView = handoff && senderAgentId && communication?.conversationId === displayedConversationId
+        ? requestHandoffPresentation(projectId, handoff.updateId, senderAgentId, message.text)
+        : undefined;
       const coordinationRequests = [...new Map([
         ...(message.coordinationRequests ?? []),
         ...(requestsByEvent.get(message.communicationEventId) ?? []),
@@ -280,6 +297,11 @@ export function createServerReadModels(context: ReadModelContext) {
       ].map((candidate) => [candidate.recordId, candidate] as const)).values()];
       return {
         ...message,
+        ...(reportView ? {
+          text: reportView.text,
+          attachments: [...(message.attachments ?? []).filter(attachment =>
+            !reportView.attachments.some(report => report.id === attachment.id)), ...reportView.attachments],
+        } : {}),
         ...(creationKeys.has(message.communicationEventId) ? {creationIdempotencyKey:creationKeys.get(message.communicationEventId)} : {}),
         ...(communication ? {
           ...(communication.replyStream?{replyStream:communication.replyStream}:{}),
@@ -605,6 +627,7 @@ export function createServerReadModels(context: ReadModelContext) {
         conversationId,
         role: "assistant" as const,
         text: update.text.trim(),
+        ...requestHandoffPresentation(conversation.projectId, update.id, update.actorId, update.text.trim()),
         createdAt: update.createdAt,
         authorAgentId: update.actorId,
         coordinationRequests: [operation.request],

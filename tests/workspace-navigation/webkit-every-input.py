@@ -105,7 +105,7 @@ def conditional(product,theme,row):
   if kind=='decision-group':grouped(info,row);continue
   if kind=='inbox':editor=label('Message')
   elif kind=='long-edit':
-   editor=label('Message');click(editor);arm_clipboard('Seed long paste\n'+'x'*10001);chord('\ue009','v');click(button('View or edit'));editor=wait(lambda:js('return document.querySelector("[role=dialog] textarea:not([aria-hidden])");'),'long paste editor')
+   editor=label('Message');click(editor);arm_clipboard('Seed long paste\n'+'x'*15000);chord('\ue009','v');click(button('View or edit'));editor=wait(lambda:js('return document.querySelector("[role=dialog] textarea:not([aria-hidden])");'),'long paste editor')
   elif kind=='initial':
    if product!='core':
     label('Message')

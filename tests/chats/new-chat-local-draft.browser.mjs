@@ -286,7 +286,7 @@ try {
 
   // A reloaded, definitively rejected text-only attempt owns an immutable capture.
   const retiredUrl = await openDraft(desktop);
-  const longTyped = '𐍈'.repeat(10_001);
+  const longTyped = '𐍈'.repeat(15_000);
   await editor(desktop).fill(longTyped);
   await expectReady(desktop);
   const creationEndpoint = url => url.pathname === '/api/chats';

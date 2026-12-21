@@ -17,6 +17,8 @@ import type {
 import {
   INLINE_TEXT_MAX_CODE_POINTS,
   LONG_TEXT_MAX_UTF8_BYTES,
+  MESSAGE_ARTIFACT_MIN_CODE_POINTS,
+  normalizeCanonicalText,
   draftPendingSubmissionError,
   draftPendingSubmissionRetired,
   unicodeCodePointLength,
@@ -64,6 +66,7 @@ const DRAFT_ORPHAN_GRACE_MS = 5 * 60 * 1000;
 export function draftUpdateBodyError(
   value: unknown,
   maxAttachmentsPerMessage: number,
+  decisionDraft = false,
 ): string | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return "draft update must be an object";
@@ -74,11 +77,10 @@ export function draftUpdateBodyError(
     key => !DRAFT_UPDATE_FIELDS.has(key),
   );
   if (unknownKey) return `unknown draft field: ${unknownKey}`;
-  if (
-    typeof body.text !== "string" ||
-    unicodeCodePointLength(body.text) > INLINE_TEXT_MAX_CODE_POINTS
-  ) {
-    return `draft text must be a string of at most ${INLINE_TEXT_MAX_CODE_POINTS} characters`;
+  const maxInlineText = decisionDraft ? INLINE_TEXT_MAX_CODE_POINTS : MESSAGE_ARTIFACT_MIN_CODE_POINTS - 1;
+  if (typeof body.text !== "string" || Buffer.byteLength(body.text, "utf8") > LONG_TEXT_MAX_UTF8_BYTES ||
+      unicodeCodePointLength(decisionDraft ? body.text : normalizeCanonicalText(body.text).trim()) > maxInlineText) {
+    return `draft text must be a string of at most ${maxInlineText} characters`;
   }
   if (
     typeof body.clientId !== "string" ||
@@ -787,7 +789,7 @@ export function registerDraftRoutes(
   workspace: Pick<
     WorkspaceStore,
     "cursor" | "discardDraftConflict" | "draftConflictResolution" |
-    "getDraft" | "listDraftConflicts" | "putDraft" |
+    "getDecision" | "getDraft" | "listDraftConflicts" | "putDraft" |
     "restoreDraftConflict" | "wouldDisplaceDraft"
   >,
   maxAttachmentsPerMessage: number,
@@ -835,9 +837,9 @@ export function registerDraftRoutes(
         return reply.code(404).send({ error: "draft surface not found" });
       }
       const body = request.body;
-      const bodyError = draftUpdateBodyError(body, maxAttachmentsPerMessage);
-      if (bodyError) return reply.code(400).send({ error: bodyError });
       const ownerId = service.normalizedOwner(body?.ownerId);
+      const bodyError = draftUpdateBodyError(body, maxAttachmentsPerMessage, Boolean(ownerId && workspace.getDecision(ownerId)));
+      if (bodyError) return reply.code(400).send({ error: bodyError });
       if (!ownerId) return reply.code(400).send({ error: "invalid draft owner" });
       return await service.withMutationLock(request.params.id, ownerId, async () => {
         if (!service.canEditOwner(request.params.id, ownerId)) return reply.code(409).send({ error: "The Decision answer draft is no longer editable" });

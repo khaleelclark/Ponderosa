@@ -384,7 +384,7 @@ test('New Chat opens an expired mixed opening as a split draft and replays draft
   const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
   const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
   const browser = useCreationClient(t, f);
-  const paste = '#broadcast inside the document\n' + '🦊'.repeat(10_001);
+  const paste = '#broadcast inside the document\n' + '🦊'.repeat(15_001);
   const text = 'Keep inline';
   const attemptKey = randomUUID(), fileKey = randomUUID(), ownerId = randomUUID();
   await chatCreationFiles('write', fileKey, [
@@ -477,11 +477,11 @@ test('New Chat draft initialization cannot overwrite concurrent typing, includin
   assert.equal(f.turns.length, 0);
 }));
 
-test('New Chat puts exactly 10,000 Unicode code points inline and stores larger unsplit text once', t => withFixture(t, async f => {
+test('New Chat puts 14,999 Unicode code points inline and stores 15,000 once', t => withFixture(t, async f => {
   const j = await import('../../apps/web/src/components/chatCreationAttempts.ts');
   const {chatCreationFiles} = await import('../../apps/web/src/components/chatCreationFiles.ts');
   const browser = useCreationClient(t, f);
-  const boundary = '🦊'.repeat(10_000);
+  const boundary = '🦊'.repeat(14_999);
   const long = boundary + '🦊';
   for (const [inline, paste, input] of [
     [boundary, "", {text: boundary}],
@@ -568,3 +568,51 @@ test('New Chat attachment-only Broadcast recovers expired staging under its orig
   assert.equal(f.turns.length, 0);
   await until(() => browser.captures.size === 0 && !recover().cleanup, 'released Broadcast capture');
 }));
+
+test('Chat and new Chat openings use the same canonical 15,000-point artifact boundary', t => withFixture(t, async f => {
+  const {shouldExtractLongPaste} = await import('../../apps/web/src/components/chat/composerUtils.ts');
+  const chat = await f.createChat('Canonical Chat text');
+  await f.createIdleAgent(chat, 'Recipient');
+  for (const count of [14_999, 15_000, 15_001]) {
+    const raw = 'Cafe\u0301 caption\r\n\r\n';
+    const heading = raw.replaceAll('\r\n', '\n').normalize('NFC');
+    const tail = '🦊'.repeat(count - [...heading].length);
+    const authored = raw + tail;
+    const canonical = heading + tail;
+    const backed = count >= 15_000;
+    assert.equal(shouldExtractLongPaste(authored), backed);
+    const openingChat = await f.createChat('New Chat ' + count);
+    const firstKey = randomUUID();
+    const open = () => f.api('POST', `/api/projects/${openingChat.projectId}/agents`, {
+      title: 'Opening', engine: 'codex', conversationId: openingChat.id,
+      initialMessage: authored, idempotencyKey: firstKey,
+    });
+    const opened = f.ok(await open());
+    assert.equal(f.ok(await open()).id, opened.id);
+    const openingMessages = f.ok(await f.api('GET', `/api/conversations/${openingChat.id}`)).messages;
+    assert.equal(openingMessages.length, 1);
+    const attachmentUrl = `/api/conversations/${chat.id}/attachments`;
+    const file = f.ok(await f.api('POST', attachmentUrl, Buffer.from('Explicit file'), {
+      'content-type': 'application/octet-stream', 'x-ponderosa-media-type': 'text/plain',
+      'x-ponderosa-filename': 'retained.txt',
+    }));
+    const post = () => f.api('POST', `/api/conversations/${chat.id}/messages`, {
+      text: authored, attachments: [file], idempotencyKey: firstKey,
+    });
+    const first = f.ok(await post());
+    f.ok(await post());
+    const messages = f.ok(await f.api('GET', `/api/conversations/${chat.id}`)).messages
+      .filter(message => message.attachments?.some(asset => asset.id === file.id));
+    assert.equal(messages.length, 1, JSON.stringify(first));
+    assert.equal((await f.api('GET', messages[0].attachments[0].downloadUrl)).rawBody.toString(), 'Explicit file');
+    for (const message of [openingMessages[0], messages[0]]) {
+      assert.equal(Boolean(message.document), backed);
+      if (backed) {
+        assert.equal(f.ok(await f.api('GET', message.document.previewUrl)).content, canonical);
+        assert.equal((await f.api('GET', message.document.downloadUrl)).rawBody.toString(), canonical);
+      } else {
+        assert.ok(message.text.replace(/^#broadcast /u, "") === canonical, "The normalized inline body is exact.");
+      }
+    }
+  }
+}, {startDrained: true}));

@@ -405,8 +405,8 @@ try {
     "base64",
   );
   const documentBytes = Buffer.from("Full document bytes: 東京 🪴");
-  const longPaste = "BEGIN\nExample directive: #broadcast\n" + "e\u0301 🪴 東京\n".repeat(1400) + "END";
-  const boundary = "🪴".repeat(10_000);
+  const longPaste = "BEGIN\nExample directive: #broadcast\n" + "e\u0301 🪴 東京\n".repeat(2200) + "END";
+  const boundary = "🪴".repeat(14_999);
   const verifyTurn = async (chatId, since, expectedText, expectedFiles, expectImage, expectedPaste) => {
     const members = f.ok(await f.api("GET", `/api/conversations/${chatId}/members`));
     assert.equal(members.length, 1, "Single opening Agent");
@@ -468,7 +468,10 @@ try {
           const box = dialog.getByRole("textbox");
           assert.equal(await box.inputValue(), longPaste);
           expectedPaste = longPaste + "\nEDITED";
-          await box.fill(expectedPaste);
+          await box.press("Control+End");
+          await box.press("Enter");
+          await page.keyboard.insertText("EDITED");
+          assert.equal(await box.inputValue(), expectedPaste);
           await activate(page, dialog.getByRole("button", { name: "Save", exact: true }));
           await attach(page, "removed.txt");
           await activate(page, page.getByRole("button", { name: "Remove removed.txt" }));

@@ -14,7 +14,9 @@ import type { AgentStore, CoordinationV3Store } from "@ponderosa/agents";
 import type { FastifyInstance } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import {
+  communicationArtifactId,
   communicationArtifactIdentity,
+  requestArtifactText,
   type createCommunicationArtifactAuthority,
 } from "../communication-artifacts.js";
 import type { PreparedCommunicationArtifact } from "./conversation-deliveries.js";
@@ -183,16 +185,17 @@ export function registerAgentRequestCommandRoutes(
       text: handoffText,
       inReplyToUpdateId: request.body.inReplyToUpdateId?.trim() || null,
     });
-    const artifactIdentity = shouldBackTextWithArtifact(handoffText)
-      ? communicationArtifactIdentity({
-          communicationId: updateId,
-          role: "long_text",
-          title: kind === "question" ? "Blocking question" : "Request result",
-          content: handoffText,
-          originAgentId: capability.agentId,
-          executionId: capability.runId,
-        })
-      : undefined;
+    const reportTitle = kind === "question" ? "Blocking question" : "Request result";
+    const reportIdentity = () => communicationArtifactIdentity({
+      communicationId: updateId,
+      role: "long_text",
+      title: reportTitle,
+      content: handoffText,
+      originAgentId: capability.agentId,
+      executionId: capability.runId,
+    });
+    let artifactIdentity = shouldBackTextWithArtifact(handoffText) ? reportIdentity() : undefined;
+    let includePreview = true;
     let replyStream;
     try { replyStream=textReplyPublicationCorrelation(request.headers['x-ponderosa-text-publication'],active,capability,
       {kind:'request_update',requestId,updateKind:kind as 'completed'|'blocked'|'failed'},request.body.steeringInjectionId?.trim()); }
@@ -211,7 +214,7 @@ export function registerAgentRequestCommandRoutes(
       ...(request.body.inReplyToUpdateId?.trim() ? { inReplyToUpdateId: request.body.inReplyToUpdateId.trim() } : {}),
       payload: {
         text: backingArtifact
-          ? `Full ${kind === "question" ? "question" : "result"}: ponderosa://artifact/${backingArtifact.id}`
+          ? requestArtifactText(handoffText, backingArtifact.id, kind === "question", includePreview)
           : handoffText,
         ...(backingArtifact ? {
           artifactId: backingArtifact.id,
@@ -229,7 +232,24 @@ export function registerAgentRequestCommandRoutes(
         requestUpdateInput(artifactIdentity),
       );
     } catch (error) {
-      return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
+      // Pre-policy receipts used a pointer without an excerpt, starting at 10,001
+      // code points. Replay the exact old shape only through durable hash verification.
+      if (!(error instanceof Error) || error.message !== "request update idempotency collision") {
+        return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
+      }
+      const historical = coordinationV3.runtimeArtifact(communicationArtifactId(updateId, "long_text"));
+      if (historical?.projectId !== currentRequest.projectId ||
+          historical.ownerKind !== "request_update" || historical.ownerId !== updateId) {
+        return reply.code(409).send({ error: error.message });
+      }
+      artifactIdentity = reportIdentity();
+      includePreview = false;
+      try {
+        durableResult = coordinationV3.replayRequestUpdate(requestUpdateInput(artifactIdentity));
+        if (!durableResult) return reply.code(409).send({ error: error.message });
+      } catch {
+        return reply.code(409).send({ error: error.message });
+      }
     }
     let artifact: PreparedCommunicationArtifact | undefined;
     const cleanupArtifact = () => {
@@ -246,7 +266,7 @@ export function registerAgentRequestCommandRoutes(
           projectId: currentRequest.projectId,
           communicationId: updateId,
           role: "long_text",
-          title: kind === "question" ? "Blocking question" : "Request result",
+          title: reportTitle,
           content: handoffText,
           originAgentId: capability.agentId,
           executionId: capability.runId,

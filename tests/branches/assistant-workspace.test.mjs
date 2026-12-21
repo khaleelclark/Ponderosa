@@ -221,7 +221,7 @@ test('direct milestone links exact outcomes, survives interrupted publication an
    return {requestId,version:row.version};
   };
   const exactInline='First source exact outcome\n~~~\n![Inactive image](https://example.invalid/image)';
-  const exactDownload=('Second source exact outcome\n'+'Extended verification. '.repeat(500)).trimEnd();
+  const exactDownload=('Second source exact outcome\n'+'Extended verification. '.repeat(760)).trimEnd();
   const [first,second,fresh,restricted]=await Promise.all([
    makeResult(chat,'First source',exactInline),
    makeResult(chat,'Second source',exactDownload),
@@ -336,7 +336,7 @@ test('direct milestone links exact outcomes, survives interrupted publication an
   }
   const backedResult=await makeResult(chat,'Artifact-backed summary source','Outcome preserved in the inline document');
   const backedId=await run(f,store,app,async session=>{
-   const message={intent:'direct_to_user',text:'Detailed summary. '.repeat(640),terminalResults:[backedResult],idempotencyKey:'backed-summary'};
+   const message={intent:'direct_to_user',text:'Detailed summary. '.repeat(960),terminalResults:[backedResult],idempotencyKey:'backed-summary'};
    const conflict=await f.tool(session,'ponderosa_message',{...message,document:{title:'Separate file',content:'Separate file contents'}});
    assert.equal(conflict.status,400);
    assert.equal(ledger().length,4);

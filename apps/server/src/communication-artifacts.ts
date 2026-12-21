@@ -109,6 +109,16 @@ type CommunicationArtifactIdentity = Omit<
   "createdAt" | "reservationCreated"
 >;
 
+export function communicationArtifactId(communicationId: string, role: PreparedCommunicationArtifact["role"]): string {
+  return `text-${createHash("sha256").update(`${communicationId}\0${role}`).digest("hex")}`;
+}
+
+export function requestArtifactText(text: string, artifactId: string, question: boolean, withPreview: boolean): string {
+  const pointer = `Full ${question ? "question" : "result"}: ponderosa://artifact/${artifactId}`;
+  const excerpt = withPreview ? boundedUtf8Preview(Buffer.from(text, "utf8"), 1_200)?.toString("utf8").trimEnd() : undefined;
+  return excerpt ? `${excerpt}…\n\n${pointer}` : pointer;
+}
+
 export function communicationArtifactIdentity(input: {
   communicationId: string;
   role: PreparedCommunicationArtifact["role"];
@@ -121,9 +131,7 @@ export function communicationArtifactIdentity(input: {
   if (content.length > LONG_TEXT_MAX_UTF8_BYTES) {
     throw new AssetError(413, "long text exceeds the 8 MiB limit");
   }
-  const id = `text-${createHash("sha256")
-    .update(`${input.communicationId}\0${input.role}`)
-    .digest("hex")}`;
+  const id = communicationArtifactId(input.communicationId, input.role);
   return {
     id,
     role: input.role,

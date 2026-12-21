@@ -1,4 +1,4 @@
-import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, LONG_TEXT_MAX_UTF8_BYTES, shouldBackTextWithArtifact, utf8ByteLength, type AssetDto, type ConversationDto, type CreateProjectRequest } from "@ponderosa/core";
+import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, LONG_TEXT_MAX_UTF8_BYTES, normalizeCanonicalText, shouldBackTextWithArtifact, utf8ByteLength, type AssetDto, type ConversationDto, type CreateProjectRequest } from "@ponderosa/core";
 import { chatCreationFiles, chatCreationText, type ChatCreationTextCapture } from "./chatCreationFiles";
 import { conversationHeaderActions, isConversationDetailView, type ConversationDetailView, type ConversationHeaderAction } from "../routing";
 import { api } from "../api";
@@ -111,7 +111,9 @@ export async function prepareCreationAttempt(attempt: ChatCreationAttempt, paste
       (opening && utf8ByteLength(opening.text) > LONG_TEXT_MAX_UTF8_BYTES)) {
     throw new Error("New Chat text exceeds 8 MiB.");
   }
-  if (!pastedText && ![text, rawText, opening?.text].some(value => value && shouldBackTextWithArtifact(value))) return attempt;
+  // Keep browser journal entries bounded even when the authored message can stay inline.
+  if (!pastedText && ![text, rawText, opening?.text].some(value =>
+    value && (value.length > 20_000 || shouldBackTextWithArtifact(normalizeCanonicalText(value).trim())))) return attempt;
   const textCaptureKey = createClientId();
   await chatCreationText("write", textCaptureKey, { text, rawText, openingText: opening?.text, pastedText });
   return {
@@ -309,11 +311,11 @@ function draftTextParts(capture: ChatCreationTextCapture): { text: string; paste
   const text = capture.text ?? capture.openingText ?? "";
   const inline = capture.rawText?.trim() ?? "";
   const paste = capture.pastedText;
-  if (paste?.trim() && !shouldBackTextWithArtifact(inline) &&
+  if (paste?.trim() && !shouldBackTextWithArtifact(normalizeCanonicalText(inline).trim()) &&
       composerSubmissionText(inline, paste) === text) {
     return { text: inline, paste };
   }
-  return shouldBackTextWithArtifact(text) ? { text: "", paste: text } : { text };
+  return shouldBackTextWithArtifact(normalizeCanonicalText(text).trim()) ? { text: "", paste: text } : { text };
 }
 
 export async function moveCreationDraft(attempt: ChatCreationAttempt, chat: Pick<ConversationDto, "id" | "projectId">): Promise<ChatCreationAttempt> {

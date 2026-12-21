@@ -20,7 +20,7 @@ try {
   const text = '## Readable reply opening\n\n**Exact message.** [Original link][source]\n\n'
     + '- First item\n- Second item\n\n'
     + '```javascript\n' + 'const retained = "fixture";\n'.repeat(90) + '```\n\n'
-    + 'Readable middle paragraph.\n\n'.repeat(350)
+    + 'Readable middle paragraph.\n\n'.repeat(520)
     + 'Exact final marker 🐘\n\n[source]: https://example.com/source';
   const publish = async (payload) => {
     let receipt;
@@ -108,6 +108,7 @@ try {
     await streamedRow.getByRole('button',{name:'See more'}).click();
     await streamedRow.getByText('Streamed final marker').waitFor({state:'attached'});
     assert.equal((await read(streamed.communicationEventId)).id,streamed.id);
+    await streamedRow.getByRole('button',{name:'See less'}).press('Enter');
     const report = page.locator('.chat-message-frame').filter({hasText:'Intentional report'});
     assert.equal(await report.getByRole('link',{name:'Download',exact:true}).count(),1);
     await report.getByRole('button',{name:'Preview',exact:true}).click();

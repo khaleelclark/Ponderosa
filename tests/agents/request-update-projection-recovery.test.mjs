@@ -411,3 +411,161 @@ for(const engine of ['codex','claude'])test(engine+' private Request stream adop
   assert.equal(f.ok(await f.api('GET',`/api/conversations/${chat.id}`)).messages.some(message=>message.text?.includes('Private **first** chunk')),false,'Private Request result is not Broadcast');
  },{storeFactory:data=>(store=new AgentStore(data)),supportsVoiceReplyStream:true,diagnosticProvider:engine==='claude'});
 });
+
+const mountReportViews = process.env.PONDEROSA_REPORT_BROWSER === '1';
+test('canonical 15,000-point reports hand off once with authorized Team Chat and Files & Results readback',
+  mountReportViews ? {timeout: 100_000} : options, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Report handoff');
+    const lead = await f.createIdleAgent(chat, 'Lead');
+    const peer = await f.createIdleAgent(chat, 'Unrelated peer');
+    const other = await f.createChat('Other Chat');
+    const manager = await f.hold(lead.id);
+    const workers = [];
+    for (const count of [14_999, 15_000, 15_001]) {
+      const worker = await f.createIdleAgent(chat, `Worker ${count}`);
+      workers.push(worker);
+      f.plans.set(worker.id, [{hold: true}]);
+    }
+    const coordinated = f.ok(await f.tool(manager, 'ponderosa_coordinate', {
+      delegations: workers.map(worker => ({recipientAgentId: worker.id, text: 'Provide the exact controlled report'})),
+      completionMode: 'join', wakePolicy: 'final_only',
+    }));
+    const v3 = new CoordinationV3Store(store.sqlite);
+    const reportRecords = [];
+    for (const [index, worker] of workers.entries()) {
+      const requestId = coordinated.requestIds[index];
+      const session = await until(() => v3.activeAgentRun(worker.id)?.promptInjectionState === 'injected' &&
+        f.sessions.get(worker.id), 'worker prompt admitted');
+      const rawHeader = `## Cafe\u0301 report ${index}\r\n\r\n[Evidence](https://example.test/result)\r\n\r\n`;
+      const header = rawHeader.replaceAll('\r\n', '\n').normalize('NFC');
+      const tail = '🦊'.repeat(14_999 + index - [...header].length);
+      const canonical = header + tail;
+      const update = {requestId, updateId: randomUUID(), text: rawHeader + tail};
+      const legacyPointer = index === 2;
+      const originalUpdate = CoordinationV3Store.prototype.updateRequest;
+      let first;
+      try {
+        if (legacyPointer) CoordinationV3Store.prototype.updateRequest = function(input) {
+          if (input.updateId !== update.updateId) return originalUpdate.call(this, input);
+          return originalUpdate.call(this, {
+            ...input, payload: {...input.payload, text: `Full result: ${input.payload.resultRef}`},
+          });
+        };
+        first = f.ok(await f.tool(session, 'ponderosa_update_request', update));
+      } finally {
+        CoordinationV3Store.prototype.updateRequest = originalUpdate;
+      }
+      const replay = f.ok(await f.tool(session, 'ponderosa_update_request', update));
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.resultRef, first.resultRef);
+      assert.equal((await f.tool(session, 'ponderosa_update_request', {...update, text: update.text + 'x'})).status, 409);
+      const eventId = requestUpdateCommunicationEventId(chat.projectId, requestId, update.updateId);
+      const reports = v3.runtimeArtifacts('request_update', update.updateId);
+      const workerFiles = async () => f.ok(await f.api('GET', `/api/agents/${worker.id}/artifacts?limit=1`));
+      if (index === 0) {
+        assert.deepEqual(reports, []);
+        assert.equal(store.getCommunicationEvent(chat.projectId, eventId).text, canonical);
+        assert.deepEqual((await workerFiles()).items, []);
+      } else {
+        assert.equal(reports.length, 1);
+        const artifactId = reports[0].id;
+        const team = f.ok(await f.api('GET', `/api/conversations/${chat.id}/collaboration`));
+        const messages = team.messages.filter(message => message.id === eventId);
+        assert.equal(messages.length, 1);
+        const [message] = messages;
+        assert.equal(message.text.startsWith(header), !legacyPointer);
+        assert.doesNotMatch(message.text, /ponderosa:\/\/artifact/);
+        assert.equal(message.authorAgentId, worker.id);
+        const [attachment] = message.attachments;
+        assert.equal(attachment.id, artifactId);
+        const [file] = (await workerFiles()).items;
+        assert.equal(file.id, artifactId);
+        assert.deepEqual(file.requestResult, {requestId, updateId: update.updateId});
+        const agentPreview = f.ok(await f.api('GET', `/api/agents/${worker.id}/artifacts/${artifactId}`));
+        assert.equal(agentPreview.content, canonical);
+        assert.equal((await f.api('GET', `/api/agents/${peer.id}/artifacts/${artifactId}`)).status, 404);
+        for (const url of [file.previewUrl, file.downloadUrl, attachment.previewUrl, attachment.downloadUrl]) {
+          const result = await f.api('GET', url);
+          assert.equal(result.status, 200);
+          assert.deepEqual(result.rawBody, Buffer.from(canonical, 'utf8'));
+        }
+        const scoped = f.ok(await f.api('GET', `/api/projects/${chat.projectId}/agent-work/items/request/${requestId}?conversationId=${chat.id}`));
+        assert.equal(scoped.requestLifecycle.updates.find(entry => entry.id === update.updateId).artifacts[0].id, artifactId);
+        assert.equal((await f.api('GET', file.downloadUrl.replace(chat.projectId, other.projectId))).status, 404);
+        assert.equal(store.agentCanReadProjectArtifact(chat.projectId, artifactId, lead.id), true);
+        assert.equal(store.agentCanReadProjectArtifact(chat.projectId, artifactId, peer.id), false);
+        reportRecords.push({worker, eventId, artifactId, downloadUrl: file.downloadUrl, canonical, header});
+      }
+      session.finish();
+    }
+    assert.deepEqual(f.ok(await f.api('GET', `/api/agents/${peer.id}/artifacts`)).items, []);
+    const main = f.ok(await f.api('GET', `/api/conversations/${chat.id}`));
+    assert.equal(main.messages.some(message => message.text?.startsWith('## Café report')), false);
+    f.plans.set(lead.id, [{output: false, run: async (session) => {
+      f.ok(await f.tool(session, 'ponderosa_message', {
+        intent: 'direct_to_user', text: 'Synthesized the three controlled reports.', taskDelivery: 'final',
+      }));
+    }}]);
+    manager.finish();
+    const followup = await until(() => f.turns.filter(turn => turn.agentId === lead.id)[1], 'one lead result wake');
+    for (const report of reportRecords) {
+      assert.ok(followup.input.prompt.includes(report.artifactId));
+      assert.ok(followup.input.prompt.includes(report.header.trim()));
+    }
+    await until(async () => quiet(await f.detail(lead.id)), 'lead result consumed');
+    assert.equal(f.turns.filter(turn => turn.agentId === lead.id).length, 2);
+    await f.reopen();
+    for (const report of reportRecords) {
+      const files = f.ok(await f.api('GET', `/api/agents/${report.worker.id}/artifacts`));
+      assert.deepEqual(files.items.map(file => file.id), [report.artifactId]);
+      assert.deepEqual((await f.api('GET', report.downloadUrl)).rawBody, Buffer.from(report.canonical, 'utf8'));
+      const team = f.ok(await f.api('GET', `/api/conversations/${chat.id}/collaboration`));
+      assert.equal(team.messages.filter(message => message.id === report.eventId).length, 1);
+    }
+    if (mountReportViews) {
+      const {createRequire} = await import('node:module');
+      const {chromium} = createRequire(new URL('../../apps/server/package.json', import.meta.url))('playwright-core');
+      const origin = await f.listen();
+      const evidence = process.env.PONDEROSA_REPORT_SCREENSHOTS;
+      if (evidence) await mkdir(evidence, {recursive: true});
+      const browser = await chromium.launch({headless: true, executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+      try {
+        for (const width of [1328, 390]) {
+          const page = await browser.newPage({viewport: {width, height: 900}, hasTouch: width === 390, serviceWorkers: 'block'});
+          await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+          const root = `${origin}/projects/${chat.projectId}`;
+          await page.goto(`${root}/chats/${chat.id}?view=team`);
+          const [report] = reportRecords;
+          const message = page.locator('article.chat-message').filter({hasText: 'Café report 1'});
+          await message.getByRole('button', {name: 'Preview Request result', exact: true}).click();
+          const dialog = page.getByRole('dialog', {name: 'Request result'});
+          const link = dialog.getByRole('link', {name: 'Evidence', exact: true});
+          await link.waitFor();
+          assert.equal(await link.getAttribute('href'), 'https://example.test/result');
+          const downloaded = await dialog.getByRole('link', {name: 'Download Request result', exact: true}).getAttribute('href');
+          assert.equal(downloaded, report.downloadUrl);
+          const bytes = await page.request.get(new URL(downloaded, origin).href);
+          assert.deepEqual(await bytes.body(), Buffer.from(report.canonical, 'utf8'));
+          if (evidence) await page.screenshot({path: path.join(evidence, `team-${width}.png`)});
+          await page.goto(`${root}/agents/${report.worker.id}?view=artifacts`);
+          await page.getByRole('navigation', {name: 'Agent Files And Results'}).getByRole('link', {name: /Open Request result/}).waitFor();
+          await page.getByRole('link', {name: 'Evidence', exact: true}).waitFor();
+          const [download] = await Promise.all([
+            page.waitForEvent('download'),
+            page.getByRole('link', {name: 'Download', exact: true}).click(),
+          ]);
+          assert.deepEqual(await readFile(await download.path()), Buffer.from(report.canonical, 'utf8'));
+          if (evidence) await page.screenshot({path: path.join(evidence, `files-${width}.png`)});
+          await page.close();
+        }
+      } finally {
+        await browser.close();
+      }
+    }
+  }, {
+    storeFactory: root => store = new AgentStore(root),
+    ...(mountReportViews ? {webDist: new URL('../../apps/web/dist/', import.meta.url).pathname} : {}),
+  });
+});
