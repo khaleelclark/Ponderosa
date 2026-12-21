@@ -94,7 +94,7 @@ export function resolveBranchAttention(stores: AttentionStores, notice: Workspac
         ...(run.gateId ? {gateId:run.gateId,gateRevision:run.gateRevision,stepExecutionId:run.stepExecutionId} : {})}};
   }
 
-  const work = notice.workContext ?? (notice.resolution ? {kind:'request' as const,recordId:notice.resolution.requestId} : undefined);
+  const work = (notice.heldContextRequestId ? { kind: "request" as const, recordId: notice.heldContextRequestId } : notice.workContext) ?? (notice.resolution ? {kind:'request' as const,recordId:notice.resolution.requestId} : undefined);
   if (work) {
     const id = work.recordId;
     const activation = work.kind === 'activation' ? store.sqlite.prepare(

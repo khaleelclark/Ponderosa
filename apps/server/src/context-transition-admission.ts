@@ -368,7 +368,7 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   }
   if(recovered)ctx.resolveOperationalNotification(notice.dedupeKey,true);
   else if(recovering)transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,notice.body,true);
-  else if(requiresAction&&notice.kind==='information')transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,
+  else if(notice.heldContextRequestId||(requiresAction&&notice.kind==='information'))transitionNotice(ctx,notice.projectId,notice.agentId,ids[0]!,
    'The queued work still has a context or access hold. Review Context recovery and the Agent’s activity before continuing; earlier uncertain effects will not be replayed.');
  },true);
 }

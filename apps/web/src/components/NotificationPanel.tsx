@@ -605,7 +605,7 @@ export function NotificationPanel({ open, projects, firstPage, firstPageRevision
                         onClose();
                         onNavigate(route);
                       }
-                    }}>{workflowApproval ? "Review Workflow Decision" : item.resolution?.retryAvailable && isOpenAttention(item) ? "Review Assignment Retry" : "Open Activity"}</Button> : null}
+                    }}>{workflowApproval ? "Review Workflow Decision" : (item.heldContextRequestId || item.resolution?.retryAvailable) && isOpenAttention(item) ? "Review Assignment Retry" : "Open Activity"}</Button> : null}
                     {!replyReview && item.decision?.status !== "pending" ? <Button size="small" color="inherit" sx={{ ml: "auto" }} onClick={(event) => {
                       event.stopPropagation();
                       void setStatus(item, "dismissed");

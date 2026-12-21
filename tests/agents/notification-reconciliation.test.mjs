@@ -68,7 +68,7 @@ function notifications(t) {
       .sort((a, b) => b.id.localeCompare(a.id)).slice(0, limit)
       .map(r => ({ kind: 'request', recordId: r.id, projectId: r.projectId, agentId: r.recipientAgentId, updatedAt: at })),
     getRequest: id => requests.get(id),
-    settingsTransitionRequestHold: () => undefined,
+    settingsTransitionRequestHold: ({requestId}) => requests.get(requestId)?.hold,
     requestIsOperatorRecovery: id => requests.get(id)?.operatorInitiated ?? false,
     requestRetryStatus: id => ({ successorRequestId:requests.get(id)?.recoverySuccessorRequestId, recoveryState: requests.get(id)?.recoveryState, successorState: requests.get(id)?.successorState ?? (requests.get(id)?.recovered ? 'completed' : undefined) }),
     requestLifecycleDetails: ({recordId}) => ({ updates: requests.get(recordId)?.cause ? [{kind:'outcome_unknown',outcomeCause:requests.get(recordId).cause,resultingState:'outcome_unknown',createdAt:at}] : [] }),
@@ -1253,4 +1253,93 @@ test('historical repair progresses while another Project keeps producing exact c
  t.diagnostic(JSON.stringify({missedWakeRecoveredMs:Math.round(performance.now()-waitStarted)}));
  assert.equal(workspace.listNotificationPage({limit:10}).openActionCount,2);
  assert.deepEqual(errors,[]);
+});
+
+test('a held Request push rechecks the exact action before dispatch and after acknowledgement', async t => {
+ const f=notifications(t),request=f.add('p','held-request');
+ request.requesterAgentId='p-owner';
+ request.state='open';
+ request.hold={activationId:'exact-held-activation',retryable:true,recoveryKey:'hold'};
+ f.workspace.putPushSubscription({deviceId:'fixture',endpoint:'https://invalid.example/push',
+  expirationTime:null,keys:{p256dh:'sample',auth:'sample'}});
+ const create=()=>f.ops.createOperationalNotification({
+  dedupeKey:'held-fixture',title:'Exact peer handoff',body:'Review the original Request',
+  category:'coordination',severity:'attention',projectId:'p',conversationId:'p-chat',agentId:'p-worker',
+  workContext:{kind:'request',recordId:request.id,state:request.state,occurredAt:at},
+ });
+ const initial=create();
+ assert.equal(initial.kind,'operational');
+ assert.equal(initial.heldContextRequestId,request.id);
+ const sent=[];
+ let finishDuringSend=false;
+ const manager=new WebPushDeliveryManager({store:f.workspace,sender:{async send(_sub,payload){
+  sent.push(JSON.parse(payload).notificationId);
+  if(finishDuringSend) request.recoverySuccessorRequestId='during-send';
+ }},isNotificationPushCurrent:f.ops.isNotificationPushCurrent,onWorkspaceEvents(){}});
+ t.after(()=>manager.stop());
+ request.recoverySuccessorRequestId='a newer Request';
+ assert.equal(f.ops.isNotificationPushCurrent(initial),false);
+ await manager.drain();
+ assert.deepEqual(sent,[]);
+ assert.deepEqual(f.workspace.activeNotificationIds([initial.id]),[]);
+ assert.equal(f.workspace.listNotificationPage({limit:10}).unreadUpdateCount,1);
+ assert.equal(f.workspace.duePushDeliveries().length,0);
+ request.recoverySuccessorRequestId=undefined;
+ assert.equal(create().id,initial.id);
+ assert.equal(f.workspace.duePushDeliveries().length,1);
+ finishDuringSend=true;
+ await manager.drain();
+ assert.deepEqual(sent,[initial.id]);
+ assert.equal(f.workspace.getNotification(initial.id).kind,'information');
+ assert.deepEqual(f.workspace.activeNotificationIds([initial.id]),[]);
+ request.recoverySuccessorRequestId=undefined;
+ assert.equal(create().id,initial.id);
+ await manager.drain();
+ assert.deepEqual(sent,[initial.id],'a prior accepted push is not repeated');
+ request.hold.retryable=false;
+ assert.equal(create().kind,'information','review-only hold has no retry');
+ assert.equal(f.workspace.getNotification(initial.id).heldContextRequestId,undefined);
+});
+
+test('only recognizable legacy unkeyed diagnostics are demoted and withdrawn', t => {
+ const f=notifications(t);
+ f.workspace.putPushSubscription({deviceId:'fixture',endpoint:'https://invalid.example/push',
+  expirationTime:null,keys:{p256dh:'sample',auth:'sample'}});
+ const legacy=Array.from({length:201},(_,index)=>f.workspace.createNotification({kind:'operational',category:'provider',severity:'attention',
+  title:'Provider diagnostic '+index,body:'Review activity.'},true));
+ const diagnostic=legacy.at(-1);
+ const unknown=f.workspace.createNotification({kind:'operational',category:'system',severity:'attention',
+  title:'Other work',body:'Existing operator action.'},true);
+ f.ops.reconcileOperationalActionClassification();
+ assert.equal(f.workspace.getNotification(diagnostic.id).kind,'operational','migration is capped per pass');
+ f.ops.reconcileLegacyOperationalActions();
+ assert.equal(f.workspace.getNotification(diagnostic.id).kind,'information');
+ assert.equal(f.workspace.listNotificationPage({limit:10}).unreadUpdateCount,201);
+ assert.deepEqual(f.workspace.activeNotificationIds([diagnostic.id,unknown.id]),[unknown.id]);
+ assert.deepEqual(f.workspace.duePushDeliveries().map(d=>d.notification.id),[unknown.id]);
+});
+
+test('a superseded Branch gate revision cannot send a stale push', async t => {
+ const f=notifications(t);
+ const gate={state:'waiting',revision:3,response_json:null,step_id:'review',step_execution_id:'step',execution_id:'execution'};
+ f.store.sqlite={prepare:sql=>({get(){
+  if(sql.includes('FROM branch_gates'))return gate;
+  if(sql.includes('FROM branch_executions'))return {id:'execution',branch_id:'branch',name:'Workflow'};
+  throw Error('Unexpected gate lookup');
+ }})};
+ f.workspace.putPushSubscription({deviceId:'fixture',endpoint:'https://invalid.example/push',
+  expirationTime:null,keys:{p256dh:'sample',auth:'sample'}});
+ const notice=f.ops.createOperationalNotification({dedupeKey:'branch-gate:gate:3',category:'decision',
+  branchId:'branch',branchExecutionId:'execution',title:'Workflow gate',body:'Waiting for review',severity:'attention'});
+ assert.equal(notice.kind,'operational');
+ gate.revision=4;
+ assert.equal(f.ops.isNotificationPushCurrent(notice),false);
+ let sent=0;
+ const manager=new WebPushDeliveryManager({store:f.workspace,sender:{async send(){sent++;}},
+  isNotificationPushCurrent:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
+ t.after(()=>manager.stop());
+ await manager.drain();
+ assert.equal(sent,0);
+ assert.equal(f.workspace.getNotification(notice.id).status,'resolved');
+ assert.deepEqual(f.workspace.activeNotificationIds([notice.id]),[]);
 });

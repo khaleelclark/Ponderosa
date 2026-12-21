@@ -26,6 +26,7 @@ export interface NotificationRoutesOptions {
     | "setNotificationStatus"
   >;
   readonly store: Pick<AgentStore, "getAgentTitleProjection" | "getProject" | "getConversation" | "sqlite">;
+  readonly isNotificationPushCurrent?: (notification: import("@ponderosa/core").WorkspaceNotificationDto) => boolean;
   readonly publishWorkspaceSince: (cursor: number) => void;
 }
 
@@ -127,7 +128,8 @@ export function registerNotificationListRoute(
     const uniqueIds = [...new Set(notificationIds)];
     const eligibleIds = uniqueIds.filter((id) => {
       const notification = options.workspace.getNotification(id);
-      return notification && notificationInProduct(options.store, notification, product);
+      return notification && notificationInProduct(options.store, notification, product) &&
+        options.isNotificationPushCurrent?.(notification) !== false;
     });
     return {
       activeNotificationIds: options.workspace.activeNotificationIds(eligibleIds),

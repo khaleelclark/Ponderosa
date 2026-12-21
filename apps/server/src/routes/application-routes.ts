@@ -771,6 +771,7 @@ const appApprovals = {
   },
 };
 const notificationRoutesOptions = {
+  isNotificationPushCurrent: context.isNotificationPushCurrent,
   workspace,
   store,
   publishWorkspaceSince,

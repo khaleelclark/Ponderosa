@@ -323,7 +323,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createWebPushConfiguration(opts.dataDir, workspace, publishWorkspaceSince, store, () => {
       reconcileCommunicationFailureNotifications();
       pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
-    }, error => app.log.error({ err: error }, "notification reconciliation before push failed"));
+    }, error => app.log.error({ err: error }, "notification reconciliation before push failed"),
+    notice => reconcileNotificationPushEligibility(notice));
   store.recoverInterruptedExecutions();
   let closed = false;
   const diagnosticOperations = new Map<Promise<unknown>, string>();
@@ -494,8 +495,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createOperationalNotification,
     reconcileCommunicationFailureNotifications,
     reconcileContextRolloverFormatNotifications,
+    isNotificationPushCurrent,
+    reconcileNotificationPushEligibility,
     reconcileOperationalActionClassification,
     startCoordinationAttentionNotifications,
+    reconcileLegacyOperationalActions,
     scheduleCoordinationAttentionNotifications,
     stopCoordinationAttentionNotifications,
     reconcileProjectDeletionOperationalNotifications,
@@ -1112,6 +1116,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
+        reconcileLegacyOperationalActions();
         for (const [id, engine] of engines) {
           const purposes = [`${id} authentication diagnostic`, `${id} availability diagnostic`];
           const cleanup = `${id} diagnostic cleanup`;
@@ -1480,6 +1485,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
 
   const application=registerApplicationRoutes(app, {
+    isNotificationPushCurrent,
     pocketVoice,
     assistantTaskStore: () => assistantTasks,
     assistantAssignmentWait,

@@ -15,6 +15,7 @@ export interface WebPushDeliveryOptions {
   sender: WebPushSender;
   owners?: Pick<AgentStore,"getConversation"|"getAgent">;
   reconcileNotifications?(): void;
+  isNotificationPushCurrent?(notification: WorkspaceNotificationDto): boolean;
   onReconciliationError?(error: unknown): void;
   onWorkspaceEvents(cursor: number): void;
 }
@@ -86,6 +87,7 @@ export class WebPushDeliveryManager {
         const current = this.options.store.eligiblePushDelivery(delivery.notificationId, delivery.deviceId, new Date());
         if (!current) return;
         const { notification, subscription } = current;
+        if (!this.actionCurrent(notification, delivery.deviceId)) return;
         await this.options.sender.send(subscription, JSON.stringify(pushPayload(notification,this.options.owners)), {
           TTL: 60 * 60,
           urgency: "normal",
@@ -100,13 +102,27 @@ export class WebPushDeliveryManager {
           deliveredAt: new Date().toISOString(),
         });
         this.options.onWorkspaceEvents(cursor);
+        this.actionCurrent(notification, delivery.deviceId);
       } catch (error) {
-        this.recordFailure(delivery, error as PushSendError);
+        const notification = this.options.store.getNotification(delivery.notificationId);
+        if (notification && this.actionCurrent(notification, delivery.deviceId)) this.recordFailure(delivery, error as PushSendError);
       } finally {
         this.inFlight.delete(key);
       }
     }));
     this.scheduleNext();
+  }
+
+  private actionCurrent(sent: WorkspaceNotificationDto, deviceId: string): boolean {
+    const current = this.options.store.getNotification(sent.id);
+    if (current && this.options.isNotificationPushCurrent?.(current) !== false) return true;
+    const cursor = this.options.store.cursor();
+    if (current?.kind === "operational") this.options.store.classifyNotificationAsUpdate(current.id);
+    else this.options.store.updatePushDelivery({
+      notificationId: sent.id, deviceId, status: "abandoned", lastError: "Notification action is no longer current",
+    });
+    this.options.onWorkspaceEvents(cursor);
+    return false;
   }
 
   private recordFailure(delivery: PushDeliveryRecord, error: PushSendError): void {
@@ -149,7 +165,7 @@ export function pushPayload(notification: WorkspaceNotificationDto, owners?: Pic
     ? `?message=${encodeURIComponent(notification.communicationEventId)}`
     : "";
   const recovery = notification.kind === "operational" && notification.action?.kind === "open_agent" && notification.action.targetId;
-  const recoveryQuery = new URLSearchParams({ view: "technical", ...(notification.workContext ? { focus: `${notification.workContext.kind}:${notification.workContext.recordId}` } : {}) });
+  const recoveryQuery = new URLSearchParams({ view: "technical", ...(notification.workContext ? { focus: notification.heldContextRequestId ? `request:${notification.heldContextRequestId}` : `${notification.workContext.kind}:${notification.workContext.recordId}` } : {}) });
   const recoveryUrl = recovery && notification.projectId ? `/projects/${encodeURIComponent(notification.projectId)}/agents/${encodeURIComponent(recovery)}?${recoveryQuery}` : undefined;
   const workspace=recoveryUrl ?? (notification.projectId&&chatId
     ?`/projects/${encodeURIComponent(notification.projectId)}/chats/${encodeURIComponent(chatId)}${message}`

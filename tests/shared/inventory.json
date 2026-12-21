@@ -3393,6 +3393,13 @@
   "alignedConsolidationHead": "43372a05f211917051f877bce2ed12cea373e03b",
   "helpers": [
     {
+      "path": "tests/branches/held-request-attention.browser.mjs",
+      "feature": "branches",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web/server, Chrome, disposable loopback provider and held Request"
+    },
+    {
       "path": "tests/chats/new-chat-local-draft.browser.mjs",
       "feature": "chats",
       "lane": "manual",

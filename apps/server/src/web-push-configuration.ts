@@ -13,6 +13,7 @@ export function createWebPushConfiguration(
   owners:Pick<AgentStore,"getConversation"|"getAgent">,
   reconcileNotifications?: () => void,
   onReconciliationError?: (error: unknown) => void,
+  isNotificationPushCurrent?: import("./web-push-delivery.js").WebPushDeliveryOptions["isNotificationPushCurrent"],
 ) {
   const resolved = resolveWebPushVapid(dataDir);
   const vapid = resolved.vapid;
@@ -46,6 +47,7 @@ export function createWebPushConfiguration(
     owners,
     reconcileNotifications,
     onReconciliationError,
+    isNotificationPushCurrent,
     onWorkspaceEvents: publishWorkspaceSince,
   }) : undefined;
   return {
