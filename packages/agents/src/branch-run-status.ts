@@ -175,6 +175,17 @@ export function branchStatusPage(db:Database.Database,branchId:string,statuses:r
     ORDER BY position DESC LIMIT 100`).all({branchId,before:beforeRowid,statuses:JSON.stringify(statuses),finished:JSON.stringify(finished),now}) as Array<{id:string}>).map(row=>row.id);
 }
 
+/** Check progress in a bounded window using the same proof as Run History. */
+export function readBranchWorkingExecutionIds(db:Database.Database,ids:string[],now=new Date().toISOString()):Set<string> {
+  if(!ids.length)return new Set();
+  const rows=db.prepare(`${BRANCH_LIVE_REQUEST_LINEAGE_CTE},active_branch_runs AS (
+    SELECT id,cancel_requested FROM branch_executions WHERE id IN (SELECT value FROM json_each(:ids))
+      AND state IN ('queued','running','waiting')
+  ),${workingSteps} SELECT DISTINCT execution_id FROM working_branch_steps`)
+    .all({ids:JSON.stringify(ids),now}) as Array<{execution_id:string}>;
+  return new Set(rows.map(row=>row.execution_id));
+}
+
 /** Selected-Run diagnostics reuse the exact batch-count proof, not a second
  * interpretation of branch state or an Agent-wide scheduler lookup. */
 export function readBranchWorkingStepCount(db:Database.Database,executionId:string,now=new Date().toISOString()):number {

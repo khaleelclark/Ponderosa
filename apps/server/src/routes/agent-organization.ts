@@ -123,6 +123,9 @@ function healthSubset(
     ...(health.executionId ? { executionId: health.executionId } : {}),
     ...(health.schedulerRunId ? { schedulerRunId: health.schedulerRunId } : {}),
     ...(health.runtimeOwnership ? { runtimeOwnership: health.runtimeOwnership } : {}),
+    ...(health.leaseExpiresAt ? { leaseExpiresAt: health.leaseExpiresAt } : {}),
+    ...(health.lastMeaningfulActivityAt ? { lastMeaningfulActivityAt: health.lastMeaningfulActivityAt } : {}),
+    ...(health.providerSessionLive !== undefined ? { providerSessionLive: health.providerSessionLive } : {}),
     ...(health.attention ? { attention: health.attention } : {}),
   };
 }

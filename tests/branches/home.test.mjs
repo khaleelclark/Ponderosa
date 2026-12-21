@@ -232,6 +232,45 @@ test('global Home pages count distinct nested executions beyond sidebar limits a
  f.pass();
 });
 
+test('Working Now finds exact progress behind the incident page and only pages eligible Runs',async t=>{
+ const f=await fixture(t),working='?activeScope=working', action={id:'work',kind:'action',action:'notify',configRefs:[]};
+ const running=f.deploy('Older progressing workflow',action);
+ const older=f.branches.accept(running.id,'older','Process controlled input');
+ f.branches.advance();
+ const lease=f.branches.claimAction('owned-fixture');
+ assert.equal(lease.executionId,older.id);
+ const waiting=f.deploy('Decisions waiting');
+ for(let index=0;index<45;index++){
+  f.branches.accept(waiting.id,'approval-'+index,'Approve');
+  f.workspace.createNotification({branchId:waiting.id,kind:'decision',title:'Approval '+index,body:'Review the proposal'});
+ }
+ f.branches.advance();
+ f.store.sqlite.prepare("UPDATE branch_executions SET created_at='2024-01-01T00:00:00.000Z' WHERE id=?").run(older.id);
+ const original=await f.home();assert.equal(original.activeExecutions.items.length,8);
+ assert.ok(original.activeExecutions.items.every(item=>item.operational.state==='waiting_human'));
+ assert.ok(original.activeExecutions.nextCursor);
+ const home=await f.home(working);
+ assert.deepEqual(home.activeExecutions.items.map(item=>item.id),[older.id]);
+ assert.equal(home.activeExecutions.nextCursor,undefined);
+ assert.equal(home.openActionCount,45);
+ assert.deepEqual(home.attention,original.attention);
+
+ // An exhausted window remains distinguishable from an exhausted collection.
+ for(let index=0;index<25;index++)f.branches.accept(waiting.id,'newer-'+index,'');
+ const newer=await f.home(working);
+ assert.deepEqual(newer.activeExecutions.items,[]);assert.equal(newer.activeExecutions.moreToCheck,true);
+ const next=await f.home(working+'&activeCursor='+encodeURIComponent(newer.activeExecutions.nextCursor));
+ assert.deepEqual(next.activeExecutions.items.map(item=>item.id),[older.id]);
+ assert.equal(next.activeExecutions.nextCursor,undefined);
+ assert.equal((await f.app.inject({url:'/api/branches/home'+working+'&activeCursor='+original.activeExecutions.nextCursor})).statusCode,400);
+
+ f.store.sqlite.prepare("UPDATE branch_attempts SET lease_until='2000-01-01T00:00:00.000Z' WHERE id=?").run(lease.attemptId);
+ const exhausted=await f.home(working+'&activeCursor='+encodeURIComponent(newer.activeExecutions.nextCursor));
+ assert.deepEqual(exhausted.activeExecutions,{items:[]});
+ assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs').get().n,0);
+ f.pass();
+});
+
 test('Home finds six older actions beyond newer updates and preserves exact scoped unresolved counts',async t=>{
  const f=await fixture(t),branch=f.deploy('Approval workflow'),notices=[];
  for(let i=0;i<55;i++)notices.push(f.workspace.createNotification({branchId:branch.id,kind:'operational',category:'decision',severity:'attention',title:'Approval '+i,body:'A human approval is required'}));

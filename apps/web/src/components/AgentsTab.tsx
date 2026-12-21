@@ -1075,6 +1075,7 @@ export function AgentsTab({
                         {!expanded && descendants.length
                           ? ` · ${descendants.length} children${activeDescendants ? `, ${activeDescendants} active` : ""}`
                           : ""}
+                        {statusPresentation.lastProgress ? ` · ${statusPresentation.lastProgress}` : null}
                       </>
                     }
                     icon={<SmartToyOutlinedIcon />}

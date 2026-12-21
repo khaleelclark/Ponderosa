@@ -146,6 +146,8 @@ export interface AgentStatusPresentation {
   label: string;
   /** Full non-truncated label for controls and assistive technology. */
   accessibleLabel: string;
+  /** Recorded progress, independent of current runtime ownership. */
+  lastProgress?: string;
   /** Evidence detail suitable for a title or tooltip. */
   detail: string;
 }
@@ -163,23 +165,55 @@ export function agentStatusPresentation(
   const status = health.status;
   const displayStatus = agentDisplayStatus(health);
   const blocker = health && "admissionBlocker" in health ? health.admissionBlocker : undefined;
-  const coarseLabel = health.reason==='context_recovery_required'?'Cannot Respond Yet'
-    : ['context_recovery_cleanup','context_recovery_running'].includes(health.reason??'')?'Connecting':AGENT_DISPLAY_STATUS_LABELS[displayStatus];
+  const fresh = options.connectionStatus === "live" && options.phaseEvidenceFresh === true;
+  const detailed = options.connectionStatus !== undefined;
+  const lease = Date.parse(health.leaseExpiresAt ?? "");
+  const connected = fresh && status === "running" && health.runtimeOwnership === "running"
+    && Boolean(health.executionId && health.providerSessionLive) && lease > Date.now();
+  const progressAt = ("runtimeActivity" in health ? health.runtimeActivity?.lastActivityAt : undefined)
+    ?? health.lastMeaningfulActivityAt;
+  const progressTime = progressAt ? new Date(progressAt) : undefined;
+  const lastProgress = detailed && progressTime && Number.isFinite(progressTime.valueOf())
+    ? `Last progress ${progressTime.toLocaleString()}` : undefined;
+  const coarseLabel = health.reason === "context_recovery_required" ? "Cannot Respond Yet"
+    : ["context_recovery_cleanup", "context_recovery_running"].includes(health.reason ?? "") ? "Connecting"
+    : detailed && status === "stalled" ? "Stalled"
+    : detailed && status === "interrupted" ? "Interrupted"
+    : detailed && health.reason === "awaiting_reports" ? "Waiting for reports"
+    : detailed && health.reason === "provider_capacity_unavailable" ? "Waiting for provider capacity"
+    : detailed && health.reason === "provider_admission_blocked" ? "Waiting for admission"
+    : detailed && status === "running" && health.runtimeOwnership === "cancelling" ? "Stopping"
+    : detailed && status === "running" && !connected ? "Run status unverified"
+    : AGENT_DISPLAY_STATUS_LABELS[displayStatus];
   const backgroundWork = health.reason === "waiting_on_background_tasks" && displayStatus === "working";
-  const accessibleLabel = `Agent Status: ${coarseLabel}${backgroundWork ? "; Background command still running" : ""}`;
+  const runtimeDetail = connected ? "Provider connected"
+    : !detailed ? undefined
+    : status === "stalled" ? "Runtime events are not being processed."
+    : status === "interrupted" ? "The Run was interrupted. See Activity for the current recovery state."
+    : health.reason === "execution_lease_expired" ? "Runtime ownership expired."
+    : health.reason === "context_recovery_cleanup" ? "Waiting for the previous session to close."
+    : health.reason === "context_recovery_running" ? "Restoring the provider session."
+    : health.reason === "context_recovery_required" ? "Session recovery needs review."
+    : status === "running" && health.runtimeOwnership !== "cancelling" ? "Current provider connection could not be verified."
+    : undefined;
+  const accessibleLabel = [
+    `Agent Status: ${coarseLabel}`,
+    backgroundWork ? "Background command still running" : undefined,
+    runtimeDetail, lastProgress,
+  ].filter(Boolean).join(detailed ? " · " : "; ");
   const coarse = {
-    status: displayStatus,
+    status: detailed && status === "running" && !connected ? "waiting" as const : displayStatus,
     label: coarseLabel,
     accessibleLabel,
+    lastProgress,
     detail: blocker && status === "blocked"
-      ? `${coarseLabel}; queued for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ?? "unavailable"}.`
+      ? `${accessibleLabel}; queued for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ? new Date(blocker.observedAt).toLocaleString() : "unavailable"}.`
       : accessibleLabel,
   };
   const phase = health?.phase;
   if (
     !phase
-    || options.connectionStatus !== "live"
-    || options.phaseEvidenceFresh !== true
+    || !fresh
     || health.status !== status
   ) {
     return coarse;
@@ -246,7 +280,7 @@ export function agentStatusPresentation(
     identity,
     `${phase.dependencyCount} unresolved ${phase.dependencyCount === 1 ? "request" : "requests"}`,
   ].filter(Boolean).join("; ");
-  return { ...coarse, detail: `${coarse.accessibleLabel}; ${detail}` };
+  return { ...coarse, label, accessibleLabel: `Agent Status: ${label}`, detail: `${coarse.accessibleLabel}; ${detail}` };
 }
 
 export function relativeTime(iso: string | undefined): string {

@@ -83,6 +83,7 @@ function AgentRunState({
     status: "waiting" as const,
     label: accessRestricted ? "Access review" : "Paused",
     detail: accessRestricted ? "Work is held because an access restriction was requested. Earlier context requires review." : "Paused by you. Unfinished work is held until Resume; Stop ends the held work.",
+    lastProgress: undefined,
     accessibleLabel: accessRestricted ? "Work is held because an access restriction was requested. Earlier context requires review." : "Paused by you. Unfinished work is held until Resume; Stop ends the held work.",
   } : agentStatusPresentation(health, {
     status,
@@ -105,17 +106,17 @@ function AgentRunState({
           ? "Connecting"
           : "Reconnecting";
   const details = [
-    "Current: " + presentation.detail,
-    health?.latestRun ? "Latest Run: " + agentStatusLabel(health.latestRun.status) : undefined,
+    presentation.detail === presentation.accessibleLabel ? undefined : presentation.detail,
+    health?.latestRun && health.latestRun.runId !== health.executionId ? `Latest Run: ${agentStatusLabel(health.latestRun.status)} · ${new Date(health.latestRun.updatedAt).toLocaleString()}` : undefined,
     health?.assignedWorkOutcome ? "Assigned Work: " + agentStatusLabel(health.assignedWorkOutcome.status) : undefined,
     health?.attention ? "Needs attention: " + agentStatusLabel(health.attention.status) : undefined,
-  ].filter(Boolean).join(" · ");
+  ];
   const visibleLabel = runState;
   // UI037: brief reconnect/refresh stays quiet; only stale or unavailable evidence is
   // de-emphasized, and real failures or attention states are never faded.
   const faded = (connectionStatus === "stale" || connectionStatus === "unavailable")
     && !["error", "failed", "needs_attention", "needs_decision", "blocked"].includes(presentation.status);
-  const accessibleDetail = `${presentation.accessibleLabel}${elapsed ? `; ${elapsed}` : ""}; ${connectionState.toLocaleLowerCase()}. ${details}`;
+  const accessibleDetail = [presentation.accessibleLabel, elapsed, ...details, `Workspace status: ${connectionState}`].filter(Boolean).join(" · ");
   if (!paused && statusLoading) return <Typography component="span" variant="caption" role="status">Loading status…</Typography>;
   if (contact) {
     const workerOnly = presentation.status === "idle" && assistantWorkerActive;
@@ -146,7 +147,7 @@ function AgentRunState({
         accessibleLabel={presentation.accessibleLabel}
         detail={accessibleDetail}
       />
-
+      {presentation.lastProgress && <Typography variant="caption" color="text.secondary">{presentation.lastProgress}</Typography>}
     </Stack>
   );
 }

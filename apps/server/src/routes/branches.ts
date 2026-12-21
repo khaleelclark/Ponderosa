@@ -422,7 +422,7 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       return items;
     } catch(error){return sendCollectionPageError(reply,error,'Invalid workflow cursor');}
   });
-  app.get<{Querystring:{activeCursor?:string;outcomeCursor?:string;attentionCursor?:string}}>('/api/branches/home',async(request,reply)=>{
+  app.get<{Querystring:{activeCursor?:string;outcomeCursor?:string;attentionCursor?:string;activeScope?:'working'}}>('/api/branches/home',async(request,reply)=>{
     const decode=(value:string|undefined,section:string):{at:string;id:string}|undefined=>{
       if(value===undefined)return undefined;
       if(!value||value.length>512)throw new Error('Invalid Home cursor');
@@ -431,10 +431,11 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
       return {at:cursor.at,id:cursor.id};
     };
     const encode=(section:string,next:{at:string;id:string}|undefined)=>next?Buffer.from(JSON.stringify({version:1,product:'branches',section,...next})).toString('base64url'):undefined;
+    const workingOnly=request.query.activeScope==='working', activeSection=workingOnly?'working':'active';
     let activeBefore,outcomeBefore,attentionBefore;
-    try{activeBefore=decode(request.query.activeCursor,'active');outcomeBefore=decode(request.query.outcomeCursor,'outcomes');attentionBefore=decode(request.query.attentionCursor,'attention');}
+    try{activeBefore=decode(request.query.activeCursor,activeSection);outcomeBefore=decode(request.query.outcomeCursor,'outcomes');attentionBefore=decode(request.query.attentionCursor,'attention');}
     catch{return reply.code(400).send({error:'Invalid Home cursor'});}
-    const executions=branches.homeExecutions({activeBefore,outcomeBefore});
+    const executions=branches.homeExecutions({activeBefore,outcomeBefore,workingOnly});
     const attention=workspaceNotificationPage(context,'branches',{limit:6,kind:'attention',...(attentionBefore?{before:{createdAt:attentionBefore.at,id:attentionBefore.id}}:{})});
     const providers=new Map<string,Promise<ProviderIntakeStatus|undefined>>();
     const providerStatus=(id:string)=>{
@@ -448,7 +449,13 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     const branchIds=[...new Set(attention.items.flatMap(item=>item.branchId?[item.branchId]:[]))];
     const names=store.sqlite.prepare('SELECT id,name FROM branches WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(branchIds)) as Array<{id:string;name:string}>;
     return {observedAt:new Date().toISOString(),workflowCount:executions.workflowCount,activeExecutionCount:executions.activeExecutionCount,openActionCount:attention.openActionCount,
-      activeExecutions:{items:await project(executions.activeExecutions.items),nextCursor:encode('active',executions.activeExecutions.next)},
+      activeExecutions:{
+        items: workingOnly
+          ? executions.activeExecutions.items.map(({budgetWait:_,...item})=>({...item,operational:{state:'running' as const,label:'Work in progress'}}))
+          : await project(executions.activeExecutions.items),
+        nextCursor:encode(activeSection,executions.activeExecutions.next),
+        ...(executions.activeExecutions.moreToCheck ? {moreToCheck:true} : {}),
+      },
       recentOutcomes:{items:await project(executions.recentOutcomes.items),nextCursor:encode('outcomes',executions.recentOutcomes.next)},
       attention:{items:attention.items,nextCursor:encode('attention',attention.nextCursor?{at:attention.nextCursor.createdAt,id:attention.nextCursor.id}:undefined)},
       branchNames:Object.fromEntries(names.map(row=>[row.id,row.name])),

@@ -64,3 +64,24 @@ test('row navigation and status have separate tooltip/focus regions', () => {
   assert.match(html, /aria-label="Boston · Needs your review" tabindex="0"/);
   assert.match(html, />Needs your review</);
 });
+
+test('activity time and current provider ownership are independent',()=>{
+  const timestamp='2026-10-23T12:00:00.000Z';
+  const run={status:'running',executionId:'run',runtimeOwnership:'running',providerSessionLive:true,
+    leaseExpiresAt:'2099-01-01T00:00:00.000Z',runtimeActivity:{executionId:'run',lastActivityAt:timestamp}};
+  const live={connectionStatus:'live',phaseEvidenceFresh:true};
+  const active=agentStatusPresentation(run,live);
+  assert.equal(active.label,'Working');assert.match(active.detail,/Provider connected/);
+  assert.equal(active.lastProgress,'Last progress '+new Date(timestamp).toLocaleString());
+  for(const [health,options] of [[run,{...live,phaseEvidenceFresh:false}],
+    [{...run,leaseExpiresAt:'2026-10-25T00:00:00Z'},live],[{...run,providerSessionLive:false},live]]){
+    const unverified=agentStatusPresentation(health,options);
+    assert.equal(unverified.label,'Run status unverified');assert.equal(unverified.lastProgress,active.lastProgress);
+    assert.doesNotMatch(unverified.detail,/Provider connected/);
+  }
+  const waiting=agentStatusPresentation({status:'waiting',reason:'awaiting_reports'},live);
+  assert.equal(waiting.label,'Waiting for reports');
+  const interrupted=agentStatusPresentation({status:'interrupted',lastMeaningfulActivityAt:timestamp},live);
+  assert.equal(interrupted.label,'Interrupted');assert.equal(interrupted.lastProgress,active.lastProgress);
+  assert.doesNotMatch(interrupted.detail,/Provider connected|Stalled/);
+});

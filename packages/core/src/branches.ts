@@ -260,7 +260,7 @@ export interface BranchHomeExecutionDto {
 }
 export interface BranchHomeDto {
   observedAt: string; workflowCount: number; activeExecutionCount: number; openActionCount: number;
-  activeExecutions: { items: BranchHomeExecutionDto[]; nextCursor?: string };
+  activeExecutions: { items: BranchHomeExecutionDto[]; nextCursor?: string; moreToCheck?: boolean };
   recentOutcomes: { items: BranchHomeExecutionDto[]; nextCursor?: string };
   attention: { items: WorkspaceNotificationDto[]; nextCursor?: string };
   /** Names for this bounded attention page, resolved by canonical Branch ID. */

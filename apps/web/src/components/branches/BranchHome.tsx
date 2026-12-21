@@ -41,18 +41,25 @@ export function BranchHome({engines, enginesLoaded, enginesError, onNavigate, on
  const executionSection=(section:'activeExecutions'|'recentOutcomes')=>{
   const query=section==='activeExecutions'?active:outcomes;
   const items=branchHomeItems(query.data?.pages,section);
-  const rows=section==='activeExecutions'?items.filter(item=>item.operational.state==='running'):items;
+  const working=section==='activeExecutions';
+  const moreToCheck=working&&query.data?.pages.at(-1)?.activeExecutions.moreToCheck;
+  const stale=query.isRefetchError&&!query.isFetchNextPageError;
   return <Stack spacing={1}>
-   {rows.length?<Box sx={homeItemsGridSx}>{rows.map(item=><HomeItemCard key={item.id}
+   {items.length?<Box sx={homeItemsGridSx}>{items.map(item=><HomeItemCard key={item.id}
     icon={<AccountTreeOutlinedIcon/>} title={item.branchName}
     detail={`Execution ${item.id.slice(0,8)} · ${new Date(section==='activeExecutions'?item.createdAt:item.updatedAt).toLocaleString()}${item.parentExecutionId?` · Child of ${item.parentExecutionId.slice(0,8)}`:''}`}
     status={branchOperationalStatusKinds[item.operational.state]} statusLabel={item.operational.label} statusBelow multilineDetail
     onClick={()=>onNavigate({branchId:item.branchId,tab:'executions',executionId:item.id})}/>)}</Box>
     :!query.data&&query.isError?<Typography color="text.secondary">Unavailable</Typography>
     :!query.data?<Typography color="text.secondary">Loading {section==='activeExecutions'?'active executions':'recent outcomes'}…</Typography>
-    :query.hasNextPage?null:<Typography color="text.secondary">{section==='activeExecutions'?'No runs are progressing right now.':'Finished workflow executions will appear here.'}</Typography>}
+    :moreToCheck?<Typography role="status" color="text.secondary">No progressing runs found yet. Older runs still need to be checked.</Typography>
+    :<Typography color="text.secondary">{working?(stale?'No progressing runs in the last loaded results.':'No runs are progressing right now.'):'Finished workflow executions will appear here.'}</Typography>}
+   {stale?<Stack direction="row" gap={1} alignItems="center" flexWrap="wrap">
+    <Typography role="status" color="text.secondary">Showing last loaded results.</Typography>
+    <Button disabled={query.isFetching} onClick={()=>void query.refetch({cancelRefetch:false})}>Retry Refresh</Button>
+   </Stack>:null}
    {query.isFetchNextPageError?<Alert severity="warning">Next page unavailable · current results retained</Alert>:null}
-   {query.hasNextPage?<Button sx={{alignSelf:'flex-start'}} disabled={query.isFetchingNextPage} onClick={()=>void query.fetchNextPage({cancelRefetch:false})}>{query.isFetchingNextPage?'Loading…':query.isFetchNextPageError?'Retry Next Page':section==='activeExecutions'?'Load More Active Executions':'Load More Outcomes'}</Button>:null}
+   {query.hasNextPage?<Button sx={{alignSelf:'flex-start'}} disabled={query.isFetching} onClick={()=>void query.fetchNextPage({cancelRefetch:false})}>{query.isFetchingNextPage?'Loading…':query.isFetchNextPageError?'Retry Next Page':moreToCheck?'Check Older Runs':working?'Load More Active Executions':'Load More Outcomes'}</Button>:null}
   </Stack>;
  };
  const newWorkflow=<Button ref={createButton} variant="contained" startIcon={<AddIcon/>} disabled={creating} onClick={event=>onCreate(event.currentTarget)} sx={{alignSelf:'flex-start',minHeight:44}}>New Workflow</Button>;

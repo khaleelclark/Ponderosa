@@ -11,7 +11,7 @@ const {queryKeys}=await import('../../apps/web/src/queryKeys.ts');
 const provider=(children,navigate=()=>true)=>React.createElement(BranchNotificationsProvider,{route:{tab:'workflow'},navigate,onDestination(){}},children);
 const props={engines:[],enginesLoaded:true,onRetryEngines(){},onNavigate(){},onCreate(){},onCreateVisibility(){},onExample(){},onImport(){},creating:false};
 const execution=(id,state='running')=>({id,branchId:'outside-sidebar',branchName:'Workflow outside the filtered sidebar',state,createdAt:'2026-10-23T12:00:00Z',updatedAt:'2026-10-23T12:00:00Z',operational:{state,label:state==='waiting_human'?'Waiting for approval':state[0].toUpperCase()+state.slice(1)}});
-const home=()=>({observedAt:'2026-10-23T12:00:00Z',workflowCount:150,activeExecutionCount:120,openActionCount:55,branchNames:{'outside-sidebar':'Workflow outside the filtered sidebar'},activeExecutions:{items:[execution('run-one'),execution('run-two','waiting_human')],nextCursor:'active-next'},recentOutcomes:{items:['completed','failed','canceled','skipped','merged'].map(state=>execution(state,state)),nextCursor:'outcome-next'},attention:{items:[{id:'approval',branchId:'outside-sidebar',kind:'decision',status:'open',severity:'attention',title:'Approve this step',body:'Approval is required',createdAt:'2026-10-23T12:00:00Z'}]}});
+const home=()=>({observedAt:'2026-10-23T12:00:00Z',workflowCount:150,activeExecutionCount:120,openActionCount:55,branchNames:{'outside-sidebar':'Workflow outside the filtered sidebar'},activeExecutions:{items:[execution('run-one')],nextCursor:'active-next'},recentOutcomes:{items:['completed','failed','canceled','skipped','merged'].map(state=>execution(state,state)),nextCursor:'outcome-next'},attention:{items:[{id:'approval',branchId:'outside-sidebar',kind:'decision',status:'open',severity:'attention',title:'Approve this step',body:'Approval is required',createdAt:'2026-10-23T12:00:00Z'}]}});
 function fixture(){
  const client=new QueryClient({defaultOptions:{queries:{retry:false,retryOnMount:false,refetchOnMount:false,gcTime:Infinity}}});
  const set=(section,data)=>client.setQueryData(queryKeys.branchesHome.section(section),{pages:[data],pageParams:[undefined]});
@@ -38,6 +38,15 @@ test('Home distinguishes loading and initial failure from valid zero and preserv
  const empty=home();empty.workflowCount=0;empty.activeExecutionCount=0;empty.openActionCount=0;empty.activeExecutions={items:[]};empty.recentOutcomes={items:[]};empty.attention={items:[]};f.set('active',empty);f.set('outcomes',empty);html=f.render();assert.match(html,/Start your first workflow/);assert.match(html,/Try an example/);assert.match(html,/New Workflow/);assert.match(html,/Import Workflow/);assert.match(html,/Nothing currently needs your attention/);assert.match(html,/No runs are progressing right now/);assert.doesNotMatch(html,/could not|Retry Next Page|Load More/);
 });
 
+test('an unfinished progress search distinguishes an unchecked window from an exhausted collection',t=>{
+ const f=fixture();t.after(()=>f.client.clear());
+ const page=home();page.activeExecutions={items:[],nextCursor:'next-window',moreToCheck:true};
+ f.set('active',page);f.set('outcomes',home());
+ const html=f.render();
+ assert.match(html,/Older runs still need to be checked/);assert.match(html,/Check Older Runs/);
+ assert.doesNotMatch(html,/No runs are progressing right now|Load More Active Executions/);
+});
+
 test('one section may fail or remain pending without claiming the other section is empty',t=>{
  const f=fixture();t.after(()=>f.client.clear());f.set('active',home());let html=f.render();
  assert.match(html,/Execution run-one/);assert.match(html,/Loading recent outcomes/);assert.doesNotMatch(html,/Finished workflow executions will appear/);
@@ -47,9 +56,9 @@ test('one section may fail or remain pending without claiming the other section 
 });
 
 test('explicit pagination deduplicates execution IDs rather than grouping multiple runs of one workflow',()=>{
- const first=home(),next=home();next.activeExecutions.items=[execution('run-two','failed'),execution('run-three')];
- assert.deepEqual(branchHomeItems([first,next],'activeExecutions').map(row=>row.id),['run-one','run-two','run-three']);
- assert.equal(branchHomeItems([first,next],'activeExecutions')[1].state,'waiting_human','A stale overlapping page must not replace the newest first-page status');
+ const first=home(),next=home();next.activeExecutions.items=[execution('run-one','failed'),execution('run-three')];
+ assert.deepEqual(branchHomeItems([first,next],'activeExecutions').map(row=>row.id),['run-one','run-three']);
+ assert.equal(branchHomeItems([first,next],'activeExecutions')[0].state,'running','A stale overlapping page must not replace the newest first-page status');
  assert.deepEqual(branchHomeItems(undefined,'recentOutcomes'),[]);
 });
 
@@ -60,10 +69,10 @@ test('both Home sections share their initial request and Retry joins in-flight w
  let release,started,calls=[];const pending=new Promise(resolve=>release=resolve),requestStarted=new Promise(resolve=>started=resolve),original=globalThis.fetch;
  globalThis.fetch=async url=>{calls.push(String(url));started();await pending;const page=home();if(String(url).includes('activeCursor='))page.activeExecutions={items:[execution('run-three')]};if(String(url).includes('outcomeCursor='))page.recentOutcomes={items:[execution('older','failed')]};return new Response(JSON.stringify(page),{headers:{'content-type':'application/json'}})};
  t.after(()=>{globalThis.fetch=original});render();const first=query.active.refetch({cancelRefetch:false}),second=query.outcomes.refetch({cancelRefetch:false}),again=query.active.refetch({cancelRefetch:false});
- await requestStarted;assert.deepEqual(calls,['/api/branches/home']);release();await Promise.all([first,second,again]);render();
+ await requestStarted;assert.deepEqual(calls,['/api/branches/home?activeScope=working']);release();await Promise.all([first,second,again]);render();
  assert.equal(query.active.hasNextPage,true);assert.equal(query.outcomes.hasNextPage,true);
  await query.active.fetchNextPage({cancelRefetch:false});await query.outcomes.fetchNextPage({cancelRefetch:false});
- assert.deepEqual(calls,['/api/branches/home','/api/branches/home?activeCursor=active-next','/api/branches/home?outcomeCursor=outcome-next']);render();assert.equal(query.active.hasNextPage,false);assert.equal(query.outcomes.hasNextPage,false);
+ assert.deepEqual(calls,['/api/branches/home?activeScope=working','/api/branches/home?activeScope=working&activeCursor=active-next','/api/branches/home?activeScope=working&outcomeCursor=outcome-next']);render();assert.equal(query.active.hasNextPage,false);assert.equal(query.outcomes.hasNextPage,false);
 });
 
 test('provider attention uses the existing settings destination without trying to open its old Chat',t=>{

@@ -50,3 +50,27 @@ test('UI034 successful reply with held provider close stays quiet, keeps cleanup
     if (hold) await held;
   } });
 });
+
+test('canonical health separates a quiet lease, an interrupted runtime, a real dependency and completed work', async ()=>{
+  const {projectAgentHealth}=await import('../../apps/server/dist/agent-health.js');
+  const now='2026-12-21T03:00:00.000Z';
+  const startedAt='2026-12-20T23:00:00.000Z',lastActivityAt='2026-12-20T23:01:00.000Z';
+  const agent={id:'worker',updatedAt:startedAt};
+  const active={executionId:'run',startedAt,lastActivityAt,leaseExpiresAt:'2026-12-21T03:01:00.000Z',ownershipState:'running'};
+  const read=input=>projectAgentHealth({scope:{type:'project',id:'owned'},now,agents:[agent],activeRuns:new Map(),latestEvent:()=>undefined,...input}).agents[0];
+  const owned=run=>({activeRuns:new Map([[agent.id,run]])});
+  const quiet=read(owned(active));
+  assert.equal(quiet.status,'running');assert.equal(quiet.runtimeActivity.lastActivityAt,lastActivityAt);
+  assert.equal(quiet.leaseExpiresAt,active.leaseExpiresAt);
+  const interrupted=read(owned({...active,ownershipState:'interrupted'}));
+  assert.equal(interrupted.status,'interrupted');assert.equal(interrupted.runtimeActivity,undefined);
+  assert.equal(interrupted.lastMeaningfulActivityAt,lastActivityAt);
+  assert.equal(read(owned({...active,leaseExpiresAt:now})).reason,'execution_lease_expired');
+
+  const wait={kind:'waiting_on_request',requestId:'dependency',dependencyCount:1,additionalDependencyCount:0,counterpartyAgentIds:['other']};
+  const awaiting=read({availability:()=> 'waiting',waitingPhase:()=>wait});
+  assert.equal(awaiting.status,'waiting');assert.equal(awaiting.phase,wait);assert.equal(awaiting.runtimeActivity,undefined);
+  const completed=read({runs:()=>[{id:'completed',status:'completed',updatedAt:now}]});
+  assert.equal(completed.status,'idle');assert.equal(completed.latestRun.status,'completed');
+  assert.equal(completed.runtimeActivity,undefined);
+});

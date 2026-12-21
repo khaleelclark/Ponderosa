@@ -91,12 +91,15 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
     else if (compactingAt) observation = { status: "compacting", statusTimestamp: compactingAt, reason: "session_rollover_scheduled" };
     else if (active?.ownershipState === "stalled") observation = { status: "stalled", statusTimestamp: active.startedAt, reason: "runtime_event_consumer_stalled" };
     else if (active?.ownershipState === "interrupted") observation = { status: "interrupted", statusTimestamp: active.startedAt, reason: "execution_interrupted" };
-    else if (active?.leaseExpiresAt && active.leaseExpiresAt < generatedAt) {
+    else if (active?.leaseExpiresAt && active.leaseExpiresAt <= generatedAt) {
       observation = { status: "blocked", statusTimestamp: active.leaseExpiresAt, reason: "execution_lease_expired" };
     }
     else if (active?.ownershipState === "running" && active.backgroundTasksPending) observation = { status: "waiting", statusTimestamp: active.startedAt, reason: "waiting_on_background_tasks" };
     else if (active) observation = activeEvent && activeEvent.status !== "completed" && activeEvent.status !== "idle"
       ? activeEvent : { status: "running", statusTimestamp: active.startedAt, reason: "active_run" };
+    else if (preparing && preparing.leaseExpiresAt <= generatedAt) {
+      observation = {status:"blocked",statusTimestamp:preparing.leaseExpiresAt,reason:"execution_lease_expired"};
+    }
     else if (preparing) observation = preparing.promptInjectionState === "injected" || preparing.status === "running"
       ? { status: "running", statusTimestamp: preparing.leaseStartedAt, reason: "active_run" }
       : { status: "preparing", statusTimestamp: preparing.leaseStartedAt, reason: "run_preparing" };
@@ -153,6 +156,7 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
       } : active?.leaseExpiresAt ? { leaseExpiresAt: active.leaseExpiresAt } : {}),
       ...(active?.ownershipState && ["running", "stalled", "cancelling", "interrupted"].includes(active.ownershipState)
         ? { runtimeOwnership: active.ownershipState as "running" | "stalled" | "cancelling" | "interrupted" } : {}),
+      ...(active?.lastActivityAt ? { lastMeaningfulActivityAt: active.lastActivityAt } : {}),
       ...(active && observation.reason !== "waiting_on_background_tasks" && (active.ownershipState === undefined || active.ownershipState === "running") && active.executionId
         ? { runtimeActivity: { state: "responding" as const, executionId: active.executionId, startedAt: active.startedAt, ...(active.conversationId ? { conversationId: active.conversationId } : {}), ...(active.lastActivityAt ? { lastActivityAt: active.lastActivityAt } : {}) } }
         : {}),

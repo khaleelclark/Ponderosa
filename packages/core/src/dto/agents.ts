@@ -558,6 +558,9 @@ export type AgentOrganizationHealthDto = Pick<
   | "executionId"
   | "schedulerRunId"
   | "runtimeOwnership"
+  | "leaseExpiresAt"
+  | "lastMeaningfulActivityAt"
+  | "providerSessionLive"
   | "attention"
 >;
 
@@ -670,6 +673,8 @@ export interface AgentHealthDto {
   leaseExpiresAt?: string;
   promptInjectionState?: "not_injected" | "injecting" | "injected";
   runtimeOwnership?: "running" | "stalled" | "cancelling" | "interrupted";
+  /** Last meaningful event recorded for the observed runtime, including interrupted work. */
+  lastMeaningfulActivityAt?: string;
   /** Present only while the server canonically owns an active execution. */
   runtimeActivity?: {
     state: "responding";

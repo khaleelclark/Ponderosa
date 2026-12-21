@@ -34,7 +34,7 @@ import {selectBranchUnit} from './branch-unit-selection.js';
 import {TREE_SCHEMA,replayedTreeCallInput,scriptTreeLatestSupported,portableScriptTreeSupported,scriptTreeSnapshotSupported,treeIds,treeIdMapSupported,treeCoordinationLineageSupported,childTreeLineage} from './branch-tree-continuation.js';
 import {manualSerialTreeDefinitionSupported,automaticSerialTreeDefinitionSupported,scriptTreeRetryDefinitionSupported,resourceReservationSupported,scriptDefinitionSupported,scriptCutSupported,scriptFrontierSupported,portableScriptCutSupported,portableScriptSnapshotSupported,scriptLatestSupported,portableScriptDefinitionSupported,SCRIPT_CONTINUATION_COMPATIBILITY,type Selected} from './branch-script-continuation.js';
 import {BranchUnitSaver, type BranchUnitContext} from "./branch-unit-saver.js";
-import {readBranchRunCounts,readBranchLiveOutputs,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql,BRANCH_LIVE_REQUEST_LINEAGE_CTE,branchStartedRequestRunsSql} from './branch-run-status.js';
+import {readBranchRunCounts,readBranchLiveOutputs,readBranchWorkingExecutionIds,readBranchEffectiveStatuses,branchStatusPage,runExitUnprovenSql,BRANCH_LIVE_REQUEST_LINEAGE_CTE,branchStartedRequestRunsSql} from './branch-run-status.js';
 import {workspaceRecencyCte,type WorkspaceStore} from './workspace-store.js';
 import {REQUEST_SOURCE_LINEAGE_CTE} from './coordination-v3-request-lineage.js';
 import { BranchTriggerStore } from "./branch-trigger-store.js";
@@ -3163,22 +3163,35 @@ export class BranchStore {
     });
   }
   /** Global execution membership is canonical, independent of sidebar pages, search and folders. */
-  homeExecutions(input: { activeBefore?: { at: string; id: string }; outcomeBefore?: { at: string; id: string } }) {
+  homeExecutions(input: { activeBefore?: { at: string; id: string }; outcomeBefore?: { at: string; id: string }; workingOnly?: boolean }) {
     const page = (active: boolean, before?: { at: string; id: string }) => {
       const timestamp = active ? "created_at" : "updated_at", limit = active ? 8 : 6;
+      const working = active && input.workingOnly;
+      const window = working ? 64 : limit;
       const states = active ? "'queued','running','waiting'" : "'completed','failed','canceled','skipped','merged'";
-      const rows = this.rows(`SELECT e.id,e.branch_id,b.name branch_name,e.parent_execution_id,e.state,
+      const select = `SELECT e.id,e.branch_id,b.name branch_name,e.parent_execution_id,e.state,
         e.created_at,e.updated_at,e.budget_wait,e.cancel_requested
-        FROM branch_executions e JOIN branches b ON b.id=e.branch_id
-        WHERE e.state IN (${states}) ${before ? `AND (e.${timestamp},e.id)<(?,?)` : ""}
-        ORDER BY e.${timestamp} DESC,e.id DESC LIMIT ?`, ...(before ? [before.at, before.id] : []), limit + 1);
-      const visible = rows.slice(0, limit);
+        FROM branch_executions e JOIN branches b ON b.id=e.branch_id`;
+      const after = before ? `AND (e.${timestamp},e.id)<(?,?)` : "";
+      const ordered = `ORDER BY e.${timestamp} DESC,e.id DESC LIMIT ?`;
+      const params = [...(before ? [before.at, before.id] : []), window + 1];
+      // Separate indexed seeks keep the work check bounded even with many old active rows.
+      const rows = working
+        ? this.rows(`SELECT * FROM (${['queued','running','waiting'].map(state=>
+          `SELECT * FROM (${select} WHERE e.state='${state}' ${after} ${ordered})`).join(' UNION ALL ')})
+          ORDER BY created_at DESC,id DESC LIMIT ?`, ...params, ...params, ...params, window + 1)
+        : this.rows(`${select} WHERE e.state IN (${states}) ${after} ${ordered}`, ...params);
+      const candidates = working ? rows.slice(0, window) : rows;
+      const progressingIds = working ? readBranchWorkingExecutionIds(this.sqlite,candidates.map(row=>row.id)) : undefined;
+      const eligible = progressingIds ? candidates.filter(row=>progressingIds.has(row.id)) : candidates;
+      const visible = eligible.slice(0, limit);
+      const moreToCheck = Boolean(working && rows.length > window && eligible.length <= limit);
+      const last = eligible.length > limit ? visible.at(-1) : moreToCheck ? candidates.at(-1) : undefined;
       const items = visible.map(r => ({ id:r.id,branchId:r.branch_id,branchName:r.branch_name,
         ...(r.parent_execution_id?{parentExecutionId:r.parent_execution_id}:{}),state:r.state,createdAt:r.created_at,updatedAt:r.updated_at,
         ...(r.state==='queued'&&r.budget_wait&&!r.cancel_requested?{budgetWait:{kind:'execution_budget' as const,branchId:r.branch_id}}:{})
       } satisfies Omit<BranchHomeExecutionDto, 'operational'> & Pick<BranchExecutionDto, 'budgetWait'>));
-      const last = visible.at(-1);
-      return { items, ...(rows.length>limit&&last?{next:{at:last[timestamp] as string,id:last.id as string}}:{}) };
+      return { items, ...(last ? {next:{at:last[timestamp] as string,id:last.id as string}} : {}), ...(moreToCheck ? {moreToCheck:true} : {}) };
     };
     return this.unitTransaction(() => ({
       workflowCount: Number(this.row('SELECT COUNT(*) count FROM branches')!.count),
