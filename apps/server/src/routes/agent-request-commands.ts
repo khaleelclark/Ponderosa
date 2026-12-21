@@ -1,3 +1,4 @@
+import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { assistantEditorialRequest, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import {
@@ -196,6 +197,7 @@ export function registerAgentRequestCommandRoutes(
     try { replyStream=textReplyPublicationCorrelation(request.headers['x-ponderosa-text-publication'],active,capability,
       {kind:'request_update',requestId,updateKind:kind as 'completed'|'blocked'|'failed'},request.body.steeringInjectionId?.trim()); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
+    const inputSequence = acknowledgedInputSequence(store.sqlite, capability.runId, request.body.steeringInjectionId?.trim());
     const requestUpdateInput = (
       backingArtifact: ReturnType<typeof communicationArtifactIdentity> | undefined,
     ) => ({
@@ -216,6 +218,7 @@ export function registerAgentRequestCommandRoutes(
           resultRef: `ponderosa://artifact/${backingArtifact.id}`,
         } : {}),
         executionId: capability.runId,
+        ...(inputSequence !== undefined ? { acknowledgedInputSequence: inputSequence } : {}),
         canonicalHandoff: (["completed", "blocked", "failed"] as CoordinationRequestUpdateKind[]).includes(kind),
       },
       ...(backingArtifact ? { artifacts: [runtimeArtifactMetadata(backingArtifact)] } : {}),

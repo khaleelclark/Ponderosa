@@ -1,3 +1,4 @@
+import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
@@ -1005,6 +1006,8 @@ export function registerAgentCommunicationRoutes(
     try {
       if (alreadyReplied()) return reply.code(204).send();
       if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+      const inputSequence = intent === "collaboration"
+        ? acknowledgedInputSequence(store.sqlite, capability.runId, suppliedSteeringFence) : undefined;
       intake = coordinationV3.recordRuntimeCommunication({
         id: proposedCommunication.eventId,
         projectId: currentAuthor.projectId,
@@ -1018,7 +1021,10 @@ export function registerAgentCommunicationRoutes(
           ...(inferredReplyFingerprint
             ? { requiredReplyFingerprint: inferredReplyFingerprint, requiredReplyRequestKey: replyRequest.key, requiredReplySourceActivationIds: replyRequest.sourceActivationIds }
             : {}),
-          ...(intent === "collaboration" ? { dispatch: { text: renderedText } } : {}),
+          ...(intent === "collaboration" ? {
+            dispatch: { text: renderedText },
+            ...(inputSequence !== undefined ? { acknowledgedInputSequence: inputSequence } : {}),
+          } : {}),
         },
         ...(preparedArtifacts.length ? { artifacts: preparedArtifacts.map(runtimeArtifactMetadata) } : {}),
         scopeKey: capability.conversationId ? `conversation:${capability.conversationId}` : `agent:${capability.agentId}`,

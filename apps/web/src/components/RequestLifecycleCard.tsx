@@ -189,6 +189,22 @@ function RequestUpdate({
           {visibleText}
         </Typography>
       ) : null}
+      {update.steeringEvidence ? (
+        <Box component="details" sx={{ mt: 1, overflowWrap: "anywhere" }}>
+          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Instruction delivery evidence</Typography>
+          <Stack spacing={0.75} sx={{ mt: 0.75 }}>
+            <Typography variant="caption">
+              Lead acknowledged your instruction at {new Date(update.steeringEvidence.leadAcknowledgedAt).toLocaleString()}.
+            </Typography>
+            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.instruction}</Typography>
+            <Typography variant="caption">
+              Worker acknowledged the forwarded instruction at {new Date(update.steeringEvidence.workerAcknowledgedAt).toLocaleString()}.
+            </Typography>
+            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.forwarding}</Typography>
+            <Typography variant="caption" color="text.secondary">Check the result above to see whether the worker applied the instruction.</Typography>
+          </Stack>
+        </Box>
+      ) : null}
       {update.outcomeCause?.runId && onOpenWork ? (
         <Button size="small" onClick={() => onOpenWork(`run:${update.outcomeCause!.runId}`)}>
           Review Agent Activity

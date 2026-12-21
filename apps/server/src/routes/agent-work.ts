@@ -11,6 +11,7 @@ import type {
 import type { FastifyInstance } from "fastify";
 import { redactProviderDiagnostic } from "../provider-failure-event.js";
 import {redactKnownDiagnosticValues} from "../working-copy-diagnostic.js";
+import { requestSteeringEvidence } from "../request-steering-evidence.js";
 import { sendInspectorJson } from "../inspector-response.js";
 
 export class AgentWorkProjection {
@@ -497,6 +498,10 @@ export class AgentWorkProjection {
             ) },
             updates: lifecycle.updates.map((update) => ({
               ...update,
+              ...(input.includeMessageTrace && lifecycle.request.requesterAgentId &&
+                update.actorKind === "agent" && ["completed", "blocked", "failed"].includes(update.kind) ? {
+                steeringEvidence: requestSteeringEvidence(this.store.sqlite, input.projectId, input.recordId, update.id),
+              } : {}),
               artifacts: update.artifacts.map((artifact) => {
                 const available = this.store.getProjectArtifact(
                   input.projectId,

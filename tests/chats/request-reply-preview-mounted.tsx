@@ -118,6 +118,17 @@ export async function requestReplyPreviewRegression():Promise<void>{await fixtur
  f.setError(undefined);const beforeRetry=f.counts().reads;f.host.querySelector<HTMLButtonElement>('[aria-label="Retry Reply"]')!.click();await until(()=>f.counts().reads>beforeRetry&&Boolean(f.host.querySelector('li')),'Explicit Request Retry performs a fresh authorized read');item=f.host.querySelector('li')!;
  const update={id:'update',kind:'completed',actorKind:'agent',actorId:'agent',text:'Final private result',createdAt:stamp,refs:[],artifacts:[],resultingState:'completed',resultingVersion:2,replyStream:{streamId:'stream',sourceId:'request',runId:'run',fence:7}};
  render([update],'completed');await until(()=>item.textContent?.includes('Final private result')===true,'Private canonical adopts');assert(f.host.querySelector('li')===item&&f.host.querySelectorAll('li').length===1,'Request result retains its mounted private update');assert(f.counts().opened===f.counts().closed,'Private canonical adoption releases observers');
+ const evidence = { instructionId: 'human-exact', forwardingId: 'peer-exact',
+   instruction: 'Only the second worker must use GREEN', forwarding: 'Verify GREEN for your assignment',
+   leadAcknowledgedAt: stamp, workerAcknowledgedAt: stamp };
+ render([{...update, steeringEvidence: evidence}], 'completed');
+ await until(()=>item.textContent?.includes('Instruction delivery evidence')===true,'Authorized proof appears inside the canonical update');
+ const details=item.querySelector('details')!;
+ assert(!details.open,'Evidence stays collapsed during normal reading');
+ details.querySelector('summary')!.click();
+ assert(details.open&&details.innerText.includes(evidence.instruction)&&details.innerText.includes(evidence.forwarding),'Open evidence shows both exact input previews');
+ assert(details.innerText.includes('Check the result above'),'Delivery proof does not claim semantic verification');
+
 });}
 
 export async function broadcastAndCollaborationPreviewRegression():Promise<void>{await fixture(async(f:any)=>{

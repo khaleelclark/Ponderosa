@@ -525,6 +525,15 @@ export interface CoordinationRequestArtifactDto {
 }
 
 export interface CoordinationRequestUpdateDto {
+  /** Operator-only links between exact acknowledged inputs and this update. */
+  steeringEvidence?: {
+    instructionId: string;
+    forwardingId: string;
+    instruction: string;
+    forwarding: string;
+    leadAcknowledgedAt: string;
+    workerAcknowledgedAt: string;
+  };
   /** Exact host-authored stream binding; not provisional Communication. */
   replyStream?: ReplyStreamCorrelation;
   id: string;

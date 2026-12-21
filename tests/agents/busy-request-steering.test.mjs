@@ -325,3 +325,136 @@ test('busy calls steer with priority and distinct source receipts; late old call
   assert.equal((await f.detail(agent.id)).runs.length,2,'both calls steer the existing continuation without another Run');
  },{storeFactory:dataDir=>(store=new AgentStore(dataDir)),supportsVoiceReplyStream:true});
 });
+
+test('ordinary team forwards scoped corrections, checks obsolete results and reworks only the affected contribution', { timeout: 45_000 }, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Synthetic correction team');
+    const lead = await f.createIdleAgent(chat, 'Lead');
+    const first = await f.createIdleAgent(chat, 'First worker', lead.id);
+    const second = await f.createIdleAgent(chat, 'Second worker', lead.id);
+    const original = 'Original criterion: value RED';
+    const both = 'For both workers use BLUE instead of RED';
+    const targeted = 'Only the second worker should use GREEN instead of BLUE';
+    const peerInstruction = (text) => `Apply this criterion to your existing assignment: ${text}`;
+    const acknowledged = (agent, text) => until(() => store.sqlite.prepare(`
+      SELECT injection.id FROM scheduler_prompt_injections injection
+      JOIN scheduler_runs run ON run.id = injection.run_id
+      WHERE run.agent_id = ? AND injection.kind = 'steer' AND injection.state = 'acknowledged'
+        AND instr(injection.exact_prompt, ?) > 0 ORDER BY injection.sequence DESC LIMIT 1
+    `).get(agent.id, text), `acknowledged input for ${agent.title}`);
+    const coordinate = (session, workers, text) => f.tool(session, 'ponderosa_coordinate', {
+      idempotencyKey: randomUUID(),
+      requests: workers.map(worker => ({ recipientAgentId: worker.id, text, lifetime: { kind: 'indefinite' } })),
+      join: { mode: 'all', satisfyingOutcomes: ['completed'], wakePolicy: 'final_only' },
+    }).then(f.ok);
+    const forward = (worker, text, fence) => f.tool(f.sessions.get(lead.id), 'ponderosa_message', {
+      intent: 'collaboration', recipientAgentIds: [worker.id], messagePurpose: 'instruction',
+      text: peerInstruction(text), ...(fence ? { steeringInjectionId: fence } : {}), idempotencyKey: randomUUID(),
+    });
+    const report = (worker, requestId, text, fence) => f.tool(f.sessions.get(worker.id), 'ponderosa_update_request', {
+      requestId, kind: 'completed', text, steeringInjectionId: fence,
+    });
+    const waitForTurn = (worker, text) => until(() => f.turns.find(turn =>
+      turn.agentId === worker.id && turn.input.prompt.includes(text)), `opening for ${worker.title}`);
+
+    for (const agent of [lead, first, second]) f.plans.set(agent.id, [{ hold: true }]);
+    await f.send(lead.id, original);
+    await waitForTurn(lead, original);
+    const manager = f.sessions.get(lead.id);
+    const { requestIds: [firstRequest, secondRequest] } = await coordinate(manager, [first, second], original);
+    const workerTurns = await Promise.all([first, second].map(worker => waitForTurn(worker, original)));
+
+    const bothMessage = await f.send(lead.id, both);
+    const bothFence = await acknowledged(lead, both);
+    assert.equal(f.steers.some(steer => steer.agentId !== lead.id && steer.input.prompt.includes(both)), false);
+    assert.equal((await forward(first, both)).status, 409);
+    const firstForward = f.ok(await forward(first, both, bothFence.id));
+    f.ok(await forward(second, both, bothFence.id));
+    const firstFence = await acknowledged(first, peerInstruction(both));
+    const oldSecondFence = await acknowledged(second, peerInstruction(both));
+
+    const targetedMessage = await f.send(lead.id, targeted);
+    const targetFence = await acknowledged(lead, targeted);
+    assert.equal((await forward(second, targeted, bothFence.id)).status, 409);
+    const secondForward = f.ok(await forward(second, targeted, targetFence.id));
+    const secondFence = await acknowledged(second, peerInstruction(targeted));
+    assert.equal(f.steers.some(steer => steer.agentId === first.id && steer.input.prompt.includes(targeted)), false);
+    assert.ok(workerTurns.every(turn => f.sessions.get(turn.agentId).engineAgentId === turn.sessionId));
+    assert.notEqual((await report(second, secondRequest, 'Obsolete BLUE result with old receipt', oldSecondFence.id)).status, 200);
+    const acknowledgedText = 'Both workers received BLUE. The second worker received the later GREEN correction.';
+    f.ok(await f.tool(manager, 'ponderosa_message', { text: acknowledgedText, steeringInjectionId: targetFence.id }));
+
+
+    const measure = session => session.events.push({ type: 'context_usage', providerSessionId: session.engineAgentId,
+      providerSessionGeneration: session.engineAgentId, usedTokens: 1000, windowTokens: 200000 });
+    const good = 'First worker confirmed BLUE';
+    const obsolete = 'Second worker returned obsolete BLUE';
+    const revised = 'Second worker verified GREEN after rework';
+    const finalText = 'First worker applied BLUE. Second worker applied GREEN after replacing the obsolete result.';
+    let rework;
+    let final;
+    f.plans.set(lead.id, [
+      { run: async (session, input) => {
+        assert.ok(input.prompt.includes(good) && input.prompt.includes(obsolete));
+        assert.ok(input.prompt.includes('An acknowledged instruction proves delivery only'));
+        rework = await coordinate(session, [second], 'Rework the second contribution only. Verify GREEN against the current criterion.');
+        measure(session);
+      } },
+      { run: async (session, input) => {
+        assert.ok(input.prompt.includes(revised));
+        final = f.ok(await f.tool(session, 'ponderosa_message', { text: finalText, taskDelivery: 'final' }));
+      } },
+    ]);
+    f.plans.set(second.id, [{ run: async (session, input) => {
+      assert.ok(input.prompt.includes('Rework the second contribution only'));
+      const requestId = rework.requestIds[0];
+      f.ok(await f.tool(session, 'ponderosa_update_request', { requestId, text: revised }));
+    } }]);
+    measure(manager);
+    measure(f.sessions.get(first.id));
+    measure(f.sessions.get(second.id));
+    await until(() => store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(lead.id), 'recorded lead measurement');
+    manager.finish();
+    await until(() => store.acceptedProviderSessionContextUsage(lead.id), 'completed lead context');
+    f.ok(await report(first, firstRequest, good, firstFence.id));
+    f.ok(await report(second, secondRequest, obsolete, secondFence.id));
+    f.sessions.get(first.id).finish();
+    f.sessions.get(second.id).finish();
+
+    await until(() => final, 'canonical synthesis after necessary rework');
+    const detail = await f.detail(lead.id);
+    assert.equal(detail.messages.filter(message => message.text === finalText).length, 1);
+    assert.equal(detail.messages.filter(message => message.text === acknowledgedText).length, 1);
+    assert.equal(f.turns.filter(turn => turn.agentId === first.id).length, 1);
+    assert.equal(f.turns.filter(turn => turn.agentId === second.id).length, 2);
+
+    const requestPath = (requestId, chatId = chat.id) =>
+      `/api/projects/${chat.projectId}/agent-work/items/request/${requestId}?conversationId=${chatId}`;
+    const readResult = async (requestId) => {
+      const results = f.ok(await f.api('GET', requestPath(requestId)))
+        .requestLifecycle.updates.filter(update => update.kind === 'completed');
+      assert.equal(results.length, 1);
+      return results[0];
+    };
+    const beforeRestart = await Promise.all([readResult(firstRequest), readResult(secondRequest)]);
+    assert.equal(beforeRestart[0].text, good);
+    assert.equal(beforeRestart[0].steeringEvidence.forwardingId, firstForward.eventId);
+    assert.equal(beforeRestart[0].steeringEvidence.instruction, both);
+    assert.equal(beforeRestart[1].text, obsolete);
+    assert.equal(beforeRestart[1].steeringEvidence.forwardingId, secondForward.eventId);
+    assert.equal(beforeRestart[1].steeringEvidence.instruction, targeted);
+    assert.equal(beforeRestart[0].steeringEvidence.instructionId, bothMessage.communicationEventId);
+    assert.equal(beforeRestart[1].steeringEvidence.instructionId, targetedMessage.communicationEventId);
+    assert.equal((await readResult(rework.requestIds[0])).text, revised);
+    const otherChat = await f.createChat('Unrelated Chat');
+    assert.equal((await f.api('GET', requestPath(firstRequest, otherChat.id))).status, 404);
+    t.diagnostic(JSON.stringify({
+      providerSessions: [lead, first, second].map(agent => f.turns.filter(turn => turn.agentId === agent.id).map(turn => turn.sessionId)),
+      activationStates: store.sqlite.prepare("SELECT state, count(*) AS count FROM agent_activations WHERE project_id=? GROUP BY state ORDER BY state").all(chat.projectId),
+    }));
+    await f.reopen();
+    assert.deepEqual(await Promise.all([readResult(firstRequest), readResult(secondRequest)]), beforeRestart);
+    assert.equal((await f.detail(lead.id)).messages.filter(message => message.text === finalText).length, 1);
+  }, { storeFactory: root => (store = new AgentStore(root)) });
+});

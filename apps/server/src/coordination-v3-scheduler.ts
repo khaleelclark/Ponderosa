@@ -768,6 +768,8 @@ export function compileActivationPrompt(
       ? "An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running."
       : activation.kind === "coordination_request" && payload.resultRepair && typeof payload.resultRepair === "object"
       ? String((payload.resultRepair as { instruction?: unknown }).instruction ?? "")
+      : activation.kind === "coordination_outcome" || /^coordination_join_(satisfied|impossible|cancelled)$/u.test(activation.kind)
+      ? "Check each result against the latest relevant human criteria. An acknowledged instruction proves delivery only. Flag obsolete or unverified contributions, assign only the rework still needed, and complete the final reply after reconciling the results."
       : activation.kind === "coordination_join_progress"
       ? "This is an intermediate aggregate result. Act on it now, but do not terminally update a continuation while the Join remains open; end the Run to return to durable waiting when no independent work remains."
       : activation.kind === "coordination_cancelled"
