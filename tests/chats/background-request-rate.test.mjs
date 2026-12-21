@@ -108,3 +108,36 @@ test('worker shares only subscribers registered before dispatch and retains no c
  await nextFetch;
  assert.equal(JSON.parse(next.replies[0].body).snapshot,'new');
 });
+
+test('Chat batch readback has a retry limit and an unverified confirmation resumes with a read', async t => {
+  const { realApi } = await import('../../apps/web/src/api/real.ts');
+  const id = 'frozen-delete-review';
+  const path = '/api/workspace/chat-deletion-batches';
+  const body = { items: [{ id: 'reviewed-chat', expectedAgentIds: [] }] };
+  const receipt = { id, items: [{ id: 'reviewed-chat', title: 'Reviewed Chat', state: 'pending' }] };
+  const methods = [];
+  let phase = 'limited';
+  let limitedAt = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const method = init.method ?? 'GET';
+    methods.push(method);
+    assert.equal(url, method === 'GET' ? path + '/' + id : path);
+    if (method === 'GET') assert.ok(Date.now() - limitedAt >= 1000);
+    if (phase === 'found') return Response.json(receipt);
+    if (phase === 'other-404' && method === 'GET') {
+      return Response.json({ error: 'Route unavailable' }, { status: 404 });
+    }
+    limitedAt = Date.now();
+    return Response.json({ error: 'Shared request limit' }, { status: 429, headers: { 'Retry-After': '1' } });
+  });
+
+  await assert.rejects(realApi.admitChatDeletionBatch(id, body), /could not verify the deletion outcome/);
+  assert.deepEqual(methods.splice(0), ['POST', 'GET', 'GET', 'GET']);
+  phase = 'found';
+  assert.deepEqual(await realApi.admitChatDeletionBatch(id, body, true), receipt);
+  assert.deepEqual(methods.splice(0), ['GET']);
+
+  phase = 'other-404';
+  await assert.rejects(realApi.admitChatDeletionBatch(id, body), /could not verify the deletion outcome/);
+  assert.deepEqual(methods, ['POST', 'GET']);
+});

@@ -161,21 +161,34 @@ try {
     await dialog.getByText("Reviewed Agent", { exact: false }).waitFor();
     await dialog.getByText(selected[2].title, { exact: false }).first().waitFor();
     const lateAgent = await f.createIdleAgent(selected[2], "Unreviewed Agent");
-    let attempts = 0, batchId, recoveryReads = 0, rateLimitedAt;
+    let attempts = 0, batchId, serializedReview, recoveryReads = 0, rateLimitedAt;
+    const recovery = [];
+    const throttle = route => {
+      rateLimitedAt = Date.now();
+      return route.fulfill({ status: 429, headers: { "retry-after": "1" }, json: { error: "Controlled rate limit" } });
+    };
     await context.route(url => url.pathname === batchPath || url.pathname.startsWith(batchPath + "/"), async route => {
-      if (route.request().method() === "GET") {
+      const request = route.request();
+      if (request.method() === "GET") {
         recoveryReads += 1;
-        return route.continue();
+        assert.equal(new URL(request.url()).pathname, batchPath + "/" + batchId);
+        assert.ok(Date.now() - rateLimitedAt >= 1000, "exact readback respected Retry-After");
+        if (recoveryReads === 1 || recoveryReads === 3) {
+          recovery.push(429);
+          return throttle(route);
+        }
+        const response = await route.fetch({ maxRetries: 0 });
+        recovery.push(response.status());
+        return route.fulfill({ response });
       }
       attempts += 1;
-      const key = route.request().headers()["idempotency-key"];
+      const key = request.headers()["idempotency-key"];
       batchId ??= key;
+      serializedReview ??= request.postData();
       assert.equal(key, batchId);
-      if (attempts === 1) {
-        rateLimitedAt = Date.now();
-        return route.fulfill({ status: 429, headers: { "retry-after": "1" }, json: { error: "Controlled admission rate limit" } });
-      }
-      assert.ok(Date.now() - rateLimitedAt >= 1000, "admission retry respected Retry-After");
+      assert.equal(request.postData(), serializedReview);
+      if (attempts === 1) return throttle(route);
+      assert.deepEqual(recovery, [429, 404], "replay followed authoritative missing-batch readback");
       const response = await route.fetch({ maxRetries: 0 });
       assert.equal(response.status(), 202);
       await route.abort();
@@ -183,7 +196,8 @@ try {
     await confirm(dialog, "Delete 3 Chats");
     await dialog.waitFor({ state: "hidden" });
     assert.equal(attempts, 2);
-    assert.equal(recoveryReads, 2);
+    assert.deepEqual(recovery, [429, 404, 429, 200]);
+    console.log(JSON.stringify({ width, admissionPosts: attempts, exactReadbackStatuses: recovery }));
     assert.ok(batchId);
     if (phone) await page.getByRole("button", { name: "Close Workspace Navigation", exact: true }).click();
     await page.reload();

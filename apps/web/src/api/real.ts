@@ -287,13 +287,23 @@ function uncertainDeletionResponse(error: unknown): boolean {
     (error instanceof ApiRequestError && error.status >= 500);
 }
 
-async function deletionReadback<T>(path: string): Promise<T | undefined> {
-  try {
-    return await requestJson<T>(path, { cache: "no-store" });
-  } catch (error) {
-    if (error instanceof ApiRequestError && error.status === 404) return undefined;
-    throw new Error("Ponderosa could not verify the deletion outcome. Check the original Chat or retry this same confirmation.");
+async function deletionReadback<T>(
+  path: string,
+  isMissing: (error: ApiRequestError) => boolean = error => error.status === 404,
+): Promise<T | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const outcome = await requestJson<T>(path, { cache: "no-store" });
+      if (outcome) return outcome;
+      break;
+    } catch (error) {
+      if (!(error instanceof ApiRequestError)) break;
+      if (isMissing(error)) return undefined;
+      // requestJson waits on the shared Retry-After deadline before each read.
+      if (error.status !== 429) break;
+    }
   }
+  throw new Error("Ponderosa could not verify the deletion outcome. Check the original Chat or retry this same confirmation.");
 }
 
 export interface CollectionPage<T> extends CollectionPageDto<T> {
@@ -659,17 +669,32 @@ export const realApi = {
       method: "POST", body: JSON.stringify({ ids }), signal, foreground: true,
     });
   },
-  async admitChatDeletionBatch(id: string, body: ChatDeletionBatchRequest): Promise<ChatDeletionBatchDto> {
+  async admitChatDeletionBatch(id: string, body: ChatDeletionBatchRequest, reconcileFirst = false): Promise<ChatDeletionBatchDto> {
     const path = "/api/workspace/chat-deletion-batches";
+    const exact = (outcome: ChatDeletionBatchDto | undefined) =>
+      outcome?.id === id && Array.isArray(outcome.items);
+    const readback = async () => {
+      const outcome = await deletionReadback<ChatDeletionBatchDto>(path + "/" + encodeURIComponent(id),
+        error => error.status === 404 && (error.body as { state?: unknown } | null)?.state === "missing");
+      if (outcome && !exact(outcome)) throw new Error("Ponderosa could not verify this Chat deletion batch.");
+      return outcome;
+    };
+    if (reconcileFirst) {
+      const outcome = await readback();
+      if (outcome) return outcome;
+    }
+    const serialized = JSON.stringify(body);
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await requestJson<ChatDeletionBatchDto>(path, {
-          method: "POST", headers: { "idempotency-key": id }, body: JSON.stringify(body),
+        const outcome = await requestJson<ChatDeletionBatchDto>(path, {
+          method: "POST", headers: { "idempotency-key": id }, body: serialized,
         });
+        if (exact(outcome)) return outcome;
+        throw new SyntaxError("The Chat deletion admission response was incomplete.");
       } catch (error) {
         const retryable = uncertainDeletionResponse(error) || error instanceof ApiRequestError && error.status === 429;
         if (!retryable) throw error;
-        const outcome = await deletionReadback<ChatDeletionBatchDto>(path + "/" + encodeURIComponent(id));
+        const outcome = await readback();
         if (outcome) return outcome;
         if (attempt) throw new Error("No deletion batch was confirmed. Retry this same confirmation.");
       }

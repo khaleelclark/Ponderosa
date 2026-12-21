@@ -1,8 +1,9 @@
 import { Alert, Box, CircularProgress, Stack, Typography } from "@mui/material";
-import type { ChatSelectionItemDto } from "@ponderosa/core";
+import type { ChatDeletionBatchRequest, ChatSelectionItemDto } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api";
+import { ApiRequestError } from "../api/types";
 import { createClientId } from "../clientId";
 import { queryKeys } from "../queryKeys";
 import { useMutationNotification } from "./MutationNotifications";
@@ -23,10 +24,8 @@ export function BulkChatDeletionDialog({ chats, onClose, onAdmitted }: {
     staleTime: Infinity,
   });
   const remove = useMutation({
-    mutationFn: (reviewed: NonNullable<typeof review.data>) =>
-      api.admitChatDeletionBatch(id, {
-        items: reviewed.map(item => ({ id: item.id, expectedAgentIds: item.agents.map(agent => agent.id) })),
-      }),
+    mutationFn: ({ body, reconcileFirst }: { body: ChatDeletionBatchRequest; reconcileFirst: boolean }) =>
+      api.admitChatDeletionBatch(id, body, reconcileFirst),
     onSuccess: batch => {
       const admitted = batch.items.filter(item => item.state !== "refused").map(item => item.id);
       if (batch.items.some(item => item.state === "pending")) {
@@ -38,6 +37,7 @@ export function BulkChatDeletionDialog({ chats, onClose, onAdmitted }: {
   });
   const previewById = new Map(review.data?.map(item => [item.id, item]));
   const blocked = review.data?.some(item => item.refusal);
+  const conflictingReview = remove.error instanceof ApiRequestError && remove.error.status === 409;
 
   return <ResourceDeletionDialog
     open
@@ -47,9 +47,15 @@ export function BulkChatDeletionDialog({ chats, onClose, onAdmitted }: {
     pendingLabel="Confirming deletion…"
     pending={remove.isPending}
     error={remove.error?.message ?? (review.isError ? "Could not check affected Agents. Reopen the review to try again." : undefined)}
-    confirmDisabled={!review.data || review.isFetching || review.isError || blocked}
+    confirmDisabled={!review.data || review.isFetching || review.isError || blocked || conflictingReview}
     onCancel={onClose}
-    onConfirm={() => { if (review.data && !blocked) remove.mutate(review.data); }}
+    onConfirm={() => {
+      if (!review.data || blocked || conflictingReview) return;
+      const body = remove.variables?.body ?? {
+        items: review.data.map(item => ({ id: item.id, expectedAgentIds: item.agents.map(agent => agent.id) })),
+      };
+      remove.mutate({ body, reconcileFirst: Boolean(remove.variables) });
+    }}
   >
     <Alert severity="warning">
       The selected Chats, their history, and the Agents listed below will be permanently deleted.

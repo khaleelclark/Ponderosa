@@ -32,6 +32,7 @@ function batchMembers(store: AgentStore, id: string): BatchMember[] {
       receipt.server_cleanup_completed, receipt.last_error
     FROM chat_deletion_batch_members member
     LEFT JOIN conversation_deletion_receipts receipt ON receipt.conversation_id = member.conversation_id
+      AND receipt.ownership_token = member.receipt_ownership_token AND member.refusal IS NULL
     WHERE member.batch_id = ? ORDER BY member.conversation_id
   `).all(id) as BatchMember[];
 }
@@ -58,6 +59,8 @@ export function registerChatDeletionBatches(app: FastifyInstance, options: {
   const findBatch = store.sqlite.prepare("SELECT reviewed_json FROM chat_deletion_batches WHERE id = ?");
   const available = (id: string) => resourceInProduct(store, "conversation", id, "dev");
   const unavailable = "Chat is unavailable for deletion.";
+  const archive = store.sqlite.prepare("SELECT 1 FROM chat_archives WHERE conversation_id = ?");
+  const archived = "Chat is outside this selection because it is archived or archiving.";
 
   app.post<{ Body: { ids?: unknown } }>("/api/workspace/chat-deletion-review", async (request, reply) => {
     if (requestProduct(request) !== "dev") return reply.code(404).send({ error: unavailable });
@@ -74,15 +77,20 @@ export function registerChatDeletionBatches(app: FastifyInstance, options: {
       roster.push(agent);
       byChat.set(conversation_id, roster);
     }
-    return ids.map(id => available(id)
-      ? { id, agents: byChat.get(id) ?? [] }
-      : { id, agents: [], refusal: unavailable }) satisfies ChatDeletionReviewItemDto[];
+    return ids.map(id => {
+      const refusal = !available(id) ? unavailable : archive.get(id) ? archived : undefined;
+      return refusal ? { id, agents: [], refusal } : { id, agents: byChat.get(id) ?? [] };
+    }) satisfies ChatDeletionReviewItemDto[];
   });
 
   app.get<{ Params: { batchId: string } }>(batchPath + "/:batchId", async (request, reply) => {
     const { batchId } = request.params;
-    if (requestProduct(request) !== "dev" || !validId(batchId) || !findBatch.get(batchId)) {
+    reply.header("cache-control", "no-store");
+    if (requestProduct(request) !== "dev" || !validId(batchId)) {
       return reply.code(404).send({ error: "Chat deletion batch is unavailable." });
+    }
+    if (!findBatch.get(batchId)) {
+      return reply.code(404).send({ error: "Chat deletion batch is unavailable.", state: "missing" });
     }
     return batchResult(store, batchId);
   });
@@ -102,28 +110,29 @@ export function registerChatDeletionBatches(app: FastifyInstance, options: {
     const reviewed = JSON.stringify(items.map(item => ({
       id: item.id, expectedAgentIds: [...item.expectedAgentIds].sort(),
     })).sort((a, b) => a.id.localeCompare(b.id)));
-    const prior = findBatch.get(id) as { reviewed_json: string } | undefined;
-    if (prior) {
-      if (prior.reviewed_json !== reviewed) return reply.code(409).send({ error: "This batch was already confirmed with a different review." });
-      return reply.code(202).send(batchResult(store, id));
-    }
-
     const insertMember = store.sqlite.prepare(`INSERT INTO chat_deletion_batch_members
-      (batch_id, conversation_id, title, expected_agent_ids_json, refusal) VALUES (?, ?, ?, ?, ?)`);
+      (batch_id, conversation_id, title, expected_agent_ids_json, refusal, receipt_ownership_token)
+      VALUES (?, ?, ?, ?, ?, ?)`);
     const getTitle = store.sqlite.prepare("SELECT title FROM conversations WHERE id = ?");
     const admitted: string[] = [];
-    store.sqlite.transaction(() => {
+    const matches = store.sqlite.transaction(() => {
+      const prior = findBatch.get(id) as { reviewed_json: string } | undefined;
+      if (prior) return prior.reviewed_json === reviewed;
       store.sqlite.prepare("INSERT INTO chat_deletion_batches (id, reviewed_json, created_at) VALUES (?, ?, ?)")
         .run(id, reviewed, new Date().toISOString());
       for (const item of items) {
         const visible = available(item.id);
         const title = visible ? (getTitle.get(item.id) as { title: string } | undefined)?.title : undefined;
         let refusal: string | undefined;
+        let receiptToken: string | undefined;
         if (!visible) {
           refusal = unavailable;
+        } else if (archive.get(item.id)) {
+          refusal = archived;
         } else {
           try {
-            options.admit(item.id, item.expectedAgentIds);
+            receiptToken = options.admit(item.id, item.expectedAgentIds).ownershipToken;
+            if (!receiptToken) throw new Error("Chat deletion admission did not record receipt ownership.");
             admitted.push(item.id);
           } catch (error) {
             const failure = error as Error & { statusCode?: number };
@@ -131,9 +140,12 @@ export function registerChatDeletionBatches(app: FastifyInstance, options: {
             refusal = failure.message;
           }
         }
-        insertMember.run(id, item.id, title ?? "Unavailable Chat", JSON.stringify(item.expectedAgentIds), refusal ?? null);
+        insertMember.run(id, item.id, title ?? "Unavailable Chat", JSON.stringify(item.expectedAgentIds),
+          refusal ?? null, receiptToken ?? null);
       }
-    })();
+      return true;
+    }).immediate();
+    if (!matches) return reply.code(409).send({ error: "This batch was already confirmed with a different review." });
     for (const chatId of admitted) options.registerPending(chatId);
     return reply.code(202).send(batchResult(store, id));
   }));

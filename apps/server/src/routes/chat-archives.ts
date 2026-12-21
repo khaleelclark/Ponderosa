@@ -112,7 +112,12 @@ export function registerChatArchiveRoutes(app: FastifyInstance, deps: Dependenci
     }
     // Establish the dispatch hold before stopping anything, including on
     // retries after a server restart between Stop and archive completion.
-    db.prepare("INSERT OR IGNORE INTO chat_archives (conversation_id) VALUES (?)").run(id);
+    const claimed = db.transaction(() => {
+      if (!ordinaryChat(id)) return false;
+      db.prepare("INSERT OR IGNORE INTO chat_archives (conversation_id) VALUES (?)").run(id);
+      return true;
+    }).immediate();
+    if (!claimed) return reply.code(409).send({ error: "Chat ownership or activity changed. Try again." });
     inProgress.add(id);
     try {
       for (const run of runs) deps.stopRun(run.agentId, run.runId, `archive:${run.runId}`);

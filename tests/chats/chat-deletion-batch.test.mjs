@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { writeFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { AgentStore } from "../../packages/agents/dist/index.js";
+import { publishCompletedChatDeletionBatches } from "../../apps/server/dist/routes/chat-deletion-batches.js";
+import { registerChatArchiveRoutes } from "../../apps/server/dist/routes/chat-archives.js";
 import { registerConversationRoutes } from "../../apps/server/dist/routes/conversations.js";
 import { fixture, fixtureTestOptions } from "../shared/fixture.mjs";
 
@@ -30,7 +32,9 @@ test("native cleanup restarts an admitted exact Chat batch and emits one complet
     store.sqlite.exec(`
       DROP TABLE chat_deletion_batch_members;
       DROP TABLE chat_deletion_batches;
-      DELETE FROM _schema_version WHERE name = '0063_chat_deletion_batches.sql';
+      DELETE FROM _schema_version WHERE name IN (
+        '0063_chat_deletion_batches.sql', '0064_chat_deletion_batch_receipt_ownership.sql'
+      );
     `);
     await f.reopen();
     assert.ok(store.getAgent(agent.id));
@@ -63,6 +67,10 @@ test("native cleanup restarts an admitted exact Chat batch and emits one complet
     assert.equal(removed.storageCleanupCompleted, false);
 
     await admission.close();
+    store.sqlite.exec(`
+      ALTER TABLE chat_deletion_batch_members DROP COLUMN receipt_ownership_token;
+      DELETE FROM _schema_version WHERE name = '0064_chat_deletion_batch_receipt_ownership.sql';
+    `);
     await f.reopen();
     const batch = f.ok(await f.api("GET", batchPath + "/" + id));
     assert.deepEqual(batch.items.filter(item => item.state === "removed").map(item => item.id).sort(), [first.id, second.id].sort());
@@ -107,4 +115,107 @@ test("a batch can remove a reviewed Chat while preserving an active reviewed Age
     assert.ok(store.getAgent(agent.id));
     assert.ok(store.getConversationDeletionReceipt(idle.id));
   } finally { await f.dispose(); }
+});
+
+test("a stale batch review cannot delete a Chat once archival starts", fixtureTestOptions, async () => {
+  let store;
+  const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
+  const archive = Fastify();
+  const admission = Fastify();
+  const draining = Promise.withResolvers();
+  const finishArchive = Promise.withResolvers();
+  try {
+    const chat = await f.createChat("Review before archive");
+    const other = await f.createChat("Admit before archive");
+    registerChatArchiveRoutes(archive, {
+      store, hasLocalRun: () => false, hasProviderOperation: () => false, hasIntake: () => false,
+      stopRun: () => assert.fail("No Runs to stop"), notifyScheduler: () => {}, publishChanged: () => {},
+      drainProviders: async () => { draining.resolve(); await finishArchive.promise; },
+    });
+    registerConversationRoutes(admission, {
+      store, hasActiveRun: () => false, deletingConversationIds: new Set(),
+      agentCreationConversationLeases: new Map(), conversationDeliveryLeases: new Map(),
+    });
+
+    const review = async id => f.ok(await f.api("POST", "/api/workspace/chat-deletion-review", { ids: [id] }))[0];
+    const preview = await review(chat.id);
+    assert.equal(preview.refusal, undefined);
+    const items = [{ id: preview.id, expectedAgentIds: preview.agents.map(agent => agent.id) }];
+    const startArchive = id => archive.inject({ method: "POST", url: `/api/conversations/${id}/archive`, payload: { stopRunIds: [] } });
+    const pendingArchive = startArchive(chat.id);
+    await draining.promise;
+    const submit = async () => f.ok(await f.api("POST", batchPath, { items }, { "idempotency-key": randomUUID() })).items[0];
+    assert.match((await review(chat.id)).refusal, /archived or archiving/);
+    assert.match((await submit()).refusal, /archived or archiving/);
+    assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+
+    finishArchive.resolve();
+    const archived = await pendingArchive;
+    assert.equal(archived.statusCode, 200, archived.body);
+    assert.ok(f.ok(await f.api("GET", "/api/chat-archives")).chats.some(item => item.id === chat.id));
+    assert.match((await review(chat.id)).refusal, /archived or archiving/);
+    assert.match((await submit()).refusal, /archived or archiving/);
+    assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+    assert.equal(f.ok(await f.api("DELETE", `/api/conversations/${chat.id}`, { expectedAgentIds: [] })).deleted, true);
+
+    const admitted = await admission.inject({
+      method: "POST", url: batchPath, headers: { "idempotency-key": randomUUID() }, payload: { items: [initial(other.id)] },
+    });
+    assert.equal(admitted.json().items[0].state, "pending");
+    assert.equal((await startArchive(other.id)).statusCode, 404);
+    assert.equal(store.sqlite.prepare("SELECT 1 FROM chat_archives WHERE conversation_id = ?").get(other.id), undefined);
+  } finally {
+    finishArchive.resolve();
+    await Promise.all([archive.close(), admission.close()]);
+    await f.dispose();
+  }
+});
+
+test("completion notices count only the receipts admitted by their exact batch", fixtureTestOptions, async () => {
+  let store;
+  const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
+  const admission = Fastify();
+  try {
+    const chat = await f.createChat("Chat with a stale Agent review");
+    const oldId = randomUUID();
+    const newId = randomUUID();
+    registerConversationRoutes(admission, {
+      store, hasActiveRun: () => false, deletingConversationIds: new Set(),
+      agentCreationConversationLeases: new Map(), conversationDeliveryLeases: new Map(),
+    });
+    const submit = async (id, expectedAgentIds) => {
+      const response = await admission.inject({
+        method: "POST", url: batchPath, headers: { "idempotency-key": id },
+        payload: { items: [{ id: chat.id, expectedAgentIds }] },
+      });
+      assert.equal(response.statusCode, 202, response.body);
+      return response.json().items[0];
+    };
+    const staleReview = [randomUUID()];
+    const refused = await submit(oldId, staleReview);
+    assert.equal(refused.state, "refused");
+    assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+    const reviewed = f.ok(await f.api("POST", "/api/workspace/chat-deletion-review", { ids: [chat.id] }));
+    assert.equal((await submit(newId, reviewed[0].agents.map(agent => agent.id))).state, "pending");
+    const receipt = store.commitConversationDeletion(chat.id);
+    store.finishConversationDeletionStorageCleanup(receipt);
+    store.markConversationDeletionServerCleanupComplete(chat.id);
+
+    const notices = new Map();
+    const notify = notice => {
+      assert.ok(!notices.has(notice.dedupeKey));
+      notices.set(notice.dedupeKey, notice);
+    };
+    publishCompletedChatDeletionBatches(store, notify);
+    publishCompletedChatDeletionBatches(store, notify);
+    const older = notices.get(`chat-deletion-batch:${oldId}`);
+    assert.match(older.body, /0 of 1 Chats removed/);
+    assert.match(older.body, /Assigned Agents changed/);
+    const newer = notices.get(`chat-deletion-batch:${newId}`);
+    assert.equal(newer.body, "1 of 1 Chats removed.");
+    assert.equal((await submit(oldId, staleReview)).state, "refused");
+  } finally {
+    await admission.close();
+    await f.dispose();
+  }
 });
