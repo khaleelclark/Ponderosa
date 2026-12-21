@@ -17,6 +17,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
+import { PROVIDER_USAGE_FRESH_MS } from "@ponderosa/core";
 import type {
   ProviderUsageFailureCode,
   ProviderUsageStateDto,
@@ -101,6 +102,26 @@ function usageData(state: ProviderUsageStateDto) {
   return state.status === "fresh" || state.status === "stale" ? state.data : undefined;
 }
 
+const formatCreditBalance = new Intl.NumberFormat(undefined, {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function creditEligibilityEnds(state: ProviderUsageStateDto | undefined): number {
+  if (state?.provider !== "codex" || !state.authenticated || state.status !== "fresh" || state.refreshing || state.data.stale ||
+      state.data.rateLimitReachedType !== "rate_limit_reached") return 0;
+  const credits = state.data.credits;
+  if (credits?.hasCredits !== true ||
+      !(credits.unlimited === true || credits.unlimited === false && credits.balance &&
+        !credits.balance.startsWith("-") && /[1-9]/u.test(credits.balance))) return 0;
+  const freshUntil = Date.parse(state.data.fetchedAt) + PROVIDER_USAGE_FRESH_MS;
+  if (!Number.isFinite(freshUntil)) return 0;
+  return Math.min(freshUntil, Math.max(0, ...state.data.windows.flatMap(window => {
+    const reset = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+    return window.limitId === "codex" && window.usedPercent === 100 && Number.isFinite(reset) ? [reset] : [];
+  })));
+}
+
 function failureActions(code: ProviderUsageFailureCode) {
   return {
     settings: ["provider_not_installed", "provider_not_authenticated", "provider_disabled"].includes(code),
@@ -117,6 +138,7 @@ export function ProviderUsageCard({
   onOpenProviderSettings,
   compact = false,
   requestPending = false,
+  usageRequestFailed = false,
 }: {
   state: ProviderUsageStateDto;
   onRefresh?: () => void;
@@ -124,11 +146,17 @@ export function ProviderUsageCard({
   onOpenProviderSettings?: () => void;
   compact?: boolean;
   requestPending?: boolean;
+  usageRequestFailed?: boolean;
 }): JSX.Element {
   const now = useClock();
   const notify = useMutationNotification();
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const reading = usageData(state);
+  const credits = state.provider === "codex" && !usageRequestFailed && !requestPending && !state.refreshing
+    ? reading?.credits : undefined;
+  const creditBalance = credits?.unlimited === true ? credits.hasCredits === false ? "Not reported" : "Unlimited"
+    : credits?.balance !== undefined ? formatCreditBalance.format(credits.balance)
+    : credits?.hasCredits === false ? "None" : credits ? "Not reported" : undefined;
   const failure = state.status === "stale" || state.status === "unavailable" ? state.failure : undefined;
   const actions = failure ? failureActions(failure.code) : undefined;
   const reportIdentity = JSON.stringify([state.provider, state.status, failure?.correlationId]);
@@ -205,6 +233,21 @@ export function ProviderUsageCard({
               <UsageWindowRow key={window.id} window={window} />
             ))}
           </Stack>
+          {creditBalance !== undefined ? (
+            <Box sx={{ mt: 1.25 }}>
+              <Stack direction="row" justifyContent="space-between" spacing={1}>
+                <Typography variant="body2">Credits remaining</Typography>
+                <Typography variant="body2" fontWeight={700} sx={{ overflowWrap: "anywhere", textAlign: "right" }}>
+                  {creditBalance}
+                </Typography>
+              </Stack>
+              {creditEligibilityEnds(state) > now ? (
+                <Typography variant="caption" color="text.secondary">
+                  Included allowance reached. This account has credits for eligible additional Codex usage.
+                </Typography>
+              ) : null}
+            </Box>
+          ) : null}
           <Divider sx={{ my: 1.5 }} />
           <Stack direction="row" justifyContent="space-between" spacing={2}>
             <Typography variant="caption" color="text.secondary">
@@ -336,13 +379,23 @@ export function ProviderQuotaIndicator({
   const maximum = selectedData
     ? Math.max(...selectedData.windows.map((window) => window.usedPercent ?? -1))
     : undefined;
-  const label = selected
-    ? maximum !== undefined && maximum >= 0
-      ? `${selected.displayName} · ${Math.round(maximum)}%`
-      : selected.refreshing
-        ? `${selected.displayName} · Loading`
-        : "Provider Usage"
-    : query.isLoading ? "Provider Usage" : "Provider Usage Unavailable";
+  const creditExpiry = creditEligibilityEnds(selected);
+  const [, setExpiredCredit] = useState(0);
+  useEffect(() => {
+    const remaining = creditExpiry - Date.now();
+    if (remaining <= 0) return;
+    const timer = globalThis.setTimeout(() => setExpiredCredit(creditExpiry), remaining);
+    return () => globalThis.clearTimeout(timer);
+  }, [creditExpiry]);
+  const hasCurrentCredits = creditExpiry > Date.now() && !query.isError && !load.isError && !load.isPending &&
+    !(refreshRequest.variables === selected?.provider && (refreshRequest.isError || refreshRequest.isPending));
+  const label = selected && hasCurrentCredits
+    ? `${selected.displayName} · Credits`
+    : selected
+      ? maximum !== undefined && maximum >= 0
+        ? `${selected.displayName} · ${Math.round(maximum)}%`
+        : selected.refreshing ? `${selected.displayName} · Loading` : "Provider Usage"
+      : query.isLoading ? "Provider Usage" : "Provider Usage Unavailable";
   const accessibleLabel = label === "Provider Usage"
     ? "Open Provider Usage"
     : `Open Provider Usage: ${label}`;
@@ -480,6 +533,7 @@ export function ProviderQuotaIndicator({
                 onOpenProviderSettings();
               } : undefined}
               compact
+              usageRequestFailed={Boolean(requestError)}
               requestPending={load.isPending || (
                 refreshRequest.isPending &&
                 refreshRequest.variables === selected.provider
@@ -564,6 +618,7 @@ export function AgentProviderUsageCard({
         onOpenProviderSettings={() => globalThis.location.assign("/settings/providers")}
         onRefresh={() => refreshRequest.mutate()}
         requestPending={refreshRequest.isPending}
+        usageRequestFailed={Boolean(refreshRequest.error ?? query.error)}
       />
       {presentation.kind === "ready" && presentation.warning ? (
         <Alert

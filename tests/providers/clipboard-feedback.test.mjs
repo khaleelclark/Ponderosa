@@ -46,6 +46,7 @@ function setup({ clipboard, command = () => true, select = () => {} } = {}) {
   let observer;
   const currentReport = {};
   const usage = load('components/ProviderUsageCenter.tsx', {
+    '@ponderosa/core': require('@ponderosa/core'),
     '../clipboard': helper, '../api': {}, '../providerUsageQuery': {}, '../queryKeys': {}, './providerUsagePresentation': {},
     './MutationNotifications': { useMutationNotification: () => notice => notices.push(notice) },
     react: { ...React, useRef: () => currentReport },

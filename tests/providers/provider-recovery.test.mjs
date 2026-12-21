@@ -1426,3 +1426,106 @@ test('UI026 later uncertain generation reconstructs past an unaccepted historica
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,onProviderOpen:()=>{if(failOpen){failOpen=false;throw Error('Controlled historical replacement open failure');}},
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},providerCommandResult:()=>({outcome:'completed'})});
 });
+
+test('Codex credits preserve exact decimals and accept only the authoritative bucket', async () => {
+  const { projectProviderUsage } = await import('../../apps/server/dist/provider-success-projection.js');
+  const { PROVIDER_USAGE_LIMIT_STATES } = await import('@ponderosa/core');
+  const primary = { usedPercent: 100, windowDurationMins: 10080, resetsAt: 2000000000 };
+  const credits = { hasCredits: true, unlimited: false, balance: '+001234.5678' };
+  const bucket = { limitId: 'codex', primary, credits, rateLimitReachedType: 'rate_limit_reached' };
+  const normalize = data => normalizeCodexProviderUsage({account: {email: 'fixture@example.invalid'}}, data);
+  const read = data => projectProviderUsage(normalize(data), 'codex');
+  for (const extras of [credits, {...credits, balance: '-2.00'}]) {
+    const data = read({
+      rateLimits: {...bucket, credits: {...credits, balance: '7.00'}},
+      rateLimitsByLimitId: {codex: bucket, codex_other: {primary, credits: extras}},
+      rateLimitResetCredits: {availableCount: 94},
+    });
+    assert.deepEqual(data.credits, credits, 'a canonical balance stays exact and is never added or replaced');
+    assert.equal(data.rateLimitReachedType, 'rate_limit_reached');
+    assert.deepEqual(data.windows.map(window => window.limitId), ['codex', undefined]);
+  }
+  for (const value of [credits, {...credits, balance: '0'}, {...credits, balance: '-4.15'},
+      {hasCredits: true, unlimited: true, balance: null}, {hasCredits: false},
+      null, false, {hasCredits: 'yes', unlimited: 0, balance: 'Infinity'}]) {
+    const result = read({rateLimits: {...bucket, credits: value}});
+    assert.equal(result.windows[0].usedPercent, 100);
+    if (value?.balance === null) assert.deepEqual(result.credits, {hasCredits:true, unlimited:true});
+    else if (value && typeof value.hasCredits === 'boolean') assert.deepEqual(result.credits, value);
+    else assert.equal(result.credits, undefined);
+  }
+  for (const balance of ['1e6', '12\n', '9'.repeat(81), 7, null, '<not money>']) {
+    const result = read({rateLimits: {...bucket, credits: {...credits, balance}}});
+    assert.deepEqual(result.credits, {hasCredits:true, unlimited:false});
+  }
+  for (const classification of [...PROVIDER_USAGE_LIMIT_STATES, null, 'unknown', 7]) {
+    const result = read({rateLimits: {...bucket, rateLimitReachedType: classification}});
+    assert.equal(result.rateLimitReachedType, PROVIDER_USAGE_LIMIT_STATES.includes(classification) ? classification : undefined);
+  }
+  for (const rateLimitsByLimitId of [
+    {other: {limitId:'other', primary, credits}},
+    {codex: {...bucket, limitId:'other'}},
+    {codex: bucket, alias: bucket},
+  ]) {
+    const data = read({rateLimits: bucket, rateLimitsByLimitId});
+    assert.ok(data.windows.length);
+    assert.equal(data.credits, undefined);
+    assert.equal(data.rateLimitReachedType, undefined);
+  }
+  assert.equal(read({rateLimits: {...bucket, spendControlReached: true}}).rateLimitReachedType, undefined);
+  const clean = normalize({rateLimits: bucket});
+  for (const unsafe of [
+    5, {unknown: 'private'},
+    Object.defineProperty({}, 'balance', { enumerable:true, get: () => assert.fail('accessor invoked') }),
+  ]) {
+    const result = projectProviderUsage({...clean, credits:unsafe}, 'codex');
+    assert.equal(result.credits, undefined);
+    assert.deepEqual(result.windows, clean.windows);
+  }
+  const claude = projectProviderUsage({...clean, provider:'claude'}, 'claude');
+  assert.equal(claude.credits, undefined);
+  assert.equal(claude.rateLimitReachedType, undefined);
+  assert.equal(claude.windows[0].limitId, undefined);
+});
+
+test('Codex usage cache retains same-account stale credits and fences changed account balances', async t => {
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  const { until } = await import('../shared/fixture.mjs');
+  const cache = new ProviderUsageCache(process.cwd());
+  t.after(() => cache.shutdown());
+  let identity = {fingerprint:'fixture-account-a', accountLabel:'A'};
+  let balance = '1234.5678', fail = false, reads = 0;
+  const target = {displayName:'Codex', enabled:true, authenticated:true, accountKey:'auth-a',
+    adapter:{id:'codex', async readProviderUsageSnapshot({onAccountIdentity}) {
+      ++reads;
+      onAccountIdentity(identity);
+      if (fail) throw new Error('synthetic refresh failure');
+      return {identity, usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+        credits:{hasCredits:true, unlimited:false, balance}, rateLimitReachedType:'rate_limit_reached'}})};
+    }},
+  };
+  const refresh = async () => {
+    cache.refresh(target,true);
+    cache.refresh(target,true);
+    await until(() => cache.pendingCount() === 0, 'single shared usage refresh');
+    return cache.state(target);
+  };
+  assert.equal((await refresh()).data.credits.balance, '1234.5678');
+  assert.equal(reads,1);
+  assert.equal(cache.refresh(target).data.credits.balance, '1234.5678');
+  assert.equal(reads,1,'existing freshness floor suppresses extra reads');
+  fail = true;
+  const stale = await refresh();
+  assert.equal(stale.status,'stale');
+  assert.equal(stale.data.stale,true);
+  assert.equal(stale.data.credits.balance,'1234.5678');
+  identity = {fingerprint:'fixture-account-b',accountLabel:'B'};
+  assert.equal((await refresh()).status,'unavailable');
+  assert.equal(cache.state(target).data,undefined);
+  balance = '0';
+  fail = false;
+  assert.equal((await refresh()).data.credits.balance,'0');
+  target.accountKey = 'auth-c';
+  assert.equal(cache.state(target).data,undefined,'a newly observed auth identity invalidates before a usage probe');
+  assert.equal(reads,4);
+});

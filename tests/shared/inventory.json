@@ -3764,6 +3764,14 @@
       "classification": "manual-qualification-entrypoint"
     },
     {
+      "path": "tests/providers/usage-credits-qualification.mjs",
+      "feature": "providers",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built Web and Server with installed Chromium; disposable loopback Ponderosa and Branches, inert account snapshots, no inference",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/branches/assistant-navigation-qualification.mjs",
       "feature": "branches",
       "lane": "manual",

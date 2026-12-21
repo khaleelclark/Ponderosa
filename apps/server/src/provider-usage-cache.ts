@@ -3,6 +3,7 @@ import {
   type Adapter,
   type ProviderUsage,
   ProviderUsageReadError,
+  PROVIDER_USAGE_FRESH_MS,
   type ProviderUsageFailureCode,
   type ProviderUsageFailureDto,
   type ProviderUsageStateDto,
@@ -10,8 +11,6 @@ import {
 } from "@ponderosa/core";
 import { projectProviderUsage } from "./provider-success-projection.js";
 import { providerProcessHandleFacade } from "./provider-session-facade.js";
-
-const DEFAULT_STALE_MS = 5 * 60_000;
 
 interface ProviderUsageCacheEntry {
   provider: string;
@@ -109,11 +108,12 @@ export class ProviderUsageCache {
   private readonly liveAuthorities = new Set<ProviderUsageAuthority>();
   private readonly cleanupTimers = new Map<ProviderUsageAuthority, NodeJS.Timeout>();
   private readonly cleanupInFlight = new Map<ProviderUsageAuthority, Promise<void>>();
+  private readonly boundAuthAccounts = new Map<string, string>();
   private closed = false;
 
   constructor(
     private readonly cwd: string,
-    private readonly staleMs = DEFAULT_STALE_MS,
+    private readonly staleMs = PROVIDER_USAGE_FRESH_MS,
     private readonly timeoutMs = 15_000,
     private readonly registerProcess?: (handle: RuntimeProcessHandle, providerId: string) => void,
     private readonly reportFailure?: (event: ProviderUsageFailureEvent) => void,
@@ -127,7 +127,15 @@ export class ProviderUsageCache {
       : !target.adapter.readProviderUsage && !target.adapter.readProviderUsageSnapshot
       ? "usage_not_supported"
       : undefined;
-    const operation = this.operations.get(target.adapter.id);
+    const key = target.adapter.id;
+    if (key === "codex" && target.adapter.readProviderUsageSnapshot && !staticFailureCode) {
+      const previousAuthAccount = this.boundAuthAccounts.get(key);
+      if (previousAuthAccount !== undefined && previousAuthAccount !== target.accountKey) {
+        this.invalidateUnavailable(key);
+      }
+      this.boundAuthAccounts.set(key, target.accountKey);
+    }
+    const operation = this.operations.get(key);
     const base = {
       provider: target.adapter.id,
       displayName: target.displayName,
@@ -339,6 +347,7 @@ export class ProviderUsageCache {
   }
 
   invalidateUnavailable(provider: string): void {
+    this.boundAuthAccounts.delete(provider);
     for (const [key, entry] of this.entries) {
       if (entry.provider === provider) {
         entry.authority?.controller.abort();

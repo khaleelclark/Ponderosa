@@ -2,6 +2,8 @@ import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   ProviderUsageReadError,
+  isProviderCreditBalance,
+  isProviderUsageLimitState,
   type ProviderUsageFailureCode,
   type ProviderUsageAccountIdentity,
   type ProviderUsageSnapshot,
@@ -309,6 +311,18 @@ export function normalizeCodexProviderUsage(
     return snapshot ? [{ limitId, snapshot }] : [];
   });
   const multipleLimits = snapshots.length > 1;
+  const standard = snapshots.find(({ limitId, snapshot }) =>
+    limitId === "codex" && (snapshot.limitId == null || snapshot.limitId === limitId) &&
+    !snapshots.some(other => other.limitId !== limitId && other.snapshot.limitId === limitId)
+  )?.snapshot;
+  const creditSnapshot = record(standard?.credits);
+  const credits = {
+    ...(typeof creditSnapshot?.hasCredits === "boolean" ? { hasCredits: creditSnapshot.hasCredits } : {}),
+    ...(typeof creditSnapshot?.unlimited === "boolean" ? { unlimited: creditSnapshot.unlimited } : {}),
+    ...(isProviderCreditBalance(creditSnapshot?.balance) ? { balance: creditSnapshot.balance } : {}),
+  };
+  const limitState = standard?.spendControlReached == null || standard.spendControlReached === false
+    ? standard?.rateLimitReachedType : undefined;
   const windowCandidates: Array<{
     durationMinutes: number;
     limitId: string;
@@ -328,9 +342,8 @@ export function normalizeCodexProviderUsage(
         ? window.windowDurationMins
         : undefined;
       const id = durationId(minutes);
-      const resetsAt = typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)
-        ? new Date(window.resetsAt * 1_000).toISOString()
-        : undefined;
+      const reset = typeof window.resetsAt === "number" ? new Date(window.resetsAt * 1_000) : undefined;
+      const resetsAt = reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : undefined;
       windowCandidates.push({
         durationMinutes: minutes ?? Number.POSITIVE_INFINITY,
         limitId,
@@ -340,6 +353,7 @@ export function normalizeCodexProviderUsage(
           label: `${limitName ? `${limitName} · ` : ""}${durationLabel(minutes)}`,
           ...(usedPercent !== undefined ? { usedPercent } : {}),
           ...(resetsAt ? { resetsAt } : {}),
+          ...(snapshot === standard && limitId === "codex" ? { limitId } : {}),
         },
       });
     }
@@ -361,6 +375,8 @@ export function normalizeCodexProviderUsage(
   return {
     provider: "codex",
     windows,
+    ...(Object.keys(credits).length ? { credits } : {}),
+    ...(isProviderUsageLimitState(limitState) ? { rateLimitReachedType: limitState } : {}),
     ...(email ? { accountLabel: email } : plan ? { accountLabel: plan } : {}),
     source: "provider-rpc",
     fetchedAt: fetchedAt.toISOString(),

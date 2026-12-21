@@ -1,0 +1,163 @@
+// Built Ponderosa and Branches with real usage routes/cache and inert accounts.
+import '../shared/workspace-resolution.mjs';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createServer} from '../../apps/server/dist/app.js';
+import {normalizeCodexProviderUsage} from '../../packages/engines/dist/provider-usage.js';
+import {until} from '../shared/fixture.mjs';
+
+const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-qualification-'));
+const reads={codex:0,claude:0};
+let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false;
+const accountLabel=()=>account+'@example.invalid';
+const adapter=id=>({
+  id,displayName:id==='codex'?'Codex':'Claude',
+  listModels:()=>[{id:'fixture',label:'Fixture'}],listEfforts:()=>[],defaultModel:()=>'fixture',
+  async *seed(){turns++;assert.fail('Unexpected model turn');},
+  async *continue(){turns++;assert.fail('Unexpected model turn');},
+});
+const codex={
+  ...adapter('codex'),
+  async readProviderUsageSnapshot({onAccountIdentity}){
+    reads.codex++;
+    const identity={fingerprint:account,accountLabel:accountLabel()};
+    onAccountIdentity(identity);
+    if(failure)throw Error('Synthetic provider usage failure');
+    const bucket={limitId:'codex',secondary:{
+      usedPercent,windowDurationMins:10080,resetsAt:Math.floor(Date.now()/1000)+600,
+    },credits:{hasCredits:true,unlimited,balance},rateLimitReachedType:usedPercent===100?'rate_limit_reached':null};
+    return {identity,usage:normalizeCodexProviderUsage({account:{email:accountLabel()}},{rateLimitsByLimitId:{codex:bucket}})};
+  },
+};
+const claude={
+  ...adapter('claude'),
+  async readProviderUsage(){
+    reads.claude++;
+    return {provider:'claude',windows:[{id:'week',label:'Current week',usedPercent:17}],
+      source:'provider-command',fetchedAt:new Date().toISOString()};
+  },
+};
+const app=createServer({
+  dataDir:path.join(root,'data'),allowedBrowseRoots:[root],logger:false,
+  webDist:fileURLToPath(new URL('../../apps/web/dist',import.meta.url)),
+  engines:[codex,claude].map(adapter=>({adapter,isInstalled:()=>true,
+    authStatus:async()=>({authenticated:true}),availabilityProbe:async()=>({available:true})})),
+});
+let browser;
+const api=async(method,url,payload)=>{
+  const response=await app.inject({method,url,payload,
+    ...(method==='POST'?{headers:{'idempotency-key':randomUUID()}}:{})});
+  assert.ok(response.statusCode<300,`${url}: ${response.statusCode} ${response.body}`);
+  return response.json();
+};
+const prime=async id=>{
+  await api('POST',`/api/provider-usage/${id}/refresh`);
+  await until(async()=> (await api('GET','/api/provider-usage')).providers.some(
+    item=>item.provider===id&&item.status==='fresh'&&!item.refreshing),'fresh '+id+' panel');
+};
+try {
+  const origin=await app.listen({port:0,host:'127.0.0.1'});
+  const core=await api('POST','/api/chats',{label:'Fixture Chat',defaultEngine:'codex'});
+  const branch=await api('POST','/api/branches',{name:'Fixture Branch',idempotencyKey:randomUUID()});
+  const chat=await api('POST',`/api/branches/${branch.id}/chats`,{label:'Fixture Branch Chat',defaultEngine:'codex'});
+  const urls=[
+    ['Ponderosa',`/projects/${core.projectId}/chats/${core.id}`],
+    ['Branches','/branches?'+new URLSearchParams({branch:branch.id,tab:'chats',chat:chat.id})],
+  ];
+  await prime('claude');
+  browser=await chromium.launch({executablePath:process.env.CHROME_PATH??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
+  for(const [product,url] of urls)for(const phone of [false,true]){
+    usedPercent=100; balance='1234.5678'; failure=false; account='fixture-a'; unlimited=false;
+    await prime('codex');
+    const before={...reads};
+    const context=await browser.newContext({locale:'en-US',serviceWorkers:'block',viewport:phone?{width:390,height:844}:{width:1365,height:900},isMobile:phone,hasTouch:phone});
+    try{
+      const page=await context.newPage();
+      page.setDefaultTimeout(15000);
+      const errors=[],refreshRequests=[];
+      page.on('pageerror',error=>errors.push(error.message));
+      page.on('request',request=>{
+        if(request.method()==='POST'&&new URL(request.url()).pathname.includes('/provider-usage/'))refreshRequests.push(request.url());
+      });
+      await page.goto(origin+url);
+      await page.getByLabel('Message',{exact:true}).waitFor();
+      const badge=page.getByRole('button',{name:'Open Provider Usage: Codex · Credits',exact:true});
+      if(phone){
+        const usage=page.getByRole('button',{name:/^Open Provider Usage/});
+        if(await usage.isVisible())await usage.click();
+        else{
+          await page.getByRole('button',{name:'Chat Settings And Actions',exact:true}).click();
+          await page.getByRole('menuitem',{name:'Provider Usage',exact:true}).click();
+        }
+      }else await badge.click();
+      await page.getByText('1,234.57',{exact:true}).waitFor();
+      await page.getByText('7 days',{exact:true}).waitFor();
+      await page.getByText(/^Resets /).waitFor();
+      await page.getByText(/eligible additional Codex usage/).waitFor();
+      await page.getByRole('button',{name:'Claude',exact:true}).click();
+      await page.getByText('17% used',{exact:true}).waitFor();
+      assert.equal(await page.getByText('Credits remaining',{exact:true}).count(),0);
+      await page.getByRole('button',{name:'Codex',exact:true}).click();
+      await page.getByText('1,234.57',{exact:true}).waitFor();
+      assert.deepEqual(reads,before,'opening and switching tabs use the same existing account snapshots');
+
+      usedPercent=42;
+      await page.getByRole('button',{name:'Refresh',exact:true}).click();
+      await page.getByText('42% used',{exact:true}).waitFor();
+      await page.getByText('1,234.57',{exact:true}).waitFor();
+      assert.equal(await page.getByText(/eligible additional Codex usage/).count(),0);
+      assert.equal(refreshRequests.length,1);
+      assert.deepEqual(reads,{codex:before.codex+1,claude:before.claude});
+      await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
+      if(!phone)await page.getByRole('button',{name:'Open Provider Usage: Codex · 42%',exact:true}).waitFor();
+      if(product==='Ponderosa'&&!phone){
+        await page.getByRole('button',{name:'Open Provider Usage: Codex · 42%',exact:true}).click();
+        await page.getByText('1,234.57',{exact:true}).waitFor();
+      }
+      if(product==='Ponderosa'&&!phone){
+        const refresh=()=>page.getByRole('button',{name:'Refresh',exact:true}).click();
+        usedPercent=100; failure=true;
+        await refresh();
+        await page.getByText(/ · stale$/).waitFor();
+        await page.getByText('1,234.57',{exact:true}).waitFor();
+        assert.equal(await page.getByText(/eligible additional Codex usage/).count(),0);
+
+        const retry=()=>page.getByRole('button',{name:'Try Again',exact:true}).click();
+        account='fixture-b';
+        await retry();
+        await page.getByText('Credits remaining',{exact:true}).waitFor({state:'hidden'});
+        await page.getByRole('button',{name:'Try Again',exact:true}).waitFor();
+        assert.equal(await page.getByText('1,234.57',{exact:true}).count(),0);
+
+        failure=false; balance='0';
+        await retry();
+        await page.getByText('fixture-b@example.invalid',{exact:true}).waitFor();
+        await page.getByText('0.00',{exact:true}).waitFor();
+        assert.equal(await page.getByText(/eligible additional Codex usage/).count(),0);
+        balance='-52.5';
+        await refresh();
+        await page.getByText('-52.50',{exact:true}).waitFor();
+        assert.equal(await page.getByText(/eligible additional Codex usage/).count(),0);
+        unlimited=true; balance=null;
+        await refresh();
+        await page.getByText('Unlimited',{exact:true}).waitFor();
+        await page.getByText(/eligible additional Codex usage/).waitFor();
+        console.log(JSON.stringify({sameAccountStale:true,changedAccountCleared:true,zeroAndNegative:true,unlimited:true}));
+      }
+      assert.deepEqual(errors,[]);
+      assert.equal(turns,0);
+      console.log(JSON.stringify({product,viewport:phone?'390x844':'1365x900',codexAndClaude:true,
+        localizedBalance:true,oneSharedRefresh:true,additionalProviderReads:0,modelTurns:turns}));
+    }finally{await context.close();}
+  }
+}finally{
+  await browser?.close();
+  await app.close();
+  await rm(root,{recursive:true,force:true});
+}
