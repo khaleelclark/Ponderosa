@@ -90,9 +90,12 @@ export function recordingMediaType(body: Buffer): 'audio/webm' | 'audio/ogg' | '
     return isOpusWebm(body) ? 'audio/webm' : undefined;
   }
   if (body.subarray(0, 4).toString('ascii') === 'OggS') {
+    const serial = body.subarray(14, 18);
     let offset = 0, first = true;
     while (offset < body.length) {
       if (offset + 27 > body.length || body.toString('ascii', offset, offset + 4) !== 'OggS' || body[offset + 4] !== 0) return;
+      // Opus recording playback must not admit a multiplexed second stream.
+      if (!body.subarray(offset + 14, offset + 18).equals(serial) || (!first && (body[offset + 5]! & 2))) return;
       const segments = body[offset + 26]!;
       if (offset + 27 + segments > body.length) return;
       const start = offset + 27 + segments;

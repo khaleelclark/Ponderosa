@@ -10,7 +10,7 @@ import { ensureSecureDirectory, listSecureDirectory, readSecureFile, removeSecur
 import { decodeHeic, isHeicContainer } from "./heic.js";
 import { hasSamsungImageTrailer, hasXmpMotionPhoto, pngEnd } from "./jpeg-container.js";
 import { validAvif, validGif } from "./image-containers.js";
-import type { ArtifactDto, AssetDto } from "@ponderosa/core";
+import { declaredAudioContainer, type ArtifactDto, type AssetDto } from "@ponderosa/core";
 import {
   attachmentsDir,
   MANAGED_ARTIFACT_MAX_BYTES,
@@ -175,7 +175,7 @@ function contentTypeMatches(declared: string | undefined, detected: AssetDto["me
     detected === "text/plain"
     && ["text/markdown", "text/x-markdown", "text/csv"].includes(normalized ?? "")
   ) return true;
-  return normalized === detected;
+  return normalized === detected || declaredAudioContainer(normalized) === detected;
 }
 
 export interface PreparedAssetUpload {

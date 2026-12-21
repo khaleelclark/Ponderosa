@@ -39,6 +39,7 @@ export function useDictation(
   recordingInput?: { track(): MediaStreamTrack | undefined },
   recoverableErrors: readonly string[] = [],
   callCapture?: { owner: object; acceptResult(words: string, final: boolean): boolean; onStart?(): void; onSpeechEnd?(): void },
+  onInterimTranscript?: (transcript: string) => void,
 ): DictationController {
   const unavailableReason = dictationUnavailableReason();
   const [status, setStatus] = useState<DictationStatus>("ready");
@@ -55,6 +56,14 @@ export function useDictation(
   const mountedRef = useRef(true);
   const transcriptHandlerRef = useRef(onFinalTranscript);
   const settlingHandlerRef = useRef(onSettlingChange);
+  const interimHandlerRef = useRef(onInterimTranscript);
+  interimHandlerRef.current = onInterimTranscript;
+  const interimRef = useRef("");
+  const updateInterim = useCallback((words: string) => {
+    if (interimRef.current === words) return;
+    interimRef.current = words;
+    interimHandlerRef.current?.(words);
+  }, []);
   transcriptHandlerRef.current = onFinalTranscript;
   settlingHandlerRef.current = onSettlingChange;
   const callCaptureRef = useRef(callCapture); callCaptureRef.current = callCapture;
@@ -103,12 +112,13 @@ export function useDictation(
       }
       if (recognitionRef.current === recognition) {
         recognitionRef.current = undefined;
+        updateInterim("");
         captureCleanupRef.current?.();
         captureCleanupRef.current = undefined;
         stopSurfaceMonitoring();
       }
     },
-    [stopSurfaceMonitoring],
+    [stopSurfaceMonitoring, updateInterim],
   );
 
   const abandonGeneration = useCallback(
@@ -222,7 +232,7 @@ export function useDictation(
       // A recording owns the capture lease and supplies its already admitted input.
       captureCleanupRef.current = recordingInput || call ? undefined : claimPageCapture(abandonForSurfaceLoss);
       activeRecognition.continuous = continuous;
-      activeRecognition.interimResults = Boolean(endOnSpeechEnd) || Boolean(call);
+      activeRecognition.interimResults = Boolean(endOnSpeechEnd) || Boolean(call) || Boolean(interimHandlerRef.current);
       activeRecognition.lang = navigator.language || "en-US";
       activeRecognition.maxAlternatives = 1;
       // Newer browsers can infer punctuation from speech without spoken commands.
@@ -252,12 +262,15 @@ export function useDictation(
         if (generationRef.current !== generation) return;
         if (call && !ownsPageCapture(call.owner)) { abandonForSurfaceLoss(); return; }
         const finalTranscripts: string[] = [];
+        const interimTranscripts: string[] = [];
         for (let index = nextFinalResultIndex; index < event.results.length; index += 1) {
           const result = event.results[index];
           const transcript = result?.[0]?.transcript;
           if (!result?.isFinal) {
             if (transcript?.trim() && callCaptureRef.current?.acceptResult(transcript.trim(), false)) acceptedCallSpeech=true;
-            break;
+            if (!interimHandlerRef.current) break;
+            if (transcript?.trim()) interimTranscripts.push(transcript.trim());
+            continue;
           }
           nextFinalResultIndex = index + 1;
           if (transcript?.trim() && callCaptureRef.current && !callCaptureRef.current.acceptResult(transcript.trim(), true)) continue;
@@ -269,6 +282,7 @@ export function useDictation(
         if (finalTranscripts.length) {
           transcriptHandlerRef.current(finalTranscripts.join(" "));
         }
+        updateInterim(interimTranscripts.join(" "));
         if(call&&finishOnSpeechEnd&&speechEnded&&acceptedCallSpeech)finishUtterance();
       };
       // Calls finish on a browser speech boundary, then await final results/onend.
@@ -312,11 +326,15 @@ export function useDictation(
         if (generationRef.current !== generation) return;
         generationRef.current += 1;
         const requestedEnd = requestedEndRef.current;
+        const hadPendingSpeech = Boolean(interimRef.current);
         clearSettleTimer();
         releaseRecognition(activeRecognition);
         requestedEndRef.current = undefined;
         updateSettling(false);
         if (!mountedRef.current || errorRef.current) return;
+        if (hadPendingSpeech) {
+          setError("The browser did not finalize the last words. Review the draft before sending.");
+        }
         setEndReason("natural");
         setStatus(requestedEnd === "pause" ? "paused" : "stopped");
       };
@@ -365,6 +383,7 @@ export function useDictation(
     recoverableErrors,
     surfaceRef,
     unavailableReason,
+    updateInterim,
     updateSettling,
   ]);
 

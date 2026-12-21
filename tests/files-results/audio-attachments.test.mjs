@@ -20,6 +20,27 @@ for(const [mediaType,name,body] of [['audio/ogg','recording.ogg',opus],['audio/w
  });
 }
 
+test('audio container aliases require matching verified bytes and extension', async () => {
+ const aliases = [
+  ['video/webm', 'audio/webm', 'recording.webm', webm],
+  ['application/ogg', 'audio/ogg', 'recording.ogg', opus],
+  ['audio/opus', 'audio/ogg', 'recording.ogg', opus],
+  ['audio/x-m4a', 'audio/mp4', 'recording.m4a', mp4],
+  ['video/mp4', 'audio/mp4', 'recording.mp4', mp4],
+ ];
+ for (const [declaredType, mediaType, name, body] of aliases) {
+  assert.equal((await prepareAssetUpload({ body, name, declaredType })).mediaType, mediaType);
+  await assert.rejects(prepareAssetUpload({ body: Buffer.from('not audio'), name, declaredType }), { statusCode: 415 });
+  await assert.rejects(prepareAssetUpload({ body, name: 'wrong.txt', declaredType }), { statusCode: 415 });
+ }
+ const mixed = Buffer.from(mp4);
+ mixed.write('vide', mixed.indexOf('mp4a'));
+ await assert.rejects(prepareAssetUpload({ body: mixed, name: 'mixed.mp4', declaredType: 'video/mp4' }), { statusCode: 415 });
+ const otherStream = Buffer.from(opus);
+ otherStream[14] = 1;
+ await assert.rejects(prepareAssetUpload({ body: Buffer.concat([opus, otherStream]), name: 'mixed.ogg', declaredType: 'application/ogg' }), { statusCode: 415 });
+});
+
 
 test('verified audio downloads support browser ranges without changing ordinary downloads or owner scope',options,t=>withFixture(t,async f=>{
  const chat=await f.createChat('Voice playback'),other=await f.createChat('Other owner');

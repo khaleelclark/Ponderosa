@@ -23,6 +23,7 @@ export function DictationControls({
   disabled: suppliedDisabled,
   voiceContext,
   onFinalTranscript,
+  onInterimTranscript,
   onSettlingChange,
   onActiveChange,
   onVoiceAttachment,
@@ -33,6 +34,7 @@ export function DictationControls({
   disabled: boolean;
   voiceContext?: VoiceConversationContext;
   onFinalTranscript(transcript: string, focusEditor?: boolean): void;
+  onInterimTranscript?(transcript: string): void;
   onSettlingChange(settling: boolean): void;
   onActiveChange?(active: boolean): void;
   onVoiceAttachment?(file:File):string|undefined;
@@ -72,6 +74,7 @@ export function DictationControls({
     onFinalTranscript,
     onSettlingChange,
     rootRef,
+    true, false, undefined, undefined, undefined, onInterimTranscript,
   );
   const active = ["starting", "listening", "pausing", "stopping"].includes(
     dictation.status,

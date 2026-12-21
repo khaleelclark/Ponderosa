@@ -167,14 +167,23 @@ export async function voiceCallHeaderFocusRegression():Promise<void>{
  const devicesDescriptor=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
  Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{const track={kind:'audio',readyState:'live',stop(){track.readyState='ended';}};return {getAudioTracks:()=>[track],getTracks:()=>[track]};}}});
  let captureStarts=0,sends=0;
- class Recognition {continuous=true;interimResults=false;lang='en-US';maxAlternatives=1;onstart?:()=>void;onend?:()=>void;start(){captureStarts++;queueMicrotask(()=>this.onstart?.());}stop(){queueMicrotask(()=>this.onend?.());}abort(){queueMicrotask(()=>this.onend?.());}}
+ const transcripts:string[]=[], provisional:string[]=[], recognizers:Recognition[]=[];
+ class Recognition {
+  continuous=true;interimResults=false;lang='en-US';maxAlternatives=1;
+  onstart?:()=>void;onend?:()=>void;onresult?:(event:unknown)=>void;
+  track?:MediaStreamTrack;
+  start(track?:MediaStreamTrack){this.track=track;recognizers.push(this);captureStarts++;queueMicrotask(()=>this.onstart?.());}
+  stop(){queueMicrotask(()=>this.onend?.());}
+  abort(){queueMicrotask(()=>this.onend?.());}
+  emit(transcript:string,isFinal:boolean){this.onresult?.({results:[{isFinal,0:{transcript},length:1}]});}
+ }
  speechWindow.SpeechRecognition=Recognition;
  const host=document.createElement('div'),header=document.createElement('header'),slot=document.createElement('div'),newer=document.createElement('input');header.textContent='Controlled contact';header.append(slot);document.body.append(header,host,newer);
  const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false}}}),agent={id:'call-focus-agent',projectId:'call-focus-project',conversationId:'call-focus-chat',title:'Controlled contact'};
  const originals={getConversation:api.getConversation,getWorkspacePreferences:api.getWorkspacePreferences,sendMultiAgentDirectMessage:api.sendMultiAgentDirectMessage};
  Object.assign(api,{getConversation:async()=>({conversation:{id:agent.conversationId,projectId:agent.projectId},agents:[agent],messages:[]}),getWorkspacePreferences:async()=>({speech:DEFAULT_SPEECH_PREFERENCES}),sendMultiAgentDirectMessage:async()=>{sends++;throw Error('Call focus fixture must never submit');}});
  client.setQueryData(queryKeys.workspacePreferences.all,{speech:DEFAULT_SPEECH_PREFERENCES});
- const render=(disabled=false)=>root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><ConversationChromeContext.Provider value={{statusHost:null,callActionsHost:slot}}><DictationControls disabled={disabled} voiceContext={{projectId:agent.projectId,conversationId:agent.conversationId,agents:[agent as never],selectedAgentId:agent.id,lockAgent:true}} onFinalTranscript={()=>{throw Error('No final speech in call focus fixture');}} onSettlingChange={()=>{}}/></ConversationChromeContext.Provider></QueryClientProvider></ThemeProvider></StrictMode>);
+ const render=(disabled=false)=>root.render(<StrictMode><ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><ConversationChromeContext.Provider value={{statusHost:null,callActionsHost:slot}}><DictationControls disabled={disabled} voiceContext={{projectId:agent.projectId,conversationId:agent.conversationId,agents:[agent as never],selectedAgentId:agent.id,lockAgent:true}} onFinalTranscript={text=>transcripts.push(text)} onInterimTranscript={text=>provisional.push(text)} onSettlingChange={()=>{}}/></ConversationChromeContext.Provider></QueryClientProvider></ThemeProvider></StrictMode>);
  try{
   render();const handset=await until(()=>slot.querySelector<HTMLButtonElement>('button[aria-label="Call"]')??undefined,'Contact handset did not portal into the real header');
   assert(handset.getBoundingClientRect().width>=44&&handset.getBoundingClientRect().height>=44,'Header handset must provide a 44px target');
@@ -191,6 +200,19 @@ export async function voiceCallHeaderFocusRegression():Promise<void>{
   const secondEnd=await until(()=>document.querySelector<HTMLButtonElement>('button[aria-label="End Call"]')??undefined,'Second End missing');
   secondEnd.focus();secondEnd.click();newer.focus();await until(()=>!document.querySelector('[role="dialog"]')?true:undefined,'Second End did not close');await tick();
   assert(document.activeElement===newer,'Ending a call must not steal focus from a newer editor interaction');
+  const voiceOptions=await until(()=>host.querySelector<HTMLButtonElement>('button[aria-label="Voice Options"]')??undefined,'Voice Options missing after call');
+  voiceOptions.click();
+  const dictation=await until(()=>Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(node=>node.textContent?.includes('Dictation')),'Dictation unavailable after call');
+  dictation.click();
+  const resumed=await until(()=>recognizers.length===3?recognizers[2]:undefined,'Dictation did not start after the call');
+  assert(!resumed.track&&resumed.interimResults,'Ordinary dictation uses the default input with interim recognition after a call');
+  resumed.emit('New dictation',false);
+  resumed.emit('New dictation.',true);
+  assert(provisional.join('|')==='New dictation|'&&transcripts.join('|')==='New dictation.','Returning to dictation must replace provisional words with one final transcript');
+  const stop=await until(()=>host.querySelector<HTMLButtonElement>('button[aria-label="Stop Voice Dictation"]')??undefined,'Dictation stop missing after call');
+  stop.click();
+  await until(()=>!host.querySelector('button[aria-label="Stop Voice Dictation"]')?true:undefined,'Resumed dictation did not stop');
+  assert(sends===0,'Call and dictation actions may not auto-submit');
   newer.focus();render(true);await tick();assert(document.activeElement===newer,'A later read-only render must preserve newer focus');assert(handset.disabled,'Read-only/supplied-disabled gating must disable the header handset');
  }finally{if(devicesDescriptor)Object.defineProperty(navigator,'mediaDevices',devicesDescriptor);else delete (navigator as unknown as {mediaDevices?:unknown}).mediaDevices;root.unmount();client.clear();Object.assign(api,originals);host.remove();header.remove();newer.remove();if(originalRecognition)speechWindow.SpeechRecognition=originalRecognition;else delete speechWindow.SpeechRecognition;}
 }

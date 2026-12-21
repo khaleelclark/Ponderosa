@@ -1,3 +1,4 @@
+import { isVoiceRecording } from "../speech/voiceRecording";
 import {productApiPath,productWorkspacePath} from "../../api/productScope.js";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
@@ -630,7 +631,7 @@ export function CommunicationDocumentCard({ document, projectId, fileScope }: { 
 
 type ChatMessageBodyProps = {
   text: string;
-  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds">;
+  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds"|"attachments"|"authoredText">;
   collaborationRecipients?: readonly CollaborationRecipientDto[];
   agentMentions?: readonly AgentMentionBindingDto[];
   citations?: VerifiedCitationDto[];
@@ -650,6 +651,26 @@ type ChatMessageBodyProps = {
 };
 
 export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
+  if (props.artifactSource?.attachments?.some(isVoiceRecording)) {
+    if (!(props.artifactSource.authoredText ?? props.text).trim() && !props.document) {
+      return <Typography variant="caption" color="text.secondary">No transcript available</Typography>;
+    }
+    return <VoiceTranscript body={props} />;
+  }
+  return <MessageText {...props} />;
+}
+
+function VoiceTranscript({ body }: { body: ChatMessageBodyProps }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  return <Box component="details" onToggle={event => setOpen(event.currentTarget.open)}>
+    <Box component="summary" sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}>
+      {open ? "Hide Transcript" : "Show Transcript"}
+    </Box>
+    {open && <MessageText {...body} />}
+  </Box>;
+}
+
+function MessageText(props: ChatMessageBodyProps): JSX.Element {
   const document = props.document;
   if (document?.presentation === "inline") {
     return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />;

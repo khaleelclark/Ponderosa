@@ -653,30 +653,27 @@ export function Composer({
     },
     [markDraftEdited, replaceText, saveLocalText],
   );
+  const [interimDictation, setInterimDictation] = useState("");
   const insertDictatedText = useCallback(
     (transcript: string, focusEditor = true) => {
       if (draftMutationLockedRef.current) return;
-      const selection = inputRef.current?.getSelectionOffsets() ?? {
-        start: textRef.current.length,
-        end: textRef.current.length,
-      };
-      const insertion = insertSpeechText(
-        textRef.current,
-        transcript,
-        selection.start,
-        selection.end,
-      );
-      inputRef.current?.replaceCanonicalRange(
-        0,
-        textRef.current.length,
-        insertion.text,
+      const editor = inputRef.current;
+      if (!editor) return;
+      const current = editor.getCanonicalText();
+      const selection = editor.getSelectionOffsets();
+      const start = Math.min(selection.start, selection.end);
+      const end = Math.max(selection.start, selection.end);
+      const insertion = insertSpeechText(current, transcript, start, end);
+      editor.replaceCanonicalRange(
+        start,
+        end,
+        insertion.text.slice(start, insertion.caret),
         { caret: insertion.caret, focus: focusEditor },
       );
       setSendError(undefined);
       setCaret(insertion.caret);
       setHighlighted(0);
       setSuppressMenu(false);
-      if(focusEditor)requestAnimationFrame(() => inputRef.current?.focus());
     },
     [],
   );
@@ -3738,7 +3735,7 @@ export function Composer({
           ) : null}
           {enableVoiceDictation ? <DictationControls
             inlineVoiceOptions={assistantMessages}
-            key={JSON.stringify([projectId, conversationDraftId, voiceContext?.conversationId])}
+            key={JSON.stringify([projectId, conversationDraftId, draftStorageKey, voiceContext?.conversationId, voiceContext?.selectedAgentId])}
             voiceContext={voiceContext && {...voiceContext, steeringOnly:assistantMessages}}
             recordingContainer={voiceRecordingContainer}
             onActiveChange={handleVoiceCaptureActiveChange}
@@ -3746,6 +3743,7 @@ export function Composer({
             maxRecordingBytes={Math.max(0,Math.min(assetLimits?.maxFileBytes??COMPOSER_MAX_FILE_BYTES,(assetLimits?.maxMessageBytes??COMPOSER_MAX_FILE_BYTES)-files.reduce((sum,file)=>sum+file.size,0)))}
             disabled={disabled || composerLocked || sending}
             onFinalTranscript={insertDictatedText}
+            onInterimTranscript={setInterimDictation}
             onSettlingChange={handleDictationSettlingChange}
           /> : null}
           {assistantMessages ? sendActions : null}
@@ -3990,6 +3988,13 @@ export function Composer({
             onClearRequiredRecipient={clearRequiredRecipient}
             onSend={send}
           />
+          {interimDictation && <Typography
+            component="div"
+            role="status"
+            aria-label="Provisional dictation"
+            color="text.secondary"
+            sx={{ px: 1.5, pb: 0.5, fontStyle: "italic", overflowWrap: "anywhere" }}
+          >{interimDictation}</Typography>}
           <ComposerAutocompleteMenu
             open={menuOpen && !draftMutationLocked}
             anchor={anchorRef.current}

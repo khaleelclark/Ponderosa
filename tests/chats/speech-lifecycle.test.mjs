@@ -38,8 +38,8 @@ function playback() {
   const api = b.load('speechCoordinator', { './speechSurfaceAccessibility': b.accessibility });
   return { ...b, ...api, spoken, cancels: () => cancels, start: id => api.startSpeech(id, 'Exact spoken text', { speed: 1.25 }, () => b.surface) };
 }
-function dictation(recordingInput) {
-  const b = browser(), instances = [], transcripts = [], settling = [], state = [], cleanups = [];
+function dictation(recordingInput, handleInterim = false) {
+  const b = browser(), instances = [], transcripts = [], interim = [], settling = [], state = [], cleanups = [];
   let index = 0, mounted = false;
   const useState = initial => { const i = index++; if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial; return [state[i], next => { state[i] = typeof next === 'function' ? next(state[i]) : next; }]; };
   const react = { useState, useRef: value => useState(() => ({ current: value }))[0], useCallback: fn => fn, useEffect(fn) { if (!mounted) cleanups.push(fn()); } };
@@ -50,8 +50,8 @@ function dictation(recordingInput) {
   const support = b.load('browserSpeech');
   const api = b.load('useDictation', { react, './browserSpeech': support, './speechSurfaceAccessibility': b.accessibility });
   const ref = { current: b.surface };
-  const render = () => { index = 0; const result = api.useDictation(text => transcripts.push(text), value => settling.push(value), ref, true, false, recordingInput); mounted = true; return result; };
-  return { ...b, render, instances, transcripts, settling, unmount() { for (const cleanup of cleanups) cleanup?.(); } };
+  const render = () => { index = 0; const result = api.useDictation(text => transcripts.push(text), value => settling.push(value), ref, true, false, recordingInput, undefined, undefined, handleInterim ? text => interim.push(text) : undefined); mounted = true; return result; };
+  return { ...b, render, instances, transcripts, interim, settling, unmount() { for (const cleanup of cleanups) cleanup?.(); } };
 }
 const result = (text, isFinal = true) => ({ isFinal, 0: { transcript: text }, length: 1 });
 const recognitionEvent = (...results) => ({ results, resultIndex: 0 });
@@ -75,6 +75,27 @@ test('Q03 repeated final result history inserts each position once, retaining in
   r.onresult(recognitionEvent(result('hello'), result('hello')));
   assert.deepEqual(b.transcripts, ['hello', 'hello']);
   b.unmount(); assert.equal(b.intervals.size, 0);
+});
+test('ordinary live dictation replaces provisional words and never commits unfinalized speech', () => {
+  const b = dictation(undefined, true);
+  b.render().start();
+  const r = b.instances[0], late = r.onresult;
+  r.onstart();
+  assert.equal(r.interimResults, true);
+  assert.equal(r.inputTrack, undefined);
+  r.onresult(recognitionEvent(result('very', false)));
+  r.onresult(recognitionEvent(result('very very', false)));
+  assert.deepEqual(b.interim, ['very', 'very very']);
+  assert.deepEqual(b.transcripts, []);
+  r.onresult(recognitionEvent(result('very very,'), result('first', false), result('draft', false)));
+  r.onresult(recognitionEvent(result('very very,'), result('first draft', false)));
+  b.render().stop();
+  r.onend();
+  late(recognitionEvent(result('stale words')));
+  assert.deepEqual(b.interim, ['very', 'very very', 'first draft', '']);
+  assert.deepEqual(b.transcripts, ['very very,']);
+  assert.match(b.render().error, /did not finalize/u);
+  b.unmount();
 });
 test('Q03 pause settles final text, resume fences saved callbacks, stop settles once', () => {
   const b = dictation(); b.render().start(); const old = b.instances[0], late = old.onresult;

@@ -1,6 +1,7 @@
 import { parseNativeTurnCommand } from "@ponderosa/core";
 import {
   ASSET_MEDIA_TYPES,
+  declaredAudioContainer,
   normalizeCanonicalText,
   shouldBackTextWithArtifact,
 } from "@ponderosa/core";
@@ -596,7 +597,7 @@ const COMPOSER_EXTENSION_MEDIA_TYPES: Record<string, string> = {
   ".txt": "text/plain",
   ".zip": "application/zip",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".webm":"audio/webm", ".ogg":"audio/ogg", ".m4a":"audio/mp4",
+  ".webm":"audio/webm", ".ogg":"audio/ogg", ".m4a":"audio/mp4", ".mp4":"audio/mp4",
 };
 const COMPOSER_MEDIA_TYPE_ALIASES: Record<string, string> = {
   "image/heif": "image/heic",
@@ -614,7 +615,7 @@ function composerFileMediaType(file: Pick<File, "name" | "type">): string {
     ?.trim()
     .toLocaleLowerCase();
   const aliased = declared
-    ? (COMPOSER_MEDIA_TYPE_ALIASES[declared] ?? declared)
+    ? (declaredAudioContainer(declared) ?? COMPOSER_MEDIA_TYPE_ALIASES[declared] ?? declared)
     : undefined;
   const dot = file.name.lastIndexOf(".");
   const extension = dot >= 0

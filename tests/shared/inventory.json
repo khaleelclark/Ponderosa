@@ -3400,6 +3400,14 @@
       "requirements": "Built web/server, Chrome, disposable loopback provider and held Request"
     },
     {
+      "path": "tests/speech/voice-message.browser.mjs",
+      "feature": "speech",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium, synthetic microphone and controlled speech recognition",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/chats/new-chat-local-draft.browser.mjs",
       "feature": "chats",
       "lane": "manual",
