@@ -77,8 +77,16 @@ export function BranchPackageDialog({pkg,branchId,branches,engines,onClose,onIns
  const runtimeError=preview?runtimePackageReviewError(pkg,preview,branchId,treeBindings):'';
  const runtimeAcknowledgement=()=>({...(preview?.runtimeDataReview&&runtimeAck===preview.runtimeDataReview.manifestSha256?{acknowledgeRuntimeDataSha256:runtimeAck}:{}),...(preview?.definitionTreeReview&&treeAck===preview.definitionTreeReview.reviewSha256?{acknowledgeDefinitionTreeSha256:treeAck}:{})});
  const apply=useMutation({mutationFn:async()=>{const token=generation.current;if(commandLoading)throw Error('Reading original installation command');if(retainedCommand.error)throw Error(retainedCommand.error);if(runtimeError||runtime&&(!preview?.runtimeDataReview||runtimeAck!==preview.runtimeDataReview.manifestSha256||!acknowledgeFullImport)||tree&&(!preview?.definitionTreeReview||treeAck!==preview.definitionTreeReview.reviewSha256||!acknowledgeFullImport))throw Error('Exact independent definition/runtime/full context acknowledgments required');if(newOnly){const command:SavedPackageCommand={package:pkg,...(branchId?{branchId}:{}),preview:preview!,treeBytes,body:{acknowledgeFullImport,acknowledgeMemoryUpdate,...runtimeAcknowledgement()}};await savePackageCommand(commandKey,command,prior=>samePackageValue(prior,command));}if(!current(token))throw Error('Installation view changed; confirmation held');setOperationId(preview!.id);return requestJson<InstallationStatus>(`/api/branches/installations/${preview!.id}/confirm`,{method:'POST',body:JSON.stringify({acknowledgeFullImport,acknowledgeMemoryUpdate,...runtimeAcknowledgement(),...(roleRecovery?{outputRoleReviewId:roleRecovery.id}:{})})});},retry:false,onMutate:()=>({token:generation.current,id:preview!.id}),onSuccess:async(_status,_variables,context)=>{if(current(context.token))await client.invalidateQueries({queryKey:['branch-installation',context.id]});}});
- const progressKey=['branch-installation',operationId];
- const progress=useQuery({queryKey:progressKey,queryFn:({signal})=>requestJson<InstallationStatus>(`/api/branches/installations/${operationId}`,{signal,foreground:client.getQueryData(progressKey)===undefined}),enabled:Boolean(operationId),refetchInterval:query=>['completed','canceled','expired','review_required'].includes(query.state.data?.state??'')?false:3000,retry:false});
+ const attemptedStatusReads=useRef(new Set<string>());
+ const progressKey=['branch-installation',operationId] as const;
+ const progress=useQuery({queryKey:progressKey,queryFn:({queryKey,signal})=>{
+  signal.throwIfAborted();
+  const [,id]=queryKey;
+  const foreground=!attemptedStatusReads.current.has(id)&&client.getQueryData(queryKey)===undefined;
+  // A failed first read still consumes this operation's foreground dispatch.
+  attemptedStatusReads.current.add(id);
+  return requestJson<InstallationStatus>(`/api/branches/installations/${encodeURIComponent(id)}`,{signal,foreground});
+ },enabled:Boolean(operationId),refetchInterval:query=>['completed','canceled','expired','review_required'].includes(query.state.data?.state??'')?false:3000,retry:false});
  const cancel=useMutation({retry:false,mutationFn:()=>requestJson<InstallationStatus>(`/api/branches/installations/${operationId}/cancel`,{method:'POST'}),onMutate:()=>({token:generation.current}),onSuccess:async(_status,_variables,context)=>{if(current(context.token))await progress.refetch();}});
  const [accessAction,setAccessAction]=useState<''|'keep_destination'|'use_source'>('');
  const [agentActions,setAgentActions]=useState<Record<string,'keep_destination'|'use_source'>>({});
