@@ -890,6 +890,9 @@ export function useWorkspaceStream(
           publishChatRemoval(event.conversationId);
           onConversationDeleted.current?.(event.projectId, event.conversationId);
           communicationRefresh.schedule(["chat-archives"]);
+          // The notice can lose product visibility as soon as its owner is deleted.
+          communicationRefresh.schedule(queryKeys.notifications.all);
+          communicationRefresh.schedule(queryKeys.branchesHome.all);
         }
         directoryInvalidator.schedule("conversation", event.projectId);
         directoryInvalidator.schedule("project", event.projectId);

@@ -24,11 +24,13 @@ function notifications(t) {
   const f = { workspace, requests, inspected, errors, onInspect() {}, onResolve() {} };
   const store = {
     getProject: id => ['p', 'q'].includes(id) ? { id } : undefined,
+    listProjects: () => [{ id: 'p' }, { id: 'q' }],
     getAgent: id => id.endsWith('-sender') ? undefined : ({ id, title: id, projectId:id[0], conversationId: `${id[0]}-chat` }),
   };
   const coordinationV3 = {
     coordinationAttentionSourceStatus: (_kind, _project, id) => requests.get(id)?.retired ? 'retired' : 'eligible',
-    coordinationAttentionCandidates: (limit, cursor) => [...requests.values()]
+    coordinationAttentionCandidates: (projectId, limit, cursor) => [...requests.values()]
+      .filter(r => !projectId || r.projectId === projectId)
       .filter(r => ['failed', 'outcome_unknown', 'blocked'].includes(r.state))
       .filter(r => !cursor || r.id < cursor.recordId)
       .sort((a, b) => b.id.localeCompare(a.id)).slice(0, limit)
@@ -130,9 +132,17 @@ test('project-scoped repair preserves other projects, dismissals, retries and al
   const f = notifications(t);
   for (let i = 0; i < 205; i++) f.add('p', `p-${i.toString().padStart(3, '0')}`);
   f.add('q', 'q');
-  const unrelated = f.stale('q');
+  const unrelated = f.stale('q','q');
+  let other;
+  f.onInspect = id => {
+    if (id === 'p-204') other = f.ops.scheduleCoordinationAttentionNotifications('q');
+  };
   await f.ops.scheduleCoordinationAttentionNotifications('p');
-  assert.equal(f.inspected.length, 205); assert.equal(f.notice('q'), undefined);
+  await other;
+  assert.equal(f.inspected.filter(id => id.startsWith('p-')).length, 205);
+  assert.ok(f.inspected.indexOf('q') < f.inspected.indexOf('p-004'), 'the other Project gets a turn before page two');
+  f.onInspect = () => {};
+  assert.equal(f.notice('q')?.status, 'open');
   assert.equal(f.workspace.getNotification(unrelated.id).status, 'open');
   const dismissed = f.notice('p-000'); f.workspace.setNotificationStatus(dismissed.id, 'dismissed');
   f.requests.get('p-001').recovered = true;
@@ -333,7 +343,7 @@ test('legacy duplicate dismissal suppresses older sibling after reopen in feed, 
  const {id:_,createdAt:__,...input}=historicalNotice('fresh');const adopted=w.createNotification({...input,dedupeKey:'coordination-attention:request:r'},true);
  assert.equal(adopted.id,'regrouped-dismissed');assert.equal(adopted.status,'dismissed');assert.equal(w.listNotificationPage({limit:100}).openActionCount,0);assert.deepEqual(w.activeNotificationIds(['old-open','regrouped-dismissed']),[]);assert.equal(w.notificationProjection({projectIds:['p'],conversationIds:[]}).workspace.importantCount,0);assert.equal(w.duePushDeliveries().length,0);
 });
-function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{getProject:()=>({id:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
+function recoveryFixture(t){const dir=mkdtempSync(path.join(tmpdir(),'ui021-review-'));const w=new WorkspaceStore(dir),requests=new Map(),joins=new Map();let ownerLive=false, ownerChat='chat', inspections=0;const c={coordinationAttentionSourceStatus:()=> 'eligible',getRequest:id=>requests.get(id),getJoin:id=>joins.get(id),requestRetryStatus:id=>requests.get(id)?.retry??{},requestIsOperatorRecovery:id=>requests.get(id)?.operator===true,requestLifecycleDetails:()=>({updates:[]}),coordinationAttentionCandidates:()=>[...requests.values()].filter(x=>['failed','blocked','outcome_unknown'].includes(x.state)).map(r=>({kind:'request',recordId:r.id,projectId:'p',agentId:'worker'}))};const ops=createOperationalNotifications({workspace:w,coordinationV3:c,store:{listProjects:()=>[{id:'p'}],getProject:()=>({id:'p'}),getAgent:id=>id==='owner'&&!ownerLive?undefined:{id,title:id,projectId:'p',conversationId:ownerChat}},publishWorkspaceSince(){},logError(m){throw m;}});ops.agentWorkProjection.inspect=input=>{inspections++;const r=requests.get(input.focusId.slice(8));return{items:[{id:input.focusId,recordId:r.id,kind:'request',state:r.state,agentIds:['worker'],recipientAgentId:'worker',updatedAt:at}],traces:[{id:'trace:r',state:'finished',itemIds:[input.focusId],agentIds:['worker']}]};};const r={id:'r',projectId:'p',conversationId:'chat',requesterAgentId:'owner',recipientAgentId:'worker',payload:{text:'assignment'},state:'failed'};requests.set('r',r);t.after(async()=>{await ops.stopCoordinationAttentionNotifications();w.close();rmSync(dir,{recursive:true,force:true});});return{w,r,requests,joins,c,ops,owner:live=>ownerLive=live,ownerChat:chat=>ownerChat=chat,inspections:()=>inspections};}
 test('demoted internal notice resolves only on canonical completion, not completed trace',t=>{const f=recoveryFixture(t);f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];assert.equal(n.status,'open');f.owner(true);f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).kind,'information');assert.equal(f.w.getNotification(n.id).status,'open');assert.equal(f.r.state,'failed');f.r.state='completed';f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
 test('failed Agent recovery is internal while failed exact operator recovery is actionable',t=>{const f=recoveryFixture(t);f.owner(true);f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);f.r.operator=true;f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,1);});
 test('pending descendant hides predecessor, completed descendant resolves existing predecessor notice',t=>{const f=recoveryFixture(t);f.ops.reconcileCoordinationAttentionNotifications();const n=f.w.listNotificationPage({limit:100}).items[0];f.r.retry={successorRequestId:'b',successorState:'failed',recoveryState:'in_progress'};f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.listNotificationPage({limit:100}).openActionCount,0);assert.equal(f.w.getNotification(n.id).status,'open');f.r.retry.recoveryState='completed';f.ops.reconcileCoordinationAttentionNotifications();assert.equal(f.w.getNotification(n.id).status,'resolved');});
@@ -752,7 +762,10 @@ test('deleted Chat attention history reconciles at startup while live Core and B
   assert.equal(coordination().coordinationAttentionSourceStatus('join',removed.projectId,retiredJoin),'retired');
   assert.equal(coordination().coordinationAttentionSourceStatus('request',removed.projectId,retiredRequest),'retired');
   assert.equal(coordination().coordinationAttentionSourceStatus('request',surviving.projectId,liveRequest),'eligible');
-  assert.deepEqual(coordination().coordinationAttentionCandidates(10,undefined,removed.projectId).map(x=>x.recordId),[liveRequest]);
+  const local = coordination().coordinationAttentionCandidates(removed.projectId,10);
+  assert.equal(local.length,3,'raw pages retain both retired records for bounded cursor progress');
+  assert.deepEqual(local.filter(item=>coordination().coordinationAttentionSourceStatus(item.kind,item.projectId,item.recordId)==='eligible')
+   .map(x=>x.recordId),[liveRequest]);
 
   const storeReceiptId=store.sqlite.prepare("SELECT id FROM agent_deletion_receipts WHERE project_id=? AND server_cleanup_completed=1").get(removed.projectId).id;
   await f.shutdownProduct();
@@ -799,4 +812,91 @@ test('deleted Chat attention history reconciles at startup while live Core and B
    assert.equal(retained.getDecision(decision.id).status,'pending');
   } finally { retained.close(); }
  },{startDrained:true,storeFactory:path=>(store=new AgentStore(path))});
+});
+
+test('attention pages seek within one Project across foreign history and timestamp ties', t => {
+ const root=mkdtempSync(path.join(tmpdir(),'ponderosa-attention-query-plan-'));
+ const store=new AgentStore(root);
+ t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});
+ const createProject=label=>store.createProject({label,hostPath:root,defaultEngine:'codex'});
+ const local=createProject('Requested Project'), foreign=createProject('Other Project');
+ const insertRequest=store.sqlite.prepare(`INSERT INTO coordination_requests
+  (id,project_id,requester_agent_id,recipient_agent_id,payload_json,state,lifetime_kind,created_at,updated_at,terminal_at)
+  VALUES(?,?,'owner','worker','{}','failed','indefinite',?,?,?)`);
+ const insertJoin=store.sqlite.prepare(`INSERT INTO coordination_joins
+  (id,project_id,owner_agent_id,mode,quorum,satisfying_outcomes_json,state,created_at,updated_at,terminal_at)
+  VALUES(?,?,'owner','all',1,'["completed"]','impossible',?,?,?)`);
+ const newer='2026-10-23T00:00:00.000Z';
+ store.sqlite.transaction(()=>{
+  for(let i=0;i<6000;i++){
+   const stamp=i%2?newer:at;
+   insertRequest.run('foreign-r-'+i,foreign.id,stamp,stamp,stamp);
+   insertJoin.run('foreign-j-'+i,foreign.id,stamp,stamp,stamp);
+  }
+  for(let i=0;i<250;i++){
+   const suffix=String(i).padStart(3,'0');
+   insertRequest.run('r-'+suffix,local.id,at,at,at);
+   insertJoin.run('j-'+suffix,local.id,at,at,at);
+  }
+ })();
+ const db=store.sqlite, prepare=db.prepare.bind(db), plans=[];
+ db.prepare=sql=>{
+  if(!sql.includes('WITH request_candidates AS')) return prepare(sql);
+  const statement=prepare(sql);
+  return {all(params){
+   plans.push(prepare('EXPLAIN QUERY PLAN '+sql).all(params).map(row=>row.detail));
+   return statement.all(params);
+  }};
+ };
+ try{
+  const coordination=new CoordinationV3Store(db), records=[], sizes=[];
+  let cursor;
+  do {
+   const page=coordination.coordinationAttentionCandidates(local.id,200,cursor);
+   assert.ok(page.every(item=>item.projectId===local.id));
+   sizes.push(page.length);
+   records.push(...page);
+   cursor=page.length===200?page.at(-1):undefined;
+  } while(cursor);
+  assert.deepEqual(sizes,[200,200,100]);
+  assert.deepEqual(records.map(record=>record.recordId),['r','j'].flatMap(kind=>
+   Array.from({length:250},(_,i)=>kind+'-'+String(249-i).padStart(3,'0'))));
+  for(const plan of plans) for(const kind of ['requests','joins']) {
+   assert.ok(plan.some(row=>row.includes('SEARCH work USING INDEX coordination_'+kind+'_project_attention (project_id=?')),plan.join('\n'));
+   assert.ok(!plan.some(row=>/^SCAN work/u.test(row)),plan.join('\n'));
+  }
+  assert.ok(plans[1].some(row=>row.includes('coordination_requests_project_attention (project_id=? AND (updated_at,id)<')));
+  assert.ok(plans[2].some(row=>row.includes('coordination_joins_project_attention (project_id=? AND (updated_at,id)<')));
+  t.diagnostic(JSON.stringify({foreignCandidates:12000,inScopeCandidates:500,pageSizes:sizes,plans}));
+ } finally { db.prepare=prepare; }
+});
+
+test('retired notice pages rotate Projects and publish only an ownerless refresh for the closed items', async t => {
+ const f=notifications(t), retired=[];
+ for(let i=0;i<205;i++){
+  const source=f.add('p','p-retired-'+i);
+  source.retired=true;
+  retired.push(f.stale('p',source.id));
+ }
+ const foreign=f.stale('q','q-retired');
+ f.add('q','q-retired').retired=true;
+ const cursor=f.workspace.cursor(), closed=[];
+ let other;
+ f.onResolve=notice=>{
+  closed.push(notice.id);
+  if(notice.id===retired[0].id){
+   other=f.ops.scheduleCoordinationAttentionNotifications('q');
+   // Acknowledge the item already selected by the iterator before its read.
+   setImmediate(()=>f.workspace.acknowledgeNotifications([retired[1].id]));
+  }
+ };
+ await f.ops.scheduleCoordinationAttentionNotifications('p');
+ await other;
+ assert.equal(closed.length,206);
+ assert.ok(closed.indexOf(foreign.id)<closed.indexOf(retired[200].id));
+ assert.ok([...retired,foreign].every(notice=>f.workspace.getNotification(notice.id).status==='resolved'));
+ assert.ok(f.workspace.getNotification(retired[1].id).acknowledgedAt);
+ const refreshes=f.workspace.readSince(cursor).map(e=>e.event).filter(e=>!e.notificationId&&e.action==='resolved');
+ assert.equal(refreshes.length,3,'one payload-free invalidation for each Project page with changes');
+ assert.ok(refreshes.every(event=>JSON.stringify(event)===JSON.stringify({type:'notification_changed',action:'resolved'})));
 });

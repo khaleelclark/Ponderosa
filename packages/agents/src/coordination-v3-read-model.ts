@@ -133,53 +133,41 @@ function deletingAttentionSourceSql(kind: CoordinationAttentionCandidateKind): s
 export class CoordinationV3ReadModel {
   constructor(private readonly sqlite: Database.Database) {}
 
-  /** Exact canonical records that can currently contribute a coordination
-   * attention trace. Pages use a stable keyset so recurring reconciliation
-   * never depends on an unbounded DISTINCT/ORDER BY history scan. */
+  /** Page raw attention states before checking retirement. Even a Project
+   * full of retired history must read only one bounded candidate page. */
   coordinationAttentionCandidates(
+    projectId: string,
     limit = 200,
     cursor?: CoordinationAttentionCandidateCursor,
-    projectId?: string,
   ): CoordinationAttentionCandidateV3View[] {
-    const ranks: Record<CoordinationAttentionCandidateKind, number> = {
-      request: 0,
-      join: 1,
-    };
-    const cursorRank = cursor ? ranks[cursor.kind] : null;
+    const ranks: Record<CoordinationAttentionCandidateKind, number> = { request: 0, join: 1 };
     const pageLimit = Math.max(1, Math.min(limit, 500));
-    const boundary = (kindRank: number): string => cursor ? `
-      AND (
-        updated_at < @cursorUpdatedAt
-        OR (
-          updated_at = @cursorUpdatedAt
-          AND (
-            ${kindRank} > @cursorKindRank
-            OR (${kindRank} = @cursorKindRank AND id < @cursorRecordId)
-          )
-        )
-      )
-    ` : "";
+    const boundary = (kind: CoordinationAttentionCandidateKind): string => {
+      if (!cursor) return "";
+      if (kind === cursor.kind) return "AND (updated_at, id) < (@cursorUpdatedAt, @cursorRecordId)";
+      return ranks[kind] > ranks[cursor.kind]
+        ? "AND updated_at <= @cursorUpdatedAt"
+        : "AND updated_at < @cursorUpdatedAt";
+    };
     const rows = this.sqlite.prepare(`
       WITH request_candidates AS (
         SELECT 0 AS kind_rank, 'request' AS kind, id AS record_id,
           project_id, recipient_agent_id AS agent_id, updated_at
         FROM coordination_requests work
+          INDEXED BY coordination_requests_project_attention
         WHERE state IN ${requestAttentionStates}
-          ${projectId ? "AND work.project_id = @projectId" : ""}
-          AND NOT ${retiredAttentionSourceSql("request")}
-          AND NOT ${deletingAttentionSourceSql("request")}
-          ${boundary(0)}
+          AND work.project_id = @projectId
+          ${boundary("request")}
         ORDER BY updated_at DESC, id DESC
         LIMIT @branchLimit
       ), join_candidates AS (
         SELECT 1 AS kind_rank, 'join' AS kind, id AS record_id,
           project_id, owner_agent_id AS agent_id, updated_at
         FROM coordination_joins work
+          INDEXED BY coordination_joins_project_attention
         WHERE state IN ${joinAttentionStates}
-          ${projectId ? "AND work.project_id = @projectId" : ""}
-          AND NOT ${retiredAttentionSourceSql("join")}
-          AND NOT ${deletingAttentionSourceSql("join")}
-          ${boundary(1)}
+          AND work.project_id = @projectId
+          ${boundary("join")}
         ORDER BY updated_at DESC, id DESC
         LIMIT @branchLimit
       ), attention_candidates AS (
@@ -191,12 +179,11 @@ export class CoordinationV3ReadModel {
       ORDER BY updated_at DESC, kind_rank, record_id DESC
       LIMIT @pageLimit
     `).all({
-      ...(projectId ? { projectId } : {}),
+      projectId,
       branchLimit: pageLimit,
       pageLimit,
       ...(cursor ? {
         cursorUpdatedAt: cursor.updatedAt,
-        cursorKindRank: cursorRank,
         cursorRecordId: cursor.recordId,
       } : {}),
     }) as Array<{

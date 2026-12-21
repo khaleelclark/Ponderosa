@@ -257,7 +257,7 @@ export class WorkspaceStore {
   private readonly notifications = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByWork = new Map<string, WorkspaceNotificationDto>();
-  private readonly openCoordinationAttentionById = new Map<string, WorkspaceNotificationDto>();
+  private readonly openCoordinationAttentionByProject = new Map<string | undefined, Map<string, WorkspaceNotificationDto>>();
   private readonly openOperationalNotificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly activeNotifications: WorkspaceNotificationDto[] = [];
   private notificationOpenActionCount = 0;
@@ -378,10 +378,13 @@ export class WorkspaceStore {
     }
   }
 
-  private unlinkNotificationIndexes(current: WorkspaceNotificationDto): void {
+  private unlinkNotificationIndexes(current: WorkspaceNotificationDto, keepCoordinationPosition = false): void {
     this.updateNotificationSearchIndex(current, false);
     this.removeActiveNotification(current);
-    this.openCoordinationAttentionById.delete(current.id);
+    if (!keepCoordinationPosition) {
+      const coordination = this.openCoordinationAttentionByProject.get(current.projectId);
+      if (coordination?.delete(current.id) && !coordination.size) this.openCoordinationAttentionByProject.delete(current.projectId);
+    }
     if (current.dedupeKey && this.notificationsByDedupeKey.get(current.dedupeKey)?.id === current.id) {
       this.notificationsByDedupeKey.delete(current.dedupeKey);
     }
@@ -399,11 +402,12 @@ export class WorkspaceStore {
       const { resolvedAt: _resolvedAt, ...pending } = item;
       item = { ...pending, status: "open", decision: { ...item.decision!, status: "pending" } };
     }
+    const openCoordination = item.dedupeKey?.startsWith("coordination-attention:") && (item.status ?? "open") === "open";
     const current = this.notifications.get(item.id);
     if (current) {
       const previousKey = notificationWorkKey(current);
       if (previousKey && previousKey !== notificationWorkKey(item) && this.notificationsByWork.get(previousKey)?.id === current.id) this.notificationsByWork.delete(previousKey);
-      this.unlinkNotificationIndexes(current);
+      this.unlinkNotificationIndexes(current, openCoordination && current.projectId === item.projectId);
     }
     this.notifications.set(item.id, item);
     const workKey = notificationWorkKey(item);
@@ -417,8 +421,10 @@ export class WorkspaceStore {
       }
     }
     if (item.dedupeKey) this.notificationsByDedupeKey.set(item.dedupeKey, item);
-    if (item.dedupeKey?.startsWith("coordination-attention:") && (item.status ?? "open") === "open") {
-      this.openCoordinationAttentionById.set(item.id, item);
+    if (openCoordination) {
+      let coordination = this.openCoordinationAttentionByProject.get(item.projectId);
+      if (!coordination) this.openCoordinationAttentionByProject.set(item.projectId, coordination = new Map());
+      coordination.set(item.id, item);
     }
     if (item.kind === "operational" && item.dedupeKey && (item.status ?? "open") === "open") {
       this.openOperationalNotificationsByDedupeKey.set(item.dedupeKey, item);
@@ -1792,8 +1798,19 @@ export class WorkspaceStore {
     }
   }
 
-  forEachCoordinationNotification(visitor: (item: WorkspaceNotificationDto) => void): void {
-    for (const item of this.openCoordinationAttentionById.values()) visitor(item);
+  coordinationNotificationProjectIds(): IterableIterator<string | undefined> {
+    return this.openCoordinationAttentionByProject.keys();
+  }
+
+  *coordinationNotifications(projectId: string | undefined): IterableIterator<WorkspaceNotificationDto> {
+    const project = this.openCoordinationAttentionByProject.get(projectId);
+    if (!project) return;
+    // An active iterator can see new inserts. Leave them for the next pass.
+    let remaining = project.size;
+    for (const item of project.values()) {
+      if (remaining-- === 0) break;
+      yield item;
+    }
   }
 
   getNotificationByDedupeKey(key: string) { return this.notificationsByDedupeKey.get(key); }

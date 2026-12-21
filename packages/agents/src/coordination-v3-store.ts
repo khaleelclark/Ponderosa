@@ -1073,11 +1073,11 @@ export class CoordinationV3Store {
   /** Exact canonical records that may still produce an operator-attention
    * trace, returned in bounded keyset pages. */
   coordinationAttentionCandidates(
+    projectId: string,
     limit = 200,
     cursor?: CoordinationAttentionCandidateCursor,
-    projectId?: string,
   ): CoordinationAttentionCandidateV3View[] {
-    return this.readModel.coordinationAttentionCandidates(limit, cursor, projectId);
+    return this.readModel.coordinationAttentionCandidates(projectId, limit, cursor);
   }
 
   coordinationAttentionSourceStatus(...input: Parameters<CoordinationV3ReadModel["coordinationAttentionSourceStatus"]>) {
