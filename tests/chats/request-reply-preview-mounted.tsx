@@ -24,26 +24,27 @@ const snapshot=(input='input',agent='agent',run='run',stream='stream',text='Firs
 const canonical=(status:any,id='final'):any=>({id,communicationEventId:id,conversationId:'chat',agentId:status.reply.agentId,seq:2,role:'assistant',authorAgentId:status.reply.agentId,executionId:status.runId,communicationIntent:status.reply.publication.intent==='direct_to_user'?'user_dm':status.reply.publication.intent,text:status.reply.text,createdAt:'2026-11-10T12:00:04.000Z',replyStream:{streamId:status.reply.streamId,sourceId:status.messageId,runId:status.runId,fence:status.reply.fence}});
 async function fixture(run:(f:any)=>Promise<void>){
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false}}});
- const oldRead=api.getTextReplyStatus,oldSubscribe=api.subscribeAgent,oldPreferences=api.getWorkspacePreferences;api.getWorkspacePreferences=async()=>({} as any);const statuses=new Map<string,any>();let error:unknown,opened=0,closed=0,reads=0;
+ const oldRead=api.getTextReplyStatus,oldLive=api.subscribeTextReply,oldSubscribe=api.subscribeAgent,oldPreferences=api.getWorkspacePreferences;api.getWorkspacePreferences=async()=>({} as any);const statuses=new Map<string,any>();let error:unknown,opened=0,closed=0,reads=0;
+ api.subscribeTextReply=()=>undefined;
  api.getTextReplyStatus=async(_chat,input,agent)=>{reads++;if(error)throw error;const state=statuses.get(input+':'+agent);assert(state,'Exact source lookup '+input+':'+agent);return structuredClone(state);};
  api.subscribeAgent=(()=>{opened++;return {close(){closed++;}};}) as any;
  const render=(element:JSX.Element)=>{flushSync(()=>root.render(<ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><MutationNotificationProvider>{element}</MutationNotificationProvider></QueryClientProvider></ThemeProvider>));};
  const pane=(messages:any[],assistant=false,owner='agent',work:any={})=>render(<ConversationChromeContext.Provider value={assistant?{assistantAgentId:owner,statusHost:null,callActionsHost:null}:undefined}><div style={{height:480,display:'flex',flexDirection:'column'}}><ChatPane {...work} messages={messages} projectId="project" fileOwnerAgentId={owner} agentNameForId={id=>'Real '+id} onOpenAgent={()=>{}} scrollStorageKey={'stable-'+owner}/></div></ConversationChromeContext.Provider>);
  const wake=(agent='agent',eventType='voice_reply')=>window.dispatchEvent(new CustomEvent('ponderosa:reply-hint',{detail:{agentId:agent,projectId:'project',eventType}}));
  try{await run({host,client,render,pane,wake,statuses,setError:(value:unknown)=>{error=value;},counts:()=>({opened,closed,reads})});}
- finally{root.unmount();host.remove();client.clear();api.getTextReplyStatus=oldRead;api.subscribeAgent=oldSubscribe;api.getWorkspacePreferences=oldPreferences;}
+ finally{root.unmount();host.remove();client.clear();api.getTextReplyStatus=oldRead;api.subscribeTextReply=oldLive;api.subscribeAgent=oldSubscribe;api.getWorkspacePreferences=oldPreferences;}
 }
 const row=(host:HTMLElement,agent='agent')=>host.querySelector<HTMLElement>(`article[aria-label="Real ${agent} Message"]`);
 
 export async function directReplyEligibilityRegression():Promise<void>{await fixture(async(f:any)=>{
  let sent=source(),status=snapshot();f.statuses.set('input:agent',status);f.pane([sent],true);await until(()=>Boolean(row(f.host)),'First authorized text is an Assistant agent row');
  const initialReads=f.counts().reads;await new Promise(resolve=>setTimeout(resolve,550));assert(f.counts().reads===initialReads,'Quiet reply streams do not poll');
- const node=row(f.host)!,avatar=node.querySelector('[aria-label="Real agent Avatar"]'),body=node.querySelector('.chat-message-body');assert(avatar&&body&&node.querySelector('strong'),'Actual avatar, name and incremental Markdown use normal frame/body');
+ const node=row(f.host)!,avatar=node.querySelector('[aria-label="Real agent Avatar"]'),body=node.querySelector('.chat-message-body');assert(avatar&&body&&!node.querySelector('strong')&&body.textContent?.includes('First **bold** chunk'),'Provisional text uses the stable reply frame without Markdown');
  for(const state of ['queued','started','delivered','processed']){sent={...sent,deliveryReceipts:[receipt(state)]};f.pane([sent],true);f.wake();await settle();assert(row(f.host)===node&&node.querySelector('.chat-message-body')===body,'Receipt '+state+' preserves mounted row/body');}
  status={...status,reply:{...status.reply,sequence:2,text:'First **bold** chunk\n\nSecond paragraph'}};f.statuses.set('input:agent',status);await until(()=>node.textContent?.includes('Second paragraph')===true,'Second chunk catches up without an SSE hint');
  status={...status,runStatus:'completed',reply:{...status.reply,state:'completed',sequence:3,canonicalReplyEventId:'final'}};f.statuses.set('input:agent',status);f.wake();await settle();assert(row(f.host)===node&&node.textContent?.includes('Second paragraph'),'Completion keeps text until exact canonical available');
  const unrelated={...canonical(status,'other'),replyStream:undefined,text:'Different result in same Run'};f.pane([sent,unrelated],true);assert(row(f.host)===node,'Same Agent/Run/intent is not reconciliation');
- f.pane([sent,unrelated,canonical(status)],true);await settle();const adopted=f.host.querySelector('#message-final');assert(adopted===node&&node.querySelector('.chat-message-body')===body&&node.querySelector('[aria-label="Real agent Avatar"]')===avatar,'Exact final metadata/actions adopt in the same mounted row');assert(f.host.querySelectorAll('article[aria-label="Real agent Message"]').length===2,'No duplicate provisional reply');assert(f.counts().opened===f.counts().closed,'Exact adoption closes stream reads and subscriptions');
+ f.pane([sent,unrelated,canonical(status)],true);await settle();const adopted=f.host.querySelector('#message-final');assert(node.querySelector('strong'),'Canonical adoption renders settled Markdown');assert(adopted===node&&node.querySelector('.chat-message-body')===body&&node.querySelector('[aria-label="Real agent Avatar"]')===avatar,'Exact final metadata/actions adopt in the same mounted row');assert(f.host.querySelectorAll('article[aria-label="Real agent Message"]').length===2,'No duplicate provisional reply');assert(f.counts().opened===f.counts().closed,'Exact adoption closes stream reads and subscriptions');
 });}
 
 export async function textReplyCatchUpRegression():Promise<void>{await fixture(async(f:any)=>{
@@ -148,7 +149,7 @@ export async function broadcastAndCollaborationPreviewRegression():Promise<void>
 
 export async function replyPreviewRateLimitRegression():Promise<void>{await fixture(async(f:any)=>{
  const sent=source(),status=snapshot();f.statuses.set('input:agent',status);f.pane([sent]);await until(()=>Boolean(row(f.host)),'Authorized snapshot shown');const node=row(f.host);
- f.setError(new ApiRequestError(503,'Temporary read failure'));f.wake();await settle();assert(row(f.host)===node&&node?.textContent?.includes('First bold chunk'),'Recoverable read failure retains verified content');
+ f.setError(new ApiRequestError(503,'Temporary read failure'));f.wake();await settle();assert(row(f.host)===node&&node?.textContent?.includes('First **bold** chunk'),'Recoverable read failure retains verified content');
  const continued='Newer chunk\n\n'+'A long streamed reply uses the available conversation lane. '.repeat(100);
  f.setError(undefined);f.statuses.set('input:agent',{...status,reply:{...status.reply,sequence:2,text:continued}});f.wake();await until(()=>node?.textContent?.includes('Newer chunk')===true,'Reconnect continues from verified snapshot');f.statuses.set('input:agent',status);f.wake();await settle();assert(node?.textContent?.includes('Newer chunk'),'Older status sequence cannot regress text');
  const body=node!.querySelector('.chat-message-body')!,width=body.getBoundingClientRect().width;
@@ -159,7 +160,7 @@ export async function replyPreviewRateLimitRegression():Promise<void>{await fixt
 
 export async function requestLifecyclePreviewOwnerRegression():Promise<void>{await fixture(async(f:any)=>{
  const sent=source();f.statuses.set('input:agent',snapshot());f.pane([sent]);await until(()=>Boolean(row(f.host)),'Owner stream admitted');assert(f.counts().opened===0,'Reply previews do not open per-Agent streams');
- f.pane([source('next','other','other-run')],false,'other');f.statuses.set('next:other',snapshot('next','other','other-run','other-stream','Other owner'));f.wake();await settle();assert(!row(f.host)&&!f.host.textContent?.includes('First bold chunk'),'Navigation fences old owner and late callbacks');
+ f.pane([source('next','other','other-run')],false,'other');f.statuses.set('next:other',snapshot('next','other','other-run','other-stream','Other owner'));f.wake();await settle();assert(!row(f.host)&&!f.host.textContent?.includes('First **bold** chunk'),'Navigation fences old owner and late callbacks');
  f.wake('other');await until(()=>Boolean(row(f.host,'other')),'New owner has only its own stream');f.setError(new ApiRequestError(403,'Permission revoked'));f.wake('other');await until(()=>!row(f.host,'other'),'Access revocation removes provisional content');f.setError(undefined);const before=f.counts().reads;f.host.querySelector<HTMLButtonElement>('[aria-label="Retry Reply"]')!.click();await until(()=>f.counts().reads>before&&Boolean(row(f.host,'other')),'Explicit read Retry revalidates only the current owner');f.wake();await settle();assert(!row(f.host),'Late old-owner status cannot revive revoked text');
 });}
 
@@ -214,7 +215,7 @@ export async function assistantActiveReplyContinuityRegression():Promise<void>{a
 
 export async function replyPendingEvidenceContinuityRegression():Promise<void>{await fixture(async(f:any)=>{
  const sent=source(),status=snapshot();f.statuses.set('input:agent',status);f.pane([sent],true);await until(()=>Boolean(row(f.host)),'Verified reply initially visible');const node=row(f.host);
- for(const pending of [{...status,memoryExposure:{state:'pending',runId:'run'},reply:{...status.reply,sequence:2,text:'Unverified text must stay hidden'}},{...status,memoryExposure:undefined},{...status,runId:undefined,reply:undefined}]){f.statuses.set('input:agent',pending);f.wake();await settle();assert(row(f.host)===node&&node?.textContent?.includes('First bold chunk'),'Incomplete authority read retains prior verified text without accepting unverified chunks');}
+ for(const pending of [{...status,memoryExposure:{state:'pending',runId:'run'},reply:{...status.reply,sequence:2,text:'Unverified text must stay hidden'}},{...status,memoryExposure:undefined},{...status,runId:undefined,reply:undefined}]){f.statuses.set('input:agent',pending);f.wake();await settle();assert(row(f.host)===node&&node?.textContent?.includes('First **bold** chunk'),'Incomplete authority read retains prior verified text without accepting unverified chunks');}
  f.statuses.set('input:agent',{...status,runStatus:'completed',reply:{...status.reply,state:'completed'}});f.wake();await settle();assert(row(f.host)===node,'Missing final binding does not discard a previously authorized reply');
  f.statuses.set('input:agent',{...status,memoryExposure:{...status.memoryExposure,state:'invalid'}});f.wake();await until(()=>!row(f.host),'Verified authority invalidation still fences the visible reply');
 });}

@@ -404,6 +404,16 @@ for(const engine of ['codex','claude'])test(engine+' private Request stream adop
   session.events.push(response('start'));session.events.push(response('delta','Private **first** chunk. '));
   await until(()=>store.latestVoiceReply(worker.id,requestId,run.id)?.text==='Private **first** chunk. ','Authorized private text');
   const url=`/api/conversations/${chat.id}/reply-streams/${requestId}/${worker.id}`,early=f.ok(await f.api('GET',url));assert.equal(early.reply.publication.kind,'request_update');
+  const listener=await f.listen();
+  const denied=await f.api('GET',`/api/conversations/${chat.id}/reply-streams/${requestId}/${manager.id}/live?streamId=${armed.streamId}`);
+  assert.equal(denied.status,404);
+  const live=await fetch(listener+url+'/live?streamId='+armed.streamId,{signal:AbortSignal.timeout(5_000)});
+  assert.equal(live.status,200);
+  const reader=live.body.getReader();
+  const initialFrame=new TextDecoder().decode((await reader.read()).value);
+  assert.match(initialFrame,/event: reply\n/);
+  assert.match(initialFrame,/Private \*\*first\*\* chunk/);
+  await reader.cancel();
   session.events.push(response('delta','Final chunk.'));session.events.push(response('complete','Private **first** chunk. Final chunk.'));session.finish();
   await until(()=>!v3.activeAgentRun(worker.id),'Exact Request stream finalized');
   const final=f.ok(await f.api('GET',url)),update=v3.requestLifecycleDetails({projectId:chat.projectId,conversationId:chat.id,recordId:requestId}).updates.find(item=>item.id===final.reply?.canonicalRequestUpdateId);

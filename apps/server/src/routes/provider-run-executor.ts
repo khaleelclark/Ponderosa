@@ -1314,8 +1314,12 @@ export function startProviderRunExecution(
             if (activeRun.voiceReply && coordinationV3.latestAcknowledgedSteeringInjection(runId) !== activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate()) {
               await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } });
             }
-            if (ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && activeRun.voiceReply?.accept(event, receivedAt, new Date().toISOString())) {
-              await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } });
+            const stream = activeRun.voiceReply;
+            if (stream && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && stream.accept(event, receivedAt, new Date().toISOString(),
+              () => activeRun.voiceReply === stream && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted &&
+                coordinationV3.latestAcknowledgedSteeringInjection(runId) === stream.snapshot.steeringInjectionId &&
+                activeRun.validateVoiceReplyCommit?.() === true)) {
+              await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...stream.snapshot } });
             }
             continue;
           }
@@ -1716,6 +1720,7 @@ export function startProviderRunExecution(
       );
     } finally {
       clearInterval(voiceContextTimer);
+      if (activeRun.voiceReply?.snapshot.presentation === "text" && activeRun.voiceReply.snapshot.state !== "completed") activeRun.voiceReply.invalidate();
       await checkingVoice;
       await voiceContextNotice;
       runtimeElicitations.clearRun(runId);

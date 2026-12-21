@@ -3416,6 +3416,14 @@
       "classification": "manual-qualification-entrypoint"
     },
     {
+      "path": "tests/chats/native-reply-performance.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, local Chromium, inert timed provider and SQLite fixture",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/chats/request-rate.browser.mjs",
       "feature": "chats",
       "lane": "manual",

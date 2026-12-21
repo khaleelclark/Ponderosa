@@ -1409,6 +1409,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     managedProjectArtifactAgreesWithRuntime,
   } = registerAgentSurface(app, {
     pocketVoice,
+    liveSseClosures,
     providerEnabled,
     opts,
     store,

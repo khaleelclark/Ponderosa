@@ -2,14 +2,15 @@ import { registerPocketSpeechRoutes } from "./pocket-speech.js";
 import {localMemoryFor} from "../local-memory.js";
 import {resourceInProduct,requestProduct} from "../product-scope.js";
 import { randomUUID } from "node:crypto";
-import type { CommunicationEvent, VoiceReplyStatus, ReplyStreamArguments } from "@ponderosa/core";
+import { TERMINAL_REQUEST_STATES, type CommunicationEvent, type VoiceReplyStatus, type ReplyStreamArguments, type TextReplyFrame, type VoiceReplySnapshot } from "@ponderosa/core";
 import type { AgentStore, CoordinationV3Store, StoredLogEvent } from "@ponderosa/agents";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
+import { BoundedSseWriter } from "../sse.js";
 import { VoiceReplyStream } from "../voice-reply-stream.js";
 import { parseReplyStreamArguments, replyStreamSource } from "../reply-stream-publication.js";
 
-import { voiceMemoryExposure } from "../voice-memory-exposure.js";
+import { memorySessionResetSeq, voiceMemoryExposure } from "../voice-memory-exposure.js";
 import type { VoiceExposurePorts } from "../voice-memory-exposure.js";
 import {activeChatResourceOwner} from "../branch-resource-owner.js";
 
@@ -21,6 +22,7 @@ interface Context {
   agentMessageCapabilities: ReadonlyMap<string, AgentMessageCapability>;
   capabilityOwnsAuthoritativeRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   publish(agentId: string, stored: StoredLogEvent): void;
+  liveSseClosures: Set<() => void>;
 }
 export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void {
   for (const presentation of ["voice", "text"] as const) app.post<{ Body: ReplyStreamArguments }>(presentation === "voice" ? "/api/agent-voice-reply" : "/api/agent-reply-stream", async (request, reply) => {
@@ -134,6 +136,94 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
         memoryExposure:await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false}, { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId,sourceKind:reportSource?'request':'communication' }),
         ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
   };
+  const liveReplies = new Set<() => void>();
+  app.get<{ Params: { id: string; messageId: string; agentId: string }; Querystring: { streamId?: string } }>(
+    "/api/conversations/:id/reply-streams/:messageId/:agentId/live",
+    async (request, reply) => {
+      const { id, messageId, agentId } = request.params;
+      const initial = await status(request, id, messageId, agentId, "text");
+      const run = c.activeRuns.get(agentId);
+      const stream = run?.voiceReply;
+      const cap = run && c.agentMessageCapabilities.get(run.messageCapability);
+      if (!initial || !run || !stream || !cap || stream.snapshot.presentation !== "text" ||
+          initial.reply?.streamId !== request.query.streamId || initial.reply?.streamId !== stream.snapshot.streamId ||
+          !["valid", "disabled"].includes(initial.memoryExposure?.state ?? "") ||
+          !["open", "streaming"].includes(stream.snapshot.state)) {
+        return reply.code(404).send({ error: "live reply unavailable" });
+      }
+      const projectId = stream.snapshot.projectId;
+      const product = requestProduct(request);
+      const exposureSeq = initial.memoryExposure?.sessionResetSeq;
+      const allowed = () => {
+        try {
+          if (c.activeRuns.get(agentId) !== run || run.voiceReply !== stream ||
+              c.agentMessageCapabilities.get(run.messageCapability) !== cap ||
+              !c.capabilityOwnsAuthoritativeRun(cap, run) ||
+              c.coordinationV3.latestAcknowledgedSteeringInjection(cap.runId) !== stream.snapshot.steeringInjectionId ||
+              c.memoryPorts.unavailable(projectId, agentId, id) ||
+              !activeChatResourceOwner(c.store, "agent", agentId) || !activeChatResourceOwner(c.store, "conversation", id) ||
+              !resourceInProduct(c.store, "agent", agentId, product) || !resourceInProduct(c.store, "conversation", id, product) ||
+              memorySessionResetSeq(c.store, agentId) !== exposureSeq ||
+              run.validateVoiceReplyCommit?.() !== true) return false;
+          if (stream.snapshot.publication?.kind !== "request_update") return true;
+          const source = c.coordinationV3.getRequest(messageId);
+          return Boolean(source && source.recipientAgentId === agentId && source.projectId === projectId &&
+            source.conversationId === id && (!TERMINAL_REQUEST_STATES.has(source.state) ||
+            stream.snapshot.state === "completed" && stream.snapshot.canonicalRequestUpdateId));
+        } catch { return false; }
+      };
+      if (!allowed()) return reply.code(404).send({ error: "live reply unavailable" });
+      if (liveReplies.size >= 64) return reply.header("Retry-After", "2").code(503).send({ error: "live reply capacity reached" });
+
+      let previous: VoiceReplySnapshot | undefined;
+      let unsubscribe: (() => void) | undefined;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const writer = new BoundedSseWriter(reply.raw, abort);
+      function abort() { close(); reply.raw.destroy(); }
+      function close() {
+        unsubscribe?.();
+        writer.dispose();
+        clearInterval(heartbeat);
+        liveReplies.delete(close);
+        c.liveSseClosures.delete(abort);
+        if (!reply.raw.destroyed) reply.raw.end();
+      }
+      function emit() {
+        const next = stream!.snapshot;
+        // Failed streams contain former preview bytes. Signal a reconnect
+        // without forwarding them past the invalidation boundary.
+        if (next.state === "failed") {
+          writer.write("reply", next.sequence, { ...initial!, reply: { ...next, text: "" } } satisfies TextReplyFrame);
+          return close();
+        }
+        if (!allowed()) return close();
+        const append = previous && next.text.startsWith(previous.text) ? previous : undefined;
+        const frame: TextReplyFrame = {
+          ...initial!,
+          reply: { ...next, text: append ? next.text.slice(append.text.length) : next.text },
+          ...(append ? { appendAfter: append.sequence } : {}),
+        };
+        if (!writer.write("reply", next.sequence, frame)) return abort();
+        previous = { ...next };
+        if (next.state === "completed") close();
+      }
+      unsubscribe = stream.subscribeText(emit);
+      if (!unsubscribe) return reply.header("Retry-After", "2").code(503).send({ error: "live reply subscriber capacity reached" });
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "private, no-store, no-transform",
+        "x-accel-buffering": "no",
+      });
+      liveReplies.add(close);
+      c.liveSseClosures.add(abort);
+      reply.raw.on("close", close);
+      heartbeat = setInterval(() => {
+        if (!allowed() || !writer.write("heartbeat", undefined, {})) close();
+      }, 2_000);
+      emit();
+    },
+  );
   registerPocketSpeechRoutes(app, c.store, status, c.pocketVoice);
   for (const presentation of ["voice", "text"] as const) {
     app.get<{ Params: { id: string; messageId: string; agentId: string } }>(

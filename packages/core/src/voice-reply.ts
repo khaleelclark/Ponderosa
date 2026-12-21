@@ -72,3 +72,6 @@ export interface VoiceReplyStatus {
   memoryExposure?: { state: "disabled" | "pending" | "valid" | "invalid"; runId?: string; sessionResetSeq?: number; projectGeneration?: number; globalGeneration?: number };
   reply?: VoiceReplySnapshot;
 }
+
+/** Live scoped updates are cumulative on connect and may append to a known sequence. */
+export type TextReplyFrame = VoiceReplyStatus & { appendAfter?: number };

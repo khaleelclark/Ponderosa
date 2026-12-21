@@ -487,6 +487,42 @@ export const realApi = {
     return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/reply-streams/${encodeURIComponent(messageId)}/${encodeURIComponent(agentId)}`,{cache:"no-store",signal});
   },
 
+  subscribeTextReply(
+    conversationId: string, messageId: string, agentId: string, streamId: string,
+    onStatus: (status: import("@ponderosa/core").VoiceReplyStatus) => void,
+    onInterrupted: () => void,
+  ): StreamSubscription | undefined {
+    if (typeof EventSource === "undefined") return;
+    const pathname = [conversationId, messageId, agentId].map(encodeURIComponent);
+    const source = new EventSource(productApiPath(
+      `/api/conversations/${pathname[0]}/reply-streams/${pathname[1]}/${pathname[2]}/live${toQuery({streamId})}`,
+    ));
+    let previous: import("@ponderosa/core").VoiceReplySnapshot | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    let closed = false;
+    const close = () => { closed = true; clearTimeout(timer); source.close(); };
+    const interrupted = () => { if (!closed) { close(); onInterrupted(); } };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(interrupted, 7_000); };
+    source.onerror = interrupted;
+    source.addEventListener("heartbeat", arm);
+    source.addEventListener("reply", event => {
+      if (closed) return;
+      try {
+        const { appendAfter, ...frame } = JSON.parse(event.data) as import("@ponderosa/core").TextReplyFrame;
+        const next = frame.reply;
+        if (!next || next.streamId !== streamId ||
+            (previous && next.sequence <= previous.sequence) ||
+            (appendAfter !== undefined && (!previous || previous.sequence !== appendAfter))) return interrupted();
+        if (appendAfter !== undefined) next.text = previous!.text + next.text;
+        previous = next;
+        arm();
+        onStatus(frame);
+      } catch { interrupted(); }
+    });
+    arm();
+    return { close };
+  },
+
   getAssetLimits(): Promise<AssetLimitsDto> { return requestJson<AssetLimitsDto>("/api/asset-limits"); },
   listProjects(): Promise<ProjectDto[]> {
     return collectCollectionPages<ProjectDto>("/api/projects");
