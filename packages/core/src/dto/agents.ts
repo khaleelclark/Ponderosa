@@ -480,6 +480,8 @@ export interface UpdateAgentRequest {
   expectedTitle?: string;
   /** Applies at the next Run; null clears the explicit standing role. */
   role?: string | null;
+  /** Optional exact standing-role baseline; null represents an empty role. */
+  expectedRole?: string | null;
   /** Provider used when the next Run starts. Does not reconfigure an active Run. */
   activeEngine?: EngineId;
   /** Durable next-Run model. Null clears the Agent override. */

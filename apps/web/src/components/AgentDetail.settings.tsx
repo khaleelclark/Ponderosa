@@ -48,6 +48,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { publishUpdatedAgent } from "../conversationAgentCache";
 import { queryKeys } from "../queryKeys";
+import { AgentRoleField } from "./AgentRoleField";
 import { HostPathPresentation } from "./HostPathPresentation";
 import { ResourceNotificationSettings } from "./ResourceNotificationSettings";
 import { useMutationNotification, MutationErrorDetails } from "./MutationNotifications";
@@ -86,8 +87,7 @@ export function AgentRoleSettings({ agent, onSaved }: { agent: AgentDto; onSaved
     onSettled: () => { pending.current = false; },
   });
   return <Stack spacing={1.5}>
-    <TextField label="Agent Role" multiline minRows={3} value={role} disabled={save.isPending} onChange={event => setRole(event.target.value)} placeholder="Describe This Agent’s Standing Responsibilities" />
-    <Typography variant="caption" color="text.secondary">Applies when the next Run starts. Active work keeps its accepted instructions.</Typography>
+    <AgentRoleField label="Agent Role" value={role} disabled={save.isPending} onChange={setRole} placeholder="Describe This Agent’s Standing Responsibilities" />
     <MutationErrorDetails title="Agent Role Needs Review" error={save.error}/>
     <Button variant="contained" disabled={save.isPending || role === (agent.role ?? "")} onClick={() => { if (pending.current) return; pending.current = true; save.mutate({ id: agent.id, role }); }}>{save.isPending ? "Saving…" : "Save Agent Role"}</Button>
   </Stack>;

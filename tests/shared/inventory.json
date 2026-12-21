@@ -3515,6 +3515,13 @@
       "origin": "A21 collision dialog and role publication/restart browser qualification"
     },
     {
+      "path": "tests/branches/assistant-instructions.browser.mjs",
+      "feature": "branches",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web and server, installed Chrome, disposable loopback runtime"
+    },
+    {
       "path": "tests/branches/output-settings-accessibility.mjs",
       "feature": "branches",
       "lane": "manual",

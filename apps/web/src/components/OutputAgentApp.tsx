@@ -10,7 +10,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ArrowBackIosNewIcon from '@mui/icons-material/ArrowBackIosNew';
 import {IconButton,Tooltip,CircularProgress} from '@mui/material';
 import {MobileNavigationButton} from './MobileNavigationContext';
-import {normalizeAgentTitle,nextIntervalTime,normalizeAssistantTimeZone} from "@ponderosa/core";
+import {normalizeAgentRole,normalizeAgentTitle,nextIntervalTime,normalizeAssistantTimeZone} from "@ponderosa/core";
 import {confirmUnsavedNavigation,useUnsavedForm} from '../reloadSafety';
 import {ConfirmDialog} from './ConfirmationDialogs';
 import {useAppViewport} from '../hooks/useAppViewport';
@@ -33,6 +33,8 @@ import {useWorkspaceStream} from '../hooks/useWorkspaceStream';
 import {useWorkspacePreferences} from '../hooks/queries';
 import {useWorkspaceFont} from '../hooks/useWorkspaceFont';
 import {TextSizeSetting} from './TextSizeSetting';
+import {AgentRoleField} from './AgentRoleField';
+import {publishUpdatedAgent} from '../conversationAgentCache';
 
 function ConversationNotice({title,cause,onRetry}:{title:string;cause:string;onRetry?():void}):JSX.Element{
  const [expanded,setExpanded]=useState(true);
@@ -57,6 +59,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  useWorkspaceFont(preferences.data?.fontFamily);
  const [discardSettings,setDiscardSettings]=useState(false);
  const notify=useMutationNotification(),client=useQueryClient();
+ const [instructionsDraft,setInstructionsDraft]=useState<{agentId:string;baseline:string;value:string}>();
  const [name,setName]=useState(''),[nameBase,setNameBase]=useState<OutputAgentAppDto>();
  const [conflict,setConflict]=useState(false),[disableSettings,setDisableSettings]=useState(false);
  const [settings,setSettings]=useState(false),[error,setError]=useState(''),[pendingAction,setPendingAction]=useState<false|'saving'|'reloading'>(false),[saved,setSaved]=useState('');
@@ -78,7 +81,10 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const [scheduleBase,setScheduleBase]=useState<OutputAgentAppDto>(),[runtimeBase,setRuntimeBase]=useState<OutputAgentAppDto>();
  const status=useQuery({queryKey:['assistant-status'],enabled:assistant,queryFn:({signal})=>requestJson<AssistantStatusDto>('/api/branches/assistant',{signal}),refetchInterval:15000});
  const savedTimeZone=status.data?.timeZone;
- const hasAssistant=Boolean(status.data?.app);
+ const recordedAssistant=assistant?status.data?.app:undefined;
+ const hasAssistant=Boolean(recordedAssistant);
+ const draft=instructionsDraft?.agentId===recordedAssistant?.agentId?instructionsDraft:undefined;
+ useLayoutEffect(()=>{setInstructionsDraft(undefined);},[settings,recordedAssistant?.agentId]);
  useEffect(()=>{
   if(!assistant||!hasAssistant||savedTimeZone)return;
   const timeZone=normalizeAssistantTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -121,14 +127,17 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   }catch(cause){return cause instanceof Error?cause:new Error(String(cause));}
  };
  const commitApp=(patch:Partial<OutputAgentAppDto>)=>{
-  if(assistant)client.setQueryData<AssistantStatusDto>(['assistant-status'],current=>current?.app?{...current,app:{...current.app,...patch}}:current);
-  else client.setQueryData<OutputAgentAppDto>(['output-app',id],current=>current?{...current,...patch}:current);
+  const matchesOwner=(value:OutputAgentAppDto|undefined)=>Boolean(value&&value.agentId===app?.agentId);
+  if(assistant)client.setQueryData<AssistantStatusDto>(['assistant-status'],current=>
+   current?.app&&matchesOwner(current.app)?{...current,app:{...current.app,...patch}}:current);
+  else client.setQueryData<OutputAgentAppDto>(['output-app',id],current=>
+   current&&matchesOwner(current)?{...current,...patch}:current);
  };
  const retryRefresh=async(reloadDraft=false)=>{
   if(inFlight.current)return;
   inFlight.current=true;setPendingAction('reloading');
   const generation=ownerGeneration.current;
-  const cause=await refresh(value=>{if(reloadDraft&&mounted.current&&generation===ownerGeneration.current)loadDraft(value);});
+  const cause=await refresh(value=>{if(reloadDraft&&mounted.current&&generation===ownerGeneration.current){loadDraft(value);setInstructionsDraft(undefined);}});
   inFlight.current=false;if(mounted.current)setPendingAction(false);
   if(mounted.current&&generation===ownerGeneration.current){setSaved('');if(!cause)setError('');}
  };
@@ -167,11 +176,22 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const validInterval=!intervalError;
  let nameError:string|undefined;
  try{if(assistant)normalizeAgentTitle(name);}catch(cause){nameError=cause instanceof Error?cause.message:String(cause);}
+ const savedInstructions=recordedAssistant?.role??'';
+ const instructions=draft?.value??savedInstructions;
+ let instructionsError:string|undefined;
+ let normalizedInstructions:string|undefined;
+ try{if(draft)normalizedInstructions=normalizeAgentRole(instructions);}catch(cause){instructionsError=cause instanceof Error?cause.message:String(cause);}
+ const changeInstructions=(value:string)=>{
+  if(!app||!assistant)return;
+  const baseline=draft?.baseline??savedInstructions;
+  setSaved('');
+  setInstructionsDraft(value===baseline?undefined:{agentId:app.agentId,baseline,value});
+ };
  const nameChanged=Boolean(assistant&&nameBase&&name.trim()!==nameBase.title);
  const scheduleChanged=Boolean(scheduleBase&&(automatic!==scheduleBase.automatic||intervalChanged));
  const runtimeChanged=Boolean(runtimeBase&&(engine!==runtimeBase.engine||model!==(runtimeBase.model??'')));
- const settingsDirty=nameChanged||scheduleChanged||runtimeChanged;
- const settingsStale=Boolean(app&&(conflict||nameBase&&nameBase.title!==app.title||scheduleBase&&scheduleBase.settingsRevision!==app.settingsRevision||runtimeBase&&JSON.stringify(runtimeBase.runtimeSettings)!==JSON.stringify(app.runtimeSettings)));
+ const settingsDirty=nameChanged||Boolean(draft)||scheduleChanged||runtimeChanged;
+ const settingsStale=Boolean(app&&(conflict||draft&&draft.baseline!==(app.role??'')||nameBase&&nameBase.title!==app.title||scheduleBase&&scheduleBase.settingsRevision!==app.settingsRevision||runtimeBase&&JSON.stringify(runtimeBase.runtimeSettings)!==JSON.stringify(app.runtimeSettings)));
  const saveName=()=>{
   if(!app||!nameBase||nameError||!nameChanged)return;
   void act(()=>realApi.updateAgent(app.agentId,{title:name.trim(),expectedTitle:nameBase.title}),'Name Saved',value=>{
@@ -179,6 +199,18 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
    void client.invalidateQueries({queryKey:['agent',app.agentId]});
    void client.invalidateQueries({queryKey:['conversation']});
   },'name');
+ };
+ const saveInstructions=()=>{
+  if(!assistant||!app||!draft||draft.agentId!==app.agentId||instructionsError)return;
+  void act(()=>realApi.updateAgent(draft.agentId,{role:normalizedInstructions??null,expectedRole:draft.baseline||null}),'Instructions Saved',value=>{
+   publishUpdatedAgent(client,value);
+   commitApp({role:value.role});
+   setInstructionsDraft(undefined);
+  },'instructions');
+ };
+ const openSettings=()=>{
+  setError('');setSaved('');setSettings(true);
+  if(assistant&&status.isStale)void status.refetch({cancelRefetch:false});
  };
  useUnsavedForm('output-app-settings',settings&&settingsDirty);
  const closeSettings=()=>{if(busy)return;if(settingsDirty)setDiscardSettings(true);else setSettings(false);};
@@ -210,7 +242,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
     <Box ref={setCallActionsHost} sx={{display:'flex',alignItems:'center',flexShrink:0,'&:empty':{display:'none'}}}/>
     <Box sx={{display:{xs:'none',sm:'flex'},...(assistant?{"@container (max-width: 700px)":{display:"none"}}:{})}}><PrimaryHeaderActionsOutlet/></Box>
     {assistant&&app&&<AssistantTasks key={ownerKey} agentId={app.agentId}/>}
-    <Tooltip title={`${displayName} Settings`}><IconButton aria-label="Settings" onClick={()=>{setError('');setSaved('');setSettings(true);}} sx={{width:44,height:44}}><SettingsOutlinedIcon sx={{fontSize:21}}/></IconButton></Tooltip>
+    <Tooltip title={`${displayName} Settings`}><IconButton aria-label="Settings" onClick={openSettings} sx={{width:44,height:44}}><SettingsOutlinedIcon sx={{fontSize:21}}/></IconButton></Tooltip>
    </Box>
   </Stack>
   {error&&!settings&&<Box component="details" sx={{mx:1,fontSize:".8125rem"}}><summary>Conversation Settings Need Attention</summary><Typography variant="caption">{error}</Typography><Button onClick={()=>setSettings(true)}>Open Settings</Button></Box>}
@@ -235,7 +267,11 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
     <Typography role="status" variant="body2" sx={{minHeight:"1.5em"}}>{pendingAction==='reloading'?'Reloading…':busy?'Saving…':saved}</Typography>
     {!assistant&&<><Button onClick={onToggleColorMode}>Use {colorMode==='dark'?'Light':'Dark'} Mode</Button><TextSizeSetting/><Button color="inherit" variant="text" href={assistant?'/settings/activity':'/branches?settings=activity'}>Provider Activity</Button></>}
     {app&&<>
-     {assistant&&<Box component="section" aria-label="Profile"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Profile</Typography><TextField disabled={busy} label="Name" value={name} onChange={event=>{setSaved('');setName(event.target.value);}} error={Boolean(nameError)} helperText={nameError}/><Button variant="contained" disabled={busy||Boolean(nameError)||!nameChanged} onClick={saveName}>Save Name</Button></Stack></Box>}
+     {assistant&&<Box component="section" aria-label="Profile"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Profile</Typography><TextField disabled={busy} label="Name" value={name} onChange={event=>{setSaved('');setName(event.target.value);}} error={Boolean(nameError)} helperText={nameError}/><Button variant="contained" disabled={busy||Boolean(nameError)||!nameChanged} onClick={saveName}>Save Name</Button>
+      <AgentRoleField label="Assistant Instructions" value={instructions} disabled={busy} error={instructionsError} onChange={changeInstructions}
+       placeholder="Describe how you want your assistant to communicate, behave and manage work." />
+      <Button variant="contained" disabled={busy||Boolean(instructionsError)||!draft} onClick={saveInstructions}>Save Instructions</Button>
+     </Stack></Box>}
      <Box component="section" aria-label="Model"><Stack spacing={1.5}><Typography component="h2" variant="subtitle1">Model</Typography>
      <WorkspaceQueryError read={workspaceRead("workspace","Engines",engines)}/>
      <TextField disabled={busy||engines.isPending} select label="Provider" value={engine} onChange={event=>{setSaved('');setEngine(event.target.value);setModel(engines.data?.find(item=>item.id===event.target.value)?.defaultModel??'');}}>
@@ -252,12 +288,12 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
      {editableInterval?<TextField disabled={busy} label="Check Every (Minutes)" type="number" value={minutes} onChange={event=>{setSaved('');setMinutes(event.target.value);}} error={!validInterval} helperText={intervalError} inputProps={{min:1,step:'any'}}/>:<Typography>{shortInterval!==undefined?`Every ${shortInterval} ${shortInterval===1?'second':'seconds'}`:scheduleSource?.schedule?.scheduleKind==='cron'?`Cron schedule: ${scheduleSource?.schedule.expression} (${scheduleSource?.schedule.timezone})`:scheduleSource?.schedule?.scheduleKind==='once'?`Once at ${scheduleSource?.schedule.at}`:scheduleSource?.triggerKind==='filesystem'?'When files change':'When a webhook event arrives'}</Typography>}
      <Button variant="contained" disabled={busy||!validInterval||!scheduleChanged} onClick={saveSchedule}>Save Schedule</Button></Stack></Box>
      {!assistant&&<Button color="inherit" variant="text" href={`/branches?branch=${encodeURIComponent(app.branchId)}&tab=workflow`}>More Options</Button>}
-     {settingsStale&&<Box><Typography variant="body2">Reload replaces only the Name, Model and Automatic Checks edits in this dialog; message drafts and attachments are kept.</Typography><Button disabled={busy} onClick={()=>void retryRefresh(true)}>Reload Saved Settings</Button></Box>}
+     {settingsStale&&<Box><Typography variant="body2">Reload replaces settings edits in this dialog. Message drafts and attachments are kept.</Typography><Button disabled={busy} onClick={()=>void retryRefresh(true)}>Reload Saved Settings</Button></Box>}
     </>}
     {assistant&&<><Box component="section" aria-label="App Settings"><Typography component="h2" variant="subtitle1">App Settings</Typography><Button color="inherit" variant="text" href="/settings/general" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}}>Appearance And Text Size</Button><Button color="inherit" variant="text" href="/settings/activity" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}}>Provider Activity</Button></Box><Box sx={{borderTop:1,borderColor:'divider',pt:2}}><Typography variant="body2" color="text.secondary">Disabling {displayName} pauses automatic checks and removes its Assistant role; its Agent and conversation history are kept.</Typography><Button color={status.data?.enabled?"error":"primary"} disabled={busy||status.isPending} onClick={()=>{if(status.data?.enabled)setDisableSettings(true);else void configure(true);}}>{status.data?.enabled?`Disable ${displayName}`:`Enable ${displayName}`}</Button></Box></>}
    </Stack></DialogContent><DialogActions><Button disabled={busy} onClick={closeSettings}>Done</Button></DialogActions>
   </Dialog>
-  <ConfirmDialog open={discardSettings} title="Unsaved Settings" confirmLabel="Discard Changes" cancelLabel="Keep Editing" onCancel={()=>setDiscardSettings(false)} onConfirm={()=>{setDiscardSettings(false);setSettings(false);}}>Discard unsaved settings edits to the name, model or automatic checks? Message drafts and attachments will be kept.</ConfirmDialog>
+  <ConfirmDialog open={discardSettings} title="Unsaved Settings" confirmLabel="Discard Changes" cancelLabel="Keep Editing" onCancel={()=>setDiscardSettings(false)} onConfirm={()=>{setDiscardSettings(false);setSettings(false);}}>Discard unsaved edits in this settings dialog? Message drafts and attachments will be kept.</ConfirmDialog>
   <ConfirmDialog open={disableSettings} title={<Box sx={{overflowWrap:"anywhere"}}>{`Disable ${displayName}`}</Box>} confirmLabel="Disable" onCancel={()=>setDisableSettings(false)} onConfirm={()=>{setDisableSettings(false);void configure(false);}}>Pause automatic checks and remove the Assistant role for {displayName}? Its Agent and conversation history will be kept.</ConfirmDialog>
  </Box></WorkspaceRefreshProvider></WorkspaceConnectionProvider></ConversationChromeContext.Provider></ThemeProvider>;
 }

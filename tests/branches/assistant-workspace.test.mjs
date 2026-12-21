@@ -6,6 +6,9 @@ import {createRequire} from 'node:module';
 import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
+import {inertCodex} from '../shared/inert-codex.mjs';
+import {inertClaudeHandoff} from '../shared/inert-claude-handoff.mjs';
+import {createServer as createTcpServer} from 'node:net';
 
 async function assistant(f){return f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;}
 async function run(f,store,agent,work){
@@ -61,6 +64,121 @@ test('Assistant waits for provider setup and provisions once when the provider b
   const same=await Promise.all([assistant(f),assistant(f)]);
   assert.deepEqual(same.map(app=>app.agentId),[status.app.agentId,status.app.agentId]);
  },{providerInstalled:()=>installed});
+});
+
+for(const engine of ['codex','claude'])test(`Assistant standing instructions preserve active, queued and restarted ${engine} work`,{timeout:90000},async t=>{
+ let store,native;
+ const codex=engine==='codex';
+ const socket=createTcpServer();
+ await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));
+ const {port}=socket.address();
+ await new Promise(resolve=>socket.close(resolve));
+ const agentBaseUrl=`http://127.0.0.1:${port}`;
+ await withFixture(t,async f=>{
+  await f.listen({host:'127.0.0.1',port});
+  const app=await assistant(f),id=app.agentId,prefix='/api/branches/engine';
+  const status=async()=>f.ok(await f.api('GET','/api/branches/assistant')).app;
+  const rolePath=`${prefix}/agents/${id}`;
+  const setRole=async (role,expectedRole)=>f.ok(await f.api('PATCH',rolePath,{role,expectedRole}));
+  const send=async (text,activeRunDelivery)=>f.ok(await f.api('POST',rolePath+'/messages',{text,activeRunDelivery,idempotencyKey:randomUUID()}));
+  const current=()=>new CoordinationV3Store(store.sqlite).activeAgentRun(id);
+  const replies=async()=> (await f.detail(id,prefix)).messages.map(message=>message.text);
+  const readTurns=async()=>codex
+   ? (await native.requests()).filter(event=>event.method==='turn/start').map(event=>({session:event.params.threadId,text:JSON.stringify(event.params.input)}))
+   : (await native.frames()).filter(event=>event.kind==='input'&&event.frame.type==='user').map(event=>({session:event.session,text:JSON.stringify(event.frame.message)}));
+  const turn=async(index,label)=>until(async()=> (await readTurns())[index],label,20000);
+  const accepted=async label=>until(()=>{
+   const run=current();
+   return run?.promptInjectionState==='injected'&&store.getProviderInput(run.id,true);
+  },label,20000);
+  const answer=text=>codex?native.sendAnswer(text):native.answer(text);
+  const publish=async packet=>{
+   const match=packet.exactSystemPrompt.match(/Start the reply with (ALPHA|BRAVO)/);
+   assert.ok(match,'the accepted provider input contains the standing role');
+   const text=`${match[1]} — controlled reply`;
+   if(codex)await native.sendTool('ponderosa_message',{text});
+   else await native.publishAnswer(text);
+  };
+  const originals='Start the reply with ALPHA.\nGive one sentence.';
+  const revised='Start the reply with BRAVO.\nGive one sentence.';
+  assert.equal(app.engine,engine);
+  assert.match(app.role,/user’s personal assistant/);
+  assert.equal(store.getAgent(id).role,app.role);
+  assert.equal((await setRole('   Start the reply with ALPHA.\r\nGive one sentence.  ',app.role)).role,originals);
+  assert.equal((await status()).role,originals);
+  assert.equal((await f.detail(id,prefix)).agent.role,originals);
+  assert.equal((await f.api('PATCH',rolePath,{role:'stale edit',expectedRole:app.role})).status,409);
+  assert.equal((await f.api('PATCH',rolePath,{role:'a'.repeat(8001),expectedRole:originals})).status,400);
+  assert.equal((await f.api('PATCH',`/api/agents/${id}`,{role:'wrong scope'})).status,404);
+  const global='Fixture global guidance.', chat='Fixture Chat guidance.';
+  f.ok(await f.api('PATCH','/api/workspace/preferences',{globalInstructions:global}));
+  f.ok(await f.api('PATCH',`${prefix}/conversations/${app.chatId}`,{instructions:chat}));
+
+  await send('Controlled opening with current role');
+  const first=await turn(0,'opening native turn');
+  const before=await accepted('first accepted provider input');
+  const positions=['POLICY · SESSION SNAPSHOT',global,chat,originals].map(text=>before.exactSystemPrompt.indexOf(text));
+  assert.ok(positions.every((position,index)=>position>=0&&(index===0||position>positions[index-1])));
+  assert.ok(before.exactPrompt.includes('Controlled opening with current role'));
+  if(codex){
+   await native.sendWorkResult('Synthetic private observation for continuity.');
+   await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE agent_id=? AND type='context_usage'").get(id),'first native occupancy');
+  }
+  const queuedText='Separate queued work must run once';
+  const queue=await send(queuedText,'queue');
+  const queued=store.sqlite.prepare("SELECT id,state,dispatch_policy FROM agent_activations WHERE id=?").get(queue.deliveryId);
+  assert.deepEqual(queued,{id:queue.deliveryId,state:'pending',dispatch_policy:'next_run'});
+  assert.equal((await setRole(revised,originals)).role,revised);
+  assert.equal(current().id,before.executionId);
+  assert.deepEqual(store.getProviderInput(before.executionId,true),before,'accepted active input remains intact');
+  await publish(before);
+
+  const handoff=await turn(1,'managed handoff on the accepted session');
+  assert.equal(handoff.session,first.session);
+  assert.ok(!handoff.text.includes(queuedText));
+  const summary='Retain the finished opening and the current objective.';
+  await answer(summary);
+  const replacement=await turn(2,'verified replacement turn');
+  assert.notEqual(replacement.session,first.session);
+  assert.ok(replacement.text.includes(summary));
+  assert.ok(!replacement.text.includes(queuedText));
+  await answer('Retained context confirmed.');
+  const next=await turn(3,'the original queued instruction reaches the replacement');
+  assert.equal(next.session,replacement.session);
+  assert.ok(next.text.includes(queuedText));
+  const queuedInput=await accepted('accepted queued provider input');
+  assert.ok(queuedInput.exactPrompt.includes(queuedText));
+  assert.ok(queuedInput.exactSystemPrompt.includes(revised));
+  await publish(queuedInput);
+  await until(async()=> (await replies()).includes('BRAVO — controlled reply'),'queued reply uses revised role');
+  const settled=await f.settled(id,[],prefix);
+  assert.equal((await replies()).filter(text=>text==='ALPHA — controlled reply').length,1);
+  assert.equal((await replies()).filter(text=>text==='BRAVO — controlled reply').length,1);
+  assert.deepEqual(store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(queued.id),[{run_id:queuedInput.executionId}]);
+  assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(queued.id).state,'consumed');
+  assert.equal((await readTurns()).filter(turn=>turn.text.includes(queuedText)).length,1);
+
+  await f.reopen();
+  await f.listen({host:'127.0.0.1',port});
+  assert.equal((await status()).role,revised);
+  await send('Follow-up after disposable server restart');
+  const restarted=await turn(4,'native work after restart');
+  assert.ok(restarted.text.includes('Follow-up after disposable server restart'));
+  const after=await accepted('accepted provider input after restart');
+  assert.ok(after.exactSystemPrompt.includes(revised));
+  await publish(after);
+  await f.settled(id,settled.runs.map(run=>run.id),prefix);
+  assert.equal((await replies()).filter(text=>text==='BRAVO — controlled reply').length,2);
+  t.diagnostic(JSON.stringify({engine,originalRun:before.executionId,queuedRun:queuedInput.executionId,
+   restartRun:after.executionId,originalSession:first.session,revisedSession:replacement.session}));
+
+  await setRole('  ',revised);
+  await f.reopen();
+  assert.equal((await status()).role,undefined);
+  assert.equal((await f.detail(id,prefix)).agent.role,undefined);
+ },{agentBaseUrl,storeFactory:dir=>(store=new AgentStore(dir)),nativeAdapterForEngine:async root=>
+  (native=codex?await inertCodex(root,{advertiseModels:true,uniqueThreads:true})
+   :await inertClaudeHandoff(root,{expectedOrigin:agentBaseUrl})).adapter});
 });
 
 test('Assistant creates Chat and starts cross-project work with exact durable source provenance, replay and conflict checks',options,t=>{
@@ -168,7 +286,24 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
   const own=coordination.coordinate({projectId:app.projectId,conversationId:app.chatId,actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:colleague.id,payload:{text:'Finish local work'},lifetime:{kind:'indefinite'}}]});
   await until(()=>coordination.getRequest(own.requestIds[0])?.state==='completed','same-Project colleague result');
 
-  let digest;f.plans.set(app.agentId,[{output:false,run:async s=>{
+  const {BranchStore}=await import('@ponderosa/agents'),branches=new BranchStore(store.sqlite,coordination),trigger=branches.trigger(app.branchId);
+  const standing='Use the audit tone for the scheduled digest.';
+  const definition=branches.version(app.branchId,app.versionId);
+  f.ok(await f.api('PATCH',`/api/branches/engine/agents/${app.agentId}`,{role:standing,expectedRole:app.role}));
+  assert.deepEqual(branches.trigger(app.branchId),trigger);
+  const confirmed=f.ok(await f.api('GET','/api/branches/assistant')).app;
+  assert.equal(confirmed.versionId,app.versionId);
+  assert.equal(confirmed.bindingRevisionId,app.bindingRevisionId);
+  assert.equal(confirmed.settingsRevision,app.settingsRevision);
+  assert.equal(branches.versions(app.branchId).length,1);
+  let digest;f.plans.set(app.agentId,[{output:false,run:async (s,input)=>{
+   const run=coordination.activeAgentRun(app.agentId);
+   const packet=store.getProviderInput(run.id,true);
+   assert.ok(packet.exactSystemPrompt.includes(standing));
+   assert.ok(input.prompt.includes(definition.definition.steps[0].instructions));
+   const [requestId]=coordination.requestIdsAttachedToRun(run.id,app.agentId);
+   assert.ok(requestId);
+   assert.equal(coordination.getRequest(requestId).recipientAgentId,app.agentId);
    digest=f.ok(await f.tool(s,'ponderosa_assistant_check',{}));assert.equal(digest.published,true);
    f.plans.set(completed.id,[{output:false,run:async worker=>{f.ok(await f.tool(worker,'ponderosa_update_request',{kind:'completed',text:'Additional work finished after the digest'}));}}]);
    const extra=coordination.coordinate({projectId:chat.projectId,conversationId:chat.id,actorScope:'user:local-operator',idempotencyKey:randomUUID(),requests:[{recipientAgentId:completed.id,payload:{text:'Follow-up task'},lifetime:{kind:'indefinite'}}]});
@@ -178,7 +313,6 @@ for(const enabled of [false,true,'muted','attention'])test(`Assistant check aggr
    for(let i=0;i<30;i++)assert.equal(f.ok(await f.tool(s,'ponderosa_assistant_check',{})).published,false);
    f.ok(await f.tool(s,'ponderosa_update_request',{kind:'completed',text:'Scheduled check finished.'}));
   }}]);
-  const {BranchStore}=await import('@ponderosa/agents'),branches=new BranchStore(store.sqlite,coordination),trigger=branches.trigger(app.branchId);
   branches.triggers.updateTriggerDefinition(trigger.id,{nextFireAt:new Date(Date.now()-1).toISOString()});
   await until(()=>digest,'automatic scheduled digest',20000);
   await until(()=>store.sqlite.prepare("SELECT 1 FROM branch_executions WHERE branch_id=? AND state='completed'").get(app.branchId),'scheduled report execution completes',20000);

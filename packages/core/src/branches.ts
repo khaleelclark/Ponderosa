@@ -410,7 +410,7 @@ export type BranchAgentChoiceDto = import('./dto/agents.js').AgentDto & { hasTea
 
 /** A stable output URL projects the existing Agent and workflow, without a second chat log. */
 export interface OutputAgentAppDto {
-  agentId: string; branchId: string; projectId: string; chatId: string; title: string;
+  agentId: string; branchId: string; projectId: string; chatId: string; title: string; role?: import('./dto/agents.js').AgentDto['role'];
   url: string; speaker: boolean; versionId: string; bindingRevisionId:string; settingsRevision:string; model?: string; engine: string;
   runtimeSettings: import('./dto/agents.js').AgentRuntimeSettingsSnapshot;
   pauseOnSpeakerRemoval?: boolean; automatic: boolean; triggerKind: 'manual' | TriggerSourceKind; schedule?: TriggerScheduleConfig; everyMs?: number;

@@ -7,12 +7,12 @@ const require=createRequire(new URL('../../apps/web/package.json',import.meta.ur
 const ts=require('typescript');
 const source=readFileSync(new URL('../../apps/web/src/components/OutputAgentApp.tsx',import.meta.url),'utf8');
 function fixture(pathname='/assistant',overrides={},behavior={}){
- const state=[],deps=[],pending=[];let index=0,tree,changed=false;const requests=[],modelRequests=[],nameRequests=[];
+ const state=[],deps=[],pending=[];let index=0,tree,changed=false;const requests=[],modelRequests=[],nameRequests=[],roleRequests=[];
  const app={agentId:'speaker',branchId:'branch',chatId:'chat',projectId:'project',title:'VeryLongOutputTitle'.repeat(20),engine:'codex',versionId:'version',automatic:true,triggerKind:'schedule',schedule:{scheduleKind:'interval',everyMs:600000,startsAt:'2099-01-01T00:00:00.000Z'},everyMs:600000,settingsRevision:'revision',runtimeSettings:{activeEngine:'codex',model:null,effort:null,speed:null},...overrides};
  class ApiRequestError extends Error{constructor(status,message){super(message);this.status=status;}}
- const imports={'../api/types':{ApiRequestError},'./MutationNotifications':{useMutationNotification:()=>()=>{}},'@ponderosa/core':require('@ponderosa/core'),react:{useState(initial){const i=index++;if(!(i in state))state[i]=initial;return [state[i],value=>{if(state[i]!==value){state[i]=value;changed=true;}}];},useRef(value){const i=index++;return state[i]??=( {current:value});},useMemo:factory=>factory(),useEffect(effect,next){const i=index++;if(!deps[i]||next.some((value,j)=>value!==deps[i][j])){deps[i]=next;pending.push(effect);}}},
-  '@tanstack/react-query':{useQueryClient:()=>({setQueryData(){},invalidateQueries:async()=>{}}),useQuery(options){const snapshot={...app};return {data:options.queryKey[0]==='assistant-status'?{initialized:true,enabled:behavior.enabled??true,...(behavior.enabled===false?{}:{app:snapshot})}:options.queryKey[0]==='output-app'?snapshot:[],refetch:async()=>behavior.refresh?behavior.refresh(options.queryKey[0],app):({data:options.queryKey[0]==='assistant-status'?{initialized:true,enabled:true,app}:app})};}},
-  '../api/real':{realApi:{updateAgent:async(id,patch)=>{if('title' in patch){nameRequests.push({id,patch});if(behavior.name)return behavior.name(patch,app,nameRequests.length);throw new ApiRequestError(409,'Name changed');}modelRequests.push({id,patch});if(behavior.model)return behavior.model(patch,app,modelRequests.length);throw Error('Model update refused');}},requestJson:async(url,options)=>{requests.push({url,options});if(behavior.schedule)return behavior.schedule(JSON.parse(options.body),app,requests.length);throw Error('Workflow version changed');}},
+ const imports={'./AgentRoleField':{AgentRoleField:'AgentRoleField'},'../api/types':{ApiRequestError},'./MutationNotifications':{useMutationNotification:()=>()=>{}},'@ponderosa/core':require('@ponderosa/core'),react:{useState(initial){const i=index++;if(!(i in state))state[i]=initial;return [state[i],value=>{if(state[i]!==value){state[i]=value;changed=true;}}];},useRef(value){const i=index++;return state[i]??=( {current:value});},useMemo:factory=>factory(),useEffect(effect,next){const i=index++;if(!deps[i]||next.some((value,j)=>value!==deps[i][j])){deps[i]=next;pending.push(effect);}}},
+  '@tanstack/react-query':{useQueryClient:()=>({setQueryData(key,update){behavior.commit?.(key,update);},invalidateQueries:async()=>{}}),useQuery(options){const snapshot={...app};return {data:options.queryKey[0]==='assistant-status'?{initialized:true,timeZone:'UTC',enabled:behavior.enabled??true,...(behavior.enabled===false?{}:{app:snapshot})}:options.queryKey[0]==='output-app'?snapshot:[],refetch:async()=>behavior.refresh?behavior.refresh(options.queryKey[0],app):({data:options.queryKey[0]==='assistant-status'?{initialized:true,enabled:true,app}:app})};}},
+  '../api/real':{realApi:{updateAgent:async(id,patch)=>{if('role' in patch){roleRequests.push({id,patch});return behavior.role(patch,app);}if('title' in patch){nameRequests.push({id,patch});if(behavior.name)return behavior.name(patch,app,nameRequests.length);throw new ApiRequestError(409,'Name changed');}modelRequests.push({id,patch});if(behavior.model)return behavior.model(patch,app,modelRequests.length);throw Error('Model update refused');}},requestJson:async(url,options)=>{requests.push({url,options});if(behavior.schedule)return behavior.schedule(JSON.parse(options.body),app,requests.length);throw Error('Workflow version changed');}},
   '../hooks/queries':{useWorkspacePreferences:()=>({data:{}})},
   '../theme':{createPonderosaTheme:()=>({palette:{primary:{main:'#137553',contrastText:'#fff'}}}),ponderosaSurfaceVariables:()=>({})},
   '../api/productScope':{setStandaloneWorkspaceOwner(){},productApiPath:path=>path},'../hooks/useWorkspaceStream':{useWorkspaceStream:()=>({})}};
@@ -23,7 +23,7 @@ function fixture(pathname='/assistant',overrides={},behavior={}){
  function* walk(node){if(!node||typeof node!=='object')return;if(Array.isArray(node)){for(const child of node)yield* walk(child);return;}if(node.props){yield node;yield* walk(node.props.children);yield* walk(node.props.control);}}
  const nodes=()=>[...walk(render())],dialog=()=>nodes().find(n=>n.type==='Dialog');
  const button=name=>nodes().find(n=>['Button','IconButton'].includes(n.type)&&(n.props['aria-label']??n.props.children)===name);
- return {nodes,dialog,button,requests,modelRequests,nameRequests,app};
+ return {nodes,dialog,button,requests,modelRequests,nameRequests,roleRequests,app};
 }
 for(const pathname of ['/assistant','/apps/speaker']){
  test(`${pathname}: settings has a linked title and keeps schedule/model recovery compact inside the modal`,async()=>{
@@ -184,4 +184,23 @@ test('Name validation shares canonical rules; conflict preserves edits and reloa
 
 test('Paused Assistant keeps the existing Enable action in settings',()=>{
  const f=fixture('/assistant',{}, {enabled:false});f.button('Settings').props.onClick();assert.ok(f.button('Enable Assistant'));assert.equal(f.button('Disable Assistant'),undefined);
+});
+
+test('a confirmed instructions save cannot overlay a replacement already in the query cache',async()=>{
+ let finish;
+ let cached={app:{agentId:'replacement',role:'Replacement instructions'}};
+ const f=fixture('/assistant',{role:'Original instructions'},{
+  role:()=>new Promise(resolve=>{finish=resolve;}),
+  commit(key,update){if(key[0]==='assistant-status')cached=update(cached);},
+ });
+ f.button('Settings').props.onClick();
+ const field=()=>f.nodes().find(node=>node.type==='AgentRoleField');
+ field().props.onChange('Updated original instructions');
+ f.button('Save Instructions').props.onClick();
+ assert.equal(f.roleRequests.length,1);
+ assert.equal(f.roleRequests[0].id,'speaker');
+ assert.equal(f.roleRequests[0].patch.expectedRole,'Original instructions');
+ finish({id:'speaker',role:'Updated original instructions'});
+ await new Promise(setImmediate);
+ assert.equal(cached.app.role,'Replacement instructions');
 });
