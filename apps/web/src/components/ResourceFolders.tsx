@@ -1,7 +1,7 @@
 import {isContextMenuKey} from "./contextMenuKeys";
 import {restoreOverlayFocus} from "../overlayFocus";
 import {createClientId} from '../clientId';
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { Box, Dialog, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, Menu, MenuItem, Paper, Popper, Stack, TextField, Typography, useMediaQuery } from "@mui/material";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import StarBorderRoundedIcon from "@mui/icons-material/StarBorderRounded";
@@ -73,10 +73,16 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     press.current = undefined;
   };
   useEffect(() => stopPress, []);
+  const suppressReleaseClick = (event: MouseEvent) => {
+    if (!suppressPressClick.current || !event.detail) return;
+    suppressPressClick.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  };
   const menuOpen = Boolean(menu);
   useEffect(() => {
     if (!menuOpen || !suppressPressClick.current) return;
-    // A held touch can release on the Menu backdrop after opening it.
+    // A held touch can release over a newly opened menu item or its backdrop.
     // A fresh pointer press belongs to the next interaction.
     const newPress = () => { suppressPressClick.current = false; };
     window.addEventListener("pointerdown", newPress, { capture: true, once: true });
@@ -87,20 +93,55 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   const [folderSearch, setFolderSearch] = useState("");
   const desktopHover = useMediaQuery("(min-width: 600px) and (hover: hover) and (pointer: fine)");
   const [moveAnchor, setMoveAnchor] = useState<HTMLElement>();
-  const pickerReturnFocus = useRef<HTMLElement>();
+  const pickerReturnFocus = useRef<() => void>();
+  const pickerHistory = useRef<{ id: string; href: string; returning?: boolean }>();
+  useEffect(() => {
+    if (resourceKind !== "conversation") return;
+    const pop = (event: PopStateEvent) => {
+      const entry = pickerHistory.current;
+      if (!entry || event.state?.chatMovePicker === entry.id) return;
+      pickerHistory.current = undefined;
+      setMoving(undefined);
+      if (window.location.href === entry.href) {
+        // The picker owns this same-URL Back, so the Chat router can keep its current route.
+        event.stopImmediatePropagation();
+      } else {
+        pickerReturnFocus.current = undefined;
+      }
+    };
+    window.addEventListener("popstate", pop, true);
+    return () => window.removeEventListener("popstate", pop, true);
+  }, [resourceKind]);
   const pickerPaper = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>();
   const stopTimer = () => { clearTimeout(hoverTimer.current); };
-  const closePicker = () => { stopTimer(); setMoving(undefined); setMoveAnchor(undefined); bulkMove?.onClose(); };
+  const closePicker = () => {
+    stopTimer();
+    setMoving(undefined);
+    setMoveAnchor(undefined);
+    bulkMove?.onClose();
+    const entry = pickerHistory.current;
+    if (entry && !entry.returning && window.history.state?.chatMovePicker === entry.id) {
+      entry.returning = true;
+      window.history.back();
+    }
+  };
   const closeMenu = () => { closePicker(); setMenu(undefined); };
   useEffect(() => () => clearTimeout(hoverTimer.current), []);
   const openPicker = (anchor: HTMLElement, focus = false) => {
-    stopTimer(); setFolderSearch(""); setMoving(menu?.item);
+    if (!menu?.item) return;
+    stopTimer(); setFolderSearch(""); setMoving(menu.item);
     if (desktopHover) {
       setMoveAnchor(anchor);
-      if (focus) requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#move-folder-search")?.focus());
+      if (focus) requestAnimationFrame(() => pickerPaper.current?.querySelector("input")?.focus());
     } else {
-      pickerReturnFocus.current = menu?.anchor;
+      const opener = menu.anchor;
+      pickerReturnFocus.current = () => restoreOverlayFocus(opener);
+      if (resourceKind === "conversation" && !pickerHistory.current) {
+        const entry = { id: createClientId(), href: window.location.href };
+        window.history.pushState({ ...window.history.state, chatMovePicker: entry.id }, "");
+        pickerHistory.current = entry;
+      }
       setMenu(undefined);
     }
   };
@@ -184,12 +225,7 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       onPointerUp={onSelect ? stopPress : undefined}
       onPointerCancel={onSelect ? stopPress : undefined}
       onPointerLeave={onSelect ? stopPress : undefined}
-      onClickCapture={onSelect ? event => {
-        if (!suppressPressClick.current) return;
-        suppressPressClick.current = false;
-        event.preventDefault();
-        event.stopPropagation();
-      } : undefined}
+      onClickCapture={onSelect ? suppressReleaseClick : undefined}
       onDragStart={event => { setDragged(id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData(dragType, id); }}
       onDragEnd={endDrag}
       onDragOver={event => { if (dragged && dragged !== id) { event.preventDefault(); setTarget({ id, zone: zone(event) }); } }}
@@ -314,7 +350,19 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
       {bulkMove && !folderSearch.trim() ? <Box component="li"><ListItemButton onClick={() => moveSelection()} sx={{ minHeight: 44 }}>Remove From Folders</ListItemButton></Box> : null}
       {pickerFolders.map(folder => <Box component="li" key={folder.id}><ListItemButton onClick={() => {
         if (bulkMove) moveSelection(folder.id);
-        else { if (moving) move(moving.id, folder.id); closeMenu(); }
+        else if (moving) {
+          const kind = resourceKind === "conversation" ? "chat" : "branch";
+          const target = `[data-${kind}-folder="${CSS.escape(folder.id)}"]`;
+          const row = `[data-${kind}-folder-row="${CSS.escape(moving.id)}"] [data-resource-id]`;
+          const restore = () => restoreOverlayFocus(undefined, [
+            `${target} ${row}`,
+            `${target} > :first-child > [aria-expanded]`,
+          ]);
+          if (moveAnchor) restoreAfterMenu.current = restore;
+          else pickerReturnFocus.current = restore;
+          move(moving.id, folder.id);
+          closeMenu();
+        }
       }} sx={{ minHeight: 44, gap: 1 }}>
         <FolderOutlinedIcon fontSize="small" /><ListItemText primary={folder.name} primaryTypographyProps={{ sx: { overflowWrap: "anywhere" } }} />
       </ListItemButton></Box>)}
@@ -323,13 +371,8 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   </>;
   return <>
     {children({ openRows: openItems.map(row), starredRows: [...sortResourceFolders(visibleFolders.filter(folder => folder.starred), starredItems, sort).map(folder => folderRow(folder, "starred")), ...starredItems.filter(starred).map(row)], allRows })}
-    <Menu open={Boolean(menu)} anchorEl={menu?.anchor} onClose={(_event, reason) => {
-      if (reason === "backdropClick" && suppressPressClick.current) {
-        suppressPressClick.current = false;
-        return;
-      }
-      closeMenu();
-    }} disableEnforceFocus={Boolean(moveAnchor)}
+    <Menu open={Boolean(menu)} anchorEl={menu?.anchor} onClose={closeMenu}
+      onClickCapture={onSelect ? suppressReleaseClick : undefined} disableEnforceFocus={Boolean(moveAnchor)}
       slotProps={{
         transition:{onExited: () => {
           const restore = restoreAfterMenu.current;
@@ -374,16 +417,30 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     </Menu>
     <Popper open={Boolean(moving && moveAnchor && menu)} anchorEl={moveAnchor} placement="right-start" modifiers={[{ name: "offset", options: { offset: [0, 2] } }, { name: "flip", options: { fallbackPlacements: ["left-start"] } }]} sx={{ zIndex: theme => theme.zIndex.modal + 1 }}>
       <Paper ref={pickerPaper} role="dialog" aria-label="Move To" elevation={8} data-prioritize-escape onMouseEnter={stopTimer} onMouseLeave={leavePicker}
-        onKeyDown={event => { if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) { event.preventDefault(); event.stopPropagation(); const anchor = moveAnchor; closePicker(); anchor?.focus(); } }}
+        onKeyDown={event => {
+          if (event.key === "Tab") {
+            const controls = event.currentTarget.querySelectorAll<HTMLElement>('input, [tabindex="0"]');
+            const first = controls[0], last = controls[controls.length - 1];
+            if (event.target === (event.shiftKey ? first : last)) {
+              event.preventDefault();
+              (event.shiftKey ? last : first)?.focus();
+            }
+          } else if (event.key === "Escape" || (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement))) {
+            event.preventDefault();
+            event.stopPropagation();
+            closePicker();
+            moveAnchor?.focus();
+          }
+        }}
         sx={{ p: 1.5, width: 280, maxWidth: "calc(100vw - 32px)" }}>
         {pickerContent}
       </Paper>
     </Popper>
     <Dialog open={Boolean(bulkMove || moving && !moveAnchor)} onClose={closePicker} fullWidth maxWidth="xs" aria-labelledby="move-chat-title"
       data-prioritize-escape disableRestoreFocus={Boolean(moving && !bulkMove)} slotProps={{transition:{onExited:()=>{
-        const opener=pickerReturnFocus.current;
-        pickerReturnFocus.current=undefined;
-        if (opener) restoreOverlayFocus(opener);
+        const restore = pickerReturnFocus.current;
+        pickerReturnFocus.current = undefined;
+        restore?.();
       }}}}>
       <DialogTitle id="move-chat-title">Move To</DialogTitle>
       <DialogContent sx={{ overflow: "hidden" }}>

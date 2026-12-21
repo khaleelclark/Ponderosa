@@ -83,13 +83,14 @@ try {
     assert.deepEqual(errors, []);
 
     const folderChat = await sample("Scoped 00");
+    const sourceKeeper = await sample("Source folder keeper");
     const scoped = [folderChat];
     for (let number = 1; number < 28; number += 1) scoped.push(await sample(`Scoped ${String(number).padStart(2, "0")}`));
     const preferences = f.ok(await f.api("GET", "/api/workspace/preferences"));
     const keepFolders = (preferences.chatFolders ?? []).filter(folder => !folder.id.startsWith("fixture-"));
     f.ok(await f.api("PATCH", "/api/workspace/preferences", {
       chatFoldersRevision: preferences.revision,
-      chatFolders: [...keepFolders, { id: "fixture-source", name: "Source folder", expanded: true, conversationIds: [folderChat.id] },
+      chatFolders: [...keepFolders, { id: "fixture-source", name: "Source folder", expanded: true, conversationIds: [folderChat.id, sourceKeeper.id] },
         { id: "fixture-target", name: "Target folder", expanded: true, conversationIds: [anchor.id] }],
     }));
     await page.goto(origin + chatPath(anchor));
@@ -130,35 +131,100 @@ try {
       await page.getByRole("menuitem",{name:"Move To",exact:true}).waitFor();
       await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
       await cdp.detach();
+      await page.getByRole("menuitem", { name: "Move To", exact: true }).waitFor();
     };
     const single = sidebar.getByRole("link",{name:`Open Chat ${folderChat.title}`,exact:true});
-    await openActions(single);
-    const moveItem = page.getByRole("menuitem",{name:"Move To",exact:true});
-    if (phone) await moveItem.click();
-    else await moveItem.press("ArrowRight");
-    const singlePicker = page.getByRole("dialog",{name:"Move To",exact:true});
-    await singlePicker.waitFor();
-    assert.equal(await singlePicker.getByRole("button",{name:"Cancel",exact:true}).count(),0);
-    const pickerSearch = singlePicker.getByRole("textbox",{name:"Search Folders"});
+    const moveItem = page.getByRole("menuitem", { name: "Move To", exact: true });
+    const singlePicker = page.getByRole("dialog", { name: "Move To", exact: true });
+    const pickerSearch = singlePicker.getByRole("textbox", { name: "Search Folders" });
+    const anchorUrl = origin + chatPath(anchor);
+    const waitFocus = selector => page.waitForFunction(selector => document.activeElement?.matches(selector), selector);
+    const chatFocus = `[data-chat-folder-row="${folderChat.id}"] a[data-resource-id]`;
+    const openSingle = async () => {
+      await openActions(single);
+      if (phone) await moveItem.tap();
+      else await moveItem.press("ArrowRight");
+      await singlePicker.waitFor();
+      await waitFocus("#move-folder-search");
+    };
+    const returnToChat = async () => {
+      await page.goForward();
+      await page.waitForURL(anchorUrl);
+      await page.getByRole("textbox", {name:"Message",exact:true}).waitFor();
+      if (phone) await page.getByRole("button", {name:"Open Workspace Navigation",exact:true}).click();
+    };
+    const backToManage = async () => {
+      await page.goBack();
+      await page.waitForURL(origin + "/manage/chats");
+      await page.getByRole("heading", {name:"Manage Chats",exact:true}).waitFor();
+    };
+
+    await openSingle();
+    assert.equal(await singlePicker.getByRole("button", { name: "Cancel", exact: true }).count(), 0);
     await pickerSearch.fill("Target");
-    await singlePicker.getByText("Target folder",{exact:true}).waitFor();
+    await singlePicker.getByText("Target folder", { exact: true }).waitFor();
+    for (const key of ["Tab", "Tab", "Shift+Tab", "Shift+Tab"]) {
+      await page.keyboard.press(key);
+      assert.equal(await singlePicker.evaluate(node => node.contains(document.activeElement)), true);
+    }
     await page.keyboard.press("Escape");
-    await singlePicker.waitFor({state:"hidden"});
+    await singlePicker.waitFor({ state: "hidden" });
     if (!phone) {
-      assert.equal(await moveItem.evaluate(node=>document.activeElement===node),true);
+      assert.equal(await moveItem.evaluate(node => document.activeElement === node), true);
       await page.keyboard.press("Escape");
     }
-    await page.waitForFunction(name=>document.activeElement?.getAttribute("aria-label")===name,`Open Chat ${folderChat.title}`);
-    assert.deepEqual((await folderState()).conversationIds,[folderChat.id]);
-    if(!phone){
-      await single.click({button:"right"});
+    await waitFocus(chatFocus);
+    assert.deepEqual((await folderState()).conversationIds, [folderChat.id, sourceKeeper.id]);
+    if (phone) {
+      await backToManage();
+      await returnToChat();
+    } else {
+      await single.click({ button: "right" });
       await moveItem.hover();
       await singlePicker.waitFor();
       await pickerSearch.click();
       await page.keyboard.press("Escape");
-      await singlePicker.waitFor({state:"hidden"});
+      await singlePicker.waitFor({ state: "hidden" });
       await page.keyboard.press("Escape");
     }
+
+    await openSingle();
+    if (phone) await page.touchscreen.tap(width - 2, 5);
+    else await page.mouse.click(width - 2, 5);
+    await singlePicker.waitFor({ state: "hidden" });
+    await waitFocus(chatFocus);
+    if (phone) {
+      await backToManage();
+      await returnToChat();
+      await openSingle();
+      await page.goBack();
+      await singlePicker.waitFor({ state: "hidden" });
+      assert.equal(page.url(), anchorUrl);
+      await waitFocus(chatFocus);
+      await backToManage();
+      await returnToChat();
+    }
+
+    await openSingle();
+    await singlePicker.getByText("Target folder", { exact: true }).click();
+    await singlePicker.waitFor({ state: "hidden" });
+    await waitFocus(`[data-chat-folder="fixture-target"] ${chatFocus}`);
+    await until(async () => !(await folderState()).conversationIds.includes(folderChat.id), "single move persistence");
+    if (phone) {
+      await backToManage();
+      await returnToChat();
+    }
+
+    await sourceFolder.click();
+    await until(async () => !(await folderState()).expanded, "collapsed destination persisted");
+    await openSingle();
+    await singlePicker.getByText("Source folder", { exact: true }).click();
+    await singlePicker.waitFor({ state: "hidden" });
+    await waitFocus('[data-chat-folder="fixture-source"] [aria-expanded="false"]');
+    await until(async () => (await folderState()).conversationIds.includes(folderChat.id), "move to collapsed destination");
+    await sourceFolder.click();
+    console.log(JSON.stringify({ width, singleMove: "keyboard, dismissal, remount and collapsed destination", narrowBack: phone }));
+    if (process.env.MOVE_ONLY) { await context.close(); continue; }
     const search = sidebar.getByRole("textbox", { name: "Search Chats", exact: true });
     await search.fill(`${width} Scoped`);
     const chatRow = sidebar.getByRole("link", { name: `Open Chat ${scoped.at(-1).title}`, exact: true });
