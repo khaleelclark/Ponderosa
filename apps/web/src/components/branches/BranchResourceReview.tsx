@@ -27,9 +27,13 @@ export function BranchResourceReview({branchId,executionId,stepId,enabled,onChan
   return value;
  },enabled:open,retry:(failures,error)=>ownApprovalRefresh.current&&failures<2&&error instanceof ApiRequestError&&error.status===409&&error.message==='Resource inspection changed; refresh',retryDelay:200,refetchOnWindowFocus:false,refetchOnReconnect:false});
  const [historyOpen,setHistoryOpen]=useState(false);
+ // The button press owns one foreground read.
+ const historyRequested=useRef(false);
  const trace=inspection.data?.temporaryCopyTrace;
  const history=useQuery({queryKey:['branch-copy-history',branchId,executionId,stepId,trace?.sourceAgentId,trace?.copyAgentId,trace?.requestId],enabled:open&&historyOpen&&!inspection.isError&&Boolean(trace?.historyAvailable),retry:false,refetchOnWindowFocus:true,queryFn:async()=>{
-  const result=await requestJson<TemporaryCopyHistory>(base+'/copy-history');
+  const foreground=historyRequested.current;
+  historyRequested.current=false;
+  const result=await requestJson<TemporaryCopyHistory>(base+'/copy-history',foreground?{foreground:true}:undefined);
   if(!trace||result.sourceAgentId!==trace.sourceAgentId||result.copyAgentId!==trace.copyAgentId||result.requestId!==trace.requestId||!Array.isArray(result.messages)||!Array.isArray(result.runs)||!Array.isArray(result.events))throw Error('Retained history identity changed. Refresh this resource.');
   return result;
  }});
@@ -149,7 +153,7 @@ export function BranchResourceReview({branchId,executionId,stepId,enabled,onChan
        {'output'in trace.result&&typeof trace.result.output==='string'&&'failed'in trace.result&&typeof trace.result.failed==='boolean'&&<><Typography variant="body2">Result status: {trace.result.failed?'Failed':'Succeeded'}</Typography><Typography sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{trace.result.output}</Typography></>}
        <details><summary>View Structured Result</summary><Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(trace.result,null,2)}</Typography></details>
       </>:<Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{trace.result===undefined||trace.result===null?'No recorded result':typeof trace.result==='string'?trace.result:JSON.stringify(trace.result)}</Typography>}
-      {trace.historyAvailable?<Button onClick={()=>{setHistoryOpen(true);void history.refetch();}}>View Retained History</Button>:<Typography>Retained history is unavailable.</Typography>}
+      {trace.historyAvailable?<Button disabled={history.isFetching} onClick={()=>{historyRequested.current=true;setHistoryOpen(true);void history.refetch();}}>View Retained History</Button>:<Typography>Retained history is unavailable.</Typography>}
       {historyOpen&&trace.historyAvailable&&<Stack spacing={1}>
        {history.isFetching&&<Typography role="status">Loading retained history…</Typography>}
        {history.error&&<Alert severity="error">{history.error.message}</Alert>}
