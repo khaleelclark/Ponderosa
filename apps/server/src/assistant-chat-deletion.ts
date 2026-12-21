@@ -25,6 +25,19 @@ export function createAssistantChatDeletion(options: {
   const affectedAgents = store.sqlite.prepare(
     "SELECT id, title FROM agents WHERE conversation_id=? AND project_id=? AND deleted_at IS NULL ORDER BY id LIMIT 101");
   const archive = store.sqlite.prepare("SELECT 1 FROM chat_archives WHERE conversation_id=?");
+  const queuedWork = store.sqlite.prepare(`
+    SELECT 1 FROM agent_activations WHERE project_id=@projectId AND scope_key='conversation:' || @chatId
+      AND state IN ('pending','retry_pending','attached')
+    UNION ALL
+    SELECT 1 FROM agents a JOIN agent_activations activation ON activation.agent_id=a.id
+      AND activation.project_id=a.project_id
+    WHERE a.project_id=@projectId AND a.conversation_id=@chatId AND a.deleted_at IS NULL
+      AND activation.state IN ('pending','retry_pending','attached')
+    UNION ALL
+    SELECT 1 FROM communication_v4_next_run_deliveries delivery
+      JOIN communication_v4_next_run_recipients recipient ON recipient.delivery_id=delivery.id
+    WHERE delivery.project_id=@projectId AND delivery.conversation_id=@chatId AND recipient.state='pending'
+    LIMIT 1`);
   const currentAssistant = (agentId: string, chatId: string) => {
     const assistant = outputApps.status().app;
     return assistant?.agentId === agentId && assistant.chatId === chatId ? assistant : undefined;
@@ -47,6 +60,9 @@ export function createAssistantChatDeletion(options: {
       if (store.sqlite.prepare(`SELECT 1 FROM agents a JOIN scheduler_runs r ON r.agent_id=a.id
         WHERE a.conversation_id=? AND r.status IN ('leased','running') LIMIT 1`).get(id)) {
         throw refusal("Stop active Agents before reviewing deletion of this Chat.");
+      }
+      if (queuedWork.get({ projectId: owner.projectId, chatId: id })) {
+        throw refusal("A selected Chat has queued work. Finish or cancel that work before reviewing deletion.");
       }
       const requestIds = (openRequests.all(id) as { id: string }[]).map(row => row.id);
       const decisions = workspace.listDecisions({ conversationId: id, status: "pending" }).map(item => item.id).sort();
@@ -186,18 +202,24 @@ export function assistantDeletionRequiresApproval(
   store: AgentStore, workspace: WorkspaceStore, coordination: CoordinationV3Store,
   agentId: string, runId: string,
 ): boolean {
-  const assistant = workspace.getPreferences().outputApps?.speakerAgentId;
-  if (!assistant) return false;
+  const roles = workspace.getPreferences().outputApps;
+  const assistant = roles?.speakerAgentId;
 
+  const runExists = store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND agent_id=?");
   const requestOrigin = store.sqlite.prepare(`
     SELECT r.requester_agent_id AS agentId, r.origin_run_id AS runId,
-      relay.source_agent_id AS relayedBy
+      r.communication_event_id AS communicationId,
+      relay.source_agent_id AS relayAgentId, relay.source_run_id AS relayRunId
     FROM coordination_requests r
     LEFT JOIN workspace_agent_actions relay ON relay.id=r.communication_event_id AND relay.operation='start_work'
+      AND json_extract(relay.result_json,'$.actionId')=relay.id
+      AND json_extract(relay.result_json,'$.communicationId')=r.communication_event_id
       AND json_extract(relay.result_json,'$.requestId')=r.id
       AND json_extract(relay.result_json,'$.agentId')=r.recipient_agent_id
       AND json_extract(relay.result_json,'$.chatId')=r.conversation_id
       AND json_extract(relay.result_json,'$.projectId')=r.project_id
+      AND json_extract(relay.result_json,'$.sourceAgentId')=relay.source_agent_id
+      AND json_extract(relay.result_json,'$.sourceRunId')=relay.source_run_id
     WHERE r.id=? AND r.recipient_agent_id=?
   `);
   const pending = [{ agentId, runId }];
@@ -205,15 +227,30 @@ export function assistantDeletionRequiresApproval(
   while (pending.length) {
     const current = pending.pop()!;
     if (current.agentId === assistant) return true;
-    if (seen.has(current.runId)) continue;
-    // An unusually deep lineage needs confirmation before granting deletion.
-    if (seen.size >= 100) return true;
-    seen.add(current.runId);
+    // An earlier Output designation can outlive the current Assistant speaker.
+    // Require approval when a delegated ancestor's role has since changed.
+    if (current.runId !== runId && (roles?.agentEpochs?.[current.agentId] ?? 0) > 0) return true;
+    const key = JSON.stringify([current.agentId, current.runId]);
+    if (seen.has(key)) continue;
+    // Incomplete or unusually deep delegated provenance cannot grant automatic deletion.
+    if (seen.size >= 100 || !runExists.get(current.runId, current.agentId)) return true;
+    seen.add(key);
     for (const requestId of coordination.requestIdsAttachedToRun(current.runId, current.agentId)) {
-      const source = requestOrigin.get(requestId, current.agentId) as
-        { agentId: string | null; runId: string | null; relayedBy: string | null } | undefined;
-      if (source?.agentId === assistant || source?.relayedBy === assistant) return true;
-      if (source?.agentId && source.runId) pending.push({ agentId: source.agentId, runId: source.runId });
+      const source = requestOrigin.get(requestId, current.agentId) as {
+        agentId: string | null; runId: string | null; communicationId: string | null;
+        relayAgentId: string | null; relayRunId: string | null;
+      } | undefined;
+      // A Request attached for a requester answering its worker does not
+      // confer the worker's own authority upon that requester.
+      if (!source) continue;
+      if (source.relayAgentId && source.relayRunId) {
+        pending.push({ agentId: source.relayAgentId, runId: source.relayRunId });
+      } else if (source.communicationId?.startsWith("workspace:")) {
+        return true;
+      }
+      if (source.agentId === assistant) return true;
+      if (source.agentId && source.runId) pending.push({ agentId: source.agentId, runId: source.runId });
+      else if (source.agentId || source.runId) return true;
     }
   }
   return false;

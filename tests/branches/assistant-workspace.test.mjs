@@ -648,9 +648,10 @@ test('Assistant Chat deletion uses one exact Decision and resumes the approved b
  let store;
  await withFixture(t, async f => {
   const app = await assistant(f);
-  const [single, first, second, stale, declined, pending, untouched] = await Promise.all(
-   ['Single', 'Batch first', 'Batch second', 'Stale review', 'Declined', 'Unanswered', 'Unrelated'].map(title => f.createChat(title)));
+  const [single, first, second, stale, declined, pending, untouched, queued, queuedSibling] = await Promise.all(
+   ['Single', 'Batch first', 'Batch second', 'Stale review', 'Declined', 'Unanswered', 'Unrelated', 'Queued change', 'Queued sibling'].map(title => f.createChat(title)));
   const affected = await f.createIdleAgent(first, 'Reviewed Agent');
+  const queuedAgent = await f.createIdleAgent(queued, 'Queued worker');
   const decisionUrl = id => `/api/branches/engine/decisions/${id}/respond`;
   const decisionStatus = id => `/api/branches/engine/decisions?id=${id}`;
   const batchId = id => 'assistant-chat-deletion:' + id;
@@ -666,7 +667,8 @@ test('Assistant Chat deletion uses one exact Decision and resumes the approved b
    assert.equal((await createPlan(session, [{ id: app.chatId }])).status, 409);
    plans = { batch, single: f.ok(await createPlan(session, [single])),
     stale: f.ok(await createPlan(session, [stale, untouched])), declined: f.ok(await createPlan(session, [declined])),
-    pending: f.ok(await createPlan(session, [pending])) };
+    pending: f.ok(await createPlan(session, [pending])),
+    queued: f.ok(await createPlan(session, [queued, queuedSibling])) };
   });
   const [decision] = f.ok(await f.api('GET', decisionStatus(plans.batch.decisionId)));
   assert.equal(decision.blocking, false);
@@ -678,7 +680,7 @@ test('Assistant Chat deletion uses one exact Decision and resumes the approved b
   const inbox = '/api/branches/engine/notifications';
   const open = await f.api('GET', inbox);
   assert.equal(f.ok(open).items.filter(item => item.decision?.id === decision.id).length, 1);
-  assert.equal(f.ok(open).openActionCount, 5);
+  assert.equal(f.ok(open).openActionCount, 6);
   for (const chat of [single, first, second, stale, declined, pending]) assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
 
   await run(f, store, app, async session => {
@@ -693,6 +695,19 @@ test('Assistant Chat deletion uses one exact Decision and resumes the approved b
   assert.ok(store.getAgent(staleWorker.id));
   assert.equal(store.getConversationDeletionReceipt(stale.id), undefined);
   assert.equal(store.getConversationDeletionReceipt(untouched.id), undefined, 'one stale member refuses the whole batch');
+
+  const queuedSource = randomUUID();
+  new CoordinationV3Store(store.sqlite).enqueueMessageActivation({
+   projectId: queued.projectId, agentId: queuedAgent.id, scopeKey: 'conversation:' + queued.id,
+   messageId: queuedSource, kind: 'ordinary', dispatchPolicy: 'next_run', payload: { text: 'New queued work after review' },
+   now: '2090-01-01T00:00:00.000Z',
+  });
+  await run(f, store, app, async session => assert.equal((await createPlan(session, [queued])).status, 409));
+  f.ok(await f.api('POST', decisionUrl(plans.queued.decisionId), { optionId: 'approve' }));
+  await until(() => store.sqlite.prepare("SELECT count(*) n FROM chat_deletion_batch_members WHERE batch_id=? AND refusal LIKE '%queued work%'")
+   .get(batchId(plans.queued.decisionId)).n === 2, 'post-review queued work refused the entire batch');
+  for (const chat of [queued, queuedSibling]) assert.equal(store.getConversationDeletionReceipt(chat.id), undefined);
+  assert.ok(store.getAgent(queuedAgent.id));
 
   if (webDist) {
    const origin = await f.listen();
@@ -733,7 +748,7 @@ test('Assistant Chat deletion uses one exact Decision and resumes the approved b
   const replay = f.ok(await f.api('POST', decisionUrl(decision.id), { optionId: 'approve' }));
   assert.deepEqual(replay.response, authorized.response);
   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM chat_deletion_batch_members WHERE batch_id=?').get(batchId(decision.id)).n, 2);
-  for (const chat of [stale, declined, pending, untouched]) assert.ok(store.getConversation(chat.id));
+  for (const chat of [stale, declined, pending, untouched, queued, queuedSibling]) assert.ok(store.getConversation(chat.id));
   assert.equal(store.getAgent(affected.id), undefined);
   const completion = await until(async () => f.ok(await f.api('GET', inbox)).items
    .filter(item => item.dedupeKey === 'chat-deletion-batch:' + batchId(decision.id)).length || false, 'completion notice');
@@ -809,4 +824,40 @@ test('Assistant and delegated Agent deletion require a plan-bound approval even 
   });
   assert.equal(store.getAgent(ordinaryChild.id), undefined);
  }, { storeFactory: dir => store = new AgentStore(dir) });
+});
+
+test('automatic deletion stays gated through an indirect durable workspace relay', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f), middleChat=await f.createChat('Middle relay'), leafChat=await f.createChat('Final relay');
+  const middle=await f.createIdleAgent(middleChat,'Middle worker'), leaf=await f.createIdleAgent(leafChat,'Final manager');
+  const child=await f.createIdleAgent(leafChat,'Protected child',leaf.id);
+  f.ok(await f.api('PATCH',`/api/agents/${leaf.id}`,{managementPermissions:{allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false}}));
+  let finalPlan, issue, middleRelay;
+  f.plans.set(leaf.id,[{output:false,run:async session=>{
+   try {
+    finalPlan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(finalPlan.approvalStatus,'pending');
+    assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:finalPlan.planId})).status,409);
+   } catch(error){issue=error;}
+  }}]);
+  f.plans.set(middle.id,[{output:false,run:async session=>{
+   try{
+    middleRelay=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+     chatId:leafChat.id,agentId:leaf.id,text:'Controlled indirect relay',idempotencyKey:randomUUID(),
+    }));
+   }catch(error){issue=error;}
+  }}]);
+  await run(f,store,app,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+   chatId:middleChat.id,agentId:middle.id,text:'Controlled first relay',idempotencyKey:randomUUID(),
+  })));
+  await until(()=>issue||finalPlan,'indirect relay approval');
+  if(issue)throw issue;
+  assert.ok(finalPlan.approvalDecisionId);
+  await until(()=>middleRelay,'middle workspace receipt');
+  assert.equal(middleRelay.sourceAgentId,middle.id);
+  assert.equal(store.sqlite.prepare("SELECT source_run_id FROM workspace_agent_actions WHERE id=?").get(middleRelay.actionId).source_run_id,middleRelay.sourceRunId);
+  assert.ok(store.getAgent(child.id));
+  assert.equal(store.sqlite.prepare('SELECT 1 FROM agent_deletion_tombstones WHERE agent_id=?').get(child.id),undefined);
+ },{storeFactory:dir=>store=new AgentStore(dir)});
 });
