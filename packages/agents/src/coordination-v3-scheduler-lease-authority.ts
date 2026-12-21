@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { CoordinationRequestState } from "@ponderosa/core";
 import { stableJson } from "./coordination-v3-canonical-json.js";
-import { interruptedProviderSwitchSourceIds, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
+import { interruptedProviderSwitchSourceIds, openWorkerQuestionSql, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
 import type { CoordinationV3ActivationLifecycleAuthority } from "./coordination-v3-activation-lifecycle-authority.js";
 import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
 import type { CoordinationV3StoreSupport } from "./coordination-v3-store-support.js";
@@ -36,6 +36,13 @@ const assistantTaskWakeEligible = (alias: string) => `(${alias}.kind <> 'assista
     AND task.wake_activation_id=${alias}.id AND task.project_id=${alias}.project_id AND task.agent_id=${alias}.agent_id
     AND ${alias}.scope_key='conversation:'||task.conversation_id AND task.state IN ('open','waiting')
 ))`;
+
+// A replacement opened to unblock a worker first delivers the exact question.
+const settingsQuestionTargetSql = `(SELECT wake.id FROM activation_sources binding
+  JOIN agent_activations wake ON wake.id = binding.source_id
+  WHERE binding.activation_id = r.continuation_activation_id AND binding.source_kind = 'settings_transition_question'
+    AND wake.agent_id = r.agent_id AND wake.project_id = r.project_id AND wake.scope_key = r.scope_key
+    AND wake.state IN ('pending','retry_pending') AND ${openWorkerQuestionSql('wake')})`;
 
 export class CoordinationV3SchedulerLeaseAuthority {
   constructor(
@@ -242,12 +249,15 @@ export class CoordinationV3SchedulerLeaseAuthority {
             SELECT 1 FROM context_rollovers r
             JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
             JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
-            JOIN agent_activations target ON target.id=json_extract(h.payload_json,'$.settingsTransition.activationId')
+            JOIN agent_activations target ON target.id=COALESCE(${settingsQuestionTargetSql},
+              json_extract(h.payload_json,'$.settingsTransition.activationId'))
             WHERE r.project_id=a.project_id AND r.agent_id=a.agent_id AND r.scope_key=a.scope_key
               AND r.state='completed' AND r.completion_reason='replacement_verified'
               AND json_type(h.payload_json,'$.settingsTransition.targetSystemPromptHash')='text'
-              AND target.id<>a.id AND target.state IN ('pending','retry_pending') AND target.available_at<=?
-              AND NOT ${settingsTransitionActivationHoldSql('target')}
+              AND target.id<>a.id AND target.state IN ('pending','retry_pending') AND
+                (EXISTS (SELECT 1 FROM activation_sources binding WHERE binding.activation_id=r.continuation_activation_id
+                  AND binding.source_kind='settings_transition_question' AND binding.source_id=target.id)
+                 OR target.available_at<=? AND NOT ${settingsTransitionActivationHoldSql('target')})
               AND NOT ${chatArchiveActivationSql('target')}
               AND ${assistantTaskWakeEligible('target')}
               AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=target.id
@@ -446,7 +456,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
         WHERE r.project_id=? AND r.agent_id=? AND r.state='completed' AND r.completion_reason='replacement_verified'
           AND json_type(h.payload_json,'$.settingsTransition.targetSystemPromptHash')='text'
-          AND json_extract(h.payload_json,'$.settingsTransition.activationId')=? LIMIT 1`)
+          AND COALESCE(${settingsQuestionTargetSql},json_extract(h.payload_json,'$.settingsTransition.activationId'))=? LIMIT 1`)
         .get(candidate.projectId,candidate.agentId,activation.id));
       const isReviewedSteering = (activation: ActivationRow) => Boolean(this.sqlite.prepare(
         "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'"

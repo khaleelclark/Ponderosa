@@ -435,8 +435,11 @@ export function createCoordinationScheduler(
     });
     const accepted = response.statusCode >= 200 && response.statusCode < 300;
     const retryable = response.statusCode === 409 || response.statusCode === 429 || response.statusCode >= 500;
-    if (response.statusCode === 409 && response.headers["content-type"]?.includes("application/json") && response.json<{ claimReturned?: boolean }>().claimReturned === true) {
-      return { accepted: false, claimReturned: true, error: response.body };
+    if (response.statusCode === 409 && response.headers["content-type"]?.includes("application/json")) {
+      const result = response.json<{ claimReturned?: boolean; claimOwnershipChanged?: boolean }>();
+      if (result.claimReturned === true || result.claimOwnershipChanged === true) {
+        return { accepted: false, claimReturned: result.claimReturned, claimOwnershipChanged: result.claimOwnershipChanged, error: response.body };
+      }
     }
     return {
       accepted,

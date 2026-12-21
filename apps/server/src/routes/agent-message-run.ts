@@ -72,6 +72,7 @@ import {
 } from "./conversation-deliveries.js";
 import { cleanupRuntimeAttachments } from "../runtime-attachments.js";
 import { leaseAgentDelivery, leaseConversationDelivery } from "../delivery-leases.js";
+import { returnUnpreparedContractClaim, transitionFingerprint } from "../context-transition-admission.js";
 import { prepareAgentRun, PromptContractAdmissionChanged } from "./agent-run-preparation.js";
 import { startProviderRunExecution } from "./provider-run-executor.js";
 import { canonicalDefaultReplyRoute } from "../required-reply-route.js";
@@ -1096,6 +1097,23 @@ export function registerAgentMessageRunRoute(
       }
 
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
+      const contractContext = { app, store, workspace, coordinationV3 };
+      const returnContractClaim = (error: PromptContractAdmissionChanged) => {
+        const returned = returnUnpreparedContractClaim(contractContext, {
+          projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,
+        });
+        publishCoordinationV3Changed(agent.id);
+        notifyScheduler();
+        return returned
+          ? { error: error.message, queued: true, claimReturned: true }
+          : { error: "The scheduler claim changed during preparation.", claimOwnershipChanged: true };
+      };
+      const primaryActivation = sourceActivations[0];
+      const preflightSession = internalV3Dispatch && primaryActivation &&
+        !primaryActivation.kind.startsWith("context_rollover_") ? store.resumeSessionState(agent.id)?.sessionId : undefined;
+      const readPreflightContract = preflightSession && primaryActivation ?
+        () => transitionFingerprint(contractContext, agent.projectId, agent.id, primaryActivation.id) : undefined;
+      const preflightContract = readPreflightContract?.();
       let preparedRun: Awaited<ReturnType<typeof prepareAgentRun>>;
       try { preparedRun = await prepareAgentRun(runContext, {
         agent,
@@ -1124,10 +1142,7 @@ export function registerAgentMessageRunRoute(
         requestedSourceChannel: request.body.sourceChannel,
       }); } catch(error) {
         if(error instanceof PromptContractAdmissionChanged && internalV3Dispatch && v3SchedulerRunId && v3FencingToken!==undefined) {
-          coordinationV3.deferUninjectedRun(v3SchedulerRunId,v3FencingToken);
-          publishCoordinationV3Changed(agent.id);
-          notifyScheduler();
-          return reply.code(409).send({error:error.message,queued:true,claimReturned:true});
+          return reply.code(409).send(returnContractClaim(error));
         }
         throw error;
       }
@@ -1254,13 +1269,17 @@ export function registerAgentMessageRunRoute(
       const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
       try {
         assertOrdinaryResumeCurrent?.();
+        // Resource admission can yield after preparation and before durable input.
+        if (resumeSessionId && resumeSessionId === preflightSession && readPreflightContract?.() !== preflightContract) {
+          throw new PromptContractAdmissionChanged(
+            "Settings or access changed during final admission. The original work remains queued.",
+          );
+        }
       } catch (error) {
         if (!(error instanceof PromptContractAdmissionChanged)) throw error;
-        coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
+        const response = returnContractClaim(error);
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
-        publishCoordinationV3Changed(agent.id);
-        notifyScheduler();
-        return reply.code(409).send({ error: error.message, queued: true, claimReturned: true });
+        return reply.code(409).send(response);
       }
       try {
         coordinationV3.markRunStarted(runId, v3FencingToken!);

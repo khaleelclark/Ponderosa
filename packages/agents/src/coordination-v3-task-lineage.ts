@@ -46,6 +46,23 @@ function delegationOriginsCte(candidateWhere: string, pending = false): string {
     )`;
 }
 
+/** Match a canonical, still-open worker question to the exact lead wake. */
+export function openWorkerQuestionSql(wake: string): string {
+  return `(${wake}.kind = 'coordination_question' AND EXISTS (
+    SELECT 1 FROM activation_sources source
+    JOIN coordination_request_updates question ON question.id = source.source_id AND question.kind = 'question'
+    JOIN coordination_requests request ON request.id = question.request_id AND request.open_question_update_id = question.id
+    WHERE source.activation_id = ${wake}.id AND source.source_kind = 'request_update'
+      AND request.state = 'awaiting_answer' AND request.project_id = ${wake}.project_id
+      AND request.requester_agent_id = ${wake}.agent_id AND ${wake}.scope_key = 'conversation:' || request.conversation_id
+      AND question.actor_kind = 'agent' AND question.actor_id = request.recipient_agent_id
+      AND request.id = json_extract(${wake}.payload_json, '$.requestId')
+      AND question.id = json_extract(${wake}.payload_json, '$.inReplyToUpdateId')
+      AND NOT EXISTS (SELECT 1 FROM coordination_question_suspensions suspension
+        WHERE suspension.question_update_id = question.id AND suspension.state = 'open')
+  ))`;
+}
+
 export function delegationOriginsForActivation(sqlite: Database.Database, activationId: string): string[] {
   return (sqlite.prepare(`${delegationOriginsCte("id=?")}
     SELECT DISTINCT origin_run_id AS id FROM delegation_origins`)

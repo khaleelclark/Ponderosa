@@ -4,9 +4,12 @@ import { createHash } from 'node:crypto';
 import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { inertCodex } from '../shared/inert-codex.mjs';
+import { ResourceAdmission } from '../../apps/server/dist/resource-admission.js';
 
-for (const mode of ['settled','open join','open decision','race']) test(`three-worker Chat handoff (${mode})`, {timeout:90_000}, async t=>{
- const waitForLastWorker=mode.startsWith('open');
+for (const mode of ['settled','open join','open decision','worker question','race','late race']) test(`three-worker Chat handoff (${mode})`, {timeout:90_000}, async t=>{
+ const workerQuestion=mode==='worker question';
+ const racing=mode.endsWith('race');
+ const waitForLastWorker=mode.startsWith('open')||workerQuestion;
  let store,native;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Three-worker Chat handoff');
@@ -38,7 +41,7 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
    mode:'text',question:'How should the failed result be described?',blocking:true,
   },true):undefined;
   const finishWorker=async index=>tool(workerThreads[index],'ponderosa_update_request',{
-   kind:waitForLastWorker&&index===2?'failed':'completed',text:`Exact report ${index+1} earned.`,
+   kind:waitForLastWorker&&!workerQuestion&&index===2?'failed':'completed',text:`Exact report ${index+1} earned.`,
   });
   for(const index of waitForLastWorker?[1,0]:[2,1,0]){
    if(mode==='race'&&index===1){
@@ -50,28 +53,43 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
   const wakes=()=>store.sqlite.prepare("SELECT id,kind,state FROM agent_activations WHERE agent_id=? AND kind LIKE 'coordination_join_%' ORDER BY rowid").all(lead.id);
   assert.equal(wakes().length,waitForLastWorker?2:3);
   assert.ok(wakes().every(wake=>wake.state==='pending'));
-  let racedRun,holdReplacement=mode==='settled';
-  if(mode==='race'||holdReplacement){
+  let racedRun,holdReplacement=mode==='settled'||workerQuestion;
+  if(racing||holdReplacement){
    const lease=CoordinationV3Store.prototype.leaseNextRun;
    CoordinationV3Store.prototype.leaseNextRun=function(...args){
     if(holdReplacement&&store.sqlite.prepare(`SELECT 1 FROM context_rollovers
      WHERE agent_id=? AND continuation_activation_id=? AND state='continuation_ready'`).get(lead.id,args[0].expectedActivationId??null))return undefined;
     const claim=lease.apply(this,args);
-    if(mode==='race'&&!racedRun&&claim?.agentId===lead.id&&claim.activations.some(activation=>activation.kind==='coordination_join_satisfied')){
+    if(racing&&!racedRun&&claim?.agentId===lead.id&&claim.activations.some(activation=>activation.kind==='coordination_join_satisfied')){
      racedRun=claim.runId;
-     store.updateConversation(chat.id,{instructions:'New standing guidance for synthesis.'});
+     if(mode==='race')store.updateConversation(chat.id,{instructions:'New standing guidance for synthesis.'});
     }
     return claim;
    };
    t.after(()=>{CoordinationV3Store.prototype.leaseNextRun=lease;});
   }
-  if(mode!=='race')f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'New standing guidance for synthesis.'}));
+  if(mode==='late race'){
+   const observe=ResourceAdmission.prototype.observe;
+   let changed=false;
+   ResourceAdmission.prototype.observe=async function(){
+    const atRoute=new Error().stack.includes('at Object.resourceAdmissionHeld');
+    const result=await observe.call(this);
+    if(atRoute&&racedRun&&!changed){
+     changed=true;
+     store.updateConversation(chat.id,{instructions:'New standing guidance for synthesis.'});
+    }
+    return result;
+   };
+   t.after(()=>{ResourceAdmission.prototype.observe=observe;});
+  }
+  if(workerQuestion)f.ok(await f.api('PATCH',`/api/agents/${lead.id}`,{role:'New standing guidance for synthesis.'}));
+  else if(!racing)f.ok(await f.api('PATCH',`/api/conversations/${chat.id}`,{instructions:'New standing guidance for synthesis.'}));
   await native.sendAnswer('Await or integrate the three reports.',leadThread);
   const handoff=await nextTurn(5,'old-thread handoff before any join wake');
   assert.equal(handoff.params.threadId,leadThread);
   assert.doesNotMatch(JSON.stringify(handoff),/Exact report [1-3] earned/);
   await native.sendAnswer('Retain the objective; findings are tracked as canonical Requests.',leadThread);
-  if(holdReplacement){
+  if(holdReplacement&&!workerQuestion){
    await until(()=>store.sqlite.prepare("SELECT id FROM context_rollovers WHERE agent_id=? AND state='continuation_ready'").get(lead.id),'durable replacement admission',12_000);
    await f.settled(lead.id);
    await f.reopen();
@@ -86,9 +104,22 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
    assert.equal(health.status,decision?'needs_decision':'waiting');
    if(!decision)assert.deepEqual(health.phase.requestIds,[assignments[2]]);
    assert.equal((await turns()).length,5);
-   // The third worker reports failure while the durable handoff owns the old context.
-   await finishWorker(2);
-   await f.settled(workers[2].id);
+   if(workerQuestion){
+    await tool(workerThreads[2],'ponderosa_update_request',{requestId:assignments[2],question:'Which exact synthetic category should I use?'});
+    await f.settled(workers[2].id);
+    const request=store.sqlite.prepare("SELECT state,open_question_update_id FROM coordination_requests WHERE id=?").get(assignments[2]);
+    assert.equal(request.state,'awaiting_answer');
+    assert.ok(request.open_question_update_id);
+    await until(()=>store.sqlite.prepare("SELECT 1 FROM context_rollovers WHERE agent_id=? AND state='continuation_ready'").get(lead.id),
+     'verified question permits replacement admission',12_000);
+    await f.reopen();
+    assert.equal((await turns()).length,5);
+    holdReplacement=false;
+   }else{
+    // The third worker reports failure while the durable handoff owns the old context.
+    await finishWorker(2);
+    await f.settled(workers[2].id);
+   }
    if(decision){
     await f.reopen();
     assert.equal(store.sqlite.prepare("SELECT state FROM context_rollovers WHERE agent_id=?").get(lead.id).state,'session_retiring');
@@ -102,9 +133,40 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
   assert.ok(wakes().every(wake=>wake.state==='pending'));
   await native.sendAnswer('Reconstructed and verified.',replacement.params.threadId);
   const delivered=[];
+  let next=7;
+  if(workerQuestion){
+   const question=await nextTurn(next++,'exact question after replacement verification');
+   const prompt=JSON.stringify(question);
+   assert.equal(question.params.threadId,replacement.params.threadId);
+   assert.match(prompt,/Which exact synthetic category should I use/);
+   assert.doesNotMatch(prompt,/Exact report [1-3] earned|Queued instruction: include failure explicitly/);
+   const questionId=store.sqlite.prepare('SELECT open_question_update_id FROM coordination_requests WHERE id=?').get(assignments[2]).open_question_update_id;
+   assert.ok(prompt.includes(questionId)&&prompt.includes(assignments[2]));
+   await tool(replacement.params.threadId,'ponderosa_update_request',{
+    requestId:assignments[2],kind:'answer',inReplyToUpdateId:questionId,text:'Use the approved synthetic category.',
+   });
+   let workerTurn;
+   while(next<=10){
+    const turn=await nextTurn(next++,'worker receives exact correlated answer');
+    const input=JSON.stringify(turn);
+    if(turn.params.threadId===workerThreads[2]){
+     assert.match(input,/Use the approved synthetic category/);
+     workerTurn=turn;
+     break;
+    }
+    const pending=turn.params.input.map(item=>item.text).join('');
+    delivered.push(pending);
+    if(pending.includes('Queued instruction: include failure explicitly.'))await tool(replacement.params.threadId,'ponderosa_message',{intent:'direct_to_user',text:'Failure was explicitly included.'});
+    else await native.sendAnswer('Keeping the exact queued source for the synthesis.',replacement.params.threadId);
+   }
+   assert.ok(workerTurn);
+   await finishWorker(2);
+   const answer=store.sqlite.prepare("SELECT in_reply_to_update_id FROM coordination_request_updates WHERE request_id=? AND kind='answer'").all(assignments[2]);
+   assert.deepEqual(answer,[{in_reply_to_update_id:questionId}]);
+  }
   const allReports=['Exact report 1 earned.','Exact report 2 earned.','Exact report 3 earned.'];
   let published=false;
-  for(let count=7; count<=(waitForLastWorker?11:9); count++){
+  for(let count=next; count<=(workerQuestion?14:waitForLastWorker?11:9); count++){
    const turn=await nextTurn(count,'original queued wake reaches the replacement');
    assert.equal(turn.params.threadId,replacement.params.threadId);
    const prompt=turn.params.input.map(item=>item.text).join('');
@@ -123,8 +185,8 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
   assert.equal(published,true);
   await f.settled(lead.id);
   const rows=store.sqlite.prepare("SELECT id,kind,state FROM agent_activations WHERE agent_id=? ORDER BY rowid").all(lead.id);
-  for(const wake of rows.filter(row=>row.kind.startsWith('coordination_join_')||row.kind==='human_message')){
-   assert.equal(wake.state,'consumed',JSON.stringify(wake));
+  for(const wake of rows.filter(row=>row.kind.startsWith('coordination_join_')||row.kind==='coordination_question'||row.kind==='human_message')){
+   assert.equal(wake.state,wake.kind==='coordination_question'?'cancelled':'consumed',JSON.stringify(wake));
    const acknowledged=store.sqlite.prepare(`SELECT count(*) AS n FROM scheduler_prompt_injections injection
      JOIN json_each(injection.activation_ids_json) member ON member.value=?
      WHERE injection.state='acknowledged'`).get(wake.id);
@@ -133,8 +195,8 @@ for (const mode of ['settled','open join','open decision','race']) test(`three-w
   for (const marker of [...allReports,...(decision?['Exact decision: mark the last result failed.']:[]),...(waitForLastWorker?['Queued instruction: include failure explicitly.']:[])]) {
    assert.equal(delivered.filter(prompt=>prompt.includes(marker)).length,1,marker);
   }
-  assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND status='cancelled'").get(lead.id).n,mode==='race'?1:0);
-  if(mode==='race')assert.deepEqual(store.sqlite.prepare('SELECT status,prompt_injection_state,started_at FROM scheduler_runs WHERE id=?').get(racedRun),
+  assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND status='cancelled'").get(lead.id).n,racing?1:0);
+  if(racing)assert.deepEqual(store.sqlite.prepare('SELECT status,prompt_injection_state,started_at FROM scheduler_runs WHERE id=?').get(racedRun),
    {status:'cancelled',prompt_injection_state:'not_injected',started_at:null});
   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM context_rollovers WHERE agent_id=?').get(lead.id).n,1);
   assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM coordination_requests WHERE requester_agent_id=?').get(lead.id).n,assignments.length);

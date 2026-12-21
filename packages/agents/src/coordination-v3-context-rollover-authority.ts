@@ -20,7 +20,7 @@ import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanoni
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
-import { delegationOriginsForActivation, hasOutstandingDelegation, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import { delegationOriginsForActivation, hasOutstandingDelegation, openWorkerQuestionSql, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { DirectMessageHistoryProof } from "./direct-message-history.js";
 
 const MAX_INTERNAL_ROLLOVER_FAILURE_CHARACTERS = 1_000;
@@ -1208,8 +1208,9 @@ export class CoordinationV3ContextRolloverAuthority {
       if (current.state !== "session_retiring" && current.state !== "failed") throw new Error("context rollover session is not retiring");
       if (hasUnresolvedHumanSteering(this.sqlite, current.sourceRunId)) return current;
       let transition = this.settingsTransition(input.id);
+      const questionWake = transition && this.settingsQuestionWake(current);
       if (transition) {
-        if (this.settingsRetirementWait(current)) return current;
+        if (this.settingsRetirementWait(current, Boolean(questionWake))) return current;
         if (this.hasOutstandingDecisionWait(current)) {
           // Confirmation carries no task sources. The exact answer stays
           // queued until the fresh provider session has been verified.
@@ -1273,6 +1274,8 @@ export class CoordinationV3ContextRolloverAuthority {
         sourceId: current.id,
         now,
       });
+      if (questionWake) this.sqlite.prepare(`INSERT INTO activation_sources (activation_id, source_kind, source_id)
+        VALUES (?, 'settings_transition_question', ?)`).run(activationId, questionWake);
       if (!transition && current.sourceActivationIds.length > 0) {
         const placeholders = current.sourceActivationIds.map(() => "?").join(", ");
         // The continuation executes only its bounded handoff Activation, but
@@ -1353,9 +1356,22 @@ export class CoordinationV3ContextRolloverAuthority {
     }
   }
 
-  private settingsRetirementWait(r: ContextRolloverV3): ContextRolloverV3["retirementWaitReason"] {
+  private settingsQuestionWake(r: ContextRolloverV3): string | undefined {
+    const wakes = pendingTaskWakeIds(this.sqlite, {
+      ...r, originRunIds: taskOriginRunIds(this.sqlite, r.sourceRunId),
+    });
+    const exact = this.sqlite.prepare(`SELECT 1 FROM agent_activations wake
+      WHERE wake.id = ? AND ${openWorkerQuestionSql('wake')} AND ${transitionUnsubmittedActivationSql('wake')}
+        AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id = wake.id
+          AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','settings_transition_reservation_wait'))`);
+    return wakes.find(id => exact.get(id));
+  }
+
+  private settingsRetirementWait(
+    r: ContextRolloverV3, questionAvailable?: boolean,
+  ): ContextRolloverV3["retirementWaitReason"] {
     if (this.hasOutstandingDecisionWait(r, undefined, true)) return "decision";
-    if (this.hasUnsettledDelegation(r)) return "delegation";
+    if (!(questionAvailable ?? Boolean(this.settingsQuestionWake(r))) && this.hasUnsettledDelegation(r)) return "delegation";
     return undefined;
   }
 

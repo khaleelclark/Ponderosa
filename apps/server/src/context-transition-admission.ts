@@ -113,7 +113,9 @@ const transitionToolContracts = [false, true].map(memory => [false, true].map(co
  providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
 )));
 
-export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"workspace">&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
+type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"> & { app: Parameters<typeof localMemoryFor>[0] };
+
+export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
   project=agent&&store.getChatContext(agent.conversationId),memory=localMemoryFor(app),session=store.resumeSessionState(agentId);
  const row=store.sqlite.prepare('SELECT payload_json,state,scope_key,kind FROM agent_activations WHERE id=? AND project_id=? AND agent_id=?').get(activationId,projectId,agentId) as {scope_key:string;kind:string}|undefined;
@@ -189,6 +191,39 @@ function transitionNotice(ctx:TransitionContext,projectId:string,agentId:string,
   if(old&&old.id!==notice.id)ctx.workspace.classifyNotificationAsInternal(old.id);
  }
 }
+const repeatedClaimReturnReason =
+ "Preparation repeatedly found that the saved context no longer matched current settings. The original work remains queued and will be checked again when its context or settings change.";
+
+export function returnUnpreparedContractClaim(ctx: TransitionEvidenceContext & Pick<TransitionContext,"coordinationV3">, input: {
+ projectId: string; agentId: string; runId: string; fencingToken: number;
+}): boolean {
+ const {store,coordinationV3}=ctx;
+ return store.sqlite.transaction(()=>{
+  const claim=store.sqlite.prepare(`SELECT status,fencing_token FROM scheduler_runs
+   WHERE id=? AND agent_id=? AND project_id=?`).get(input.runId,input.agentId,input.projectId) as {status:string;fencing_token:number}|undefined;
+  if(!claim || claim.fencing_token!==input.fencingToken ||
+     ['cancelled','failed','completed','outcome_unknown'].includes(claim.status))return false;
+  const ids=coordinationV3.activationIdsAttachedToRun(input.runId,input.agentId);
+  coordinationV3.deferUninjectedRun(input.runId,input.fencingToken);
+  for(const activationId of ids){
+   const activation=coordinationV3.activation(activationId,input.projectId);
+   if(!activation || activation.agentId!==input.agentId || !['pending','retry_pending'].includes(activation.state))continue;
+   const fingerprint=transitionFingerprint(ctx,input.projectId,input.agentId,activationId);
+   const prior=store.sqlite.prepare(`SELECT source_id FROM activation_sources
+    WHERE activation_id=? AND source_kind='settings_transition_claim_returns'`).get(activationId) as {source_id:string}|undefined;
+   const [previous,count]=prior?.source_id.split(':')??[];
+   const attempts=previous===fingerprint?Number(count)+1:1;
+   store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_claim_returns'")
+    .run(activationId);
+   store.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'settings_transition_claim_returns',?)")
+    .run(activationId,`${fingerprint}:${attempts}`);
+   if(attempts<3 || !coordinationV3.holdSettingsTransitionReservation({...input,activationId,fingerprint}))continue;
+   store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=? WHERE id=?").run(repeatedClaimReturnReason,activationId);
+  }
+  return true;
+ })();
+}
+
 const incompatibleHandoffReason='context rollover handoff contract is incompatible; original accepted context retained';
 const incompatibleHandoffSourceJoins=`
    JOIN agents owner ON owner.id=r.agent_id AND owner.project_id=r.project_id AND owner.deleted_at IS NULL
@@ -264,7 +299,7 @@ export function pollSettingsTransitionReservations(ctx: TransitionContext): void
 /** Fingerprints release only an admission recheck, never a notification. */
 export function reconcileSettingsTransitionReservations(ctx:TransitionContext, pass?: NonNullable<ReturnType<ContextTransitionWake['take']>>){
  if (!pass || pass.maintenance) releaseIncompatibleHandoffs(ctx.store);
- const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state,
+ const rows=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id,a.state,a.last_delivery_error,
     owner.conversation_id AS chat_id, chat.branch_id
   FROM activation_sources held JOIN agent_activations a ON a.id=held.activation_id
   LEFT JOIN agents owner ON owner.id=a.agent_id AND owner.project_id=a.project_id
@@ -272,13 +307,23 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   WHERE held.source_kind='settings_transition_reservation_wait'
     AND a.state IN ('pending','retry_pending','attached','outcome_unknown','cancelled')
     AND NOT ${branchAdmissionHoldActivationSql(ctx.store.sqlite, 'a')}
-  ORDER BY a.id`).all() as Array<{id:string;project_id:string;agent_id:string;state:string;chat_id:string|null;branch_id:string|null}>;
+  ORDER BY a.id`).all() as Array<{id:string;project_id:string;agent_id:string;state:string;last_delivery_error:string|null;chat_id:string|null;branch_id:string|null}>;
  for(const row of pass ? pass.select(rows) : rows)try{
   const old=ctx.workspace.getNotificationByDedupeKey(`settings-transition:${row.id}`);
   if(old&&old.status!=='resolved'&&!old.workContext?.activationIds)transitionNotice(ctx,row.project_id,row.agent_id,row.id,old.body);
   // The notification pass still settles cancelled work. Its reservation has nothing to recheck.
   if(row.state==='cancelled')continue;
-  ctx.coordinationV3.settingsTransitionReservationHeld({projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id)});
+  const stillHeld=ctx.coordinationV3.settingsTransitionReservationHeld({
+   projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id),
+  });
+  if(row.last_delivery_error===repeatedClaimReturnReason){
+   if(stillHeld){
+    const incident=ctx.workspace.getNotificationByDedupeKey(transitionIncidentKey(ctx,row.project_id,row.agent_id,row.id));
+    if(!incident || incident.status==='resolved' || incident.recoveredAt)
+     transitionNotice(ctx,row.project_id,row.agent_id,row.id,repeatedClaimReturnReason);
+   }else ctx.store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=NULL WHERE id=? AND last_delivery_error=?")
+    .run(row.id,repeatedClaimReturnReason);
+  }
  }catch{/* A failed recheck never clears the existing hold. */}
  if (pass && !pass.maintenance) return;
  const terminal=ctx.store.sqlite.prepare(`SELECT DISTINCT a.id,a.project_id,a.agent_id FROM context_rollovers r

@@ -3,7 +3,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {withFixture} from '../shared/fixture.mjs';
+import {withFixture,until} from '../shared/fixture.mjs';
 import {AgentStore,CoordinationV3Store} from '../../packages/agents/dist/index.js';
 import {independentProviderSwitchInput,reconcileSettingsTransitionReservations} from '../../apps/server/dist/context-transition-admission.js';
 
@@ -105,4 +105,55 @@ test('returned scheduler claims back off across Engine restart without spending 
    {state:'attached',delivery_failures:0});
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND status='cancelled' AND prompt_injection_state='not_injected'").get(agent.id).n,3);
  },{startDrained:true,storeFactory:dataDir=>(store=new AgentStore(dataDir))});
+});
+
+for(const persistent of [false,true])test(persistent?'repeated contract returns persist one visible hold and wake after a settings change':'one transient contract return retries under the same settings', {timeout:45_000}, async t=>{
+ const {PromptContractAdmissionChanged}=await import('../../apps/server/dist/routes/agent-run-preparation.js');
+ let store, rejectPreparation=true, ownerId;
+ class ControlledStore extends AgentStore {
+  resumeSessionState(agentId){
+   if(rejectPreparation&&agentId===ownerId&&new Error().stack.includes('at prepareAgentRun ')){
+    if(!persistent)rejectPreparation=false;
+    throw new PromptContractAdmissionChanged('Controlled saved context mismatch');
+   }
+   return super.resumeSessionState(agentId);
+  }
+ }
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Repeated contract refusal');
+  const agent=await f.createIdleAgent(chat,'Claim owner');
+  ownerId=agent.id;
+  await f.send(agent.id,'Retain this exact queued contract task.');
+  const returned=()=>store.sqlite.prepare("SELECT count(*) AS n FROM scheduler_runs WHERE agent_id=? AND status='cancelled' AND prompt_injection_state='not_injected' AND started_at IS NULL").get(agent.id).n;
+  const held=()=>store.sqlite.prepare(`SELECT a.id,a.delivery_failures,a.last_delivery_error FROM agent_activations a
+   JOIN activation_sources source ON source.activation_id=a.id AND source.source_kind='settings_transition_reservation_wait'
+   WHERE a.agent_id=? AND a.state IN ('pending','retry_pending')`).get(agent.id);
+  if(!persistent){
+   await until(()=>f.turns.length===1,'transient mismatch retries',12_000);
+   await f.settled(agent.id);
+   assert.equal(returned(),1);
+   assert.equal(held(),undefined);
+   return;
+  }
+  const before=await until(held,'one persistent hold',12_000);
+  assert.equal(returned(),3);
+  assert.equal(before.delivery_failures,0);
+  assert.match(before.last_delivery_error,/original work remains queued/);
+  const notices=async()=>f.ok(await f.api('GET','/api/notifications')).items.filter(item=>item.agentId===agent.id&&item.body?.includes('Preparation repeatedly'));
+  await until(async()=> (await notices()).length===1,'plain-language notification',12_000);
+  await f.reopen();
+  assert.deepEqual(held(),before);
+  assert.equal(returned(),3);
+  assert.equal(f.turns.length,0);
+  assert.equal((await notices()).length,1);
+  rejectPreparation=false;
+  assert.ok(held(),'the unchanged fingerprint retains the hold');
+  f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{role:'Updated standing settings resolve the mismatch.'}));
+  await until(()=>store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(before.id),'original source consumed',12_000);
+  await f.settled(agent.id);
+  assert.equal(held(),undefined);
+  assert.equal(returned(),3);
+  assert.equal(f.turns.length,1);
+  assert.ok(store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(before.id));
+ },{storeFactory:dataDir=>(store=new ControlledStore(dataDir))});
 });

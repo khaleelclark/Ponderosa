@@ -4,6 +4,7 @@ import type { ActivationTerminalOutcome, CoordinationV3Store, ProviderOperation,
 export interface CoordinationV3DispatchResult {
   accepted: boolean;
   claimReturned?: boolean;
+  claimOwnershipChanged?: boolean;
   retryable?: boolean;
   /** Keep steer-or-run semantics instead of silently converting to Queue. */
   retrySteering?: boolean;
@@ -579,7 +580,7 @@ export class CoordinationV3Scheduler {
     } else {
       this.metrics.rejectedRuns += 1;
       this.metrics.lastDispatchError = result.error ?? "scheduler dispatch rejected";
-      if (result.claimReturned) {
+      if (result.claimReturned || result.claimOwnershipChanged) {
         this.options.onMessageDeliveryChanged?.(lease.agentId);
         return;
       }
