@@ -88,6 +88,7 @@ try {
     const regular = await context.newPage();
     await regular.goto(origin+branchSettings(original));
     const role = regular.getByRole('textbox',{name:'Agent Role',exact:true});
+    const saveRole = regular.getByRole('button',{name:'Save Agent Role',exact:true});
     await role.waitFor();
     assert.equal(await role.inputValue(),saved);
     const changed = `Regular Role changed on ${width}.`;
@@ -95,7 +96,7 @@ try {
     await instructions(dialog).fill(interim);
     const refreshed = page.waitForResponse(response=>new URL(response.url()).pathname==='/api/branches/assistant'&&response.request().method()==='GET'&&response.status()===200);
     await role.fill(changed);
-    await regular.getByRole('button',{name:'Save Agent Role',exact:true}).click();
+    await saveRole.click();
     await regular.waitForFunction(()=>[...document.querySelectorAll('button')].some(button=>button.textContent==='Save Agent Role'&&button.disabled));
     await page.bringToFront();
     await refreshed;
@@ -130,6 +131,51 @@ try {
     dialog = await open();
     await settledValue('','Assistant Instructions');
 
+    // Reverse the race. The regular editor must retain the empty baseline even after a fresh read.
+    await regular.reload({waitUntil:'domcontentloaded'});
+    await role.waitFor();
+    assert.equal(await role.inputValue(),'');
+    const olderDraft = 'Unsaved regular Role from the empty baseline.';
+    const newerRole = 'More recent Assistant Instructions.\nKeep these on conflict.';
+    await role.fill(olderDraft);
+    await page.bringToFront();
+    await instructions(dialog).fill(newerRole);
+    await save(dialog).click();
+    await dialog.getByText('Instructions Saved',{exact:true}).waitFor();
+    assert.equal((await status()).role,newerRole);
+    await regular.bringToFront();
+    const reloadRole = regular.getByRole('button',{name:'Reload Saved Role',exact:true});
+    await reloadRole.waitFor();
+    assert.equal(await role.inputValue(),olderDraft);
+    const staleWrite = regular.waitForResponse(response=>response.request().method()==='PATCH'&&
+      new URL(response.url()).pathname===agentPath(original.agentId));
+    await saveRole.click();
+    const staleResponse = await staleWrite;
+    assert.equal(staleResponse.status(),409);
+    assert.deepEqual(staleResponse.request().postDataJSON(),{role:olderDraft,expectedRole:null});
+    await regular.getByText('Agent Role Needs Review',{exact:true}).waitFor();
+    assert.equal(await role.inputValue(),olderDraft);
+    assert.equal(await saveRole.isDisabled(),true);
+    assert.equal((await status()).role,newerRole);
+
+    const beforeReview = writes.length;
+    await reloadRole.click();
+    await regular.waitForFunction(expected=>Array.from(document.querySelectorAll('textarea'))
+      .some(node=>node.labels?.[0]?.textContent==='Agent Role'&&node.value===expected),newerRole);
+    assert.equal(await saveRole.isDisabled(),true);
+    assert.equal(writes.length,beforeReview,'the review must only read');
+    const reviewedRole = 'Café reviewed in the regular editor.';
+    await role.fill('  '+reviewedRole.replace('é','e\u0301')+'  ');
+    const reviewedWrite = regular.waitForResponse(response=>response.request().method()==='PATCH'&&
+      new URL(response.url()).pathname===agentPath(original.agentId));
+    await saveRole.click();
+    const reviewedResponse = await reviewedWrite;
+    assert.equal(reviewedResponse.status(),200);
+    assert.deepEqual(reviewedResponse.request().postDataJSON(),{role:reviewedRole,expectedRole:newerRole});
+    assert.equal((await status()).role,reviewedRole);
+    await page.bringToFront();
+    await settledValue(reviewedRole,'Assistant Instructions');
+
     if (width===390) {
       const nextBranch = f.ok(await f.api('POST','/api/branches',{name:'Replacement fixture',idempotencyKey:randomUUID()}));
       const nextChat = f.ok(await f.api('POST',`/api/branches/${nextBranch.id}/chats`,{label:'Replacement',defaultEngine:'codex'},{'idempotency-key':randomUUID()}));
@@ -153,9 +199,9 @@ try {
       assert.equal((await status()).role,next.role);
       assert.equal(writes.filter(write=>write.path.endsWith(next.id)).length,0);
     }
-    assert.equal(writes.filter(write=>write.path.startsWith('/api/branches/engine/agents/')).length,width===390?6:5);
+    assert.equal(writes.filter(write=>write.path.startsWith('/api/branches/engine/agents/')).length,width===390?9:8);
     assert.deepEqual(errors,[]);
-    console.log(`PASS ${width}px: normalized role and regular Role round-trip, failed save, refresh and discard, persisted clear${width===390?', in-flight speaker rebind':''}`);
+    console.log(`PASS ${width}px: normalized role and regular Role round-trip, failed save, bidirectional conflict with refresh, explicit review, discard, persisted clear${width===390?', in-flight speaker rebind':''}`);
     await context.close();
   }
 } finally {

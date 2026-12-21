@@ -6,7 +6,7 @@ import {workspaceRead} from "../workspaceAvailability";
 import { NativeRuntimeControls } from "./NativeRuntimeControls";
 import { NativeTaskControls } from "./NativeTaskControls";
 import { NativeHistoryControls } from "./NativeHistoryControls";
-import { chatBrowserOwnerId } from "@ponderosa/core";
+import { chatBrowserOwnerId, normalizeAgentRole } from "@ponderosa/core";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
@@ -46,6 +46,7 @@ import type {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { ApiRequestError } from "../api/types";
 import { publishUpdatedAgent } from "../conversationAgentCache";
 import { queryKeys } from "../queryKeys";
 import { AgentRoleField } from "./AgentRoleField";
@@ -66,30 +67,58 @@ function useAgentSettingsFeedback(agentId:string){
 /** Explicit standing-role editing, shared by Agent Settings and workflow setup. */
 export function AgentRoleSettings({ agent, onSaved }: { agent: AgentDto; onSaved?(): void }): JSX.Element {
   const client = useQueryClient();
-  const feedback=useAgentSettingsFeedback(agent.id);
-  const [role, setRole] = useState(agent.role ?? "");
-  const owner = useRef(agent.id), previousOwner = useRef(agent.id), baseline = useRef(agent.role ?? ""), pending = useRef(false), mounted = useRef(false);
+  const feedback = useAgentSettingsFeedback(agent.id);
+  const [savedRole, setSavedRole] = useState(agent.role ?? null);
+  const [draft, setDraft] = useState<{ value: string; baseline: string | null }>();
+  const [conflict, setConflict] = useState(false);
+  const pending = useRef(false), mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  owner.current = agent.id;
-  useEffect(() => {
-    setRole(current => previousOwner.current !== agent.id || current === baseline.current ? agent.role ?? "" : current);
-    previousOwner.current = agent.id;
-    baseline.current = agent.role ?? "";
-  }, [agent.id, agent.role]);
+  useEffect(() => { setSavedRole(agent.role ?? null); }, [agent.role]);
+  let normalizedRole: string | undefined;
+  let roleError: string | undefined;
+  try { normalizedRole = normalizeAgentRole(draft?.value); }
+  catch (error) { roleError = (error as Error).message; }
+
   const save = useMutation({
-    mutationKey:["agent-role",agent.id],
-    mutationFn: ({ id, role }: { id: string; role: string }) => feedback("role","Agent Role Not Saved",()=>api.updateAgent(id, { role: role || null }),id),
-    onSuccess: (updated, variables) => {
+    mutationKey: ["agent-role", agent.id],
+    mutationFn: ({ id, patch }: { id: string; patch?: { role: string | null; expectedRole: string | null } }) => patch
+      ? feedback("role", "Agent Role Not Saved", () => api.updateAgent(id, patch), id)
+      : feedback("role", "Saved Agent Role Not Loaded", async () => (await api.getAgent(id, 1)).agent, id),
+    onSuccess: (updated, { patch }) => {
       publishUpdatedAgent(client, updated);
-      void client.invalidateQueries({ queryKey: ["branch-agents"] });
-      if (mounted.current && owner.current === variables.id) { baseline.current = updated.role ?? ""; setRole(updated.role ?? ""); onSaved?.(); }
+      if (patch) void client.invalidateQueries({ queryKey: ["branch-agents"] });
+      if (mounted.current) {
+        setSavedRole(updated.role ?? null);
+        setDraft(undefined);
+        setConflict(false);
+        if (patch) onSaved?.();
+      }
+    },
+    onError: (error, { patch }) => {
+      if (mounted.current && patch && error instanceof ApiRequestError && error.status === 409) setConflict(true);
     },
     onSettled: () => { pending.current = false; },
   });
+  const needsReview = Boolean(draft && (conflict || draft.baseline !== savedRole));
+  const submit = (patch?: { role: string | null; expectedRole: string | null }) => {
+    if (pending.current) return;
+    pending.current = true;
+    save.mutate({ id: agent.id, patch });
+  };
   return <Stack spacing={1.5}>
-    <AgentRoleField label="Agent Role" value={role} disabled={save.isPending} onChange={setRole} placeholder="Describe This Agent’s Standing Responsibilities" />
+    <AgentRoleField label="Agent Role" value={draft?.value ?? savedRole ?? ""} disabled={save.isPending} error={roleError}
+      onChange={value => {
+        const baseline = draft ? draft.baseline : savedRole;
+        setDraft(value === (baseline ?? "") && baseline === savedRole && !conflict ? undefined : { value, baseline });
+      }} placeholder="Describe This Agent’s Standing Responsibilities" />
     <MutationErrorDetails title="Agent Role Needs Review" error={save.error}/>
-    <Button variant="contained" disabled={save.isPending || role === (agent.role ?? "")} onClick={() => { if (pending.current) return; pending.current = true; save.mutate({ id: agent.id, role }); }}>{save.isPending ? "Saving…" : "Save Agent Role"}</Button>
+    {needsReview && <Alert severity="warning">
+      Review the current saved Role before saving again. Reloading replaces your draft in this editor.
+      <Button color="inherit" disabled={save.isPending} onClick={() => submit()}>Reload Saved Role</Button>
+    </Alert>}
+    <Button variant="contained" disabled={save.isPending || conflict || !draft || Boolean(roleError)} onClick={() => {
+      if (draft && !roleError) submit({ role: normalizedRole ?? null, expectedRole: draft.baseline });
+    }}>{save.isPending ? (save.variables?.patch ? "Saving…" : "Reloading…") : "Save Agent Role"}</Button>
   </Stack>;
 }
 
