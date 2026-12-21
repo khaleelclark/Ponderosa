@@ -1,4 +1,3 @@
-import { isVoiceRecording } from "../speech/voiceRecording";
 import {productApiPath,productWorkspacePath} from "../../api/productScope.js";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
@@ -631,7 +630,7 @@ export function CommunicationDocumentCard({ document, projectId, fileScope }: { 
 
 type ChatMessageBodyProps = {
   text: string;
-  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds"|"attachments"|"authoredText">;
+  artifactSource?:Pick<MessageDto,"communicationEventId"|"conversationId"|"artifactIds"|"attachments">;
   collaborationRecipients?: readonly CollaborationRecipientDto[];
   agentMentions?: readonly AgentMentionBindingDto[];
   citations?: VerifiedCitationDto[];
@@ -651,12 +650,6 @@ type ChatMessageBodyProps = {
 };
 
 export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
-  if (props.artifactSource?.attachments?.some(isVoiceRecording)) {
-    if (!(props.artifactSource.authoredText ?? props.text).trim() && !props.document) {
-      return <Typography variant="caption" color="text.secondary">No transcript available</Typography>;
-    }
-    return <VoiceTranscript body={props} />;
-  }
   return <MessageText {...props} />;
 }
 
@@ -666,8 +659,33 @@ function VoiceTranscript({ body }: { body: ChatMessageBodyProps }): JSX.Element 
     <Box component="summary" sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}>
       {open ? "Hide Transcript" : "Show Transcript"}
     </Box>
-    {open && <MessageText {...body} />}
+    {open && <MarkdownMessageBody {...body} />}
   </Box>;
+}
+
+function AuthoredMessageText(body: ChatMessageBodyProps): JSX.Element {
+  const recorded = body.artifactSource?.attachments?.filter(attachment =>
+    attachment.mediaType.startsWith("audio/") && typeof attachment.voiceTranscript === "string");
+  if (!recorded?.length) return <MarkdownMessageBody {...body} />;
+
+  let note = body.text;
+  const transcripts: Array<{ id: string; text: string }> = [];
+  // Submit appends the reviewed text in attachment order. Only an exact
+  // suffix is eligible for collapse, so a matching typed note stays visible.
+  const reviewed = recorded.flatMap(attachment => attachment.voiceTranscript
+    ? [{ id: attachment.id, text: attachment.voiceTranscript }]
+    : []);
+  const suffix = reviewed.map(item => item.text).join("\n\n");
+  if (suffix && (note === suffix || note.endsWith("\n\n" + suffix))) {
+    note = note.slice(0, -suffix.length).trimEnd();
+    transcripts.push(...reviewed);
+  }
+  return <>
+    {note.trim() && <MarkdownMessageBody {...body} text={note.trim()} />}
+    {transcripts.map(({ id, text }) => <VoiceTranscript key={id} body={{ ...body, text }} />)}
+    {recorded.every(attachment => attachment.voiceTranscript === "") &&
+      <Typography variant="caption" color="text.secondary">No transcript available</Typography>}
+  </>;
 }
 
 function MessageText(props: ChatMessageBodyProps): JSX.Element {
@@ -679,7 +697,7 @@ function MessageText(props: ChatMessageBodyProps): JSX.Element {
   const text = pointer && props.text.endsWith(pointer)
     ? props.text.slice(0, -pointer.length).replace(/^Message preview \(first [\d,]+ UTF-8 bytes\):\n/u, "")
     : props.text;
-  return <MarkdownMessageBody {...props} text={text} />;
+  return <AuthoredMessageText {...props} text={text} />;
 }
 
 function StoredMarkdownMessage({ document, body }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps }): JSX.Element {
@@ -698,7 +716,7 @@ function StoredMarkdownMessage({ document, body }: { document: CommunicationDocu
     Reply text is unavailable.
   </Alert>;
   return <>
-    <MarkdownMessageBody {...body} text={query.data} collapseLongMessage />
+    <AuthoredMessageText {...body} text={query.data} collapseLongMessage />
     <Button className="chat-text-navigation" size="small" component="a" href={document.downloadUrl} download>
       Download full message
     </Button>

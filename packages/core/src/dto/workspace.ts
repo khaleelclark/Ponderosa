@@ -272,6 +272,7 @@ export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreference
 };
 
 export interface DraftAttachmentDto {
+  voiceTranscript?: string;
   id: string;
   conversationId: string;
   ownerId?: string;

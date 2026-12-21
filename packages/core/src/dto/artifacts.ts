@@ -30,6 +30,17 @@ export function declaredAudioContainer(mediaType: string | undefined): "audio/we
   }
 }
 
+/** Reviewed voice transcript metadata has a separate bounded upload budget. */
+export const MAX_VOICE_TRANSCRIPT_BYTES = 16 * 1024;
+
+export function voiceTranscriptIsValid(transcript: unknown, mediaType: unknown): boolean {
+  return transcript === undefined || (
+    typeof transcript === "string" &&
+    typeof mediaType === "string" && mediaType.startsWith("audio/") &&
+    new TextEncoder().encode(JSON.stringify(transcript)).length <= MAX_VOICE_TRANSCRIPT_BYTES
+  );
+}
+
 export type AssetMediaType = typeof ASSET_MEDIA_TYPES[number];
 
 /** A bounded original-byte asset staged for or associated with a message.
@@ -43,6 +54,8 @@ export interface AssetDto {
   conversationId?: string;
   name: string;
   mediaType: AssetMediaType;
+  /** Present only for recorded voice. Empty means no transcript was supplied. */
+  voiceTranscript?: string;
   size: number;
   width?: number;
   height?: number;

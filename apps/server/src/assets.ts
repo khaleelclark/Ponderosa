@@ -10,7 +10,7 @@ import { ensureSecureDirectory, listSecureDirectory, readSecureFile, removeSecur
 import { decodeHeic, isHeicContainer } from "./heic.js";
 import { hasSamsungImageTrailer, hasXmpMotionPhoto, pngEnd } from "./jpeg-container.js";
 import { validAvif, validGif } from "./image-containers.js";
-import { declaredAudioContainer, type ArtifactDto, type AssetDto } from "@ponderosa/core";
+import { MAX_VOICE_TRANSCRIPT_BYTES, normalizeCanonicalText, declaredAudioContainer, voiceTranscriptIsValid, type ArtifactDto, type AssetDto } from "@ponderosa/core";
 import {
   attachmentsDir,
   MANAGED_ARTIFACT_MAX_BYTES,
@@ -178,7 +178,26 @@ function contentTypeMatches(declared: string | undefined, detected: AssetDto["me
   return normalized === detected || declaredAudioContainer(normalized) === detected;
 }
 
+export function unpackAttachmentUpload(body: Buffer, header: string | string[] | undefined):
+  { body: Buffer; voiceTranscript?: string } {
+  if (header === undefined) return { body };
+  if (typeof header !== "string" || !/^\d{1,5}$/u.test(header) || !Buffer.isBuffer(body)) {
+    throw new AssetError(400, "Invalid voice transcript upload");
+  }
+  const length = Number(header);
+  if (length > MAX_VOICE_TRANSCRIPT_BYTES || length >= body.length) {
+    throw new AssetError(400, "Invalid voice transcript size");
+  }
+  try {
+    const transcript = new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, length));
+    return { body: body.subarray(length), voiceTranscript: normalizeCanonicalText(transcript).trim() };
+  } catch {
+    throw new AssetError(400, "Invalid UTF-8 voice transcript");
+  }
+}
+
 export interface PreparedAssetUpload {
+  voiceTranscript?: string;
   name: string;
   mediaType: AssetDto["mediaType"];
   sha256: string;
@@ -196,6 +215,7 @@ export async function prepareAssetUpload(input: {
   body: Buffer;
   name: unknown;
   declaredType?: string;
+  voiceTranscript?: string;
 }): Promise<PreparedAssetUpload> {
   if (!input.body.length) throw new AssetError(400, "asset body is required");
   if (input.body.length > ASSET_LIMITS.maxFileBytes) {
@@ -205,6 +225,7 @@ export async function prepareAssetUpload(input: {
   const mediaType = detectType(input.body, name);
   if (
     !mediaType
+    || !voiceTranscriptIsValid(input.voiceTranscript, mediaType)
     || !extensionMatches(name, mediaType)
     || !contentTypeMatches(input.declaredType, mediaType)
   ) {
@@ -223,7 +244,7 @@ export async function prepareAssetUpload(input: {
     );
   }
   const sha256 = createHash("sha256").update(input.body).digest("hex");
-  if (!mediaType.startsWith("image/")) return { name, mediaType, sha256 };
+  if (!mediaType.startsWith("image/")) return { name, mediaType, voiceTranscript: input.voiceTranscript, sha256 };
 
   let width: number;
   let height: number;
@@ -330,6 +351,7 @@ function validatePreparedAssetUpload(
     || body.length > ASSET_LIMITS.maxFileBytes
     || prepared.name !== normalizeName(prepared.name)
     || bodyHash !== prepared.sha256
+    || !voiceTranscriptIsValid(prepared.voiceTranscript, prepared.mediaType)
     || detectType(body, prepared.name) !== prepared.mediaType
     || !extensionMatches(prepared.name, prepared.mediaType)
     || !hasStrictImageContainer(body, prepared.mediaType)
@@ -373,7 +395,7 @@ function validateStoredAsset(value: unknown, projectId: string, agentId: string,
   const fields = new Set([
     "id", "projectId", "agentId", "conversationId", "name", "mediaType", "size", "width", "height",
     "sha256", "state", "createdAt", "associatedAt", "originalFile", "previewFile",
-    "url", "downloadUrl", "previewUrl",
+    "url", "downloadUrl", "previewUrl", "voiceTranscript",
   ]);
   if (Object.keys(value as Record<string, unknown>).some((field) => !fields.has(field))) return undefined;
   const names = canonicalFiles(id);
@@ -390,6 +412,7 @@ function validateStoredAsset(value: unknown, projectId: string, agentId: string,
   if (asset.associatedAt !== undefined && (typeof asset.associatedAt !== "string" || !Number.isFinite(Date.parse(asset.associatedAt)))) return undefined;
   if ((asset.state === "associated") !== (asset.associatedAt !== undefined)) return undefined;
   if (!ASSET_LIMITS.acceptedMediaTypes.includes(asset.mediaType as AssetDto["mediaType"])) return undefined;
+  if (!voiceTranscriptIsValid(asset.voiceTranscript, asset.mediaType)) return undefined;
   if (!storedExtensionMatches(asset.name, asset.mediaType as AssetDto["mediaType"])) return undefined;
   const preview = asset.previewFile !== undefined;
   const expected = assetUrls(agentId, id, preview, asset.conversationId);
@@ -433,8 +456,8 @@ export async function removeStagedAssetFiles(
 }
 
 function publicDto(asset: StoredAsset): AssetDto {
-  const { id, agentId, conversationId, name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt } = asset;
-  return { id, agentId, ...(conversationId ? { conversationId } : {}), name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt };
+  const { id, agentId, conversationId, name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt, voiceTranscript } = asset;
+  return { id, agentId, ...(conversationId ? { conversationId } : {}), name, mediaType, size, width, height, url, downloadUrl, previewUrl, sha256, state, createdAt, ...(voiceTranscript === undefined ? {} : { voiceTranscript }) };
 }
 
 type AssetReconciliationGuard = {
@@ -1165,6 +1188,7 @@ export class AssetStore {
     body: Buffer;
     name?: unknown;
     declaredType?: string;
+    voiceTranscript?: string;
     prepared?: PreparedAssetUpload;
   }): Promise<AssetDto> {
     const { projectId, agentId, body } = input;
@@ -1178,6 +1202,7 @@ export class AssetStore {
           body,
           name: input.name,
           declaredType: input.declaredType,
+          voiceTranscript: input.voiceTranscript,
         });
     let replay: StoredAsset | undefined;
     if (input.uploadId) {
@@ -1186,7 +1211,8 @@ export class AssetStore {
       const prior = await this.read(projectId, agentId, input.uploadId);
       if (prior) {
         if (prior.conversationId !== input.conversationId || prior.sha256 !== prepared.sha256 ||
-            prior.name !== prepared.name || prior.mediaType !== prepared.mediaType || prior.size !== body.length) {
+            prior.name !== prepared.name || prior.mediaType !== prepared.mediaType ||
+            prior.voiceTranscript !== prepared.voiceTranscript || prior.size !== body.length) {
           throw new AssetError(409, "Chat upload key already belongs to different content");
         }
         if (!await this.content(projectId, agentId, prior.id, false)) {
@@ -1221,6 +1247,7 @@ export class AssetStore {
         const asset: StoredAsset = {
           id, projectId, agentId, ...(input.conversationId ? { conversationId: input.conversationId } : {}), name, mediaType, size: body.length, width, height,
           sha256: createHash("sha256").update(body).digest("hex"), state: "staged", createdAt,
+          voiceTranscript: prepared.voiceTranscript,
           originalFile, previewFile,
           ...assetUrls(agentId, id, Boolean(previewFile), input.conversationId),
           ...(!input.conversationId && previewFile ? { url: `/api/agents/${encodeURIComponent(agentId)}/attachments/${id}` } : {}),
@@ -1294,6 +1321,7 @@ export class AssetStore {
     const asset: StoredAsset = {
       id, projectId, agentId, ...(input.conversationId ? { conversationId: input.conversationId } : {}), name, mediaType, size: body.length, width, height,
       sha256: prepared.sha256, state: "staged", createdAt,
+      voiceTranscript: prepared.voiceTranscript,
       originalFile, previewFile,
       ...assetUrls(agentId, id, Boolean(previewFile), input.conversationId),
       ...(!input.conversationId && previewFile ? { url: `/api/agents/${encodeURIComponent(agentId)}/attachments/${id}` } : {}),

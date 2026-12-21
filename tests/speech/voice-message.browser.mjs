@@ -59,7 +59,12 @@ try {
       const send = async () => {
         const since = f.turns.length;
         await press(button('Send Message'));
-        await page.waitForURL(chatUrl);
+        try {
+          await page.waitForURL(chatUrl);
+        } catch (error) {
+          console.error('Send errors:', await page.getByRole('alert').allTextContents());
+          throw error;
+        }
         const id = new URL(page.url()).pathname.split('/').at(-1);
         const [agent] = f.ok(await f.api('GET', '/api/conversations/' + id + '/members'));
         await f.settled(agent.id);
@@ -116,7 +121,7 @@ try {
       console.log(`Passed provisional dictation replacement, punctuation, manual edits, pause/resume and navigation (${phone ? 'touch' : 'desktop'})`);
 
       await openDraft();
-      if (!phone) await editor.fill('Separate typed note.');
+      await editor.fill('Separate typed note.');
       await page.evaluate(noSpeech => { window.soundOnly = noSpeech; }, phone);
       await voiceOption('Record Voice Message');
       await button('Finish Recording').waitFor();
@@ -138,6 +143,8 @@ try {
       const fileName = local.suggestedFilename();
       await press(button('Use Recording'));
       await button('Remove ' + fileName).waitFor();
+      await page.reload();
+      await button('Remove ' + fileName).waitFor();
       const first = await send();
       const firstPacket = JSON.stringify(first.turn.input);
       const firstPaths = runtimeAttachmentPaths(first.turn.input.prompt);
@@ -145,15 +152,22 @@ try {
       const firstFiles = first.turn.input.inputFiles?.map(file => file.original.localPath) ?? firstPaths;
       assert.equal((await Promise.all(firstFiles.map(file => readFile(file)))).filter(bytes => bytes.equals(original)).length, 1);
 
+      await page.reload();
       const message = page.getByRole('article').filter({ has: page.getByRole('group', { name: 'Play ' + fileName, exact: true }) });
       await message.waitFor();
       assert.equal(await message.count(), 1);
+      await message.getByText(/Separate typed note\./u).waitFor();
+      assert.equal(firstPacket.split('Separate typed note.').length, 2);
+      const firstRow = f.ok(await f.api('GET', '/api/conversations/' + first.id)).messages.find(row =>
+        row.attachments?.some(attachment => attachment.name === fileName));
+      assert.equal(firstRow.attachments[0].voiceTranscript, phone ? '' : 'Reviewed exact transcript.');
+      assert.equal(firstRow.authoredText, phone ? 'Separate typed note.' : 'Separate typed note.\n\nReviewed exact transcript.');
       if (phone) {
         await message.getByText('No transcript available', { exact: true }).waitFor();
         assert.equal(await message.getByText('Show Transcript', { exact: true }).count(), 0);
       } else {
         assert.equal(firstPacket.split('Reviewed exact transcript.').length, 2);
-        assert.equal(firstPacket.split('Separate typed note.').length, 2);
+
         const show = message.getByText('Show Transcript', { exact: true });
         await show.waitFor();
         assert.ok(!(await message.innerText()).includes('Reviewed exact transcript.'));
@@ -171,6 +185,7 @@ try {
       assert.equal(exported.suggestedFilename(), fileName);
       assert.deepEqual(await readFile(await exported.path()), original);
       await openDraft();
+      await editor.fill('Separate reattachment note.');
       await press(button('Add Attachment Or Capability'));
       await press(page.getByRole('menuitem', { name: /^Files/u }));
       const [chooser] = await Promise.all([
@@ -184,7 +199,7 @@ try {
         await press(remove);
         await page.locator('.ponderosa-composer').evaluate((node, { fileName, bytes }) => {
           const dataTransfer = new DataTransfer();
-          dataTransfer.items.add(new File([new Uint8Array(bytes)], fileName, { type: 'video/webm' }));
+          dataTransfer.items.add(new File([new Uint8Array(bytes)], fileName, { type: 'video/webm;ponderosa-voice-transcript=66616b65' }));
           node.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
         }, { fileName, bytes: [...original] });
         await remove.waitFor();
@@ -193,6 +208,15 @@ try {
       assert.notEqual(second.id, first.id);
       assert.equal(second.turn.input.inputFiles?.[0]?.original.mediaType, 'audio/webm');
       assert.deepEqual(await readFile(second.turn.input.inputFiles[0].original.localPath), original);
+      await page.reload();
+      const reattached = page.getByRole('article').filter({ has: page.getByRole('group', { name: 'Play ' + fileName, exact: true }) });
+      await reattached.getByText(/Separate reattachment note\./u).waitFor();
+      assert.equal(await reattached.getByText(/Show Transcript|No transcript available/u).count(), 0);
+      const secondRow = f.ok(await f.api('GET', '/api/conversations/' + second.id)).messages.find(row =>
+        row.attachments?.some(attachment => attachment.name === fileName));
+      assert.equal(secondRow.attachments[0].voiceTranscript, undefined);
+      assert.equal(secondRow.authoredText, 'Separate reattachment note.');
+      assert.equal(second.turn.input.prompt.split('Separate reattachment note.').length, 2);
       await button('Play Audio').waitFor();
       await press(button('Play Audio'));
       await page.waitForFunction(() => document.querySelector('audio')?.currentTime > 0);

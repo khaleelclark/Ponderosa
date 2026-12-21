@@ -1,3 +1,5 @@
+import { ordinaryAttachmentFile, reviewedVoiceTranscript, voiceRecordingFile } from "../speech/voiceRecording";
+import { normalizeCanonicalText, voiceTranscriptIsValid } from "@ponderosa/core";
 import {useMutationNotification} from "../MutationNotifications";
 import {productApiPath} from "../../api/productScope.js";
 import {
@@ -808,7 +810,7 @@ export function Composer({
     uploadStates: draftUploadStates,
   } = draftAttachments;
   const addFiles = useCallback((candidates: File[]) => {
-    if (!draftMutationLockedRef.current) addDraftFiles(candidates);
+    if (!draftMutationLockedRef.current) addDraftFiles(candidates.map(ordinaryAttachmentFile));
   }, [addDraftFiles]);
   const folderImports = useFolderImports({
     scope: attachmentImportScope,
@@ -2520,10 +2522,13 @@ export function Composer({
           NEW_AGENT_DESTINATION_HANDLE,
         )
       : normalizedDraft;
-    const safeComposedText = composerSubmissionText(
+    const note = composerSubmissionText(
       safeVisibleText,
       usesLocalDraft ? undefined : pastedTextRef.current,
     );
+    // Leave reviewed transcripts on their owning files until this exact
+    // submission captures the note and ordered recordings together.
+    const safeComposedText = [note, ...files.map(reviewedVoiceTranscript)].filter(Boolean).join("\n\n");
     const safeDefaultDestination = safeNewAgentSelected || hasBroadcastMention(safeVisibleText)
       ? undefined
       : destinationMode === "target-required"
@@ -3739,7 +3744,17 @@ export function Composer({
             voiceContext={voiceContext && {...voiceContext, steeringOnly:assistantMessages}}
             recordingContainer={voiceRecordingContainer}
             onActiveChange={handleVoiceCaptureActiveChange}
-            onVoiceAttachment={composerAttachmentsEnabled?file=>{if(draftMutationLockedRef.current)return "The draft is busy. Try attaching again.";const selection=selectComposerFiles(files,[file],assetLimits);if(selection.error)return selection.error;addFiles([file]);return undefined;}:undefined}
+            onVoiceAttachment={composerAttachmentsEnabled ? (file, transcript) => {
+              if (draftMutationLockedRef.current) return "The draft is busy. Try attaching again.";
+              const reviewed = normalizeCanonicalText(transcript ?? "");
+              if (!voiceTranscriptIsValid(reviewed, file.type)) {
+                return "The reviewed transcript is too long. Copy any extra text into the message, then shorten the transcript to attach the recording.";
+              }
+              const selection = selectComposerFiles(files, [file], assetLimits);
+              if (selection.error) return selection.error;
+              addDraftFiles([voiceRecordingFile(file, reviewed)]);
+              return undefined;
+            } : undefined}
             maxRecordingBytes={Math.max(0,Math.min(assetLimits?.maxFileBytes??COMPOSER_MAX_FILE_BYTES,(assetLimits?.maxMessageBytes??COMPOSER_MAX_FILE_BYTES)-files.reduce((sum,file)=>sum+file.size,0)))}
             disabled={disabled || composerLocked || sending}
             onFinalTranscript={insertDictatedText}

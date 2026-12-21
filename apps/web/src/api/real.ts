@@ -1,3 +1,4 @@
+import { attachmentUpload, voiceRecordingFile } from "../components/speech/voiceRecording";
 import { publishChatRemoval } from "../chatRemoval.js";
 import {AgentPackageDownloadRequired,readAgentPackageClipboard} from "../agent-package-clipboard.js";
 import {downloadBlob} from "../downloads.js";
@@ -744,22 +745,24 @@ export const realApi = {
     );
   },
   uploadDraftAttachment(conversationId: string, ownerId: string, file: File, shouldRetry?: () => boolean, uploadKey?: string): Promise<DraftAttachmentDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<DraftAttachmentDto>(`/api/conversations/${encodeURIComponent(conversationId)}/draft-attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
         "x-ponderosa-draft-owner": ownerId,
         ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
-      body: file,
+      body: upload.body,
     }), shouldRetry);
   },
   async downloadDraftAttachment(attachment: DraftAttachmentDto, signal?: AbortSignal): Promise<File> {
     const response = await fetch(productApiPath(attachment.downloadUrl), { cache: "no-store", signal });
     if (!response.ok) throw new ApiRequestError(response.status, `${response.status} ${response.statusText}`);
-    return new File([await response.blob()], attachment.name, { type: attachment.mediaType });
+    const file = new File([await response.blob()], attachment.name, { type: attachment.mediaType });
+    return attachment.voiceTranscript === undefined ? file : voiceRecordingFile(file, attachment.voiceTranscript);
   },
   async deleteDraftAttachment(conversationId: string, ownerId: string, attachmentId: string): Promise<void> {
     const response = await fetch(productApiPath(`/api/conversations/${encodeURIComponent(conversationId)}/draft-attachments/${encodeURIComponent(attachmentId)}?ownerId=${encodeURIComponent(ownerId)}`), { method: "DELETE" });
@@ -1219,26 +1222,28 @@ export const realApi = {
     });
   },
   uploadAttachment(agentId: string, file: File): Promise<AssetDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<AssetDto>(`/api/agents/${encodeURIComponent(agentId)}/attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
       },
-      body: file,
+      body: upload.body,
     }));
   },
   uploadConversationAttachment(conversationId: string, file: File, uploadKey?: string): Promise<AssetDto> {
+    const upload = attachmentUpload(file);
     return retryContendedAttachmentUpload(() => requestJson<AssetDto>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
       method: "POST",
       headers: {
         "content-type": "application/x-ponderosa-attachment",
-        "x-ponderosa-media-type": file.type || "application/octet-stream",
+        ...upload.headers,
         "x-ponderosa-filename": encodeURIComponent(file.name),
         ...(uploadKey ? { "idempotency-key": uploadKey } : {}),
       },
-      body: file,
+      body: upload.body,
     }));
   },
   async deleteConversationAttachment(conversationId: string, attachmentId: string): Promise<void> {

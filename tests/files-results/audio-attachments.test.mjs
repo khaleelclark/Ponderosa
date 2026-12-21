@@ -97,3 +97,28 @@ test('duplicate wire-level Range headers never expose an unchecked multipart res
  assert.equal(response.headers['content-type'],'audio/ogg');
  assert.equal(response.headers['content-range'],undefined);
 }));
+
+test('voice metadata is bound to a draft upload receipt without changing audio bytes', options, t => withFixture(t, async f => {
+ const chat = await f.createChat('Voice transcript draft'), other = await f.createChat('Other draft');
+ const upload = '/api/conversations/' + chat.id + '/draft-attachments';
+ const headers = {
+  'content-type': 'application/octet-stream',
+  'x-ponderosa-filename': 'recording.webm',
+  'x-ponderosa-media-type': 'video/webm',
+  'x-ponderosa-draft-owner': 'voice-review-owner',
+  'idempotency-key': 'a'.repeat(64),
+ };
+ const send = (text, body = webm, name = 'recording.webm') => {
+  const prefix = Buffer.from(text);
+  return f.api('POST', upload, Buffer.concat([prefix, body]), {
+   ...headers, 'x-ponderosa-filename': name, 'x-ponderosa-voice-transcript-bytes': String(prefix.length),
+  });
+ };
+ const first = f.ok(await send('Reviewed café.'));
+ assert.equal(first.voiceTranscript, 'Reviewed café.');
+ assert.deepEqual(f.ok(await send('Reviewed café.')), first);
+ assert.equal((await send('Different transcript.')).status, 409);
+ assert.equal((await send('Reviewed café.', Buffer.from('not audio'), 'wrong.txt')).status, 415);
+ assert.deepEqual((await f.api('GET', first.downloadUrl)).rawBody, webm);
+ assert.equal((await f.api('GET', first.downloadUrl.replace(chat.id, other.id))).status, 404);
+}));
