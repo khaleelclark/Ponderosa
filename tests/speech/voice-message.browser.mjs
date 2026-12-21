@@ -16,7 +16,8 @@ try {
     executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome',
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
-  for (const [phone, long] of [[false, false], [true, false], [false, true], [true, true]]) {
+  const cases = process.env.PONDEROSA_VOICE_ASSISTANT_ONLY ? [[true, true]] : [[false, false], [true, false], [false, true], [true, true]];
+  for (const [phone, long] of cases) {
     const soundOnly = phone && !long;
     const reviewedText = long
       ? 'Long reviewed transcript starts here. ' + 'word '.repeat(3020) + 'End.'
@@ -81,6 +82,80 @@ try {
       const emit = (...results) => page.evaluate(events => window.recognizers.at(-1).emit(...events), results);
       const provisional = page.getByRole('status', { name: 'Provisional dictation' });
 
+      const recordVoice = async (text, withoutSpeech = false) => {
+        await page.evaluate(value => { window.soundOnly = value; }, withoutSpeech);
+        await voiceOption('Record Voice Message');
+        await button('Finish Recording').waitFor();
+        await page.waitForFunction(() => document.body.innerText.includes('0:01'));
+        await press(button('Finish Recording'));
+        await page.getByRole('group', { name: 'Voice Message Preview' }).waitFor();
+        if (withoutSpeech) {
+          await page.getByText(/No transcript was captured/u).waitFor();
+        } else {
+          const transcript = page.getByRole('textbox', { name: 'Message text' });
+          await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(node => node.value === 'Recognized recording.'));
+          await transcript.fill(text);
+        }
+      };
+
+      if (process.env.PONDEROSA_VOICE_ASSISTANT_ONLY || (phone && long)) {
+        const { app } = f.ok(await f.api('POST', '/api/branches/assistant', { initialize: true }));
+        const prior = (await f.detail(app.agentId, '/api/branches/engine')).runs.map(run => run.id);
+        let release;
+        const hold = new Promise(resolve => { release = resolve; });
+        const replyTail = 'Assistant newest reply marker.';
+        f.plans.set(app.agentId, [{ run: async session => {
+          await hold;
+          const text = Array.from({ length: 35 }, (_, i) => `Reply paragraph ${i}.`).join('\n\n') + '\n\n' + replyTail;
+          const result = await session.tool('ponderosa_message', { text });
+          assert.ok(result.success, result.text);
+        } }]);
+        try {
+          await page.goto(origin + '/assistant');
+          await editor.fill('Typed Assistant voice note.');
+          await recordVoice(reviewedText);
+          await press(button('Use Recording'));
+          await press(button('Send Message'));
+          const region = page.locator('.chat-scroll-region');
+          const summary = region.locator('summary').filter({ hasText: 'Show Transcript' });
+          await summary.waitFor();
+          await region.getByText('Typed Assistant voice note.', { exact: true }).waitFor();
+          const geometry = () => region.evaluate(node => {
+            const bounds = node.getBoundingClientRect();
+            const summary = node.querySelector('details > summary');
+            const rect = summary.getBoundingClientRect();
+            return { top: rect.top - bounds.top, bottom: rect.bottom - bounds.top,
+              height: bounds.height, scrollTop: node.scrollTop, gap: node.scrollHeight - node.clientHeight - node.scrollTop };
+          });
+          const before = await geometry();
+          assert.ok(before.gap <= 1 && before.top >= 0 && before.bottom <= before.height, JSON.stringify(before));
+          await press(summary);
+          const hide = region.locator('summary').filter({ hasText: 'Hide Transcript' });
+          await hide.waitFor({ state: 'attached' });
+          await region.getByText(reviewedText, { exact: true }).waitFor({ state: 'attached' });
+          await region.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          const opened = await geometry();
+          assert.ok(opened.top >= 0 && opened.bottom <= opened.height && (opened.scrollTop <= 1 || Math.abs(opened.top - before.top) <= 3), JSON.stringify({ before, opened }));
+          await press(hide);
+          await summary.waitFor();
+          const closed = await geometry();
+          assert.ok(closed.top >= 0 && closed.bottom <= closed.height, JSON.stringify(closed));
+          const latest = button('Scroll to latest');
+          await press(latest);
+          release();
+          await f.settled(app.agentId, prior, '/api/branches/engine');
+          await region.getByText(replyTail, { exact: true }).waitFor({ state: 'attached' });
+          await page.waitForFunction(() => {
+            const node = document.querySelector('.chat-scroll-region');
+            return node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+          });
+          console.log('Passed Assistant transcript tap, reading position, Hide Transcript, and following the arriving reply (390 px touch)');
+        } finally {
+          release();
+        }
+        if (process.env.PONDEROSA_VOICE_ASSISTANT_ONLY) continue;
+      }
+
       const priorTurns = f.turns.length;
       await openDraft();
       await editor.fill('Before after');
@@ -129,19 +204,7 @@ try {
 
       await openDraft();
       await editor.fill('Separate typed note.');
-      await page.evaluate(noSpeech => { window.soundOnly = noSpeech; }, soundOnly);
-      await voiceOption('Record Voice Message');
-      await button('Finish Recording').waitFor();
-      await page.waitForFunction(() => document.body.innerText.includes('0:01'));
-      await press(button('Finish Recording'));
-      await page.getByRole('group', { name: 'Voice Message Preview' }).waitFor();
-      if (soundOnly) {
-        await page.getByText(/No transcript was captured/u).waitFor();
-      } else {
-        const transcript = page.getByRole('textbox', { name: 'Message text' });
-        await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(node => node.value === 'Recognized recording.'));
-        await transcript.fill(reviewedText);
-      }
+      await recordVoice(reviewedText, soundOnly);
       const [local] = await Promise.all([
         page.waitForEvent('download'),
         press(page.getByRole('link', { name: 'Save Audio' })),

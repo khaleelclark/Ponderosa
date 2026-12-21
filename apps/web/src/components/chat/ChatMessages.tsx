@@ -22,6 +22,7 @@ import { useProjectBrowser } from "../ProjectBrowserContext";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api";
 import { ChatDocumentCard } from "./ChatDocumentCard";
+import { CHAT_PRESERVE_READING_POSITION_EVENT } from "./scroll";
 import {
   chatMarkdownUrlTransform,
   parseChatProjectFileHref,
@@ -661,7 +662,10 @@ export function ChatMessageBody(props: ChatMessageBodyProps): JSX.Element {
 function VoiceTranscript({ body }: { body: ChatMessageBodyProps }): JSX.Element {
   const [open, setOpen] = useState(false);
   return <Box component="details" onToggle={event => setOpen(event.currentTarget.open)}>
-    <Box component="summary" sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}>
+    <Box component="summary"
+      onClick={event => event.currentTarget.dispatchEvent(new Event(CHAT_PRESERVE_READING_POSITION_EVENT, { bubbles: true }))}
+      sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}
+    >
       {open ? "Hide Transcript" : "Show Transcript"}
     </Box>
     {open && <MarkdownMessageBody {...body} collapseLongMessage={false} />}
