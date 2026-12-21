@@ -598,7 +598,7 @@ test('a recorded cancellation reason is visible beside the canceled run action',
 test('saved temporary Agent results show their recovery receipt after retirement', () => {
  const step={id:'visit',executionId:'execution',stepId:'work',pathId:'path',invocation:1,state:'completed'};
  for(const [kind,label] of [
-  ['report_only','Result reported after a report-only retry'],
+  ['exact_saved_result','Exact saved result recovered automatically'],
   ['reviewed_saved_result','Saved result recovered after review'],
  ]){
   const html=renderToStaticMarkup(React.createElement(stepEvidence.BranchStepEvidence,{hasReadableResult:true,evidence:{

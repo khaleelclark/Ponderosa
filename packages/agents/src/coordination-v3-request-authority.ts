@@ -175,11 +175,19 @@ export class CoordinationV3RequestAuthority {
       payload:{text,recovery:{sourceRunId,outputSeq,outputHash,reviewedBy:"local-operator"}},now},true);
   }
 
+  recordExactBranchResult(input:{requestId:string; text:string; sourceRunId:string; sourceFence:number;
+    outputSeq:number; outputHash:string; now:string}): RequestUpdateV3Result {
+    const {requestId,text,sourceRunId,sourceFence,outputSeq,outputHash,now}=input;
+    return this.applyUpdate({requestId,updateId:`branch-result-recovery:exact:${requestId}`,kind:"completed",
+      actor:{kind:"system",id:"branch-result-recovery"},
+      payload:{text,executionId:sourceRunId,recovery:{sourceRunId,sourceFence,outputSeq,outputHash,mode:"exact_saved_output"}},now},true);
+  }
+
   updateRequest(input: UpdateRequestV3Input): RequestUpdateV3Result {
     return this.applyUpdate(input,false);
   }
 
-  private applyUpdate(input: UpdateRequestV3Input, reviewedBranchResult:boolean): RequestUpdateV3Result {
+  private applyUpdate(input: UpdateRequestV3Input, branchResultRecovery:boolean): RequestUpdateV3Result {
     if(input.replyStream&&(!isReplyStreamCorrelation(input.replyStream)||!['completed','blocked','failed'].includes(input.kind)||input.replyStream.steeringInjectionId!==input.steeringInjectionId||input.replyStream.sourceId!==input.requestId||input.actor.kind!=='agent'||
        !input.runAuthorization||input.runAuthorization.agentId!==input.actor.id||input.runAuthorization.runId!==input.replyStream.runId||input.runAuthorization.fencingToken!==input.replyStream.fence))throw Error('Invalid host Request stream correlation');
     const now = input.now ?? new Date().toISOString();
@@ -374,7 +382,7 @@ export class CoordinationV3RequestAuthority {
         artifacts,
         "request update",
       );
-      if (!reviewedBranchResult) this.support.authorizeUpdate(request, input.kind, input.actor);
+      if (!branchResultRecovery) this.support.authorizeUpdate(request, input.kind, input.actor);
       const ownsUnresolvedJoin = Boolean(this.sqlite.prepare(`
         SELECT 1 FROM coordination_joins
         WHERE state = 'open'

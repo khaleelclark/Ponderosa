@@ -46,8 +46,6 @@ function boundedInternalRunError(value: string | undefined): string {
 }
 
 /** Owns provider-input fences and terminal scheduler Run transitions. */
-const MAX_RESULT_REPAIR_ATTEMPTS = 2;
-const RESULT_REPAIR_INSTRUCTION = "Your previous Run for this Request ended without its canonical result. Do not redo, repeat or restart the work, its file changes, delegations or notifications. Using only what is already done and recorded, report the result now with ponderosa_update_request (completed, failed or blocked). If you cannot determine the result, report blocked and explain why.";
 
 export class CoordinationV3RunLifecycleAuthority {
   constructor(
@@ -187,6 +185,15 @@ export class CoordinationV3RunLifecycleAuthority {
     );
   }
 
+  private requireProviderTurnWork(injectionId:string,runId:string):void {
+    if(this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections injection
+        JOIN json_each(injection.activation_ids_json) member
+        JOIN agent_activations activation ON activation.id=member.value
+        WHERE injection.id=? AND injection.run_id=? AND activation.kind='coordination_request'
+          AND json_type(activation.payload_json,'$.resultRepair') IS NOT NULL`).get(injectionId,runId))
+        throw Error('Branch result recovery cannot prepare a provider turn');
+  }
+
   preparePromptInjection(input: {
     injectionId: string;
     runId: string;
@@ -199,6 +206,7 @@ export class CoordinationV3RunLifecycleAuthority {
     const hash = createHash("sha256").update(input.prompt).digest("hex");
     this.sqlite.transaction(() => {
       this.support.getFencedRun(input.runId, input.fencingToken);
+      this.requireProviderTurnWork(input.injectionId,input.runId);
       requireBranchScheduleInjectionEligible(this.sqlite,input.injectionId,input.runId,now,this.canonicalTaskDecisions);
       const row = this.sqlite.prepare(`
         SELECT prompt_hash, state, kind, activation_ids_json, source_manifest_json FROM scheduler_prompt_injections
@@ -276,6 +284,7 @@ export class CoordinationV3RunLifecycleAuthority {
   }): void {
     const now = input.now ?? new Date().toISOString();
     this.sqlite.transaction(() => {
+      this.requireProviderTurnWork(input.injectionId,input.runId);
       requireBranchScheduleInjectionEligible(this.sqlite,input.injectionId,input.runId,now,this.canonicalTaskDecisions);
       requireBranchGuidanceSubmission(this.sqlite,input.injectionId,input.runId);
       const run = this.support.getFencedRun(
@@ -1370,10 +1379,8 @@ export class CoordinationV3RunLifecycleAuthority {
     };
   }
 
-  /** Branch-owned work closes only with its canonical Request result. When a normally finished Run
-   * omitted it, redeliver the same open Request for a bounded result-only report; the Request stays
-   * open, nothing is replayed as new work, and exhausted repair falls through to outcome_unknown. */
-  private repairMissingBranchResults(runId: string, now: string): Set<string> {
+  /** Preserve the original Run for host-side result recovery or review. */
+  private repairMissingBranchResults(runId:string,now:string):Set<string> {
     const rows = this.sqlite.prepare(`
       SELECT DISTINCT request.id, request.project_id, run.agent_id, activation.scope_key, activation.payload_json
       FROM scheduler_run_activations attached
@@ -1391,20 +1398,13 @@ export class CoordinationV3RunLifecycleAuthority {
     for (const row of rows) {
       // A Request waiting on its Join or an active rollover is durably parked, not missing a result.
       if (this.requestOwnsViableDependency(row.id, runId, now) || this.requestOwnedByActiveRollover(row.id, runId)) continue;
-      const prior = (this.sqlite.prepare(`SELECT COUNT(*) AS n FROM activation_sources source
-        JOIN agent_activations activation ON activation.id = source.activation_id
-        WHERE source.source_kind = 'request' AND source.source_id = ?
-          AND json_extract(activation.payload_json, '$.resultRepair.sourceRunId') IS NOT NULL`).get(row.id) as { n: number }).n;
-      if (prior >= MAX_RESULT_REPAIR_ATTEMPTS) continue;
-      const { resultRepair: previous, ...original } = JSON.parse(row.payload_json) as {
-        resultRepair?: { sourceRunId: string };
-        [key: string]: unknown;
-      };
+      const prior = JSON.parse(row.payload_json) as { resultRepair?: { sourceRunId: string } };
+      if (prior.resultRepair) continue;
       this.createActivation({
         projectId: row.project_id, agentId: row.agent_id, scopeKey: row.scope_key,
         kind: "coordination_request", priority: PRIORITY.request, dispatchPolicy: "next_run", promptClass: "coordination",
         dedupeKey: `request:${row.id}:result-repair:${runId}`,
-        payload: { ...original, resultRepair: { sourceRunId: previous?.sourceRunId ?? runId, attempt: prior + 1, instruction: RESULT_REPAIR_INSTRUCTION } },
+        payload: { requestId:row.id, resultRepair:{sourceRunId:runId} },
         sourceKind: "request", sourceId: row.id, now,
       });
       repairing.add(row.id);

@@ -1,3 +1,4 @@
+import {hasExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
 import { branchAdmissionHeld, branchAdmissionHoldsExecution } from "./branch-admission-hold.js";
 import {readBranchExpertCopy,reserveBranchExpertCopy,sealBranchExpertSnapshot,bindBranchExpertCopy,reserveBranchExpertChat,reserveBranchExpertImport,reviewBranchExpertAccess,reserveBranchExpertFinal,sealBranchExpertFinal,verifyBranchExpertFinal,renewBranchExpertSnapshot,renewBranchExpertFinal,resumeBranchExpertSnapshot,type BranchExpertCopyReceipt} from "./branch-expert-copy.js";
 import {fenceBranchFinalResourceExit,fenceBranchExpertCopyExit} from './branch-generation-exit-fence.js';
@@ -3027,9 +3028,23 @@ export class BranchStore {
     const uncertain=history.filter(attempt=>attempt.state==='outcome_unknown'||attempt.requestOutcomeUnknown).at(-1);
     const resultAttempt = sealed ? attempts.find(attempt => attempt.id === sealed.terminal_attempt_id) : attempts.at(-1);
     const recovery = resultAttempt?.request_id && this.row(`SELECT id,kind,evidence_json FROM branch_checkpoints
-      WHERE execution_id=? AND transition_key IN (?,?) AND kind IN ('agent_result_reported_after_repair','saved_agent_result_recovered')
+      WHERE execution_id=? AND transition_key IN (?,?) AND kind IN ('exact_agent_result_recovered','saved_agent_result_recovered')
       ORDER BY id DESC LIMIT 1`,executionId,`reported-result:${resultAttempt.id}`,`saved-result:${resultAttempt.request_id}`);
     const recoveryFacts = recovery && JSON.parse(recovery.evidence_json);
+    const exactRecovery = recovery?.kind === 'exact_agent_result_recovered'
+      ? this.row(`SELECT 1 FROM coordination_request_updates terminal
+          JOIN coordination_requests request ON request.id=terminal.request_id AND request.version=terminal.resulting_version
+          WHERE terminal.id=? AND terminal.request_id=? AND terminal.resulting_state='completed'
+            AND terminal.actor_kind='system' AND terminal.actor_id='branch-result-recovery'
+            AND json_extract(terminal.payload_json,'$.executionId')=?
+            AND json_extract(terminal.payload_json,'$.recovery.sourceRunId')=?
+            AND json_extract(terminal.payload_json,'$.recovery.sourceFence')=?
+            AND json_extract(terminal.payload_json,'$.recovery.outputHash')=?
+            AND json_extract(terminal.payload_json,'$.recovery.mode')='exact_saved_output'
+            AND json_extract(terminal.payload_json,'$.text')=json_extract(?, '$.output')`,
+        recoveryFacts.updateId,recoveryFacts.requestId,recoveryFacts.sourceRunId,recoveryFacts.sourceRunId,
+        recoveryFacts.sourceFence,recoveryFacts.outputHash,sealed?.result_json??null)
+      : true;
     const resource=this.row("SELECT template_ref,generation FROM branch_resources WHERE execution_id=? AND step_execution_id=? AND state='retired'",executionId,stepExecutionId);
     const retiredAt=resource&&this.row('SELECT created_at FROM branch_checkpoints WHERE execution_id=? AND transition_key=?',executionId,`resource-retired:${stepExecutionId}:${resource.generation}`)?.created_at;
     return {stepExecutionId,input:step.input_text,step:{
@@ -3037,8 +3052,8 @@ export class BranchStore {
     },
       ...(step.result_json?{result:JSON.parse(step.result_json)}:{}),
       attempts:history,
-      ...(recovery && recoveryFacts.requestId === resultAttempt?.request_id ? {resultRecovery:{
-        kind: recovery.kind === 'saved_agent_result_recovered' ? 'reviewed_saved_result' : 'report_only',
+      ...(recovery && exactRecovery && recoveryFacts.requestId === resultAttempt?.request_id ? {resultRecovery:{
+        kind: recovery.kind === 'saved_agent_result_recovered' ? 'reviewed_saved_result' : 'exact_saved_result',
         receiptId:recovery.id, requestId:recoveryFacts.requestId, sourceRunId:recoveryFacts.sourceRunId,
         outputHash:recoveryFacts.outputHash,
       }} : {}),
@@ -3473,7 +3488,10 @@ export class BranchStore {
       this.waitPath(attempt.path_id);
       this.run("UPDATE branch_attempts SET error = ? WHERE id = ?", `Request ${request?.state ?? "unavailable"}; explicit reconciliation required`, attempt.id); return;
     }
-    if (!TERMINAL_REQUEST_STATES.has(request.state as CoordinationRequestState)) return;
+    if (!TERMINAL_REQUEST_STATES.has(request.state as CoordinationRequestState)) {
+      if(admit&&(request.state==='open'||request.state==='in_progress'))this.recoverExactResult(execution,attempt,step,now);
+      return;
+    }
     const update = this.row("SELECT * FROM coordination_request_updates WHERE request_id = ? AND resulting_state = ? AND resulting_version = ?", attempt.request_id, request.state, request.version);
     let payload: any;
     try {
@@ -3510,25 +3528,6 @@ export class BranchStore {
     if(!result.failed&&step.stateWrites?.length){
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,result);}
       catch(error){this.waitPath(attempt.path_id);this.run('UPDATE branch_attempts SET error=? WHERE id=?',`State update rejected: ${(error as Error).message}; explicit reconciliation required`,attempt.id);return;}
-    }
-    if (!result.failed && output !== undefined && update.actor_kind === 'agent' && update.actor_id === request.recipient_agent_id) {
-      const repair = this.row(`SELECT json_extract(report.payload_json,'$.resultRepair.sourceRunId') AS sourceRunId
-        FROM activation_sources link
-        JOIN agent_activations report ON report.id=link.activation_id AND report.kind='coordination_request'
-          AND report.agent_id=? AND report.project_id=?
-        JOIN scheduler_run_activations attached ON attached.activation_id=report.id
-        JOIN scheduler_prompt_injections delivery ON delivery.run_id=attached.run_id AND delivery.kind='turn'
-          AND delivery.state='acknowledged' AND delivery.acknowledged_at<=?
-          AND EXISTS (SELECT 1 FROM json_each(delivery.activation_ids_json) member WHERE member.value=report.id)
-        WHERE link.source_kind='request' AND link.source_id=?
-          AND json_type(report.payload_json,'$.resultRepair.sourceRunId')='text'
-        ORDER BY delivery.acknowledged_at DESC, report.id LIMIT 1`,
-      request.recipient_agent_id, request.project_id, update.created_at, attempt.request_id);
-      if (repair) this.checkpoint(execution.id, `reported-result:${attempt.id}`, 'agent_result_reported_after_repair', {
-        requestId: attempt.request_id, sourceRunId: repair.sourceRunId, updateId: update.id,
-        outputHash: createHash('sha256').update(output).digest('hex'),
-        reason: 'run_completed_without_request_update',
-      }, now);
     }
     this.finish(attempt.id,result,now,undefined,admit);
   }
@@ -3925,6 +3924,44 @@ export class BranchStore {
       return detail;
     })();
   }
+  private recoverExactResult(execution:BranchExecutionDto,attempt:Row,step:BranchStep,now:string):void {
+    if(step.kind!=='agent'||step.target.kind!=='ephemeral_agent'||step.requireUserCommunication||!this.functionalReady(execution.id))return;
+    const owner=this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
+      request.conversation_id AS conversationId FROM branch_resources resource
+      JOIN coordination_requests request ON request.id=?
+        AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
+      JOIN agents agent ON agent.id=request.recipient_agent_id AND agent.project_id=request.project_id
+        AND agent.conversation_id=request.conversation_id AND agent.deleted_at IS NULL
+      WHERE resource.execution_id=? AND resource.step_execution_id=?
+        AND resource.state='active' AND resource.retry_draining=0`,attempt.request_id,execution.id,attempt.step_execution_id);
+    if(!owner)return;
+    const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
+    if(!saved||saved.requestId!==attempt.request_id)return;
+    if(step.stateWrites?.length){
+      try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
+        this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:saved.text});}
+      catch{return;}
+    }
+    const proof=hasExactBranchRecoveryProof(this.sqlite,{...saved,agentId:owner.agentId,projectId:owner.projectId,
+      conversationId:owner.conversationId});
+    if(!proof)return;
+    const outcome=this.coordination.recordExactBranchResult({...saved,...proof,now});
+    if(outcome.state!=='completed')throw Error('Exact Branch Request result could not be recorded');
+    const terminal=this.row(`SELECT id FROM coordination_request_updates WHERE request_id=? AND resulting_version=?
+      AND resulting_state='completed' AND actor_kind='system' AND actor_id='branch-result-recovery'
+      AND json_extract(payload_json,'$.executionId')=? AND json_extract(payload_json,'$.recovery.sourceRunId')=?
+      AND json_extract(payload_json,'$.recovery.sourceFence')=? AND json_extract(payload_json,'$.recovery.outputHash')=?
+      AND json_extract(payload_json,'$.recovery.outputSeq')=? AND json_extract(payload_json,'$.recovery.mode')='exact_saved_output'
+      AND json_extract(payload_json,'$.text')=?`,saved.requestId,outcome.version,saved.sourceRunId,saved.sourceRunId,
+      proof.sourceFence,saved.outputHash,saved.outputSeq,saved.text);
+    if(!terminal)throw Error('Exact Branch Request terminal receipt differs');
+    this.run("UPDATE agent_activations SET state='cancelled',terminal_at=?,updated_at=? WHERE id=?",now,now,saved.reportId);
+    this.checkpoint(execution.id,`reported-result:${attempt.id}`,'exact_agent_result_recovered',{
+      requestId:saved.requestId,sourceRunId:saved.sourceRunId,sourceFence:proof.sourceFence,outputSeq:saved.outputSeq,
+      outputHash:saved.outputHash,updateId:terminal.id,
+    },now);
+  }
+
   savedResultCandidate(executionId:string,stepExecutionId:string):{requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;outputHash:string}|undefined {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
@@ -3933,7 +3970,8 @@ export class BranchStore {
     if(step?.kind!=='agent'||step.requireUserCommunication)return;
     // Work log segments lack per-Request attribution. Require one submitted Request and a complete output receipt.
     const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
-        output.first_seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS outputText
+        output.first_seq AS outputSeq,output.last_seq AS outputEnd,source.agent_id AS agentId,
+        json_extract(receipt.payload_json,'$.text') AS outputText
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
@@ -3962,8 +4000,7 @@ export class BranchStore {
         AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
         AND json_extract(report.payload_json,'$.requestId')=request.id
         AND source.status='completed' AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
-        AND report.state IN ('pending','retry_pending') AND EXISTS(SELECT 1 FROM activation_sources hold
-          WHERE hold.activation_id=report.id AND hold.source_kind='settings_transition_reservation_wait')
+        AND report.state IN ('pending','retry_pending') AND report.dispatch_policy='next_run'
         AND EXISTS(SELECT 1 FROM scheduler_run_activations original
           JOIN activation_sources origin ON origin.activation_id=original.activation_id
           JOIN agent_activations original_activation ON original_activation.id=original.activation_id
@@ -4000,10 +4037,17 @@ export class BranchStore {
                 AND (run.terminal_at IS NULL OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}))))
       LIMIT 2`,executionId,stepExecutionId);
     if(rows.length!==1||!Number.isSafeInteger(rows[0]?.outputSeq))return;
-    const {requestId,sourceRunId,reportId,outputSeq,outputText}=rows[0]!;
+    const {requestId,sourceRunId,reportId,outputSeq,outputEnd,agentId,outputText}=rows[0]!;
     let text:string;
     try{text=branchText(outputText);}catch{return;}
-    if(!text.trim())return;
+    if(!text.trim()||text!==outputText)return;
+    const deltas=this.rows(`SELECT seq,json_extract(payload_json,'$.delta') AS delta FROM events
+      WHERE agent_id=? AND seq BETWEEN ? AND ? AND type='text'
+        AND json_extract(payload_json,'$.executionId')=?
+        AND length(CAST(json_extract(payload_json,'$.delta') AS BLOB))<=?
+      ORDER BY seq LIMIT 8193`,agentId,outputSeq,outputEnd,sourceRunId,Buffer.byteLength(text));
+    if(deltas.length>8192||deltas[0]?.seq!==outputSeq||deltas.at(-1)?.seq!==outputEnd||
+      deltas.some(row=>typeof row.delta!=='string')||deltas.map(row=>row.delta).join('')!==text)return;
     return {requestId,sourceRunId,reportId,outputSeq,text,outputHash:createHash('sha256').update(text).digest('hex')};
   }
 

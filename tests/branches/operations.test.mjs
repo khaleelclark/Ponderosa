@@ -198,27 +198,41 @@ test('UI030: Skip after a started-but-never-injected Run settles only when no pr
   f.pass();
  }
 });
-test('UI031: a Run that finishes without its Branch Request result gets bounded result-only redelivery, never new work',t=>{
- for(const reports of [true,false]){
-  const f=fixture(t);f.branches.advance();const requestId=f.branches.detail(f.execution.id).attempts[0].requestId;
-  const finish=()=>{const lease=f.coordination.leaseNextRun({workerId:'worker'});assert.ok(lease,'the Request is delivered again');f.coordination.markRunStarted(lease.runId,lease.fencingToken);f.coordination.preparePromptInjection({...lease,prompt:'input'});f.coordination.markPromptSubmitted(lease);f.coordination.acknowledgePromptInjection(lease);return lease};
-  const request=()=>f.store.sqlite.prepare('SELECT state FROM coordination_requests WHERE id=?').get(requestId).state;
-  const repairs=()=>f.store.sqlite.prepare("SELECT json_extract(a.payload_json,'$.resultRepair.attempt') attempt FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id WHERE s.source_kind='request' AND s.source_id=? AND json_extract(a.payload_json,'$.resultRepair.sourceRunId') IS NOT NULL ORDER BY a.rowid").all(requestId).map(r=>r.attempt);
-  let lease=finish();f.coordination.completeRun(lease.runId,lease.fencingToken);
-  assert.notEqual(request(),'outcome_unknown');assert.deepEqual(repairs(),[1]);
-  lease=finish();
-  if(reports){
-   f.coordination.updateRequest({requestId,updateId:'repaired',kind:'completed',actor:{kind:'agent',id:f.agent.id},payload:{text:'Findings'}});
-   f.coordination.completeRun(lease.runId,lease.fencingToken);f.branches.advance();
-   assert.equal(f.branches.execution(f.execution.id).state,'completed');assert.deepEqual(repairs(),[1]);
-  }else{
-   f.coordination.completeRun(lease.runId,lease.fencingToken);assert.deepEqual(repairs(),[1,2]);
-   lease=finish();f.coordination.completeRun(lease.runId,lease.fencingToken);
-   assert.equal(request(),'outcome_unknown','repair is bounded');assert.deepEqual(repairs(),[1,2]);
-   assert.equal(f.coordination.leaseNextRun({workerId:'worker'}),undefined,'nothing is replayed after exhaustion');
-  }
-  f.pass();
- }
+test('a missing Branch result is held without scheduling another provider or attributing an earlier report',t=>{
+ const f=fixture(t);
+ f.branches.advance();
+ const requestId=f.branches.detail(f.execution.id).attempts[0].requestId;
+ const finish=(complete=true)=>{
+  const lease=f.coordination.leaseNextRun({workerId:'worker'});
+  assert.ok(lease);
+  f.coordination.markRunStarted(lease.runId,lease.fencingToken);
+  f.coordination.preparePromptInjection({...lease,prompt:'input'});
+  f.coordination.markPromptSubmitted(lease);
+  f.coordination.acknowledgePromptInjection(lease);
+  if(complete)f.coordination.completeRun(lease.runId,lease.fencingToken);
+  return lease;
+ };
+ const original=finish();
+ const db=f.store.sqlite;
+ const report=db.prepare("SELECT id,payload_json FROM agent_activations WHERE json_extract(payload_json,'$.resultRepair.sourceRunId')=?").get(original.runId);
+ assert.ok(report);
+ assert.equal(f.coordination.leaseNextRun({workerId:'worker'}),undefined);
+ f.branches.advance();
+ assert.equal(f.branches.detail(f.execution.id).execution.effectiveStatus,'needs_attention');
+ // Historical data can contain an acknowledged repair unrelated to the Run
+ // that authored the terminal update. It must not produce a recovery receipt.
+ db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({requestId}),report.id);
+ const unrelated=finish(false);
+ db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(report.payload_json,report.id);
+ f.coordination.updateRequest({requestId,updateId:'ordinary-result',kind:'completed',actor:{kind:'agent',id:f.agent.id},
+  payload:{text:'Findings',executionId:original.runId}});
+ assert.notEqual(unrelated.runId,original.runId);
+ f.branches.advance();
+ const detail=f.branches.detail(f.execution.id);
+ assert.equal(detail.execution.state,'completed');
+ assert.equal(detail.steps[0].result.output,'Findings');
+ assert.equal(f.branches.stepEvidence(f.execution.id,detail.steps[0].id).resultRecovery,undefined);
+ f.pass();
 });
 test('UI031: header counts, history filter, row and detail share one status; an unknown result outranks a stale retry and Skip reads as Stopping',async t=>{
  const f=fixture(t);f.branches.advance();const requestId=f.branches.detail(f.execution.id).attempts[0].requestId;
@@ -690,12 +704,16 @@ function savedResultFixture(t,{shared=false,split=false,receipt=true}={}){
  const last=f.store.appendEvent(f.agent.id,{type:'text',executionId,delta:lastText});
  if(receipt)f.store.appendEvent(f.agent.id,{type:'agent_output',executionId,text:output,sourceSeqStart:first.seq,sourceSeqEnd:last.seq});
  f.coordination.completeRun(source.runId,source.fencingToken);
+ const historic=f.store.sqlite.prepare("SELECT id,payload_json FROM agent_activations WHERE json_extract(payload_json,'$.resultRepair.sourceRunId')=?").get(source.runId);
+ f.store.sqlite.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({requestId}),historic.id);
  const report=f.coordination.leaseNextRun({workerId:'report-only'});
  const reportId=report.activations[0].id;
+ assert.equal(reportId,historic.id);
  f.coordination.markRunStarted(report.runId,report.fencingToken);
  f.coordination.preparePromptInjection({...report,prompt:'Report only'});
  f.coordination.recordProviderInput({executionId:'report-provider-execution',schedulerRunId:report.runId,
   fencingToken:report.fencingToken,agentId:f.agent.id,projectId:f.project.id,prompt:'Report only',sourceManifest:{}});
+ f.store.sqlite.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(historic.payload_json,historic.id);
  assert.equal(f.coordination.failRun({...report,workerId:'report-only',sameRunResumable:false,retryDelayMs:0}),'retry');
  f.store.sqlite.prepare("INSERT INTO activation_sources VALUES(?,'settings_transition_reservation_wait','held-report')").run(reportId);
  const opened=new AgentStore(f.root);

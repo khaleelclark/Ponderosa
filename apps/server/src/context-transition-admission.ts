@@ -133,12 +133,6 @@ export function transitionFingerprint(ctx:Pick<TransitionContext,"app"|"store"|"
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
   row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId)];
- // Release older report-only holds only when the exact retry is now proven.
- if(row?.kind==='coordination_request' && store.sqlite.prepare(`SELECT 1 FROM agent_activations a
-    WHERE a.id=? AND json_type(a.payload_json,'$.resultRepair.sourceRunId')='text'
-      AND EXISTS (SELECT 1 FROM scheduler_run_activations attached WHERE attached.activation_id=a.id)
-      AND ${transitionUnsubmittedActivationSql('a')}`).get(activationId))
-  fingerprint.push('branch-report-unsubmitted-v1');
  // A newly drained interrupted session changes admission only for independent input.
  if(ctx.coordinationV3 && agent && row) {
   const boundary=interruptedProviderSwitch({...ctx,coordinationV3:ctx.coordinationV3},agent,(row as {scope_key:string}).scope_key);

@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {randomUUID} from 'node:crypto';
-import type {ProviderNeverStartedReceipt} from '@ponderosa/core';
+import type {ProviderNeverStartedReceipt,ProviderProcessExitReceipt,ProviderProcessRegistration} from '@ponderosa/core';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
 import {requireGenerationExitOpen} from './branch-generation-exit-fence.js';
 
@@ -52,13 +52,89 @@ export function settleProviderStart(db:Database.Database,identity:string,workerI
   const claim=retained(db,'provider-start-admission',{identity,sha256:row.sha256});
   if(claim.workerId!==workerId||!registrations.length||new Set(registrations).size!==registrations.length||registrations.length>4096)throw Error('Provider start settlement requires exact opened lifetimes');
   for(const authorityId of registrations){
-   const registered=db.prepare("SELECT identity,receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind='provider-process-registration' AND identity>=? AND identity<? AND json_extract(receipt_json,'$.authorityId')=? AND json_extract(receipt_json,'$.agentId')=? AND json_extract(receipt_json,'$.conversationId')=? AND json_extract(receipt_json,'$.workerId')=? LIMIT 4097").all(authorityId + ':', authorityId + ';', authorityId,claim.agentId,claim.conversationId,workerId) as Array<{identity:string;sha256:string}>;
-   if(registered.length>4096)throw Error('Provider start lifetime registration inventory exceeds bound');
-   if(!registered.some(ref=>{const r=retained(db,'provider-process-registration',ref);return r.schema==='provider-process-registration.v1' && ref.identity===authorityId+':'+ref.sha256 && r.authorityId===authorityId && r.projectId===claim.projectId && (!claim.runId || r.runId===claim.runId && r.runFence===claim.runFence);}))throw Error('Provider start lifetime registration missing or Run differs');
+   if(!startRegistrationRefs(db,claim,authorityId).length)throw Error('Provider start lifetime registration missing or Run differs');
   }
   commit(db,'provider-start-settlement',identity,{schema:'provider-start-settlement.v1',claim:{identity,sha256:row.sha256},workerId,registrations:[...registrations].sort()});
  }).immediate();
 }
+type ReceiptRef={identity:string;sha256:string};
+type StartScope={agentId:string;projectId:string;conversationId:string;workerId:string;runId?:string;runFence?:number};
+
+function startRegistrationRefs(db:Database.Database,claim:StartScope,authorityId:string):ReceiptRef[] {
+ const rows=db.prepare(`SELECT identity,receipt_sha256 AS sha256 FROM host_lifecycle_commits
+   WHERE kind='provider-process-registration' AND identity>=? AND identity<?
+     AND json_extract(receipt_json,'$.authorityId')=? AND json_extract(receipt_json,'$.agentId')=?
+     AND json_extract(receipt_json,'$.conversationId')=? AND json_extract(receipt_json,'$.workerId')=? LIMIT 4097`)
+  .all(authorityId+':',authorityId+';',authorityId,claim.agentId,claim.conversationId,claim.workerId) as ReceiptRef[];
+ if(rows.length>4096)throw Error('Provider start lifetime registration inventory exceeds bound');
+ return rows.filter(ref=>{
+  const r=retained(db,'provider-process-registration',ref) as ProviderProcessRegistration;
+  return r.schema==='provider-process-registration.v1' && ref.identity===authorityId+':'+ref.sha256
+   && r.projectId===claim.projectId && (!claim.runId || r.runId===claim.runId && r.runFence===claim.runFence);
+ });
+}
+
+function readStartSettlement(db:Database.Database,ref:ReceiptRef,workerId:string):string[] {
+ if(db.prepare("SELECT 1 FROM host_lifecycle_commits WHERE kind='provider-start-unknown' AND identity=?").get(ref.identity))
+  throw Error('Provider start remains unknown');
+ const row=db.prepare("SELECT receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind='provider-start-settlement' AND identity=?")
+  .get(ref.identity) as {sha256:string}|undefined;
+ if(!row)throw Error('Provider start remains unsettled or unknown');
+ const settled=retained(db,'provider-start-settlement',{identity:ref.identity,sha256:row.sha256});
+ if(settled.schema!=='provider-start-settlement.v1'||stableJson(settled.claim)!==stableJson(ref)||
+    settled.workerId!==workerId||!Array.isArray(settled.registrations)||!settled.registrations.length||
+    settled.registrations.length>4096||new Set(settled.registrations).size!==settled.registrations.length)
+  throw Error('Provider start settlement differs');
+ return settled.registrations;
+}
+
+/** A terminal exact Run may precede the permanent generation-exit fence. */
+export function requireExactRunStartsDrained(db:Database.Database,scope:StartScope & {runId:string;runFence:number},
+ completedSource:boolean):void {
+ const refs=(kind:string)=>db.prepare(`SELECT identity,receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind=?
+    AND (json_extract(receipt_json,'$.runId')=? OR json_extract(input_json,'$.runId')=?) LIMIT 4097`)
+  .all(kind,scope.runId,scope.runId) as ReceiptRef[];
+ const claims=refs('provider-start-admission'), registrations=refs('provider-process-registration');
+ if(claims.length>4096||registrations.length>4096||completedSource&&!claims.length||
+    !completedSource&&db.prepare("SELECT 1 FROM provider_process_authority WHERE run_id=?").get(scope.runId))
+  throw Error('Exact Run start custody is unavailable');
+ const covered=new Set<string>();
+ for(const ref of claims){
+  const claim=retained(db,'provider-start-admission',ref);
+  if(claim.schema!==CONTRACT||claim.identity!==ref.identity||claim.runId!==scope.runId||claim.runFence!==scope.runFence||
+    claim.workerId!==scope.workerId||claim.agentId!==scope.agentId||claim.projectId!==scope.projectId||claim.conversationId!==scope.conversationId)
+   throw Error('Provider start claim scope differs');
+  const generation=db.prepare('SELECT execution_id AS executionId,step_execution_id AS stepExecutionId,generation FROM branch_resources WHERE chat_id=?')
+   .get(scope.conversationId);
+  if(!generation||stableJson(claim.generation)!==stableJson(generation))throw Error('Provider start generation differs');
+  for(const authorityId of readStartSettlement(db,ref,scope.workerId)){
+   const registered=startRegistrationRefs(db,scope,authorityId);
+   const row=db.prepare("SELECT receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind='provider-process-exit' AND identity=?")
+    .get(authorityId) as {sha256:string}|undefined;
+   if(!registered.length)throw Error('Exact provider registration is missing');
+   // The original completed Run may leave its exact session resident. No
+   // repair Run may do so, and the completed Run cannot authorize tools.
+   if(!row&&completedSource){
+    for(const registration of registered)covered.add(registration.identity);
+    continue;
+   }
+   if(!row)throw Error('Exact provider exit is missing');
+   const exit=retained(db,'provider-process-exit',{identity:authorityId,sha256:row.sha256}) as ProviderProcessExitReceipt;
+   if(exit.schema!=='provider-process-exit.v1'||exit.authorityId!==authorityId||
+     exit.operationId!==`provider-exit:${authorityId}`||exit.result!=='observed_exited'||
+     !['os-not-alive','close-confirmed'].includes(exit.observation)||!Number.isFinite(Date.parse(exit.observedAt)))
+    throw Error('Exact provider lifetime exit remains unobserved');
+   for(const registration of registered){
+    const entry=exit.registrations.find(item=>item.identity===registration.identity);
+    if(!entry||entry.sha256!==registration.sha256||payloadHash(entry.registration)!==registration.sha256)
+     throw Error('Exact provider exit registration differs');
+    covered.add(registration.identity);
+   }
+  }
+ }
+ if(registrations.some(ref=>!covered.has(ref.identity)))throw Error('Unsettled provider registration remains');
+}
+
 export function holdProviderStart(db:Database.Database,identity:string):void {
  commit(db,'provider-start-unknown',identity,{schema:'provider-start-unknown.v1',identity});
 }
@@ -73,12 +149,7 @@ export function requireProviderStartsDrained(db:Database.Database,agentId:string
    continue;
   }
   if(claim.generation){const f=exactFence(db,agentId,claim.projectId,claim.conversationId);if(stableJson(claim.generation)!==stableJson({executionId:f.input.executionId,stepExecutionId:f.input.stepExecutionId,generation:f.input.generation}))throw Error('Provider start original generation differs');}
-  if(db.prepare("SELECT 1 FROM host_lifecycle_commits WHERE kind='provider-start-unknown' AND identity=?").get(ref.identity))throw Error('Provider start remains unknown');
-  const row=db.prepare("SELECT receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind='provider-start-settlement' AND identity=?").get(ref.identity) as {sha256:string}|undefined;
-  if(!row)throw Error('Provider start remains unsettled or unknown');
-  const settled=retained(db,'provider-start-settlement',{identity:ref.identity,sha256:row.sha256});
-  if(stableJson(settled.claim)!==stableJson(ref)||settled.workerId!==claim.workerId||!settled.registrations.length||settled.registrations.length>4096||new Set(settled.registrations).size!==settled.registrations.length)throw Error('Provider start settlement differs');
-  for(const id of settled.registrations)if(!db.prepare("SELECT 1 FROM host_lifecycle_commits WHERE kind='provider-process-exit' AND identity=? AND json_extract(receipt_json,'$.result')='observed_exited'").get(id))throw Error('Admitted provider lifetime exit remains unobserved');
+  for(const id of readStartSettlement(db,ref,claim.workerId))if(!db.prepare("SELECT 1 FROM host_lifecycle_commits WHERE kind='provider-process-exit' AND identity=? AND json_extract(receipt_json,'$.result')='observed_exited'").get(id))throw Error('Admitted provider lifetime exit remains unobserved');
  }
 }
 function noActivity(db:Database.Database,agentId:string):void {

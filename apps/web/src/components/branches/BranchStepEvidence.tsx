@@ -73,7 +73,7 @@ export function BranchStepEvidence({evidence,hasReadableResult}:{evidence:Branch
    </Box>}
   </Alert>}
   {resultRecovery&&<Box component="section" aria-label="Result recovery">
-   <Typography fontWeight={650}>{resultRecovery.kind==='report_only'?'Result reported after a report-only retry':'Saved result recovered after review'}</Typography>
+   <Typography fontWeight={650}>{resultRecovery.kind==='exact_saved_result'?'Exact saved result recovered automatically':'Saved result recovered after review'}</Typography>
    <Box component="details">
     <Typography component="summary" variant="body2">Result receipt</Typography>
     <Typography variant="body2">Original Run {resultRecovery.sourceRunId}</Typography>

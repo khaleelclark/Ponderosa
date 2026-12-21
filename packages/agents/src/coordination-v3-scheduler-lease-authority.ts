@@ -188,6 +188,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         SELECT a.id activation_id, a.agent_id, a.project_id, a.scope_key
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
+          AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
           AND ${assistantTaskWakeEligible('a')}
@@ -320,6 +321,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         SELECT a.* FROM agent_activations a
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
+          AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
           AND ${assistantTaskWakeEligible('a')}

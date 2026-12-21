@@ -115,7 +115,8 @@ function classifiedBranchRunsCte(scope:string):string {
         SELECT 1 FROM activation_sources source JOIN agent_activations activation ON activation.id=source.activation_id
         WHERE source.source_kind='request' AND source.source_id=request.id
           AND activation.agent_id=request.recipient_agent_id AND activation.project_id=request.project_id
-          AND activation.state IN ('pending','retry_pending') AND ${settingsTransitionActivationHoldSql('activation')}
+          AND activation.state IN ('pending','retry_pending')
+          AND (json_type(activation.payload_json,'$.resultRepair') IS NOT NULL OR ${settingsTransitionActivationHoldSql('activation')})
           AND NOT ${settingsTransitionRecoveryInProgressSql('activation')}
       ))
   ), retry_runs AS (

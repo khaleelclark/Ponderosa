@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {AgentStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
+import {AgentStore,BranchStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
 import {CAPABILITY_IDS,AGENT_PACKAGE_MAX_BYTES,AGENT_PACKAGE_METADATA_MAX_BYTES} from '@ponderosa/core';
 import {pushPayload} from '../../apps/server/dist/web-push-delivery.js';
 import {AssetStore} from '../../apps/server/dist/assets.js';
@@ -1148,42 +1148,48 @@ test('a scheduled Branch exposes the exact pending tool approval and future turn
 });
 
 const temporaryResult = 'Lifecycle test complete.';
-for (const fault of ['none', 'before_packet', 'after_packet_restart', 'submission_uncertain']) {
+for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain']) {
  test(`temporary Branch result-only recovery (${fault})`, {timeout:40000}, async t => {
-  let store, failedAttempt;
+  let store, prior, allowRecovery = !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
   const turns = [];
-  const proto = CoordinationV3Store.prototype;
-  const record = proto.recordProviderInputAndCommitContextRolloverReplacement;
-  const repairFor = runId => store.sqlite.prepare(`SELECT a.id FROM scheduler_run_activations x
-     JOIN agent_activations a ON a.id=x.activation_id
-     WHERE x.run_id=? AND json_type(a.payload_json,'$.resultRepair.sourceRunId')='text'`).get(runId);
-  if (fault === 'before_packet') {
-   const start = proto.markRunStarted;
-   t.mock.method(proto, 'markRunStarted', function(runId, ...args) {
-    const repair = repairFor(runId);
-    if (!repair || failedAttempt) return start.call(this, runId, ...args);
-    failedAttempt = {runId, activationId:repair.id};
-    throw Error('Synthetic interruption before report preparation starts');
-   });
-  }
-  t.mock.method(proto, 'recordProviderInputAndCommitContextRolloverReplacement', function(input) {
-   const repair = repairFor(input.schedulerRunId);
-   if (!repair || failedAttempt || fault === 'none' || fault === 'before_packet') return record.call(this, input);
-   failedAttempt = {runId:input.schedulerRunId, activationId:repair.id};
-   record.call(this, input);
-   if (fault === 'submission_uncertain') {
-    // Contradictory journal evidence models a submission we cannot disprove.
-    assert.equal(store.sqlite.prepare(`UPDATE scheduler_prompt_injections SET submitted_at=?
-      WHERE run_id=? AND kind='turn'`).run(new Date().toISOString(), input.schedulerRunId).changes, 1);
-   }
-   throw Error('Synthetic report preparation interruption');
+  const recover = BranchStore.prototype.recoverExactResult;
+  t.mock.method(BranchStore.prototype,'recoverExactResult',function(...args) {
+   if(allowRecovery)return recover.call(this,...args);
   });
-  if (fault === 'after_packet_restart') {
-   const fail = proto.failRun;
-   t.mock.method(proto, 'failRun', function(input) {
-    return fail.call(this, input.runId === failedAttempt?.runId ? {...input,retryDelayMs:1800} : input);
-   });
-  }
+  const complete = CoordinationV3Store.prototype.completeRun;
+  t.mock.method(CoordinationV3Store.prototype,'completeRun',function(runId,...args) {
+   const result = complete.call(this,runId,...args);
+   if(allowRecovery||prior)return result;
+   const db=store.sqlite;
+   const report=db.prepare(`SELECT id,payload_json FROM agent_activations
+     WHERE json_extract(payload_json,'$.resultRepair.sourceRunId')=?`).get(runId);
+   if(!report)return result;
+   const original=JSON.parse(report.payload_json);
+   // Recreate the historical lease in one local turn. The real scheduler now
+   // excludes the repair, including when another activation is ready.
+   assert.equal(this.peekNextRunnable(),undefined);
+   db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(JSON.stringify({requestId:original.requestId}),report.id);
+   const lease=this.leaseNextRun({workerId:'historic-report-worker'});
+   assert.equal(lease.activations[0].id,report.id);
+   prior={...lease,reportId:report.id,sourceRunId:runId,requestId:original.requestId};
+   if(fault!=='before_packet'){
+    this.markRunStarted(lease.runId,lease.fencingToken);
+    this.preparePromptInjection({...lease,prompt:'Historical report compilation'});
+    this.recordProviderInput({executionId:lease.runId,schedulerRunId:lease.runId,fencingToken:lease.fencingToken,
+     agentId:lease.agentId,projectId:lease.projectId,prompt:'Historical provider report packet',
+     sourceManifest:{schemaVersion:3,conversationId:lease.scopeKey.slice('conversation:'.length),activationIds:[report.id],
+      sources:[{kind:'activation',ref:report.id,delivery:'submitted'}]}});
+   }
+   db.prepare('UPDATE agent_activations SET payload_json=? WHERE id=?').run(report.payload_json,report.id);
+   assert.throws(()=>this.preparePromptInjection({...lease,prompt:'Would replay original work'}),/cannot prepare a provider turn/);
+   assert.throws(()=>this.markPromptSubmitted(lease),/cannot prepare a provider turn/);
+   assert.equal(this.failRun({...lease,workerId:'historic-report-worker',sameRunResumable:false,retryDelayMs:0}),'retry');
+   if(fault==='submission_uncertain'){
+    // The terminal Run says not injected, but this is contradictory dispatch evidence.
+    db.prepare('UPDATE scheduler_prompt_injections SET submitted_at=updated_at WHERE id=?').run(lease.injectionId);
+   }
+   return result;
+  });
   await withFixture(t, async f => {
    const post = async (url, body) => f.ok(await f.api('POST', url, body));
    const owner = await branch(f,'Synthetic Lifecycle Test');
@@ -1200,51 +1206,52 @@ for (const fault of ['none', 'before_packet', 'after_packet_restart', 'submissio
    const execution = await post(`/api/branches/${owner.id}/executions`,{input:'Lifecycle test',occurrenceKey:randomUUID()});
    const url = `/api/branch-executions/${execution.id}`;
    const read = async () => f.ok(await f.api('GET',url));
-   if (fault !== 'none') {
-    await until(() => failedAttempt && store.sqlite.prepare(`SELECT 1 FROM scheduler_runs WHERE id=? AND status='failed'`)
-     .get(failedAttempt.runId), 'faulted report preparation');
-    const evidence = store.sqlite.prepare(`SELECT prompt_injection_state, started_at,
-      EXISTS(SELECT 1 FROM provider_inputs p WHERE p.scheduler_run_id=r.id) packet,
-      EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=r.id AND i.submitted_at IS NOT NULL) submitted
-      FROM scheduler_runs r WHERE id=?`).get(failedAttempt.runId);
-    assert.equal(evidence.prompt_injection_state,'not_injected');
-    assert.equal(Boolean(evidence.started_at),fault !== 'before_packet');
-    assert.equal(evidence.packet,Number(fault !== 'before_packet'));
-    assert.equal(evidence.submitted,Number(fault === 'submission_uncertain'));
-    if (fault === 'after_packet_restart') {
-     assert.equal(turns.length,1);
-     const repair = store.sqlite.prepare(`SELECT id activationId, project_id projectId, agent_id agentId, scope_key scopeKey
-       FROM agent_activations WHERE id=?`).get(failedAttempt.activationId);
-     const authority = new CoordinationV3Store(store.sqlite);
-     assert.equal(authority.settingsTransitionUnsubmittedActivation(repair),true);
-     const rollback = Symbol('rollback wrong packet lineage');
-     assert.throws(() => store.sqlite.transaction(() => {
-      const registration = JSON.stringify({runId:failedAttempt.runId,authorityId:'fixture-undrained'});
-      store.sqlite.prepare(`INSERT INTO host_lifecycle_commits(kind,identity,input_json,receipt_json,receipt_sha256)
-        VALUES('provider-process-registration','fixture-undrained',?,?,?)`)
-       .run(registration,registration,createHash('sha256').update(registration).digest('hex'));
-      assert.equal(authority.settingsTransitionUnsubmittedActivation(repair),false);
+   if (!allowRecovery) {
+    await until(() => prior, 'persisted historical report Run');
+    assert.equal(turns.length,1);
+    await f.reopen();
+    if(fault==='after_packet_restart'){
+     const {hasExactBranchRecoveryProof}=await import('../../packages/agents/dist/branch-result-recovery-proof.js');
+     const db=store.sqlite;
+     const check=()=>hasExactBranchRecoveryProof(db,{...prior,conversationId:prior.scopeKey.slice('conversation:'.length)});
+     await until(check,'exact durable original and report custody after restart');
+     const bad=(sql,...args)=>{
+      const rollback=Symbol('rollback evidence mutation');
+      assert.throws(()=>db.transaction(()=>{
+       if(sql.startsWith('DELETE FROM host_lifecycle_commits'))db.exec('DROP TRIGGER host_lifecycle_commit_immutable_delete');
+       assert.ok(db.prepare(sql).run(...args).changes,sql);
+       assert.equal(check(),undefined,sql);
+       throw rollback;
+      })(),error=>error===rollback);
+     };
+     bad('DELETE FROM scheduler_prompt_injections WHERE id=?',prior.injectionId);
+     bad('DELETE FROM prompt_injection_members WHERE injection_id=?',prior.injectionId);
+     bad("UPDATE scheduler_prompt_injections SET exact_prompt='wrong bytes' WHERE id=?",prior.injectionId);
+     bad("UPDATE provider_inputs SET provider_prompt='wrong bytes' WHERE scheduler_run_id=?",prior.runId);
+     bad("UPDATE provider_inputs SET source_manifest_json=json_set(source_manifest_json,'$.activationIds',json_array('wrong')) WHERE scheduler_run_id=?",prior.runId);
+     bad("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.resultRepair.sourceRunId','wrong') WHERE id=?",prior.reportId);
+     bad("UPDATE provider_inputs SET source_manifest_json=json_set(source_manifest_json,'$.sources[0].ref','wrong') WHERE scheduler_run_id=?",prior.runId);
+     bad("DELETE FROM scheduler_run_activations WHERE run_id=?",prior.runId);
+     bad("DELETE FROM provider_inputs WHERE scheduler_run_id=?",prior.runId);
+     bad("DELETE FROM host_lifecycle_commits WHERE kind='provider-process-registration' AND json_extract(receipt_json,'$.runId')=?",prior.sourceRunId);
+     bad("UPDATE scheduler_runs SET fencing_token=fencing_token+1000 WHERE id=?",prior.sourceRunId);
+     const wrong = db.prepare("SELECT seq FROM events WHERE type='agent_output' AND json_extract(payload_json,'$.executionId')=?").get(prior.sourceRunId);
+     const saved = new BranchStore(db,new CoordinationV3Store(db));
+     const detail=await read();
+     assert.equal(saved.savedResultCandidate(execution.id,detail.steps[0].id)?.text,temporaryResult);
+     const rollback = Symbol('rollback wrong output');
+     assert.throws(()=>db.transaction(()=>{
+      db.prepare("UPDATE events SET payload_json=json_set(payload_json,'$.text',?) WHERE agent_id=? AND seq=?")
+       .run('X'.repeat(temporaryResult.length),prior.agentId,wrong.seq);
+      assert.equal(saved.savedResultCandidate(execution.id,detail.steps[0].id),undefined);
       throw rollback;
-     })(), error => error === rollback);
-     assert.throws(() => store.sqlite.transaction(() => {
-      store.sqlite.prepare(`UPDATE provider_inputs SET source_manifest_json=json_set(source_manifest_json,'$.activationIds',json_array('wrong'))
-        WHERE scheduler_run_id=?`).run(failedAttempt.runId);
-      assert.equal(authority.settingsTransitionUnsubmittedActivation(repair),false);
-      throw rollback;
-     })(), error => error === rollback);
-     // Simulate a reservation persisted by the older admission proof.
-     assert.equal(authority.holdUncertainSettingsTransitionReservation({...repair, fingerprint:'a'.repeat(64)}),true);
-     await f.reopen();
+     })(),error=>error===rollback);
     }
+    allowRecovery=true;
    }
    let review;
-   if (fault === 'submission_uncertain') {
-    await until(() => store.sqlite.prepare(`SELECT 1 FROM activation_sources
-      WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'`).get(failedAttempt.activationId),
-     'unproven report submission held');
-    await f.reopen();
-    assert.equal(turns.length,1);
-    const detail = await read();
+   if(fault==='submission_uncertain'){
+    const detail = await until(async()=>{const d=await read();return d.execution.effectiveStatus==='needs_attention'&&d;},'uncertain report requires review');
     const savedUrl = `${url}/steps/${detail.steps[0].id}/saved-result`;
     const candidate = f.ok(await f.api('GET',savedUrl));
     assert.equal(candidate.available,true);
@@ -1265,39 +1272,44 @@ for (const fault of ['none', 'before_packet', 'after_packet_restart', 'submissio
     const resource = store.sqlite.prepare('SELECT * FROM branch_resources WHERE execution_id=?').get(execution.id);
     return resource?.state === 'retired' && resource;
    }, 'temporary resource retired');
-   assert.equal(turns.length,review ? 1 : 2);
+   assert.equal(turns.length,1,'no replay, reporting provider, or extra tool effects');
    await f.reopen();
    assert.deepEqual((await read()).sealedResults,done.sealedResults);
    const stepEvidence = f.ok(await f.api('GET',`${url}/steps/${done.steps[0].id}/evidence`));
-   assert.equal(stepEvidence.resultRecovery.kind,review ? 'reviewed_saved_result' : 'report_only');
-   assert.equal(stepEvidence.resultRecovery.outputHash,createHash('sha256').update(temporaryResult).digest('hex'));
-   assert.ok(stepEvidence.resultRecovery.receiptId);
    assert.equal(stepEvidence.retiredResource.agentIds.length,1);
-   const receipts = store.sqlite.prepare('SELECT kind,evidence_json FROM branch_checkpoints WHERE execution_id=?').all(execution.id);
-   assert.equal(receipts.filter(row => row.kind === 'resource_retired').length,1);
-   if (review) {
-    const saved = receipts.filter(row => row.kind === 'saved_agent_result_recovered');
-    assert.equal(saved.length,1);
-    assert.equal(JSON.parse(saved[0].evidence_json).outputHash,review.outputHash);
-   } else {
-    const reported = receipts.filter(row => row.kind === 'agent_result_reported_after_repair');
-    assert.equal(reported.length,1);
-    const evidence = JSON.parse(reported[0].evidence_json);
-    assert.equal(evidence.outputHash,createHash('sha256').update(temporaryResult).digest('hex'));
-    assert.equal(evidence.reason,'run_completed_without_request_update');
-    assert.ok(evidence.sourceRunId && evidence.requestId && evidence.updateId);
-   }
    assert.equal(store.getAgent(retired.root_agent_id),undefined);
+   const receipts=store.sqlite.prepare('SELECT kind,evidence_json FROM branch_checkpoints WHERE execution_id=?').all(execution.id);
+   assert.equal(receipts.filter(row => row.kind === 'resource_retired').length,1);
+   if(fault==='healthy'){
+    assert.equal(stepEvidence.resultRecovery,undefined);
+    return;
+   }
+   const hash=createHash('sha256').update(temporaryResult).digest('hex');
+   assert.equal(stepEvidence.resultRecovery.kind,review?'reviewed_saved_result':'exact_saved_result');
+   assert.equal(stepEvidence.resultRecovery.outputHash,hash);
+   const recovered=receipts.filter(row=>row.kind===(review?'saved_agent_result_recovered':'exact_agent_result_recovered'));
+   assert.equal(recovered.length,1);
+   const evidence=JSON.parse(recovered[0].evidence_json);
+   assert.equal(evidence.outputHash,hash);
+   const updates=store.sqlite.prepare("SELECT id,actor_kind,payload_json FROM coordination_request_updates WHERE request_id=? AND resulting_state='completed'").all(evidence.requestId);
+   assert.equal(updates.length,1);
+   const terminal=JSON.parse(updates[0].payload_json);
+   assert.equal(updates[0].actor_kind,'system');
+   if(review)assert.equal(terminal.recovery.reviewedBy,'local-operator');
+   else{
+    assert.equal(updates[0].id,evidence.updateId);
+    assert.equal(terminal.executionId,evidence.sourceRunId);
+    assert.equal(terminal.recovery.sourceFence,evidence.sourceFence);
+    assert.equal(terminal.recovery.outputHash,hash);
+    assert.equal(terminal.recovery.mode,'exact_saved_output');
+    assert.equal(terminal.recovery.reviewedBy,undefined);
+   }
   }, {storeFactory:root => (store = new AgentStore(root)), providerRunPlan:({input}) => {
    turns.push(input.prompt);
-   if (turns.length === 1) {
-    assert.doesNotMatch(input.prompt,/do not redo, repeat or restart the work/iu);
-    return {output:false,run:async s => s.events.push({type:'text',delta:temporaryResult})};
-   }
-   assert.match(input.prompt,/do not redo, repeat or restart the work/iu);
+   assert.equal(turns.length,1,'an unscoped provider turn must never be used as repair');
    return {output:false,run:async s => {
-    const result = await s.tool('ponderosa_update_request',{text:temporaryResult});
-    assert.equal(result.success,true,result.text);
+    if(fault==='healthy')assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
+    else s.events.push({type:'text',delta:temporaryResult});
    }};
   }});
  });

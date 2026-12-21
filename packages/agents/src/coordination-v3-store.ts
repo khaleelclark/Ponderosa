@@ -1106,6 +1106,10 @@ export class CoordinationV3Store {
     return this.requestAuthority.recordReviewedBranchResult(input);
   }
 
+  recordExactBranchResult(input: Parameters<CoordinationV3RequestAuthority["recordExactBranchResult"]>[0]): RequestUpdateV3Result {
+    return this.requestAuthority.recordExactBranchResult(input);
+  }
+
   updateRequest(input: UpdateRequestV3Input): RequestUpdateV3Result {
     return this.requestAuthority.updateRequest(input);
   }

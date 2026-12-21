@@ -203,7 +203,7 @@ export interface BranchStepEvidenceDto {
   attempts: BranchAttemptDto[];
   sealedResult?: BranchSealedResultDto;
   resultRecovery?: {
-    kind: 'report_only' | 'reviewed_saved_result';
+    kind: 'exact_saved_result' | 'reviewed_saved_result';
     receiptId: number;
     requestId: string;
     sourceRunId: string;
