@@ -3562,6 +3562,13 @@
       "origin": "A21 collision dialog and role publication/restart browser qualification"
     },
     {
+      "path": "tests/workspace-navigation/chat-deletion-refusal.browser.mjs",
+      "feature": "workspace-navigation",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built web/server, Chrome and a disposable loopback Engine"
+    },
+    {
       "path": "tests/branches/retired-attention.browser.mjs",
       "feature": "branches",
       "lane": "manual",

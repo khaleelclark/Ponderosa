@@ -1,3 +1,4 @@
+import { chatDeletionReviewTarget } from "./routes/chat-deletion-batches.js";
 import { promises as fs } from "@ponderosa/native-host/fs";
 import { outcomeCauseExplanation, type WorkspaceNotificationDto } from "@ponderosa/core";
 import type {
@@ -84,6 +85,11 @@ export function createOperationalNotifications(context: OperationalNotifications
   );
 
   const hasOperatorAction = (notice: Partial<WorkspaceNotificationDto>): boolean => {
+    if (notice.dedupeKey?.startsWith("chat-deletion-batch:") && notice.action?.kind === "open_conversation" &&
+        notice.conversationId === notice.action.targetId) {
+      const target = chatDeletionReviewTarget(store, notice.dedupeKey, notice.action.targetId);
+      return Boolean(target && target.projectId === notice.projectId);
+    }
     if (notice.decision) {
       const decision = workspace.getDecision(notice.decision.id);
       return decision?.status === "pending" && decision.projectId === notice.projectId &&

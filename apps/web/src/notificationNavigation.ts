@@ -33,6 +33,9 @@ export function notificationNavigationRoute(
       kind: "conversation",
       projectId: item.projectId,
       conversationId,
+      ...(item.kind === "operational" && (item.status ?? "open") === "open" &&
+          item.dedupeKey?.startsWith("chat-deletion-batch:") && item.action?.kind === "open_conversation" &&
+          item.action.targetId === conversationId ? { initialAction: "delete" as const } : {}),
       ...(item.kind === 'decision' && item.decision?.id ? { focusMessageId: `decision:${item.decision.id}` }
         : item.communicationEventId ? { focusMessageId: item.communicationEventId } : {}),
     };

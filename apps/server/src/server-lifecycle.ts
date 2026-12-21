@@ -1,4 +1,4 @@
-import { assistantChatDeletionBatchPrefix, publishCompletedChatDeletionBatches } from "./routes/chat-deletion-batches.js";
+import { assistantChatDeletionBatchPrefix, chatDeletionReviewTarget, publishCompletedChatDeletionBatches } from "./routes/chat-deletion-batches.js";
 import {withProjectImportLock} from './project-import-lock.js';
 import {isMemoryCleanupHold} from './local-memory-authority.js';
 import {localMemoryFor} from './local-memory.js';
@@ -467,8 +467,13 @@ export function registerServerLifecycle(
         const prefix = "chat-deletion-batch:" + assistantChatDeletionBatchPrefix;
         const decision = input.dedupeKey.startsWith(prefix)
           ? workspace.getDecision(input.dedupeKey.slice(prefix.length)) : undefined;
-        createOperationalNotification({ ...input, category: "system", informational: true,
-          ...(decision ? {
+        const target = chatDeletionReviewTarget(store, input.dedupeKey);
+        createOperationalNotification({ ...input, category: "system", informational: !target,
+          ...(target ? {
+            ...target,
+            action: { kind: "open_conversation", targetId: target.conversationId },
+            body: input.body + "\nOpen the Chat to address the issue and start a fresh deletion review.",
+          } : decision ? {
             projectId: decision.projectId, conversationId: decision.conversationId, agentId: decision.agentId,
             ...(decision.conversationId ? { action: { kind: "open_conversation", targetId: decision.conversationId } } : {}),
           } : {}),

@@ -1,4 +1,4 @@
-import { registerChatDeletionBatches } from "./chat-deletion-batches.js";
+import { chatDeletionReviewRefusals, registerChatDeletionBatches } from "./chat-deletion-batches.js";
 import { chatArchiveHeldWork } from "./chat-archives.js";
 import { chatArchiveBlocksChat } from "@ponderosa/agents";
 import {redactProviderDiagnostic} from "../provider-failure-event.js";
@@ -398,10 +398,10 @@ export function registerConversationRoutes(
       throw Object.assign(new Error("Chat deletion is already in progress"), { statusCode: 409 });
     }
     if ((agentCreationConversationLeases.get(current.id) ?? 0) > 0) {
-      throw Object.assign(new Error("Wait for Agent creation to finish before deleting this Chat"), { statusCode: 409 });
+      throw Object.assign(new Error(chatDeletionReviewRefusals.agentCreation), { statusCode: 409 });
     }
     if ((conversationDeliveryLeases.get(current.id) ?? 0) > 0) {
-      throw Object.assign(new Error("Wait for message delivery to finish before deleting this Chat"), { statusCode: 409 });
+      throw Object.assign(new Error(chatDeletionReviewRefusals.messageDelivery), { statusCode: 409 });
     }
     const linkedAgents = store.sqlite.prepare(`
       SELECT id FROM agents WHERE project_id = ? AND conversation_id = ? AND deleted_at IS NULL ORDER BY id
@@ -409,11 +409,11 @@ export function registerConversationRoutes(
     if (expectedAgentIds) {
       const expected = [...expectedAgentIds].sort();
       if (linkedAgents.length !== expected.length || linkedAgents.some(({ id }, index) => id !== expected[index])) {
-        throw Object.assign(new Error("Assigned Agents changed. Review the current list before deleting this Chat."), { statusCode: 409 });
+        throw Object.assign(new Error(chatDeletionReviewRefusals.changedAgents), { statusCode: 409 });
       }
     }
     if (linkedAgents.some(({ id }) => hasActiveRun(id))) {
-      throw Object.assign(new Error("Stop active Agents before deleting this Chat."), { statusCode: 409 });
+      throw Object.assign(new Error(chatDeletionReviewRefusals.activeAgents), { statusCode: 409 });
     }
     try {
       return store.markConversationDeletionPending(current.id);

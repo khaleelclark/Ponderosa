@@ -11,6 +11,35 @@ import { requestProduct, resourceInProduct } from "../product-scope.js";
 
 export const assistantChatDeletionBatchPrefix = "assistant-chat-deletion:";
 const batchPath = "/api/workspace/chat-deletion-batches";
+export const chatDeletionReviewRefusals = {
+  agentCreation: "Wait for Agent creation to finish before deleting this Chat",
+  messageDelivery: "Wait for message delivery to finish before deleting this Chat",
+  changedAgents: "Assigned Agents changed. Review the current list before deleting this Chat.",
+  activeAgents: "Stop active Agents before deleting this Chat.",
+};
+const reviewRefusals = new Set<string>(Object.values(chatDeletionReviewRefusals));
+
+export function chatDeletionReviewTarget(store: AgentStore, dedupeKey: string, targetId?: string) {
+  const prefix = "chat-deletion-batch:";
+  if (!dedupeKey.startsWith(prefix)) return undefined;
+  const id = dedupeKey.slice(prefix.length);
+  if (id.startsWith(assistantChatDeletionBatchPrefix)) return undefined;
+  const refused = store.sqlite.prepare(`
+    SELECT member.conversation_id, member.refusal FROM chat_deletion_batch_members member
+    WHERE member.batch_id = ? AND member.refusal IS NOT NULL
+      AND (? IS NULL OR member.conversation_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM chat_archives WHERE conversation_id = member.conversation_id)
+      AND NOT EXISTS (SELECT 1 FROM conversation_deletion_receipts WHERE conversation_id = member.conversation_id)
+    ORDER BY member.conversation_id
+  `).all(id, targetId ?? null, targetId ?? null) as { conversation_id: string; refusal: string }[];
+  for (const row of refused) {
+    if (!reviewRefusals.has(row.refusal) || !resourceInProduct(store, "conversation", row.conversation_id, "dev")) continue;
+    const chat = store.getConversation(row.conversation_id);
+    if (chat && !chat.executionId) return { projectId: chat.projectId, conversationId: chat.id };
+  }
+  return undefined;
+}
+
 const validId = (id: unknown): id is string =>
   typeof id === "string" && id.length > 0 && id.length <= 200;
 const validIds = (ids: unknown, max: number): ids is string[] =>
