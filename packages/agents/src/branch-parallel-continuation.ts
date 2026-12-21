@@ -178,7 +178,9 @@ export function parallelFrontierSupported(s:Selected,d:BranchDefinition,context?
     if(step.state==='waiting'&&!attempt.request_id&&!s.gates!.some(g=>g.step_execution_id===step.id&&g.state==='waiting')&&!context?.children[attempt.id])return false;
    }else{
     const result=JSON.parse(step.result_json);
-    const validateOutput=attempt.request_id?branchRequestResultText:branchText;
+    const child=node?.kind==='branch_call'?context?.children[attempt.id]:undefined;
+    const matchesChild=child?.completed&&child.output===result.output&&(child.failed===true)===result.failed;
+    const validateOutput=attempt.request_id||matchesChild?branchRequestResultText:branchText;
     if(result.failed!==(step.state==='failed')||Object.keys(result).some(k=>!['failed','output','stateUpdate'].includes(k))||result.output!==undefined&&validateOutput(result.output)!==result.output||stableJson(result)!==step.result_json||r.length!==1)return false;
     if(r[0]!.execution_id!==e.id||r[0]!.path_id!==step.path_id||r[0]!.terminal_attempt_id!==attempt.id||r[0]!.result_json!==step.result_json||r[0]!.content_hash!==hash(step.result_json))return false;
    }

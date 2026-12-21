@@ -105,7 +105,9 @@ export function scriptFrontierSupported(selected:Selected,definition:BranchDefin
         if(s.id!==p.step_execution_id||s.step_id!==p.node_id||s.input_text!==p.input_text||a.fence!==0||s.result_json!==null||a.result_json!==null||sealed.length)return false;
       }else{
         const r=sealed[0],result=JSON.parse(s.result_json);
-        const validateOutput=a.request_id?branchRequestResultText:branchText;
+        const child=definition.steps.find(step=>step.id===s.step_id)?.kind==='branch_call'?context?.children[a.id]:undefined;
+        const matchesChild=child?.completed&&child.output===result.output&&(child.failed===true)===result.failed;
+        const validateOutput=a.request_id||matchesChild?branchRequestResultText:branchText;
         if(Object.keys(result).some(key=>!['failed','output','stateUpdate'].includes(key))||result.output!==undefined&&validateOutput(result.output)!==result.output)return false;
         if(sealed.length!==1||!r||r.execution_id!==e.id||r.path_id!==p.id||r.terminal_attempt_id!==a.id||result.failed!==(s.state==='failed')
           ||stableJson(result)!==s.result_json||a.result_json!==s.result_json||r.result_json!==s.result_json||r.content_hash!==hash(s.result_json))return false;

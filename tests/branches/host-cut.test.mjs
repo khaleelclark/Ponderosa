@@ -397,41 +397,86 @@ test('Mixed issued rewind rolls back both graphs and pending gate notifications 
 
 
 // Deferred source only: canonical graph admission is shared across every captured tree owner.
-async function treeIssuedFixture(t,{parallel=false,shared=false,terminal=false}={}){
+async function treeIssuedFixture(t,{parallel=false,shared=false,terminal=false,settledReport}={}){
  let leaf;
+ const parallelLeaf=parallel&&!settledReport;
  const f=fixture(t,{transform:(d,{branches,chat,agent,peer})=>{
   const edge=(id,from,to,on='success')=>({id,from,to,on});
-  const leafDefinition={schema:'ponderosa.branch.v1',name:'Issued leaf',trigger:{kind:'manual'},entry:parallel?'fork':'work',steps:[{id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Reconcile owned leaf'},...(parallel?[{id:'peer',kind:'agent',target:{kind:'persistent_agent',ref:'peer'},instructions:'Reconcile peer leaf'}]:[])],controls:parallel?[{id:'fork',kind:'fork',joinId:'join'},{id:'join',kind:'join',forkId:'fork',mode:'all',remainder:'finish',inputOrder:['b','a']}]:[],edges:parallel?[edge('a','fork','work','selected'),edge('b','fork','peer','selected'),edge('a-join','work','join'),edge('b-join','peer','join')]:[],policy:{maxConcurrentExecutions:8,failure:{action:'stop'}}};
+  const leafDefinition={schema:'ponderosa.branch.v1',name:'Issued leaf',trigger:{kind:'manual'},entry:parallelLeaf?'fork':'work',steps:[{id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'worker'},instructions:'Reconcile owned leaf'},...(parallelLeaf?[{id:'peer',kind:'agent',target:{kind:'persistent_agent',ref:'peer'},instructions:'Reconcile peer leaf'}]:[])],controls:parallelLeaf?[{id:'fork',kind:'fork',joinId:'join'},{id:'join',kind:'join',forkId:'fork',mode:'all',remainder:'finish',inputOrder:['b','a']}]:[],edges:parallelLeaf?[edge('a','fork','work','selected'),edge('b','fork','peer','selected'),edge('a-join','work','join'),edge('b-join','peer','join')]:[],policy:{maxConcurrentExecutions:8,failure:{action:'stop'}}};
   leaf=branches.deploy({chatId:chat.id,idempotencyKey:'tree-leaf',definition:leafDefinition,bindings:{agents:{worker:agent.id,peer:peer.id},directories:{}}});
   d.entry=parallel?'fork':'call';d.steps=[{id:'call',kind:'branch_call',branchRef:'leaf'},...(parallel?[{id:'other',kind:'branch_call',branchRef:'leaf'}]:[])];
   d.controls=parallel?[{id:'fork',kind:'fork',joinId:'join'},{id:'join',kind:'join',forkId:'fork',mode:'all',remainder:'finish',inputOrder:['right','left']}]:[];
   d.edges=parallel?[edge('left','fork','call','selected'),edge('right','fork','other','selected'),edge('call-join','call','join'),edge('other-join','other','join')]:[];
+  if(settledReport){
+   // Preserve the full call result while passing a small, independent value to the next node.
+   const literal={kind:'literal',text:'Review the sealed result'};
+   for(const route of d.edges.filter(e=>e.to==='join'))route.input=literal;
+   d.steps.push({id:'finish',kind:'human_gate',prompt:'Finish restored execution?',editable:false});
+   d.edges.push({...edge('finish',parallel?'join':'call','finish'),input:literal});
+  }
   return {branches:{leaf:leaf.id}};
  }}),db=f.store.sqlite;
  const owners=id=>db.prepare('WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT e.id FROM branch_executions e JOIN tree p ON e.parent_execution_id=p.id) SELECT e.* FROM branch_executions e JOIN tree t ON t.id=e.id ORDER BY e.id').all(id);
  const requests=id=>db.prepare('WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT e.id FROM branch_executions e JOIN tree p ON e.parent_execution_id=p.id) SELECT a.id,a.request_id,r.recipient_agent_id,r.state FROM tree t JOIN branch_step_executions s ON s.execution_id=t.id JOIN branch_attempts a ON a.step_execution_id=s.id JOIN coordination_requests r ON r.id=a.request_id').all(id);
  const tick=async()=>{f.branches.advance();await f.branches.unitSaver.drain();};
- for(let n=0;n<100&&requests(f.source.id).length<(parallel?4:1);n++)await tick();
- assert.equal(requests(f.source.id).length,parallel?4:1);
+ const requestCount=parallelLeaf?4:parallel?2:1;
+ for(let n=0;n<100&&requests(f.source.id).length<requestCount;n++)await tick();
+ assert.equal(requests(f.source.id).length,requestCount);
  let dependency;
  if(shared){
   const roots=requests(f.source.id).filter(r=>r.recipient_agent_id===f.agent.id).map(r=>r.request_id);
   dependency=f.coordination.coordinate({projectId:f.project.id,conversationId:f.chat.id,requesterAgentId:f.agent.id,actorScope:'tree-shared-join',idempotencyKey:'shared',requests:[{recipientAgentId:f.peer.id,lifetime:{kind:'indefinite'},payload:{text:'Reconcile one shared dependency'}}],join:{mode:'all',continuationRequestIds:roots}});
   f.coordination.updateRequest({requestId:dependency.requestIds[0],updateId:'tree-shared-question',kind:'question',actor:{kind:'agent',id:f.peer.id},payload:{text:'Which retained source?'}});
  }
- const complete=id=>{for(const r of requests(id))if(!['completed','failed','cancelled'].includes(r.state))f.coordination.updateRequest({requestId:r.request_id,updateId:`tree-done:${r.request_id}`,kind:'completed',actor:{kind:'agent',id:r.recipient_agent_id},payload:{text:'Reconciled leaf'}});};
+ const complete=id=>{for(const r of requests(id))if(!['completed','failed','cancelled'].includes(r.state))f.coordination.updateRequest({requestId:r.request_id,updateId:`tree-done:${r.request_id}`,kind:'completed',actor:{kind:'agent',id:r.recipient_agent_id},payload:{text:settledReport??'Reconciled leaf'}});};
+ const gate=id=>f.branches.detail(id).gates.find(g=>g.state==='waiting');
  if(terminal)complete(f.source.id);
+ if(settledReport){
+  complete(f.source.id);
+  for(let n=0;n<100&&!gate(f.source.id);n++)await tick();
+  assert.ok(gate(f.source.id));
+  assert.deepEqual(f.branches.detail(f.source.id).sealedResults.map(r=>r.result.output),Array(parallel?2:1).fill(settledReport));
+ }
  const candidate=f.branches.unitSaver.freeze({written:new Set([f.source.id])})[0];assert.ok(candidate.content);
  const saved=JSON.parse(candidate.content);assert.equal(saved.continuation?.schema,'ponderosa.branch.script-tree-continuation.v1');assert.equal(saved.restore_supported,true);
  const checkpointId=Number(db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(f.source.id,candidate.content,candidate.hash).lastInsertRowid),selection={checkpointId,expectedHash:candidate.hash};
  if(dependency)f.coordination.updateRequest({requestId:dependency.requestIds[0],updateId:'tree-original-dependency-done',kind:'completed',actor:{kind:'agent',id:f.peer.id},payload:{text:'Original dependency settled'}});
- const finish=async id=>{for(let n=0;n<120&&f.branches.execution(id).state!=='completed';n++){complete(id);await tick();}assert.equal(f.branches.execution(id).state,'completed');};
+ const finish=async id=>{for(let n=0;n<120&&f.branches.execution(id).state!=='completed';n++){
+  complete(id);
+  const approval=settledReport&&gate(id);
+  if(approval)f.branches.resolveGate(approval.id,{expectedRevision:approval.revision,decision:'approve',commandKey:`approve-${approval.id}`});
+  await tick();
+ }assert.equal(f.branches.execution(id).state,'completed');};
  await finish(f.source.id);assert.ok(owners(f.source.id).every(o=>o.state==='completed'));
  db.prepare("UPDATE agent_activations SET state='cancelled' WHERE state IN ('pending','retry_pending')").run();
  const grant=()=>true,review=f.branches.reviewHostGraph(f.branch.id,f.source.id,selection,grant),graph={reviewHash:review.reviewHash,reconcileEffects:true,grant};
  const rewind=(key='tree-issued')=>f.branches.rewindHistorical(f.branch.id,f.source.id,checkpointId,candidate.hash,key,undefined,graph);
  return {...f,db,leaf,saved,selection,graph,dependency,owners,requests,rewind,finish};
 }
+for(const [parallel,points] of [[false,10_001],[true,14_999]])test(`settled ${parallel?'parallel':'serial'} Branch call restores its exact ${points}-point child report`,async t=>{
+ const report='🙂'.repeat(points-1)+'é';
+ const f=await treeIssuedFixture(t,{parallel,settledReport:report});
+ const {stableJson,payloadHash}=await import('../../packages/agents/dist/coordination-v3-canonical-json.js');
+ const forged=structuredClone(f.saved),root=forged.continuation.owners.find(o=>o.executionId===f.source.id);
+ const seal=root.selected.sealedResults[0],attempt=root.selected.attempts.find(a=>a.id===seal.terminal_attempt_id),step=root.selected.steps.find(s=>s.id===seal.step_execution_id);
+ const result=stableJson({failed:false,output:report.slice(0,-1)+'x'});
+ seal.result_json=attempt.result_json=step.result_json=result;
+ seal.content_hash=payloadHash(JSON.parse(result));
+ forged.selected=root.selected;
+ const hash=payloadHash(forged),id=Number(f.db.prepare('INSERT INTO branch_unit_snapshots(execution_id,snapshot_json,content_hash) VALUES(?,?,?)').run(f.source.id,stableJson(forged),hash).lastInsertRowid);
+ const restorations=()=>f.db.prepare('SELECT COUNT(*) n FROM coordination_cut_restorations').get().n;
+ const before=restorations();
+ assert.throws(()=>f.branches.rewindHistorical(f.branch.id,f.source.id,id,hash,'forged-call-result',undefined,f.graph),/integrity|unsupported/);
+ assert.equal(restorations(),before);
+ const next=f.rewind();
+ assert.deepEqual(f.branches.detail(next.id).sealedResults.map(r=>r.result.output),Array(parallel?2:1).fill(report));
+ assert.equal(restorations(),before+1);
+ assert.equal(f.rewind().id,next.id);
+ const children=f.owners(next.id).filter(o=>o.id!==next.id);
+ assert.equal(children.length,parallel?2:1);
+ assert.ok(children.every(o=>o.state==='completed'&&o.output_text===report));
+ await f.finish(next.id);
+});
 for(const parallel of [false,true])for(const terminal of [false,true])test(`issued ${parallel?'parallel':'serial'} child-owner tree restores ${terminal?'terminal':'live'} facts with one canonical receipt`,async t=>{
  const f=await treeIssuedFixture(t,{parallel,terminal}),before=f.db.prepare('SELECT COUNT(*) n FROM coordination_cut_restorations').get().n,next=f.rewind();
  const line=JSON.parse(f.db.prepare("SELECT snapshot_json FROM branch_unit_snapshots WHERE execution_id=? AND json_extract(snapshot_json,'$.schema')='ponderosa.branch.tree-rewind-lineage.v1'").get(next.id).snapshot_json);
