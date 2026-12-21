@@ -44,19 +44,56 @@ try {
     if(request.method()==='DELETE'||request.method()==='POST'&&new URL(request.url()).pathname.endsWith('/chat-deletion-batches')) deletionRequests++;
   });
   await page.goto(origin);
-  await page.getByRole('button',{name:/^Notifications,/u}).click();
+  const notifications = page.getByRole('button',{name:/^Notifications(?:,|$)/u});
   const panel = page.getByRole('dialog',{name:'Notifications'});
-  await panel.getByRole("tab",{name:/^Needs Action/u}).click();
-  await panel.locator(`[data-notification-id="${notice.id}"]`).getByRole('button',{name:'Review Chat Deletion',exact:true}).click();
+  const openReview = async () => {
+    await notifications.click();
+    await panel.getByRole("tab",{name:/^Needs Action/u}).click();
+    await panel.locator(`[data-notification-id="${notice.id}"]`).getByRole('button',{name:'Review Chat Deletion',exact:true}).click();
+  };
+  await openReview();
   await page.waitForURL(url=>url.pathname.endsWith('/chats/'+kept.id));
   const review = page.getByRole('dialog').filter({has:page.getByRole('button',{name:'Delete permanently'})});
   await review.getByText(member.title,{exact:false}).waitFor();
   assert.equal(deletionRequests,0);
-  await review.getByRole('button',{name:'Cancel',exact:true}).click();
+  const cancel = async () => {
+    await review.getByRole('button',{name:'Cancel',exact:true}).click();
+    await review.waitFor({state:'hidden'});
+    assert.equal(deletionRequests,0);
+  };
+  await cancel();
+  const joined = await f.createIdleAgent(kept, 'Added between reviews');
+  const members = page.waitForResponse(response => response.ok() &&
+    new URL(response.url()).pathname.endsWith('/conversations/'+kept.id+'/members'));
+  await openReview();
+  await members;
+  await review.getByText(member.title,{exact:false}).waitFor();
+  await review.getByText(joined.title,{exact:false}).waitFor();
+  await cancel();
+
+  await page.goBack();
+  await page.waitForURL(url=>!url.pathname.endsWith('/chats/'+kept.id));
+  await page.goForward();
+  await page.waitForURL(url=>url.pathname.endsWith('/chats/'+kept.id));
+  const chatLoaded = () => page.waitForFunction(title => document.title === title + ' · Ponderosa', kept.title);
+  await chatLoaded();
+  assert.equal(await review.count(),0);
+  await page.reload();
+  await chatLoaded();
+  assert.equal(await review.count(),0);
   assert.equal(deletionRequests,0);
   assert.equal(f.ok(await f.api('GET','/api/conversations/'+kept.id+'/deletion')).state,'available');
   assert.equal(f.ok(await f.api('GET','/api/conversations/'+removed.id+'/deletion')).deleted,true);
-  console.log('Fully refused and mixed summaries were actionable. The mixed action opened the exact Chat and fresh roster; Cancel sent no deletion.');
+  const beforeArchive = f.ok(await f.api('GET','/api/notifications')).openActionCount;
+  await notifications.click();
+  await panel.getByRole('tab',{name:`Needs Action (${beforeArchive})`,exact:true}).click();
+  const row = panel.locator(`[data-notification-id="${notice.id}"]`);
+  await row.getByRole('button',{name:'Review Chat Deletion',exact:true}).waitFor();
+  assert.equal(f.ok(await f.api('POST','/api/conversations/'+kept.id+'/archive',{stopRunIds:[]})).archived,true);
+  await panel.getByRole('tab',{name:`Needs Action (${beforeArchive - 1})`,exact:true}).waitFor();
+  await row.waitFor({state:'hidden'});
+  assert.equal(deletionRequests,0);
+  console.log('The mixed action opened the exact Chat twice and fetched the changed roster. Cancel sent no deletion. History and reload did not replay the action. Archival cleared the open panel action count.');
 } finally {
   await browser?.close();
   await f.dispose();

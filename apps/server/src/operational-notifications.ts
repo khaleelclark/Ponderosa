@@ -147,6 +147,13 @@ export function createOperationalNotifications(context: OperationalNotifications
         gate.executionId === notice.branchExecutionId) workspace.setNotificationStatus(notice.id, "resolved");
     else workspace.classifyNotificationAsUpdate(notice.id);
   };
+  const reconcileChatDeletionReviewActions = (projectId: string, conversationId: string): void => {
+    const cursor = workspace.cursor();
+    workspace.forEachOpenOperationalNotification("chat-deletion-batch:", notice => {
+      if (notice.projectId === projectId && notice.conversationId === conversationId) reconcileAction(notice);
+    });
+    publishWorkspaceSince(cursor);
+  };
   const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): NotificationPushEligibility => {
     if (notice.dedupeKey?.startsWith("coordination-attention:")) {
       const source = coordinationNoticeSource(notice);
@@ -784,6 +791,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     projectWorkspaceNotificationKey,
     reconcileCommunicationFailureNotifications,
     isNotificationPushCurrent,
+    reconcileChatDeletionReviewActions,
     reconcileNotificationPushEligibility,
     reconcileOperationalActionClassification,
     reconcileLegacyOperationalActions,

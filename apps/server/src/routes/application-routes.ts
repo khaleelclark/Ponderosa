@@ -126,6 +126,7 @@ type ApplicationRoutesContext =
     agentMessages: Parameters<typeof registerAgentPackageRoutes>[1]["agentMessages"];
     authoritativeCommunicationDocument: Parameters<typeof registerCommunicationDocumentRoutes>[1];
     projectCommunicationToAgentAudit: Parameters<typeof registerCollaborationRoutes>[1]["projectCommunicationToAgentAudit"];
+    reconcileChatDeletionReviewActions(projectId: string, conversationId: string): void;
     ensureDecisionResponseActivation(decision: DecisionDto): string | undefined;
     applyResolvedSavedBrowserApproval(decision: DecisionDto): boolean;
     vapid: {
@@ -1177,7 +1178,10 @@ registerChatArchiveRoutes(app, {
   hasIntake: id => deletingConversationIds.has(id) || (agentCreationConversationLeases.get(id) ?? 0) > 0 ||
     (conversationDeliveryLeases.get(id) ?? 0) > 0,
   notifyScheduler,
-  publishChanged: (projectId, conversationId) => appendWorkspace({ type: "conversation_changed", action: "updated", projectId, conversationId }),
+  publishChanged: (projectId, conversationId) => {
+    appendWorkspace({ type: "conversation_changed", action: "updated", projectId, conversationId });
+    context.reconcileChatDeletionReviewActions(projectId, conversationId);
+  },
 });
 
 registerCommunicationDocumentRoutes(app, authoritativeCommunicationDocument);

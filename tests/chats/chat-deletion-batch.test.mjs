@@ -142,6 +142,63 @@ test("a batch can remove a reviewed Chat while preserving an active reviewed Age
   } finally { await f.dispose(); }
 });
 
+test("archiving a refused Chat updates ordinary inbox and badge counts with push disabled", fixtureTestOptions, async () => {
+  let store;
+  const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
+  try {
+    const archived = await f.createChat("Refused and later archived");
+    const kept = await f.createChat("Another refused Chat");
+    const page = async (prefix = "/api") => f.ok(await f.api("GET", prefix + "/notifications"));
+    const badgeScope = { projectIds: [archived.projectId, kept.projectId], conversationIds: [archived.id, kept.id] };
+    const projection = async () => f.ok(await f.api("POST", "/api/notifications/projection", badgeScope));
+    const baseline = await page();
+    assert.equal(f.ok(await f.api("GET", "/api/push/status")).configured, false);
+    const refuse = async chat => {
+      await f.createIdleAgent(chat, "Assigned after review");
+      const id = randomUUID();
+      const batch = f.ok(await f.api("POST", batchPath, { items: [initial(chat.id)] }, { "idempotency-key": id }));
+      assert.equal(batch.items[0].state, "refused");
+      const notice = await until(async () => (await page()).items
+        .find(item => item.dedupeKey === "chat-deletion-batch:" + id), "refused batch notice");
+      assert.equal(notice.kind, "operational");
+      return { batch, notice };
+    };
+    const { batch, notice } = await refuse(archived);
+    const live = await refuse(kept);
+    const before = await page();
+    const badgesBefore = await projection();
+    assert.equal(before.openActionCount, baseline.openActionCount + 2);
+    assert.equal(badgesBefore.conversations[archived.id].importantCount, 1);
+
+    assert.equal(f.ok(await f.api("POST", `/api/conversations/${archived.id}/archive`, { stopRunIds: [] })).archived, true);
+    const assertArchivedNotice = async () => {
+      // Exercise ordinary reads before any active-push probe can reconcile the notice.
+      const badges = await projection();
+      const current = await page();
+      assert.equal(badges.workspace.importantCount, badgesBefore.workspace.importantCount - 1);
+      assert.equal(badges.conversations[archived.id].importantCount, 0);
+      assert.equal(badges.conversations[kept.id].importantCount, 1);
+      assert.equal(current.openActionCount, before.openActionCount - 1);
+      assert.equal(current.unacknowledgedActionCount, before.unacknowledgedActionCount - 1);
+      assert.equal(current.unreadUpdateCount, before.unreadUpdateCount + 1);
+      const copies = current.items.filter(item => item.dedupeKey === notice.dedupeKey);
+      assert.equal(copies.length, 1);
+      assert.equal(copies[0].id, notice.id);
+      assert.equal(copies[0].kind, "information");
+      assert.equal(copies[0].body, notice.body);
+      assert.equal(current.items.find(item => item.id === live.notice.id)?.kind, "operational");
+      assert.ok(!(await page("/api/branches/engine")).items.some(item => item.id === notice.id));
+      assert.equal((await f.api("POST", "/api/branches/engine/notifications/projection", badgeScope)).status, 404);
+      assert.equal(store.getConversationDeletionReceipt(archived.id), undefined);
+    };
+    await assertArchivedNotice();
+    const replay = f.ok(await f.api("POST", batchPath, { items: [initial(archived.id)] }, { "idempotency-key": batch.id }));
+    assert.deepEqual(replay, batch);
+    await f.reopen();
+    await assertArchivedNotice();
+  } finally { await f.dispose(); }
+});
+
 test("a stale batch review cannot delete a Chat once archival starts", fixtureTestOptions, async () => {
   let store;
   const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });

@@ -516,6 +516,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     createOperationalNotification,
     reconcileCommunicationFailureNotifications,
     reconcileContextRolloverFormatNotifications,
+    reconcileChatDeletionReviewActions,
     reconcileNotificationPushEligibility,
     reconcileOperationalActionClassification,
     startCoordinationAttentionNotifications,
@@ -1508,6 +1509,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
 
   const application=registerApplicationRoutes(app, {
+    reconcileChatDeletionReviewActions,
     isNotificationPushCurrent: notice => reconcileNotificationPushEligibility(notice) === true,
     pocketVoice,
     assistantTaskStore: () => assistantTasks,
