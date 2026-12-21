@@ -84,16 +84,27 @@ try {
         await context.close();
       }
     }
-    for (const { successor, withPicker } of [
+    for (const { successor, withPicker, replaceOnTail, denySession } of [
       { successor: home, withPicker: true },
       { successor: otherOrigin, withPicker: true },
       { successor: home, withPicker: false },
       { successor: otherOrigin, withPicker: false },
       { successor: null, withPicker: true },
+      { successor: null, withPicker: true, replaceOnTail: true },
+      { successor: null, withPicker: false, replaceOnTail: true },
+      { successor: null, withPicker: true, denySession: true },
     ]) {
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+      if (denySession) await context.addInitScript(() => {
+        Object.defineProperty(window, "sessionStorage", {
+          get() { throw new DOMException("Controlled denial", "SecurityError"); },
+        });
+      });
       const page = await context.newPage();
-      const scenario = !successor ? "reload at Forward tail" : successor === home ? "same-origin" : "cross-origin";
+      const scenario = replaceOnTail ? "replace at Forward tail"
+        : denySession ? "reload without session storage"
+        : !successor ? "reload at Forward tail"
+        : successor === home ? "same-origin" : "cross-origin";
       const label = `${browser.version()} ${width}px: Agent Files & Results replacement, ${scenario}${withPicker ? "" : " control without picker"}`;
       try {
         page.setDefaultTimeout(10000);
@@ -118,7 +129,12 @@ try {
         const waitForBase = () => page.waitForFunction(() => Boolean(history.state?.chatMoveBase));
         if (withPicker) await waitForBase();
 
-        // Replace the base entry through the real Agent control while Forward is pending.
+        if (replaceOnTail && withPicker) {
+          await page.goForward({ waitUntil: "commit" });
+          await page.waitForFunction(() => Boolean(history.state?.chatMoveAlias));
+          await page.waitForURL(agentPage, { waitUntil: "commit" });
+        }
+        // Change the view through the same control on a base, alias, or ordinary entry.
         await page.keyboard.press("Escape");
         const closeNavigation = page.getByRole("button", { name: "Close Workspace Navigation", exact: true });
         if (await closeNavigation.isVisible()) await closeNavigation.click();
@@ -134,22 +150,37 @@ try {
           await control.evaluateAll(elements => elements[0]?.click());
           return false;
         }, "Agent Files & Results route replacement");
-        await page.goForward({ waitUntil: "commit" });
+        const filesPanel = page.getByRole("tabpanel", { name: "Files & Results Panel", exact: true });
+        await filesPanel.waitFor();
         if (successor) {
+          await page.goForward({ waitUntil: "commit" });
           await page.waitForURL(successor, { waitUntil: "commit" });
           await destination.waitFor();
           await page.goBack({ waitUntil: "commit" });
-        } else {
-          await page.waitForFunction(() => Boolean(history.state?.chatMoveAlias));
-          assert.equal(page.url(), filesPage, "a stale picker at the end must use the replaced URL");
+        } else if (!replaceOnTail) {
+          // Reload the surviving entry before Forward to prove the view is read from the normalized URL.
+          await page.reload({ waitUntil: "domcontentloaded" });
+          await waitForBase();
+          await filesPanel.waitFor();
+          await page.goForward({ waitUntil: "commit" });
+          if (!denySession) await page.waitForFunction(() => Boolean(history.state?.chatMoveAlias));
+          await page.waitForURL(filesPage, { waitUntil: "commit" });
+          await filesPanel.waitFor();
           await page.reload({ waitUntil: "domcontentloaded" });
         }
-        if (withPicker) await waitForBase();
+        if (withPicker && !replaceOnTail) await waitForBase();
         await page.waitForURL(filesPage, { waitUntil: "commit" });
+        await filesPanel.waitFor();
         await picker.waitFor({ state: "hidden" });
         await page.goBack({ waitUntil: "commit" });
         await page.waitForURL(home, { waitUntil: "commit" });
         await manage.waitFor();
+        if (replaceOnTail) {
+          await page.goForward({ waitUntil: "commit" });
+          await page.waitForURL(filesPage, { waitUntil: "commit" });
+          await filesPanel.waitFor();
+          await picker.waitFor({ state: "hidden" });
+        }
         console.log(`PASS ${label}`);
       } catch (error) {
         throw new Error(`${label} failed at ${page.url()}`, { cause: error });

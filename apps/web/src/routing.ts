@@ -319,23 +319,29 @@ export function useRoute(): {
   const acceptedLocation = useRef(`${window.location.pathname}${window.location.search}`);
   useEffect(() => {
     let startup: number | undefined;
-    const onPop = () => {
-      window.clearTimeout(startup);
-      if (settleChatMoveHistory()) return;
+    const syncHistory = (restoringDocument = false) => {
+      const movement = settleChatMoveHistory(restoringDocument);
+      if (movement === "traversing") return;
+      const location = `${window.location.pathname}${window.location.search}`;
+      if ((restoringDocument || movement === "normalized") && acceptedLocation.current === location) return;
       const next = parseRouteLocation(
         window.location.pathname,
         window.location.search,
       );
-      if (!navigationPreservesSettings(currentRoute.current, next.route) && !confirmUnsavedNavigation()) {
+      if (movement !== "normalized" && !navigationPreservesSettings(currentRoute.current, next.route) && !confirmUnsavedNavigation()) {
         window.history.pushState(null, "", acceptedLocation.current);
         return;
       }
-      acceptedLocation.current = next.replacement ?? `${window.location.pathname}${window.location.search}`;
+      acceptedLocation.current = next.replacement ?? location;
       if (next.replacement) {
         replaceChatMoveRoute(next.replacement);
       }
       if (next.route.kind === "assistant") preloadAssistantRuntime();
       setRoute(next.route);
+    };
+    const onPop = () => {
+      window.clearTimeout(startup);
+      syncHistory();
     };
     window.addEventListener("popstate", onPop);
     const initial = initialWorkspaceLocation();
@@ -343,9 +349,9 @@ export function useRoute(): {
     acceptedLocation.current = `${window.location.pathname}${window.location.search}`;
     setRoute(initial.route);
     // Defer traversal until this mount owns the popstate listener.
-    startup = window.setTimeout(() => settleChatMoveHistory(true), 0);
+    startup = window.setTimeout(() => syncHistory(true), 0);
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) settleChatMoveHistory(true);
+      if (event.persisted) syncHistory(true);
     };
     window.addEventListener("pageshow", onPageShow);
     return () => {
