@@ -140,7 +140,10 @@ try {
    const treePage=await context.newPage();
    await treePage.goto(web.origin+'/projects/'+chat.projectId+'/chats/'+chat.id+'?view=agents');
    const organization=treePage.getByRole('tree',{name:'Agent Organization'});
-   await organization.getByText(expected,{exact:false}).first().waitFor();
+   const teamProgress=organization.getByText(expected,{exact:true}).first();
+   await teamProgress.waitFor();
+   assert.ok(await teamProgress.evaluate(element=>element.scrollWidth<=element.clientWidth));
+   if(evidence)await treePage.screenshot({path:join(evidence,`agent-tree-${viewport.width}.png`)});
    console.log(`${viewport.width}×${viewport.height}: actual incident page, 45 approvals, exact approval presentation, load error and retry, overlapping page, stale refresh and retry, quiet provider evidence, team status and local time`);
   } finally {await context.close();}
  }
