@@ -499,9 +499,8 @@ export class AgentWorkProjection {
             updates: lifecycle.updates.map((update) => ({
               ...update,
               ...(input.includeMessageTrace && lifecycle.request.requesterAgentId &&
-                update.actorKind === "agent" && ["completed", "blocked", "failed"].includes(update.kind) ? {
-                steeringEvidence: requestSteeringEvidence(this.store.sqlite, input.projectId, input.recordId, update.id),
-              } : {}),
+                update.actorKind === "agent" && ["completed", "blocked", "failed"].includes(update.kind)
+                ? requestSteeringEvidence(this.store.sqlite, input.projectId, input.recordId, update.id) : {}),
               artifacts: update.artifacts.map((artifact) => {
                 const available = this.store.getProjectArtifact(
                   input.projectId,

@@ -121,13 +121,15 @@ export async function requestReplyPreviewRegression():Promise<void>{await fixtur
  const evidence = { instructionId: 'human-exact', forwardingId: 'peer-exact',
    instruction: 'Only the second worker must use GREEN', forwarding: 'Verify GREEN for your assignment',
    leadAcknowledgedAt: stamp, workerAcknowledgedAt: stamp };
- render([{...update, steeringEvidence: evidence}], 'completed');
- await until(()=>item.textContent?.includes('Instruction delivery evidence')===true,'Authorized proof appears inside the canonical update');
+ render([{...update, requestInputAcknowledgedAt: stamp, steeringEvidence: evidence}], 'completed');
+ await until(()=>item.textContent?.includes('Acknowledged inputs')===true,'Authorized proof appears inside the canonical update');
  const details=item.querySelector('details')!;
  assert(!details.open,'Evidence stays collapsed during normal reading');
  details.querySelector('summary')!.click();
  assert(details.open&&details.innerText.includes(evidence.instruction)&&details.innerText.includes(evidence.forwarding),'Open evidence shows both exact input previews');
- assert(details.innerText.includes('Check the result above'),'Delivery proof does not claim semantic verification');
+ assert(details.innerText.includes('Worker acknowledged this Request'),'The scoped receipt is explicit');
+ assert(details.innerText.includes('may concern other work'),'Surrounding prompt context is not presented as a Request link');
+ assert(details.innerText.includes('Check the result against the current criteria'),'Delivery proof does not claim semantic verification');
 
 });}
 

@@ -138,6 +138,10 @@ test('unsupported steering queues the Request once for the following Run', {time
     const done=await f.tool(next,'ponderosa_update_request',{requestId,text:'Completed once'});
     assert.equal(done.status,200,JSON.stringify(done));
     assert.equal(coordination.getRequest(requestId).state,'completed');
+    const trace = f.ok(await f.api('GET', `/api/projects/${chat.projectId}/agent-work/items/request/${requestId}?conversationId=${chat.id}`));
+    const result = trace.requestLifecycle.updates.find(update => update.kind === 'completed');
+    assert.ok(result.requestInputAcknowledgedAt, 'the named Request has an exact receipt from its next Run');
+    assert.equal(result.steeringEvidence, undefined);
     assert.equal(store.sqlite.prepare("SELECT COUNT(*) AS count FROM coordination_request_updates WHERE request_id=? AND kind='completed'").get(requestId).count,1);
     assert.equal(f.turns.filter(turn=>turn.agentId===target.id&&JSON.stringify(turn.input).includes(requestId)).length,1);
     next.finish();
@@ -446,7 +450,10 @@ test('ordinary team forwards scoped corrections, checks obsolete results and rew
     assert.equal(beforeRestart[1].steeringEvidence.instruction, targeted);
     assert.equal(beforeRestart[0].steeringEvidence.instructionId, bothMessage.communicationEventId);
     assert.equal(beforeRestart[1].steeringEvidence.instructionId, targetedMessage.communicationEventId);
-    assert.equal((await readResult(rework.requestIds[0])).text, revised);
+    const reworked = await readResult(rework.requestIds[0]);
+    assert.equal(reworked.text, revised);
+    assert.ok(reworked.requestInputAcknowledgedAt, 'the revised Request has its own received input');
+    assert.equal(reworked.steeringEvidence, undefined, 'the original instruction chain is not copied to the revised Request');
     const otherChat = await f.createChat('Unrelated Chat');
     assert.equal((await f.api('GET', requestPath(firstRequest, otherChat.id))).status, 404);
     t.diagnostic(JSON.stringify({
@@ -457,4 +464,143 @@ test('ordinary team forwards scoped corrections, checks obsolete results and rew
     assert.deepEqual(await Promise.all([readResult(firstRequest), readResult(secondRequest)]), beforeRestart);
     assert.equal((await f.detail(lead.id)).messages.filter(message => message.text === finalText).length, 1);
   }, { storeFactory: root => (store = new AgentStore(root)) });
+});
+
+test('legacy fenced inline and pointer receipts replay the original hash with the historical fence', { timeout: 45_000 }, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Synthetic historical receipts');
+    const lead = await f.createIdleAgent(chat, 'Lead');
+    const worker = await f.createIdleAgent(chat, 'Worker', lead.id);
+    const leadSession = await f.hold(lead.id);
+    const session = await f.hold(worker.id);
+    const coord = new CoordinationV3Store(store.sqlite);
+    const run = coord.activeAgentRun(worker.id).id;
+    const requestIds = [];
+    const fences = [];
+    for (let i = 0; i < 2; i++) {
+      requestIds.push(createRequest(coord, chat, lead, worker));
+      await until(() => coord.requestSteeringAdmission(run, worker.id, requestIds[i]) === 'steer',
+        `Request ${i + 1} acknowledged on the busy worker`);
+      fences.push(steered(store, run, 'acknowledged').id);
+    }
+    const [earlierFence, originalFence] = fences;
+    assert.notEqual(earlierFence, originalFence);
+    const updates = requestIds.map((requestId, index) => ({
+      requestId, updateId: randomUUID(), steeringInjectionId: originalFence,
+      text: index === 0 ? 'Historical inline result' : 'Historical document result\n' + '🦊'.repeat(15_001),
+    }));
+    let later;
+    const report = input => f.tool(session, 'ponderosa_update_request', input);
+    const original = CoordinationV3Store.prototype.updateRequest;
+    const canonical = [];
+    try {
+      // Seed the historical wire shapes through the real storage authority.
+      CoordinationV3Store.prototype.updateRequest = function(input) {
+        if (!updates.some(update => update.updateId === input.updateId)) return original.call(this, input);
+        const {acknowledgedInputSequence, ...payload} = input.payload;
+        assert.ok(acknowledgedInputSequence, 'fixture supplied an acknowledged fence');
+        if (payload.resultRef) payload.text = `Full result: ${payload.resultRef}`;
+        return original.call(this, {...input, payload});
+      };
+      canonical.push(f.ok(await report(updates[0])));
+      f.ok(await f.tool(leadSession, 'ponderosa_message', {
+        intent: 'collaboration', recipientAgentIds: [worker.id], messagePurpose: 'instruction',
+        text: 'A later instruction for the open assignment',
+      }));
+      later = await until(() => {
+        const fence = steered(store, run, 'acknowledged');
+        return fence?.id !== originalFence && fence;
+      }, 'later prompt acknowledged');
+      updates[1].steeringInjectionId = later.id;
+      canonical.push(f.ok(await report(updates[1])));
+    } finally {
+      CoordinationV3Store.prototype.updateRequest = original;
+    }
+    const stored = store.sqlite.prepare('SELECT * FROM coordination_request_updates WHERE id = ?');
+    const before = updates.map(update => stored.get(update.updateId));
+    assert.equal(JSON.parse(before[0].payload_json).text, updates[0].text);
+    assert.equal(JSON.parse(before[1].payload_json).text, `Full result: ${canonical[1].resultRef}`);
+    assert.ok(before.every(row => JSON.parse(row.payload_json).acknowledgedInputSequence === undefined));
+    const otherChat = await f.createChat('Other receipt scope');
+    const otherLead = await f.createIdleAgent(otherChat, 'Other lead');
+    const otherWorker = await f.createIdleAgent(otherChat, 'Other worker');
+    const otherSession = await f.hold(otherWorker.id);
+
+    const replays = [];
+    for (const update of updates) replays.push(await report(update));
+    assert.deepEqual(replays.map(replay => replay.status), [200, 200], 'both historical formats replay');
+    for (const [index, update] of updates.entries()) {
+      const replay = f.ok(replays[index]);
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.version, canonical[index].version);
+      assert.equal(replay.resultRef, canonical[index].resultRef);
+      for (const changed of [
+        {text: update.text + '!'}, {steeringInjectionId: undefined}, {steeringInjectionId: randomUUID()},
+        {steeringInjectionId: earlierFence}, {steeringInjectionId: updates[1 - index].steeringInjectionId},
+        {requestId: requestIds[1 - index]},
+      ]) assert.equal((await report({...update, ...changed})).status, 409, JSON.stringify(changed));
+      assert.equal((await f.tool(otherSession, 'ponderosa_update_request', update)).status, 409);
+    }
+    assert.deepEqual(updates.map(update => stored.get(update.updateId)), before);
+    assert.equal(coord.runtimeArtifacts('request_update', updates[1].updateId).length, 1);
+  }, {storeFactory: root => (store = new AgentStore(root))});
+});
+
+test('interleaved instructions on one worker Run are not attributed to either Request', { timeout: 45_000 }, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Synthetic interleaved team');
+    const lead = await f.createIdleAgent(chat, 'Lead');
+    const worker = await f.createIdleAgent(chat, 'Worker', lead.id);
+    const leadSession = await f.hold(lead.id);
+    const session = await f.hold(worker.id);
+    const coord = new CoordinationV3Store(store.sqlite);
+    const leadRun = coord.activeAgentRun(lead.id).id;
+    const workerRun = coord.activeAgentRun(worker.id).id;
+    const requests = [];
+    for (const text of ['Check the samples', 'Count the pages']) {
+      const {requestIds: [id]} = f.ok(await f.tool(leadSession, 'ponderosa_coordinate', {
+        recipientAgentId: worker.id, text, completionMode: 'record',
+      }));
+      await until(() => coord.requestSteeringAdmission(workerRun, worker.id, id) === 'steer', text);
+      requests.push({id, acknowledgedAt: steered(store, workerRun, 'acknowledged').acknowledged_at});
+    }
+    const original = steered(store, workerRun, 'acknowledged').id;
+    await f.send(lead.id, 'Unrelated: use the red sample tray');
+    const leadFence = await until(() => steered(store, leadRun, 'acknowledged'), 'first human context acknowledged');
+    f.ok(await f.tool(leadSession, 'ponderosa_message', {
+      intent: 'collaboration', recipientAgentIds: [worker.id], messagePurpose: 'instruction',
+      text: 'Use the red sample tray', steeringInjectionId: leadFence.id,
+    }));
+    const first = await until(() => {
+      const fence = steered(store, workerRun, 'acknowledged');
+      return fence?.id !== original && fence;
+    }, 'first peer message acknowledged');
+    await f.send(lead.id, 'Separate note: the meeting starts at noon');
+    const laterLead = await until(() => {
+      const fence = steered(store, leadRun, 'acknowledged');
+      return fence?.id !== leadFence.id && fence;
+    }, 'unrelated later human context acknowledged');
+    f.ok(await f.tool(leadSession, 'ponderosa_message', {
+      intent: 'collaboration', recipientAgentIds: [worker.id], messagePurpose: 'instruction',
+      text: 'Check the inventory labels', steeringInjectionId: laterLead.id,
+    }));
+    const later = await until(() => {
+      const fence = steered(store, workerRun, 'acknowledged');
+      return fence?.id !== first.id && fence;
+    }, 'interleaved peer message acknowledged');
+    for (const [index, {id: requestId, acknowledgedAt}] of requests.entries()) {
+      f.ok(await f.tool(session, 'ponderosa_update_request', {
+        requestId, text: `Completed assignment ${index + 1}`, steeringInjectionId: later.id,
+      }));
+      const trace = f.ok(await f.api('GET', `/api/projects/${chat.projectId}/agent-work/items/request/${requestId}?conversationId=${chat.id}`));
+      const result = trace.requestLifecycle.updates.find(update => update.kind === 'completed');
+      assert.equal(result.steeringEvidence, undefined, 'omit unrelated prompt context on a shared Run');
+      assert.equal(result.requestInputAcknowledgedAt, acknowledgedAt, 'keep the exact named Request receipt');
+    }
+    const main = f.ok(await f.api('GET', `/api/conversations/${chat.id}`));
+    assert.equal(main.messages.some(message => message.text?.includes('Check the inventory labels')), false);
+    assert.equal(f.steers.some(steer => steer.agentId === worker.id && steer.input.prompt.includes('meeting starts at noon')), false);
+  }, {storeFactory: root => (store = new AgentStore(root))});
 });

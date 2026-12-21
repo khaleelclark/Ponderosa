@@ -525,7 +525,9 @@ export interface CoordinationRequestArtifactDto {
 }
 
 export interface CoordinationRequestUpdateDto {
-  /** Operator-only links between exact acknowledged inputs and this update. */
+  /** Operator-only receipt for the scoped Request input in the reporting Run. */
+  requestInputAcknowledgedAt?: string;
+  /** Operator-only context from the lead and worker prompts, with no asserted Request binding. */
   steeringEvidence?: {
     instructionId: string;
     forwardingId: string;

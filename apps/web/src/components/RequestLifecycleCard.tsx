@@ -141,19 +141,31 @@ function RequestUpdate({
           {visibleText}
         </Typography>
       ) : null}
-      {update.steeringEvidence ? (
+      {update.requestInputAcknowledgedAt || update.steeringEvidence ? (
         <Box component="details" sx={{ mt: 1, overflowWrap: "anywhere" }}>
-          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Instruction delivery evidence</Typography>
+          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Acknowledged inputs</Typography>
           <Stack spacing={0.75} sx={{ mt: 0.75 }}>
-            <Typography variant="caption">
-              Lead acknowledged your instruction at {new Date(update.steeringEvidence.leadAcknowledgedAt).toLocaleString()}.
-            </Typography>
-            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.instruction}</Typography>
-            <Typography variant="caption">
-              Worker acknowledged the forwarded instruction at {new Date(update.steeringEvidence.workerAcknowledgedAt).toLocaleString()}.
-            </Typography>
-            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.forwarding}</Typography>
-            <Typography variant="caption" color="text.secondary">Check the result above to see whether the worker applied the instruction.</Typography>
+            {update.requestInputAcknowledgedAt ? (
+              <Typography variant="caption">
+                Worker acknowledged this Request at {new Date(update.requestInputAcknowledgedAt).toLocaleString()}.
+              </Typography>
+            ) : null}
+            {update.steeringEvidence ? (
+              <>
+                <Typography variant="caption">
+                  These messages were acknowledged before the update and may concern other work.
+                </Typography>
+                <Typography variant="caption">
+                  Lead’s input at {new Date(update.steeringEvidence.leadAcknowledgedAt).toLocaleString()}.
+                </Typography>
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.instruction}</Typography>
+                <Typography variant="caption">
+                  Worker’s input at {new Date(update.steeringEvidence.workerAcknowledgedAt).toLocaleString()}.
+                </Typography>
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.forwarding}</Typography>
+              </>
+            ) : null}
+            <Typography variant="caption" color="text.secondary">Check the result against the current criteria.</Typography>
           </Stack>
         </Box>
       ) : null}

@@ -1,4 +1,4 @@
-import { acknowledgedInputSequence } from "../request-steering-evidence.js";
+import { acknowledgedInputSequence, legacyRequestReplayFenceMatches } from "../request-steering-evidence.js";
 import { assistantEditorialRequest, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import {
@@ -195,14 +195,16 @@ export function registerAgentRequestCommandRoutes(
       executionId: capability.runId,
     });
     let artifactIdentity = shouldBackTextWithArtifact(handoffText) ? reportIdentity() : undefined;
-    let includePreview = true;
     let replyStream;
     try { replyStream=textReplyPublicationCorrelation(request.headers['x-ponderosa-text-publication'],active,capability,
       {kind:'request_update',requestId,updateKind:kind as 'completed'|'blocked'|'failed'},request.body.steeringInjectionId?.trim()); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
-    const inputSequence = acknowledgedInputSequence(store.sqlite, capability.runId, request.body.steeringInjectionId?.trim());
+    const suppliedFence = request.body.steeringInjectionId?.trim() || undefined;
+    const inputSequence = acknowledgedInputSequence(store.sqlite, capability.runId, suppliedFence);
     const requestUpdateInput = (
       backingArtifact: ReturnType<typeof communicationArtifactIdentity> | undefined,
+      sequence: number | null | undefined = inputSequence,
+      includePreview = true,
     ) => ({
       requestId,
       updateId,
@@ -210,7 +212,7 @@ export function registerAgentRequestCommandRoutes(
       ...(replyStream?{replyStream}:{}),
       actor: { kind: "agent" as const, id: capability.agentId },
       runAuthorization: runAuthorization(capability),
-      ...(request.body.steeringInjectionId?.trim() ? { steeringInjectionId: request.body.steeringInjectionId.trim() } : {}),
+      ...(suppliedFence ? { steeringInjectionId: suppliedFence } : {}),
       ...(request.body.inReplyToUpdateId?.trim() ? { inReplyToUpdateId: request.body.inReplyToUpdateId.trim() } : {}),
       payload: {
         text: backingArtifact
@@ -221,35 +223,52 @@ export function registerAgentRequestCommandRoutes(
           resultRef: `ponderosa://artifact/${backingArtifact.id}`,
         } : {}),
         executionId: capability.runId,
-        ...(inputSequence !== undefined ? { acknowledgedInputSequence: inputSequence } : {}),
+        ...(sequence !== null && sequence !== undefined ? { acknowledgedInputSequence: sequence } : {}),
         canonicalHandoff: (["completed", "blocked", "failed"] as CoordinationRequestUpdateKind[]).includes(kind),
       },
       ...(backingArtifact ? { artifacts: [runtimeArtifactMetadata(backingArtifact)] } : {}),
     });
     let durableResult: ReturnType<CoordinationV3Store["updateRequest"]> | undefined;
+    const legacyFenceMatches = () => legacyRequestReplayFenceMatches(store.sqlite, {
+      updateId, requestId, runId: capability.runId, agentId: capability.agentId,
+      projectId: currentRequest.projectId, conversationId: currentRequest.conversationId,
+      suppliedFence,
+    });
+    const collision = "request update idempotency collision";
     try {
-      durableResult = coordinationV3.replayRequestUpdate(
-        requestUpdateInput(artifactIdentity),
-      );
+      durableResult = coordinationV3.replayRequestUpdate(requestUpdateInput(artifactIdentity));
+      if (durableResult && inputSequence === undefined && !legacyFenceMatches()) {
+        return reply.code(409).send({ error: collision });
+      }
     } catch (error) {
-      // Pre-policy receipts used a pointer without an excerpt, starting at 10,001
-      // code points. Replay the exact old shape only through durable hash verification.
-      if (!(error instanceof Error) || error.message !== "request update idempotency collision") {
+      if (!(error instanceof Error) || error.message !== collision) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
       }
+      // Older receipts may lack the input sequence, use a pointer-only report, or both.
+      // Each candidate must reproduce the durable hash before any publication work.
+      const attempts: ReturnType<typeof requestUpdateInput>[] = [];
+      const legacy = legacyFenceMatches();
+      if (legacy && inputSequence !== undefined) attempts.push(requestUpdateInput(artifactIdentity, null));
       const historical = coordinationV3.runtimeArtifact(communicationArtifactId(updateId, "long_text"));
-      if (historical?.projectId !== currentRequest.projectId ||
-          historical.ownerKind !== "request_update" || historical.ownerId !== updateId) {
-        return reply.code(409).send({ error: error.message });
+      const historicalIdentity = historical?.projectId === currentRequest.projectId &&
+        historical.ownerKind === "request_update" && historical.ownerId === updateId
+        ? reportIdentity() : undefined;
+      if (historicalIdentity) {
+        if (inputSequence !== undefined || legacy) attempts.push(requestUpdateInput(historicalIdentity, inputSequence, false));
+        if (legacy && inputSequence !== undefined) attempts.push(requestUpdateInput(historicalIdentity, null, false));
       }
-      artifactIdentity = reportIdentity();
-      includePreview = false;
-      try {
-        durableResult = coordinationV3.replayRequestUpdate(requestUpdateInput(artifactIdentity));
-        if (!durableResult) return reply.code(409).send({ error: error.message });
-      } catch {
-        return reply.code(409).send({ error: error.message });
+      for (const attempt of attempts) {
+        try {
+          durableResult = coordinationV3.replayRequestUpdate(attempt);
+          if (durableResult) {
+            if (attempt.payload.artifactId === historicalIdentity?.id) artifactIdentity = historicalIdentity;
+            break;
+          }
+        } catch (retryError) {
+          if (!(retryError instanceof Error) || retryError.message !== collision) break;
+        }
       }
+      if (!durableResult) return reply.code(409).send({ error: collision });
     }
     let artifact: PreparedCommunicationArtifact | undefined;
     const cleanupArtifact = () => {
@@ -281,6 +300,7 @@ export function registerAgentRequestCommandRoutes(
     if (!durableResult && artifact) {
       try {
         durableResult = coordinationV3.replayRequestUpdate(updateInput);
+        if (durableResult && inputSequence === undefined && !legacyFenceMatches()) throw new Error(collision);
       } catch (error) {
         cleanupArtifact();
         return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
