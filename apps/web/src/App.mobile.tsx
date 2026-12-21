@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Box, SwipeableDrawer } from "@mui/material";
 import type {
   ConversationDto,
@@ -10,6 +11,7 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { type Route } from "./routing";
 
 interface MobileWorkspaceDrawerProps {
+  navigation: React.ComponentProps<typeof WorkspaceSidebar>["navigation"];
   open: boolean;
   projects: ProjectDto[];
   preferences: WorkspacePreferencesDto;
@@ -17,6 +19,7 @@ interface MobileWorkspaceDrawerProps {
   notifications: WorkspaceNotificationDto[];
   notificationCounts?: Pick<WorkspaceNotificationPageDto, "unacknowledgedActionCount" | "unreadUpdateCount">;
   onOpenChange(open: boolean): void;
+  onFocusReturn(): void;
   onNavigate(route: Route): void;
   onCreate(
     kind: "chat" | "agent",
@@ -36,6 +39,7 @@ interface MobileWorkspaceDrawerProps {
 }
 
 export function MobileWorkspaceDrawer({
+  navigation,
   open,
   projects,
   preferences,
@@ -43,6 +47,7 @@ export function MobileWorkspaceDrawer({
   notifications,
   notificationCounts,
   onOpenChange,
+  onFocusReturn,
   onNavigate,
   onCreate,
   onPreferences,
@@ -50,6 +55,10 @@ export function MobileWorkspaceDrawer({
   onSearch,
   onOpenNotifications,
 }: MobileWorkspaceDrawerProps): JSX.Element {
+  const [contentsMounted, setContentsMounted] = useState(open);
+  useEffect(() => {
+    if (open) setContentsMounted(true);
+  }, [open]);
   const close = () => onOpenChange(false);
   return (
     <SwipeableDrawer
@@ -61,9 +70,13 @@ export function MobileWorkspaceDrawer({
       // and keep native horizontal history gestures from claiming that strip.
       disableSwipeToOpen={false}
       swipeAreaWidth={24}
-      SwipeAreaProps={{ style: { touchAction: "pan-y" } }}
+      SwipeAreaProps={{ style: { touchAction: "pan-y" }, onTouchStart: () => setContentsMounted(true) }}
       hysteresis={0.25}
       ModalProps={{ disableRestoreFocus: true }}
+      SlideProps={{ onExited: drawer => {
+        const focused = document.activeElement;
+        if (focused === document.body || drawer.contains(focused)) onFocusReturn();
+      } }}
       PaperProps={{
         sx: {
           width: "auto",
@@ -74,8 +87,9 @@ export function MobileWorkspaceDrawer({
         },
       }}
     >
-      <Box sx={{ position: "relative", height: "100%", minHeight: 0 }}>
+      {(open || contentsMounted) && <Box sx={{ position: "relative", height: "100%", minHeight: 0 }}>
         <WorkspaceSidebar
+          navigation={navigation}
           drawer
           projects={projects}
           preferences={preferences}
@@ -109,7 +123,7 @@ export function MobileWorkspaceDrawer({
           }}
           onDismiss={close}
         />
-      </Box>
+      </Box>}
     </SwipeableDrawer>
   );
 }

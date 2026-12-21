@@ -21,8 +21,7 @@ export function useBrowserController<Session extends BrowserSession>({
   const sessionRef = useRef<Session>();
   const [inputError, setInputError] = useState<Error>();
   const [inputPending, setInputPending] = useState(false);
-  const [followAgent, setFollowAgent] = useState(true);
-  const [selectedPageId, setSelectedPageId] = useState<string>();
+  const [selection, setSelection] = useState<{ sessionId: string; pageId: string }>();
   const inputBusy = useRef(false);
   const refreshFrame = useRef<() => void>(() => undefined);
 
@@ -31,7 +30,7 @@ export function useBrowserController<Session extends BrowserSession>({
     queryFn: adapter.get,
     enabled,
     retry: false,
-    refetchInterval: (current) => (pollingEnabled || (enabled && followAgent && current.state.data?.controlOwner === "agent" && document.visibilityState === "visible"))
+    refetchInterval: (current) => (pollingEnabled || (enabled && current.state.data?.id !== selection?.sessionId && current.state.data?.controlOwner === "agent" && document.visibilityState === "visible"))
       ? current.state.data?.status === "opening" ? 750 : 2_500
       : false,
   });
@@ -41,8 +40,10 @@ export function useBrowserController<Session extends BrowserSession>({
   const session = candidate && sessionRef.current?.id === candidate.id && sessionRef.current.controlEpoch > candidate.controlEpoch
     ? sessionRef.current : candidate;
   sessionRef.current = session;
-  const viewedPageId = session?.controlOwner === "operator" || followAgent || !session?.pages.some(page => page.id === selectedPageId)
-    ? session?.activePageId : selectedPageId;
+  const pinnedPage = selection?.sessionId === session?.id && session?.pages.some(page => page.id === selection?.pageId)
+    ? selection?.pageId : undefined;
+  const followAgent = !pinnedPage;
+  const viewedPageId = session?.controlOwner === "operator" ? session.activePageId : pinnedPage ?? session?.activePageId;
   const update = useCallback((next: Session) => {
     if (sessionRef.current?.id === next.id && sessionRef.current.controlEpoch > next.controlEpoch) return;
     sessionRef.current = next;
@@ -161,10 +162,12 @@ export function useBrowserController<Session extends BrowserSession>({
     newPage,
     viewedPageId,
     followAgent,
-    setFollowAgent,
+    setFollowAgent(follow: boolean) {
+      setSelection(!follow && session && viewedPageId ? { sessionId: session.id, pageId: viewedPageId } : undefined);
+    },
     viewPage(pageId: string) {
       if (session?.controlOwner === "operator") activatePage.mutate(pageId);
-      else { setSelectedPageId(pageId); setFollowAgent(false); }
+      else if (session) setSelection({ sessionId: session.id, pageId });
     },
     upload,
     cancelFileChooser,

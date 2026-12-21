@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { stagePocketAssets } from "./pocket-assets.mjs";
 import { parseArgs } from "node:util";
 
 import {
@@ -38,6 +39,7 @@ const { values } = parseArgs({
     "node-source": { type: "string" },
     "output": { type: "string" },
     "platform": { type: "string" },
+    "pocket-qualification": { type: "boolean" },
     "version": { type: "string" },
   },
   strict: true,
@@ -257,6 +259,10 @@ runPnpm([
   "deploy", "--prod", "--legacy", serverTarget,
 ]);
 
+const pocketSpeech = values["pocket-qualification"] ? await stagePocketAssets(
+  path.join(serverTarget, "dist", "pocket-assets"), targetPlatform, targetArch, { qualification: true },
+) : undefined;
+
 const launcherTarget = path.join(bundleRoot, "app", "launcher");
 runPnpm([
   "--config.verify-deps-before-run=false",
@@ -426,6 +432,7 @@ const manifest = {
     napi: nodeIdentity.napi,
   },
   nativeHost: serverNativeHost,
+  ...(pocketSpeech ? { pocketSpeech: { ...pocketSpeech, privateQualification: true } } : {}),
   buildTime: new Date().toISOString(),
   channel,
 };

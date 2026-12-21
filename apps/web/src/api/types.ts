@@ -23,6 +23,7 @@ export interface StreamHandlers {
 export interface WorkspaceStreamHandlers {
   onEvent(envelope: WorkspaceEventEnvelope): void;
   onStatus?(status: WorkspaceStreamStatusDto): void;
+  onCursor?(cursor: number): void;
   onOpen?(): void;
   onError?(error: unknown): void;
 }
@@ -32,3 +33,6 @@ export class ApiRequestError extends Error {
     super(message);
   }
 }
+
+/** Physical transport failure; preserves mutation uncertainty (no HTTP status). */
+export class ApiTransportError extends Error {}

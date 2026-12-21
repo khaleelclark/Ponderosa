@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Travel form QA fixture</title>
+<style>
+  body { font: 18px system-ui; margin: 40px; max-width: 720px }
+  button, label { font: inherit; padding: 8px; margin: 4px }
+  section { border: 1px solid #767676; padding: 10px; margin: 8px 0 }
+</style>
+<h1>Travel form QA fixture</h1>
+<form id="search">
+  <section aria-label="Departure">
+    <button type="button" aria-expanded="false" aria-controls="origins">From: Select an airport</button>
+    <div id="origins" hidden>
+      <button type="button" data-value="SFO">San Francisco (SFO)</button>
+      <button type="button" data-value="OAK">Oakland (OAK)</button>
+    </div>
+  </section>
+  <section aria-label="Arrival">
+    <button type="button" aria-expanded="false" aria-controls="destinations">To: Select an airport</button>
+    <div id="destinations" hidden>
+      <button type="button" data-value="DEN">Denver (DEN)</button>
+      <button type="button" data-value="SEA">Seattle (SEA)</button>
+    </div>
+  </section>
+  <fieldset>
+    <legend>Fare</legend>
+    <label><input type="radio" name="fare" value="Cash" checked> Cash</label>
+    <label><input type="radio" name="fare" value="Miles"> Miles</label>
+  </fieldset>
+  <section aria-label="Dates">
+    <button type="button" aria-expanded="false" aria-controls="dates">Dates: Select dates</button>
+    <div id="dates" hidden>
+      <button type="button" data-value="Jan 12–19">Jan 12–19</button>
+      <button type="button" data-value="Jan 20–27">Jan 20–27</button>
+    </div>
+  </section>
+  <button>Show results</button>
+  <p id="validation" role="status"></p>
+</form>
+<section id="results" hidden aria-labelledby="results-heading">
+  <h2 id="results-heading">Travel results</h2>
+  <p id="summary"></p>
+</section>
+<script>
+  const selections = {};
+  const form = document.getElementById("search");
+  for (const toggle of form.querySelectorAll("[aria-controls]")) {
+    const id = toggle.getAttribute("aria-controls");
+    const list = document.getElementById(id);
+    const label = toggle.textContent.split(":")[0];
+    function show(open) {
+      list.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+    }
+    toggle.addEventListener("click", () => show(list.hidden));
+    list.addEventListener("click", event => {
+      const value = event.target.dataset.value;
+      if (!value) return;
+      selections[id] = value;
+      toggle.textContent = label + ": " + value;
+      show(false);
+      toggle.focus();
+    });
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const { origins, destinations, dates } = selections;
+    if (!origins || !destinations || !dates) {
+      document.getElementById("validation").textContent = "Choose two airports and dates first.";
+      return;
+    }
+    const fare = new FormData(form).get("fare");
+    document.getElementById("summary").textContent = origins + " to " + destinations + " · " + fare + " · " + dates;
+    history.pushState(null, "", "#results");
+    form.hidden = true;
+    document.getElementById("results").hidden = false;
+  });
+</script>
+</html>

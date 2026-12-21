@@ -1,6 +1,6 @@
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
-import { Box, Button, Stack } from "@mui/material";
+import { Box, Button, Stack, Typography } from "@mui/material";
 import type {
   AgentRunDto,
   ResponseFileActivityDto,
@@ -33,9 +33,9 @@ function receiptTitle(
   agentName: string,
   run: AgentRunDto | undefined,
 ): string {
-  if (!run) return "Unscoped work";
+  if (!run) return "Unscoped Work";
   if (run.status === "running" || run.status === "compacting") {
-    return `${agentName} is working`;
+    return `${agentName} Is Working`;
   }
   if (
     run.status === "failed" ||
@@ -44,23 +44,33 @@ function receiptTitle(
     run.status === "stalled" ||
     run.status === "blocked"
   ) {
-    return `${agentName}'s work stopped`;
+    return `${agentName}'s Work Stopped`;
   }
   const duration = workDuration(run);
   return duration
-    ? `${agentName} worked for ${duration}`
-    : `${agentName} finished working`;
+    ? `${agentName} Worked For ${duration}`
+    : `${agentName} Finished Working`;
 }
 
-function receiptStatus(run: AgentRunDto): {
+function receiptStatus(run: AgentRunDto, paused: boolean): {
   label: string;
   status: ReturnType<typeof semanticAgentStatus>;
+  detail?: string;
+  accessibleLabel?: string;
 } | undefined {
   if (run.status === "failed") return { label: "Failed", status: "failed" };
+  if (paused && run.status === "cancelled") {
+    return {
+      label: "Paused",
+      status: "waiting",
+      detail: "Run status: cancelled",
+      accessibleLabel: "Paused. Run status: cancelled",
+    };
+  }
   if (run.status === "cancelled") return { label: "Cancelled", status: "failed" };
   if (run.status === "interrupted") return { label: "Interrupted", status: "blocked" };
   if (run.status === "stalled" || run.status === "blocked") {
-    return { label: "Needs attention", status: semanticAgentStatus(run.status) };
+    return { label: "Needs Attention", status: semanticAgentStatus(run.status) };
   }
   return undefined;
 }
@@ -69,32 +79,38 @@ export function AgentWorkReceipt({
   agentName,
   run,
   active = false,
+  paused = false,
   entries,
   projectId,
   projectRoot,
   onOpenFile,
   focusId,
   inline = false,
+  assistantMessages = false,
+  activityLabel,
 }: {
   agentName: string;
   run?: AgentRunDto;
   active?: boolean;
+  paused?: boolean;
   entries: ActivityStreamEntry[];
   projectId?: string;
   projectRoot?: string;
   onOpenFile?(file: ResponseFileActivityDto): void;
   focusId?: string;
   inline?: boolean;
-}): JSX.Element {
+  assistantMessages?: boolean;
+  activityLabel?: string;
+}): JSX.Element | null {
   const containsFocus =
     run?.id === focusId || entries.some(entry => entry.id === focusId);
-  const [expanded, setExpanded] = useState(containsFocus || active);
+  const [expanded, setExpanded] = useState(containsFocus || ((!assistantMessages || Boolean(activityLabel)) && active));
   useEffect(() => {
-    if (containsFocus || active) setExpanded(true);
-  }, [active, containsFocus]);
+    if (containsFocus || ((!assistantMessages || activityLabel) && active)) setExpanded(true);
+  }, [active, containsFocus, assistantMessages, activityLabel]);
   const visibleEntries = useMemo(
-    () => receiptActivityEntries(entries, run?.status),
-    [entries, run?.status],
+    () => receiptActivityEntries(entries, run?.status, assistantMessages),
+    [entries, run?.status, assistantMessages],
   );
   const displayEntries = useMemo(
     () => groupConsecutiveActions(visibleEntries),
@@ -102,16 +118,18 @@ export function AgentWorkReceipt({
   );
   const hasVisibleActivity = displayEntries.length > 0;
   const activityCount = visibleEntries.length;
-  const status = run ? receiptStatus(run) : undefined;
+  const status = run ? receiptStatus(run, paused) : undefined;
   const activitySummary = activityCount === 1
     ? "1 activity"
     : `${activityCount} activities`;
 
+  if(assistantMessages && !hasVisibleActivity && !activityLabel) return null;
   return (
     <Box
-      id={run ? telemetryElementId("runs", run.id) : "unscoped-work"}
-      component={inline ? "section" : "article"}
-      aria-label={run ? `${agentName} work details` : "Unscoped work details"}
+      id={activityLabel ? undefined : run ? telemetryElementId("runs", run.id) : "unscoped-work"}
+      component="article"
+      data-chat-scroll-row
+      aria-label={run ? `${agentName} Work Details` : "Unscoped Work Details"}
       tabIndex={run?.id === focusId ? -1 : undefined}
       sx={{
         width: inline ? "100%" : "min(1120px, 100%)",
@@ -127,9 +145,10 @@ export function AgentWorkReceipt({
           pt: 0,
         }}
       >
+        {activityLabel && <Typography variant="caption" component="div" sx={{fontWeight:650, overflowWrap:"anywhere"}}>{activityLabel}</Typography>}
         <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
           {hasVisibleActivity ? (
-            <Button
+            <Button variant="text"
               color="inherit"
               startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
               onClick={() => setExpanded(current => !current)}
@@ -154,7 +173,7 @@ export function AgentWorkReceipt({
                   fontWeight: 700,
                 }}
               >
-                {receiptTitle(agentName, run)}
+                {paused ? `${agentName}'s work is paused` : receiptTitle(agentName, run)}
               </Box>
               <Box
                 component="span"
@@ -193,7 +212,7 @@ export function AgentWorkReceipt({
                   fontWeight: 700,
                 }}
               >
-                {receiptTitle(agentName, run)}
+                {paused ? `${agentName}'s work is paused` : receiptTitle(agentName, run)}
               </Box>
               <Box
                 component="span"
@@ -212,9 +231,14 @@ export function AgentWorkReceipt({
             <SemanticStatus
               status={status.status}
               label={status.label}
+              detail={status.detail}
+              accessibleLabel={status.accessibleLabel}
             />
           ) : null}
         </Stack>
+        {paused ? <Typography variant="caption" color="text.secondary" sx={{ display: "block", px: 0.5 }}>
+          Work is paused.
+        </Typography> : null}
         {expanded && hasVisibleActivity ? (
           <Box
             sx={{

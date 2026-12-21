@@ -1,3 +1,5 @@
+import {requireGenerationExitOpen} from './branch-generation-exit-fence.js';
+import {requireDestinationAdmitted} from './coordination-v3-destination-staging.js';
 import type Database from "better-sqlite3";
 import {
   REQUEST_UPDATE_AUTHORIZATION,
@@ -8,7 +10,7 @@ import {
 } from "@ponderosa/core";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { CoordinationIdempotencyConflictError } from "./coordination-v3-errors.js";
-import { isIso } from "./coordination-v3-runtime-validation.js";
+import { canonicalTimestamp, isIso } from "./coordination-v3-runtime-validation.js";
 import type {
   Actor,
   RunAuthorizationV3,
@@ -36,13 +38,14 @@ export interface RequestRow {
 export class CoordinationV3StoreSupport {
   constructor(private readonly sqlite: Database.Database) {}
 
-  validateLifetime(lifetime: RequestLifetime, now: string): void {
+  validateLifetime(lifetime: RequestLifetime, now: string): string | null {
+    if (lifetime.kind !== "deadline") return null;
     if (
-      lifetime.kind === "deadline" &&
-      (!isIso(lifetime.at) || lifetime.at <= now)
+      !isIso(lifetime.at) || Date.parse(lifetime.at) <= Date.parse(now)
     ) {
       throw new Error("request deadline must be a future ISO timestamp");
     }
+    return canonicalTimestamp(lifetime.at);
   }
 
   requireProject(projectId: string): void {
@@ -54,15 +57,20 @@ export class CoordinationV3StoreSupport {
   }
 
   requireAgent(projectId: string, agentId: string): void {
+    requireDestinationAdmitted(this.sqlite,agentId);
+    requireGenerationExitOpen(this.sqlite,agentId);
     if (!this.sqlite.prepare(`
       SELECT 1 FROM agents
       WHERE id = ? AND project_id = ? AND deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=agents.id)
     `).get(agentId, projectId)) {
       throw new Error("agent not found in project");
     }
   }
 
   requireConversation(projectId: string, conversationId: string): void {
+    requireDestinationAdmitted(this.sqlite,undefined,conversationId);
+    requireGenerationExitOpen(this.sqlite,undefined,conversationId);
     if (!this.sqlite.prepare(`
       SELECT 1 FROM conversations
       WHERE id = ? AND project_id = ? AND NOT EXISTS (SELECT 1 FROM conversation_deletion_receipts deleting_chat WHERE deleting_chat.conversation_id = conversations.id)
@@ -141,6 +149,7 @@ export class CoordinationV3StoreSupport {
     kind: CoordinationRequestUpdateKind,
     actor: Actor,
   ): void {
+    if(!Object.hasOwn(REQUEST_UPDATE_AUTHORIZATION,kind))throw new Error('Unsupported live Request update kind');
     const authorization: CoordinationActorClass =
       REQUEST_UPDATE_AUTHORIZATION[kind];
     const isRecipient =

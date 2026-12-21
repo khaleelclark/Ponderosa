@@ -4,16 +4,24 @@ import { BlockList, isIP } from "node:net";
 import type { VerifiedCitationDto } from "@ponderosa/core";
 
 const nonPublicFaviconAddresses = new BlockList();
+const nonPublicIpv4Addresses = new BlockList();
 for (const [network, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
   ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16],
   ["192.0.2.0", 24], ["192.88.99.0", 24], ["198.18.0.0", 15], ["198.51.100.0", 24],
   ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
-] as const) nonPublicFaviconAddresses.addSubnet(network, prefix, "ipv4");
+] as const) {
+  nonPublicFaviconAddresses.addSubnet(network, prefix, "ipv4");
+  nonPublicIpv4Addresses.addSubnet(network, prefix, "ipv4");
+}
 for (const [network, prefix] of [
   ["::", 128], ["::1", 128], ["::ffff:0:0", 96], ["64:ff9b::", 96], ["100::", 64],
   ["2001::", 32], ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
 ] as const) nonPublicFaviconAddresses.addSubnet(network, prefix, "ipv6");
+
+export function isPublicIpv4(address: string): boolean {
+  return isIP(address) === 4 && !nonPublicIpv4Addresses.check(address, "ipv4");
+}
 
 function externalFaviconTarget(raw: string): URL | undefined {
   let target: URL;
@@ -72,8 +80,11 @@ export function normalizeExternalCitations(value: unknown, verifiedAt = new Date
     }
     let url: URL;
     try { url = new URL(source.url); } catch { throw new Error("citation URL is invalid"); }
-    const hostname = url.hostname.toLowerCase();
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || hostname === "localhost" || hostname.endsWith(".local") || /^(?:127\.|10\.|192\.168\.|169\.254\.|0\.|::1$|fc|fd)/i.test(hostname)) {
+    const hostname = url.hostname.toLowerCase().replace(/\.$/u, "");
+    const address = hostname.replace(/^\[|\]$/gu, "");
+    const family = isIP(address);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || hostname === "localhost" || hostname.endsWith(".local") ||
+      (family !== 0 && nonPublicFaviconAddresses.check(address, family === 6 ? "ipv6" : "ipv4"))) {
       throw new Error("citation URL must be an external HTTP(S) address without credentials");
     }
     url.hash = "";

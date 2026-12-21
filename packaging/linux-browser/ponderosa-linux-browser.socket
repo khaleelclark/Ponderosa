@@ -1,0 +1,13 @@
+[Unit]
+Description=Ponderosa Linux Browser peer socket
+ConditionPathExists=/etc/ponderosa/linux-browser.json
+
+[Socket]
+ListenStream=/run/ponderosa-linux-browser/broker.sock
+DirectoryMode=0711
+SocketMode=0660
+SocketGroup=ponderosa-browser-client
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

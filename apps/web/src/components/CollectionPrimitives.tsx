@@ -1,3 +1,4 @@
+import { ponderosaLayoutTokens as layout } from "../theme";
 import SearchIcon from "@mui/icons-material/Search";
 import {
   Alert,
@@ -109,8 +110,8 @@ export function CollectionProgressiveFooter({
   const nextCount = Math.min(batchSize, remaining);
   return (
     <Box sx={{ display: "flex", justifyContent: "center", py: 1 }}>
-      <Button size="small" color="inherit" onClick={onShowMore}>
-        {`Show ${nextCount} more ${resourceLabel} · ${remaining} remaining`}
+      <Button variant="text" size="small" color="inherit" onClick={onShowMore}>
+        {`Show ${nextCount} More ${resourceLabel} · ${remaining} Remaining`}
       </Button>
     </Box>
   );
@@ -125,7 +126,7 @@ export function CollectionHeader({
   compactPrimaryAction,
 }: Pick<CollectionWorkspaceProps, "title" | "detail" | "icon" | "scope" | "primaryAction" | "compactPrimaryAction">): JSX.Element {
   const compact = useContext(CollectionCompactContext);
-  if (compact) return <Stack component="header" direction="row" spacing={0.5} sx={{ px: 1, minHeight: 48, alignItems: "center", minWidth: 0, borderBottom: 1, borderColor: "divider" }}>
+  if (compact) return <Stack component="header" direction="row" spacing={0.5} sx={{ px: 1, minHeight: layout.workspaceHeaderHeight, alignItems: "center", minWidth: 0, borderBottom: 1, borderColor: "divider" }}>
     <MobileNavigationButton />
     <Box sx={{ flex: 1, minWidth: 0 }} title={detail}>
       {icon ? <IconTitle icon={icon} title={title} component="h1" /> : <Typography variant="h6" component="h1" fontWeight={800} noWrap>{title}</Typography>}
@@ -137,7 +138,7 @@ export function CollectionHeader({
     component="header"
     direction="row"
     spacing={1}
-    sx={{ px: { xs: 1, md: 3 }, py: 2, alignItems: "flex-start", borderBottom: 1, borderColor: "divider" }}
+    sx={{ px: { xs: 1, md: 2 }, py: 1, alignItems: "flex-start", borderBottom: 1, borderColor: "divider" }}
   >
     <MobileNavigationButton />
     <Stack
@@ -281,7 +282,7 @@ export function CollectionToolbar({
   const compact = useContext(CollectionCompactContext);
   return <Box
     component="section"
-    aria-label="Collection controls"
+    aria-label="Collection Controls"
     sx={{
       px: compact ? 2 : { xs: 2, md: 3 },
       py: compact ? 1 : 1.5,
@@ -484,7 +485,7 @@ export function CollectionStateFeedback({
     {empty && !suppressEmpty ? <CollectionEmptyState
       title={filtersActive ? (noMatchTitle ?? "No matching " + resourceLabel) : emptyTitle}
       detail={filtersActive ? noMatchDetail : emptyDetail}
-      action={filtersActive && onClearFilters ? { label: "Clear filters", onClick: onClearFilters } : undefined}
+      action={filtersActive && onClearFilters ? { label: "Clear Filters", onClick: onClearFilters } : undefined}
     /> : null}
     {!empty ? <CollectionPagination request={request} resourceLabel={resourceLabel} autoLoadMore={autoLoadMore} /> : null}
   </>;
@@ -748,7 +749,7 @@ export function ResourceRow({
       {leading}
       {icon ? <Box sx={{ width: 38, height: 38, flex: "0 0 auto", borderRadius: 1.5, bgcolor: "action.selected", display: "grid", placeItems: "center", color: "primary.main", "& > svg": { fontSize: 21 } }}>{icon}</Box> : null}
       <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Typography fontWeight={750} noWrap>{label}</Typography>
+        <Typography fontWeight={750} noWrap sx={{display:{xs:"-webkit-box",sm:"block"},WebkitLineClamp:2,WebkitBoxOrient:"vertical",whiteSpace:{xs:"normal",sm:"nowrap"},overflowWrap:"anywhere"}}>{label}</Typography>
         {description ? <Typography component="div" variant="body2" color="text.secondary" noWrap>{description}</Typography> : null}
       </Box>
       {meta ? <Box sx={{ flexShrink: 0, minWidth: 0 }}>{meta}</Box> : null}

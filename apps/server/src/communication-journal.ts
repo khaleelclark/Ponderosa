@@ -1,3 +1,5 @@
+import {redactProviderDiagnostic} from "./provider-failure-event.js";
+import {redactKnownDiagnosticValues} from "./working-copy-diagnostic.js";
 import type { CommunicationEvent, CommunicationReconciliationReport } from "@ponderosa/core";
 import { notificationPreviewText } from "@ponderosa/core";
 import type { AgentStore, WorkspaceStore } from "@ponderosa/agents";
@@ -15,7 +17,6 @@ interface CommunicationJournalContext {
   webPushDelivery?: WebPushDeliveryManager;
   publishWorkspaceSince(cursor: number): void;
   appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): unknown;
-  isClosed(): boolean;
 }
 
 export function createCommunicationJournal(context: CommunicationJournalContext) {
@@ -26,10 +27,8 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
     webPushDelivery,
     publishWorkspaceSince,
     appendWorkspace,
-    isClosed,
   } = context;
 
-  let communicationReconciliationTimer: NodeJS.Timeout | undefined;
   const communicationReconciliation = new Map<string,
     { state: "pending" } | { state: "verified"; report: CommunicationReconciliationReport }>();
   const dirtyCommunicationProjects = new Set<string>();
@@ -47,13 +46,6 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
   const scheduleCommunicationReconciliation = (projectId: string): void => {
     communicationReconciliation.set(projectId, { state: "pending" });
     dirtyCommunicationProjects.add(projectId);
-    if (communicationReconciliationTimer) return;
-    communicationReconciliationTimer = setTimeout(() => {
-      communicationReconciliationTimer = undefined;
-      if (isClosed()) return;
-      for (const dirtyProjectId of [...dirtyCommunicationProjects]) refreshCommunicationReconciliation(dirtyProjectId);
-    }, 250);
-    communicationReconciliationTimer.unref();
   };
   const withSendTimeIdentity = (event: CommunicationEvent): CommunicationEvent => {
     const recipientAgentIds: string[] = event.intent === "collaboration"
@@ -124,11 +116,21 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
             : {}),
           communicationEventId: stored.event.eventId,
           kind,
-          title: store.getAgent(stored.event.sender.agentId)?.title ?? "Agent response",
+          title: store.getAgent(stored.event.sender.agentId)?.title ?? "Agent Response",
           body: notificationPreviewText(stored.event.text),
         }, webPushConfigured);
         publishWorkspaceSince(cursor);
         webPushDelivery?.notify();
+      }
+      if (kind && stored.event.intent !== "collaboration") {
+        const cursor = workspace.cursor();
+        workspace.recordQuietActivity({
+          id: stored.event.eventId, createdAt: stored.event.createdAt,
+          projectId: stored.event.projectId, conversationId: stored.event.conversationId,
+          sourceAgentId: stored.event.sender.agentId,
+          communicationEventId: stored.event.eventId, kind, title: "Unread activity", body: "",
+        });
+        publishWorkspaceSince(cursor);
       }
       if (stored.event.conversationId) appendWorkspace({ type: "conversation_changed", projectId: stored.event.projectId, conversationId: stored.event.conversationId, action: "message" });
     }
@@ -151,13 +153,11 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
     if (!latest || !/^New Chat$/i.test(latest.title)) return { title: latest?.title ?? conversation.title, generated: false };
     const updated = store.updateConversation(conversationId, { title });
     if (!updated) return { title: conversation.title, generated: false };
-    appendWorkspace({ type: "conversation_changed", projectId: updated.projectId, conversationId, action: "updated" });
-    return { title: updated.title, generated: true };
-  };
-
-  const stopCommunicationReconciliation = (): void => {
-    if (communicationReconciliationTimer) clearTimeout(communicationReconciliationTimer);
-    communicationReconciliationTimer = undefined;
+    if (updated.title !== latest.title) appendWorkspace({ type: "conversation_changed", projectId: updated.projectId, conversationId, action: "updated", titleChange: {
+      previousTitle: redactKnownDiagnosticValues(redactProviderDiagnostic(redactKnownDiagnosticValues(latest.title))), title: redactKnownDiagnosticValues(redactProviderDiagnostic(redactKnownDiagnosticValues(updated.title))),
+      actor: { kind: "system" }, origin: "automatic_title",
+    } });
+    return { title: updated.title, generated: updated.title !== latest.title };
   };
 
   return {
@@ -167,6 +167,5 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
     recordCommunication,
     refreshCommunicationReconciliation,
     scheduleCommunicationReconciliation,
-    stopCommunicationReconciliation,
   };
 }

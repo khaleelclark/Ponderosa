@@ -1,3 +1,6 @@
+import {withProjectImportLock} from './project-import-lock.js';
+import {isMemoryCleanupHold} from './local-memory-authority.js';
+import {localMemoryFor} from './local-memory.js';
 import WebSocket from "ws";
 import type {
   AgentDeletionReceipt,
@@ -7,6 +10,7 @@ import type {
   WorkspaceStore,
 } from "@ponderosa/agents";
 import {
+  pendingCanonicalRefreshRetirements,
   readManagedArtifactContent,
   removeManagedArtifactContent,
   repairManagedArtifactContent,
@@ -57,11 +61,12 @@ export async function recoverCanonicalAgentCreations(input: {
     allowQuarantinedAgentIds: ReadonlySet<string>;
   }): Promise<number>;
   limit?: number;
+  projectId?: string;
 }): Promise<{ recovered: number; failures: Array<{ operationId: string; error: unknown }> }> {
   const failures: Array<{ operationId: string; error: unknown }> = [];
   let recovered = 0;
   const operations = input.store.listRecoverableAgentCreationOperations()
-    .filter((operation) => operation.status === "canonical_committed" && operation.communicationEventId)
+    .filter((operation) => (!input.projectId || operation.projectId === input.projectId) && operation.status === "canonical_committed" && operation.communicationEventId)
     .slice(0, input.limit ?? 32);
   for (const operation of operations) {
     try {
@@ -94,11 +99,14 @@ export function recoverFailedAgentCreations(input: {
   dataDir: string;
   deletingAgentIds: Set<string>;
   handleAgentDeletion(agentId: string): void;
+  projectId?: string;
 }): { recovered: number; failures: Array<{ operationId: string; error: unknown }> } {
   let recovered = 0;
   const failures: Array<{ operationId: string; error: unknown }> = [];
   for (const operation of input.store.listRecoverableAgentCreationOperations()) {
+    if (input.projectId && operation.projectId !== input.projectId) continue;
     if (operation.status === "canonical_committed") continue;
+    if((operation.result as {memoryPlan?:unknown[]}|undefined)?.memoryPlan?.length){failures.push({operationId:operation.id,error:new Error(isMemoryCleanupHold(operation.lastError)?operation.lastError!:'Package memory cleanup remains pending')});continue;}
     input.store.updateAgentCreationOperation(operation.id, { status: "rolling_back" });
     let rolledBack = true;
     const authorityBlockedArtifactIds = new Set<string>();
@@ -214,7 +222,7 @@ type ServerLifecycleContext =
     "drainProviderRuntimeAuthority" | "retireCompletedContextRolloverSession"> &
   Pick<ReadModels, "ensureDecisionResponseActivation"> &
   Pick<CommunicationJournal,
-    "refreshCommunicationReconciliation" | "stopCommunicationReconciliation"> &
+    "refreshCommunicationReconciliation"> &
   Pick<BrowserAuthority, "closeRunBrowser"> & {
     opts: CreateServerOptions;
     store: AgentStore;
@@ -233,7 +241,10 @@ type ServerLifecycleContext =
     runtimeAuthorities: Map<string, AgentRuntimeAuthority>;
     agentMessageCapabilities: Map<string, AgentMessageCapability>;
     agentDeliveryLeases: ReadonlyMap<string, number>;
+    conversationDeliveryLeases: ReadonlyMap<string, number>;
+    deletingConversationIds: ReadonlySet<string>;
     deletingAgentIds: Set<string>;
+    initialAgentCreations: Array<{id:string; projectId:string; agentIds:string[]}>;
     attachmentDeletionInProgress(agentId: string): boolean;
     reconcilingAssetAgentIds: Set<string>;
     projectBrowserGrants: Map<string, unknown>;
@@ -253,6 +264,7 @@ type ServerLifecycleContext =
       allowQuarantinedAgentIds?: ReadonlySet<string>;
     }, options?: {
       yieldEvery?: number;
+      onProgress?(phase: "passive_requests" | "runtime_delivery", scanned: number, repaired: number): void;
       shouldContinue?(): boolean;
     }): Promise<number>;
     clearRunLeaseTimer(run: ActiveRun): void;
@@ -297,7 +309,10 @@ export function registerServerLifecycle(
     runtimeAuthorities,
     agentMessageCapabilities,
     agentDeliveryLeases,
+    conversationDeliveryLeases,
+    deletingConversationIds,
     deletingAgentIds,
+    initialAgentCreations,
     attachmentDeletionInProgress,
     reconcilingAssetAgentIds,
     projectBrowserGrants,
@@ -339,12 +354,12 @@ export function registerServerLifecycle(
     retireCompletedContextRolloverSession,
     ensureDecisionResponseActivation,
     refreshCommunicationReconciliation,
-    stopCommunicationReconciliation,
     stopCoordinationAttentionNotifications,
     closeRunBrowser,
     providerProcessAuthority,
   } = context;
   let assetSweep: NodeJS.Timeout | undefined;
+  let initialAssetSweep: NodeJS.Immediate | undefined;
   let agentDeletionCleanupSweep: NodeJS.Timeout | undefined;
   let conversationDeletionCleanupSweep: NodeJS.Timeout | undefined;
   let agentCreationRecoverySweep: NodeJS.Timeout | undefined;
@@ -361,20 +376,36 @@ export function registerServerLifecycle(
     startupProjectionRecoveryImmediate = setImmediate(() => {
       startupProjectionRecoveryImmediate = undefined;
       if (isClosed()) return;
-      startupProjectionRecovery = reconcileRuntimeCommunicationProjections(undefined, {
-        yieldEvery: 1,
-        shouldContinue: () => !isClosed(),
-      }).then(async (repaired) => {
-        let verifiedProjects = 0;
-        for (const project of store.listProjects()) {
+      startupProjectionRecovery = Promise.resolve(app.ready()).then(async () => {
+        if (isClosed()) return;
+        const startedAt = performance.now();
+        let nextLog = startedAt, lastPhase: string | undefined;
+        let scanned = 0, verifiedProjects = 0;
+        const progress = (phase: string, repaired: number, totalProjects?: number) => {
+          const now = performance.now();
+          if (phase === lastPhase && now < nextLog) return;
+          lastPhase = phase;
+          nextLog = now + 5_000;
+          app.log.info({phase, scanned, repaired, verifiedProjects, totalProjects,
+            elapsedMs: Math.round(now - startedAt)}, "runtime communication projection startup progress");
+        };
+        const repaired = await reconcileRuntimeCommunicationProjections(undefined, {
+          yieldEvery: 1,
+          shouldContinue: () => !isClosed(),
+          onProgress: (phase, count, repaired) => { scanned = count; progress(phase, repaired); },
+        });
+        const projects = store.listProjects();
+        progress("verify_projects", repaired, projects.length);
+        for (const project of projects) {
           if (isClosed()) break;
           refreshCommunicationReconciliation(project.id);
           verifiedProjects += 1;
+          progress("verify_projects", repaired, projects.length);
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (!isClosed()) {
           app.log.info(
-            { repaired, verifiedProjects },
+            { repaired, scanned, verifiedProjects, elapsedMs: Math.round(performance.now() - startedAt) },
             "runtime communication projection startup recovery completed",
           );
         }
@@ -403,7 +434,7 @@ export function registerServerLifecycle(
           }
           receipt = store.getAgentDeletionReceiptByPreviewHash(receipt.previewHash)!;
         }
-        if (!receipt.serverCleanupCompleted) await processAgentDeletionCleanup(receipt);
+        if (!receipt.serverCleanupCompleted&&!isMemoryCleanupHold(receipt.lastError)) await processAgentDeletionCleanup(receipt);
       }
     } catch (error) {
       if (!isClosed()) app.log.error({ err: error }, "Agent deletion cleanup retry failed");
@@ -426,7 +457,7 @@ export function registerServerLifecycle(
     const operation = (async () => {
       for (const receipt of store.listPendingConversationDeletionReceipts()) {
         if (isClosed()) break;
-        await processConversationDeletionCleanup(receipt);
+        if(!isMemoryCleanupHold(receipt.lastError))await processConversationDeletionCleanup(receipt);
       }
     })().catch((error) => {
       if (!isClosed()) app.log.error({ err: error }, "Chat deletion cleanup retry failed");
@@ -468,19 +499,27 @@ export function registerServerLifecycle(
     const lifecycleStartedAt = performance.now();
     let lifecyclePhaseStartedAt = lifecycleStartedAt;
     const lifecyclePhases: Record<string, number> = {};
-    const completeLifecyclePhase = (name: string): void => {
-      const now = performance.now();
-      lifecyclePhases[name] = Math.round((now - lifecyclePhaseStartedAt) * 10) / 10;
-      lifecyclePhaseStartedAt = now;
+    const startLifecyclePhase = (phase: string, items?: number): void => {
+      lifecyclePhaseStartedAt = performance.now();
+      app.log.info({ phase, items }, "startup phase started");
     };
+    const completeLifecyclePhase = (phase: string, items = 0): void => {
+      const durationMs = Math.round((performance.now() - lifecyclePhaseStartedAt) * 10) / 10;
+      lifecyclePhases[phase] = durationMs;
+      app.log.info({ phase, durationMs, items }, "startup phase finished");
+    };
+    const pendingProjects = store.listPendingProjectDeletions();
+    startLifecyclePhase("draft_attachment_authority_recovery", pendingProjects.length);
     // Re-establish durable draft fences before accepting traffic. Committed
     // receipts additionally finish their idempotent projection/file/quota phase.
-    for (const pending of store.listPendingProjectDeletions()) {
+    for (const pending of pendingProjects) {
       await drafts.fenceMutationGroup(`project:${pending.projectId}`, pending.draftSurfaceIds);
     }
-    await drafts.synchronizeAttachmentQuota();
-    completeLifecyclePhase("draft_attachment_authority_recovery");
-    for (const initial of store.listPendingProjectDeletionReceipts()) {
+    const syncedDraftAttachments = await drafts.synchronizeAttachmentQuota();
+    completeLifecyclePhase("draft_attachment_authority_recovery", syncedDraftAttachments);
+    const projectReceipts = store.listPendingProjectDeletionReceipts();
+    startLifecyclePhase("project_deletion_draft_recovery", projectReceipts.length);
+    for (const initial of projectReceipts) {
       if (initial.draftCleanupCompleted) continue;
       await drafts.fenceMutationGroup(`project:${initial.projectId}`, initial.draftSurfaceIds);
       try {
@@ -497,7 +536,10 @@ export function registerServerLifecycle(
         );
       }
     }
-    for (const receipt of store.listPendingProjectDeletionReceipts()) {
+    completeLifecyclePhase("project_deletion_draft_recovery", projectReceipts.length);
+    const assetProjectReceipts = store.listPendingProjectDeletionReceipts();
+    startLifecyclePhase("project_deletion_asset_recovery", assetProjectReceipts.length);
+    for (const receipt of assetProjectReceipts) {
       try {
         finishProjectAssetAuthorityCleanup(store, assets, receipt.projectId);
       } catch (error) {
@@ -507,50 +549,83 @@ export function registerServerLifecycle(
         );
       }
     }
-    completeLifecyclePhase("project_deletion_draft_recovery");
+    completeLifecyclePhase("project_deletion_asset_recovery", assetProjectReceipts.length);
+    startLifecyclePhase("project_deletion_workspace_recovery");
     // Completed deletion receipts are irreversible canonical authority. Repair
     // any crash gap in the workspace log before the listener becomes ready.
     reconcileCommittedProjectDeletions();
     completeLifecyclePhase("project_deletion_workspace_recovery");
-    await runAgentCreationRecovery(Number.POSITIVE_INFINITY);
-    const failedCreationRecovery = recoverFailedAgentCreations({
-      store,
-      assets,
-      dataDir: opts.dataDir,
-      deletingAgentIds,
-      handleAgentDeletion: (id) => coordinationV3.handleAgentDeletion(id),
-    });
-    for (const failure of failedCreationRecovery.failures) {
-      store.updateAgentCreationOperation(failure.operationId, {
-        lastError: failure.error instanceof Error
-          ? failure.error.message
-          : "Agent creation rollback remains quarantined",
+    // A second app may start while another app owns an import in this same
+    // process. Wait for that Project's active import before inspecting recovery.
+    const startupCreations = [...new Map([...initialAgentCreations,...store.listRecoverableAgentCreationOperations()].map(operation=>[operation.id,operation])).values()];
+    startLifecyclePhase("agent_creation_recovery", startupCreations.length);
+    for (const projectId of new Set(startupCreations.map(operation=>operation.projectId))) {
+      await withProjectImportLock(projectId, async()=>{
+        const canonical = await recoverCanonicalAgentCreations({
+          store, appendWorkspace, deletingAgentIds, reconcileRuntimeCommunicationProjections,
+          limit:Number.POSITIVE_INFINITY, projectId,
+        });
+        for(const failure of canonical.failures)app.log.error({err:failure.error,operationId:failure.operationId},'Agent creation projection recovery remains pending');
+        for(const operation of store.listRecoverableAgentCreationOperations().filter(row=>row.projectId===projectId)){
+          if((operation.status==='preparing'||operation.status==='rolling_back')&&(operation.result as {memoryPlan?:unknown[]}|undefined)?.memoryPlan?.length){
+            try{
+              const memory=localMemoryFor(app);
+              if(!memory)throw new Error('Local memory configuration required for package cleanup');
+              // Unknown effects require reconciliation; cleanup checks again under the shared queue.
+              if(!operation.conversationId||memory.core.database.scopeHasUnsettledMutation('chat:'+operation.conversationId))continue;
+              store.updateAgentCreationOperation(operation.id,{status:'rolling_back'});
+              await memory.rollbackImportMemory(operation.id);
+            }catch(error){store.updateAgentCreationOperation(operation.id,{lastError:error instanceof Error?error.message:String(error)});}
+          }
+        }
+        const recovery = recoverFailedAgentCreations({
+          store, assets, dataDir:opts.dataDir, deletingAgentIds, projectId,
+          handleAgentDeletion:(id)=>coordinationV3.handleAgentDeletion(id),
+        });
+        for(const failure of recovery.failures){
+          store.updateAgentCreationOperation(failure.operationId,{lastError:failure.error instanceof Error?failure.error.message:'Agent creation rollback remains quarantined'});
+          app.log.error({err:failure.error,operationId:failure.operationId},'Agent creation rollback remains quarantined');
+        }
+        // Startup may have inventoried an import that finished while it waited.
+        for(const initial of startupCreations.filter(row=>row.projectId===projectId)){
+          const current=store.getAgentCreationOperation(initial.id);
+          if(current && (current.status==='completed'||current.status==='rolled_back') &&
+             !store.listPendingProjectDeletions().some(row=>row.projectId===projectId)){
+            const deleting=new Set(store.listPendingAgentDeletionReceipts().flatMap(row=>row.deletedAgentIds));
+            for(const id of initial.agentIds)if(!deleting.has(id))deletingAgentIds.delete(id);
+          }
+        }
       });
-      app.log.error(
-        { err: failure.error, operationId: failure.operationId },
-        "Agent creation rollback remains quarantined",
-      );
     }
-    completeLifecyclePhase("agent_creation_recovery");
+    completeLifecyclePhase("agent_creation_recovery", startupCreations.length);
+    startLifecyclePhase("provider_process_recovery");
     const orphanGraceBoundary = Date.now() - 60 * 60 * 1_000;
     const recoveredProviderProcesses = await providerProcessAuthority.recoverPreviousWorkers();
     if (recoveredProviderProcesses > 0) {
       app.log.warn({ recoveredProviderProcesses }, "terminated provider process groups recovered from a previous daemon boot");
     }
-    completeLifecyclePhase("provider_process_recovery");
+    completeLifecyclePhase("provider_process_recovery", recoveredProviderProcesses);
     if (opts.startupMode === "shutdown_recovery") {
       setClosed();
       app.log.info({ recoveredProviderProcesses }, "shutdown recovery verifier completed durable process cleanup");
       return;
     }
     const runtimeArtifacts = coordinationV3.runtimeArtifacts();
+    startLifecyclePhase("runtime_asset_association_recovery");
     if (artifactFilesystem.ok) {
       resolveOperationalNotification("startup:artifact-filesystem-capability");
-      const recoveredAssociations = await assets.recoverRuntimeCommunicationAssociations((communicationId, projectId) =>
-        coordinationV3.runtimeCommunication(communicationId)?.projectId === projectId);
+      const recoveredAssociations = await assets.recoverRuntimeCommunicationAssociations((communicationId, projectId, binding) => {
+        const decisionId = /^decision:([^:]+):response$/.exec(communicationId)?.[1];
+        if (!decisionId) return coordinationV3.runtimeCommunication(communicationId)?.projectId === projectId;
+        const decision = workspace.getDecision(decisionId);
+        return Boolean(decision?.status === "resolved" && decision.projectId === projectId && decision.agentId === binding.agentId &&
+          decision.response?.attachments?.some(file => file.id === binding.attachmentId && file.sha256 === binding.contentHash && file.size === binding.byteLength));
+      });
       if (recoveredAssociations.unavailable) {
         app.log.error({ recovery: recoveredAssociations }, "runtime Communication attachment recovery found unavailable immutable content");
       }
+      completeLifecyclePhase("runtime_asset_association_recovery", recoveredAssociations.associated + recoveredAssociations.released + recoveredAssociations.unavailable);
+      startLifecyclePhase("artifact_authority", runtimeArtifacts.length);
       for (const project of store.listProjects()) {
         const referenced = new Set([
           ...store.getProjectArtifacts(project.id).map((artifact) => artifact.id),
@@ -569,11 +644,6 @@ export function registerServerLifecycle(
           }
         }
       }
-      // Historical projection repair is idempotent and exact live retries
-      // reconcile their own Communication before reporting success. Run the
-      // full backlog after readiness so a large ledger cannot hold the listener
-      // closed, and yield between bounded batches to preserve the event loop.
-      scheduleStartupProjectionRecovery();
       for (const artifact of runtimeArtifacts.filter((candidate) => candidate.ownerKind === "request_update")) {
         const request = coordinationV3.requestForUpdate(artifact.ownerId);
         if (!request || !assets.authoritativeRuntimeArtifact(artifact.projectId, artifact)) continue;
@@ -585,15 +655,18 @@ export function registerServerLifecycle(
         );
       }
     } else {
+      completeLifecyclePhase("runtime_asset_association_recovery");
+      startLifecyclePhase("artifact_authority");
       createOperationalNotification({
         dedupeKey: "startup:artifact-filesystem-capability",
         category: "system",
         severity: "urgent",
-        title: "Artifact filesystem is incompatible",
+        title: "Artifact Filesystem Is Incompatible",
         body: artifactFilesystem.detail,
       });
     }
-    completeLifecyclePhase("artifact_authority");
+    completeLifecyclePhase("artifact_authority", runtimeArtifacts.length);
+    startLifecyclePhase("decision_recovery");
     if (processContainment.ok) {
       resolveOperationalNotification("startup:process-containment-capability");
     } else {
@@ -601,11 +674,12 @@ export function registerServerLifecycle(
         dedupeKey: "startup:process-containment-capability",
         category: "system",
         severity: "urgent",
-        title: "Process containment is incompatible",
+        title: "Process Containment Is Incompatible",
         body: processContainment.detail,
       });
     }
-    for (const decision of workspace.listDecisions({ status: "pending" })) {
+    const pendingDecisions = workspace.listDecisions({ status: "pending" });
+    for (const decision of pendingDecisions) {
       if (decision.blocking && decision.coordinationRunId && !coordinationV3.repairCanonicalTaskDecisionWait(decision.coordinationRunId)) {
         app.log.warn({ decisionId: decision.id }, "canonical Decision wait repair remains held");
       }
@@ -618,8 +692,9 @@ export function registerServerLifecycle(
         strict: false,
       });
     }
-    for (const decision of workspace.listDecisions().filter(decision =>
-      decision.status === "resolved" || (decision.status === "cancelled" && decision.response?.skipped))) {
+    const settledDecisions = workspace.listDecisions().filter(decision =>
+      decision.status === "resolved" || (decision.status === "cancelled" && decision.response?.skipped));
+    for (const decision of settledDecisions) {
       if (decision.blocking && decision.coordinationRunId && decision.response && !coordinationV3.repairCanonicalTaskDecisionWait(decision.coordinationRunId)) {
         app.log.warn({ decisionId: decision.id }, "canonical Decision answer repair remains held");
         continue;
@@ -636,7 +711,11 @@ export function registerServerLifecycle(
         ensureDecisionResponseActivation(decision);
       }
     }
-    coordinationV3.recoverOrphanedRuns(coordinationV3WorkerId);
+    completeLifecyclePhase("decision_recovery", pendingDecisions.length + settledDecisions.length);
+    startLifecyclePhase("orphaned_run_recovery");
+    const orphanedRuns = coordinationV3.recoverOrphanedRuns(coordinationV3WorkerId);
+    completeLifecyclePhase("orphaned_run_recovery", orphanedRuns.retried + orphanedRuns.outcomeUnknown);
+    startLifecyclePhase("context_rollover_recovery");
     for (const rollover of coordinationV3.contextRolloverCanonicalAcceptanceCandidates()) {
       const accepted = [...store.readEvents(rollover.agentId)].reverse().find((stored) =>
         stored.event.type === "context_rollover_session_accepted" &&
@@ -657,7 +736,7 @@ export function registerServerLifecycle(
           dedupeKey: `context-rollover:${rollover.id}:acceptance-reconciliation-failed`,
           category: "coordination",
           severity: "attention",
-          title: "Context refresh acceptance needs review",
+          title: "Context Refresh Acceptance Needs Review",
           body: error instanceof Error ? error.message : String(error),
           projectId: rollover.projectId,
           conversationId: rollover.conversationId,
@@ -677,13 +756,28 @@ export function registerServerLifecycle(
         dedupeKey: `context-rollover:${rollover.id}:confirmation-missing`,
         category: "coordination",
         severity: "attention",
-        title: "Context refresh was cancelled",
+        title: "Context Refresh Was Cancelled",
         body: "The replacement Run was cancelled before refreshed context could be confirmed. Its bounded handoff is reserved for one authorized Retry Assignment and will not be used by unrelated work.",
         projectId: rollover.projectId,
         conversationId: rollover.conversationId,
         agentId: rollover.agentId,
         action: { kind: "open_agent", targetId: rollover.agentId },
       });
+    }
+    for (const pending of pendingCanonicalRefreshRetirements(store.sqlite)) {
+      try {
+        await retireCompletedContextRolloverSession({ agentId: pending.agent_id, projectId: pending.project_id, rolloverId: pending.id });
+      } catch (error) {
+        app.log.warn({ err: error, rolloverId: pending.id }, "Guarded canonical refresh retirement remains held after restart");
+      }
+    }
+    const failedDecisionConfirmations = store.sqlite.prepare(`SELECT r.id FROM context_rollovers r
+      JOIN agent_activations a ON a.id=r.continuation_activation_id
+      WHERE r.state='failed' AND r.replacement_run_id IS NULL
+        AND json_type(a.payload_json,'$.settingsTransition.targetRestrictionsHash')='text'`).all() as Array<{ id: string }>;
+    for (const candidate of failedDecisionConfirmations) {
+      try { coordinationV3.prepareContextRolloverContinuation({ id: candidate.id }); }
+      catch { /* Preserve any confirmation that cannot be re-admitted exactly. */ }
     }
     for (const initial of coordinationV3.activeContextRollovers()) {
       try {
@@ -740,7 +834,7 @@ export function registerServerLifecycle(
             dedupeKey: `context-rollover:${rollover.id}:candidate-start-unknown`,
             category: "coordination",
             severity: "attention",
-            title: "Context refresh candidate was discarded after restart",
+            title: "Context Refresh Candidate Was Discarded After Restart",
             body: "The exact replacement input was durable, but no candidate session identity was observed before restart. The old accepted provider session remains authoritative; an explicit authorized Retry may reuse this rollover generation.",
             projectId: rollover.projectId,
             conversationId: rollover.conversationId,
@@ -768,7 +862,7 @@ export function registerServerLifecycle(
             dedupeKey: `context-rollover:${rollover.id}:confirmation-missing`,
             category: "coordination",
             severity: "attention",
-            title: "Context refresh needs review",
+            title: "Context Refresh Needs Review",
             body: "The replacement provider session ended with the server before safe context headroom was confirmed. The last accepted old provider session remains available; its exact bounded handoff is recorded for review.",
             projectId: rollover.projectId,
             conversationId: rollover.conversationId,
@@ -796,7 +890,7 @@ export function registerServerLifecycle(
           dedupeKey: `context-rollover:${initial.id}:recovery-failed`,
           category: "coordination",
           severity: "attention",
-          title: "Context refresh recovery failed",
+          title: "Context Refresh Recovery Failed",
           body: error instanceof Error ? error.message : String(error),
           projectId: initial.projectId,
           conversationId: initial.conversationId,
@@ -805,16 +899,74 @@ export function registerServerLifecycle(
         });
       }
     }
-    completeLifecyclePhase("runtime_recovery");
-    coordinationV3.reconcileUnavailableActivationRecipients();
-    coordinationV3.expireDue();
-    if (!artifactFilesystem.ok || !processContainment.ok || opts.startDrained) await coordinationV3Scheduler.pauseLeasing();
-    coordinationV3Scheduler.start();
-    completeLifecyclePhase("scheduler");
+    completeLifecyclePhase("context_rollover_recovery");
+    const empty = new Set<string>();
+    let draftCursor = -1;
+    let uploadsByOwner = new Map<string, Set<string>>();
+    const retainedUploads = (ownerId: string): ReadonlySet<string> => {
+      if (draftCursor !== workspace.cursor()) {
+        const index = new Map<string, Set<string>>();
+        for (const { pendingUploads } of workspace.draftRecoveryInventory()) {
+          for (const upload of pendingUploads) {
+            const ids = index.get(upload.agentId) ?? new Set<string>();
+            for (const id of upload.attachmentIds) ids.add(id);
+            index.set(upload.agentId, ids);
+          }
+        }
+        uploadsByOwner = index;
+        draftCursor = workspace.cursor();
+      }
+      return uploadsByOwner.get(ownerId) ?? empty;
+    };
+    const acquireAssetLease = (ownerId: string, chat: boolean) => leaseAgentAssetReconciliation(
+      chat ? conversationDeliveryLeases : agentDeliveryLeases,
+      chat ? deletingConversationIds : deletingAgentIds,
+      attachmentDeletionInProgress, reconcilingAssetAgentIds, ownerId,
+    );
+    const associatedIds = (ownerId: string, chat: boolean) => chat
+      ? store.getConversationAttachmentIds(ownerId)
+      : store.getMessageAttachmentIds(ownerId);
+    const protectedNow = (ownerId: string, chat: boolean, id: string): boolean =>
+      retainedUploads(ownerId).has(id) || associatedIds(ownerId, chat).has(id);
+
+    startLifecyclePhase("draft_attachment_deletion_receipts");
+    completeLifecyclePhase("draft_attachment_deletion_receipts", await drafts.reconcileAttachmentCleanup());
+    const deletionOwners = assets.pendingDeletionOwners();
+    startLifecyclePhase("asset_deletion_receipts", deletionOwners.length);
+    let completedAssetReceipts = 0;
+    for (const { projectId, agentId: ownerId } of deletionOwners) {
+      const chat = store.getConversation(ownerId)?.projectId === projectId;
+      if (!chat && store.getAgent(ownerId)?.projectId !== projectId) continue;
+      const release = acquireAssetLease(ownerId, chat);
+      if (!release) continue;
+      try {
+        completedAssetReceipts += await assets.reconcileDeletionReceipts(
+          projectId, ownerId, id => protectedNow(ownerId, chat, id),
+        );
+      } catch (error) {
+        app.log.warn({ err: error }, "asset deletion receipt remains held for retry");
+      } finally {
+        release();
+      }
+    }
+    const heldAssetOwners = assets.pendingDeletionOwners().length;
+    if (heldAssetOwners) {
+      app.log.warn({ owners: heldAssetOwners }, "pending asset deletion receipts remain held");
+    }
+    completeLifecyclePhase("asset_deletion_receipts", completedAssetReceipts);
+
+    startLifecyclePhase("operational_recovery");
     reconcileProjectDeletionOperationalNotifications();
     await runConversationDeletionCleanup();
     await runAgentDeletionCleanup();
     completeLifecyclePhase("operational_recovery");
+
+    startLifecyclePhase("scheduler_recovery");
+    const unavailableRecipients = coordinationV3.reconcileUnavailableActivationRecipients();
+    coordinationV3.expireDue();
+    if (!artifactFilesystem.ok || !processContainment.ok || opts.startDrained) await coordinationV3Scheduler.pauseLeasing();
+    completeLifecyclePhase("scheduler_recovery", unavailableRecipients.settled);
+    startLifecyclePhase("maintenance_scheduling");
     agentDeletionCleanupSweep = setInterval(() => {
       void runAgentDeletionCleanup().catch((error) => {
         if (!isClosed()) app.log.error({ err: error }, "Agent deletion cleanup retry failed");
@@ -834,42 +986,39 @@ export function registerServerLifecycle(
     agentCreationRecoverySweep.unref();
     webPushDelivery?.start();
     const reconcileAssets = async () => {
-      await drafts.reconcileAttachmentCleanup();
-      const pendingDraftUploads = new Map<string, Set<string>>();
-      for (const item of workspace.draftRecoveryInventory()) {
-        for (const upload of item.pendingUploads) {
-          const ids = pendingDraftUploads.get(upload.agentId) ?? new Set<string>();
-          for (const id of upload.attachmentIds) ids.add(id);
-          pendingDraftUploads.set(upload.agentId, ids);
-        }
-      }
-      let processedAgents = 0;
-      for (const project of store.listProjects()) {
-        for (const agent of store.listAgents(project.id)) {
-          const releaseAssetReconciliation = leaseAgentAssetReconciliation(
-            agentDeliveryLeases,
-            deletingAgentIds,
-            attachmentDeletionInProgress,
-            reconcilingAssetAgentIds,
-            agent.id,
-          );
-          if (!releaseAssetReconciliation) continue;
-          try {
-            const associated = new Set(store.getMessages(agent.id).flatMap((message) => message.attachments?.map((item) => item.id) ?? []));
-            await assets.reconcile(
-              project.id,
-              agent.id,
-              associated,
-              Date.now(),
-              pendingDraftUploads.get(agent.id),
+      const startedAt = performance.now();
+      let owners = 0, removed = 0;
+      app.log.info({ phase: "attachment_sweep" }, "maintenance phase started");
+      try {
+        await drafts.reconcileAttachmentCleanup(Date.now(), () => !isClosed());
+        draftCursor = -1; // Snapshot once per pass and refresh if a draft changes during it.
+        for (const project of store.listProjects()) {
+          if (isClosed()) break;
+          const projectOwners = [
+            ...store.listAgents(project.id).map(agent => ({ id: agent.id, chat: false })),
+            ...store.listConversations(project.id).map(conversation => ({ id: conversation.id, chat: true })),
+          ];
+          for (const { id, chat } of projectOwners) {
+            if (isClosed()) break;
+            removed += await assets.reconcile(
+              project.id, id, () => ({ associatedIds: associatedIds(id, chat), retainedStagedIds: retainedUploads(id) }),
+              Date.now(), undefined, {
+                acquire: () => acquireAssetLease(id, chat),
+                protectedNow: assetId => protectedNow(id, chat, assetId),
+                shouldContinue: () => !isClosed(),
+              },
             );
-          } finally {
-            releaseAssetReconciliation();
+            owners++;
+            await new Promise<void>(resolve => setImmediate(resolve));
           }
-          processedAgents += 1;
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          if (isClosed()) return;
+          await new Promise<void>(resolve => setImmediate(resolve));
         }
+        app.log.info({ phase: "attachment_sweep", items: owners, removed,
+          durationMs: Math.round(performance.now() - startedAt), interrupted: isClosed() }, "maintenance phase finished");
+      } catch (error) {
+        if (!isClosed()) app.log.error({ err: error, phase: "attachment_sweep", items: owners,
+          durationMs: Math.round(performance.now() - startedAt) }, "maintenance phase failed");
+        throw error;
       }
     };
     const runAssetReconciliation = (): Promise<void> => {
@@ -880,16 +1029,34 @@ export function registerServerLifecycle(
       assetReconciliationOperation = operation;
       return operation;
     };
-    // Resume exact deletion receipts before accepting traffic, then keep the
-    // short orphan grace bounded with the same serialized maintenance pass.
-    await runAssetReconciliation();
-    assetSweep = setInterval(() => {
-      if (isClosed()) return;
-      void runAssetReconciliation().catch((error) => {
-        if (!isClosed()) app.log.error({ err: error }, "Agent asset reconciliation failed");
-      });
-    }, 60 * 1000);
-    assetSweep.unref();
+    const retryAssetReconciliation = () => {
+      if (!isClosed()) void runAssetReconciliation().catch(() => undefined);
+    };
+    // Complete every readiness hook before polling can compete with recovery.
+    initialAssetSweep = setImmediate(() => {
+      initialAssetSweep = undefined;
+      void Promise.resolve(app.ready()).then(() => {
+        if (isClosed()) return;
+        const startedAt = performance.now();
+        app.log.info({ phase: "scheduler_startup", items: 1 }, "startup phase started");
+        try {
+          coordinationV3Scheduler.start();
+          app.log.info({ phase: "scheduler_startup", items: 1,
+            durationMs: Math.round(performance.now() - startedAt) }, "startup phase finished");
+        } catch (error) {
+          app.log.error({ err: error, phase: "scheduler_startup", items: 0,
+            durationMs: Math.round(performance.now() - startedAt) }, "startup phase failed");
+        }
+        retryAssetReconciliation();
+        assetSweep = setInterval(retryAssetReconciliation, 60_000);
+        assetSweep.unref();
+        if (artifactFilesystem.ok) {
+          void assetReconciliationOperation?.catch(() => undefined).then(() => {
+            if (!isClosed()) scheduleStartupProjectionRecovery();
+          });
+        }
+      }).catch(() => undefined); // Startup failures are reported by the listener.
+    });
     linkPreviewSweep = setInterval(() => {
       const now = Date.now();
       for (const [id, registration] of linkPreviews) {
@@ -961,8 +1128,8 @@ export function registerServerLifecycle(
     assets.close();
     context.browserProfiles.close();
     workspace.close();
-    // A write-active lifetime leaves recovery to the next startup. Replaying
-    // every projection here can exceed the shutdown deadline on large stores.
+    // Commit verified projection progress without replaying history here.
+    // Incomplete or unsupported work retains the full startup recovery path.
     store.close();
     shutdownStorageClosed = true;
     app.log.info({ durationMs: Math.round(performance.now() - startedAt) }, "Ponderosa shutdown storage cleanup completed");
@@ -1016,11 +1183,11 @@ export function registerServerLifecycle(
     shutdownPrepared = true;
     setClosed();
     if (startupProjectionRecoveryImmediate) clearImmediate(startupProjectionRecoveryImmediate);
+    if (initialAssetSweep) clearImmediate(initialAssetSweep);
     if (assetSweep) clearInterval(assetSweep);
     if (agentDeletionCleanupSweep) clearInterval(agentDeletionCleanupSweep);
     if (conversationDeletionCleanupSweep) clearInterval(conversationDeletionCleanupSweep);
     if (agentCreationRecoverySweep) clearInterval(agentCreationRecoverySweep);
-    stopCommunicationReconciliation();
     void stopCoordinationAttentionNotifications();
     shutdownRunBrowserClosures = [];
     for (const [agentId, run] of activeRuns) {

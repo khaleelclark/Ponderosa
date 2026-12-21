@@ -1,10 +1,11 @@
+import { mergeMainHistoryPage, type MainHistoryState } from "./ConversationView.helpers";
 import type {
-  ConversationDecisionEventDto,
   ConversationMessageDto,
   TeamOperationalEventDto,
 } from "@ponderosa/core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { api } from "../api";
+import { conversationScrollKey, readChatScrollPosition } from "../chatState";
 import { compactDefined } from "../collections";
 import { loadRetainedData } from "../retainedData";
 import {
@@ -22,12 +23,7 @@ import {
 import { useMessageDeliveryReceipts } from "./useMessageDeliveryReceipts";
 import type { ConversationActiveView } from "./useConversationActiveView";
 
-interface OlderMainHistory {
-  messages: ConversationMessageDto[];
-  decisionEvents: ConversationDecisionEventDto[];
-  cursor?: string;
-  hasMore: boolean;
-}
+type OlderMainHistory = MainHistoryState;
 
 interface OlderCollaborationHistory {
   messages: ConversationMessageDto[];
@@ -38,11 +34,20 @@ interface OlderCollaborationHistory {
   operationHasMore: boolean;
 }
 
+export interface ConversationHistorySnapshot {
+  conversationId: string;
+  activeView: ConversationActiveView;
+  olderMain?: OlderMainHistory;
+  olderCollaboration?: OlderCollaborationHistory;
+}
+
 export function useConversationHistory(
   conversationId: string,
   activeView: ConversationActiveView,
+  detailQuery: ReturnType<typeof useConversation>,
+  historySnapshot: MutableRefObject<ConversationHistorySnapshot | undefined>,
+  focusMessageId?: string,
 ) {
-  const detailQuery = useConversation(conversationId);
   // Team Chat is a comparatively expensive operational projection. Keep it
   // dormant while ordinary Chat is visible; React Query fetches the latest page
   // when the user actually switches views.
@@ -51,9 +56,12 @@ export function useConversationHistory(
     100,
     activeView === "collaboration",
   );
-  const [olderMain, setOlderMain] = useState<OlderMainHistory>();
-  const [olderCollaboration, setOlderCollaboration] =
-    useState<OlderCollaborationHistory>();
+  const saved = historySnapshot.current?.conversationId === conversationId ? historySnapshot.current : undefined;
+  const [olderMain, setOlderMain] = useState(saved?.olderMain);
+  const [olderCollaboration, setOlderCollaboration] = useState(saved?.olderCollaboration);
+  useLayoutEffect(() => {
+    historySnapshot.current = { conversationId, activeView, olderMain, olderCollaboration };
+  }, [conversationId, activeView, olderMain, olderCollaboration, historySnapshot]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string>();
   useEffect(() => setOlderError(undefined), [activeView, conversationId]);
@@ -64,9 +72,9 @@ export function useConversationHistory(
     () =>
       mergeConversationMessages(
         olderMain?.messages ?? [],
-        compactDefined(detailQuery.data?.messages ?? []),
+        olderMain?.historical ? [] : compactDefined(detailQuery.data?.messages ?? []),
       ),
-    [detailQuery.data?.messages, olderMain?.messages],
+    [detailQuery.data?.messages, olderMain?.messages, olderMain?.historical],
   );
   const messages = useMessageDeliveryReceipts(retainedMessages, conversationId, activeView === "main");
   const agents = useMemo(
@@ -77,9 +85,9 @@ export function useConversationHistory(
     () =>
       mergeDecisionEvents(
         olderMain?.decisionEvents ?? [],
-        detailQuery.data?.decisionEvents ?? [],
+        olderMain?.historical ? [] : detailQuery.data?.decisionEvents ?? [],
       ),
-    [detailQuery.data?.decisionEvents, olderMain?.decisionEvents],
+    [detailQuery.data?.decisionEvents, olderMain?.decisionEvents, olderMain?.historical],
   );
   const mainTimeline = useMemo<MainTimelineEntry[]>(() => {
     const entries: MainTimelineEntry[] = [
@@ -168,20 +176,10 @@ export function useConversationHistory(
             100,
             mainHistory.cursor,
           );
-          setOlderMain(current => ({
-            messages: mergeConversationMessages(
-              page.messages,
-              current?.messages ?? [],
-              detailQuery.data?.messages ?? [],
-            ),
-            decisionEvents: mergeDecisionEvents(
-              page.decisionEvents ?? [],
-              current?.decisionEvents ?? [],
-              detailQuery.data?.decisionEvents ?? [],
-            ),
-            cursor: page.history?.cursor,
-            hasMore: page.history?.hasMore ?? false,
-          }));
+          setOlderMain(current => {
+            if (mainHistory.historical && current?.cursor !== mainHistory.cursor) return current;
+            return mergeMainHistoryPage(page, current, detailQuery.data);
+          });
         } else {
           const loadMessages =
             collaborationHistory.hasMore && Boolean(collaborationHistory.cursor);
@@ -227,13 +225,40 @@ export function useConversationHistory(
     }
   };
 
+  const [readingAnchors] = useState(() => ({
+    main: readChatScrollPosition(conversationScrollKey(conversationId, "main")).anchor,
+    collaboration: readChatScrollPosition(conversationScrollKey(conversationId, "collaboration")).anchor,
+  }));
+  const restoredViews = useRef(new Set<ConversationActiveView>());
+  const anchor = activeView === "main" || activeView === "collaboration" ? readingAnchors[activeView] : undefined;
+  const restoringTeam = activeView === "collaboration";
+  const activeQuery = restoringTeam ? collaborationQuery : detailQuery;
+  const activeMessages = restoringTeam ? collaborationMessages : messages;
+  const activeHistory = restoringTeam ? collaborationHistory : mainHistory;
+  const canRestore = anchor && !focusMessageId && !restoredViews.current.has(activeView);
+  const canLoadEarlier = activeHistory.hasMore && Boolean(activeHistory.cursor);
+  const restoringReadingPosition = Boolean(canRestore && (!activeQuery.data || (canLoadEarlier &&
+    !activeMessages.some(message => `master-message-${message.id}` === anchor.messageId ||
+      (message.canonicalOrderKey && message.canonicalOrderKey < anchor.orderKey)))));
+
+  useEffect(() => {
+    if (!anchor) return;
+    if (!restoringReadingPosition) {
+      restoredViews.current.add(activeView);
+    } else if (activeQuery.data && !loadingOlder && !olderError) {
+      // Rehydrate contiguous pages through the saved row, just as scrolling up would.
+      void loadOlderHistory();
+    }
+  });
+
   return {
+    readingAnchors,
+    restoringReadingPosition,
     agents,
     collaborationHistory,
     collaborationLayoutKey,
     collaborationMessages,
     collaborationQuery,
-    detailQuery,
     loadOlderHistory,
     loadingOlder,
     olderError,

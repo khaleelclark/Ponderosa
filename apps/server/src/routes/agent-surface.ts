@@ -1,3 +1,5 @@
+import {registerVoiceReplyRoutes} from "./voice-replies.js";
+import {registerRuntimeCapabilityPolicy} from "../runtime-capability-policy.js";
 import type { FastifyInstance } from "fastify";
 import type { CreateServerOptions } from "../app-contracts.js";
 import type { AssetStore } from "../assets.js";
@@ -22,6 +24,7 @@ type CommunicationRoutes = Parameters<typeof registerAgentCommunicationRoutes>[1
 
 interface AgentSurfaceContext {
   opts: CreateServerOptions;
+  pocketVoice: Parameters<typeof registerVoiceReplyRoutes>[1]["pocketVoice"];
   store: AgentEventsInput["store"];
   coordinationV3: AgentEventsInput["coordinationV3"];
   subscribers: AgentEventsInput["subscribers"];
@@ -137,6 +140,8 @@ const {
   publishCoordinationV3Changed,
 });
 
+registerRuntimeCapabilityPolicy(app,store,agentMessageCapabilities);
+
 registerAgentDecisionRoutes(app, {
   store,
   coordinationV3,
@@ -163,7 +168,6 @@ registerAgentManagementRoutes(app, {
   appendWorkspace,
   publishWorkspaceSince,
   notifyScheduler: notifyScheduler,
-  authToken: opts.authToken,
 });
 
 registerAgentRuntimeToolRoutes(app, {
@@ -223,6 +227,7 @@ registerAgentCoordinationRoutes(app, {
 
 registerAgentRequestCommandRoutes(app, {
   store,
+  assistantSpeaker: () => workspace.getPreferences().outputApps?.speakerAgentId,
   coordinationV3,
   agentMessageCapabilities,
   activeRuns,
@@ -246,6 +251,10 @@ registerAgentRequestCommandRoutes(app, {
   notifyScheduler: notifyScheduler,
 });
 
+registerVoiceReplyRoutes(app, {pocketVoice: context.pocketVoice, store, coordinationV3, activeRuns, agentMessageCapabilities, capabilityOwnsAuthoritativeRun, publish,
+  memoryPorts: {store, opts, unavailable: (projectId, agentId, conversationId) => deletingProjectIds.has(projectId) ||
+    !!agentId && deletingAgentIds.has(agentId) || !!conversationId && deletingConversationIds.has(conversationId)},
+});
 registerAgentCommunicationRoutes(app, {
   store,
   coordinationV3,

@@ -19,10 +19,7 @@ export interface UserMessageEvent {
 }
 
 /** Clear a provider session while retaining the canonical agent history. */
-export interface SessionResetEvent {
-  type: "session_reset";
-  reason: "explicit_compaction" | "resume_compaction_failed" | "request_context_rollover" | "tool_contract_changed" | "provider_root_exit" | "agent_cancelled";
-}
+export type SessionResetEvent = import("@ponderosa/core").ProviderSessionResetEvent;
 
 /** Durable proof of the exact provider contract and artifact roots retained by
  * one accepted native session. A raw provider `session` event deliberately
@@ -79,6 +76,7 @@ export interface CommunicationProjectionEvent {
 /** Durable, text-minimal audit evidence for one bounded compaction-history read. */
 export interface CanonicalHistoryRetrievalEvent {
   type: "compaction_history_retrieval";
+  source?: "canonical";
   executionId: string;
   runId: string;
   action: "search" | "read";
@@ -108,6 +106,8 @@ export interface CanonicalHistoryRetrievalEvent {
   durationMs: number;
 }
 
+/** Imported references and returned ranges remain separate from canonical
+ * Communication IDs and rollover exclusions in the same Run audit stream. */
 export interface ImportedHistoryRetrievalEvent {
   type: "compaction_history_retrieval";
   source: "imported";
@@ -146,6 +146,8 @@ export interface AgentLifecycleEvent {
   executionId: string;
   /** Structural activation cause, recorded only on the running transition. */
   wakeCause?: AgentRunWakeCause;
+  /** Exact scoped source at admission. Null records a Run without a user message. */
+  sourceCommunication?: { eventId: string; text: string } | null;
   /** Requested runtime identity captured when the run starts. */
   engine?: string;
   model?: string;
@@ -168,7 +170,7 @@ export interface AgentLifecycleEvent {
 /** Live telemetry mirror of authoritative SQLite V3 coordination state. */
 export interface CoordinationV3ChangedEvent {
   type: "coordination_v3_changed";
-  coordination: AgentCoordinationV3Dto;
+  coordination?: AgentCoordinationV3Dto;
 }
 
 /** Provider-created output copied into stable Ponderosa-managed storage. */
@@ -195,17 +197,30 @@ export interface ArtifactVisibilityEvent {
 }
 
 /** Runtime completion enriched by the server with its canonical execution id. */
-export type TurnDoneLogEvent = Extract<AgentEvent, { type: "turn_done" }> & { executionId?: string };
+export type TurnDoneLogEvent = Omit<Extract<AgentEvent, { type: "turn_done" }>, "nativeFinalResult"> & { executionId?: string };
 
 /** Host-owned binding for fresh native-command telemetry, never provider input. */
 export type ContextUsageLogEvent = Extract<AgentEvent, { type: "context_usage" }> & {
   providerCommand?: { name: "compact"; executionId: string; fencingToken: number; invocationId: string };
 };
 
+/** Internal receipt for a native final snapshot on the exact acknowledged Run. */
+interface ProviderFinalResultEvent {
+  type: "provider_final_result";
+  executionId: string;
+  fencingToken: number;
+  injectionId: string;
+  workerId: string;
+  providerTurnId: string;
+  text: string;
+  outputHash: string;
+}
+
 /** Anything that can be appended to an agent's `events.jsonl`. */
-export type LogEvent = UserMessageEvent | SessionResetEvent | SessionSnapshotEvent | ContextRolloverSessionAcceptedEvent | ContinuationHandoffEvent | ContinuationHandoffConsumedEvent | CommunicationProjectionEvent | CompactionHistoryRetrievalEvent | AgentLifecycleEvent | CoordinationV3ChangedEvent | GeneratedArtifactEvent | ArtifactVisibilityEvent |
-  AgentOutputEvent | TurnDoneLogEvent | ContextRolloverTriggeredEvent | ContextUsageLogEvent |
-  (Extract<AgentEvent, { type: "work_start" }> & { executionId: string }) | Exclude<AgentEvent, { type: "text" | "reasoning" | "turn_done" | "work_start" | "context_usage" }> | AgentExecutionDeltaEvent;
+export type LogEvent = import("@ponderosa/core").MemoryChangedEvent | import("@ponderosa/core").VoiceReplyEvent | UserMessageEvent | SessionResetEvent | SessionSnapshotEvent | ContextRolloverSessionAcceptedEvent | ContinuationHandoffEvent | ContinuationHandoffConsumedEvent | CommunicationProjectionEvent | CompactionHistoryRetrievalEvent | AgentLifecycleEvent | CoordinationV3ChangedEvent | GeneratedArtifactEvent | ArtifactVisibilityEvent |
+  AgentOutputEvent | ProviderFinalResultEvent | TurnDoneLogEvent | ContextRolloverTriggeredEvent | ContextUsageLogEvent |
+  (Extract<AgentEvent, { type: "work_start" }> & { executionId: string; nativeRuntimeSetting?: true }) |
+  (Extract<AgentEvent, { type: "tool_call" | "tool_result" }> & { nativeRuntimeSetting?: true }) | Exclude<AgentEvent, { type: "text" | "reasoning" | "turn_done" | "response_text" | "work_start" | "context_usage" }> | AgentExecutionDeltaEvent;
 
 /** One line of `events.jsonl`: a LogEvent stamped with a per-agent seq + ts. */
 export interface StoredLogEvent {

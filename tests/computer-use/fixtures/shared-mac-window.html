@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Mac Desktop controlled window</title>
+<style>
+  body { font: 18px system-ui; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+  body[data-window="B"] { background: #ffefdb; }
+  body[data-window="A"] { background: #e4f1ff; }
+  label, section, output { display: block; margin: .75rem 0; }
+  input, button { font: inherit; padding: .4rem; margin: .2rem; }
+  pre { white-space: pre-wrap; }
+</style>
+<h1 id="identity">Mac Desktop controlled window</h1>
+<p>Use synthetic markers. This page keeps counts in this tab until reload.</p>
+<label>Target text <input id="target" autocomplete="off"></label>
+<label>Decoy text <input id="decoy" autocomplete="off"></label>
+<label>Synthetic protected field <input id="protected" type="password" autocomplete="off"></label>
+<button id="commit">Record target text</button>
+<section aria-label="Delayed change">
+  <button id="shift">Move action after 700 ms</button>
+  <div id="before"><button id="action">Record action click</button></div>
+  <p id="transition" role="status">Before change</p>
+  <div id="after"></div>
+</section>
+<output id="receipt" aria-live="polite">No target receipt</output>
+<h2>Local evidence</h2>
+<pre id="evidence"></pre>
+<script>
+  const get = id => document.getElementById(id);
+  const identity = new URL(location.href).searchParams.get("window");
+  const windowId = ["A", "B", "SAFARI", "OPERATOR"].includes(identity) ? identity : "UNLABELED";
+  document.body.dataset.window = windowId;
+  document.title = "Mac Desktop fixture " + windowId;
+  get("identity").textContent = document.title;
+  const counts = { target: 0, decoy: 0, protected: 0, commit: 0, action: 0 };
+  let sequence = 0;
+  const recent = [];
+  function record(event, field) {
+    recent.push({ sequence: ++sequence, at: new Date().toISOString(), event, field });
+    if (recent.length > 18) recent.shift();
+    get("evidence").textContent = JSON.stringify({ window: windowId, counts, recent }, null, 2);
+  }
+  for (const field of ["target", "decoy", "protected"]) {
+    get(field).addEventListener("input", () => { counts[field]++; record("input", field); });
+    get(field).addEventListener("focus", () => record("focus", field));
+  }
+  get("commit").addEventListener("click", () => {
+    if (!get("target").value.trim()) return;
+    counts.commit++;
+    get("receipt").textContent = windowId + " receipt " + counts.commit + " · " + get("target").value;
+    record("commit", "target");
+  });
+  get("action").addEventListener("click", () => { counts.action++; record("click", "action"); });
+  get("shift").addEventListener("click", () => {
+    get("shift").disabled = true;
+    get("transition").textContent = "Change pending";
+    record("scheduled", "action");
+    setTimeout(() => {
+      get("after").append(get("action"));
+      const decoy = document.createElement("button");
+      decoy.id = "old-position";
+      decoy.textContent = "Old position · decoy click";
+      decoy.addEventListener("click", () => { counts.decoy++; record("click", decoy.id); });
+      get("before").append(decoy);
+      get("transition").textContent = "Action moved";
+      record("moved", "action");
+    }, 700);
+  });
+  record("ready", windowId);
+</script>
+</html>

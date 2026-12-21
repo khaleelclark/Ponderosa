@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import '../shared/web-typescript-loader.mjs';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { summarizeWorkspaceActivity } from '@ponderosa/core';
+const { agentStatusPresentation } = await import('../../apps/web/src/agents.ts');
+const { SidebarActivityBadge } = await import('../../apps/web/src/components/SidebarActivityBadge.tsx');
+const { SidebarResourceRow } = await import('../../apps/web/src/components/SidebarResourceRow.tsx');
+
+const render = props => renderToStaticMarkup(React.createElement(SidebarActivityBadge, props));
+test('individual Agent status is concise for every canonical phase, unknown and stale evidence', () => {
+  for (const [health, label] of [
+    [{ status: 'running', executionId: 'run' }, 'Working'],
+    [{ status: 'running' }, 'Waiting'],
+    [{ status: 'needs_decision' }, 'Needs your review'],
+    [{ status: 'compacting' }, 'Recovering'],
+    [{ status: 'blocked',reason:'context_recovery_required' }, 'Cannot Respond Yet'],
+    [{ status: 'blocked',reason:'context_recovery_cleanup' }, 'Connecting'],
+    [{ status: 'failed', reason: 'private_diagnostic_code' }, 'Error'],
+    [{ status: 'idle' }, 'Idle'],
+    [undefined, 'Unknown'],
+  ]) {
+    for (const fresh of [true, false]) {
+      const html = render({ agent: { title: 'Boston', health }, activity: summarizeWorkspaceActivity([health], '2026-10-23T12:00:00Z'), fresh });
+      assert.ok(html.includes(`aria-label="Boston · ${label}${fresh ? '' : ' · Status Updates Delayed'}"`), label);
+      assert.doesNotMatch(html, /Last confirmed|2026-10-23|private_diagnostic_code|0 waiting|1 working/);
+    }
+  }
+});
+
+test('background commands are Working in shared status and a labeled dot in the sidebar', () => {
+  const health = { status: 'waiting', reason: 'waiting_on_background_tasks' };
+  const presentation = agentStatusPresentation(health);
+  assert.equal(presentation.status, 'working');
+  assert.equal(presentation.label, 'Working');
+  for (const detail of [presentation.accessibleLabel, presentation.detail]) {
+    assert.match(detail, /Background command still running/);
+  }
+  const activity = summarizeWorkspaceActivity([health]);
+  assert.equal(activity.status, 'working');
+  assert.equal(activity.runningCount, 1);
+  assert.equal(activity.waitingCount, 0);
+  const html = render({ agent: { title: 'Boston', health }, fresh: true });
+  assert.match(html, /aria-label="Boston · Working; Background command still running"/);
+  assert.match(html, /data-agent-status="working"/);
+  assert.doesNotMatch(html, />Working</, 'the tight row displays the dot alone');
+});
+
+test('one-member groups retain aggregate counts instead of becoming Agent tooltips', () => {
+  const html = render({ activity: summarizeWorkspaceActivity([{ status: 'running', executionId: 'run' }], '2026-10-23T12:00:00Z'), fresh: true });
+  assert.match(html, /1 working, 0 waiting/);
+  assert.match(html, /Last confirmed 2026-10-23/);
+});
+
+test('row navigation and status have separate tooltip/focus regions', () => {
+  const html = renderToStaticMarkup(React.createElement(SidebarResourceRow, {
+    id: 'agent:one', href: '/agents/one', label: 'Open Boston in First Chat', title: 'Boston', detail: 'First Chat · #boston', icon: null,
+    starred: false, onOpen() {}, onStar() {}, status: React.createElement(SidebarActivityBadge, { agent: { title: 'Boston', health: { status: 'needs_decision' } }, fresh: true }),
+  }));
+  assert.match(html, /href="\/agents\/one"/);
+  assert.match(html, /aria-label="Open Boston in First Chat"/);
+  assert.ok(html.indexOf('</a>') < html.indexOf('data-agent-status='), 'status must not nest inside the identity tooltip');
+  assert.match(html, /aria-label="Boston · Needs your review" tabindex="0"/);
+  assert.match(html, />Needs your review</);
+});
+
+test('activity time and current provider ownership are independent',()=>{
+  const timestamp='2026-10-23T12:00:00.000Z';
+  const run={status:'running',executionId:'run',runtimeOwnership:'running',providerSessionLive:true,
+    leaseExpiresAt:'2099-01-01T00:00:00.000Z',runtimeActivity:{executionId:'run',lastActivityAt:timestamp}};
+  const live={connectionStatus:'live',phaseEvidenceFresh:true};
+  const active=agentStatusPresentation(run,live);
+  assert.equal(active.label,'Working');assert.match(active.detail,/Provider connected/);
+  assert.equal(active.lastProgress,'Last progress '+new Date(timestamp).toLocaleString());
+  for(const [health,options] of [[run,{...live,phaseEvidenceFresh:false}],
+    [{...run,leaseExpiresAt:'2026-10-25T00:00:00Z'},live],[{...run,providerSessionLive:false},live]]){
+    const unverified=agentStatusPresentation(health,options);
+    assert.equal(unverified.label,'Run status unverified');assert.equal(unverified.lastProgress,active.lastProgress);
+    assert.doesNotMatch(unverified.detail,/Provider connected/);
+  }
+  const waiting=agentStatusPresentation({status:'waiting',reason:'awaiting_reports'},live);
+  assert.equal(waiting.label,'Waiting for reports');
+  const interrupted=agentStatusPresentation({status:'interrupted',lastMeaningfulActivityAt:timestamp},live);
+  assert.equal(interrupted.label,'Interrupted');assert.equal(interrupted.lastProgress,active.lastProgress);
+  assert.doesNotMatch(interrupted.detail,/Provider connected|Stalled/);
+});

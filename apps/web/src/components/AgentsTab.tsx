@@ -45,7 +45,6 @@ import { queryKeys } from "../queryKeys";
 import { AddAgentsFlow } from "./AddAgentsFlow";
 import { AgentPackageExportDialog } from "./AgentPackageDialogs";
 import { useAgentPackageActions } from "./useAgentPackageActions";
-import { useMutationNotification } from "./MutationNotifications";
 import { AgentDeletionDialog } from "./AgentDeletionDialog";
 import { AgentOrganizationDialog } from "./AgentDetail.parts";
 import { TextInputDialog } from "./ConfirmationDialogs";
@@ -69,7 +68,7 @@ import {
   orderedAgentOrganization,
   type AgentStatus,
 } from "../agents";
-import { SemanticStatus } from "./SemanticStatus";
+import { SemanticStatus, SemanticStatusCircle, semanticStatusColorToken } from "./SemanticStatus";
 import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   agentHasCollapsedAncestor,
@@ -287,7 +286,6 @@ export function AgentsTab({
   organizationRootAgentId?: string;
 }): JSX.Element {
   const queryClient = useQueryClient();
-  const notify = useMutationNotification();
   const workspaceConnection = useWorkspaceConnection();
   const [statusFilters, setStatusFilters] = useState<StatusFilter[]>([]);
   const [masterFilter, setMasterFilter] = useState<string>("all");
@@ -317,7 +315,6 @@ export function AgentsTab({
   const { copyAgentPackage, downloadAgentPackage } = useAgentPackageActions({
     agentId: exportAgent?.id ?? "",
     title: exportAgent?.title,
-    onNotice: notify,
   });
   const [agentMenu, setAgentMenu] =
     useState<ResourceContextMenuState<string>>();
@@ -644,11 +641,10 @@ export function AgentsTab({
       sx={{ alignItems: "center" }}
     >
       <Button color="inherit" size="small" disabled={!selectionReady} onClick={toggleVisibleSelection}>
-        {!selectionReady ? "Loading all Agents…" : allVisibleSelected ? "Clear all" : "Select all"}
+        {!selectionReady ? "Loading All Agents…" : allVisibleSelected ? "Clear All" : "Select All"}
       </Button>
       <Button
         color="error"
-        variant="outlined"
         size="small"
         disabled={selectedAgentIds.size === 0}
         onClick={beginSelectedDeletion}
@@ -673,7 +669,6 @@ export function AgentsTab({
       {!selectionMode && selectionAllowed && agents.length > 0 ? (
         <Button
           size="small"
-          variant="outlined"
           color="inherit"
           onClick={() => setSelectionMode(true)}
         >
@@ -694,7 +689,6 @@ export function AgentsTab({
         <Button
           size="small"
           color="error"
-          variant="outlined"
           disabled={stoppingAll}
           onClick={() => void stopAll()}
         >
@@ -714,7 +708,7 @@ export function AgentsTab({
     </Stack>
   );
   const compactHeaderActions = selectionMode ? (
-    <Tooltip title="Selection actions"><IconButton aria-label="Selection actions" onClick={() => setCompactFiltersOpen(true)}><MoreVertIcon /></IconButton></Tooltip>
+    <Tooltip title="Selection Actions"><IconButton aria-label="Selection Actions" onClick={() => setCompactFiltersOpen(true)}><MoreVertIcon /></IconButton></Tooltip>
   ) : (
     <Tooltip title="Add Agents"><IconButton aria-label="Add Agents" onClick={() => setAddAgentsOpen(true)}><AddIcon /></IconButton></Tooltip>
   );
@@ -735,24 +729,24 @@ export function AgentsTab({
           reorderHint={
             organizationView === "flat" && Boolean(onReorder)
           }
-          compactControls={<Button color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent filters and view" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
+          compactControls={<Button variant="text" color="inherit" size="small" startIcon={<FilterListOutlinedIcon />} onClick={() => setCompactFiltersOpen(true)} aria-label="Agent Filters And View" sx={{ minHeight: 40, minWidth: 44, px: 1 }}>Filters{statusFilters.length || effectiveMasterFilter !== "all" ? ` (${statusFilters.length + (effectiveMasterFilter !== "all" ? 1 : 0)})` : ""}</Button>}
         >
           {toolbarControls}
               <Stack
                 direction="row"
                 role="group"
-                aria-label="Agent organization view"
+                aria-label="Agent Organization View"
                 sx={{ border: 1, borderColor: "divider", borderRadius: 1 }}
               >
                 <Tooltip
                   title={
                     organizationScopeFiltered && onLoadOrganizationData
-                      ? "Clear search and Chat filters to load hierarchy"
+                      ? "Clear Search And Chat Filters To Load Hierarchy"
                       : organizationDataComplete
                         ? "Hierarchy"
                         : loadingOrganizationData
-                          ? "Loading complete hierarchy…"
-                          : "Load complete hierarchy"
+                          ? "Loading Complete Hierarchy…"
+                          : "Load Complete Hierarchy"
                   }
                 >
                   <IconButton
@@ -761,8 +755,8 @@ export function AgentsTab({
                     aria-pressed={organizationView === "hierarchy"}
                     aria-label={
                       organizationDataComplete
-                        ? "Show Agent hierarchy"
-                        : "Load and show complete Agent hierarchy"
+                        ? "Show Agent Hierarchy"
+                        : "Load And Show Complete Agent Hierarchy"
                     }
                     disabled={
                       loadingOrganizationData ||
@@ -778,7 +772,7 @@ export function AgentsTab({
                     size="small"
                     color={organizationView === "flat" ? "primary" : "default"}
                     aria-pressed={organizationView === "flat"}
-                    aria-label="Show flat Agent list"
+                    aria-label="Show Flat Agent List"
                     onClick={() => setOrganizationView("flat")}
                   >
                     <ViewListOutlinedIcon fontSize="small" />
@@ -790,7 +784,7 @@ export function AgentsTab({
                 variant={statusFilters.length ? "outlined" : "text"}
                 startIcon={<FilterListOutlinedIcon />}
                 onClick={event => setStatusAnchor(event.currentTarget)}
-                aria-label="Filter Agents by status"
+                aria-label="Filter Agents By Status"
                 sx={{ minHeight: 40, whiteSpace: "nowrap" }}
               >
                 {statusFilters.length
@@ -805,7 +799,7 @@ export function AgentsTab({
                 >
                   <MenuItem onClick={() => setStatusFilters([])}>
                     <Checkbox checked={statusFilters.length === 0} />
-                    All ({scopedAgents.length}{statusCollectionComplete ? "" : " loaded"})
+                    All ({scopedAgents.length}{statusCollectionComplete ? "" : " Loaded"})
                   </MenuItem>
                   {statusOptions
                     .filter(option => option.value !== "all")
@@ -825,7 +819,7 @@ export function AgentsTab({
                             option.value as StatusFilter,
                           )}
                         />
-                        {option.label} ({option.count}{statusCollectionComplete ? "" : " loaded"})
+                        {option.label} ({option.count}{statusCollectionComplete ? "" : " Loaded"})
                       </MenuItem>
                     ))}
                 </Menu>
@@ -867,10 +861,10 @@ export function AgentsTab({
                         disabled={conversationFilterRequest.isFetchingNextPage}
                       >
                         {conversationFilterRequest.isPaginationError
-                          ? "Retry loading Chats"
+                          ? "Retry Loading Chats"
                           : conversationFilterRequest.isFetchingNextPage
-                            ? "Loading more Chats..."
-                            : "Load more Chats..."}
+                            ? "Loading More Chats..."
+                            : "Load More Chats..."}
                       </MenuItem>
                     ) : null}
                   </Select>
@@ -881,19 +875,19 @@ export function AgentsTab({
         <Drawer anchor="bottom" open={compactFiltersOpen} onClose={() => setCompactFiltersOpen(false)} PaperProps={{ sx: { borderRadius: "16px 16px 0 0", maxHeight: "min(80dvh, 680px)", overflowY: "auto", p: 2, pb: "calc(16px + env(safe-area-inset-bottom, 0px))" } }}>
           <Stack spacing={2} sx={{ maxWidth: 520, width: "100%", mx: "auto" }}>
             <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
-              <Typography variant="h6" fontWeight={750}>Filters and view</Typography>
+              <Typography variant="h6" fontWeight={750}>Filters And View</Typography>
               <Button onClick={() => setCompactFiltersOpen(false)}>Done</Button>
             </Stack>
-            <Stack direction="row" role="group" aria-label="Agent organization view" sx={{ border: 1, borderColor: "divider", borderRadius: 1, alignSelf: "flex-start" }}>
-              <IconButton aria-label="Show Agent hierarchy" aria-pressed={organizationView === "hierarchy"} disabled={loadingOrganizationData || (Boolean(onLoadOrganizationData) && organizationScopeFiltered)} onClick={() => void showCompleteHierarchy()}><AccountTreeOutlinedIcon /></IconButton>
-              <IconButton aria-label="Show flat Agent list" aria-pressed={organizationView === "flat"} onClick={() => setOrganizationView("flat")}><ViewListOutlinedIcon /></IconButton>
+            <Stack direction="row" role="group" aria-label="Agent Organization View" sx={{ border: 1, borderColor: "divider", borderRadius: 1, alignSelf: "flex-start" }}>
+              <IconButton aria-label="Show Agent Hierarchy" aria-pressed={organizationView === "hierarchy"} disabled={loadingOrganizationData || (Boolean(onLoadOrganizationData) && organizationScopeFiltered)} onClick={() => void showCompleteHierarchy()}><AccountTreeOutlinedIcon /></IconButton>
+              <IconButton aria-label="Show Flat Agent List" aria-pressed={organizationView === "flat"} onClick={() => setOrganizationView("flat")}><ViewListOutlinedIcon /></IconButton>
             </Stack>
             {toolbarControls}
             <Box>
               <Typography fontWeight={700} sx={{ mb: 0.5 }}>Status</Typography>
-              <MenuItem onClick={() => setStatusFilters([])}><Checkbox checked={statusFilters.length === 0} />All ({scopedAgents.length}{statusCollectionComplete ? "" : " loaded"})</MenuItem>
+              <MenuItem onClick={() => setStatusFilters([])}><Checkbox checked={statusFilters.length === 0} />All ({scopedAgents.length}{statusCollectionComplete ? "" : " Loaded"})</MenuItem>
               {statusOptions.filter(option => option.value !== "all").map(option => <MenuItem key={option.value} onClick={() => setStatusFilters(current => current.includes(option.value as StatusFilter) ? current.filter(value => value !== option.value) : [...current, option.value as StatusFilter])}>
-                <Checkbox checked={statusFilters.includes(option.value as StatusFilter)} />{option.label} ({option.count}{statusCollectionComplete ? "" : " loaded"})
+                <Checkbox checked={statusFilters.includes(option.value as StatusFilter)} />{option.label} ({option.count}{statusCollectionComplete ? "" : " Loaded"})
               </MenuItem>)}
             </Box>
             {!embeddedCollection ? <FormControl size="small" fullWidth>
@@ -904,7 +898,7 @@ export function AgentsTab({
               }}>
                 <MenuItem value="all">All Chats</MenuItem>
                 {conversations.map(master => <MenuItem key={master.id} value={master.id}>{master.title}</MenuItem>)}
-                {conversationFilterRequest?.hasNextPage || conversationFilterRequest?.isPaginationError ? <MenuItem value="__load_more__" disabled={conversationFilterRequest.isFetchingNextPage}>{conversationFilterRequest.isPaginationError ? "Retry loading Chats" : conversationFilterRequest.isFetchingNextPage ? "Loading more Chats..." : "Load more Chats..."}</MenuItem> : null}
+                {conversationFilterRequest?.hasNextPage || conversationFilterRequest?.isPaginationError ? <MenuItem value="__load_more__" disabled={conversationFilterRequest.isFetchingNextPage}>{conversationFilterRequest.isPaginationError ? "Retry Loading Chats" : conversationFilterRequest.isFetchingNextPage ? "Loading More Chats..." : "Load More Chats..."}</MenuItem> : null}
               </Select>
             </FormControl> : null}
             {selectionMode ? selectionControls : <>
@@ -970,7 +964,7 @@ export function AgentsTab({
                 ? organizationRootAgentId
                   ? "No Delegated Agents Yet"
                   : "No Agents Yet"
-                : "No Agents match these filters"
+                : "No Agents Match These Filters"
             }
             detail={
               scopedAgents.length === 0 && !filtersActive
@@ -993,7 +987,7 @@ export function AgentsTab({
             }
           />
         ) : (
-          <Stack spacing={0.75} role="tree" aria-label="Agent organization">
+          <Stack spacing={0.75} role="tree" aria-label="Agent Organization">
             {visibleFiltered.map(({ agent, depth }, index) => {
               const status = statusByAgentId.get(agent.id) ?? "idle";
               const health = healthByAgentId.get(agent.id);
@@ -1003,6 +997,8 @@ export function AgentsTab({
                 phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
                 agentNameForId: agentId => agentNamesById.get(agentId),
               });
+              const projectName = projectByAgentId?.get(agent.id)?.label;
+              const compact = "@container agent-row (max-width: 52rem)";
               const profile = agentRoleProfile(agent);
               const organizationParent = resolveAgentRelationshipParent(
                 agent,
@@ -1040,6 +1036,8 @@ export function AgentsTab({
                         : 0,
                     pl: organizationView === "hierarchy" && depth ? 0.75 : 0,
                     opacity: contextOnly ? 0.62 : 1,
+                    containerType: "inline-size",
+                    containerName: "agent-row",
                     "& > .MuiPaper-root": {
                       borderLeftWidth:
                         organizationView === "hierarchy" && depth ? 3 : 1,
@@ -1065,6 +1063,7 @@ export function AgentsTab({
                     label={agentNamesById.get(agent.id) ?? agent.title}
                     description={
                       <>
+                        {projectName && <Box component="span" sx={{ display: "none", [compact]: { display: "inline" } }}>{projectName} · </Box>}
                         {ownerConversationByAgentId ? `Chat: ${conversationName(agent)} · ` : null}
                         {orphaned
                           ? organizationDataComplete
@@ -1076,6 +1075,10 @@ export function AgentsTab({
                         {!expanded && descendants.length
                           ? ` · ${descendants.length} children${activeDescendants ? `, ${activeDescendants} active` : ""}`
                           : ""}
+                        {statusPresentation.lastProgress && <Typography component="span" variant="caption"
+                          sx={{display:"block",whiteSpace:"normal",overflowWrap:"anywhere"}}>
+                          {statusPresentation.lastProgress}
+                        </Typography>}
                       </>
                     }
                     icon={<SmartToyOutlinedIcon />}
@@ -1088,7 +1091,7 @@ export function AgentsTab({
                             aria-label={
                               childAgents.length
                                 ? `${expanded ? "Collapse" : "Expand"} ${agent.title}`
-                                : `${agent.title} has no delegated agents`
+                                : `${agent.title} Has No Delegated Agents`
                             }
                             onClick={event => {
                               event.stopPropagation();
@@ -1129,13 +1132,8 @@ export function AgentsTab({
                       <Stack
                         direction="row"
                         spacing={1.25}
-                        sx={{ alignItems: "center", minWidth: 0 }}
+                        sx={{ alignItems: "center", minWidth: 0, pr: 1, [compact]: { display: "none" } }}
                       >
-                        <SemanticStatus
-                          status={statusPresentation.status}
-                          label={statusPresentation.label}
-                          detail={`${statusPresentation.accessibleLabel}. ${statusPresentation.detail}`}
-                        />
                         <Typography
                           variant="caption"
                           color="text.secondary"
@@ -1145,8 +1143,7 @@ export function AgentsTab({
                             width: 150,
                           }}
                         >
-                          {projectByAgentId?.get(agent.id)?.label ??
-                            conversationName(agent)}
+                          {projectName ?? conversationName(agent)}
                         </Typography>
                         <Typography
                           variant="caption"
@@ -1164,6 +1161,19 @@ export function AgentsTab({
                           hideBelow="lg"
                         />
                       </Stack>
+                    }
+                    controls={
+                      <Tooltip title={statusPresentation.detail} describeChild>
+                        <Box component="span" role="img" tabIndex={0} aria-label={statusPresentation.accessibleLabel}
+                          sx={{ display: "inline-flex", alignItems: "center", mx: .75, minHeight: 24, color: theme => semanticStatusColorToken(statusPresentation.status, theme.palette.mode) }}>
+                          {statusPresentation.status !== "needs_decision" && <Box component="span" sx={{ display: "none", [compact]: { display: "inline-flex" } }}>
+                            <SemanticStatusCircle />
+                          </Box>}
+                          <Box component="span" aria-hidden="true" sx={{ display: "inline-flex", ...(statusPresentation.status === "needs_decision" ? {} : { [compact]: { display: "none" } }) }}>
+                            <SemanticStatus status={statusPresentation.status} label={statusPresentation.label} />
+                          </Box>
+                        </Box>
+                      </Tooltip>
                     }
                     starAction={
                       !selectionMode && onToggleStar ? (
@@ -1198,7 +1208,7 @@ export function AgentsTab({
                         <IconButton
                           data-resource-menu-trigger
                           size="small"
-                          aria-label={`Actions for ${agent.title}`}
+                          aria-label={`Actions For ${agent.title}`}
                           aria-haspopup="menu"
                           aria-expanded={agentMenu?.resource === agent.id}
                           onClick={event =>
@@ -1288,7 +1298,7 @@ export function AgentsTab({
       <TextInputDialog
         open={Boolean(pendingRename)}
         title="Rename Agent"
-        label="Agent name"
+        label="Agent Name"
         initialValue={pendingRename?.title ?? ""}
         confirmLabel="Save"
         pendingLabel="Saving…"
@@ -1351,7 +1361,7 @@ export function AgentsTab({
                 ...(organizationDataComplete && childrenByManager.has(agentMenu.resource)
                   ? [{
                       id: "export-organization",
-                      label: "Export organization…",
+                      label: "Export Organization…",
                       icon: <DownloadOutlinedIcon fontSize="small" />,
                       onSelect: (agentId: string) => setExportAgent(agentsById.get(agentId)),
                     }]

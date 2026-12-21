@@ -1,3 +1,4 @@
+import {useRequestReplyProjection,ReplyReadFeedback} from './chat/useTextReplyProjection';
 import {
   Accordion,
   AccordionDetails,
@@ -7,7 +8,6 @@ import {
   Button,
   Chip,
   CircularProgress,
-  Paper,
   Stack,
   Typography,
 } from "@mui/material";
@@ -15,25 +15,32 @@ import type {
   CoordinationRequestArtifactDto,
   CoordinationRequestUpdateDto,
 } from "@ponderosa/core";
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createClientId } from "../clientId";
 import { api } from "../api";
+import { ApiRequestError } from "../api/types";
 import { queryKeys } from "../queryKeys";
+import { useWorkspaceReadOnly } from "./WorkspaceReadOnlyContext";
+import { ConfirmDialog } from "./ConfirmationDialogs";
+import { ChatAttachments } from "./chat/ChatAttachments";
 
 const UPDATE_PREVIEW_CHARACTERS = 900;
 
 function stateLabel(state: string): string {
-  if (state === "outcome_unknown") return "Result unconfirmed";
+  if (state === "outcome_unknown") return "Result Unconfirmed";
   return state
     .replaceAll("_", " ")
     .replace(/\b\w/gu, (letter) => letter.toLocaleUpperCase());
 }
 
 function updateKindLabel(kind: CoordinationRequestUpdateDto["kind"]): string {
-  if (kind === "waiting_dependency") return "Waiting on dependency";
-  if (kind === "dependency_resolved") return "Dependency resolved";
-  if (kind === "recipient_unavailable") return "Recipient unavailable";
-  if (kind === "outcome_unknown") return "Result unconfirmed";
+  if (kind === "historical_question") return "Historical Question";
+  if (kind === "historical_answer") return "Historical Answer";
+  if (kind === "waiting_dependency") return "Waiting On Dependency";
+  if (kind === "dependency_resolved") return "Dependency Resolved";
+  if (kind === "recipient_unavailable") return "Recipient Unavailable";
+  if (kind === "outcome_unknown") return "Result Unconfirmed";
   return stateLabel(kind);
 }
 
@@ -41,6 +48,7 @@ function updateActor(
   update: CoordinationRequestUpdateDto,
   agentTitle: (agentId: string | undefined) => string,
 ): string {
+  if (update.historicalOrigin) return "Historical import";
   if (update.actorKind === "agent") return agentTitle(update.actorId);
   if (update.actorKind === "user") return "You";
   if (update.actorKind === "supervisor") return "Supervisor";
@@ -51,74 +59,28 @@ function textWithoutArtifactPointer(
   text: string | undefined,
   artifacts: CoordinationRequestArtifactDto[],
 ): string | undefined {
-  if (!text || artifacts.length === 0) return text;
-  const withoutPointer = text
-    .replace(
-      /(?:Full (?:question|result):\s*)?ponderosa:\/\/artifact\/[A-Za-z0-9._:-]+/gu,
-      "",
-    )
-    .trim();
-  return withoutPointer || undefined;
-}
-
-function ResultArtifact({
-  artifact,
-}: {
-  artifact: CoordinationRequestArtifactDto;
-}): JSX.Element {
-  return (
-    <Paper variant="outlined" sx={{ mt: 1, p: 1.25 }}>
-      <Stack
-        direction={{ xs: "column", sm: "row" }}
-        spacing={1}
-        sx={{ alignItems: { xs: "stretch", sm: "center" } }}
-      >
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Typography variant="subtitle2">{artifact.title || "Request result"}</Typography>
-          <Typography variant="caption" color="text.secondary">
-            {artifact.mediaType} · {artifact.byteLength.toLocaleString()} bytes
-          </Typography>
-        </Box>
-        {artifact.previewUrl ? (
-          <Button
-            component="a"
-            href={artifact.previewUrl}
-            target="_blank"
-            rel="noreferrer"
-            size="small"
-            aria-label={`Open result ${artifact.title || artifact.id}`}
-          >
-            Open result
-          </Button>
-        ) : null}
-        {artifact.downloadUrl ? (
-          <Button
-            component="a"
-            href={artifact.downloadUrl}
-            size="small"
-            aria-label={`Download result ${artifact.title || artifact.id}`}
-          >
-            Download
-          </Button>
-        ) : null}
-      </Stack>
-      {!artifact.previewUrl && !artifact.downloadUrl ? (
-        <Alert severity="warning" sx={{ mt: 1 }}>
-          This result artifact is no longer available.
-        </Alert>
-      ) : null}
-    </Paper>
-  );
+  if (!text) return text;
+  for (const artifact of artifacts) {
+    const pointer = `ponderosa://artifact/${artifact.id}`;
+    for (const label of ["Full result: ", "Full question: "]) {
+      const line = label + pointer;
+      if (text === line) return undefined;
+      if (text.endsWith(`\n\n${line}`)) return text.slice(0, -line.length).trimEnd();
+    }
+  }
+  return text;
 }
 
 function RequestUpdate({
   update,
+  provisional=false,
   questionNumber,
   answeredQuestionNumber,
   agentTitle,
   onOpenWork,
 }: {
   update: CoordinationRequestUpdateDto;
+  provisional?:boolean;
   questionNumber?: number;
   answeredQuestionNumber?: number;
   agentTitle: (agentId: string | undefined) => string;
@@ -133,11 +95,11 @@ function RequestUpdate({
   const unresolvedArtifactRefs = update.refs.filter((ref) =>
     ref.startsWith("ponderosa://artifact/")
     && !update.artifacts.some((artifact) => ref.endsWith(`/${artifact.id}`)));
-  const actionLabel = update.kind === "question"
-    ? "View full question"
-    : ["answer", "completed", "blocked", "failed"].includes(update.kind)
-      ? "View full result"
-      : "View full update";
+  const actionLabel = (update.kind === "question" || update.kind === "historical_question")
+    ? "View Full Question"
+    : ["answer", "historical_answer", "completed", "blocked", "failed"].includes(update.kind)
+      ? "View Full Result"
+      : "View Full Update";
 
   return (
     <Box
@@ -150,10 +112,10 @@ function RequestUpdate({
         borderLeft: 3,
         borderColor: answeredQuestionNumber ? "primary.main" : "divider",
       }}
-      aria-label={`${updateKindLabel(update.kind)} update by ${updateActor(update, agentTitle)}`}
+      aria-label={`${provisional?"Result In Progress":updateKindLabel(update.kind)} Update By ${updateActor(update, agentTitle)}`}
     >
       <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap" sx={{ alignItems: "center" }}>
-        <Chip size="small" variant="outlined" label={updateKindLabel(update.kind)} />
+        <Chip size="small" variant="outlined" label={provisional?"Result In Progress":updateKindLabel(update.kind)} />
         <Typography variant="subtitle2" sx={{ flex: 1 }}>
           {updateActor(update, agentTitle)}
         </Typography>
@@ -179,9 +141,37 @@ function RequestUpdate({
           {visibleText}
         </Typography>
       ) : null}
+      {update.requestInputAcknowledgedAt || update.steeringEvidence ? (
+        <Box component="details" sx={{ mt: 1, overflowWrap: "anywhere" }}>
+          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Acknowledged inputs</Typography>
+          <Stack spacing={0.75} sx={{ mt: 0.75 }}>
+            {update.requestInputAcknowledgedAt ? (
+              <Typography variant="caption">
+                Worker acknowledged this Request at {new Date(update.requestInputAcknowledgedAt).toLocaleString()}.
+              </Typography>
+            ) : null}
+            {update.steeringEvidence ? (
+              <>
+                <Typography variant="caption">
+                  These messages were acknowledged before the update and may concern other work.
+                </Typography>
+                <Typography variant="caption">
+                  Lead’s input at {new Date(update.steeringEvidence.leadAcknowledgedAt).toLocaleString()}.
+                </Typography>
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.instruction}</Typography>
+                <Typography variant="caption">
+                  Worker’s input at {new Date(update.steeringEvidence.workerAcknowledgedAt).toLocaleString()}.
+                </Typography>
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{update.steeringEvidence.forwarding}</Typography>
+              </>
+            ) : null}
+            <Typography variant="caption" color="text.secondary">Check the result against the current criteria.</Typography>
+          </Stack>
+        </Box>
+      ) : null}
       {update.outcomeCause?.runId && onOpenWork ? (
         <Button size="small" onClick={() => onOpenWork(`run:${update.outcomeCause!.runId}`)}>
-          Review Agent activity
+          Review Agent Activity
         </Button>
       ) : null}
       {update.outcomeCause?.incidentId ? (
@@ -195,18 +185,26 @@ function RequestUpdate({
         </Typography>
       ) : null}
       {textIsLong ? (
-        <Button
+        <Button color="inherit" variant="text"
           size="small"
           sx={{ mt: 0.5 }}
           aria-expanded={showFullText}
           onClick={() => setShowFullText((current) => !current)}
         >
-          {showFullText ? "Show bounded preview" : actionLabel}
+          {showFullText ? "Show Bounded Preview" : actionLabel}
         </Button>
       ) : null}
-      {update.artifacts.map((artifact) => (
-        <ResultArtifact key={artifact.id} artifact={artifact} />
-      ))}
+      {update.artifacts.length ? <ChatAttachments attachments={update.artifacts.map((artifact) => ({
+        id: artifact.id,
+        agentId: update.actorId ?? "unavailable",
+        artifactKind: artifact.mediaType === "text/markdown" ? "document" : undefined,
+        name: artifact.title || "Request Result",
+        mediaType: artifact.mediaType,
+        size: artifact.byteLength,
+        previewUrl: artifact.previewUrl,
+        downloadUrl: artifact.downloadUrl,
+        unavailable: !artifact.previewUrl && !artifact.downloadUrl,
+      }))} /> : null}
       {unresolvedArtifactRefs.length > 0 && update.artifacts.length === 0 ? (
         <Alert severity="warning" sx={{ mt: 1 }}>
           The referenced result is unavailable.
@@ -271,11 +269,53 @@ export function RequestLifecycleCard({
     staleTime: 15_000,
   });
   const lifecycle = query.data?.requestLifecycle;
+  const {rows:replyRows,feedback:replyFeedback}=useRequestReplyProjection(lifecycle?.updates??[],projectId,conversationId,lifecycle?.request,expanded&&lifecycle?.request.id===requestId&&lifecycle?.request.recipientAgentId===recipientAgentId);
+  const readOnly = useWorkspaceReadOnly();
+  const queryClient = useQueryClient();
+  const [confirmRetry, setConfirmRetry] = useState(false);
+  const heldAttempt = useRef<string>();
+  const acceptedHeldRead = useRef<number>();
+  const heldContext = lifecycle?.request.settingsTransitionHold;
+  const retry = useMutation({
+    mutationFn: async () => {
+      const retryHeld=heldContext==="retry_available";
+      if (readOnly || (!retryHeld && (!lifecycle?.request.retryAvailable || heldContext))) throw new Error("This assignment cannot be retried.");
+      try {
+        const result = await api.retryCoordinationRequest(requestId, retryHeld
+          ? { idempotencyKey: heldAttempt.current ??= createClientId(), retryHeldContext:true }
+          : { idempotencyKey: `operator-retry:${requestId}` });
+        if (result?.retryOfRequestId !== requestId || !result.requestIds?.length ||
+            (retryHeld && (result.requestIds.length!==1 || result.requestIds[0]!==requestId))) throw new Error("Unconfirmed recovery");
+        return result;
+      } catch (error) {
+        if (error instanceof ApiRequestError && error.status < 500) throw error;
+        throw new Error(retryHeld ? "Could not confirm whether the handoff retry was accepted. Try the same action again or check activity."
+          : "Could not confirm whether the retry started. Check activity before trying again; repeating work may duplicate changes.");
+      }
+    },
+    onSuccess: () => {
+      setConfirmRetry(false);
+      if (heldContext==="retry_available") acceptedHeldRead.current=query.dataUpdatedAt;
+      heldAttempt.current=undefined;
+      // The accepted successor is canonical even if a background refresh fails.
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agentWork.all }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.notifications.all }),
+      ]).catch(() => {});
+    },
+  });
+  useEffect(() => {
+    // If the same original Request becomes held again after a successful
+    // retry, a fresh canonical read may offer a new explicit attempt.
+    if (heldContext==="retry_available" && retry.isSuccess &&
+        query.dataUpdatedAt !== acceptedHeldRead.current) retry.reset();
+  },[heldContext,query.dataUpdatedAt,retry.isSuccess]);
+  const retryAvailable = !readOnly && (heldContext==="retry_available" || (!heldContext && lifecycle?.request.retryAvailable)) && !retry.isSuccess;
   const questions = useMemo(
     () =>
       new Map(
         (lifecycle?.updates ?? [])
-          .filter((update) => update.kind === "question")
+          .filter((update) => (update.kind === "question" || update.kind === "historical_question"))
           .map((update, index) => [update.id, index + 1]),
       ),
     [lifecycle?.updates],
@@ -298,8 +338,9 @@ export function RequestLifecycleCard({
       }}
     >
       <AccordionSummary
+        id={`${detailsId}-summary`}
         aria-controls={detailsId}
-        aria-label={`${expanded ? "Collapse" : "Expand"} updates for request from ${requester} to ${recipient}`}
+        aria-label={`${expanded ? "Collapse" : "Expand"} Updates For Request From ${requester} To ${recipient}`}
         sx={{ minWidth: 0, "& .MuiAccordionSummary-content": { minWidth: 0 } }}
       >
         <Box sx={{ width: "100%", minWidth: 0 }}>
@@ -335,7 +376,7 @@ export function RequestLifecycleCard({
           </Stack>
         </Box>
       </AccordionSummary>
-      <AccordionDetails id={detailsId} sx={{ pt: 0 }}>
+      <AccordionDetails sx={{ pt: 0 }}>
         {query.isLoading ? (
           <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", py: 1 }}>
             <CircularProgress size={16} />
@@ -369,16 +410,18 @@ export function RequestLifecycleCard({
                 </Typography>
               )}
             </Box>
+            {replyFeedback.length?<ReplyReadFeedback entry={replyFeedback} agentTitle={agentTitle}/>:null}
             {lifecycle.updatesTruncated ? (
               <Alert severity="info">
                 Earlier Request updates are omitted from this bounded view.
               </Alert>
             ) : null}
-            <Box component="ol" sx={{ p: 0, m: 0 }} aria-label="Request update history">
-              {lifecycle.updates.map((update) => (
+            <Box component="ol" sx={{ p: 0, m: 0 }} aria-label="Request Update History">
+              {replyRows.map(({update,key,provisional}) => (
                 <RequestUpdate
-                  key={update.id}
+                  key={key}
                   update={update}
+                  provisional={provisional}
                   questionNumber={questions.get(update.id)}
                   answeredQuestionNumber={
                     update.inReplyToUpdateId
@@ -390,7 +433,7 @@ export function RequestLifecycleCard({
                 />
               ))}
             </Box>
-            {lifecycle.updates.length === 0 ? (
+            {replyRows.length === 0 ? (
               <Typography variant="body2" color="text.secondary">
                 The recipient has not posted an update yet.
               </Typography>
@@ -399,14 +442,37 @@ export function RequestLifecycleCard({
               <Button
                 size="small"
                 onClick={() => onOpenWork(`request:${requestId}`)}
-                aria-label={`Open Work details for request ${requestId}`}
+                aria-label={`Open Work Details For Request ${requestId}`}
                 sx={{ alignSelf: "flex-start" }}
               >
-                Open Work details
+                Open Work Details
               </Button>
             ) : null}
+            {heldContext ? <Alert severity="warning">{heldContext==="retry_available"
+              ? "Context handoff stopped before this assignment started. The original assignment remains queued."
+              : "The context handoff could not be verified. This assignment remains held; review activity before recovery."}</Alert> : null}
+            {expanded && retryAvailable ? <Button size="small" disabled={retry.isPending} sx={{ alignSelf: "flex-start" }} onClick={event => { event.stopPropagation(); retry.reset(); setConfirmRetry(true); }}>{heldContext==="retry_available" ? "Retry Context Handoff…" : "Retry Assignment…"}</Button> : null}
           </Stack>
         ) : null}
+        <Box onClick={event => event.stopPropagation()}>
+          <ConfirmDialog
+            open={confirmRetry}
+            title={heldContext==="retry_available" ? "Retry context handoff?" : "Retry this assignment?"}
+            cancelLabel="Not Now"
+            confirmLabel={heldContext==="retry_available" ? "Retry Handoff" : "Retry Assignment"}
+            pendingLabel="Starting…"
+            pending={retry.isPending}
+            confirmDisabled={!retryAvailable}
+            error={retry.isError ? retry.error instanceof Error ? retry.error.message : "The retry could not be started." : undefined}
+            onCancel={() => setConfirmRetry(false)}
+            onConfirm={() => retry.mutateAsync()}
+          >
+            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{resolvedRequestText ?? "Assignment description unavailable."}</Typography>
+            <Typography variant="body2" sx={{ mt: 1 }}>{heldContext==="retry_available"
+              ? "This retries the handoff for the same queued assignment. Its instructions and details stay the same."
+              : "Earlier effects unknown · retry starts another attempt and may duplicate changes · review activity first"}</Typography>
+          </ConfirmDialog>
+        </Box>
       </AccordionDetails>
     </Accordion>
   );

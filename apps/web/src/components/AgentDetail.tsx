@@ -1,19 +1,35 @@
+import LanguageOutlinedIcon from "@mui/icons-material/LanguageOutlined";
+import { createPortal } from "react-dom";
+import {useMutationNotification} from "./MutationNotifications";
+import {productApiPath} from "../api/productScope";
+import {WorkspaceQueryError} from "./WorkspaceQueryError";
+import {workspaceRead} from "../workspaceAvailability";
+import {productWorkspacePath} from "../api/productScope";
+import {ConversationChromeContext} from './ConversationChromeContext';
+import {ImportedCommunications} from './ImportedCommunications';
+import { createClientId } from "../clientId";
+import {ResourceSettingsContext} from "./ResourceSettingsContext";
+import {useWorkspaceReadOnly} from "./WorkspaceReadOnlyContext";
 import { chatBrowserOwnerId } from "@ponderosa/core";
 import {
   Alert,
   Box,
   Button,
   CircularProgress,
+  IconButton,
+  Tooltip,
   Stack,
+  Typography,
 } from "@mui/material";
 import type {
+  BrowserSessionDto,
   EngineCommand,
   EngineDto,
   MessageDto,
   ResponseFileActivityDto,
 } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import {
   AGENT_HISTORY_PAGE_SIZE,
@@ -23,12 +39,12 @@ import {
 } from "../agents";
 import {
   useAgent,
-  useNotifications,
   useProjects,
   useWorkspacePreferences,
 } from "../hooks/queries";
 import { useAgentStream } from "../hooks/useAgentStream";
-import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
+import { useReportWorkspaceRefresh } from "./WorkspaceRefreshContext";
+import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import { agentIdForMentionHandle } from "../mentions";
 import { chatStateKey, readChatState, writeChatState } from "../chatState";
 import {
@@ -71,6 +87,7 @@ import { AgentDetailComposer } from "./AgentDetail.composer";
 import { AgentDetailPanels } from "./AgentDetail.panels";
 import { OutgoingMessageProvider } from "./chat/OutgoingMessage";
 import { reconcileQueuedMessages } from "./ConversationView.helpers";
+import { messageHiddenByQueue } from "./messageDeliveryReceipts";
 import { useAgentDetailAdministration } from "./useAgentDetailAdministration";
 import type { AgentDetailProps } from "./AgentDetail.types";
 import { AgentDetailDialogs } from "./AgentDetail.dialogs";
@@ -85,6 +102,20 @@ import { useActiveOperationController } from "./useActiveOperationController";
 import { trackAcceptedAgentMessage } from "./activeOperationTracker";
 import { useReloadBlocker } from "../reloadSafety";
 
+function browserPageLabel({url, title}: Pick<BrowserSessionDto, "url" | "title">): string | undefined {
+  const address = url || title;
+  if (address === "about:blank") return "New page";
+  if (address) {
+    try {
+      const host = new URL(address).host;
+      if (host) return host;
+    } catch {
+      // Keep the page title when there is no parseable address.
+    }
+  }
+  return title === url ? undefined : title;
+}
+
 export function AgentDetail({
   agentId,
   projectId,
@@ -92,13 +123,16 @@ export function AgentDetail({
   focusTelemetry,
   technicalFocusId,
   initialView,
+  standalone=false,
   onViewChange,
   onOpenTechnicalDetails,
+  decisionReviewAction,
   engines,
   modelCatalogLoading,
   engineCapabilities,
   onRefreshCapabilities,
   projectedStatus,
+  statusLoading,
   projectedHealth,
   statusByAgentId,
   healthByAgentId,
@@ -106,6 +140,8 @@ export function AgentDetail({
   conversations,
   onOpenProject,
   onOpenAgent,
+  onOpenVoiceReply,
+  voiceDraft,
   onOpenAgentSettings,
   onOpenCommunicationSource,
   onOpenMaster,
@@ -116,9 +152,12 @@ export function AgentDetail({
   onDeleted,
   onAgentsDeleted,
 }: AgentDetailProps): JSX.Element {
+  const auditOnly=useWorkspaceReadOnly();
+  const settingsExtension=useContext(ResourceSettingsContext);
+  const chrome=useContext(ConversationChromeContext);
+  const assistantMessages=chrome?.assistantAgentId===agentId;
   const queryClient = useQueryClient();
-  const agentQuery = useAgent(agentId);
-  const notificationsQuery = useNotifications();
+  const agentQuery = useAgent(agentId, undefined, assistantMessages);
   const browserChatId = agentQuery.data?.agent.conversationId;
   const activeBrowsersQuery = useQuery({
     queryKey: queryKeys.agentBrowsers.agent(browserChatId ? chatBrowserOwnerId(browserChatId) : projectId, agentId),
@@ -135,6 +174,9 @@ export function AgentDetail({
   const focusedTelemetryRef = useRef<string>();
   const stream = useAgentStream(agentId, projectId);
   const workspaceConnection = useWorkspaceConnection();
+  useReportWorkspaceRefresh(stream.connectionStatus !== "live"
+    ? `${agentQuery.data?.agent.title ?? "This Agent"} live activity is reconnecting. Its last known status remains visible.` : undefined,
+    () => stream.retry?.());
   const agentConnectionStatus = workspaceConnection.status === "live"
     ? stream.connectionStatus
     : workspaceConnection.status;
@@ -146,6 +188,7 @@ export function AgentDetail({
       ? (saved as AgentTab)
       : "chat";
   });
+  const changeTab=(value:typeof tab)=>{if(onViewChange?.(value)!==false)setTab(value);};
   useEffect(() => setOlderTelemetryError(undefined), [tab]);
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
@@ -158,7 +201,6 @@ export function AgentDetail({
   const [settingsEngine, setSettingsEngine] = useState("");
   const [settingsModel, setSettingsModel] = useState("");
   const [settingsEffort, setSettingsEffort] = useState("");
-  const [runtimeSettingsNotice, setRuntimeSettingsNotice] = useState<string>();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [duplicateOpen, setDuplicateOpen] = useState(false);
@@ -232,7 +274,6 @@ export function AgentDetail({
   } = useAgentPackageActions({
     agentId,
     title: detail?.agent.title,
-    onNotice: setQueuedMessageNotice,
   });
 
   useEffect(() => {
@@ -431,6 +472,7 @@ export function AgentDetail({
     steerQueuedMessage,
     submitAgentMessage,
   } = useAgentMessageController({
+    steeringOnly: assistantMessages,
     agentId,
     projectId: detail?.agent.projectId,
     engine,
@@ -445,20 +487,15 @@ export function AgentDetail({
   });
   const visibleQueuedMessages = useMemo(() => reconcileQueuedMessages(
     detail?.messages ?? [], queuedMessagesQuery.data ?? [],
-  ), [detail?.messages, queuedMessagesQuery.data]);
+  ).filter(message => message.targetAgentId === agentId), [agentId, detail?.messages, queuedMessagesQuery.data]);
   const visibleChatMessages = useMemo(() => {
     const queuedCommunicationIds = new Set(
       visibleQueuedMessages.map(message => message.messageId),
     );
     return (detail?.messages ?? []).filter(
-      message =>
-        !queuedCommunicationIds.has(message.id) &&
-        !(
-          message.communicationEventId &&
-          queuedCommunicationIds.has(message.communicationEventId)
-        ),
+      message => !messageHiddenByQueue(message, queuedCommunicationIds, agentId),
     );
-  }, [detail?.messages, visibleQueuedMessages]);
+  }, [agentId, detail?.messages, visibleQueuedMessages]);
 
   const persistedModel = detail
     ? (detail.agent.model ?? inheritedRuntime.model)
@@ -517,15 +554,41 @@ export function AgentDetail({
   }, [engine, effort, model, persistedModel]);
 
   const runtimeActivity = projectedHealth?.runtimeActivity;
-  const running = Boolean(runtimeActivity);
 
   const status = projectedHealth?.status ?? projectedStatus ?? deriveAgentStatus(detail);
   const mcp = mcpPresentation(engineCapability?.mcpServers);
 
-  const { cancelRun, stopActiveRun } = useAgentRunCancellation(
+  const { cancelRun, stopActiveRun, commandPending, commandOwner, stopping } = useAgentRunCancellation(
     agentId,
-    runtimeActivity?.executionId,
+    runtimeActivity?.executionId ?? detail?.coordinationV3?.pause?.runId,
+    detail?.coordinationV3?.pause?.id,
   );
+  const pause=detail?.coordinationV3?.pause;
+  const notify=useMutationNotification();
+  const controlNamespace=productApiPath("/api/conversations");
+  const controlIdentity=JSON.stringify([controlNamespace,agentId,pause?"resume":"pause",pause?.id??runtimeActivity?.executionId]);
+  const controlEligibility=JSON.stringify([controlIdentity,pause?.state,pause?.reason]);
+  const currentControl=useRef<string|undefined>(controlEligibility);currentControl.current=controlEligibility;
+  useEffect(()=>{currentControl.current=controlEligibility;return()=>{currentControl.current=undefined;};},[controlEligibility]);
+  const controlRequest=useRef<{identity:string;idempotencyKey:string}>();
+  const pauseResume=useMutation({
+    mutationKey:["run-control",controlIdentity],
+    mutationFn:(target:{agentId:string;namespace:string;owner:string;identity:string;eligibility:string;action:'pause'|'resume';targetRunId?:string;pauseId?:string;idempotencyKey:string;feedbackKey:string})=>{
+      if(currentControl.current!==target.eligibility||productApiPath("/api/conversations")!==target.namespace)throw new Error("The active Run or pause changed before this action could be applied.");
+      return api.controlRun(target.agentId,target.action,{targetRunId:target.targetRunId,pauseId:target.pauseId,idempotencyKey:target.idempotencyKey});
+    },
+    onError:(error,target)=>notify({key:target.feedbackKey,incident:createClientId("control-feedback-"),severity:"error",message:"Run Control Needs Review",description:"Review the original Agent and Run before trying again.",details:error instanceof Error?error.message:String(error)}),
+    onSuccess:(_data,target)=>{if(controlRequest.current?.idempotencyKey===target.idempotencyKey)controlRequest.current=undefined;notify({key:target.feedbackKey,message:"",dismiss:true});},
+    onSettled:(_data,_error,target)=>{if(commandPending.current?.idempotencyKey===target.idempotencyKey)commandPending.current=undefined;void queryClient.invalidateQueries({queryKey:queryKeys.agents.detailPrefix(target.agentId)});void queryClient.invalidateQueries({queryKey:queryKeys.agents.healthAll});},
+  });
+  const pausePending=(pauseResume.isPending&&pauseResume.variables?.owner===commandOwner)||pause?.state==='resume_requested';
+  const controlPending=pausePending||stopping;
+  const onPauseResume=()=>{
+    if(commandPending.current?.owner===commandOwner||controlPending||currentControl.current!==controlEligibility||productApiPath("/api/conversations")!==controlNamespace||pause?.reason==='access_restricted'||(!pause&&!runtimeActivity?.executionId))return;
+    const idempotencyKey=controlRequest.current?.identity===controlIdentity?controlRequest.current.idempotencyKey:createClientId();
+    controlRequest.current={identity:controlIdentity,idempotencyKey};commandPending.current={owner:commandOwner,idempotencyKey};
+    pauseResume.mutate({agentId,namespace:controlNamespace,owner:commandOwner,identity:controlIdentity,eligibility:controlEligibility,action:pause?'resume':'pause',targetRunId:pause?undefined:runtimeActivity?.executionId,pauseId:pause?.id,idempotencyKey,feedbackKey:JSON.stringify([controlNamespace,agentId,"run-control",pause?.id??runtimeActivity?.executionId])});
+  };
   const recheckEngine = useMutation({
     mutationFn: (engineId: string) => api.recheckEngine(engineId),
     onSuccess: updated => {
@@ -550,7 +613,6 @@ export function AgentDetail({
     settingsEffort,
     onRenameClosed: () => setRenameOpen(false),
     onOrganizationClosed: () => setOrganizationOpen(false),
-    onRuntimeSettingsNotice: setRuntimeSettingsNotice,
   });
 
   const loadOlderCombinedTimeline = useCallback(async () => {
@@ -688,7 +750,7 @@ export function AgentDetail({
   if (agentQuery.isLoading) {
     return (
       <Box sx={{ p: 3 }} role="status" aria-live="polite">
-        <CircularProgress size={24} aria-label="Loading agent" />
+        <CircularProgress size={24} aria-label="Loading Agent" />
       </Box>
     );
   }
@@ -696,21 +758,7 @@ export function AgentDetail({
   if (agentQuery.isError && !agentQuery.data) {
     return (
       <Box sx={{ p: 2 }}>
-        <Alert
-          severity="error"
-          action={
-            <Button
-              color="inherit"
-              size="small"
-              onClick={() => void agentQuery.refetch()}
-            >
-              Retry
-            </Button>
-          }
-        >
-          This agent could not be loaded. Check the server connection and try
-          again.
-        </Alert>
+        <WorkspaceQueryError initial read={workspaceRead(`agent:${agentId}`,"Agent",agentQuery,false)}/>
       </Box>
     );
   }
@@ -727,7 +775,6 @@ export function AgentDetail({
   const hasOlderTelemetry = activeTelemetryStreams.some(
     stream => detail.telemetryHistory?.[stream]?.hasMore,
   );
-  const detailRefreshFailed = agentQuery.isError && agentQuery.data !== undefined;
 
   const models = selectedRuntime.models;
   const efforts = selectedRuntime.efforts;
@@ -757,6 +804,7 @@ export function AgentDetail({
   const resetOrChangeEngine = (next: string) => {
     const nextEngine = engines.find(candidate => candidate.id === next);
     if (!nextEngine || !detail) return;
+    if (next !== detail.agent.activeEngine && !window.confirm('Switch provider? The next Run starts a fresh provider session using saved Chat history.')) return;
     setSubmissionRuntimeIntent(value => value + 1);
     const resolved = resolveRuntimeSelection(
       nextEngine,
@@ -841,9 +889,9 @@ export function AgentDetail({
   />;
 
   const openTechnicalDetails = (focusId?: string) => {
+    if(onOpenTechnicalDetails(focusId)===false)return;
     setAgentWorkFocus(focusId);
     setTab("technical");
-    onOpenTechnicalDetails(focusId);
   };
 
   const openActivityFile = (file: ResponseFileActivityDto) => {
@@ -852,7 +900,8 @@ export function AgentDetail({
     else onOpenReview(file.path, file.executionId);
   };
   const activeBrowser = activeBrowsersQuery.data?.find(session => session.agentId === agentId);
-  const settingsPane = (
+  const browserLabel = activeBrowser && browserPageLabel(activeBrowser);
+  const settingsPane = (<>
     <AgentDetailSettingsController
       agent={detail.agent}
       engines={engines}
@@ -864,7 +913,6 @@ export function AgentDetail({
       settingsModels={settingsModels}
       settingsEfforts={settingsEfforts}
       runtimeSettingsDirty={runtimeSettingsDirty}
-      runtimeSettingsNotice={runtimeSettingsNotice}
       runtimeSettingsPending={runtimeSaving}
       runtimeSettingsError={updateRuntimeSettings.error}
       recheckPending={recheckEngine.isPending}
@@ -880,8 +928,11 @@ export function AgentDetail({
       onSettingsEngine={setSettingsEngine}
       onSettingsModel={setSettingsModel}
       onSettingsEffort={setSettingsEffort}
-      onNotice={setRuntimeSettingsNotice}
-      onSaveRuntimeSettings={() => updateRuntimeSettings.mutate(undefined)}
+      onSaveRuntimeSettings={() => {
+        if (settingsEngine !== detail.agent.activeEngine &&
+            !window.confirm('Switch provider? The next Run starts a fresh provider session using saved Chat history.')) return;
+        updateRuntimeSettings.mutate(undefined);
+      }}
       onRecheckEngine={() => setRecheckEngineOpen(true)}
       onOpenMaster={onOpenMaster}
       onOpenAgent={onOpenAgent}
@@ -893,10 +944,11 @@ export function AgentDetail({
         setOrganizationOpen(true);
       }}
     />
-  );
+    {!auditOnly&&settingsExtension.render?.("agent",detail.agent.id)}
+  </>);
 
   return (
-    <OutgoingMessageProvider scope={agentId} profile={preferencesQuery.data?.profile}><Box
+    <OutgoingMessageProvider scope={agentId} draftScope={`agent:${agentId}`} profile={preferencesQuery.data?.profile}><Box data-assistant-messages={assistantMessages||undefined}
       sx={{
         width: "100%",
         maxWidth: "100%",
@@ -906,12 +958,14 @@ export function AgentDetail({
         minWidth: 0,
         overflow: "hidden",
         display: "grid",
-        gridTemplateRows: activeBrowser || detailRefreshFailed
-          ? "auto auto minmax(0, 1fr) auto"
-          : "auto minmax(0, 1fr) auto",
+        gridTemplateColumns: "minmax(0, 1fr)",
+        gridTemplateRows: `auto auto ${activeBrowser && !assistantMessages ? "auto " : ""}${pause?.reason === "access_restricted" ? "auto " : ""}minmax(0, 1fr) auto`,
       }}
     >
       <AgentDetailHeader
+        standalone={standalone}
+        assistantWorkerActive={assistantMessages && agents.some(worker =>
+          worker.managerAgentId === agentId && statusByAgentId.get(worker.id) === "running")}
         agent={detail.agent}
         projectLabel={project?.label}
         chats={headerChats}
@@ -920,23 +974,23 @@ export function AgentDetail({
         lineageLabel={lineageLabel}
         status={status}
         health={projectedHealth}
+        statusLoading={statusLoading}
         connectionStatus={agentConnectionStatus}
-        phaseEvidenceFresh={workspaceConnection.phaseEvidenceFresh}
+        phaseEvidenceFresh={phaseResourceFresh(workspaceConnection,'Agent Statuses')}
         startedAt={status === "running" ? runtimeActivity?.startedAt : undefined}
         agentNameForId={agentNameForId}
-        running={running}
-        stopping={cancelRun.isPending}
-        tab={tab}
+        tab={auditOnly&&['subagents','settings'].includes(tab)?'chat':tab}
         showSubagents={showSubagents}
         transcriptMarkdown={transcriptMarkdown}
         transcriptTitle={transcriptTitle}
         onOpenProject={onOpenProject}
         onOpenChat={onOpenMaster}
         onOpenAgent={onOpenAgent}
-        onStop={stopActiveRun}
+        paused={Boolean(pause)}
+        accessRestricted={pause?.reason === "access_restricted"}
+
         onExportPackage={() => setExportOpen(true)}
         onDuplicate={conversations.length ? () => setDuplicateOpen(true) : undefined}
-        onNotice={setQueuedMessageNotice}
         onOpenTechnical={() => openTechnicalDetails()}
         onRename={() => {
           setRenameValue(detail.agent.title);
@@ -948,49 +1002,61 @@ export function AgentDetail({
           setOrganizationOpen(true);
         }}
         onDelete={() => setDeleteOpen(true)}
-        onTabChange={value => {
-          setTab(value);
-          onViewChange?.(value);
-        }}
+        onTabChange={changeTab}
       />
 
-      {activeBrowser || detailRefreshFailed ? (
-        <Stack spacing={1} sx={{ mx: { xs: 1, sm: 2 }, mt: 1 }}>
-          {detailRefreshFailed ? (
-            <Alert
-              severity="warning"
-              action={<Button color="inherit" size="small" onClick={() => void agentQuery.refetch()}>Retry</Button>}
-            >
-              This Agent could not be refreshed. The last loaded details remain available.
-            </Alert>
+      <Box><WorkspaceQueryError read={workspaceRead(`agent:${agentId}`,"Agent",agentQuery,detail.agent.id===agentId)}/></Box>
+      {assistantMessages && activeBrowser && chrome?.browserActionHost && createPortal(
+        <Tooltip title="Open Browser"><IconButton aria-label="Open Browser" onClick={() => onOpenBrowser(activeBrowser.runId)}
+          sx={{width:44,height:44}}><LanguageOutlinedIcon sx={{fontSize:20}}/></IconButton></Tooltip>,
+        chrome.browserActionHost,
+      )}
+      {activeBrowser && !assistantMessages ? (
+        <Alert
+          severity="info"
+          role="region"
+          aria-label="Agent Browser Status"
+          sx={{
+            mx: { xs: 1, sm: 2 },
+            mt: 1,
+            minWidth: 0,
+            py: 0,
+            alignItems: "center",
+            "& .MuiAlert-message": { minWidth: 0 },
+            "& .MuiAlert-action": { flexShrink: 0, alignSelf: "center", pt: 0 },
+          }}
+          action={
+            <Button color="inherit" size="small" sx={{ minHeight: 44 }} onClick={() => onOpenBrowser(activeBrowser.runId)}>
+              View Browser
+            </Button>
+          }
+        >
+          <Typography variant="body2" noWrap>
+            {activeBrowser.status === "opening"
+              ? activeBrowser.queuePosition
+                ? `Browser queued · position ${activeBrowser.queuePosition}`
+                : "Browser is opening"
+              : "Browser active"}
+          </Typography>
+          <Typography component="div" variant="caption" noWrap>
+            {activeBrowser.status !== "opening" && browserLabel ? `${browserLabel} · ` : null}
+            {activeBrowser.profileMode === "trusted" && activeBrowser.profileName
+              ? `Trusted profile: ${activeBrowser.profileName}`
+              : "Disposable profile"}
+          </Typography>
+          {activeBrowser.controlOwner === "operator" ? (
+            <Typography component="div" variant="caption" noWrap>Operator has control</Typography>
           ) : null}
-          {activeBrowser ? (
-            <Alert
-              severity="info"
-              role="region"
-              aria-label="Agent browser status"
-              action={
-                <Button color="inherit" size="small" onClick={() => onOpenBrowser(activeBrowser.runId)}>
-                  View Browser
-                </Button>
-              }
-            >
-              {activeBrowser.status === "opening"
-                ? activeBrowser.queuePosition
-                  ? `Browser queued · position ${activeBrowser.queuePosition}`
-                  : "Browser is opening"
-                : `Browser active${activeBrowser.title ? ` · ${activeBrowser.title}` : ""}`}
-              {activeBrowser.profileMode === "trusted" && activeBrowser.profileName
-                ? ` · Trusted profile: ${activeBrowser.profileName}`
-                : " · Disposable profile"}
-              {activeBrowser.controlOwner === "operator" ? " · Operator has control" : ""}
-            </Alert>
-          ) : null}
-        </Stack>
+        </Alert>
       ) : null}
 
+      {pause?.reason === "access_restricted" && <Alert severity="warning" sx={{ mx: { xs: 1, sm: 2 }, mt: 1 }}
+        action={<Stack direction="row" spacing={1}><Button variant="text" color="inherit" size="small" onClick={() => changeTab("chat")}>View Chat</Button><Button variant="text" color="inherit" size="small" onClick={() => openTechnicalDetails()}>View Work Log</Button></Stack>}>
+        Work is paused because an access restriction was requested. Resume is unavailable while earlier context and uncertain effects require review. Review the existing Chat and Work log.
+      </Alert>}
+
       <AgentDetailPanels
-        tab={tab}
+        tab={auditOnly&&['subagents','settings'].includes(tab)?'chat':tab}
         detail={detail}
         chatMessages={visibleChatMessages}
         agentId={agentId}
@@ -999,7 +1065,7 @@ export function AgentDetail({
         engines={engines}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
-        notifications={notificationsQuery.data?.items ?? []}
+        decisionReviewAction={decisionReviewAction}
         operatorProfile={preferencesQuery.data?.profile}
         agentNameForId={agentNameForId}
         agentIdForHandle={agentIdForHandle}
@@ -1009,10 +1075,18 @@ export function AgentDetail({
         olderTelemetryError={olderTelemetryError}
         hasOlderTelemetry={hasOlderTelemetry}
         activeExecutionId={runtimeActivity?.executionId}
+        replyQueued={assistantMessages && detail.messages.findLast(message => message.role === "user")
+          ?.deliveryReceipts?.some(receipt => receipt.targetAgentId === agentId && receipt.state === "queued" &&
+            !receipt.executionId && Boolean(receipt.queueWaitReason))}
+        replyPreparationRunId={assistantMessages && status === "running" && !pause && !stopping &&
+          projectedHealth?.phase?.kind !== "stopping" &&
+          projectedHealth?.latestRun?.runId === runtimeActivity?.executionId &&
+          (projectedHealth?.latestRun?.wakeCause === "direct_message" || projectedHealth?.latestRun?.wakeCause === "project_request")
+          ? runtimeActivity?.executionId : undefined}
         focusTelemetry={focusTelemetry}
         projectRoot={project?.hostPath}
         delegatedAgentCount={relationships.delegatedAgentCount}
-        onCloseTechnical={() => { setTab("chat"); onViewChange?.("chat"); }}
+        onCloseTechnical={() => changeTab("chat")}
         agentWorkFocus={agentWorkFocus}
         settingsPane={settingsPane}
         onOpenAgent={onOpenAgent}
@@ -1023,22 +1097,29 @@ export function AgentDetail({
         onOpenFile={openActivityFile}
         onNewSubagent={onNewSubagent}
         onAgentsDeleted={onAgentsDeleted}
-        onOpenTechnical={openTechnicalDetails}
         onOpenArtifact={onOpenArtifact}
       />
 
-      <AgentDetailComposer
+      {tab!=="chat"&&<ImportedCommunications key={detail.agent.id} agentId={detail.agent.id}/>}
+
+      {auditOnly?<Alert severity="info" sx={{m:1}}>Read-only Agent history</Alert>:<AgentDetailComposer
         visible={tab === "chat"}
         queuedMessageNotice={queuedMessageNotice}
+        queuedRead={workspaceRead(`agent:${agentId}`,"Queued Messages",queuedMessagesQuery)}
         queuedMessageFailure={queuedMessageFailure}
-        cancellationError={
-          cancelRun.isError
-            ? `The active Run could not be cancelled. ${cancelRun.error instanceof Error ? cancelRun.error.message : String(cancelRun.error)}`
-            : undefined
-        }
+        cancellationError={[
+          pause?.error,
+          pauseResume.isError&&pauseResume.variables?.identity===controlIdentity
+            ? `Pause or Resume failed. ${pauseResume.error instanceof Error ? pauseResume.error.message : String(pauseResume.error)}`
+            : undefined,
+          cancelRun.isError&&cancelRun.variables?.agentId===agentId&&cancelRun.variables?.targetRunId===(runtimeActivity?.executionId??pause?.runId)
+            ? `Stop failed. ${cancelRun.error instanceof Error ? cancelRun.error.message : String(cancelRun.error)}`
+            : undefined,
+        ].filter(Boolean).join("\n") || undefined}
         providerUsageState={providerUsageState}
         agentId={agentId}
         onCloseProviderUsage={() => setProviderUsageState(undefined)}
+        conversationId={detail.agent.conversationId}
         queuedMessages={visibleQueuedMessages}
         attachmentNamesForQueuedMessage={queued => detail.messages.find(message => message.id === queued.messageId || message.communicationEventId === queued.messageId)?.attachments?.map(attachment => attachment.name)}
         queuedBusy={
@@ -1076,6 +1157,15 @@ export function AgentDetail({
             ? engineCapability?.composerCapabilities
             : [],
           enableVoiceDictation: true,
+          voiceContext: tab === "chat" && detail.agent.conversationId ? {
+            projectId: detail.agent.projectId,
+            conversationId: detail.agent.conversationId,
+            agents: [detail.agent],
+            selectedAgentId: detail.agent.id,
+            lockAgent: true,
+            onOpenRecovery: onOpenVoiceReply ?? (() => setTab('chat')),
+          } : undefined,
+          insertTextRequest: voiceDraft,
           onCapabilitiesOpen: () =>
             onRefreshCapabilities({ engineId: engine?.id, model, agentId }),
           projectId: detail.agent.projectId,
@@ -1088,22 +1178,27 @@ export function AgentDetail({
             speed,
           ]),
           submissionRuntimeIntentKey: String(submissionRuntimeIntent),
-          controls: agentRuntimeControls,
+          controls: !standalone||assistantMessages?agentRuntimeControls:undefined,
+          assistantMessages,
+          queueReviewHref: assistantMessages?productWorkspacePath(`/projects/${encodeURIComponent(detail.agent.projectId)}/agents/${encodeURIComponent(agentId)}?view=chat`):undefined,
           disabled: false,
           submissionDisabled: runtimeSaving,
-          running: false,
-          placeholder: runtimeActivity
+          running: Boolean(runtimeActivity?.executionId || pause?.runId),
+          allowSendWhileRunning: true,
+          cancelPending: stopping,
+          runControl: {paused:Boolean(pause),pending:pausePending,resumeDisabled:pause?.reason==='access_restricted',onPauseResume},
+          placeholder: assistantMessages?"":runtimeActivity
             ? `Steer ${detail.agent.title}'s active response · Queue sends next`
             : `Message ${detail.agent.title} directly`,
           agentResponding: Boolean(runtimeActivity),
           onSend: submitAgentMessage("steer"),
           onCommand: invokeAgentCommand,
-          onQueue: submitAgentMessage("queue"),
+          onQueue: assistantMessages?undefined:submitAgentMessage("queue"),
           onCancel: stopActiveRun,
         }}
-      />
+      />}
 
-      <AgentDetailDialogs
+      {!auditOnly&&<AgentDetailDialogs
         recheckEngine={{
           open: recheckEngineOpen,
           pending: recheckEngine.isPending,
@@ -1147,23 +1242,23 @@ export function AgentDetail({
           agents,
           updateOrganization,
         }}
-      />
-      <AgentPackageExportDialog
+      />}
+      {!auditOnly&&<AgentPackageExportDialog
         open={exportOpen}
         source={detail.agent}
         agents={agents}
         onClose={() => setExportOpen(false)}
         onCopy={copyAgentPackage}
         onDownload={downloadAgentPackage}
-      />
-      <AgentDuplicateDialog
+      />}
+      {!auditOnly&&<AgentDuplicateDialog
         open={duplicateOpen}
         source={detail.agent}
         agents={agents}
         conversations={conversations}
         onClose={() => setDuplicateOpen(false)}
         onCreated={onOpenAgent}
-      />
+      />}
     </Box></OutgoingMessageProvider>
   );
 }

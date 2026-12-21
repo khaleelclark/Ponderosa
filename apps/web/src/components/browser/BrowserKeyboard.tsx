@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
 /** A real editable element is required to summon mobile system keyboards. */
-export function BrowserKeyboard({ disabled, onText, onKey, portalTarget }: { disabled?: boolean; onText(text: string): void; onKey(key: string): void; portalTarget?: Element | null }) {
+export function BrowserKeyboard({ disabled, onText, onKey, portalTarget, label = "Browser Mobile Keyboard" }: { disabled?: boolean; label?: string; onText(text: string): void; onKey(key: string): void; portalTarget?: Element | null }) {
   const input = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const clear = () => { if (input.current) input.current.value = "\u200b"; };
@@ -24,7 +24,7 @@ export function BrowserKeyboard({ disabled, onText, onKey, portalTarget }: { dis
   };
   const control = <>
     <Tooltip title="Keyboard"><span><IconButton size="small" aria-label="Keyboard" disabled={disabled} onClick={() => { clear(); input.current?.focus({ preventScroll: true }); input.current?.setSelectionRange(1, 1); }}><KeyboardIcon fontSize="small" /></IconButton></span></Tooltip>
-    <Box component="textarea" ref={input} aria-label="Browser mobile keyboard" defaultValue={"\u200b"} disabled={disabled}
+    <Box component="textarea" ref={input} aria-label={label} defaultValue={"\u200b"} disabled={disabled}
       autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={event => { composing.current = false; flush(event.currentTarget); }}

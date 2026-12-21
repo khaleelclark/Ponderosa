@@ -1,3 +1,5 @@
+import { chatArchiveBlocksChat } from "@ponderosa/agents";
+import { parseNativeTurnCommand } from "@ponderosa/core";
 import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type {
@@ -249,7 +251,7 @@ export function registerConversationDeliveryRoutes(
     const requestedAssets = request.body?.attachments ?? [];
     const requestedRecipientAgentMentions: unknown = request.body?.recipientAgentMentions;
     const requestedRecipientAttachments = request.body?.recipientAttachments ?? [];
-    const activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
+    let activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
     const runtimeSelection = requestedRuntimeSelection(request.body ?? {});
     if (!runtimeSelection) {
       return reply.code(400).send({ error: "engine, model, effort, and speed must be strings of at most 200 characters" });
@@ -259,6 +261,11 @@ export function registerConversationDeliveryRoutes(
     }
     if (activeRunDelivery !== "steer" && activeRunDelivery !== "queue") {
       return reply.code(400).send({ error: "activeRunDelivery must be steer or queue" });
+    }
+    try {
+      if (parseNativeTurnCommand(rawText)) activeRunDelivery = "queue";
+    } catch (error) {
+      return reply.code(400).send({ error: error instanceof Error ? error.message : "Invalid native command" });
     }
     if (requestedRecipientAgentMentions !== undefined &&
         (!Array.isArray(requestedRecipientAgentMentions) ||
@@ -362,6 +369,7 @@ export function registerConversationDeliveryRoutes(
     }
     const master = store.getConversation(request.params.id);
     if (!master) return reply.code(404).send({ error: "conversation not found" });
+    if (chatArchiveBlocksChat(store.sqlite, master.id)) return reply.code(409).send({ error: "Restore the Chat before sending a message" });
     if (projectDeletionInProgress(master.projectId)) return reply.code(409).send({ error: "Project deletion is in progress" });
     const agentIdsByHandle = new Map<string, string[]>();
     for (const agent of store.listAgents(master.projectId)) {
@@ -406,7 +414,7 @@ export function registerConversationDeliveryRoutes(
           attachmentDeletionInProgress(entry.agentId, id)))) {
       return reply.code(409).send({ error: "Asset deletion is in progress" });
     }
-    if (attachmentUserIds.some(assetReconciliationInProgress)) {
+    if (attachmentUserIds.some(assetReconciliationInProgress)||requestedAssets.some(asset=>asset.conversationId&&assetReconciliationInProgress(asset.conversationId))) {
       return reply.code(409).send({ error: "Asset cleanup is in progress" });
     }
     if (leasedAgentIds.some(agentDeletionInProgress)) {
@@ -525,7 +533,7 @@ export function registerConversationDeliveryRoutes(
           activations: recipientAgentIds.map((agentId, index) => ({
             agentId,
             kind: "human_message" as const,
-            priority: 100,
+            priority: request.body?.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
             dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" as const : "next_run" as const,
             promptClass: "human" as const,
             dedupeKey: `communication:${eventId}:${agentId}:${index}`,
@@ -645,7 +653,7 @@ export function registerConversationDeliveryRoutes(
     async (request, reply) => {
       if (!request.body || typeof request.body !== "object" || Array.isArray(request.body) ||
           Object.keys(request.body).some((key) => ![
-            "text", "recipients", "idempotencyKey", "activeRunDelivery", "engine", "model", "effort", "speed",
+            "text", "recipients", "idempotencyKey", "activeRunDelivery", "engine", "model", "effort", "speed", "voiceReply",
           ].includes(key))) {
         return reply.code(400).send({ error: "direct message body contains unknown or invalid fields" });
       }
@@ -656,13 +664,18 @@ export function registerConversationDeliveryRoutes(
         return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
       }
       const idempotencyKey = request.body.idempotencyKey.trim();
-      const activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
+      let activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
       const runtimeSelection = requestedRuntimeSelection(request.body ?? {});
       if (!runtimeSelection) {
         return reply.code(400).send({ error: "engine, model, effort, and speed must be strings of at most 200 characters" });
       }
       if (activeRunDelivery !== "steer" && activeRunDelivery !== "queue") {
         return reply.code(400).send({ error: "activeRunDelivery must be steer or queue" });
+      }
+      try {
+        if (parseNativeTurnCommand(rawText)) activeRunDelivery = "queue";
+      } catch (error) {
+        return reply.code(400).send({ error: error instanceof Error ? error.message : "Invalid native command" });
       }
       if (!rawText.trim()) return reply.code(400).send({ error: "text is required" });
       if (!idempotencyKey || idempotencyKey.length > 200) return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
@@ -687,11 +700,16 @@ export function registerConversationDeliveryRoutes(
           return reply.code(400).send({ error: `each recipient supports at most ${MAX_ATTACHMENTS_PER_MESSAGE} unique attachments` });
         }
       }
+      if (request.body.voiceReply !== undefined && (request.body.voiceReply !== true ||
+          recipients.length !== 1 || activeRunDelivery !== "steer")) {
+        return reply.code(400).send({ error: "voiceReply requires one priority steering recipient" });
+      }
       const receiptKey = `multi-direct:${request.params.id}:${idempotencyKey}`;
       const eventId = `user-dm-${createHash("sha256").update(receiptKey).digest("hex")}`;
       const requestFingerprint = conversationDeliveryRequestFingerprint({
         version: 1,
         kind: "direct",
+        ...(request.body.voiceReply ? { voiceReply: true } : {}),
         conversationId: request.params.id,
         text: rawText,
         recipients: recipients.map((recipient, index) => ({
@@ -775,6 +793,7 @@ export function registerConversationDeliveryRoutes(
       }
       const master = store.getConversation(request.params.id);
       if (!master) return reply.code(404).send({ error: "conversation not found" });
+      if (chatArchiveBlocksChat(store.sqlite, master.id)) return reply.code(409).send({ error: "Restore the Chat before sending a message" });
       if (projectDeletionInProgress(master.projectId)) return reply.code(409).send({ error: "Project deletion is in progress" });
       const targets = agentIds.map((agentId) => store.getAgent(agentId));
       if (targets.some((target) =>
@@ -865,6 +884,7 @@ export function registerConversationDeliveryRoutes(
               } : {}),
               activeRunDelivery,
               ...runtimeSelection,
+              ...(request.body.voiceReply ? { voiceReply: true } : {}),
               recipients: recipients.map((recipient, index) => ({
                 agentId: recipient.agentId,
                 attachments: (attachmentsByAgent[index] ?? []).map((item) => ({
@@ -877,7 +897,8 @@ export function registerConversationDeliveryRoutes(
           activations: recipients.map((recipient, index) => ({
             agentId: recipient.agentId,
             kind: "human_message",
-            priority: 100,
+            priority: request.body.voiceReply ? 110
+              : request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
             dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
             promptClass: "human",
             dedupeKey: `communication:${eventId}:${recipient.agentId}:${index}`,
@@ -971,22 +992,21 @@ export function registerConversationDeliveryRoutes(
     const perAgentPosition = new Map<string, number>();
     return pending.flatMap((activation) => {
       if (activation.dispatchPolicy !== "next_run") return [];
-      const payload = activation.payload && typeof activation.payload === "object"
-        ? activation.payload as { communication?: CommunicationEvent; dispatch?: { conversationId?: string; text?: string } }
-        : undefined;
-      const communication = payload?.communication;
-      if (payload?.dispatch?.conversationId !== conversation.id ||
-          communication?.sender.kind !== "user" || communication.sender.userId !== "local-operator") return [];
+      const queued = coordinationV3.queuedOperatorMessage(activation.id, conversation.projectId);
+      if (queued?.conversationId !== conversation.id) return [];
       const position = (perAgentPosition.get(activation.agentId) ?? 0) + 1;
       perAgentPosition.set(activation.agentId, position);
-      const message = store.getConversationMessages(conversation.id, "main")
-        .find((candidate) => candidate.communicationEventId === communication.eventId);
+      const message = store.getProjectedConversationMessageById(
+        conversation.id, "main", queued.communicationEventId,
+      );
       return [{
         deliveryId: activation.id,
-        messageId: message?.id ?? communication.eventId,
+        communicationEventId: queued.communicationEventId,
+        attachmentCount: queued.attachmentCount,
+        messageId: message?.id ?? queued.communicationEventId,
         conversationId: conversation.id,
         targetAgentId: activation.agentId,
-        text: payload.dispatch?.text ?? message?.text ?? communication.text,
+        text: queued.text,
         position,
         createdAt: activation.createdAt,
         status: "queued",

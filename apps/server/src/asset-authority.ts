@@ -33,6 +33,15 @@ export class AssetAuthority {
     if (code.includes("CORRUPT") || code.includes("NOTADB")) return new AssetError(409, "asset authority is corrupt");
     return new AssetError(409, `asset authority unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
+  attachmentUsage(projectId: string, ownerId: string) {
+    const committed = (this.db.prepare("SELECT coalesce(sum(size),0) bytes FROM asset_committed WHERE project_id=? AND agent_id=?")
+      .get(projectId,ownerId) as {bytes:number}).bytes;
+    const pending = this.db.prepare(`
+      SELECT asset_id id FROM asset_committed a WHERE project_id=? AND agent_id=?
+        AND NOT EXISTS(SELECT 1 FROM runtime_attachment_associations r WHERE r.asset_id=a.asset_id)
+      ORDER BY rowid LIMIT 101`).all(projectId,ownerId) as {id:string}[];
+    return {committed,pending};
+  }
   reserve(projectId: string, agentId: string, assetId: string, size: number): string {
     const id = randomUUID();
     try {
@@ -45,7 +54,8 @@ export class AssetAuthority {
         const rate = (this.db.prepare("SELECT count(*) count FROM asset_rate_events WHERE project_id=? AND agent_id=?").get(projectId, agentId) as { count: number }).count;
         if (active.count >= 4) throw new AssetError(429, "too many concurrent asset uploads");
         if (rate >= 100) throw new AssetError(429, "asset upload rate limit exceeded");
-        if (committed + active.bytes + size > ASSET_LIMITS.maxAgentBytes) throw new AssetError(413, "agent asset quota exceeded");
+        if (committed + active.bytes + size > ASSET_LIMITS.maxAgentBytes) throw new AssetError(413,
+          `Attachment storage has ${((committed+active.bytes)/1024**2).toFixed(1)} MiB used or uploading out of ${ASSET_LIMITS.maxAgentBytes/1024**2} MiB. Review Attachment storage in Settings to remove unsent files.`);
         this.db.prepare("INSERT INTO asset_reservations VALUES (?,?,?,?,?,?)").run(id, assetId, projectId, agentId, size, now);
         this.db.prepare("INSERT INTO asset_rate_events VALUES (?,?,?,?)").run(id, projectId, agentId, now);
          return id;
@@ -410,14 +420,18 @@ export class AssetAuthority {
     }
   }
 
+  private deleteDraftSurfaceRows(draftId: string): void {
+    this.db.prepare("DELETE FROM draft_asset_settlements WHERE draft_id=?").run(draftId);
+    this.db.prepare("DELETE FROM draft_asset_reservations WHERE draft_id=?").run(draftId);
+    this.db.prepare("DELETE FROM draft_asset_committed WHERE draft_id=?").run(draftId);
+    this.db.prepare("DELETE FROM draft_attachment_cleanups WHERE draft_id=?").run(draftId);
+    this.db.prepare("DELETE FROM draft_asset_rate_events WHERE draft_id=?").run(draftId);
+  }
+
   finishDraftSurfaceCleanup(draftId: string): void {
     try {
       return this.db.transaction(() => {
-        this.db.prepare("DELETE FROM draft_asset_settlements WHERE draft_id=?").run(draftId);
-        this.db.prepare("DELETE FROM draft_asset_reservations WHERE draft_id=?").run(draftId);
-        this.db.prepare("DELETE FROM draft_asset_committed WHERE draft_id=?").run(draftId);
-        this.db.prepare("DELETE FROM draft_attachment_cleanups WHERE draft_id=?").run(draftId);
-        this.db.prepare("DELETE FROM draft_asset_rate_events WHERE draft_id=?").run(draftId);
+        this.deleteDraftSurfaceRows(draftId);
       }).immediate();
     } catch (error) {
       throw this.mapped(error);
@@ -454,11 +468,7 @@ export class AssetAuthority {
           this.db.prepare("DELETE FROM asset_rate_events WHERE agent_id=?").run(agentId);
           this.db.prepare("DELETE FROM asset_audit WHERE agent_id=?").run(agentId);
           const draftId = `agent:${agentId}`;
-          this.db.prepare("DELETE FROM draft_asset_settlements WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_reservations WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_committed WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_attachment_cleanups WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_rate_events WHERE draft_id=?").run(draftId);
+          this.deleteDraftSurfaceRows(draftId);
         }
       }).immediate();
     } catch (error) {
@@ -483,11 +493,7 @@ export class AssetAuthority {
         this.db.prepare("DELETE FROM asset_rate_events WHERE project_id=?").run(projectId);
         this.db.prepare("DELETE FROM asset_audit WHERE project_id=?").run(projectId);
         for (const draftId of new Set(draftSurfaceIds)) {
-          this.db.prepare("DELETE FROM draft_asset_settlements WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_reservations WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_committed WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_attachment_cleanups WHERE draft_id=?").run(draftId);
-          this.db.prepare("DELETE FROM draft_asset_rate_events WHERE draft_id=?").run(draftId);
+          this.deleteDraftSurfaceRows(draftId);
         }
       }).immediate();
     } catch (error) {
@@ -609,8 +615,8 @@ export class AssetAuthority {
       `).all() as RuntimeAttachmentAssociation[];
     } catch (error) { throw this.mapped(error); }
   }
-  removeRuntimeCommunicationAssociations(communicationId: string): void {
-    try { this.db.prepare("DELETE FROM runtime_attachment_associations WHERE communication_id=?").run(communicationId); }
+  removeRuntimeCommunicationAssociations(communicationId: string, attachmentId: string): void {
+    try { this.db.prepare("DELETE FROM runtime_attachment_associations WHERE communication_id=? AND asset_id=?").run(communicationId, attachmentId); }
     catch (error) { throw this.mapped(error); }
   }
   runtimeAssociatedAssetIds(projectId: string, agentId: string): Set<string> {
@@ -684,6 +690,19 @@ export class AssetAuthority {
     try { this.db.prepare("DELETE FROM runtime_artifact_authority WHERE project_id=? AND id=?").run(projectId, id); }
     catch (error) { throw this.mapped(error); }
   }
+  private insertGeneratedArtifactRow(artifact: RegisteredGeneratedArtifact): void {
+    this.db.prepare(`
+      INSERT INTO generated_artifact_authority(
+        id,project_id,agent_id,origin_agent_id,execution_id,kind,artifact_path,
+        source_path,summary,created_at,media_type,byte_length,blob_hash
+      ) VALUES (?,?,?,?,?,'generated_file',?,?,?,?,?,?,?)
+    `).run(
+      artifact.id, artifact.projectId, artifact.agentId, artifact.originAgentId,
+      artifact.executionId ?? null, artifact.path, artifact.sourcePath ?? null,
+      artifact.summary, artifact.createdAt, artifact.mediaType, artifact.size, artifact.sha256,
+    );
+  }
+
   registerGeneratedArtifact(artifact: RegisteredGeneratedArtifact): RegisteredGeneratedArtifact {
     if (!generatedArtifactMetadataIsValid(artifact)) throw new AssetError(409, "generated artifact metadata is invalid");
     try {
@@ -692,16 +711,7 @@ export class AssetAuthority {
         if (prior && JSON.stringify(generatedArtifactIdentity(prior)) !== JSON.stringify(generatedArtifactIdentity(artifact))) {
           throw new AssetError(409, "generated artifact identity collision");
         }
-        if (!prior) this.db.prepare(`
-          INSERT INTO generated_artifact_authority(
-            id,project_id,agent_id,origin_agent_id,execution_id,kind,artifact_path,
-            source_path,summary,created_at,media_type,byte_length,blob_hash
-          ) VALUES (?,?,?,?,?,'generated_file',?,?,?,?,?,?,?)
-        `).run(
-          artifact.id, artifact.projectId, artifact.agentId, artifact.originAgentId,
-          artifact.executionId ?? null, artifact.path, artifact.sourcePath ?? null,
-          artifact.summary, artifact.createdAt, artifact.mediaType, artifact.size, artifact.sha256,
-        );
+        if (!prior) this.insertGeneratedArtifactRow(artifact);
         return this.generatedArtifact(artifact.projectId, artifact.id)!;
       }).immediate();
     } catch (error) {
@@ -767,16 +777,7 @@ export class AssetAuthority {
             JSON.stringify(generatedArtifactIdentity(artifact))) {
           throw new AssetError(409, "generated artifact identity collision");
         }
-        if (!registered) this.db.prepare(`
-          INSERT INTO generated_artifact_authority(
-            id,project_id,agent_id,origin_agent_id,execution_id,kind,artifact_path,
-            source_path,summary,created_at,media_type,byte_length,blob_hash
-          ) VALUES (?,?,?,?,?,'generated_file',?,?,?,?,?,?,?)
-        `).run(
-          artifact.id, artifact.projectId, artifact.agentId, artifact.originAgentId,
-          artifact.executionId ?? null, artifact.path, artifact.sourcePath ?? null,
-          artifact.summary, artifact.createdAt, artifact.mediaType, artifact.size, artifact.sha256,
-        );
+        if (!registered) this.insertGeneratedArtifactRow(artifact);
         this.db.prepare(`
           INSERT INTO generated_artifact_import_receipts(
             project_id,run_id,tool_call_id,request_hash,artifact_id,projected,created_at

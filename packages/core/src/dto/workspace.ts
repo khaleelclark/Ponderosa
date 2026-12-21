@@ -6,6 +6,16 @@ import type { BrowserControlOwner, BrowserSessionStatus } from "../events.js";
 import type { AgentMentionBindingDto, ConversationDto } from "./conversations.js";
 import type { HistoryWindowDto } from "./common.js";
 import type { ProjectDto, ProjectSort } from "./projects.js";
+import type { AssetDto } from "./artifacts.js";
+
+/** First observed failure of one continuous browser broker admission hold. */
+export interface BrowserBrokerHoldDto {
+  failedAt: string;
+  phase: "startup" | "lease" | "custody";
+  code: "timeout" | "lease_rejected" | "unresolved_custody" | "unknown";
+  reason: string;
+  recoveredAt?: string;
+}
 
 /** Durable switches for the two operator-visible communication scopes. */
 export interface NotificationPreferencesDto {
@@ -29,15 +39,48 @@ export interface ProjectFolderDto {
   expanded: boolean;
 }
 
+/** Presentation only; folder membership never changes Branch ownership. */
+export interface BranchFolderDto {
+  id:string;
+  name:string;
+  branchIds:string[];
+  expanded:boolean;
+  starred?:boolean;
+}
+
+export type PocketVoiceStatus =
+  | { state: "checking" | "ready" }
+  | { state: "unavailable"; reason: "missing_assets" | "worker_failed" };
+
 export interface WorkspacePreferencesDto {
+  assistantTimeZone?: string;
+  /** Operator opt-in for Computer Use on this Engine host. */
+  computerUseEnabled?: boolean;
+  /** Explicit operator consent to capture and control the signed-in Mac desktop. */
+  computerUseMacDesktopAllowed?: boolean;
+  /** Installation-wide, operator-set Codex MCP approvals. */
+  connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
   notificationScopes?: Record<string, "all" | "attention" | "muted">;
   /** Presentation-only, single-level Project groups in the navigation rail. */
   projectFolders?: ProjectFolderDto[];
   /** Presentation only; membership never changes a conversation's Project. */
   chatFolders?: ChatFolderDto[];
-  /** Absent on pre-local-voice workspaces; resolves to browser speech. */
+  branchFolders?:BranchFolderDto[];
+  branchOrder?:string[];
+  branchSort?:ProjectSort;
+  /** Current Engine asset availability, projected independently of the account choice. */
+  pocketVoiceAvailable?: boolean;
+  pocketVoiceStatus?: PocketVoiceStatus;
+  /** Absent voice choice follows the current Engine default. */
   speech?: SpeechPreferencesDto;
+  /** Output designations are local installation roles, never imported Agent authority. */
+  outputApps?: { agentIds: string[]; speakerAgentId: string | null; initialized: boolean;
+    setupError?: {message:string;at:string};
+    roleEpoch?: number;
+    agentEpochs?: Record<string,number>;
+    importReviews?: Record<string, { binding: string; state: string; targetEpochs: Record<string,number>; eligible: boolean; createdAt: string; operationId?: string; applied?: boolean; completionNotificationAfter?: number; review: import("./agents.js").OutputRoleImportReviewDto }>;
+    setup?: { key: string; branchId: string; engine: string; model?: string; effort?: string; createdAt: string } };
   /** Canonical monotonic preference mutation sequence. */
   revision: number;
   projectSort: ProjectSort;
@@ -139,6 +182,8 @@ export interface WorkspaceConversationDirectoryItemDto {
   kind: "conversation";
   project: Pick<ProjectDto, "id" | "label" | "hostPath">;
   conversation: ConversationDto;
+  /** Newest canonical use/activity; does not change conversation.updatedAt. */
+  lastUsedAt?: string;
   /** Canonical active-work count; omitted by older servers. */
   runningAgentCount?: number;
 }
@@ -184,6 +229,7 @@ export type WorkspaceResourceKind =
   | "project"
   | "conversation"
   | "agent"
+  | "branch"
  ;
 
 export interface WorkspaceResourceRecencyDto {
@@ -218,10 +264,11 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;
+  branchFoldersRevision?:number;
 };
 
 export interface DraftAttachmentDto {
@@ -240,6 +287,8 @@ export interface ConversationDraftDto {
   /** Durable browser-profile owner. Drafts never roam to another browser profile. */
   ownerId: string;
   text: string;
+  /** In-progress structured answers, only on the exact Decision-owned surface. */
+  decisionAnswers?: DecisionAnswerDto[];
   /** Stable staged asset IDs; a draft is never represented as a chat event. */
   attachmentIds: string[];
   /** Metadata for staged files still referenced by this draft. */
@@ -270,7 +319,7 @@ export interface ConversationDraftConflictDto {
   /** Stable identity used to restore or discard exactly this displaced write. */
   id: string;
   current: ConversationDraftDto;
-  displaced: Pick<ConversationDraftDto, "conversationId" | "text" | "attachmentIds" | "pastedTextAttachmentId" | "mentionBindings" | "pendingSubmission" | "pendingSubmissions" | "clientId"> & { capturedAt: string };
+  displaced: Pick<ConversationDraftDto, "conversationId" | "text" | "decisionAnswers" | "attachmentIds" | "pastedTextAttachmentId" | "mentionBindings" | "pendingSubmission" | "pendingSubmissions" | "clientId"> & { capturedAt: string };
 }
 
 export interface DraftPendingSubmissionDto {
@@ -292,6 +341,7 @@ export interface DraftPendingSubmissionDto {
     broadcastAttachmentOwnerAgentId?: string;
     runtime: {
       activeRunDelivery: "steer" | "queue";
+      assistantTask?: true;
       engine?: string;
       model?: string;
       effort?: string;
@@ -377,9 +427,10 @@ export function draftPendingSubmissionError(value: unknown, maxAttachmentsPerMes
             !route.runtime || typeof route.runtime !== "object" || Array.isArray(route.runtime)) return true;
         const runtime = route.runtime as Record<string, unknown>;
         if (Object.keys(runtime).some(key => ![
-          "activeRunDelivery", "engine", "model", "effort", "speed",
+          "activeRunDelivery", "engine", "model", "effort", "speed", "assistantTask",
         ].includes(key)) ||
             (runtime.activeRunDelivery !== "steer" && runtime.activeRunDelivery !== "queue") ||
+            (runtime.assistantTask !== undefined && runtime.assistantTask !== true) ||
             [runtime.engine, runtime.model, runtime.effort, runtime.speed].some(value =>
               value !== undefined && (typeof value !== "string" || value.length > 200))) return true;
         if (route.mentionBindings === undefined) return false;
@@ -455,6 +506,7 @@ export interface ConversationDraftConflictListDto {
 }
 
 export interface PutConversationDraftRequest {
+  decisionAnswers?: DecisionAnswerDto[];
   /** Append/merge only. Omitting identities never retires them. Maximum 32 live IDs. */
   pendingSubmissions?: DraftPendingSubmissionDto[];
   /** Explicitly retire only these known identities after acceptance or deliberate discard. */
@@ -464,6 +516,8 @@ export interface PutConversationDraftRequest {
   pastedTextAttachmentId?: string;
   mentionBindings?: AgentMentionBindingDto[];
   pendingSubmission?: DraftPendingSubmissionDto;
+  /** Strict CAS for capture bookkeeping; editable content and its ownership are preserved. */
+  captureMetadataOnly?: boolean;
   expectedRevision: number;
   clientId: string;
   ownerId?: string;
@@ -476,6 +530,11 @@ export interface GenerateConversationTitleResponse {
 
 export interface WorkspaceNotificationDto {
   id: string;
+  branchId?:string;
+  branchExecutionId?:string;
+  /** Pinned workflow step name projected for Branches attention cards. */
+  stepName?:string;
+  workflowName?:string;
   /** Authored source for notification policy, independent of navigation target. */
   sourceAgentId?: string;
   projectId?: string;
@@ -497,7 +556,7 @@ export interface WorkspaceNotificationDto {
   status?: "open" | "resolved" | "dismissed";
   /** Stable key used to converge repeated reports of the same operational problem. */
   dedupeKey?: string;
-  action?: { kind: "open_settings" | "open_project" | "open_conversation" | "open_agent" | "open_decision"; targetId?: string };
+  action?: { kind: "open_branch" | "open_settings" | "open_project" | "open_conversation" | "open_agent" | "open_decision"; targetId?: string };
   title: string;
   body: string;
   /** Bounded in-app context; never included in lock-screen push copy. */
@@ -506,6 +565,8 @@ export interface WorkspaceNotificationDto {
   workContext?: {
     kind: "request" | "join" | "activation";
     recordId: string;
+    /** Exact queued work sharing one retained context-boundary incident. */
+    activationIds?: string[];
     traceId?: string;
     state: string;
     occurredAt: string;
@@ -520,7 +581,9 @@ export interface WorkspaceNotificationDto {
   readAt?: string;
   /** Canonical closure/dismissal time for an action that is no longer open. */
   resolvedAt?: string;
-  decision?: Pick<DecisionDto, "id" | "mode" | "options" | "allowOther" | "status" | "runtimeAction">;
+  /** Confirmed source recovery, independently of a persistent dismissal. */
+  recoveredAt?: string;
+  decision?: Pick<DecisionDto, "id" | "mode" | "options" | "allowOther" | "status" | "runtimeAction"> & { questionCount?: number };
   /** Human-facing recovery context for one current coordination problem. */
   resolution?: {
     kind: "coordination_request";
@@ -552,6 +615,8 @@ export interface WorkspaceNotificationCountProjectionDto {
   importantCount: number;
   ordinaryCount: number;
   totalCount: number;
+  /** Ordinary unread activity, excluded from notification badges and alert totals. */
+  quietUnreadCount?: number;
 }
 
 /** Exact Project counts split so Project-level attention is never described
@@ -569,6 +634,8 @@ export interface WorkspaceProjectNotificationProjectionDto
 export interface WorkspaceNotificationProjectionRequestDto {
   projectIds: string[];
   conversationIds: string[];
+  /** At most 200 workflow IDs; current Chat membership is resolved by the server. */
+  branchIds?: string[];
   /** Presentation groups only; counts dedupe canonical notification identities.
    * At most 200 groups and 10,000 total member IDs per request. */
   chatFolders?: Array<Pick<ChatFolderDto, "id" | "conversationIds">>;
@@ -576,10 +643,11 @@ export interface WorkspaceNotificationProjectionRequestDto {
 
 export interface WorkspaceNotificationProjectionDto {
   workspace: WorkspaceNotificationCountProjectionDto;
-  allMessages: WorkspaceNotificationCountProjectionDto;
+  inbox: WorkspaceNotificationCountProjectionDto;
   projects: Record<string, WorkspaceProjectNotificationProjectionDto>;
   conversations: Record<string, WorkspaceNotificationCountProjectionDto>;
   chatFolders?: Record<string, WorkspaceNotificationCountProjectionDto>;
+  branches?: Record<string, WorkspaceNotificationCountProjectionDto>;
 }
 
 export interface RetryCoordinationRequestResponse {
@@ -591,6 +659,41 @@ export interface RetryCoordinationRequestResponse {
 
 export type DecisionMode = "approval" | "choice" | "text";
 export interface DecisionOptionDto { id: string; label: string; description?: string }
+export interface DecisionQuestionDto {
+  id: string;
+  mode: "choice" | "text";
+  question: string;
+  context?: string;
+  options: DecisionOptionDto[];
+  allowOther: boolean;
+}
+export interface DecisionAnswerDto {
+  questionId: string;
+  status: "answered" | "skipped";
+  text?: string;
+  optionId?: string;
+  attachmentIds?: string[];
+}
+export interface AppApprovalRevision {
+  revision: number;
+  reviewHash: string;
+}
+
+interface AppApprovalReceipt {
+  id: string;
+  approvedAt: string;
+}
+
+export type AppApproval = { app: "Job Radar" } & (
+  { state: "unavailable" } |
+  (AppApprovalRevision & { optionId: string; artifacts: Array<{ name: string; sha256: string }> } & (
+    { state: "current" } |
+    { state: "superseded"; currentDecisionId?: string; receipt?: AppApprovalReceipt } |
+    { state: "resolved"; receipt: AppApprovalReceipt }
+  ))
+);
+export type AppApprovalSettlement = Extract<AppApproval, { state: "superseded" | "resolved" }>;
+
 export interface DecisionDto {
   id: string;
   projectId: string;
@@ -602,6 +705,8 @@ export interface DecisionDto {
   mode: DecisionMode;
   question: string;
   context?: string;
+  /** Structured questions share one completion and continuation. */
+  questions?: DecisionQuestionDto[];
   options: DecisionOptionDto[];
   allowOther: boolean;
   /** Correlated questions intentionally suspended while this blocking Decision
@@ -612,6 +717,7 @@ export interface DecisionDto {
    * runtime bridge. Sensitive URLs and submitted fields are never persisted. */
   runtimeAction?: {
     kind: "mcp_elicitation";
+    approval?: boolean;
     mode: "url" | "form" | "openai/form";
     serverName: string;
   };
@@ -641,17 +747,23 @@ export interface DecisionDto {
     size: number;
     expiresAt: string;
   };
+  appApproval?: AppApproval;
   status: "pending" | "resolved" | "cancelled";
-  response?: { optionId?: string; text?: string; skipped?: true; respondedAt: string };
+  response?: { answers?: DecisionAnswerDto[]; optionId?: string; text?: string; attachments?: AssetDto[]; skipped?: true; respondedAt: string };
   createdAt: string;
   updatedAt: string;
 }
 
 export interface ResolveDecisionRequest {
+  /** Exact packet shown to the operator. The owning app commits conditionally. */
+  appRevision?: AppApprovalRevision;
+  answers?: DecisionAnswerDto[];
   /** Explicit operator cancellation; never an answer or approval. */
   skip?: true;
   optionId?: string;
   text?: string;
+  /** Staged files owned by this exact Decision, never client-supplied paths. */
+  attachmentIds?: string[];
   /** Ephemeral provider form content. The server forwards this to the waiting
    * runtime request and deliberately excludes it from the Decision record. */
   content?: unknown;
@@ -667,6 +779,7 @@ export type RuntimeElicitationActionDto =
     }
   | {
       decisionId: string;
+      nativeApproval?: import("../adapter.js").RuntimeNativeApprovalIdentity;
       mode: "form" | "openai/form";
       serverName: string;
       message: string;
@@ -744,6 +857,7 @@ export interface WorkspaceFileViewDto {
 
 export interface BrowserPageDto {
   id: string;
+  windowId?: string;
   loading?: boolean;
   title?: string;
   url?: string;
@@ -793,6 +907,10 @@ export interface BrowserCapabilitiesDto {
   retainedAcrossAppRestart?: boolean;
   /** Responsive native window display, independent of the agent connection. */
   nativeDisplay?: boolean;
+  /** The connected local extension acknowledges a single submission click. */
+  submissionClick?: boolean;
+  /** This driver can bind a final selector click to the exact approved tab and URL. */
+  boundSubmissionClick?: boolean;
 }
 
 export type BrowserProfileMode = "disposable" | "trusted";
@@ -856,6 +974,9 @@ export interface BrowserSessionDto {
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   /** Explicit private sign-in pause; viewers must not reconnect automatically. */
   privateSignIn?: boolean;
@@ -889,11 +1010,16 @@ export interface BrowserSessionDto {
 
 /** An operator browser owned by one Chat, or the explicitly shared saved singleton. */
 export interface ProjectBrowserSessionDto {
+  /** Routing policy on the current or pending Chrome grant. */
+  browser?: ChromeBrowserGrantMode;
   owner?: BrowserOwner;
   profileMode?: BrowserProfileMode;
   nextRunAgentId?: string;
   location?: "hosted" | "local";
   localPaused?: boolean;
+  localDisconnectReason?: import("./local-browser.js").LocalBrowserDisconnectReason;
+  localFallbackEligible?: boolean;
+  localActionUncertain?: boolean;
   manualControl?: "manual" | "connecting" | "automation";
   privateSignIn?: boolean;
   id: string;
@@ -926,7 +1052,31 @@ export interface SavedBrowserDto {
   promotedAt: string;
 }
 
+export type ChromeBrowserGrantMode = "chrome" | "chrome_with_pine_fallback";
+
+export interface HostedBrowserSubmissionGrant {
+  attemptId: string;
+  approvalId: string;
+  packetSha256: string;
+  sessionId: string;
+  pageId: string;
+  runId: string;
+  url: string;
+}
+
+export interface FinalBrowserSubmissionGrant extends HostedBrowserSubmissionGrant {
+  location: "hosted" | "local";
+}
+
 export interface ProjectBrowserControlRequest extends BrowserControlRequest {
+  /** Trusted operator authority for one final action in the specified browser. */
+  finalSubmission?: FinalBrowserSubmissionGrant;
+  /** Trusted operator authority for one declared final action on the current hosted tab. */
+  hostedSubmission?: HostedBrowserSubmissionGrant;
+  /** Return an exact Agent grant to the operator and report whether it issued any browser input. */
+  preflight?: { sessionId: string; pageId: string; agentId: string; runId: string };
+  /** Chrome routing policy for the current or next exact Run grant. */
+  browser?: ChromeBrowserGrantMode;
   /** Required when granting the instance-wide saved browser to a chat's Agent. */
   controllerProjectId?: string;
   nextRun?: boolean;
@@ -1020,7 +1170,7 @@ export interface ReadinessCheckDto {
 }
 
 export interface NetworkSecurityPostureDto {
-  mode: "loopback" | "authenticated" | "trusted_tailnet" | "reverse_proxy";
+  mode: "trusted_network";
   /** Exact configured listener host. Never contains credentials. */
   bindHost: string;
   authenticationRequired: boolean;
@@ -1049,13 +1199,18 @@ export interface ReadinessDto {
     activeRuns: number;
     schedulerRuns: number;
     localRuns: number;
+    /** Supervised Branch processes and active installation/resource operations. */
+    workflowAuthorities:number;
     providerAuthorities: number;
     browserAuthorities: number;
+    /** Durable checkpoints without an exact live authority or observed termination. */
+    retainedBrowserCustody: number;
+    browserBrokerHold?: BrowserBrokerHoldDto;
     pendingCleanupOperations: number;
     retainedTeardownFailures: number;
     /** Bounded, credential-free identities for authorities preventing restart. */
     blockers: Array<{
-      kind: "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "project_cleanup" | "agent_cleanup";
+      kind: "workflow" | "run" | "provider" | "run_browser" | "project_browser" | "browser_residue" | "browser_custody" | "browser_broker" | "project_cleanup" | "agent_cleanup";
       reason: string;
       id?: string;
       projectId?: string;
@@ -1075,6 +1230,7 @@ export interface ReadinessDto {
     processContainment: ReadinessCheckDto;
     /** Browser profile/upload residue awaiting durable cleanup. Diagnostic only. */
     browserResidueCleanup: ReadinessCheckDto;
+    retainedBrowserCustody: ReadinessCheckDto;
     runtimes: ReadinessCheckDto;
     communicationMigration: ReadinessCheckDto;
   };

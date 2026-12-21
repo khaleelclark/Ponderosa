@@ -11,6 +11,7 @@ Environment=PONDEROSA_DATA_DIR=%h/.ponderosa-dev
 Environment=PONDEROSA_BROWSER_SERVICE_SOCKET=%t/ponderosa-browser-dev/browser.sock
 Environment=PONDEROSA_BROWSER_EXECUTABLE=/usr/bin/google-chrome-stable
 Environment=PONDEROSA_BROWSER_MULTI_PAGE=1
+Environment=PONDEROSA_BROWSER_CGROUP_CONTAINMENT=1
 Environment=PONDEROSA_BROWSER_FILE_UPLOAD=1
 Environment=PATH=%h/ponderosa-dev/current/dist/node-runtime/linux-x64:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:%h/.npm-global/bin
 RuntimeDirectory=ponderosa-browser-dev
@@ -20,6 +21,7 @@ ExecStart=%h/ponderosa-dev/current/dist/node-runtime/linux-x64/node apps/server/
 Restart=on-failure
 RestartSec=3
 KillMode=control-group
+Delegate=yes
 TimeoutStopSec=90
 
 [Install]

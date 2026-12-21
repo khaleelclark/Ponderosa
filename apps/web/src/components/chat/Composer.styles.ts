@@ -7,7 +7,22 @@ export const composerSurfaceWidth = {
   xl: "min(1240px, calc(100% - 64px))",
 } as const;
 
-export const composerSurfaceSx: SxProps<Theme> = {
+export const composerTraySx = {
+  width: Object.fromEntries(Object.entries(composerSurfaceWidth).map(([breakpoint, width]) =>
+    [breakpoint, `calc(${width} - ${breakpoint === "xs" ? 8 : 16}px)`])),
+  position: "relative",
+  zIndex: 2,
+  minWidth: 0,
+  maxWidth: "100%",
+  mx: "auto",
+  mb: -1,
+  borderRadius: "14px 14px 8px 8px",
+  borderBottomWidth: 12,
+  borderBottomColor: "transparent",
+  bgcolor: "var(--ponderosa-surface-secondary, var(--ponderosa-surface))",
+} as const;
+
+export const composerSurfaceSx = {
   position: "relative",
   zIndex: 3,
   border: 1,
@@ -35,4 +50,4 @@ export const composerSurfaceSx: SxProps<Theme> = {
     theme.palette.mode === "dark"
       ? "0 10px 30px rgba(3,8,6,.18)"
       : "0 10px 30px rgba(33,45,38,.09)",
-};
+} satisfies SxProps<Theme>;

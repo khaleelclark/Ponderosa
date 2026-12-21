@@ -98,6 +98,8 @@ interface Candidate {
   executionId?: string;
   entry: ActivityStreamEntry;
   callId?: string;
+  operationAlias?: string;
+  toolScope?: string;
 }
 
 const INTERNAL_COMMUNICATION_COMMAND =
@@ -141,7 +143,7 @@ function markToolRetries(candidates: Candidate[]): Candidate[] {
   for (let index = 0; index < result.length; index += 1) {
     const candidate = result[index]!;
     if (candidate.entry.kind !== "tool") continue;
-    const key = retryFingerprint(candidate.entry);
+    const key = JSON.stringify([candidate.executionId, retryFingerprint(candidate.entry)]);
     const previousIndex = lastTemporaryFailure.get(key);
     if (previousIndex !== undefined) {
       const previous = result[previousIndex]!;
@@ -177,14 +179,31 @@ function markToolRetries(candidates: Candidate[]): Candidate[] {
   return result;
 }
 
+function toolScope(item: AgentActivityDto, providerTurnId?: string): string | undefined {
+  if (!item.executionId) return undefined;
+  return JSON.stringify([item.agentId, item.executionId, providerTurnId]);
+}
+
 function activityCandidate(item: AgentActivityDto): Candidate | undefined {
   const base = { id: item.id, seq: item.seq, createdAt: item.createdAt };
   const event = item.event;
   switch (event.type) {
+    case "session_reset":
+      return { executionId: item.executionId, entry: { ...base, kind: "notice", title: "Provider session changed",
+        detail: "The next Run starts with saved Chat history." } };
+    case "native_plan":
+      return { executionId: item.executionId, entry: { ...base, kind: "notice", title: "Native Plan",
+        detail: [event.explanation, ...event.steps.map(step => `${step.status}: ${step.step}`)].filter(Boolean).join("\n") } };
+    case "native_diff":
+      return { executionId: item.executionId, entry: { ...base, kind: "notice", title: "Turn Diff", detail: event.diff } };
+    case "native_review":
+      return { executionId: item.executionId, entry: { ...base, kind: "notice", title: `Native review ${event.phase}`, detail: event.text } };
     case "command":
       return {
         executionId: item.executionId,
         callId: event.callId,
+        toolScope: toolScope(item, event.providerTurnId),
+        operationAlias: event.operationAlias,
         entry: {
           ...base,
           kind: "command",
@@ -197,6 +216,8 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
       return {
         executionId: item.executionId,
         callId: event.id,
+        toolScope: toolScope(item, event.providerTurnId),
+        operationAlias: event.operationAlias,
         entry: { ...base, kind: "tool", name: event.name, input: event.input },
       };
     case "file_change": {
@@ -204,6 +225,8 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
       return {
         executionId: item.executionId,
         callId: event.callId,
+        toolScope: toolScope(item, event.providerTurnId),
+        operationAlias: event.operationAlias,
         entry: {
           ...base,
           kind: "file",
@@ -225,6 +248,20 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
         executionId: item.executionId,
         entry: { ...base, kind: "error", message: event.message },
       };
+    case "computer_use_control": {
+      const labels = {
+        opened: "Desktop opened",
+        operator: "Operator interacting",
+        resumed: "Agent control resumed",
+        waiting: "Waiting for operator input",
+        stopped: "Computer Use stopped",
+        closed: "Desktop closed",
+      };
+      return {
+        executionId: item.executionId,
+        entry: { ...base, kind: "notice", title: labels[event.phase], detail: event.app === "desktop" ? "Mac Desktop" : event.app === "editor" ? "Text editor" : "Browser" },
+      };
+    }
     case "browser_session":
     case "browser_action":
     case "browser_console":
@@ -239,7 +276,7 @@ function activityCandidate(item: AgentActivityDto): Candidate | undefined {
         entry: {
           ...base,
           kind: "notice",
-          title: "Context rollover scheduled",
+          title: "Context Rollover Scheduled",
           detail: `${event.usedTokens.toLocaleString()} context tokens used · threshold ${event.threshold.toLocaleString()}`,
         },
       };
@@ -272,74 +309,53 @@ function withResult(entry: ActivityStreamEntry, result: ActivityStreamResult): A
   return { ...entry, result };
 }
 
-function pairResults(activity: AgentActivityDto[], candidates: Candidate[]): Candidate[] {
+function pairResults(activity: AgentActivityDto[], candidates: Candidate[], activeExecutionId?: string): Candidate[] {
   const results = activity
     .filter((item): item is AgentActivityDto & {
       event: Extract<AgentEvent, { type: "tool_result" }>;
-    } => item.event.type === "tool_result")
-    .sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
-  const resultByCallId = new Map<string, typeof results[number]>();
-  for (const result of results) {
-    if (result.event.id && !resultByCallId.has(result.event.id)) {
-      resultByCallId.set(result.event.id, result);
+    } => item.event.type === "tool_result");
+  const byId = new Map<string, Candidate>();
+  const byAlias = new Map<string, Candidate | null>();
+  const key = (scope: string, id: string) => `${scope}\0${id}`;
+  const projectedCalls = new Set<string>();
+  const distinctCandidates = candidates.filter(candidate => {
+    const { toolScope: scope, callId, operationAlias, entry } = candidate;
+    if (!scope || !callId) return true;
+    // A multi-file operation still has one row per changed file.
+    const row = JSON.stringify([scope, callId, entry.kind, entry.kind === "file" ? entry.path : null]);
+    const operation = key(scope, callId);
+    const canonical = byId.get(operation) ?? candidate;
+    byId.set(operation, canonical);
+    if (operationAlias) {
+      const alias = key(scope, operationAlias);
+      const previous = byAlias.get(alias);
+      byAlias.set(alias, previous === undefined || previous === canonical ? canonical : null);
     }
-  }
-  const consumed = new Set<string>();
-  const exactPaired = candidates.map((candidate) => {
-    if (!candidate.callId) return candidate;
-    const result = resultByCallId.get(candidate.callId);
-    if (!result || consumed.has(result.id)) return candidate;
-    const paired = activityResult(result);
-    if (!paired) return candidate;
-    consumed.add(result.id);
-    return { ...candidate, entry: withResult(candidate.entry, paired) };
+    if (projectedCalls.has(row)) return false;
+    projectedCalls.add(row);
+    return true;
   });
-
-  const bySeq = [
-    ...exactPaired.map((candidate) => ({ type: "candidate" as const, seq: candidate.entry.seq, candidate })),
-    ...results
-      .filter((result) => !consumed.has(result.id))
-      .map((result) => ({ type: "result" as const, seq: result.seq, result })),
-  ].sort((a, b) => a.seq - b.seq ||
-    (a.type === "candidate" ? a.candidate.entry.id : a.result.id)
-      .localeCompare(b.type === "candidate" ? b.candidate.entry.id : b.result.id));
-  const openByExecution = new Map<string, Candidate[]>();
-  const replacements = new Map<string, Candidate>();
-  for (const item of bySeq) {
-    if (item.type === "candidate") {
-      const candidate = replacements.get(item.candidate.entry.id) ?? item.candidate;
-      const alreadyPaired = (candidate.entry.kind === "command" ||
-        candidate.entry.kind === "tool" || candidate.entry.kind === "file") &&
-        candidate.entry.result !== undefined;
-      if (!alreadyPaired) {
-        const executionKey = candidate.executionId ?? "unscoped";
-        const open = openByExecution.get(executionKey) ?? [];
-        open.push(candidate);
-        openByExecution.set(executionKey, open);
-      }
-      continue;
-    }
-    const executionKey = item.result.executionId ?? "unscoped";
-    const open = openByExecution.get(executionKey) ?? [];
-    if (open.length !== 1) continue;
-    const candidate = open[0]!;
-    const paired = activityResult(item.result);
-    if (!paired || item.result.seq <= candidate.entry.seq) continue;
-    replacements.set(candidate.entry.id, {
-      ...candidate,
-      entry: withResult(candidate.entry, paired),
-    });
-    consumed.add(item.result.id);
-    openByExecution.delete(executionKey);
-  }
-
-  const pairedCandidates = exactPaired.map((candidate) =>
-    replacements.get(candidate.entry.id) ?? candidate);
+  const pairedByCandidate = new Map<Candidate, ActivityStreamResult>();
+  const unmatched: Candidate[] = [];
+  const seenResults = new Set<string>();
   for (const result of results) {
-    if (consumed.has(result.id)) continue;
+    const scope = toolScope(result, result.event.providerTurnId);
+    const exact = scope && result.event.id ? key(scope, result.event.id) : undefined;
+    const alias = scope && result.event.operationAlias ? key(scope, result.event.operationAlias) : undefined;
+    const candidate = (exact && byId.get(exact)) || (alias && byId.get(alias)) ||
+      (exact && byAlias.get(exact)) || (alias && byAlias.get(alias));
+    const identity = exact ?? result.id;
+    if (seenResults.has(identity)) continue;
+    seenResults.add(identity);
     const paired = activityResult(result);
     if (!paired) continue;
-    pairedCandidates.push({
+    if (candidate) {
+      if (!pairedByCandidate.has(candidate)) pairedByCandidate.set(candidate, paired);
+      continue;
+    }
+    // A later provider event can still supply the call while the Run is active.
+    if (activeExecutionId && result.executionId === activeExecutionId) continue;
+    unmatched.push({
       executionId: result.executionId,
       entry: {
         id: result.id,
@@ -352,17 +368,25 @@ function pairResults(activity: AgentActivityDto[], candidates: Candidate[]): Can
       },
     });
   }
-  return markToolRetries(pairedCandidates);
+  return markToolRetries([
+    ...distinctCandidates.map(candidate => {
+      const result = pairedByCandidate.get(candidate);
+      return result ? { ...candidate, entry: withResult(candidate.entry, result) } : candidate;
+    }),
+    ...unmatched,
+  ]);
 }
 
 /** Pure chronological projection for the read-only Agent Activity inspection surface. */
 export function buildActivityStream(input: ActivityStreamInput): ActivityStreamEntry[] {
-  const activityCandidates = input.activity.flatMap((item) => {
+  const activity = [...new Map(input.activity.map(item => [item.id, item])).values()]
+    .sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
+  const activityCandidates = activity.flatMap((item) => {
     const candidate = activityCandidate(item);
     return candidate ? [candidate] : [];
   });
   const candidates: Candidate[] = [
-    ...pairResults(input.activity, activityCandidates),
+    ...pairResults(activity, activityCandidates, input.activeExecutionId),
     ...input.runOutput.map((segment): Candidate => ({
       executionId: segment.executionId,
       entry: {
@@ -424,4 +448,17 @@ export function buildActivityStream(input: ActivityStreamInput): ActivityStreamE
     });
   }
   return entries;
+}
+
+export function groupActivityByRun(activity: ActivityStreamEntry[]): Map<string, ActivityStreamEntry[]> {
+  const groups = new Map<string, ActivityStreamEntry[]>();
+  let current: ActivityStreamEntry[] | undefined;
+  for (const entry of activity) {
+    if (entry.kind === "run_header") {
+      const key = entry.executionId ?? "unscoped";
+      current = groups.get(key) ?? [];
+      groups.set(key, current);
+    } else current?.push(entry);
+  }
+  return groups;
 }

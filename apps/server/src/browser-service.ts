@@ -1,3 +1,4 @@
+import { readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
 import { browserOwnerId, type BrowserOwner } from "@ponderosa/core";
 import { createServer, request as httpRequest } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -8,10 +9,14 @@ import type { BrowserActivityDto } from "@ponderosa/core";
 import type { BrowserDriver, BrowserDriverFactory, BrowserDriverLaunchOptions, BrowserPageEvent, BrowserTerminationHandle } from "./chrome-cdp-driver.js";
 import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
+import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
-const methods = new Set(["pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation"]);
-const automationMethods = new Set(["pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
-const OWNER_PROTOCOL = 2;
+const runtimeFormMethods = ["runtimeFormState", "runtimeFormAttach", "runtimeFormBind", "runtimeFormVerify"];
+const methods = new Set([...runtimeFormMethods, "bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pages", "pageInfo", "activatePage", "closePage", "newPage", "openLink", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "resizeDesktop", "upload", "clearUploadedFiles", "cancelPendingFileChooser", "pauseAutomation", "resumeAutomation", "stopNetworkObservation"]);
+const automationMethods = new Set([...runtimeFormMethods, "bindGuardedHostedSubmit", "submitGuardedHosted", "bindGuardedFixture", "submitGuardedFixture", "consoleQuery", "networkQuery", "recordingStart", "recordingStop", "pageInfo", "activatePage", "closePage", "newPage", "navigate", "inspect", "click", "clickBoundSubmission", "fill", "key", "pointer", "type", "scroll", "capture", "preview", "resizeViewport", "upload"]);
+const stagedFixtureMethods = new Set(["pages", "pageInfo", "inspect", "capture", "preview", "consoleQuery", "networkQuery",
+  "cancelPendingFileChooser", "stopNetworkObservation", "submitGuardedFixture"]);
+const OWNER_PROTOCOL = 3;
 const driverActionReasons = new Set([
   "invalid_selector", "selector_not_found", "selector_ambiguous", "selector_not_interactable",
   "click_unconfirmed", "fill_unconfirmed", "selector_not_editable", "page_not_found", "last_page",
@@ -19,7 +24,7 @@ const driverActionReasons = new Set([
   "no_pending_file_chooser", "stale_file_chooser", "unsupported_file_chooser",
   "stale_upload_context", "upload_verification_failed",
 ]);
-type Snapshot = { alive: boolean; manual?: "manual" | "connecting" | "automation"; revision?: number; socket?: string; viewSocket?: string; nativeDisplay?: boolean; activity?: BrowserActivityDto; viewport: { width: number; height: number } };
+type Snapshot = { alive: boolean; manual?: "manual" | "connecting" | "automation"; revision?: number; socket?: string; viewSocket?: string; nativeDisplay?: boolean; boundSubmission?: true; activity?: BrowserActivityDto; viewport: { width: number; height: number } };
 /** Protocol-2 host evidence for an exact, fully observed opening teardown. */
 interface OpeningCleanupReceipt {
   ownerProtocol: typeof OWNER_PROTOCOL;
@@ -37,13 +42,17 @@ interface Entry {
   openingTask?: Promise<void>;
   cleanup?: Promise<void>;
   cleanupReceipt?: OpeningCleanupReceipt;
+  terminationWitness?: ((owner: BrowserOwner) => boolean) | null;
   spawnHandles: Set<BrowserTerminationHandle>;
   observedAuthorities: Set<object>;
+  containedAuthorities: Set<object>;
+  witnessRequired: boolean;
   publicationComplete: boolean;
   returnedDriver: boolean;
   events: BrowserPageEvent[];
   profileId?: string;
   admittedLease: string;
+  launchGeneration: string;
   opening: boolean;
   cancelled: boolean;
   openingToken?: string;
@@ -82,7 +91,11 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
       // Prefer the full driver's protocol over its spawn-time fallback.
       for (const handle of [driver, ...published]) if (handle && !handles.has(authority(handle))) handles.set(authority(handle), handle);
       const owned = [...handles];
-      const results = await Promise.allSettled(owned.map(([, handle]) => handle.close()));
+      const results = await Promise.allSettled(owned.map(async ([key, handle]) => {
+        await handle.close();
+        entry.containedAuthorities.delete(key);
+        if (handle.verifyContainedTermination?.() === true) entry.containedAuthorities.add(key);
+      }));
       results.forEach((result, index) => {
         if (result.status !== "fulfilled") return;
         const [key] = owned[index]!;
@@ -98,6 +111,20 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
         await new Promise(resolve => setTimeout(resolve, 50));
       }
     }
+  };
+  const terminate = async (id: string, entry: Entry): Promise<boolean> => {
+    if (entry.terminationWitness === undefined) {
+      entry.terminationWitness = entry.witnessRequired && entry.returnedDriver && entry.publicationComplete
+        ? prepareBrowserTermination(dataDir, id, entry.owner, entry.profileId, entry.launchGeneration) ?? null
+        : null;
+    }
+    await drainHandles(entry, false);
+    if (!entry.witnessRequired) return true;
+    if (!entry.observedAuthorities.size || [...entry.observedAuthorities].some(key => !entry.containedAuthorities.has(key))) {
+      entry.terminationWitness = null;
+      return false;
+    }
+    return entry.terminationWitness?.(entry.owner) === true;
   };
   const cleanupCancelledEntry = (id: string, entry: Entry): Promise<void> => {
     if (entry.cleanup) return entry.cleanup;
@@ -133,6 +160,7 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
   const snapshot = (entry: Entry): Snapshot => {
     if (!entry.driver) throw new Error("Existing browser is unavailable. It was not replaced.");
     return { alive: entry.driver.isAlive(), manual: entry.driver.manualState?.(), revision: entry.driver.controlRevision?.(),
+      ...(entry.driver.clickBoundSubmission && { boundSubmission: true as const }),
       ...(entry.driver.resizeDesktop ? { nativeDisplay: true, socket: entry.driver.manualSocket?.(), viewSocket: entry.driver.manualSocket?.(true), activity: entry.driver.activity?.() } : entry.driver.manualState?.() !== "automation" ? { socket: entry.driver.manualSocket?.() } : { activity: entry.driver.activity?.() }), viewport: entry.driver.viewport?.() ?? { width: 1280, height: 720 } };
   };
   const server = createServer(async (req, res) => {
@@ -151,24 +179,34 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
         // Advancing before joining queues prevents old queued calls from running.
         const claimed = randomUUID(); lease = claimed;
         cancelledOpenings.clear();
-        await Promise.all([...entries].map(([id, entry]) => entry.opening || entry.cancelled || !entry.driver
+        await Promise.all([...entries].map(([id, entry]) => entry.opening || entry.cancelled
           ? cleanupCancelledEntry(id, entry)
           : entry.queue.catch(() => undefined)).concat([...retiredEntries].map(([entry, id]) => cleanupRetiredEntry(id, entry))));
         // A late callback can be observed while those queues are joining.
         while (retiredEntries.size) await Promise.all([...retiredEntries].map(([entry, id]) => cleanupRetiredEntry(id, entry)));
+        await Promise.all([...entries.values()].map(entry => entry.driver?.stopNetworkObservation?.()));
         if (lease !== claimed) throw new Error("Another application claimed the browser service.");
         result = { lease: claimed, ownerProtocol: OWNER_PROTOCOL, sessions: [...entries].flatMap(([id, entry]) =>
           !entry.cancelled && entry.driver ? [id] : []) };
       } else {
         if (!lease || body.lease !== lease) throw new Error("Browser application lease expired.");
         const admittedLease = lease;
-        if (!/^[a-f0-9-]{36}$/.test(body.id ?? "")) throw new Error("Invalid browser identity.");
-        if (body.operation === "open") {
+        if (body.operation === "verify_application_lease") {
+          result = true;
+        } else if (body.operation === "check_custody") {
+          if (retiredEntries.size || [...entries.values()].some(entry => entry.cancelled || !entry.driver?.isAlive())) {
+            throw new Error("Browser service has unresolved custody.");
+          }
+          result = [...entries].map(([id, entry]) => [id, entry.launchGeneration]);
+        } else if (!/^[a-f0-9-]{36}$/.test(body.id ?? "")) {
+          throw new Error("Invalid browser identity.");
+        } else if (body.operation === "open") {
           const owner = body.owner as BrowserOwner;
           browserOwnerId(owner);
           if (entries.has(body.id)) throw new Error("Browser already exists; adopt it instead.");
           if (entries.size + retiredEntries.size >= 8) throw new Error("Shared browser capacity reached.");
           if (!/^[a-f0-9-]{36}$/.test(body.openingToken ?? "")) throw new Error("Invalid browser opening identity.");
+          if (body.launchGeneration !== undefined && body.launchGeneration !== body.openingToken) throw new Error("Browser launch generation changed.");
           const openingKey = `${admittedLease}:${body.id}:${body.openingToken}`;
           if (cancelledOpenings.delete(openingKey)) throw new Error("Browser launch was cancelled.");
           const profileId = body.profileId;
@@ -177,10 +215,10 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
           // Paths are derived here, never supplied by browser UI or callers.
           const profileDir = profileId ? path.join(dataDir, "browser-profiles", profileId) : path.join(dataDir, "browser-service-temporary", body.id);
           const launchAbort = new AbortController();
-          const launch: BrowserDriverLaunchOptions = { owner, profileDir, retainProfile: Boolean(profileId), nativeManual: body.nativeManual === true, connectOnOpen: body.connectOnOpen === true, initialUrl: body.url, signal: launchAbort.signal };
+          const launch: BrowserDriverLaunchOptions = { owner, profileDir, runtimeForm: body.runtimeForm, retainProfile: Boolean(profileId), nativeManual: body.nativeManual === true, connectOnOpen: body.connectOnOpen === true, initialUrl: body.url, signal: launchAbort.signal };
           const events: BrowserPageEvent[] = [];
-          const entry: Entry = { owner, profileId, events, queue: Promise.resolve(), admittedLease, opening: true, cancelled: false, openingToken: body.openingToken, launchAbort,
-            spawnHandles: new Set(), observedAuthorities: new Set(), publicationComplete: false, returnedDriver: false };
+          const entry: Entry = { owner, profileId, events, queue: Promise.resolve(), admittedLease, launchGeneration: body.openingToken, opening: true, cancelled: false, openingToken: body.openingToken, launchAbort,
+            spawnHandles: new Set(), observedAuthorities: new Set(), containedAuthorities: new Set(), witnessRequired: body.launchGeneration !== undefined, publicationComplete: false, returnedDriver: false };
           entries.set(body.id, entry);
           const opening = (async () => {
             entry.driver = await factory(body.id, () => {}, (handle, options) => {
@@ -230,22 +268,32 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
           }
         } else {
           const entry = entries.get(body.id);
-          if (!entry || entry.cancelled || (!entry.driver && (body.operation !== "close" || !entry.spawnHandles.size))) throw new Error("Existing browser is unavailable. It was not replaced.");
+          if (!entry || entry.cancelled || (!entry.driver && (body.operation !== "close" || (!entry.spawnHandles.size && !entry.terminationWitness)))) throw new Error("Existing browser is unavailable. It was not replaced.");
           if (!body.owner || browserOwnerId(body.owner) !== browserOwnerId(entry.owner)) throw new Error("Browser custody changed or is unassigned.");
           if (body.profileId !== entry.profileId) throw new Error("Browser profile authority changed.");
+          if ((entry.witnessRequired || body.launchGeneration !== undefined) && body.launchGeneration !== entry.launchGeneration) {
+            throw new Error("Browser launch generation changed.");
+          }
           // Only an exact close retry may proceed with a driver already closed
           // while distinct published authority still requires teardown.
           const driver = entry.driver!;
           entry.openingToken = undefined;
           entry.launchAbort = undefined;
           if (body.operation === "promote_owner") {
+            if (driver.fixturePreparationSealed?.()) throw new Error("A held preparation cannot change browser ownership.");
             if (entry.owner.kind !== "chat" || body.destination?.version !== 1 || body.destination.kind !== "saved" ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Saved browser custody cannot be replaced.");
             await entry.queue;
             if (lease !== admittedLease) throw new Error("Browser application lease expired.");
             if (entries.get(body.id) !== entry || browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                driver.fixturePreparationSealed?.() ||
                 [...entries.values()].some(other => other !== entry && other.owner.kind === "saved")) throw new Error("Browser custody changed before promotion.");
             entry.owner = { version: 1, kind: "saved" };
+            result = {};
+          } else if (body.operation === "discard_recording") {
+            // Revocation and restart release must not wait behind a slow page action.
+            await driver.recordingDiscard?.();
+            if (lease !== admittedLease) throw new Error("Browser application lease expired.");
             result = {};
           } else if (body.operation === "check_lease") result = {};
           else if (body.operation === "adopt" || body.operation === "status") result = { snapshot: snapshot(entry), events: entry.events.splice(0) };
@@ -259,8 +307,17 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
             }
             const execute = async () => {
               if (lease !== admittedLease || browserOwnerId(body.owner) !== browserOwnerId(entry.owner)) throw new Error("Stale browser action discarded.");
-              if (body.operation === "close") { await drainHandles(entry, false); if (entries.get(body.id) === entry) entries.delete(body.id); return {}; }
+              if (body.operation === "close") {
+                if (!await terminate(body.id, entry)) {
+                  throw new BrowserSessionError("Retained browser termination proof is unavailable.", 409, "browser_recovery_required");
+                }
+                if (entries.get(body.id) === entry) entries.delete(body.id);
+                return {};
+              }
               if (body.operation !== "call" || !methods.has(body.method) || !Array.isArray(body.args)) throw new Error("Unsupported browser operation.");
+              if (driver.fixturePreparationSealed?.() && !stagedFixtureMethods.has(body.method)) {
+                throw new BrowserSessionError("Close or finish this prepared fixture before other browser input.", 409, "browser_preparation_pending");
+              }
               // Manual takeover may happen after admission but before a queued
               // action runs. Recheck at execution, not only at request arrival.
               if (automationMethods.has(body.method) && driver.manualState && driver.manualState() !== "automation") {
@@ -272,7 +329,26 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
               if (navigation) entry.navigatingDriver = driver;
               let value: unknown;
               try {
-                value = await method.apply(driver, body.args);
+                const guarded = body.method === "submitGuardedFixture" || body.method === "submitGuardedHosted";
+                const controlRevision = driver.controlRevision?.();
+                const checkAuthority = () => {
+                  if (lease !== admittedLease || entries.get(body.id) !== entry || entry.cancelled ||
+                      browserOwnerId(body.owner) !== browserOwnerId(entry.owner) ||
+                      driver.controlRevision?.() !== controlRevision ||
+                      (driver.manualState && driver.manualState() !== "automation")) throw new Error("Stale guarded browser action discarded.");
+                };
+                const args = guarded ? [body.args[0], () => {
+                  const submission = body.args[0];
+                  const preparation = body.method === "submitGuardedFixture" &&
+                    submission?.transport === "native" && submission.prepareOnly === true;
+                  if (typeof submission?.attemptId !== "string" || typeof submission?.packetSha256 !== "string" ||
+                      !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
+                      (!preparation && readGuardedFixtureAttempt(dataDir, submission.attemptId) !== submission.packetSha256)) {
+                    throw new Error("Stale guarded browser action discarded.");
+                  }
+                  checkAuthority();
+                }] : body.method === "clickBoundSubmission" ? [body.args[0], body.args[1], checkAuthority] : body.args;
+                value = await method.apply(driver, args);
               } finally {
                 if (navigation && entry.navigatingDriver === driver) entry.navigatingDriver = undefined;
               }
@@ -308,7 +384,7 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
       ? cleanupCancelledEntry(id, entry)
       : entry.queue.catch(() => undefined)).concat([...retiredEntries].map(([entry, id]) => cleanupRetiredEntry(id, entry))));
     while (retiredEntries.size) await Promise.all([...retiredEntries].map(([entry, id]) => cleanupRetiredEntry(id, entry)));
-    const results = await Promise.allSettled([...entries.values()].map(entry => drainHandles(entry, false)));
+    const results = await Promise.allSettled([...entries].map(([id, entry]) => terminate(id, entry)));
     if (results.some(result => result.status === "rejected")) throw new Error("Browser service cleanup is incomplete.");
     server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
     await unlink(socketPath).catch(() => undefined);
@@ -320,7 +396,11 @@ export class BrowserServiceClient {
   constructor(private readonly socketPath: string) {}
   private rpc(body: Record<string, unknown>, timeoutMs = 130_000, observeCleanup?: (receipt: OpeningCleanupReceipt) => void, admittedLease = this.lease): Promise<any> {
     return new Promise((resolve, reject) => {
-      const req = httpRequest({ socketPath: this.socketPath, method: "POST", path: "/rpc", headers: { "content-type": "application/json" } }, res => {
+      // Admission must reach the current named socket, even if a displaced
+      // supervisor's HTTP connection is still in the keep-alive pool.
+      const fresh = body.operation === "verify_application_lease" || body.operation === "check_custody";
+      const req = httpRequest({ socketPath: this.socketPath, method: "POST", path: "/rpc",
+        agent: fresh ? false : undefined, headers: { "content-type": "application/json" } }, res => {
         let size = 0; const chunks: Buffer[] = [];
         res.on("data", chunk => { size += chunk.length; if (size > 32 * 1024 * 1024) req.destroy(new Error("Browser response exceeded its limit.")); else chunks.push(chunk); });
         res.on("end", () => {
@@ -350,13 +430,20 @@ export class BrowserServiceClient {
     this.lease = result.lease;
     return result.sessions;
   }
+  async verifyLease(): Promise<boolean> {
+    return Boolean(this.lease) && await this.rpc({ operation: "verify_application_lease" }, 2_000) === true;
+  }
+  async checkCustody(): Promise<ReadonlyMap<string, string>> {
+    if (!this.lease) throw new Error("Browser service has no confirmed application lease.");
+    return new Map(await this.rpc({ operation: "check_custody" }, 2_000));
+  }
   async driver(id: string, event: Parameters<BrowserDriverFactory>[3], launch?: BrowserDriverLaunchOptions, adopt = false, onSpawned?: Parameters<BrowserDriverFactory>[2]): Promise<BrowserDriver> {
     if (!launch?.owner) throw new Error("Exact browser custody is required by the broker.");
     let owner = launch.owner;
     const profileId = launch?.retainProfile && launch.profileDir ? path.basename(launch.profileDir) : undefined;
-    const openingToken = adopt ? undefined : randomUUID();
+    const openingToken = adopt ? undefined : (launch.retainedLaunchGeneration ?? randomUUID());
     const admittedLease = this.lease;
-    const ownedRpc = (body: Record<string, unknown>, timeoutMs?: number) => this.rpc({ ...body, owner, profileId }, timeoutMs, undefined, admittedLease);
+    const ownedRpc = (body: Record<string, unknown>, timeoutMs?: number) => this.rpc({ ...body, owner, profileId, launchGeneration: launch.retainedLaunchGeneration }, timeoutMs, undefined, admittedLease);
     const admittedOwner = browserOwnerId(owner);
     let cleanupPublished = false;
     const observeCleanup = (receipt: OpeningCleanupReceipt) => {
@@ -372,7 +459,7 @@ export class BrowserServiceClient {
     let cancellation: Promise<unknown> | undefined;
     const cancelOpening = () => cancellation ??= this.rpc({ operation: "cancel_open", id, owner, profileId, openingToken }, 0, observeCleanup, admittedLease);
     const onAbort = () => { void cancelOpening().catch(() => undefined); };
-    const opening = this.rpc({ operation: adopt ? "adopt" : "open", id, owner, profileId, url: launch?.initialUrl, nativeManual: launch?.nativeManual === true, connectOnOpen: launch?.connectOnOpen === true, openingToken }, undefined, observeCleanup, admittedLease);
+    const opening = this.rpc({ operation: adopt ? "adopt" : "open", id, owner, profileId, url: launch?.initialUrl, runtimeForm: launch?.runtimeForm, nativeManual: launch?.nativeManual === true, connectOnOpen: launch?.connectOnOpen === true, openingToken, launchGeneration: launch.retainedLaunchGeneration }, undefined, observeCleanup, admittedLease);
     if (launch?.signal && !adopt) launch.signal.addEventListener("abort", onAbort, { once: true });
     if (launch?.signal?.aborted && !adopt) onAbort();
     let first: { snapshot: Snapshot };
@@ -410,6 +497,23 @@ export class BrowserServiceClient {
       return result.value?.bytes ? Buffer.from(result.value.bytes, "base64") : result.value;
     };
     const own = {
+      runtimeFormState: () => call("runtimeFormState", []),
+      runtimeFormAttach: (selector: string) => call("runtimeFormAttach", [selector]),
+      runtimeFormBind: (...args: Parameters<NonNullable<BrowserDriver["runtimeFormBind"]>>) => call("runtimeFormBind", args),
+      runtimeFormVerify: (...args: Parameters<NonNullable<BrowserDriver["runtimeFormVerify"]>>) => call("runtimeFormVerify", args),
+      clickBoundSubmission: async (...[selector, target, check]: Parameters<NonNullable<BrowserDriver["clickBoundSubmission"]>>) => {
+        check?.();
+        return call("clickBoundSubmission", [selector, target]);
+      },
+      submitGuardedHosted: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedHosted"]>>[0], check?: () => void) => {
+        check?.();
+        return call("submitGuardedHosted", [input]);
+      },
+      submitGuardedFixture: async (input: Parameters<NonNullable<BrowserDriver["submitGuardedFixture"]>>[0], check?: () => void) => {
+        check?.();
+        return call("submitGuardedFixture", [input]);
+      },
+      recordingDiscard: async () => { await ownedRpc({operation: "discard_recording", id}); },
       setOwner: async (destination: BrowserOwner) => {
         await ownedRpc({ operation: "promote_owner", id, destination });
         owner = destination;
@@ -429,11 +533,13 @@ export class BrowserServiceClient {
         } else {
           await call("cancelPendingFileChooser", ["application_disconnect"]);
         }
+        await ownedRpc({operation: "discard_recording", id});
         suspended = true;
         clearInterval(refresh);
       },
     };
     return new Proxy(own as unknown as BrowserDriver, { get(target, key) {
+      if (key === "clickBoundSubmission" && !state.boundSubmission) return undefined;
       if (key in target) return Reflect.get(target, key);
       if (key === "resizeDesktop" && !state.nativeDisplay) return undefined;
       if (typeof key !== "string" || !methods.has(key)) return undefined;

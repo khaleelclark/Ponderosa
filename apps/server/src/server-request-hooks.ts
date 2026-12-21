@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import { isIP } from "node:net";
 import { createHmac, randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ASSET_LIMITS } from "./assets.js";
@@ -11,18 +12,19 @@ import {
   MAX_OPERATOR_AVATAR_BYTES,
   OPERATOR_AVATAR_MEDIA_TYPES,
 } from "./operator-profile-images.js";
-import { OPERATOR_IDENTITY_HEADER, secretEqual } from "./security.js";
 import { isAgentToolRoute } from "./agent-tool-route-classification.js";
+import { COMPUTER_USE_DISPATCH_HEADER, consumeComputerUseDispatch } from "./routes/provider-dynamic-tool-handler.js";
 import { localBrowserTransportPath } from "./routes/local-browsers.js";
-import { browserSessionCookie } from "./launcher-security.js";
 
 /** Purpose, not method, determines whether a user-authored action gets its
  * reserved admission budget. Read-like POSTs remain standard traffic. */
-export function classifyOperatorRequest(method: string, url: string): "critical" | "stream" | "monitor" | "standard" {
+export function classifyOperatorRequest(method: string, url: string): "stop" | "critical" | "stream" | "monitor" | "standard" {
   const path = url.split("?", 1)[0] ?? "";
+  if (method === "POST" && (path === "/api/computer-use/stop" || /^\/api\/agents\/[^/]+\/cancel$/u.test(path))) return "stop";
   if (method === "GET" && (path === "/api/health" || path === "/api/ready")) return "monitor";
   if (method === "GET" && (
     path === "/api/workspace/stream"
+    || path === "/api/computer-use/cursor"
     || /^\/api\/agents\/[^/]+\/stream$/u.test(path)
     || path === "/api/streams/probe"
   )) return "stream";
@@ -57,16 +59,10 @@ export function registerBodyParsers(
 
 interface RequestSecurityHooksContext {
   opts: CreateServerOptions;
-  v3DispatchKey: string;
   agentMessageCapabilities: Map<string, AgentMessageCapability>;
   deletingAgentIds: ReadonlySet<string>;
-  validLauncherSession(
-    header: string | undefined,
-    onRenew?: (token: string, maxAgeSeconds: number) => void,
-  ): boolean;
   artifactFilesystemError(): string | undefined;
   isArtifactDependentWorkIntake(method: string, url: string, body?: unknown): boolean;
-  isPublicWebAssetRequest(method: string, url: string): boolean;
 }
 
 export function registerRequestSecurityHooks(
@@ -75,13 +71,10 @@ export function registerRequestSecurityHooks(
 ): void {
   const {
     opts,
-    v3DispatchKey,
     agentMessageCapabilities,
     deletingAgentIds,
-    validLauncherSession,
     artifactFilesystemError,
     isArtifactDependentWorkIntake,
-    isPublicWebAssetRequest,
   } = context;
 
   const normalizedHostname = (value: string): string =>
@@ -89,13 +82,11 @@ export function registerRequestSecurityHooks(
   const allowedHostnames = new Set(["localhost", "127.0.0.1", "::1"]);
   if (opts.networkSecurity?.bindHost) allowedHostnames.add(normalizedHostname(opts.networkSecurity.bindHost));
   const allowedOrigins = new Set<string>();
-  const allowedProxyIdentities = new Set(
-    (opts.operatorIdentities ?? []).map((identity) => identity.toLocaleLowerCase()),
-  );
+  const allowedProxyHosts = new Set<string>();
   for (const rawOrigin of opts.operatorOrigins ?? []) {
     const origin = new URL(rawOrigin);
     allowedOrigins.add(origin.origin.toLowerCase());
-    allowedHostnames.add(normalizedHostname(origin.hostname));
+    allowedProxyHosts.add(origin.host.toLowerCase());
   }
   const requestBuckets = new Map<string, { startedAt: number; count: number; rejected: number }>();
   const operatorLogKey = randomBytes(32);
@@ -106,18 +97,23 @@ export function registerRequestSecurityHooks(
   const handlerDeadlines = new WeakMap<IncomingMessage, ReturnType<typeof setTimeout>>();
 
   app.addHook("onRequest", async (request, reply) => {
-    const host = request.headers.host;
-    let hostname: string;
-    try {
-      hostname = normalizedHostname(new URL(`http://${host ?? ""}`).hostname);
-    } catch {
-      return reply.code(400).send({ error: "invalid Host header" });
+    if (!request.url.startsWith("/api/")) return;
+    // The reverse proxy must preserve the public Host; forwarded headers are
+    // client claims here. An interface IP also supports direct LAN listeners.
+    const host = request.headers.host?.toLowerCase();
+    if (!host || !/^(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?$/u.test(host)) {
+      return reply.code(403).send({ error: "API host forbidden" });
     }
-    if (!allowedHostnames.has(hostname)) {
-      return reply.code(421).send({ error: "unrecognized Ponderosa host" });
+    const hostNameOnly = normalizedHostname(host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":", 1)[0]!);
+    const localAddress = request.raw.socket.localAddress?.replace(/^::ffff:/u, "");
+    if (!allowedHostnames.has(hostNameOnly) && !allowedProxyHosts.has(host) &&
+        !(isIP(hostNameOnly) && hostNameOnly === localAddress)) {
+      return reply.code(403).send({ error: "API host forbidden" });
     }
     const fetchSite = request.headers["sec-fetch-site"];
-    if (fetchSite === "cross-site" && request.url.startsWith("/api/")) {
+    const previewAsset = (request.method === "GET" || request.method === "HEAD") &&
+      /^\/api\/link-previews\/[0-9a-f-]{36}\//u.test(request.url);
+    if (fetchSite === "cross-site" && !previewAsset) {
       return reply.code(403).send({ error: "cross-site API request forbidden" });
     }
   });
@@ -139,7 +135,7 @@ export function registerRequestSecurityHooks(
       // Mutations may still commit after body reception. Keep their reply alive
       // through processing; read/stream routes retain their own idle policy.
       if (request.method !== "GET" && request.method !== "HEAD") {
-        request.raw.socket.setTimeout?.(app.server.requestTimeout || 120_000);
+        request.raw.socket.setTimeout?.((request.routeOptions.config as {agentPackageOperation?:boolean}).agentPackageOperation ? 0 : app.server.requestTimeout || 120_000);
       }
       activeHandlers.add(request.raw);
       try {
@@ -165,98 +161,37 @@ export function registerRequestSecurityHooks(
     });
   }
 
-  const verifiedOperatorIdentities = new WeakMap<IncomingMessage, string>();
-
   app.addHook("onRequest", async (request, reply) => {
     const provided = request.headers.authorization?.replace(/^Bearer\s+/i, "");
-    // Only the narrow extension transport uses its own unguessable, tab-scoped
-    // pairing capability. It never grants access to operator or Agent APIs.
-    if (request.method === "POST" && localBrowserTransportPath(request.url)) return;
-    const browserBootstrapPath =
-      /^\/__ponderosa_bootstrap(?:\?|$)/u.test(request.url) ||
-      request.url === "/__ponderosa_bootstrap.js";
-    const launcherExchange = request.url === "/api/launcher/session-exchange";
-    const launcherControlRequest = request.url.startsWith("/api/launcher/") && !launcherExchange;
-    if (launcherControlRequest) {
-      if (opts.launcherSecurity && provided &&
-          secretEqual(provided, opts.launcherSecurity.controlToken)) return;
-      return reply.code(401).send({ error: "launcher authorization required" });
+    const capability = provided ? agentMessageCapabilities.get(provided) : undefined;
+    if (capability && !isAgentToolRoute(request.url)) {
+      return reply.code(401).send({ error: "Agent capability is not operator authority" });
     }
-    const internalV3Dispatch = request.method === "POST" &&
-      /^\/api\/agents\/[^/?]+\/messages(?:\?|$)/u.test(request.url) &&
-      typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
-      secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
-    if (internalV3Dispatch) return;
-    if (opts.launcherSecurity && opts.networkSecurity?.mode !== "reverse_proxy" &&
-        (browserBootstrapPath || launcherExchange)) return;
-    if (isPublicWebAssetRequest(request.method, request.url)) return;
-    const agentToolRequest = isAgentToolRoute(request.url);
-    const capability = agentToolRequest && provided ? agentMessageCapabilities.get(provided) : undefined;
-    if (capability) {
-      if (deletingAgentIds.has(capability.agentId)) {
-        return reply.code(409).send({ error: "Agent deletion is already in progress" });
-      }
-      return;
+    if (capability?.inputVerificationPending && isAgentToolRoute(request.url)) {
+      return reply.code(409).send({ error: "The current provider input is not yet confirmed." });
     }
-    if (request.url === "/api/health" || request.url === "/api/ready") return;
-    const validBrowserSession = (): boolean => validLauncherSession(
-      request.headers.cookie,
-      (token, maxAgeSeconds) => {
-        const trustedHttpsProxy = opts.networkSecurity?.mode === "reverse_proxy" &&
-          Boolean(opts.operatorOrigins?.some((origin) => origin.startsWith("https://")));
-        reply.header("Set-Cookie", browserSessionCookie(
-          token,
-          maxAgeSeconds,
-          request.protocol === "https" || trustedHttpsProxy,
-        ));
-      },
-    );
-    if (opts.networkSecurity?.mode === "reverse_proxy") {
-      let verifiedIdentity: string | undefined;
-      if (allowedProxyIdentities.size > 0) {
-        const asserted = request.headers[OPERATOR_IDENTITY_HEADER];
-        const identity = typeof asserted === "string" ? asserted.trim().toLocaleLowerCase() : "";
-        if (!identity || !allowedProxyIdentities.has(identity)) {
-          return reply.code(401).send({ error: "trusted proxy operator identity required" });
-        }
-        verifiedIdentity = identity;
-      }
-      if ((opts.launcherSecurity || opts.authToken) &&
-          (browserBootstrapPath || launcherExchange)) return;
-      if (opts.authToken && !validBrowserSession() && !secretEqual(provided, opts.authToken)) {
-        return reply.code(401).send({ error: "reverse proxy backend authentication required" });
-      }
-      if (verifiedIdentity) verifiedOperatorIdentities.set(request.raw, verifiedIdentity);
-      return;
-    }
-    if (opts.launcherSecurity && validBrowserSession()) return;
-    if (opts.authToken && secretEqual(provided, opts.authToken)) return;
-    if (opts.authToken || opts.launcherSecurity) {
-      return reply.code(401).send({ error: "unauthorized" });
+    if (capability && deletingAgentIds.has(capability.agentId)) {
+      return reply.code(409).send({ error: "Agent deletion is already in progress" });
     }
   });
 
-  // Admission follows authentication so an untrusted peer cannot consume the
-  // authenticated operator's rate or concurrency budget. Long-lived SSE
-  // streams have their own subscriber, replay, byte, and backpressure bounds.
+  app.addHook("preHandler", async (request, reply) => {
+    if (request.routeOptions.url !== "/api/agent-computer-use") return;
+    const token = request.headers.authorization?.replace(/^Bearer\s+/iu, "");
+    if (!consumeComputerUseDispatch(request.headers[COMPUTER_USE_DISPATCH_HEADER],
+      token ? agentMessageCapabilities.get(token) : undefined)) {
+      return reply.code(401).send({ error: "Computer Use requires the current Run's provider tool." });
+    }
+  });
+
+  // Resource admission protects server capacity independently of network identity.
   app.addHook("onRequest", async (request, reply) => {
     if (!opts.requestLimits) return;
     const now = Date.now();
     const provided = request.headers.authorization?.replace(/^Bearer\s+/i, "");
     const capability = provided ? agentMessageCapabilities.get(provided) : undefined;
-    const proxyIdentity = verifiedOperatorIdentities.get(request.raw);
-    const source = capability
-      ? `agent:${capability.agentId}`
-      : opts.networkSecurity?.mode === "reverse_proxy"
-        ? proxyIdentity ? `operator:${proxyIdentity}` : "operator"
-        : opts.authToken || opts.launcherSecurity
-          ? "operator"
-          : request.ip;
-    const requestClass = !capability && request.method === "GET" && /^\/api\/(?:health|ready)(?:\?|$)/u.test(request.url)
-      ? "monitor"
-      : !capability && (opts.authToken || opts.launcherSecurity)
-        ? classifyOperatorRequest(request.method, request.url)
-        : "standard";
+    const source = capability ? `agent:${capability.agentId}` : "operator";
+    const requestClass = capability ? "standard" : classifyOperatorRequest(request.method, request.url);
     const bucketKey = `${source}\0${requestClass}`;
     const current = requestBuckets.get(bucketKey);
     const operatorId = source.startsWith("operator")
@@ -277,7 +212,7 @@ export function registerRequestSecurityHooks(
         if (now - value.startedAt >= 60_000) requestBuckets.delete(key);
       }
     }
-    const limit = requestClass === "critical"
+    const limit = requestClass === "stop" ? 120 : requestClass === "critical"
       ? opts.requestLimits.maxCriticalRequestsPerMinute ?? opts.requestLimits.maxRequestsPerMinute
       : requestClass === "stream"
         ? opts.requestLimits.maxStreamRequestsPerMinute ?? 120
@@ -300,11 +235,11 @@ export function registerRequestSecurityHooks(
     const reservedStreamSlots = opts.requestLimits.maxStreamRequestsPerMinute && opts.requestLimits.maxInflight > 2
       ? Math.min(8, Math.max(1, Math.floor(opts.requestLimits.maxInflight / 16)))
       : 0;
-    const classInflightLimit = requestClass === "critical"
-      ? opts.requestLimits.maxInflight
-      : requestClass === "stream"
-        ? opts.requestLimits.maxInflight - reservedCriticalSlots
-        : opts.requestLimits.maxInflight - reservedCriticalSlots - reservedStreamSlots;
+    const ordinaryLimit = Math.max(1, opts.requestLimits.maxInflight - 1);
+    const classInflightLimit = requestClass === "stop" ? opts.requestLimits.maxInflight
+      : requestClass === "critical" ? ordinaryLimit
+        : requestClass === "stream" ? Math.max(1, ordinaryLimit - reservedCriticalSlots)
+          : Math.max(1, ordinaryLimit - reservedCriticalSlots - reservedStreamSlots);
     if (inflight >= classInflightLimit) {
       reply.header("Retry-After", "1");
       return reply.code(503).send({ error: "server request concurrency limit reached" });
@@ -312,18 +247,23 @@ export function registerRequestSecurityHooks(
     inflight += 1;
     admitted.add(request.raw);
     if (!/^\/api\/(?:workspace\/stream|agents\/[^/?]+\/stream)(?:\?|$)/u.test(request.url)) {
+      const packageOperation=(request.routeOptions.config as {agentPackageOperation?:boolean}).agentPackageOperation===true;
+      const deadlineMs=packageOperation?Math.min(20*60_000,Math.max(1,opts.requestLimits.packageHandlerDeadlineMs??20*60_000)):opts.requestLimits.handlerDeadlineMs??60_000;
       handlerDeadlines.set(request.raw, setTimeout(() => {
         if (!reply.sent) {
           deadlineResponses.add(request.raw);
           const send = reply.send;
-          void send.call(reply.code(504), { error: "request handler deadline exceeded" });
+          void send.call(reply.code(504), packageOperation?{
+            error:'Agent package response deadline exceeded. Its durable operation may still be processing. Do not start a new copy/import; retry with the same idempotency key to resolve the final result.',
+            outcome:'unknown',idempotencyKey:request.headers['idempotency-key']??null,
+          }:{ error: "request handler deadline exceeded" });
           // Explicit late sends receive the settled reply, not another send.
           // Apply only to deadline responses; ordinary double-send bugs remain
           // observable, and streams are not subject to this deadline.
           reply.send = () => reply;
           stopAttachmentUpload(request, "deadline");
         }
-      }, opts.requestLimits.handlerDeadlineMs ?? 60_000).unref());
+      }, deadlineMs).unref());
     }
   });
 

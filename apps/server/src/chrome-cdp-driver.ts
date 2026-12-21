@@ -1,5 +1,15 @@
+import { RuntimeFormBrowser } from "./runtime-form-browser.js";
+import { runtimeFormAvailable, runtimeFormSocketFilter, type RuntimeFormBrowserInput, type RuntimeFormBinding, type RuntimeFormMapping } from "./runtime-form-contract.js";
+import {BrowserNetworkBuffer, noNetworkEvidence, type BrowserNetworkQuery, type BrowserNetworkResult} from "@ponderosa/core";
+import { armHostedResponse } from "./guarded-hosted-response.js";
+import type { HostedSubmitDispatch, HostedSubmitPlan, HostedSubmitResult } from "./guarded-hosted-submit.js";
+import { submitNativeGuardedFixture, nativeFixturePolicy } from "./native-guarded-fixture.js";
+import { guardedFixtureOrigin, type GuardedFixtureBinding, type GuardedFixtureDispatch, type GuardedFixtureResult, type GuardedFixtureTarget } from "./guarded-browser-fixture.js";
+import {BrowserObservationBuffer} from "./browser-observation-buffer.js";
+import type {BrowserConsoleQuery, BrowserConsoleResult, BrowserRecordingStatus, BrowserRecordingData} from "@ponderosa/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { sendGuardedFixtureOnce } from "./guarded-fixture-transport.js";
 import { existsSync, promises as fs } from "@ponderosa/native-host/fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -10,6 +20,7 @@ import { redactBrowserText } from "./browser-security.js";
 import { connectPlaywrightMechanics, PlaywrightMechanicsError } from "./playwright-browser-mechanics.js";
 import type { BrowserProtocolConnection, BrowserProtocolReply } from "./approved-chrome-connection.js";
 import { recordHostedDisplayProcess, reserveHostedDisplay } from "./browser-session-residue.js";
+import { BrowserLaunchCgroup } from "./browser-launch-cgroup.js";
 import { CHILD_BROWSER_PROFILE_PATH, openBrowserProfileDescriptor } from "./browser-profile-launch.js";
 
 const VIEWPORT = { width: 1280, height: 720 } as const;
@@ -33,6 +44,11 @@ export function browserRuntimeCapabilities(env: NodeJS.ProcessEnv = process.env)
 }
 
 export interface BrowserDriverLaunchOptions {
+  /** Host-only process launcher assigned by the local supervisor. */
+  containment?: BrowserLaunchCgroup;
+  runtimeForm?: RuntimeFormBrowserInput;
+  /** Binds a retained checkpoint before dispatch to its exact supervisor launch. */
+  retainedLaunchGeneration?: string;
   /** Exact custody negotiated with the independent broker. */
   owner?: import("@ponderosa/core").BrowserOwner;
   /** Cancels an in-flight launch before it can retain browser authority. */
@@ -43,8 +59,6 @@ export interface BrowserDriverLaunchOptions {
   retainProfile?: boolean;
   /** Request a host display backed headed Chrome process. */
   hostedHeaded?: boolean;
-  /** Internal adapter selection; does not alter browser ownership. */
-  playwright?: boolean;
   nativeManual?: boolean;
   /** Attach the owned native Chrome immediately for the Ponderosa page view. */
   connectOnOpen?: boolean;
@@ -68,6 +82,7 @@ export interface BrowserPageInfo {
 }
 
 export interface ManagedBrowserPageInfo extends BrowserPageInfo {
+  windowId?: string;
   pageId: string;
   loading?: boolean;
   openerPageId?: string;
@@ -118,11 +133,34 @@ export interface BrowserTerminationHandle {
    * own distinct authority. */
   readonly terminationAuthority?: object;
   readonly processIdentity?: RuntimeProcessIdentity;
+  /** Host-only proof that the sealed containment for this launch is empty after close. */
+  verifyContainedTermination?(): boolean;
   isAlive(): boolean;
   close(): Promise<void>;
 }
 
 export interface BrowserDriver extends BrowserTerminationHandle {
+  runtimeFormState?(): Promise<ReturnType<RuntimeFormBrowser["state"]>>;
+  runtimeFormAttach?(selector: string): ReturnType<RuntimeFormBrowser["attach"]>;
+  runtimeFormBind?(mapping: RuntimeFormMapping): ReturnType<RuntimeFormBrowser["bind"]>;
+  runtimeFormVerify?(binding: RuntimeFormBinding): ReturnType<RuntimeFormBrowser["verify"]>;
+  bindGuardedHostedSubmit?(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined>;
+  submitGuardedHosted?(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult>;
+  bindGuardedFixture?(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined>;
+  fixturePreparationSealed?(): boolean;
+  submitGuardedFixture?(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult>;
+  networkQuery?(query: BrowserNetworkQuery): Promise<BrowserNetworkResult>;
+  stopNetworkObservation?(): Promise<void>;
+  setActionActor?(owner: import("@ponderosa/core").BrowserControlOwner | undefined): void;
+  localFallbackEligible?(): boolean;
+  localActionUncertain?(): boolean;
+  localMutationRevision?(): number;
+  markLocalActionUncertain?(): void;
+  localDisconnectReason?(): import("@ponderosa/core").LocalBrowserDisconnectReason | undefined;
+  consoleQuery?(query: BrowserConsoleQuery): Promise<BrowserConsoleResult>;
+  recordingStart?(pageId: string): Promise<BrowserRecordingStatus>;
+  recordingStop?(id: string): Promise<BrowserRecordingData>;
+  recordingDiscard?(): Promise<void>;
   setOwner?(owner: import("@ponderosa/core").BrowserOwner): Promise<void>;
   /** Release app access while a separately supervised service retains Chrome. */
   suspend?(chooserAlreadyCancelled?: boolean): Promise<void>;
@@ -144,6 +182,8 @@ export interface BrowserDriver extends BrowserTerminationHandle {
   navigate(url: string): Promise<BrowserPageInfo>;
   inspect(selector?: string): Promise<string>;
   click(selector: string): Promise<BrowserPageInfo>;
+  submissionClick?(selector: string, pageId: string): Promise<BrowserPageInfo>;
+  clickBoundSubmission?(selector: string, target: { pageId: string; url: string }, checkAuthority?: () => void): Promise<BrowserPageInfo>;
   fill(selector: string, text: string): Promise<BrowserPageInfo>;
   key(key: string): Promise<BrowserPageInfo>;
   pointer(x: number, y: number): Promise<BrowserPageInfo>;
@@ -217,6 +257,7 @@ export async function spawnHostedDisplay(
   publish?: (display: HostedDisplay) => boolean,
   size: { width: number; height: number } = VIEWPORT,
   signal?: AbortSignal,
+  spawnOwned: (bin: string, args: string[], options: import("node:child_process").SpawnOptions) => ChildProcess = spawn,
 ): Promise<HostedDisplay> {
   for (let attempt = 0; attempt < 64; attempt += 1) {
     throwIfLaunchAborted(signal);
@@ -227,7 +268,7 @@ export async function spawnHostedDisplay(
       await fs.rm(reservationPath, { force: true });
       continue;
     }
-    const child = spawn(executable, [
+    const child = spawnOwned(executable, [
       `:${displayNumber}`,
       "-screen", "0", `${size.width}x${size.height}x24`,
       "-nolisten", "tcp", "-noreset",
@@ -402,6 +443,22 @@ interface BrowserPreviewStream {
 }
 
 export class ChromeCdpDriver implements BrowserDriver {
+  private hostedSubmitBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; loaderId: string; plan: string };
+  private fixtureBinding?: { id: string; page: ManagedBrowserPage; contextId: number; frameId: string; target: GuardedFixtureTarget };
+  private fixtureSealed = false;
+  private runtimeForm?: RuntimeFormBrowser;
+  private stagedFixture?: {
+    bindingId: string;
+    packetSha256: string;
+    authorize(check: (() => void) | undefined): void;
+    result: Promise<GuardedFixtureResult>;
+  };
+  private networkObservation?: {
+    pageId: string; sessionId: string; buffer: BrowserNetworkBuffer;
+    unsubscribe: () => void; timer: ReturnType<typeof setTimeout>; listening: boolean;
+  };
+  private readonly observations = new BrowserObservationBuffer();
+  private recordingTimer?: NodeJS.Timeout;
   private readonly previewStreams = new Map<string, BrowserPreviewStream>();
   private readonly previewStops = new Map<string, Promise<void>>();
   private previewSequence = 0;
@@ -417,6 +474,9 @@ export class ChromeCdpDriver implements BrowserDriver {
     const stream = pageId ? this.previewStreams.get(pageId) : undefined;
     const data = message.params?.data;
     if (!stream || stream.sessionId !== sessionId || typeof data !== "string" || data.length > 16 * 1024 * 1024) return true;
+    const wasRecording = this.observations.active(pageId!);
+    this.observations.frame(pageId!, data);
+    if (wasRecording && !this.observations.active(pageId!)) void this.stopPreview(pageId!);
     stream.data = data;
     stream.sequence = ++this.previewSequence;
     for (const wake of stream.waiters) wake();
@@ -468,7 +528,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     }
     const current = stream;
     if (current.idleTimer) clearTimeout(current.idleTimer);
-    current.idleTimer = setTimeout(() => { void this.stopPreview(page.pageId); }, 3_000);
+    current.idleTimer = setTimeout(() => { if (!this.observations.active(page.pageId)) void this.stopPreview(page.pageId); }, 3_000);
     current.idleTimer.unref();
     try {
       await current.starting;
@@ -488,12 +548,100 @@ export class ChromeCdpDriver implements BrowserDriver {
       throw error;
     }
   }
+  async networkQuery(query: BrowserNetworkQuery): Promise<BrowserNetworkResult> {
+    const page = this.currentPage();
+    if (page.pageId !== query.pageId) return noNetworkEvidence("interrupted");
+    if (query.cursor) {
+      const current = this.networkObservation;
+      return current?.pageId === page.pageId ? current.buffer.read(query.cursor, query.limit) : noNetworkEvidence("cursor_lost");
+    }
+    await this.stopNetworkObservation();
+    const tree = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {frameTree?: {frame?: {id: string; url: string}}};
+    const frame = tree.frameTree?.frame, origin = frame && URL.parse(frame.url)?.origin;
+    if (!frame || !origin || origin === "null") return noNetworkEvidence("unsupported");
+    const buffer = new BrowserNetworkBuffer("cdp");
+    const sessionId = page.cdpSessionId;
+    const unsubscribe = this.connection.onEvent(event => {
+      if (event.sessionId !== sessionId) return;
+      const params = event.params;
+      if (event.method === "Page.frameNavigated") {
+        const target = params?.frame as {id?: string; url?: string}|undefined;
+        if (target?.id === frame.id && URL.parse(target.url ?? "")?.origin !== origin) {
+          buffer.interrupt();
+          void this.finishNetworkObservation().catch(() => {});
+        }
+      }
+      if (event.method) buffer.cdp(event.method, params, frame.id, origin);
+    });
+    const timer = setTimeout(() => void this.finishNetworkObservation().catch(() => {}), buffer.endsAt - Date.now());
+    timer.unref();
+    this.networkObservation = {pageId:page.pageId, sessionId, buffer, unsubscribe, timer, listening:true};
+    try { await this.connection.send("Network.enable", {maxPostDataSize:0}, sessionId); }
+    catch { await this.stopNetworkObservation(); return noNetworkEvidence("interrupted"); }
+    return buffer.read(undefined, query.limit);
+  }
+
+  private async finishNetworkObservation(): Promise<void> {
+    const current = this.networkObservation;
+    if (!current?.listening) return;
+    current.listening = false;
+    clearTimeout(current.timer);
+    current.unsubscribe();
+    await this.connection.send("Network.disable", {}, current.sessionId).catch(() => {});
+    if (this.networkObservation === current) {
+      current.timer = setTimeout(() => {
+        if (this.networkObservation === current) this.networkObservation = undefined;
+      }, Math.max(0, current.buffer.endsAt + 30_000 - Date.now()));
+      current.timer.unref();
+    }
+  }
+
+  async stopNetworkObservation(): Promise<void> {
+    await this.finishNetworkObservation();
+    if (this.networkObservation) clearTimeout(this.networkObservation.timer);
+    this.networkObservation = undefined;
+  }
+
+  async consoleQuery(query: BrowserConsoleQuery): Promise<BrowserConsoleResult> { return this.observations.query(query); }
+
+  async recordingStart(pageId: string): Promise<BrowserRecordingStatus> {
+    const page = this.pagesById.get(pageId);
+    if (!page?.initialized || this.closing) throw new BrowserDriverActionError("page_not_found");
+    const status = this.observations.start(pageId);
+    try { await this.preview(pageId); }
+    catch (error) { this.observations.discard(); throw error; }
+    this.recordingTimer = setTimeout(() => {
+      this.observations.finish("duration_limit");
+      void this.stopPreview(pageId);
+    }, 60_000);
+    this.recordingTimer.unref();
+    return status;
+  }
+
+  async recordingStop(id: string): Promise<BrowserRecordingData> {
+    const result = this.observations.stop(id);
+    if (this.recordingTimer) clearTimeout(this.recordingTimer);
+    await this.stopPreview(result.pageId);
+    // Keep bounded bytes until managed publication is acknowledged or explicitly discarded.
+    return result;
+  }
+
+  async recordingDiscard(): Promise<void> {
+    if (this.recordingTimer) clearTimeout(this.recordingTimer);
+    const pageId = this.observations.recordingPage();
+    this.observations.discard();
+    if (pageId) await this.stopPreview(pageId);
+  }
+
+  private inspectedApplicationButtons = new Map<string, {
+    pageId: string; url: string; name: string; regionSelector?: string; element: import("playwright-core").ElementHandle;
+  }>();
+
   private readonly frameReferences = new Map<string, { frame: import("playwright-core").Frame; targetId: string; url: string }>();
 
   private async actionLocator(selector: string, check?: () => void) {
     check?.();
     const page = this.currentPage();
-    if (!this.playwright) throw new Error("Browser frame controls require Playwright.");
     const reference = /^frame:([a-f0-9-]{36}) >> ([\s\S]+)$/.exec(selector);
     if (!reference) {
       const selected = await this.playwright.page(page.targetId);
@@ -524,7 +672,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     catch { throw new BrowserDriverActionError("selector_not_interactable"); }
     check?.();
     const countMatches = async () => {
-      try { return await this.playwright!.run(() => locator.count(), 5_000); }
+      try { return await this.playwright.run(() => locator.count(), 5_000); }
       catch (error) {
         if (error instanceof PlaywrightMechanicsError && error.reason === "deadline") throw new BrowserDriverActionError("selector_count_timeout");
         // Pinned Playwright serializes selector-parser failures as plain Error.
@@ -554,8 +702,8 @@ export class ChromeCdpDriver implements BrowserDriver {
     const page = this.pagesById.get(pageId);
     if (!page?.initialized) throw new BrowserDriverActionError("page_not_found");
     await this.stopPreview(pageId);
-    if (this.playwright) await this.playwright.run(async check => {
-      const current = await this.playwright!.page(page.targetId); check();
+    await this.playwright.run(async check => {
+      const current = await this.playwright.page(page.targetId); check();
       await current.setViewportSize(size);
     }, 10_000);
     // The lifecycle observer also owns an emulation session. Keep both sessions
@@ -577,13 +725,14 @@ export class ChromeCdpDriver implements BrowserDriver {
     if (!id) throw new Error("The new browser tab could not be opened.");
     return this.activatePage(id);
   }
-  private playwright?: Awaited<ReturnType<typeof connectPlaywrightMechanics>>;
+  private playwright!: Awaited<ReturnType<typeof connectPlaywrightMechanics>>;
   private readonly pagesById = new Map<string, ManagedBrowserPage>();
   private readonly pageIdByTarget = new Map<string, string>();
   private readonly pageIdBySession = new Map<string, string>();
   private readonly tombstones = new Set<string>();
   private readonly inspectionCache = new Map<string, { regions: Record<string, string>; characters: Record<string, number> }>();
   private activePageId = "";
+  private returnPage?: { targetId: string; pageId: string };
   private closing = false;
   private lifecycleGeneration = 1;
   private recentInteraction?: { pageId: string; targetId: string; at: number; generation: number; consumed: boolean };
@@ -618,10 +767,15 @@ export class ChromeCdpDriver implements BrowserDriver {
     readonly terminationAuthority: object,
     readonly processIdentity: RuntimeProcessIdentity | undefined,
     private readonly nativeProcessAuthority?: NativeProcessTreeAuthority,
+    private readonly containment?: BrowserLaunchCgroup,
   ) {}
 
   isAlive(): boolean {
     return (this.nativeProcessAuthority?.isAlive() ?? processGroupAlive(this.child)) || Boolean(this.display && processGroupAlive(this.display.child));
+  }
+
+  verifyContainedTermination(): boolean {
+    return this.containment?.verifyContainedTermination() === true;
   }
 
   static async create(
@@ -635,11 +789,16 @@ export class ChromeCdpDriver implements BrowserDriver {
     throwIfLaunchAborted(launch.signal);
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
     throwIfLaunchAborted(launch.signal);
-    const hostedHeaded = launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
+    if (launch.runtimeForm && (!runtimeFormAvailable() || launch.retainProfile || launch.nativeManual)) {
+      throw new Error("A guarded runtime form requires an isolated, disposable Linux browser.");
+    }
+    const hostedHeaded = !launch.runtimeForm && launch.hostedHeaded !== false && process.env.PONDEROSA_BROWSER_HOSTED_HEADED !== "0";
     const displayExecutable = hostedHeaded ? findVirtualDisplayExecutable() : undefined;
     // Hosts without the packaged display service keep the existing isolated
     // headless browser available and advertise hostedHeaded=false. Hosted
     // deployments include Xvfb, so clients never need local browser software.
+    const containment = launch.containment;
+    const spawnOwned = containment ? containment.spawn.bind(containment) : spawn;
     const terminationAuthority = {};
     let display: HostedDisplay | undefined;
     let child: ChildProcess | undefined;
@@ -653,6 +812,7 @@ export class ChromeCdpDriver implements BrowserDriver {
           await fs.rm(display.reservationPath, { force: true }).catch((error) => failures.push(error));
         }
       }
+      await containment?.close();
       if (!launch.retainProfile) await removeBrowserProfile(profileDir).catch((error) => failures.push(error));
       if (failures.length) throw new AggregateError(failures, "host browser cleanup did not complete");
     };
@@ -666,11 +826,12 @@ export class ChromeCdpDriver implements BrowserDriver {
           processIdentity: runtimeProcessIdentity(spawned.child),
           isAlive: () => processGroupAlive(spawned.child),
           close: closeAll,
+          verifyContainedTermination: () => containment?.verifyContainedTermination() === true,
         };
         onSpawned(displayHandle);
         externallyOwned = true;
         return true;
-      }, VIEWPORT, launch.signal);
+      }, VIEWPORT, launch.signal, spawnOwned);
     }
     throwIfLaunchAborted(launch.signal);
     try {
@@ -686,7 +847,8 @@ export class ChromeCdpDriver implements BrowserDriver {
           ...(disableSandbox ? ["--no-sandbox"] : []),
           // Playwright's normal launch disables BFCache so history navigation
           // produces the lifecycle signals its navigation waits consume.
-          ...(launch.playwright ? ["--disable-back-forward-cache", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"] : []),
+          "--disable-back-forward-cache", "--disable-backgrounding-occluded-windows",
+          "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
           `--window-size=${VIEWPORT.width},${VIEWPORT.height}`, "--no-first-run",
           "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
           "--disable-dev-shm-usage", "--disable-features=Translate,OptimizationHints", "about:blank",
@@ -707,7 +869,15 @@ export class ChromeCdpDriver implements BrowserDriver {
           child = contained.child;
           nativeProcessAuthority = contained.authority;
         } else {
-          child = spawn(executable, browserArgs, {
+          let launcher = executable;
+          let args = browserArgs;
+          if (launch.runtimeForm) {
+            const filter = path.join(profileDir, "runtime-form.seccomp");
+            await fs.writeFile(filter, runtimeFormSocketFilter(), { mode: 0o400, flag: "wx" });
+            launcher = "/usr/bin/setpriv";
+            args = ["--no-new-privs", "--seccomp-filter", filter, "--", executable, ...browserArgs];
+          }
+          child = spawnOwned(launcher, args, {
             stdio: ["ignore", "ignore", "pipe", "pipe", "pipe", ...(profile ? [profile.fd] : [])],
             env: browserEnv,
             detached: true,
@@ -733,6 +903,7 @@ export class ChromeCdpDriver implements BrowserDriver {
           processIdentity: runtimeProcessIdentity(child),
           isAlive: () => nativeProcessAuthority?.isAlive() ?? processGroupAlive(child!),
           close: closeAll,
+          verifyContainedTermination: () => containment?.verifyContainedTermination() === true,
         };
         onSpawned(browserHandle, { complete: true, coversReturnedDriver: true });
         externallyOwned = true;
@@ -748,7 +919,7 @@ export class ChromeCdpDriver implements BrowserDriver {
         child, display, connection, profileDir, Boolean(launch.retainProfile), onConsole, onPageEvent,
         capabilities.multiPage,
         capabilities.fileUpload,
-        terminationAuthority, processIdentity, nativeProcessAuthority,
+        terminationAuthority, processIdentity, nativeProcessAuthority, containment,
       );
       let removeAbortListener: (() => void) | undefined;
       const aborted = new Promise<never>((_resolve, reject) => {
@@ -760,7 +931,8 @@ export class ChromeCdpDriver implements BrowserDriver {
         }
       });
       try {
-        await Promise.race([driver.initialize(launch.playwright === true), aborted]);
+        await Promise.race([driver.initialize(), aborted]);
+        if (launch.runtimeForm) await Promise.race([driver.installRuntimeForm(launch.runtimeForm), aborted]);
       } finally {
         removeAbortListener?.();
       }
@@ -774,7 +946,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     }
   }
 
-  static async attachOwned(child: ChildProcess, display: HostedDisplay, connection: BrowserProtocolConnection, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], onPageEvent: Parameters<BrowserDriverFactory>[3], authority: object): Promise<ChromeCdpDriver> {
+  static async attachOwned(child: ChildProcess, display: HostedDisplay, connection: BrowserProtocolConnection, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], onPageEvent: Parameters<BrowserDriverFactory>[3], authority: object, returnPage?: { targetId: string; pageId: string }): Promise<ChromeCdpDriver> {
     const capabilities = browserRuntimeCapabilities();
     const targets = await connection.send("Target.getTargets");
     const pages = Array.isArray(targets.targetInfos) ? targets.targetInfos.filter(value => value && typeof value === "object" && (value as Record<string, unknown>).type === "page") : [];
@@ -782,11 +954,19 @@ export class ChromeCdpDriver implements BrowserDriver {
     // upgraded, decline attachment rather than pruning a manual browser.
     if (pages.length > (capabilities.multiPage ? MAX_BROWSER_TABS : 1)) throw new Error("Too many tabs for agent control (30 maximum). Your browser remains open in manual mode.");
     const driver = new ChromeCdpDriver(child, display, connection, profileDir, true, onConsole, onPageEvent, capabilities.multiPage, capabilities.fileUpload, authority, runtimeProcessIdentity(child));
-    await driver.initialize(true);
-    return driver;
+    try {
+      await driver.initialize(returnPage);
+      return driver;
+    } catch (error) {
+      driver.detachMechanics();
+      throw error;
+    }
   }
 
   detachMechanics(): void {
+    if (this.recordingTimer) clearTimeout(this.recordingTimer);
+    void this.stopNetworkObservation();
+    this.observations.discard();
     this.closing = true;
     this.lifecycleGeneration++;
     for (const pageId of this.previewStreams.keys()) void this.stopPreview(pageId);
@@ -794,17 +974,18 @@ export class ChromeCdpDriver implements BrowserDriver {
     this.playwright?.close();
   }
 
-  private async initialize(usePlaywright: boolean): Promise<void> {
+  activePageIdentity(): { targetId: string; pageId: string } | undefined {
+    const page = this.pagesById.get(this.activePageId);
+    if (page?.initialized) return { targetId: page.targetId, pageId: page.pageId };
+  }
+
+  private async initialize(returnPage?: { targetId: string; pageId: string }): Promise<void> {
       const driver = this, connection = this.connection;
+      driver.returnPage = returnPage;
       connection.onEvent((message) => {
         if (!driver.acceptPreviewFrame(message)) driver.enqueueEvent(message);
       });
       await connection.send("Target.setDiscoverTargets", { discover: true });
-      if (driver.multiPageEnabled && !usePlaywright) {
-        await connection.send("Target.setAutoAttach", {
-          autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
-        }).catch(() => undefined);
-      }
       const targets = await connection.send("Target.getTargets");
       const infos = Array.isArray(targets.targetInfos) ? targets.targetInfos : [];
       for (const value of infos) {
@@ -815,16 +996,27 @@ export class ChromeCdpDriver implements BrowserDriver {
       // page is registered before its CDP domains are ready, so wait for the
       // shared lifecycle queue before exposing the session as usable.
       await driver.eventQueue;
-      if (!driver.pagesById.size) {
+      if (!driver.pagesById.size && !returnPage) {
         const created = await connection.send("Target.createTarget", initialBrowserTargetRequest());
         const targetId = String(created.targetId ?? "");
         if (!targetId) throw new Error("browser did not create a page target");
         await driver.attachTarget({ targetId, type: "page", url: "about:blank", title: "" });
       }
       await driver.eventQueue;
+      if (returnPage) {
+        const page = driver.pagesById.get(returnPage.pageId);
+        if (!page?.initialized || page.targetId !== returnPage.targetId) throw new Error("The original browser tab is no longer available. The browser remains in manual mode.");
+        await connection.send("Page.bringToFront", {}, page.cdpSessionId);
+        await driver.eventQueue;
+        if (driver.pagesById.get(page.pageId) !== page) throw new Error("The original browser tab is no longer available. The browser remains in manual mode.");
+        driver.activePageId = page.pageId;
+        page.lastActivatedAt = Date.now();
+        page.isNew = false;
+      }
+      driver.returnPage = undefined;
       if (!driver.activePageId) driver.activateFallback();
       driver.emitPageEvent("page_activate", driver.activePageId, undefined, false, "initial");
-      if (usePlaywright) driver.playwright = await connectPlaywrightMechanics(connection);
+      driver.playwright = await connectPlaywrightMechanics(connection);
   }
 
   private enqueueEvent(message: CdpReply): void {
@@ -867,6 +1059,15 @@ export class ChromeCdpDriver implements BrowserDriver {
       if (pageId) this.removePage(pageId, "target_detached");
       return;
     }
+    if (message.method === "Runtime.exceptionThrown" && message.sessionId) {
+      const pageId = this.pageIdBySession.get(message.sessionId);
+      if (!pageId) return;
+      const details = params.exceptionDetails as {text?: string; exception?: {description?: string}} | undefined;
+      const text = details?.exception?.description ?? details?.text ?? "Uncaught JavaScript exception";
+      this.observations.console(pageId, "error", text);
+      this.onConsole("error", text);
+      return;
+    }
     if (message.method === "Runtime.consoleAPICalled" && message.sessionId) {
       const pageId = this.pageIdBySession.get(message.sessionId);
       if (!pageId) return;
@@ -879,6 +1080,7 @@ export class ChromeCdpDriver implements BrowserDriver {
         const value = item.value ?? item.description;
         return typeof value === "string" ? value : JSON.stringify(value);
       }).join(" ");
+      this.observations.console(pageId, level, text);
       this.onConsole(level, text);
       return;
     }
@@ -964,7 +1166,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     const openerTargetId = typeof info.openerId === "string" ? info.openerId : undefined;
     const openerPageId = openerTargetId ? this.pageIdByTarget.get(openerTargetId) : undefined;
     const page: ManagedBrowserPage = {
-      pageId: randomUUID(), targetId, cdpSessionId,
+      pageId: this.returnPage?.targetId === targetId ? this.returnPage.pageId : randomUUID(), targetId, cdpSessionId,
       ...(openerPageId ? { openerPageId } : {}),
       createdAt: Date.now(), initialized: false,
       url: typeof info.url === "string" ? info.url : "about:blank",
@@ -1020,6 +1222,8 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   private removePage(pageId: string, reason: string): void {
+    if (this.networkObservation?.pageId === pageId) void this.stopNetworkObservation();
+    if (this.observations.active(pageId)) this.observations.finish("page_closed");
     const page = this.pagesById.get(pageId);
     if (!page) return;
     void this.stopPreview(pageId);
@@ -1098,8 +1302,370 @@ export class ChromeCdpDriver implements BrowserDriver {
     return remote?.value as T;
   }
 
-  private evaluate<T>(expression: string, check?: () => void): Promise<T> {
-    return this.evaluateOn<T>(this.currentPage(), expression, true, check);
+  async bindGuardedHostedSubmit(plan: HostedSubmitPlan): Promise<GuardedFixtureBinding | undefined> {
+    this.hostedSubmitBinding = undefined;
+    await this.eventQueue;
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string; loaderId: string } };
+    };
+    if (new URL(frameTree.frame.url).origin !== new URL(plan.url).origin || this.currentPage() !== page) return undefined;
+    const id = randomUUID();
+    const { executionContextId: contextId } = await this.connection.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "ponderosa-guarded-hosted-submit",
+    }, page.cdpSessionId) as { executionContextId: number };
+    const serialized = JSON.stringify(plan);
+    const response = await this.connection.send("Runtime.evaluate", {
+      contextId, returnByValue: true,
+      expression: `(() => {
+        delete globalThis.ponderosaHostedSubmit;
+        const plan = JSON.parse(${JSON.stringify(serialized)});
+        const unique = (root, selector) => {
+          const nodes = root.querySelectorAll(selector);
+          return nodes.length === 1 ? nodes[0] : null;
+        };
+        const container = unique(document, plan.container);
+        if (!container || location.href !== plan.url) return false;
+        const button = unique(container, plan.submit);
+        const attachment = unique(container, plan.artifact.selector);
+        const fields = plan.fields.map(field => unique(container, field.selector));
+        const checkable = el => el instanceof HTMLInputElement && ["radio", "checkbox"].includes(el.type);
+        const supported = el => el instanceof HTMLTextAreaElement ||
+          (el instanceof HTMLSelectElement && !el.multiple) ||
+          (el instanceof HTMLInputElement && ["text", "email", "tel", "url", "search", "number", "date", "radio", "checkbox"].includes(el.type));
+        if (!(button instanceof HTMLButtonElement || (button instanceof HTMLInputElement && button.type === "submit")) ||
+            !(attachment instanceof HTMLInputElement && attachment.type === "file" && !attachment.multiple) ||
+            fields.some((el, i) => !supported(el) || checkable(el) !== ("checked" in plan.fields[i])) ||
+            new Set([attachment, button, ...fields]).size !== fields.length + 2) return false;
+        const unavailable = el => el.matches(":disabled") || el.closest("[inert],[aria-disabled=true]");
+        const identity = (el, includeText = false) => {
+          const shape = () => JSON.stringify([el.tagName, el.id, el.getAttribute("role"), el.getAttribute("type"), el.getAttribute("name"),
+            el.getAttribute("aria-label"), el.getAttribute("aria-labelledby"), el.getAttribute("aria-autocomplete"),
+            el.getAttribute("aria-controls"), includeText ? el.textContent?.trim() : null,
+            Array.from(el.labels || [], label => label.textContent)]);
+          const original = shape();
+          const labels = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean)
+            .map(id => [id, document.getElementById(id)]).map(([id, node]) => [id, node, node?.textContent]);
+          return () => shape() === original && labels.every(([id, node, text]) =>
+            node && document.getElementById(id) === node && node.textContent === text);
+        };
+        const boundCustom = new Set();
+        const bindChoice = assertion => {
+          const group = unique(container, assertion.group);
+          if (!group) return null;
+          const role = assertion.state;
+          const optionSelector = role === "pressed" ? "button[aria-pressed],[role=button][aria-pressed]" : "[role=" + role + "]";
+          const state = role === "pressed" ? "aria-pressed" : role === "option" ? "aria-selected" : "aria-checked";
+          const options = assertion.options.map(option => unique(group, option.selector));
+          const inventoryMatches = () => {
+            const actual = group.querySelectorAll(optionSelector);
+            return actual.length === options.length && options.every((el, i) => actual[i] === el);
+          };
+          if (!inventoryMatches() || options.includes(button) ||
+              options.some(el => boundCustom.has(el) || !["true", "false"].includes(el.getAttribute(state)) ||
+                (el.matches("input,select,textarea") && (!checkable(el) || !fields.includes(el))))) return null;
+          for (const el of options) boundCustom.add(el);
+          const sameGroup = identity(group), sameOptions = options.map(el => identity(el, true));
+          return () => unique(container, assertion.group) === group && sameGroup() && !unavailable(group) &&
+            inventoryMatches() && assertion.options.every((option, i) => {
+              const el = options[i];
+              return unique(group, option.selector) === el && sameOptions[i]() && !unavailable(el) &&
+                !el.closest("[hidden],[aria-hidden=true]") &&
+                el.getAttribute(state) === String(option.selected) && (!checkable(el) || el.checked === option.selected);
+            });
+        };
+        const bindAutocomplete = assertion => {
+          const widget = unique(container, assertion.widget);
+          if (!widget) return null;
+          const input = unique(widget, assertion.input);
+          const expected = assertion.commitment;
+          const marker = unique(widget, expected.selector);
+          if (!(input instanceof HTMLInputElement) || !["text", "search"].includes(input.type) ||
+              input.getAttribute("role") !== "combobox" || !marker || marker === input || marker === button ||
+              boundCustom.has(input) || boundCustom.has(marker)) return null;
+          const listbox = expected.kind === "option" ? marker.closest("[role=listbox]") : null;
+          if (expected.kind === "option" && (!listbox || !widget.contains(listbox) || !listbox.id ||
+              !(input.getAttribute("aria-controls") || "").split(/\\s+/).includes(listbox.id) ||
+              marker.getAttribute("role") !== "option")) return null;
+          const sameListbox = listbox && identity(listbox);
+          const readCommitment = () => {
+            if (expected.kind === "hidden-value") {
+              return marker instanceof HTMLInputElement && marker.type === "hidden" ? marker.value : null;
+            }
+            if (expected.kind === "option") {
+              if (marker.closest("[role=listbox]") !== listbox || !sameListbox() ||
+                  marker.getAttribute("aria-selected") !== "true" ||
+                  listbox.querySelectorAll('[role=option][aria-selected=true]').length !== 1) return null;
+              return marker.getAttribute("data-value") || marker.id;
+            }
+            return marker.getClientRects().length && !marker.closest("[hidden],[aria-hidden=true],[inert],[role=listbox]")
+              ? marker.getAttribute("data-value") : null;
+          };
+          if (expected.kind === "hidden-value" && !(marker instanceof HTMLInputElement && marker.type === "hidden")) return null;
+          if (expected.kind === "chip" && (!marker.hasAttribute("data-value") || marker.matches("input,textarea,select"))) return null;
+          boundCustom.add(input);
+          boundCustom.add(marker);
+          const sameWidget = identity(widget), sameInput = identity(input), sameMarker = identity(marker, expected.kind !== "hidden-value");
+          return () => unique(container, assertion.widget) === widget && sameWidget() &&
+            unique(widget, assertion.input) === input && sameInput() && !unavailable(input) &&
+            unique(widget, expected.selector) === marker && sameMarker() && !unavailable(marker) &&
+            input.getAttribute("aria-expanded") === "false" && input.value === assertion.value &&
+            readCommitment() === expected.value;
+        };
+        const assertions = (plan.assertions || []).map(assertion =>
+          assertion.kind === "choice" ? bindChoice(assertion) : bindAutocomplete(assertion));
+        if (assertions.some(verify => !verify)) return false;
+        const form = button.form;
+        const controls = () => [...container.querySelectorAll("input,select,textarea")].filter(el =>
+          !(el instanceof HTMLInputElement && ["hidden", "button", "reset", "submit", "image"].includes(el.type)));
+        const inventory = controls();
+        if (form && inventory.some(el => el.form !== form)) return false;
+        const shape = el => JSON.stringify([el.tagName, el.type, el.name, el.required, el.multiple,
+          el.getAttribute("aria-label"), el.getAttribute("aria-labelledby"), el.getAttribute("aria-required"),
+          checkable(el) ? el.value : null, Array.from(el.labels || [], label => label.textContent),
+          el instanceof HTMLSelectElement ? Array.from(el.options, option => [option.value, option.text, option.disabled]) : null]);
+        const shapes = inventory.map(shape);
+        const buttonShape = () => JSON.stringify([button.type, button.textContent?.trim(), button.getAttribute("aria-label"),
+          button instanceof HTMLInputElement ? button.value : null, button.getAttribute("formaction"), button.getAttribute("formmethod"),
+          button.getAttribute("formtarget"), button.getAttribute("formenctype"), form?.action, form?.method, form?.target, form?.enctype]);
+        const caption = buttonShape();
+        const verify = () => {
+          if (location.href !== plan.url || unique(document, plan.container) !== container ||
+              unique(container, plan.submit) !== button || button.form !== form || buttonShape() !== caption ||
+              unique(container, plan.artifact.selector) !== attachment ||
+              button.matches(":disabled,[aria-disabled=true]") || attachment.matches(":disabled") ||
+              button.closest("[inert],[hidden]") || !button.getClientRects().length ||
+              (plan.ready && !unique(container, plan.ready))) return false;
+          const current = controls();
+          if (current.length !== inventory.length || current.some((el, i) => el !== inventory[i] || shape(el) !== shapes[i])) return false;
+          if (form?.matches(":invalid") || container.querySelector(":invalid,[aria-invalid=true]")) return false;
+          const unapproved = form ? new Set([...current, ...form.elements]) : current;
+          if ([...unapproved].some(el => supported(el) || (el instanceof HTMLInputElement && el.type === "file")
+              ? !el.matches(":disabled") && el !== attachment && !fields.includes(el) && !boundCustom.has(el) &&
+                  (el.required || (checkable(el) ? el.checked : el.value))
+              : el.matches("[required],[aria-required=true]"))) return false;
+          return assertions.every(check => check()) && plan.fields.every((field, i) => {
+            const el = fields[i];
+            return unique(container, field.selector) === el && !el.matches(":disabled,:read-only:not(select):not([type=radio]):not([type=checkbox])") &&
+              el.value === field.value && (!checkable(el) || el.checked === field.checked);
+          });
+        };
+        globalThis.ponderosaHostedSubmit = { id: ${JSON.stringify(id)}, attachment, button, verify };
+        return true;
+      })()`,
+    }, page.cdpSessionId) as { result?: { value?: boolean } };
+    if (response.result?.value !== true || this.currentPage() !== page) return undefined;
+    this.hostedSubmitBinding = { id, page, contextId, frameId: frameTree.frame.id, loaderId: frameTree.frame.loaderId,
+      plan: serialized };
+    return { id, pageId: page.pageId };
+  }
+
+  async submitGuardedHosted(input: HostedSubmitDispatch, check?: () => void): Promise<HostedSubmitResult> {
+    await this.eventQueue;
+    const binding = this.hostedSubmitBinding;
+    if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
+        binding.page !== this.currentPage() || binding.plan !== JSON.stringify(input.plan)) return { status: "blocked" };
+    this.hostedSubmitBinding = undefined;
+    const evaluate = async (expression: string) => {
+      check?.();
+      if (binding.page !== this.currentPage() || Date.now() >= input.expiresAt) throw new Error("Guarded browser authority changed.");
+      const response = await this.connection.send("Runtime.evaluate", {
+        contextId: binding.contextId, returnByValue: true, awaitPromise: true, userGesture: true, expression,
+      }, binding.page.cdpSessionId) as { result?: { value?: unknown } };
+      return response.result?.value;
+    };
+    if (await evaluate(`(async () => {
+      const bound = globalThis.ponderosaHostedSubmit;
+      if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify()) return false;
+      const expected = ${JSON.stringify(input.file)};
+      const file = bound.attachment.files?.[0];
+      if (bound.attachment.files?.length !== 1 || !file || file.name !== expected.name ||
+          file.size !== expected.size || file.type !== expected.mediaType) return false;
+      const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      if (Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("") !==
+          ${JSON.stringify(input.plan.artifact.sha256)}) return false;
+      bound.verifiedFile = file;
+      return true;
+    })()`) !== true) return { status: "blocked" };
+    const checkDocument = () => {
+      check?.();
+      if (binding.page !== this.currentPage()) throw new Error("Guarded browser page changed.");
+    };
+    if (input.observe && this.networkObservation?.listening) {
+      this.networkObservation.buffer.interrupt();
+      await this.finishNetworkObservation();
+    }
+    const observer = input.observe && binding.loaderId ? await armHostedResponse(this.connection, input.observe, {
+      sessionId: binding.page.cdpSessionId, frameId: binding.frameId, loaderId: binding.loaderId, contextId: binding.contextId,
+      pageId: binding.page.pageId, documentUrl: input.plan.url, attemptId: input.attemptId, packetSha256: input.packetSha256,
+    }, input.expiresAt, checkDocument) : undefined;
+    try {
+      const dispatched = await evaluate(`(() => {
+        const bound = globalThis.ponderosaHostedSubmit;
+        delete globalThis.ponderosaHostedSubmit;
+        if (bound?.id !== ${JSON.stringify(binding.id)} || !bound.verify() ||
+            bound.attachment.files?.length !== 1 || bound.attachment.files[0] !== bound.verifiedFile ||
+            Date.now() >= ${input.expiresAt}) return false;
+        bound.button.scrollIntoView({ block: "center", inline: "nearest" });
+        const rect = bound.button.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        if (!bound.button.contains(hit)) return false;
+        const clickAt = performance.timeOrigin + performance.now();
+        bound.button.click();
+        return ${observer ? "clickAt" : "true"};
+      })()`);
+      check?.();
+      if (dispatched === true) return { status: "dispatched" };
+      if (typeof dispatched !== "number" || !Number.isFinite(dispatched)) return { status: "blocked" };
+      const observation = await observer?.finish(dispatched);
+      return { status: "dispatched", ...(observation ? { observation } : {}) };
+    } finally { observer?.close(); }
+  }
+
+  private async installRuntimeForm(input: RuntimeFormBrowserInput) {
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string }; childFrames?: unknown[] };
+    };
+    if (this.pagesById.size !== 1 || frameTree.frame.url !== "about:blank" || frameTree.childFrames?.length) {
+      throw new Error("Guarded preparation must start before any document is loaded.");
+    }
+    const guard = new RuntimeFormBrowser(this.connection, page.cdpSessionId, frameTree.frame.id, page.pageId, input);
+    this.runtimeForm = guard;
+    await guard.start();
+  }
+
+  private guardedRuntimeForm(): RuntimeFormBrowser {
+    if (!this.runtimeForm || this.closing || this.pagesById.size !== 1 || this.currentPage().pageId !== this.runtimeForm.pageId) {
+      throw new Error("The guarded form tab changed.");
+    }
+    return this.runtimeForm;
+  }
+
+  async runtimeFormState() { return this.guardedRuntimeForm().state(); }
+  async runtimeFormAttach(selector: string) { return this.guardedRuntimeForm().attach(selector); }
+  async runtimeFormBind(mapping: RuntimeFormMapping) { return this.guardedRuntimeForm().bind(mapping); }
+  async runtimeFormVerify(binding: RuntimeFormBinding) { return this.guardedRuntimeForm().verify(binding); }
+
+  private guardedTarget(target: GuardedFixtureTarget): boolean {
+    const origin = guardedFixtureOrigin(process.env.PONDEROSA_GUARDED_FIXTURE_ORIGIN);
+    return Boolean(origin && /^[a-zA-Z0-9_-]{1,120}$/u.test(target.postingId) &&
+      (target.transport === "native") === (process.env.PONDEROSA_GUARDED_FIXTURE_TRANSPORT === "native") &&
+      target.postingUrl === `${origin}/postings/${target.postingId}` && target.destination === `${target.postingUrl}/submit`);
+  }
+
+  fixturePreparationSealed(): boolean { return this.fixtureSealed; }
+
+  async bindGuardedFixture(target: GuardedFixtureTarget): Promise<GuardedFixtureBinding | undefined> {
+    if (this.fixtureSealed || !this.guardedTarget(target)) return undefined;
+    await this.eventQueue;
+    const page = this.currentPage();
+    const { frameTree } = await this.connection.send("Page.getFrameTree", {}, page.cdpSessionId) as {
+      frameTree: { frame: { id: string; url: string }; childFrames?: unknown[] };
+    };
+    if (frameTree.frame.url !== target.postingUrl || frameTree.childFrames?.length || this.currentPage() !== page) return undefined;
+    const id = randomUUID();
+    const { executionContextId: contextId } = await this.connection.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "ponderosa-guarded-fixture",
+    }, page.cdpSessionId) as { executionContextId: number };
+    if (this.currentPage() !== page) return undefined;
+    const result = await this.connection.send("Runtime.evaluate", {
+      contextId,
+      expression: `(() => {
+        const target = ${JSON.stringify(target)};
+        const form = document.forms.length === 1 && document.forms[0];
+        if (location.href !== target.postingUrl || window.frames.length || !form ||
+            form.dataset.ponderosaFixture !== target.postingId || form.method !== "post" ||
+            form.action !== target.destination || form.target) return false;
+        if (target.transport === "native" && (
+          form.enctype !== "multipart/form-data" || document.querySelector("script,iframe,frame,object,embed") ||
+          document.head.firstElementChild?.getAttribute("http-equiv") !== "Content-Security-Policy" ||
+          document.head.firstElementChild?.getAttribute("content") !== ${JSON.stringify(nativeFixturePolicy(target.destination))}
+        )) return false;
+        const buttons = form.querySelectorAll('button[type="submit"]');
+        if (target.transport === "native" && buttons.length !== 1) return false;
+        globalThis.ponderosaFixtureBinding = { id: ${JSON.stringify(id)}, form, button: buttons[0], controls: [...form.elements].filter(element => element.name) };
+        return true;
+      })()`,
+      returnByValue: true,
+    }, page.cdpSessionId) as { result?: { value?: boolean } };
+    if (result.result?.value !== true || this.currentPage() !== page) return undefined;
+    this.fixtureBinding = { id, page, contextId, frameId: frameTree.frame.id, target };
+    return { id, pageId: page.pageId };
+  }
+
+  async submitGuardedFixture(input: GuardedFixtureDispatch, check?: () => void): Promise<GuardedFixtureResult> {
+    if (!this.guardedTarget(input) || (input.prepareOnly && input.transport !== "native")) return { status: "blocked" };
+    await this.eventQueue;
+    const binding = this.fixtureBinding;
+    if (!binding || binding.id !== input.binding.id || binding.page.pageId !== input.binding.pageId ||
+        binding.page !== this.currentPage() || binding.target.postingUrl !== input.postingUrl) return { status: "blocked" };
+    const verify = () => {
+      check?.();
+      if (this.closing || this.currentPage() !== binding.page || this.pagesById.size !== 1) throw new Error("Guarded fixture page changed.");
+    };
+    const staged = this.stagedFixture;
+    if (staged) {
+      if (input.prepareOnly || staged.bindingId !== binding.id || staged.packetSha256 !== input.packetSha256) {
+        return { status: "blocked" };
+      }
+      verify();
+      staged.authorize(verify);
+      return staged.result;
+    }
+    if (input.prepareOnly) {
+      this.fixtureSealed = true;
+      let signalReady!: (result: GuardedFixtureResult) => void;
+      let authorize!: (check: (() => void) | undefined) => void;
+      const ready = new Promise<GuardedFixtureResult>(resolve => { signalReady = resolve; });
+      const authorization = new Promise<(() => void) | undefined>(resolve => { authorize = resolve; });
+      const result = submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+        binding.frameId, binding.contextId, input, verify, { authorization, ready: () => signalReady({ status: "prepared" }) })
+        .finally(() => {
+          this.stagedFixture = undefined;
+          if (this.fixtureBinding === binding) this.fixtureBinding = undefined;
+        });
+      this.stagedFixture = { bindingId: binding.id, packetSha256: input.packetSha256, authorize, result };
+      return Promise.race([ready, result]);
+    }
+    this.fixtureBinding = undefined;
+    if (input.transport === "native") return submitNativeGuardedFixture(this.connection, binding.page.cdpSessionId,
+      binding.frameId, binding.contextId, input, verify);
+    check?.();
+    const expected = {
+      bindingId: input.binding.id, postingUrl: input.postingUrl, postingId: input.postingId, destination: input.destination, fields: input.fields,
+    };
+    const result = await this.connection.send("Runtime.evaluate", {
+      contextId: binding.contextId,
+      returnByValue: true,
+      expression: `(() => {
+        const input = JSON.parse(${JSON.stringify(JSON.stringify(expected))});
+        const bound = globalThis.ponderosaFixtureBinding;
+        delete globalThis.ponderosaFixtureBinding;
+        const form = bound?.form;
+        if (!form || bound.id !== input.bindingId || location.href !== input.postingUrl ||
+            window.frames.length || document.forms.length !== 1 || document.forms[0] !== form ||
+            form.dataset.ponderosaFixture !== input.postingId || form.method !== "post" ||
+            form.action !== input.destination || form.target) return false;
+        const entries = Object.entries(input.fields);
+        const controls = Array.from(form.elements).filter(element => element.name);
+        return controls.length === entries.length && entries.every(([name, value]) => {
+          const matching = controls.filter(element => element.name === name);
+          const element = matching[0];
+          return matching.length === 1 && !element.matches(":disabled") &&
+            (element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement &&
+              ["text", "email", "tel", "url", "search"].includes(element.type))) && element.value === value;
+        });
+      })()`,
+    }, binding.page.cdpSessionId) as { result?: { value?: boolean } };
+    if (result.result?.value !== true || this.currentPage() !== binding.page) return { status: "blocked" };
+    check?.();
+
+    // Chrome can retry a POST when its connection drops. The inert fixture uses
+    // one fresh host HTTP connection after document and form verification.
+    const body = JSON.stringify({ attemptId: input.attemptId, packetSha256: input.packetSha256,
+      postingId: input.postingId, fields: input.fields, artifact: input.artifact });
+    return sendGuardedFixtureOnce(input, Buffer.from(body), "application/json");
   }
 
   async pages(): Promise<BrowserPagesInfo> {
@@ -1112,6 +1678,7 @@ export class ChromeCdpDriver implements BrowserDriver {
     await this.eventQueue;
     const page = this.pagesById.get(pageId);
     if (!page || !page.initialized) throw new BrowserDriverActionError("page_not_found");
+    if (this.networkObservation && this.networkObservation.pageId !== pageId) await this.stopNetworkObservation();
     this.activePageId = pageId; page.lastActivatedAt = Date.now(); page.isNew = false;
     this.clearPendingChooser("page_switched");
     this.emitPageEvent("page_activate", pageId, page.openerPageId, false, "explicit");
@@ -1134,17 +1701,12 @@ export class ChromeCdpDriver implements BrowserDriver {
     const page = this.currentPage();
     await this.clearUploadedFiles(page.pageId);
     this.clearPendingChooser("navigation");
-    if (this.playwright) {
-      await (await this.playwright.page(page.targetId)).goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      return this.refreshPage(page);
-    }
-    await this.connection.send("Page.navigate", { url }, page.cdpSessionId);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await (await this.playwright.page(page.targetId)).goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
     return this.refreshPage(page);
   }
 
   async inspect(regionSelector?: string): Promise<string> {
-    return this.playwright ? this.playwright.run(check => this.inspectPage(regionSelector, check), 20_000) : this.inspectPage(regionSelector);
+    return this.playwright.run(check => this.inspectPage(regionSelector, check), 20_000);
   }
 
   private async inspectPage(regionSelector?: string, check?: () => void): Promise<string> {
@@ -1159,15 +1721,9 @@ export class ChromeCdpDriver implements BrowserDriver {
         changedRegions: [{ id: regionSelector, kind: "requested", text: redactBrowserText(text.slice(0, 4200)), truncated: text.length > 4200, originalCharacters: text.length }],
         _ponderosa: { scope: "requested_frame_region" } });
     }
-    const snapshot = await this.evaluate<{
-      url: string;
-      title: string;
-      viewport: { width: number; height: number; scrollX: number; scrollY: number };
-      regions: Array<{ id: string; kind: string; label: string; text: string; truncated: boolean; originalCharacters: number }>;
-      controls: Array<Record<string, string | number | boolean | null>>;
-      requestedRegion: { selector: string | null; error: string | null };
-      truncation: { regionCharacters: number; regionLimit: number; controlsReturned: number; controlLimit: number };
-    }>(`(() => {
+    const current = await this.playwright.page(page.targetId);
+    check?.();
+    const projection = await current.mainFrame().evaluateHandle(`(() => {
       const requestedSelector = ${JSON.stringify(regionSelector ?? null)};
       const REGION_LIMIT = 4200;
       const CONTROL_LIMIT = 80;
@@ -1273,14 +1829,15 @@ export class ChromeCdpDriver implements BrowserDriver {
       let requestedRoot = null;
       if (requestedSelector) {
         try {
-          requestedRoot = document.querySelector(requestedSelector);
+          const matches = document.querySelectorAll(requestedSelector);
+          requestedRoot = matches.length === 1 ? matches[0] : null;
           if (requestedRoot && !rendered(requestedRoot)) {
             requestedRoot = null;
             requestedRegionError = 'selector_not_visible';
           } else if (requestedRoot) {
-            regionRoots.push({ root: requestedRoot, kind: 'requested', id: 'requested:' + requestedSelector, label: requestedSelector, visibleOnly: false });
+            regionRoots.unshift({ root: requestedRoot, kind: 'requested', id: 'requested:' + requestedSelector, label: requestedSelector, visibleOnly: false });
           } else {
-            requestedRegionError = 'selector_not_found';
+            requestedRegionError = matches.length ? 'selector_ambiguous' : document.readyState === 'loading' ? 'document_loading' : 'selector_not_found';
           }
         } catch {
           requestedRegionError = 'invalid_selector';
@@ -1289,10 +1846,10 @@ export class ChromeCdpDriver implements BrowserDriver {
       const regions = regionRoots.map((entry) => ({ id: entry.id, kind: entry.kind, label: entry.label, ...textFrom(entry.root, entry.visibleOnly) }));
       const controlSelector = 'a[href],button,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=checkbox],[role=menuitem],[role=tab],[role=combobox],[role=option],[role=radio],[role=switch],[role=spinbutton],[role=slider],[tabindex]';
       const controlRoot = requestedRoot || document;
-      const controls = [...(requestedRoot?.matches(controlSelector) ? [requestedRoot] : []), ...controlRoot.querySelectorAll(controlSelector)]
+      const elements = [...(requestedRoot?.matches(controlSelector) ? [requestedRoot] : []), ...controlRoot.querySelectorAll(controlSelector)]
         .filter(requestedRoot ? rendered : intersectsViewport)
-        .slice(0, CONTROL_LIMIT)
-        .map((el) => {
+        .slice(0, CONTROL_LIMIT);
+      const controls = elements.map((el) => {
           const identity = stableSelector(el);
           const rect = el.getBoundingClientRect();
           const valueRedacted = el instanceof HTMLInputElement && el.type === 'password';
@@ -1310,9 +1867,11 @@ export class ChromeCdpDriver implements BrowserDriver {
             x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height),
           };
         });
-      return {
+      return { elements, snapshot: {
         url: location.href,
         title: document.title || '',
+        documentReadyState: document.readyState,
+        fragmentTargetPresent: Boolean(document.querySelector(':target')),
         viewport,
         regions,
         controls,
@@ -1323,101 +1882,140 @@ export class ChromeCdpDriver implements BrowserDriver {
           controlsReturned: controls.length,
           controlLimit: CONTROL_LIMIT,
         },
+      } };
+    })()`);
+    const buttons: typeof this.inspectedApplicationButtons = new Map();
+    let published = false;
+    try {
+      const snapshot = await projection.evaluate(result => (result as { snapshot: unknown }).snapshot) as {
+        url: string;
+        title: string;
+        documentReadyState: string;
+        fragmentTargetPresent: boolean;
+        viewport: { width: number; height: number; scrollX: number; scrollY: number };
+        regions: Array<{ id: string; kind: string; label: string; text: string; truncated: boolean; originalCharacters: number }>;
+        controls: Array<Record<string, string | number | boolean | null>>;
+        requestedRegion: { selector: string | null; error: string | null };
+        truncation: { regionCharacters: number; regionLimit: number; controlsReturned: number; controlLimit: number };
       };
-    })()`, check);
-    check?.();
-
-    const encodedRegions: Record<string, string> = {};
-    const regionCharacters: Record<string, number> = {};
-    for (const region of snapshot.regions) {
-      encodedRegions[region.id] = JSON.stringify(region);
-      regionCharacters[region.id] = encodedRegions[region.id]!.length;
-    }
-    const previous = this.inspectionCache.get(page.pageId);
-    const changed = snapshot.regions.filter((region) => previous?.regions[region.id] !== encodedRegions[region.id]);
-    const unchangedRegionIds = snapshot.regions
-      .filter((region) => previous?.regions[region.id] === encodedRegions[region.id])
-      .map((region) => region.id);
-    const removedRegionIds = previous
-      ? Object.keys(previous.regions).filter((id) => !(id in encodedRegions))
-      : [];
-    const uncachedCharacters = changed.reduce((sum, region) => sum + regionCharacters[region.id]!, 0);
-    const cachedCharacters = unchangedRegionIds.reduce((sum, id) => sum + (regionCharacters[id] ?? 0), 0);
-    // Stage inspection state until every awaited read has passed the same fence.
-    const frameReferences = new Map(this.frameReferences);
-
-    const frameControls: Array<Record<string, unknown>> = [];
-    const frames: Array<{ selector: string; url: string }> = [];
-    if (this.playwright) {
-      for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
-      const current = await this.playwright.page(page.targetId);
       check?.();
-      // The top document is already represented by the CDP snapshot. Asking
-      // Playwright to enumerate it again can stall while a new popup settles.
-      for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
-        check?.();
-        if (frameControls.length >= 80) break;
-        let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
-        if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
-        frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
-        const controls = await frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
-          index, tag: element.tagName.toLowerCase(), id: element.id,
-          name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
-          type: element.getAttribute('type') ?? '',
-        }))).catch(() => []);
-        check?.();
-        for (const control of controls.slice(0, 80 - frameControls.length)) {
-          const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
-          frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
+      for (const [index, control] of snapshot.controls.entries()) {
+        const name = control.name || control.text;
+        if (snapshot.requestedRegion.error || control.addressable || control.tag !== "button" ||
+            (control.role && control.role !== "button") || control.disabled || typeof name !== "string" ||
+            !/^(?:submit|send)(?: (?:my|the))? application$/i.test(name)) continue;
+        const handle = await projection.evaluateHandle((result, index) => (result as { elements: unknown[] }).elements[index], index);
+        const element = handle.asElement();
+        if (!element) {
+          await handle.dispose();
+          continue;
+        }
+        const target = "inspected:" + randomUUID();
+        try {
+          await this.validateInspectedButton(current.mainFrame(), element, name, snapshot.url, regionSelector);
+          check?.();
+          buttons.set(target, { element, name, pageId: page.pageId, url: snapshot.url, regionSelector });
+          Object.assign(control, { controlId: target, selector: target, identityKind: "inspected-button", addressable: true });
+        } catch (error) {
+          check?.();
+          if (!(error instanceof BrowserDriverActionError)) throw error;
+        } finally {
+          if (!buttons.has(target)) await element.dispose().catch(() => {});
         }
       }
-    }
-    check?.();
-    this.inspectionCache.set(page.pageId, { regions: encodedRegions, characters: regionCharacters });
-    this.frameReferences.clear();
-    for (const [key, value] of frameReferences) this.frameReferences.set(key, value);
-    return JSON.stringify({
-      frames,
-      frameControls,
-      url: snapshot.url,
-      title: snapshot.title,
-      viewport: snapshot.viewport,
-      mode: previous ? (changed.length || removedRegionIds.length ? "incremental" : "unchanged") : "full",
-      changedRegions: changed,
-      unchangedRegionIds,
-      removedRegionIds,
-      controls: snapshot.controls,
-      requestedRegion: snapshot.requestedRegion,
-      truncation: snapshot.truncation,
-      contextUsage: {
-        uncachedCharacters,
-        cachedCharacters,
-        returnedCharacters: JSON.stringify(changed).length + JSON.stringify(snapshot.controls).length,
-      },
-      _ponderosa: {
-        scope: regionSelector ? "requested_region" : "visible_viewport",
-        stableControlIdentity: true,
-        offscreenContentOmitted: !regionSelector,
-        unchangedRegionsOmitted: Boolean(previous),
-      },
-    }, null, 2);
-  }
 
-  private async selectorPoint(selector: string): Promise<{ x: number; y: number }> {
-    const result = await this.evaluate<{ status: "ok"; x: number; y: number } | { status: "invalid_selector" | "selector_not_found" | "selector_ambiguous" | "selector_not_interactable" }>(`(async () => {
-      let matches; try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return {status:'invalid_selector'}; }
-      if (!matches.length) return {status:'selector_not_found'};
-      if (matches.length > 1) return {status:'selector_ambiguous'};
-      const el = matches[0]; el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (!el.isConnected) return {status:'selector_not_found'};
-      const r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
-      const hit=document.elementFromPoint(x,y);
-      if (!r.width || !r.height || !hit || (hit!==el && !el.contains(hit))) return {status:'selector_not_interactable'};
-      return {status:'ok',x,y};
-    })()`);
-    if (result.status !== "ok") throw new BrowserDriverActionError(result.status);
-    return { x: result.x, y: result.y };
+      const encodedRegions: Record<string, string> = {};
+      const regionCharacters: Record<string, number> = {};
+      for (const region of snapshot.regions) {
+        encodedRegions[region.id] = JSON.stringify(region);
+        regionCharacters[region.id] = encodedRegions[region.id]!.length;
+      }
+      const previous = this.inspectionCache.get(page.pageId);
+      const changed = snapshot.regions.filter((region) => region.kind === "requested" || previous?.regions[region.id] !== encodedRegions[region.id]);
+      const unchangedRegionIds = snapshot.regions
+        .filter((region) => region.kind !== "requested" && previous?.regions[region.id] === encodedRegions[region.id])
+        .map((region) => region.id);
+      const removedRegionIds = previous
+        ? Object.keys(previous.regions).filter((id) => !(id in encodedRegions))
+        : [];
+      const uncachedCharacters = changed.reduce((sum, region) => sum + regionCharacters[region.id]!, 0);
+      const cachedCharacters = unchangedRegionIds.reduce((sum, id) => sum + (regionCharacters[id] ?? 0), 0);
+      // Stage inspection state until every awaited read has passed the same fence.
+      const frameReferences = new Map(this.frameReferences);
+
+      const frameControls: Array<Record<string, unknown>> = [];
+      const frames: Array<{ selector: string; url: string }> = [];
+      let frameControlsTimedOut = false;
+      for (const [key, value] of frameReferences) if (value.frame.isDetached() || value.frame.url() !== value.url) frameReferences.delete(key);
+      // The top document is already represented by the snapshot. Asking
+      // Playwright to enumerate it again can stall while a new popup settles.
+      // Child-frame enrichment is optional. Several stalled frame commands
+      // must not exhaust the overall inspection deadline after the main page was read.
+      let frameTimer: ReturnType<typeof setTimeout> | undefined;
+      const frameBudget = new Promise<undefined>(resolve => { frameTimer = setTimeout(() => resolve(undefined), 1_000); });
+      try {
+        for (const frame of current.frames().filter(frame => frame !== current.mainFrame()).slice(0, 10)) {
+          check?.();
+          if (frameControls.length >= 80) break;
+          let reference = [...frameReferences].find(([, value]) => value.frame === frame && value.targetId === page.targetId)?.[0];
+          if (!reference) { reference = randomUUID(); frameReferences.set(reference, { frame, targetId: page.targetId, url: frame.url() }); }
+          frames.push({ selector: `frame:${reference} >> body`, url: redactBrowserText(frame.url()) });
+          const controls = await Promise.race([frame.locator('input, textarea, select, button, [contenteditable="true"]').evaluateAll(elements => elements.slice(0, 80).map((element, index) => ({
+            index, tag: element.tagName.toLowerCase(), id: element.id,
+            name: element.getAttribute('name') ?? '', label: element.getAttribute('aria-label') ?? element.getAttribute('placeholder') ?? (element.tagName === 'BUTTON' ? element.textContent?.slice(0, 120) : '') ?? '',
+            type: element.getAttribute('type') ?? '',
+          }))).catch(() => []), frameBudget]);
+          check?.();
+          if (!controls) {
+            frameControlsTimedOut = true;
+            break;
+          }
+          for (const control of controls.slice(0, 80 - frameControls.length)) {
+            const selector = `:nth-match(input, textarea, select, button, [contenteditable="true"], ${control.index + 1})`;
+            frameControls.push({ ...control, selector: `frame:${reference} >> ${selector}`, frameUrl: redactBrowserText(frame.url()), value: undefined });
+          }
+        }
+      } finally {
+        clearTimeout(frameTimer);
+      }
+      check?.();
+      for (const button of this.inspectedApplicationButtons.values()) void button.element.dispose().catch(() => {});
+      this.inspectedApplicationButtons = buttons;
+      published = true;
+      this.inspectionCache.set(page.pageId, { regions: encodedRegions, characters: regionCharacters });
+      this.frameReferences.clear();
+      for (const [key, value] of frameReferences) this.frameReferences.set(key, value);
+      return JSON.stringify({
+        frames,
+        frameControls,
+        url: snapshot.url,
+        title: snapshot.title,
+        documentReadyState: snapshot.documentReadyState,
+        fragmentTargetPresent: snapshot.fragmentTargetPresent,
+        viewport: snapshot.viewport,
+        mode: previous ? (changed.length || removedRegionIds.length ? "incremental" : "unchanged") : "full",
+        changedRegions: changed,
+        unchangedRegionIds,
+        removedRegionIds,
+        controls: snapshot.controls,
+        requestedRegion: snapshot.requestedRegion,
+        truncation: { ...snapshot.truncation, ...(frameControlsTimedOut ? { frameControlsTimedOut } : {}) },
+        contextUsage: {
+          uncachedCharacters,
+          cachedCharacters,
+          returnedCharacters: JSON.stringify(changed).length + JSON.stringify(snapshot.controls).length,
+        },
+        _ponderosa: {
+          scope: regionSelector ? "requested_region" : "visible_viewport",
+          stableControlIdentity: true,
+          offscreenContentOmitted: !regionSelector,
+          unchangedRegionsOmitted: Boolean(previous),
+        },
+      }, null, 2);
+    } finally {
+      void projection.dispose().catch(() => {});
+      if (!published) for (const button of buttons.values()) void button.element.dispose().catch(() => {});
+    }
   }
 
   private markInteraction(): void {
@@ -1428,105 +2026,151 @@ export class ChromeCdpDriver implements BrowserDriver {
     };
   }
 
+  private async inspectedButton(selector: string, page: ManagedBrowserPage, check?: () => void) {
+    const target = this.inspectedApplicationButtons.get(selector);
+    if (!target || target.pageId !== page.pageId || target.url !== page.url) {
+      throw new BrowserDriverActionError("selector_not_found");
+    }
+    const { element, name } = target;
+    const current = await this.playwright.page(page.targetId);
+    await this.validateInspectedButton(current.mainFrame(), element, name, target.url, target.regionSelector);
+    check?.();
+    return element;
+  }
+
+  private async validateInspectedButton(
+    frame: import("playwright-core").Frame, element: import("playwright-core").ElementHandle, name: string, url: string, regionSelector?: string,
+  ): Promise<void> {
+    // Role/name checks may reject the retained node but can never select a different one.
+    const locator = frame.getByRole("button", { name, exact: true });
+    try {
+      const matches = await this.playwright.run(() => locator.count(), 1000);
+      if (matches > 1) throw new BrowserDriverActionError("selector_ambiguous");
+      if (!matches || !await locator.evaluate((candidate, { element, url, regionSelector }) => {
+        if (candidate !== element || candidate.ownerDocument.URL !== url) return false;
+        if (!regionSelector) return true;
+        const regions = candidate.ownerDocument.querySelectorAll(regionSelector);
+        return regions.length === 1 && regions[0]!.contains(candidate);
+      }, { element, url, regionSelector }, { timeout: 1000 })) {
+        throw new BrowserDriverActionError("selector_not_found");
+      }
+      if (!await element.isEnabled() || !await element.isVisible()) {
+        throw new BrowserDriverActionError("selector_not_interactable");
+      }
+    } catch (error) {
+      if (error instanceof BrowserDriverActionError) throw error;
+      throw new BrowserDriverActionError("selector_not_found");
+    }
+  }
+
   async click(selector: string): Promise<BrowserPageInfo> {
-    if (!this.playwright) return this.clickPage(selector);
     try { return await this.playwright.run(check => this.clickPage(selector, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("click_unconfirmed"); }
   }
 
+  async clickBoundSubmission(
+    selector: string, target: { pageId: string; url: string }, checkAuthority?: () => void,
+  ): Promise<BrowserPageInfo> {
+    return this.playwright.run(async deadline => {
+      const page = this.currentPage();
+      if (page.pageId !== target.pageId || page.url !== target.url) throw new BrowserDriverActionError("page_not_found");
+      const current = await this.playwright.page(page.targetId);
+      const check = () => {
+        deadline();
+        checkAuthority?.();
+        if (this.currentPage() !== page || current.url() !== target.url) throw new BrowserDriverActionError("page_not_found");
+      };
+      check();
+      const inspected = selector.startsWith("inspected:");
+      const element = inspected ? await this.inspectedButton(selector, page, check) :
+        await (await this.uniqueActionLocator(selector, check)).elementHandle({ timeout: 5_000 });
+      try {
+        check();
+        if (await element.ownerFrame() !== current.mainFrame() || !await element.isEnabled() || !await element.isVisible()) {
+          throw new BrowserDriverActionError("selector_not_interactable");
+        }
+        check();
+        this.markInteraction();
+        await element.click({ timeout: 10_000 });
+        deadline();
+        return this.pageInfo(deadline);
+      } finally {
+        if (!inspected) void element.dispose().catch(() => {});
+      }
+    }, 30_000);
+  }
+
   private async clickPage(selector: string, check?: () => void): Promise<BrowserPageInfo> {
     check?.();
-    if (this.playwright) {
-      const page = this.currentPage();
-      const locator = await this.uniqueActionLocator(selector, check);
-      check?.();
-      try { await locator.scrollIntoViewIfNeeded({ timeout: 10_000 }); }
-      catch { throw new BrowserDriverActionError("selector_not_interactable"); }
-      check?.();
-      let bounds: Awaited<ReturnType<typeof locator.boundingBox>>;
-      try { bounds = await locator.boundingBox({ timeout: 5_000 }); }
-      catch { throw new BrowserDriverActionError("selector_not_interactable"); }
-      check?.();
-      this.markInteraction();
-      try { await locator.click({ timeout: 10_000 }); }
-      catch { throw new BrowserDriverActionError("click_unconfirmed"); }
-      check?.();
-      this.lastActivity = bounds ? { pageId: page.pageId, kind: "click", x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, at: Date.now() } : undefined;
-      return this.pageInfo(check);
-    }
-    const point = await this.selectorPoint(selector);
+    const page = this.currentPage();
+    const locator = selector.startsWith("inspected:")
+      ? await this.inspectedButton(selector, page, check) : await this.uniqueActionLocator(selector, check);
+    check?.();
+    try { await locator.scrollIntoViewIfNeeded({ timeout: 10_000 }); }
+    catch { throw new BrowserDriverActionError("selector_not_interactable"); }
+    check?.();
+    let bounds: { x: number; y: number; width: number; height: number } | null;
+    try { bounds = await locator.boundingBox({ timeout: 5_000 }); }
+    catch { throw new BrowserDriverActionError("selector_not_interactable"); }
+    check?.();
     this.markInteraction();
-    await this.pointer(point.x, point.y, false);
-    return this.pageInfo();
+    try { await locator.click({ timeout: 10_000 }); }
+    catch { throw new BrowserDriverActionError("click_unconfirmed"); }
+    check?.();
+    this.lastActivity = bounds ? { pageId: page.pageId, kind: "click", x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, at: Date.now() } : undefined;
+    return this.pageInfo(check);
   }
 
   async fill(selector: string, text: string): Promise<BrowserPageInfo> {
-    if (!this.playwright) return this.fillPage(selector, text);
     try { return await this.playwright.run(check => this.fillPage(selector, text, check), 30_000); }
     catch (error) { if (error instanceof BrowserDriverActionError) throw error; throw new BrowserDriverActionError("fill_unconfirmed"); }
   }
 
   private async fillPage(selector: string, text: string, check?: () => void): Promise<BrowserPageInfo> {
     check?.();
-    if (this.playwright) {
-      try {
-        const page = this.currentPage();
-        const locator = await this.uniqueActionLocator(selector, check);
-        check?.();
-        try { await locator.fill(text, { timeout: 10_000 }); }
-        catch { throw new BrowserDriverActionError("fill_unconfirmed"); }
-        check?.();
-        // The lifecycle observer already owns this page's CDP session. For a
-        // main-document CSS selector, confirm the result through that session:
-        // Playwright can finish the input action on a newly opened popup while
-        // its locator remains tied to a transient frame and its subsequent
-        // read times out. This is observation only; never repeat an ambiguous
-        // mutation. Frame and shadow selectors retain the Playwright read.
-        const observed = selector.startsWith("frame:") ? null : await this.evaluateOn<{
-          retained: string; bounds: { x: number; y: number; width: number; height: number };
-        } | null>(page, `(() => {
-          let matches;
-          try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return null; }
-          if (matches.length !== 1 || !matches[0].isConnected) return null;
-          const element = matches[0];
-          const rect = element.getBoundingClientRect();
-          return {
-            retained: 'value' in element ? String(element.value) : element.textContent ?? '',
-            bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-          };
-        })()`, true, check).catch(() => null);
-        check?.();
-        const retained = observed?.retained ?? await locator.evaluate(
-          (element: { value?: unknown; textContent: string | null }) => "value" in element ? String(element.value) : element.textContent ?? "",
-          undefined,
-          { timeout: 5_000 },
-        );
-        check?.();
-        if (retained !== text) throw new Error("Field did not retain the supplied value.");
-        const bounds = observed?.bounds ?? await locator.boundingBox({ timeout: 5_000 }).catch(() => null);
-        check?.();
-        this.lastActivity = bounds ? { pageId: page.pageId, kind: "fill", ...bounds, at: Date.now() } : undefined;
-      } catch (error) {
-        if (error instanceof BrowserDriverActionError) throw error;
-        // Playwright call logs can contain the supplied value, including passwords.
-        throw new BrowserDriverActionError("fill_unconfirmed");
-      }
-      return this.pageInfo(check);
+    try {
+      const page = this.currentPage();
+      const locator = await this.uniqueActionLocator(selector, check);
+      check?.();
+      try { await locator.fill(text, { timeout: 10_000 }); }
+      catch { throw new BrowserDriverActionError("fill_unconfirmed"); }
+      check?.();
+      // The lifecycle observer already owns this page's CDP session. For a
+      // main-document CSS selector, confirm the result through that session:
+      // Playwright can finish the input action on a newly opened popup while
+      // its locator remains tied to a transient frame and its subsequent
+      // read times out. This is observation only; never repeat an ambiguous
+      // mutation. Frame and shadow selectors retain the Playwright read.
+      const observed = selector.startsWith("frame:") ? null : await this.evaluateOn<{
+        retained: string; bounds: { x: number; y: number; width: number; height: number };
+      } | null>(page, `(() => {
+        let matches;
+        try { matches = document.querySelectorAll(${JSON.stringify(selector)}); } catch { return null; }
+        if (matches.length !== 1 || !matches[0].isConnected) return null;
+        const element = matches[0];
+        const rect = element.getBoundingClientRect();
+        return {
+          retained: 'value' in element ? String(element.value) : element.textContent ?? '',
+          bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        };
+      })()`, true, check).catch(() => null);
+      check?.();
+      const retained = observed?.retained ?? await locator.evaluate(
+        (element: { value?: unknown; textContent: string | null }) => "value" in element ? String(element.value) : element.textContent ?? "",
+        undefined,
+        { timeout: 5_000 },
+      );
+      check?.();
+      if (retained !== text) throw new Error("Field did not retain the supplied value.");
+      const bounds = observed?.bounds ?? await locator.boundingBox({ timeout: 5_000 }).catch(() => null);
+      check?.();
+      this.lastActivity = bounds ? { pageId: page.pageId, kind: "fill", ...bounds, at: Date.now() } : undefined;
+    } catch (error) {
+      if (error instanceof BrowserDriverActionError) throw error;
+      // Playwright call logs can contain the supplied value, including passwords.
+      throw new BrowserDriverActionError("fill_unconfirmed");
     }
-    const result = await this.evaluate<"ok" | "invalid_selector" | "selector_not_found" | "selector_not_editable">(`(() => {
-      let el; try { el=document.querySelector(${JSON.stringify(selector)}); } catch { return 'invalid_selector'; }
-      if (!el) return 'selector_not_found';
-      if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return 'selector_not_editable';
-      el.focus(); if ('value' in el) { el.value=''; el.dispatchEvent(new Event('input',{bubbles:true})); } else { el.textContent=''; }
-      return 'ok';
-    })()`);
-    if (result !== "ok") throw new BrowserDriverActionError(result);
-    const page = this.currentPage();
-    await this.connection.send("Input.insertText", { text }, page.cdpSessionId);
-    await this.evaluate("(() => { const el=document.activeElement; el?.dispatchEvent(new Event('input',{bubbles:true})); el?.dispatchEvent(new Event('change',{bubbles:true})); return true; })()");
-    const retained = await this.evaluate<string>(`(() => { const el=document.activeElement; return el && 'value' in el ? String(el.value) : el?.textContent ?? ''; })()`);
-    if (retained !== text) throw new Error("Browser field input could not be confirmed. Check the page before retrying.");
-    return this.pageInfo();
+    return this.pageInfo(check);
   }
 
   async key(key: string): Promise<BrowserPageInfo> {
@@ -1537,76 +2181,36 @@ export class ChromeCdpDriver implements BrowserDriver {
       const parts = key.split("+");
       key = parts.map((part, index) => index < parts.length - 1 && part === "Control" ? "Meta" : part).join("+");
     }
-    if (this.playwright) {
-      const current = await this.playwright.page(page.targetId);
-      if (key === "BrowserBack") await current.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (key === "BrowserForward") await current.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (key === "BrowserRefresh") await current.reload({ waitUntil: "domcontentloaded", timeout: 15_000 });
-      else if (Array.from(key).length === 1 && key.codePointAt(0)! > 127) await this.playwright.run(() => current.keyboard.insertText(key), 10_000);
-      else await this.playwright.run(() => current.keyboard.press(key), 10_000);
-      return this.pageInfo();
-    }
-    if (key === "BrowserBack" || key === "BrowserForward" || key === "BrowserRefresh") {
-      if (key === "BrowserRefresh") {
-        await this.connection.send("Page.reload", {}, page.cdpSessionId);
-      } else {
-        const history = await this.connection.send("Page.getNavigationHistory", {}, page.cdpSessionId);
-        const entries = history.entries as { id: number }[];
-        const index = Number(history.currentIndex) + (key === "BrowserBack" ? -1 : 1);
-        const entry = entries[index];
-        if (entry) await this.connection.send("Page.navigateToHistoryEntry", { entryId: entry.id }, page.cdpSessionId);
-      }
-      this.inspectionCache.delete(page.pageId);
-      return this.pageInfo();
-    }
-    let modifiers = 0;
-    while (/^(Control|Meta|Alt|Shift)\+/.test(key)) {
-      const prefix = key.slice(0, key.indexOf("+"));
-      modifiers |= { Control: 2, Meta: 4, Alt: 1, Shift: 8 }[prefix] ?? 0;
-      key = key.slice(key.indexOf("+") + 1);
-    }
-    const codes: Record<string, number> = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
-    const windowsVirtualKeyCode = codes[key] ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    const text = Array.from(key).length === 1 && !(modifiers & 7) ? key : undefined;
-    const params = { key, modifiers, windowsVirtualKeyCode };
-    const primary = process.platform === "darwin" ? 4 : 2;
-    const selectAll = (modifiers & primary) !== 0 && (modifiers & (1 | 8)) === 0 && key.toLowerCase() === "a";
-    await this.connection.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...params, ...(text ? { text } : {}), ...(selectAll ? { code: "KeyA", commands: ["selectAll"] } : {}) }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...params }, page.cdpSessionId);
+    const current = await this.playwright.page(page.targetId);
+    if (key === "BrowserBack") await current.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (key === "BrowserForward") await current.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (key === "BrowserRefresh") await current.reload({ waitUntil: "domcontentloaded", timeout: 15_000 });
+    else if (Array.from(key).length === 1 && key.codePointAt(0)! > 127) await this.playwright.run(() => current.keyboard.insertText(key), 10_000);
+    else await this.playwright.run(() => current.keyboard.press(key), 10_000);
     return this.pageInfo();
   }
 
-  async pointer(x: number, y: number, record = true): Promise<BrowserPageInfo> {
-    this.lastActivity = { pageId: this.activePageId, kind: "click", x, y, at: Date.now() };
-    if (record) this.markInteraction();
-    if (this.playwright) {
-      await this.playwright.run(async check => {
-        const current = await this.playwright!.page(this.currentPage().targetId); check();
-        await current.mouse.click(x, y);
-      }, 10_000);
-      return this.pageInfo();
-    }
+  async pointer(x: number, y: number): Promise<BrowserPageInfo> {
     const page = this.currentPage();
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, page.cdpSessionId);
-    await this.connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, page.cdpSessionId);
+    this.lastActivity = { pageId: page.pageId, kind: "click", x, y, at: Date.now() };
+    this.markInteraction();
+    await this.playwright.run(async check => {
+      const current = await this.playwright.page(page.targetId); check();
+      await current.mouse.click(x, y);
+    }, 10_000);
     return this.pageInfo();
   }
 
   async type(text: string): Promise<BrowserPageInfo> {
     const page = this.currentPage();
-    if (this.playwright) {
-      try {
-        await this.playwright.run(async check => {
-          const current = await this.playwright!.page(page.targetId); check();
-          await current.keyboard.insertText(text);
-        }, 10_000);
-      } catch {
-        throw new Error("Browser text input could not be confirmed. Check the page before retrying.");
-      }
-      return this.pageInfo();
+    try {
+      await this.playwright.run(async check => {
+        const current = await this.playwright.page(page.targetId); check();
+        await current.keyboard.insertText(text);
+      }, 10_000);
+    } catch {
+      throw new Error("Browser text input could not be confirmed. Check the page before retrying.");
     }
-    await this.connection.send("Input.insertText", { text }, page.cdpSessionId);
     return this.pageInfo();
   }
 
@@ -1817,7 +2421,15 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
 
   async close(): Promise<void> {
+    await this.stopNetworkObservation();
+    await this.recordingDiscard();
     this.closing = true; this.lifecycleGeneration += 1; this.clearPendingChooser("session_closed");
+    await this.runtimeForm?.close().catch(() => undefined);
+    const staged = this.stagedFixture;
+    if (staged) {
+      staged.authorize(undefined);
+      await staged.result.catch(() => undefined);
+    }
     await Promise.all([...this.previewStreams.keys()].map(pageId => this.stopPreview(pageId)));
     this.playwright?.close();
     let closeTimer: NodeJS.Timeout | undefined;
@@ -1839,6 +2451,7 @@ export class ChromeCdpDriver implements BrowserDriver {
       await terminateBrowserProcess(this.display.child);
       await fs.rm(this.display.reservationPath, { force: true });
     }
+    await this.containment?.close();
     if (!this.retainProfile) await removeBrowserProfile(this.profileDir);
   }
 }
@@ -1880,22 +2493,28 @@ export function findBrowserExecutable(
   return candidates.find((candidate) => (options.exists ?? existsSync)(candidate));
 }
 
-export function chromeBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable()): BrowserDriverFactory {
+export function chromeBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable(), containLaunches = false): BrowserDriverFactory {
   return async (sessionId, onConsole, onSpawned, onPageEvent, launch = {}) => {
     if (!executable) {
       throw new Error("host browser is unavailable; set PONDEROSA_BROWSER_EXECUTABLE to a Chromium/Chrome binary");
     }
     const profileDir = launch.profileDir ?? path.join(dataDir, "browser-sessions", sessionId);
-    if (launch.nativeManual) {
-      const { createNativeHostedBrowser } = await import("./native-hosted-browser.js");
-      return createNativeHostedBrowser(executable, profileDir, onConsole, onSpawned, onPageEvent, launch);
+    const containment = containLaunches ? new BrowserLaunchCgroup() : undefined;
+    let published = false;
+    const publish: Parameters<BrowserDriverFactory>[2] = onSpawned && ((...args) => {
+      published = true;
+      onSpawned(...args);
+    });
+    try {
+      const options = { ...launch, containment };
+      if (launch.nativeManual) {
+        const { createNativeHostedBrowser } = await import("./native-hosted-browser.js");
+        return await createNativeHostedBrowser(executable, profileDir, onConsole, publish, onPageEvent, options);
+      }
+      return await ChromeCdpDriver.create(executable, profileDir, onConsole, publish, onPageEvent, options);
+    } catch (error) {
+      if (!published) await containment?.close();
+      throw error;
     }
-    return ChromeCdpDriver.create(executable, profileDir, onConsole, onSpawned, onPageEvent, launch);
   };
-}
-
-export function playwrightBrowserDriverFactory(dataDir: string, executable = findBrowserExecutable()): BrowserDriverFactory {
-  const launchChrome = chromeBrowserDriverFactory(dataDir, executable);
-  return (sessionId, onConsole, onSpawned, onPageEvent, launch) =>
-    launchChrome(sessionId, onConsole, onSpawned, onPageEvent, { ...launch, playwright: true });
 }

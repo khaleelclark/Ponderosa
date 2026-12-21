@@ -31,7 +31,7 @@ export type BrowserSessionStatus = "opening" | "ready" | "closed" | "failed";
 export type BrowserActionKind =
   | "navigate" | "click" | "type" | "key" | "scroll" | "inspect" | "control"
   | "page_open" | "page_activate" | "page_close" | "page_limit"
-  | "upload" | "upload_cancel";
+  | "upload" | "upload_cancel" | "submission_dispatch";
 export type ProviderErrorCode =
   | "client_upgrade_required"
   | "invalid_request"
@@ -46,6 +46,7 @@ export type ProviderErrorCode =
   | "organization_policy"
   | "plan_entitlement"
   | "network"
+  | "provider_ack_deadline"
   | "provider_error";
 
 /**
@@ -57,8 +58,13 @@ export type ProviderErrorCode =
  * This union is the single contract between engines and everything downstream;
  * changing it requires a SPEC edit (AGENTS.md).
  */
+/** Provider-normalized correlation metadata for a single operation. */
+interface ToolActivityScope {
+  providerTurnId?: string;
+  operationAlias?: string;
+}
+
 export type AgentEvent =
-  | { type: "work_start"; kind: "command" | "file_change" | "native_tool"; callId?: string } // payload-free internal work evidence, never reply text
   | { type: "session"; sessionId: string } // persist for resume
   | {
       /** Current provider-context occupancy, distinct from aggregate billing usage. */
@@ -90,13 +96,24 @@ export type AgentEvent =
       replacementProviderSessionId: string;
       startingOccupancy: number;
     }
+  | { type: "native_plan"; providerTurnId: string; explanation?: string; steps: Array<{ step: string; status: "pending" | "inProgress" | "completed" }> }
+  | { type: "native_diff"; providerTurnId: string; diff: string }
+  | { type: "native_review"; providerTurnId: string; phase: "started" | "completed"; text: string }
+  | { type: "work_start"; kind: "command" | "file_change" | "native_tool"; callId?: string } // internal work evidence (start or completion), never reply text or public telemetry
+  | { type: "response_text"; providerTurnId: string; itemId: string;
+      phase: "final_answer" | "commentary" | "unknown";
+      kind: "start" | "delta" | "complete"; text: string; finalSnapshot?: true } // candidate bytes; no audience or publication authority
   | { type: "text"; delta: string; presentation?: "progress" } // explicit public commentary; still Work log, never Communication
   | { type: "reasoning"; delta: string } // transient reasoning → Work log
-  | { type: "tool_call"; id: string; name: string; input: unknown }
-  | {
+  | ({ type: "tool_call"; id: string; name: string; input: unknown } & ToolActivityScope)
+  | ({
       type: "tool_result";
       id: string;
       output: string;
+      /** Engine-normalized successful host voice authorization receipt, never audience authority. */
+      voiceReplyStreamId?: string;
+      /** Exact host operation echoed by the native MCP authorization receipt. */
+      voiceReplyOperationId?: string;
       isError?: boolean;
       failureCategory?: ToolFailureCategory;
       retryable?: boolean;
@@ -105,10 +122,16 @@ export type AgentEvent =
       signal?: string;
       /** Connector-local advice only; never authorizes write replay. */
       retryAfterMs?: number;
-    }
-  | { type: "command"; command: string; cwd: string; callId?: string } // → Run activity / Artifact
-  | { type: "file_change"; path: string; kind: FileChangeKind; diff?: string; callId?: string } // → Artifact
+    } & ToolActivityScope)
+  | ({ type: "command"; command: string; cwd: string; callId?: string } & ToolActivityScope) // → Run activity / Artifact
+  | ({ type: "file_change"; path: string; kind: FileChangeKind; diff?: string; callId?: string } & ToolActivityScope) // → Artifact
   | { type: "test_result"; passed: boolean; summary: string } // → Artifact
+  | {
+      type: "computer_use_control";
+      executionId: string;
+      phase: "opened" | "operator" | "resumed" | "waiting" | "stopped" | "closed";
+      app: import("./dto/computer-use.js").ComputerUseApp;
+    }
   | {
       type: "browser_session";
       sessionId: string;
@@ -132,6 +155,9 @@ export type AgentEvent =
       consequence?: "submission" | "purchase" | "message" | "account_change" | "other";
       /** Caller-generated retry identity; repeated attempts stay distinguishable. */
       attemptId?: string;
+      /** Submission tab, bound to the session above. */
+      pageId?: string;
+      outcome?: "uncertain";
     }
   | {
       type: "browser_console";
@@ -154,6 +180,8 @@ export type AgentEvent =
   | { type: "work_item_update"; workItemId: string; status: WorkItemStatus; title?: string; executionId?: string }
   | {
       type: "turn_done";
+      /** Adapter-attested final bytes from this successful native invocation. */
+      nativeFinalResult?: { providerTurnId: string; text: string };
       usage?: TokenUsage;
       /** Individual provider requests, when reported, for request-tiered pricing. */
       providerRequestUsage?: TokenUsage[];

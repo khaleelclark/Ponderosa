@@ -24,8 +24,11 @@ import {
 } from "./qualification/symlink-portability.mjs";
 import { expectedMacosBundleIdentity } from "./qualification/macos-bundle-metadata.mjs";
 import { assertBuildVersion } from "./beta-version.mjs";
+import { packageMacosDesktop } from "./macos-computer-use/package-desktop.mjs";
 import { signMacosApplication } from "./qualification/macos-code-signing.mjs";
+import { stageLinuxBrowser } from "./linux-browser/stage.mjs";
 import { debianDependencies } from "./qualification/debian-dependencies.mjs";
+import { pruneOnnxLinuxX64Payloads } from "./bundle-privacy.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const engineRequire = createRequire(path.join(
@@ -227,6 +230,7 @@ if (format === "dmg") {
   if (notaryProfile && !signingIdentity) {
     throw new Error("Notarization requires PONDEROSA_MACOS_SIGN_IDENTITY.");
   }
+  packageMacosDesktop(app, identity.bundleVersion, signingIdentity);
   signMacosApplication(app, signingIdentity);
   const target = path.join(output, `${artifactBase}.dmg`);
   rmSync(target, { force: true });
@@ -291,7 +295,9 @@ Terminal=false
   });
 } else if (format === "deb") {
   if (process.platform !== "linux") throw new Error("Debian packages must be built on Linux.");
+  process.umask(0o022);
   const root = path.join(os.tmpdir(), `ponderosa-deb-${process.pid}`);
+  const application = path.join(root, "opt", "ponderosa-engine");
   rmSync(root, { recursive: true, force: true });
   mkdirSync(path.join(root, "DEBIAN"), { recursive: true });
   mkdirSync(path.join(root, "opt"), { recursive: true });
@@ -305,11 +311,26 @@ Terminal=false
     arch: manifest.target.arch,
     icon: path.join(bundle, "app", "web", "dist", "icons", "app-icon.png"),
   });
-  copyPortableTree(packaged, path.join(root, "opt", "ponderosa-engine"), {
+  copyPortableTree(packaged, application, {
     label: "staged Debian Electron application",
   });
+  if (manifest.target.arch === "x64") {
+    pruneOnnxLinuxX64Payloads(path.join(application, "resources", "Ponderosa", "app", "server", "node_modules", "onnxruntime-node"));
+  }
+  // Files staged under a private build umask become root-owned on install.
+  run("chmod", ["-R", "a=rX,u+w,a-st", application]);
+  stageLinuxBrowser(root);
+  writeExecutable(path.join(root, "DEBIAN", "postinst"), `#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -x /usr/bin/systemd-sysusers ]; then
+  /usr/bin/systemd-sysusers /usr/lib/sysusers.d/ponderosa-linux-browser.conf
+fi
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+  /usr/bin/systemctl daemon-reload
+fi
+`);
   // dpkg installs this as root; Chromium's setuid sandbox requires mode 4755.
-  chmodSync(path.join(root, "opt", "ponderosa-engine", "chrome-sandbox"), 0o4755);
+  chmodSync(path.join(application, "chrome-sandbox"), 0o4755);
   rmSync(electronOutput, { recursive: true, force: true });
   writeExecutable(path.join(root, "usr", "bin", "ponderosa-beta"), `#!/bin/sh
 exec /opt/ponderosa-engine/ponderosa-engine "$@"
@@ -329,7 +350,7 @@ Terminal=false
     "Maintainer: Ponderosa Private Beta",
     "Section: devel",
     "Priority: optional",
-    `Depends: ${debianDependencies(path.join(root, "opt", "ponderosa-engine"))}`,
+    `Depends: ${debianDependencies(application)}, bubblewrap, xvfb, x11-xserver-utils, xdotool, python3, python3-tk, xauth`,
     "Description: Self-hosted AI Agent orchestration workbench (private beta)",
     "",
   ].join("\n"));

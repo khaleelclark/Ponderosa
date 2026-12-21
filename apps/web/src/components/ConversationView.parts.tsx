@@ -1,3 +1,7 @@
+import {attachmentsOutsideVisualizations} from "./chat/messageMarkdown";
+import { OutgoingMessageRow } from "./chat/OutgoingMessage";
+import {useTextReplyProjection,ReplyReadFeedback} from './chat/useTextReplyProjection';
+import {useWorkspaceReadOnly} from "./WorkspaceReadOnlyContext";
 import AddIcon from "@mui/icons-material/Add";
 import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutline";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
@@ -6,6 +10,7 @@ import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import TagIcon from "@mui/icons-material/Tag";
 import LanguageIcon from "@mui/icons-material/Language";
+import DataUsageOutlinedIcon from "@mui/icons-material/DataUsageOutlined";
 import GroupsOutlinedIcon from "@mui/icons-material/GroupsOutlined";
 import Inventory2OutlinedIcon from "@mui/icons-material/Inventory2Outlined";
 import {
@@ -28,10 +33,10 @@ import type {
 import {
   memo,
   useCallback,
-  type Dispatch,
-  type SetStateAction,
+  useMemo,
+  type ReactNode,
 } from "react";
-import type { ConversationDetailView } from "../routing";
+import type { ConversationDetailView, ConversationHeaderAction } from "../routing";
 import { transcriptFileName } from "../chatTranscript";
 import { CopyMessageButton } from "./CopyMessageButton";
 import { ResponseFileActivity } from "./activity/ResponseFileActivity";
@@ -46,7 +51,8 @@ import {
   stripDocumentPrefixText,
 } from "./chat/ChatMessages";
 import { ProjectRelationshipLink } from "./HeaderRelationshipLinks";
-import { ChatOverflowMenu } from "./ChatOverflowMenu";
+import { ChatOverflowMenu, type ChatOverflowAction } from "./ChatOverflowMenu";
+import { PrimaryHeaderActionsOutlet } from "./PrimaryHeaderActions";
 import { MessageDeliveryStatus } from "./MessageDeliveryStatus";
 import { MessageRequestAction } from "./MessageRequestAction";
 import { DecisionCard } from "./decisions/DecisionCard";
@@ -77,6 +83,9 @@ function ConversationMessageComponent({
   projectId,
   projectRoot,
   activeRunId,
+  provisional=false,
+  scrollAnchorKey,
+  replyFeedback,
   operatorProfile,
 }: {
   message: ConversationMessageDto;
@@ -95,22 +104,38 @@ function ConversationMessageComponent({
   projectId: string;
   projectRoot?: string;
   activeRunId?: string;
+  provisional?:boolean;
+  scrollAnchorKey?:string;
+  replyFeedback?:JSX.Element;
   operatorProfile?: OperatorProfileDto;
 }): JSX.Element {
   const reportVisibility = useCallback((visible: boolean) =>
     onVisible?.(message.communicationEventId, visible), [onVisible, message.communicationEventId]);
+  // Receipt/status updates must not invalidate unchanged Markdown inputs.
+  const authoredMention = useCallback((handle: string) =>
+    authoredAgentMentionForHandle(handle, message.agentMentions), [message.agentMentions]);
+  const fileScope = useMemo(() => fileOwnerForMessage(message),
+    [message.authorAgentId, message.conversationId]);
+  const previewScope = useMemo(() => message.authorAgentId && message.executionId && activeRunId === message.executionId
+    ? { projectId, agentId: message.authorAgentId, runId: message.executionId, conversationId: message.conversationId }
+    : undefined, [projectId, message.authorAgentId, message.executionId, message.conversationId, activeRunId]);
+  const collaborationRecipients = useMemo(() => message.communicationIntent === "collaboration"
+    ? message.collaborationRecipients ?? [] : undefined, [message.communicationIntent, message.collaborationRecipients]);
   const fromManager = !message.authorAgentId;
   const routedText = message.text;
   const copyableText = stripDocumentPrefixText(
     routedText,
     Boolean(message.document),
   );
-  const visibleText = communicationVisibleText({
+  const visibleText = useMemo(() => communicationVisibleText({
     text: copyableText,
     intent: message.communicationIntent,
     fromAgent: Boolean(message.authorAgentId),
     agentMentions: message.agentMentions,
-  });
+  }), [copyableText, message.communicationIntent, message.authorAgentId, message.agentMentions]);
+  const readAloudText = useMemo(() => message.authorAgentId
+    ? resolveMessageMentionText(visibleText, message.agentMentions) : "",
+    [visibleText, message.authorAgentId, message.agentMentions]);
   const senderName = fromManager
     ? (operatorProfile?.displayName ?? "You")
     : agentTitle(message.authorAgentId);
@@ -120,6 +145,8 @@ function ConversationMessageComponent({
     <ChatMessageFrame
       message={{
         id: `master-message-${message.id}`,
+        historyOrderKey: message.canonicalOrderKey,
+        scrollAnchorKey,
         author: fromManager
           ? message.role === "user"
             ? { kind: "operator", profile: operatorProfile }
@@ -137,34 +164,23 @@ function ConversationMessageComponent({
           ) ? (
             <Chip size="small" variant="outlined" label="Broadcast" />
           ) : undefined,
-        onVisible: onVisible ? reportVisibility : undefined,
+        onVisible: !provisional&&onVisible ? reportVisibility : undefined,
         body: (
           <ChatMessageBody
+            artifactSource={message}
+            document={message.document}
             text={visibleText}
-            collaborationRecipients={message.communicationIntent === "collaboration" ? message.collaborationRecipients ?? [] : undefined}
+            collaborationRecipients={collaborationRecipients}
             agentMentions={message.agentMentions}
             compactMarkdown
             citations={message.citations}
             agentIdForHandle={agentIdForHandle}
-            agentMentionForHandle={handle =>
-              authoredAgentMentionForHandle(handle, message.agentMentions)
-            }
+            agentMentionForHandle={authoredMention}
             operatorHandle={operatorProfile?.handle}
             onOpenAgent={onOpenAgent}
             projectId={projectId}
-            fileScope={fileOwnerForMessage(message)}
-            previewScope={
-              message.authorAgentId &&
-              message.executionId &&
-              activeRunId === message.executionId
-                ? {
-                    projectId,
-                    agentId: message.authorAgentId,
-                    runId: message.executionId,
-                    conversationId: message.conversationId,
-                  }
-                : undefined
-            }
+            fileScope={fileScope}
+            previewScope={previewScope}
           />
         ),
         afterBody: (
@@ -178,7 +194,7 @@ function ConversationMessageComponent({
               />
             ) : null}
             {message.document ? (
-              <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileOwnerForMessage(message)} />
+              <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileScope} />
             ) : null}
             {message.fileActivity?.length ? (
               <ResponseFileActivity
@@ -202,8 +218,8 @@ function ConversationMessageComponent({
             ) : null}
           </>
         ),
-        attachments: message.attachments,
-        belowBody: message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : undefined,
+        attachments: attachmentsOutsideVisualizations({...message,text:visibleText,projectId,fromAgent:message.role==="assistant"||Boolean(message.authorAgentId)}),
+        belowBody: <>{message.role === "user" ? <LiveAgentProgress receipts={message.deliveryReceipts} onOpenAgent={onOpenAgent} /> : null}{replyFeedback}</>,
         status:
           (message.role === "user" || message.communicationIntent === "collaboration") && message.deliveryReceipts?.length ? (
             <MessageDeliveryStatus
@@ -214,7 +230,7 @@ function ConversationMessageComponent({
               compactSuccess={message.communicationIntent === "user_dm"}
             />
           ) : undefined,
-        actions: (
+        actions: !provisional&& (
           <>
             <CopyMessageButton text={resolvedCopyText} />
             {conversation === "collaboration" ? <MessageRequestAction
@@ -227,10 +243,8 @@ function ConversationMessageComponent({
             /> : null}
             {message.authorAgentId ? (
               <ReadAloudControls
-                text={resolveMessageMentionText(
-                  visibleText,
-                  message.agentMentions,
-                )}
+                text={readAloudText}
+                source={message.conversationId ? { conversationId: message.conversationId, messageId: message.communicationEventId ?? message.id, collaboration: conversation === "collaboration" } : undefined}
               />
             ) : null}
             {conversation === "main" && message.authorAgentId && onMentionAgent ? (
@@ -259,102 +273,81 @@ function ConversationMessageComponent({
 const ConversationMessage = memo(ConversationMessageComponent);
 
 function ConversationHeader({
-  onChatSettings,
+  titleControl,
   activeView,
-  agentWorkOpen,
+  agentWorkOpen = false,
   conversation,
   projectLabel,
   transcriptMarkdown,
   transcriptTitle,
   onOpenProject,
-  onOpenProjectBrowser,
-  setAgentWorkOpen,
-  setRenameValue,
-  setRenameOpen,
-  setAddAgentsOpen,
-  setDeleteOpen,
+  onAction,
+  actionsDisabled,
   setActiveView,
 }: {
-  activeView: "main" | "collaboration" | "files" | "agents";
-  onChatSettings(): void;
-  agentWorkOpen: boolean;
-  conversation: ConversationDto;
+  titleControl?: ReactNode;
+  activeView: ConversationDetailView;
+  agentWorkOpen?: boolean;
+  conversation?: Pick<ConversationDto, "title" | "archivedAt" | "archivePending" | "branchId">;
   projectLabel?: string;
-  transcriptMarkdown: string;
-  transcriptTitle: string;
-  onOpenProject(): void;
-  onOpenProjectBrowser(): void;
-  setAgentWorkOpen: Dispatch<SetStateAction<boolean>>;
-  setRenameValue: Dispatch<SetStateAction<string>>;
-  setRenameOpen: Dispatch<SetStateAction<boolean>>;
-  setAddAgentsOpen: Dispatch<SetStateAction<boolean>>;
-  setDeleteOpen: Dispatch<SetStateAction<boolean>>;
+  transcriptMarkdown: string | (() => string);
+  transcriptTitle?: string;
+  onOpenProject?(): void;
+  onAction(action: ConversationHeaderAction): void;
+  actionsDisabled?: boolean;
   setActiveView(view: ConversationDetailView): void;
 }): JSX.Element {
+  const title = conversation?.title ?? "New Chat";
+  const auditOnly = useWorkspaceReadOnly() || Boolean(conversation?.archivedAt || conversation?.archivePending);
+  const chatActions: ChatOverflowAction[] = [
+    { label: "Chat Settings", onSelect: () => onAction("settings") },
+    { label: "Work", icon: <AccountTreeOutlinedIcon fontSize="small" />, onSelect: () => onAction("work") },
+    { label: "Rename", icon: <DriveFileRenameOutlineIcon fontSize="small" />, onSelect: () => onAction("rename") },
+    { label: "Add Agents…", icon: <AddIcon fontSize="small" />, onSelect: () => onAction("addAgents") },
+    ...(!conversation?.branchId ? [{ label: "Archive", onSelect: () => onAction("archive") }] : []),
+    { label: "Delete permanently", icon: <DeleteOutlineIcon fontSize="small" />, destructive: true, onSelect: () => onAction("delete") },
+  ].map(action => ({...action, disabled: actionsDisabled}));
+  const menuLabel = `${activeView === "collaboration" ? "Team Chat" : "Chat"} Settings And Actions`;
+  const browserAction = <Tooltip title="Open Browser">
+    <span><IconButton aria-label="Open Browser" disabled={actionsDisabled} onClick={() => onAction("browser")}><LanguageIcon /></IconButton></span>
+  </Tooltip>;
+  const renderCompactMenu = (openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
+    label={menuLabel} transcriptMarkdown={transcriptMarkdown}
+    transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
+    actions={[
+      ...(!auditOnly ? [{label:"Open Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}, ...chatActions] : []),
+      ...(openUsage ? [{label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage}] : []),
+    ]}
+  />;
   return (
     <TabbedWorkspaceFrame
-      compactMobile
+      compactActions={<PrimaryHeaderActionsOutlet renderTrigger={renderCompactMenu} fallback={renderCompactMenu()}/>}
       icon={<ChatBubbleOutlineIcon />}
-      title={conversation.title}
-      context={
+      title={title}
+      titleControl={titleControl}
+      context={onOpenProject &&
         <ProjectRelationshipLink
           projectLabel={projectLabel}
           onOpenProject={onOpenProject}
         />
       }
-      actions={
+      actions={auditOnly?null:
         <>
-        <Tooltip title="Open Browser">
-            <IconButton
-            aria-label="Open Browser"
-              onClick={onOpenProjectBrowser}
-            >
-              <LanguageIcon />
-            </IconButton>
-          </Tooltip>
+          {browserAction}
           <ChatOverflowMenu
-            label={`${activeView === "collaboration" ? "Team Chat" : "Chat"} settings and actions`}
+            label={`${activeView === "collaboration" ? "Team Chat" : "Chat"} Settings And Actions`}
             transcriptMarkdown={transcriptMarkdown}
-            transcriptFileName={transcriptFileName(transcriptTitle)}
-            actions={[
-              { label: "Chat settings", onSelect: onChatSettings },
-              {
-                label: "Work",
-                icon: <AccountTreeOutlinedIcon fontSize="small" />,
-                onSelect: () => setAgentWorkOpen(true),
-              },
-              {
-                label: "Rename",
-                icon: <DriveFileRenameOutlineIcon fontSize="small" />,
-                onSelect: () => {
-                  setRenameValue(conversation.title);
-                  setRenameOpen(true);
-                },
-              },
-              {
-                label: "Add Agents…",
-                icon: <AddIcon fontSize="small" />,
-                onSelect: () => setAddAgentsOpen(true),
-              },
-              {
-                label: "Delete",
-                icon: <DeleteOutlineIcon fontSize="small" />,
-                destructive: true,
-                onSelect: () => setDeleteOpen(true),
-              },
-            ]}
+            transcriptFileName={transcriptFileName(transcriptTitle ?? title)}
+            actions={chatActions}
           />
         </>
       }
       tabs={{
         idPrefix: "chat-workspace",
         activeLabel: agentWorkOpen ? "Work" : undefined,
-        label: "Chat views",
+        label: "Chat Views",
         value: agentWorkOpen ? false : activeView,
-        onChange: next => {
-          setAgentWorkOpen(false);
-          setActiveView(next);
-        },
+        onChange: setActiveView,
         items: [
           {
             value: "main",
@@ -364,11 +357,13 @@ function ConversationHeader({
           {
             value: "collaboration",
             label: "Team Chat",
+            shortLabel: "Team",
             icon: <GroupsOutlinedIcon fontSize="small" />,
           },
           {
             value: "files",
             label: "Files & Results",
+            shortLabel: "Files",
             icon: <Inventory2OutlinedIcon fontSize="small" />,
           },
           {
@@ -376,14 +371,22 @@ function ConversationHeader({
             label: "Agents",
             icon: <SmartToyOutlinedIcon fontSize="small" />,
           },
-        ],
+        ].filter(item => !auditOnly || item.value !== "agents")
+          .map(item => ({ ...item, value: item.value as ConversationDetailView, disabled: actionsDisabled && item.value !== "main" })),
       }}
     />
   );
 }
 
+export function EmptyChatMessage(): JSX.Element {
+  return <Typography variant="body2" color="text.secondary">
+    No messages yet. Send a message or mention an Agent to start this Chat.
+  </Typography>;
+}
+
 function MainConversationTimeline({
   mainTimeline,
+  firstMountedIndex = 0,
   operatorProfile,
   projectId,
   projectRoot,
@@ -398,6 +401,7 @@ function MainConversationTimeline({
   notifications,
 }: {
   mainTimeline: MainTimelineEntry[];
+  firstMountedIndex?: number;
   operatorProfile?: OperatorProfileDto;
   projectId: string;
   projectRoot?: string;
@@ -411,25 +415,28 @@ function MainConversationTimeline({
   ): void;
   onOpenReview?(agentId: string, executionId?: string): void;
   onOpenFileActivity?(agentId: string, file: ResponseFileActivityDto): void;
-  mentionAgent(agentId: string): void;
+  mentionAgent?(agentId: string): void;
   markCommunicationVisible(
     communicationEventId: string | undefined,
     visible: boolean,
   ): void;
   notifications: WorkspaceNotificationDto[];
 }): JSX.Element {
+  const replySources=mainTimeline.flatMap(item=>item.kind==='message'?[item.message]:[]);
+  const replyRows=useTextReplyProjection(replySources,projectId,JSON.stringify([projectId,'main',replySources[0]?.conversationId]));
+  const visibleIds=new Set(mainTimeline.slice(firstMountedIndex).map(entry=>entry.id));
+  const timeline=[...mainTimeline.flatMap(entry=>entry.kind!=='message'&&visibleIds.has(entry.id)&&!(entry.kind==='decision'&&entry.event.decision.status==='pending')?[entry]:[]),...replyRows.filter(row=>row.provisional||visibleIds.has(`message:${row.message.id}`)).map(row=>({kind:'message' as const,id:row.key,at:row.at,message:row.message,provisional:row.provisional,feedback:row.feedback}))].sort((a,b)=>a.at.localeCompare(b.at)||a.id.localeCompare(b.id));
   return (
     <Stack spacing={0} sx={{ mb: 2 }}>
-      {mainTimeline.length === 0 ? (
-        <Typography variant="body2" color="text.secondary">
-          No messages yet. Send a message or mention an Agent to start this Chat.
-        </Typography>
-      ) : null}
-      {mainTimeline.map(entry => {
+      <OutgoingMessageRow empty={<EmptyChatMessage />}
+        entries={timeline.map(entry => ({
+        id: entry.id, createdAt: entry.at,
+        ...(entry.kind === "message" ? {communicationEventId:entry.message.communicationEventId,creationIdempotencyKey:entry.message.creationIdempotencyKey,projectId} : {}),
+        render: createdAt => {
         if (entry.kind === "decision") {
           const notification = notifications.find((item) =>
             item.decision?.id === entry.event.decision.id && (item.status ?? "open") === "open");
-          const card = <Box key={entry.id} sx={{ py: 1 }}>
+          const card = <Box key={entry.id} id={entry.id} data-chat-scroll-row sx={{ py: 1 }}>
           <DecisionCard decision={entry.event.decision} title={entry.event.decision.question} context={entry.event.decision.context} />
           </Box>;
           return notification ? <Box key={entry.id} data-notification-id={notification.id}>{card}</Box> : card;
@@ -438,11 +445,14 @@ function MainConversationTimeline({
           return <DecisionResponseMessage key={entry.id} event={entry.event}
             operatorProfile={operatorProfile} onOpenAgent={onOpenAgent} />;
         }
-        const message = entry.message;
+        const message = entry.provisional||entry.message.replyStream||entry.message.createdAt===createdAt?entry.message:{...entry.message,createdAt};
         return <ConversationMessage
           key={entry.id}
           message={message}
+          scrollAnchorKey={entry.id}
           conversation="main"
+          provisional={entry.provisional}
+          replyFeedback={entry.feedback?.length?<ReplyReadFeedback entry={entry.feedback} agentTitle={agentTitle}/>:undefined}
           projectId={projectId}
           projectRoot={projectRoot}
           activeRunId={
@@ -460,7 +470,7 @@ function MainConversationTimeline({
           onMentionAgent={mentionAgent}
           onVisible={markCommunicationVisible}
         />;
-      })}
+      }}))}/>
     </Stack>
   );
 }
@@ -494,6 +504,7 @@ function CollaborationTimeline({
   onOpenReview?(agentId: string, executionId?: string): void;
   onOpenFileActivity?(agentId: string, file: ResponseFileActivityDto): void;
 }): JSX.Element {
+  const replyRows=useTextReplyProjection(collaborationMessages,projectId,JSON.stringify([projectId,'collaboration',collaborationMessages[0]?.conversationId]));
   const loadedCommunicationIds = new Set(
     collaborationMessages.flatMap(message =>
       message.communicationEventId ? [message.communicationEventId] : [],
@@ -518,11 +529,8 @@ function CollaborationTimeline({
     ),
   );
   const timeline = [
-    ...collaborationMessages.map(message => ({
-      kind: "message" as const,
-      id: `message:${message.id}`,
-      at: message.createdAt,
-      message,
+    ...replyRows.map(row => ({
+      kind: "message" as const,id:row.key,at:row.at,message:row.message,provisional:row.provisional,feedback:row.feedback,
     })),
     ...visibleOperations
       .map(event => ({
@@ -684,7 +692,9 @@ function CollaborationTimeline({
           <Box key={entry.id}>
             <ConversationMessage
               message={message}
-              conversation="collaboration"
+              provisional={entry.provisional}
+            replyFeedback={entry.feedback?.length?<ReplyReadFeedback entry={entry.feedback} agentTitle={agentTitle}/>:undefined}
+            conversation="collaboration"
               projectId={projectId}
               projectRoot={projectRoot}
               activeRunId={

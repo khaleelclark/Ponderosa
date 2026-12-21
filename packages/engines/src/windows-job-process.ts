@@ -71,17 +71,25 @@ export class JobAuthority implements NativeProcessTreeAuthority {
  * to its exact Job Object. Provider children inherit the Job and cannot
  * silently break away because no breakaway limit is configured.
  */
-export function spawnWindowsContainedProcess(input: SpawnInput): WindowsContainedProcess {
+export function spawnWindowsContainedProcess(input: SpawnInput, beforeRuntimeSpawn?: () => void): WindowsContainedProcess {
   if (process.platform !== "win32" || !windowsJobObjectsSupported()) {
     throw new Error("Windows Job Object process containment is unavailable");
   }
   const job = new WindowsProcessJob();
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./windows-job-wrapper.js", import.meta.url))], {
-    cwd: input.cwd,
-    env: input.env,
-    stdio: [input.stdin, "pipe", "pipe", "ipc"],
-    windowsHide: true,
-  });
+  const wrapper = fileURLToPath(new URL("./windows-job-wrapper.js", import.meta.url));
+  let child: ChildProcess;
+  try {
+    beforeRuntimeSpawn?.();
+    child = spawn(process.execPath, [wrapper], {
+      cwd: input.cwd,
+      env: input.env,
+      stdio: [input.stdin, "pipe", "pipe", "ipc"],
+      windowsHide: true,
+    });
+  } catch (error) {
+    job.close();
+    throw error;
+  }
   const authority = new JobAuthority(child, job);
   child.once("spawn", () => {
     try {

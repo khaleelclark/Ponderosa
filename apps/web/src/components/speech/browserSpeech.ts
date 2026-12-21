@@ -39,12 +39,14 @@ export interface BrowserSpeechRecognition {
   lang: string;
   maxAlternatives: number;
   unspokenPunctuation?: boolean;
+  onspeechend?: (() => void) | null;
+  onspeechstart?: (() => void) | null;
   onend: (() => void) | null;
   onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
   onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
   onstart: (() => void) | null;
   abort(): void;
-  start(): void;
+  start(audioTrack?: MediaStreamTrack): void;
   stop(): void;
 }
 
@@ -63,6 +65,11 @@ export function speechRecognitionConstructor():
   return (
     speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition
   );
+}
+
+/** Chromium does not enable its recognized-track overload by default on Android. */
+export function androidTrackRecognitionUnqualified(userAgent = navigator.userAgent): boolean {
+  return /\bAndroid\b/iu.test(userAgent);
 }
 
 export function dictationUnavailableReason(): string | undefined {

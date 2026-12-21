@@ -11,7 +11,7 @@ import type {
   AgentRunDto,
 } from "@ponderosa/core";
 
-export interface ActiveRunObservation { startedAt: string; lastActivityAt?: string; executionId?: string; schedulerRunId?: string; leaseExpiresAt?: string; ownershipState?: "running" | "stalled" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted" }
+export interface ActiveRunObservation { backgroundTasksPending?: boolean; conversationId?: string; startedAt: string; lastActivityAt?: string; executionId?: string; schedulerRunId?: string; leaseExpiresAt?: string; ownershipState?: "running" | "stalled" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted" }
 export interface PreparingRunObservation {
   runId: string;
   status: string;
@@ -19,8 +19,8 @@ export interface PreparingRunObservation {
   leaseExpiresAt: string;
   promptInjectionState: "not_injected" | "injecting" | "injected";
 }
-export interface QueuedDeliveryObservation { createdAt: string }
 export interface AgentHealthProjectionInput {
+  contextRecovery?(agentId:string): {state:"running"|"cleanup_pending"|"needs_action";observedAt:string}|undefined;
   scope: AgentHealthProjectionDto["scope"];
   agents: AgentDto[];
   activeRuns: ReadonlyMap<string, ActiveRunObservation>;
@@ -68,6 +68,7 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
     const availability = input.availability?.(agent.id);
     const pendingDecisionAt = input.pendingDecisionAt?.(agent.id);
     const providerBlocked = input.providerBlocked?.(agent.id);
+    const recovery=input.contextRecovery?.(agent.id);
     const admissionBlocker = availability === "runnable" && !active && !preparing && !pendingDecisionAt && !compactingAt && !providerBlocked
       ? input.admissionBlocker?.(agent.id) : undefined;
     const latestEvent = input.latestEvent(agent.id);
@@ -90,14 +91,20 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
     else if (compactingAt) observation = { status: "compacting", statusTimestamp: compactingAt, reason: "session_rollover_scheduled" };
     else if (active?.ownershipState === "stalled") observation = { status: "stalled", statusTimestamp: active.startedAt, reason: "runtime_event_consumer_stalled" };
     else if (active?.ownershipState === "interrupted") observation = { status: "interrupted", statusTimestamp: active.startedAt, reason: "execution_interrupted" };
-    else if (active?.leaseExpiresAt && active.leaseExpiresAt < generatedAt) {
+    else if (active?.leaseExpiresAt && active.leaseExpiresAt <= generatedAt) {
       observation = { status: "blocked", statusTimestamp: active.leaseExpiresAt, reason: "execution_lease_expired" };
     }
+    else if (active?.ownershipState === "running" && active.backgroundTasksPending) observation = { status: "waiting", statusTimestamp: active.startedAt, reason: "waiting_on_background_tasks" };
     else if (active) observation = activeEvent && activeEvent.status !== "completed" && activeEvent.status !== "idle"
       ? activeEvent : { status: "running", statusTimestamp: active.startedAt, reason: "active_run" };
+    else if (preparing && preparing.leaseExpiresAt <= generatedAt) {
+      observation = {status:"blocked",statusTimestamp:preparing.leaseExpiresAt,reason:"execution_lease_expired"};
+    }
     else if (preparing) observation = preparing.promptInjectionState === "injected" || preparing.status === "running"
       ? { status: "running", statusTimestamp: preparing.leaseStartedAt, reason: "active_run" }
       : { status: "preparing", statusTimestamp: preparing.leaseStartedAt, reason: "run_preparing" };
+    else if (recovery) observation={status:recovery.state==='needs_action'?'blocked':'preparing',statusTimestamp:recovery.observedAt,
+      reason:recovery.state==='running'?'context_recovery_running':recovery.state==='cleanup_pending'?'context_recovery_cleanup':'context_recovery_required'};
     else if (providerBlocked) observation = {
       status: "blocked",
       statusTimestamp: providerBlocked.blockedAt,
@@ -130,7 +137,7 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
           ...(active.schedulerRunId ? { schedulerRunId: active.schedulerRunId } : {}),
         };
       }
-    } else if (observation.status === "waiting") {
+    } else if (observation.status === "waiting" && observation.reason !== "waiting_on_background_tasks") {
       phase = input.waitingPhase?.(agent.id);
     }
     return {
@@ -149,8 +156,9 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
       } : active?.leaseExpiresAt ? { leaseExpiresAt: active.leaseExpiresAt } : {}),
       ...(active?.ownershipState && ["running", "stalled", "cancelling", "interrupted"].includes(active.ownershipState)
         ? { runtimeOwnership: active.ownershipState as "running" | "stalled" | "cancelling" | "interrupted" } : {}),
-      ...(active && (active.ownershipState === undefined || active.ownershipState === "running") && active.executionId
-        ? { runtimeActivity: { state: "responding" as const, executionId: active.executionId, startedAt: active.startedAt, ...(active.lastActivityAt ? { lastActivityAt: active.lastActivityAt } : {}) } }
+      ...(active?.lastActivityAt ? { lastMeaningfulActivityAt: active.lastActivityAt } : {}),
+      ...(active && observation.reason !== "waiting_on_background_tasks" && (active.ownershipState === undefined || active.ownershipState === "running") && active.executionId
+        ? { runtimeActivity: { state: "responding" as const, executionId: active.executionId, startedAt: active.startedAt, ...(active.conversationId ? { conversationId: active.conversationId } : {}), ...(active.lastActivityAt ? { lastActivityAt: active.lastActivityAt } : {}) } }
         : {}),
       ...(providerBlocked ? { providerBlocked } : {}),
       ...(latestRun ? { latestRun } : {}),

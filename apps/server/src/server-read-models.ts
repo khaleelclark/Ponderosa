@@ -1,3 +1,8 @@
+import { assistantEditorialRequest, reportedAssistantResult, requestResultKey } from "./assistant-result-delivery.js";
+import { isAppApproval } from "./app-approval.js";
+import {projectReplyToolEvent} from "@ponderosa/engines";
+import {creationMessageKeys} from "./creation-message-identity.js";
+import { decisionQuestionPayload } from "./decision-payload.js";
 import {
   collaborationPresentation,
   TEAM_DIRECTORY_LIMITS,
@@ -17,8 +22,11 @@ import type {
   StoredLogEvent,
   WorkspaceStore,
 } from "@ponderosa/agents";
+import { createHash } from "node:crypto";
 import { communicationMentionBindings } from "@ponderosa/agents";
 import { projectAgentHealth, type ActiveRunObservation } from "./agent-health.js";
+import { backgroundTasksPending } from "./runtime-event-authority.js";
+import { independentProviderSwitchInput, interruptedProviderSwitch } from "./context-transition-admission.js";
 import { sqliteCollectionPage } from "./collection-page.js";
 import { withDecisionRecipient } from "./decision-presentation.js";
 import { decodeTimelineCursor, encodeTimelineCursor } from "./cursors.js";
@@ -32,12 +40,18 @@ import type { ActiveRun, PersistentRuntime, RuntimeOwnershipState } from "./app-
 import {
   isRequestCommunicationHandoffKind,
   requestUpdateCommunicationEventId,
+  requestUpdateCommunicationIdentity,
   requestUpdateCommunicationLink,
 } from "./request-update-communication.js";
 
 interface ReadModelContext {
-  runtimeCleanupPending?(agentId: string): boolean;
+  contextRecoveryActivity?(agentId:string):"running"|"cleanup_pending"|"idle";
+  /** Ordinary teardown after a finished Run is "cleaning"; only recorded teardown
+   * failure (including its retry window) is "failed". Admission is enforced by the
+   * runtime authority itself, not by this observation. */
+  runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
+  schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   workspace: WorkspaceStore;
@@ -104,11 +118,85 @@ export function createServerReadModels(context: ReadModelContext) {
     scheduleCoordinationAttentionNotifications,
     isClosed,
   } = context;
+  // ponytail: at most 1,024 Agent fingerprints, never snapshots/history. An
+  // eviction or restart permits one extra mirror; SQLite remains authority.
+  const coordinationFingerprints = new Map<string, string>();
 
-  function withMessagePresentation<T extends { communicationEventId?: string; text: string; deliveryReceipts?: import("@ponderosa/core").MessageDeliveryReceiptDto[]; agentMentions?: import("@ponderosa/core").AgentMentionBindingDto[]; coordinationRequests?: import("@ponderosa/core").CoordinationRequestSummaryDto[] }>(projectId: string, messages: T[], displayedConversationId?: string): T[] {
+  function deliveryReceiptsForCommunications(projectId: string, communicationEventIds: string[]) {
+    const receipts = coordinationV3.deliveryReceiptsForCommunications(projectId, communicationEventIds);
+    const recoveryBoundaries=new Map<string,ReturnType<AgentStore["uncertainProviderContextRecoveryBoundary"]>>();
+    for(const rows of receipts.values()) for(const receipt of rows) {
+      if(!receipt.settingsTransitionHold&&!["queued","retrying","unconfirmed"].includes(receipt.state)) continue;
+      const agent=store.getAgent(receipt.targetAgentId);
+      if(agent?.projectId!==projectId) continue;
+      if(!recoveryBoundaries.has(agent.id)) recoveryBoundaries.set(agent.id,store.uncertainProviderContextRecoveryBoundary(agent.id));
+      const recovery=coordinationV3.contextRecovery.active(agent.id);
+      const boundary=recovery ?? (receipt.settingsTransitionHold==='review_required'
+        ? coordinationV3.contextRecovery.dismissedDeliveryReconstruction(agent.id,receipt.activationId) : undefined) ??
+        recoveryBoundaries.get(agent.id);
+      const activation=coordinationV3.activation(receipt.activationId,projectId);
+      const scope=store.sqlite.prepare('SELECT scope_key FROM agent_activations WHERE id=? AND agent_id=? AND project_id=?').get(receipt.activationId,agent.id,projectId) as {scope_key:string}|undefined;
+      if(!boundary || activation?.agentId!==agent.id || scope?.scope_key!==boundary.scopeKey ||
+          !["pending","retry_pending"].includes(activation.state)) continue;
+      const idleDeliveryRetry = !recovery || recovery.progress?.deliveryRetryActivationId === receipt.activationId &&
+        context.contextRecoveryActivity?.(agent.id) === 'idle';
+      if(idleDeliveryRetry && receipt.settingsTransitionHold==='review_required' && !receipt.taskDecisionRepairHold &&
+         !receipt.contextRolloverHold && coordinationV3.contextRecovery.interruptedSettingsHandoff(boundary,receipt.activationId)){
+        receipt.settingsTransitionHold='retry_available';
+        receipt.canRetry=true;
+        continue;
+      }
+      if(!recovery && independentProviderSwitchInput(store,agent,receipt.activationId) &&
+         interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey)) continue;
+      receipt.contextRecoveryRequired={sourceRunId:boundary.sourceRunId,...(recovery?{recoveryId:recovery.id}:{})};
+      delete receipt.canRetry;
+    }
+    const waiting = (receipt: import("@ponderosa/core").MessageDeliveryReceiptDto) =>
+      (receipt.state === "queued" || receipt.state === "retrying") && !receipt.steeringWaitReason;
+    const ids = new Set([...receipts.values()].flatMap(rows => rows.filter(waiting).map(row => row.targetAgentId)));
+    if (!ids.size) return receipts;
+    const current = new Map([...ids].flatMap(id => {
+      const agent = store.getAgent(id);
+      return agent?.projectId === projectId ? [[id, { agent, run: coordinationV3.activeAgentRun(id), blocked: coordinationV3.providerBlockedState(id) }] as const] : [];
+    }));
+    const admission = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
+    const schedulerWait = context.schedulerWait?.();
+    for (const [id, rows] of receipts) receipts.set(id, rows.map(receipt => {
+      if (!waiting(receipt)) return receipt;
+      const target = current.get(receipt.targetAgentId);
+      if (!target) return receipt;
+      const engine = receipt.runtime?.engine ?? target.agent.activeEngine, key = receipt.targetAgentId + "\0" + engine;
+      if (!admission.has(key)) admission.set(key, context.admissionBlocker?.({ ...target.agent, activeEngine: engine }));
+      // Reuse exact Run/hold and selected-runtime admission authority. A
+      // different pending question/dependency is not this message's blocker.
+      const hasContextHold = receipt.contextRecoveryRequired || receipt.settingsTransitionHold ||
+        receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
+      const queueWaitReason = target.run ? "current_run"
+        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
+        : admission.get(key)?.kind ?? (hasContextHold ? undefined : schedulerWait);
+      return queueWaitReason ? { ...receipt, queueWaitReason } : receipt;
+    }));
+    return receipts;
+  }
+
+  function requestHandoffPresentation(projectId: string, updateId: string, authorAgentId: string, text: string) {
+    const report = coordinationV3.runtimeArtifacts("request_update", updateId).find(
+      (artifact) => artifact.projectId === projectId && artifact.originAgentId === authorAgentId
+        && artifact.role === "long_text",
+    );
+    if (!report || !store.operatorCanReadProjectArtifact(projectId, report.id)) return undefined;
+    const pointer = `Full result: ponderosa://artifact/${report.id}`;
+    if (!text.endsWith(pointer)) return undefined;
+    const attachments = store.communicationAttachmentsForOperator(projectId, [report.id]);
+    if (!attachments.length) return undefined;
+    return { text: text.slice(0, -pointer.length).trimEnd(), attachments };
+  }
+
+  function withMessagePresentation<T extends { communicationEventId?: string; text: string; deliveryReceipts?: import("@ponderosa/core").MessageDeliveryReceiptDto[]; agentMentions?: import("@ponderosa/core").AgentMentionBindingDto[]; coordinationRequests?: import("@ponderosa/core").CoordinationRequestSummaryDto[]; attachments?: import("@ponderosa/core").CommunicationAttachmentDto[] }>(projectId: string, messages: T[], displayedConversationId?: string): T[] {
     const projectAgents = store.listAgents(projectId);
     const communicationEventIds = messages.flatMap((message) =>
       message.communicationEventId ? [message.communicationEventId] : []);
+    const creationKeys = creationMessageKeys(store,projectId,communicationEventIds);
     const communicationsByEvent = new Map(communicationEventIds.flatMap((eventId) => {
       const communication = store.getCommunicationEvent(projectId, eventId);
       return communication ? [[eventId, communication] as const] : [];
@@ -117,7 +205,7 @@ export function createServerReadModels(context: ReadModelContext) {
       const link = requestUpdateCommunicationLink(communicationsByEvent.get(eventId));
       return link ? [[eventId, link] as const] : [];
     }));
-    const deliveryReceiptsByEvent = coordinationV3.deliveryReceiptsForCommunications(
+    const deliveryReceiptsByEvent = deliveryReceiptsForCommunications(
       projectId,
       communicationEventIds,
     );
@@ -198,6 +286,10 @@ export function createServerReadModels(context: ReadModelContext) {
             && candidate.communicationEventId === requestUpdateLink.sourceCommunicationEventId
             && candidate.conversationId === communication.conversationId)
         : undefined;
+      const handoff = requestUpdateCommunicationIdentity(communication);
+      const reportView = handoff && senderAgentId && communication?.conversationId === displayedConversationId
+        ? requestHandoffPresentation(projectId, handoff.updateId, senderAgentId, message.text)
+        : undefined;
       const coordinationRequests = [...new Map([
         ...(message.coordinationRequests ?? []),
         ...(requestsByEvent.get(message.communicationEventId) ?? []),
@@ -205,8 +297,16 @@ export function createServerReadModels(context: ReadModelContext) {
       ].map((candidate) => [candidate.recordId, candidate] as const)).values()];
       return {
         ...message,
+        ...(reportView ? {
+          text: reportView.text,
+          attachments: [...(message.attachments ?? []).filter(attachment =>
+            !reportView.attachments.some(report => report.id === attachment.id)), ...reportView.attachments],
+        } : {}),
+        ...(creationKeys.has(message.communicationEventId) ? {creationIdempotencyKey:creationKeys.get(message.communicationEventId)} : {}),
         ...(communication ? {
+          ...(communication.replyStream?{replyStream:communication.replyStream}:{}),
           communicationIntent: communication.intent,
+          authoredText: communication.text,
           communicationSender: communication.sender,
         } : {}),
         ...(directMessageAgents.length ? { directMessageAgents } : {}),
@@ -281,8 +381,57 @@ export function createServerReadModels(context: ReadModelContext) {
       scope: `conversation-members:${conversationId}`,
       hydrate: id => store.getAgent(id),
     });
+    // Keep unresolved notices independent of timeline pagination. Seed only
+    // exact failed deliveries on this Chat's indexed projection, then follow
+    // their existing bounded required-reply lineage; never inspect Agent history.
+    // Unary + removes the TEXT column's affinity without changing its value,
+    // allowing SQLite to seek the untyped JSON expression index.
+    const failedMessages = store.sqlite.prepare(`
+      WITH RECURSIVE chain(root, id, event_id) AS (
+        SELECT root.id, root.id, message.communication_event_id
+        FROM chat_search_messages message INDEXED BY idx_chat_search_chat_newest
+        CROSS JOIN runtime_communications communication INDEXED BY sqlite_autoindex_runtime_communications_1
+          ON communication.project_id = message.project_id
+          AND communication.id IN (
+            SELECT id FROM runtime_communications WHERE id = message.communication_event_id
+            UNION SELECT id FROM runtime_communications INDEXED BY runtime_communications_authored_event
+              WHERE json_valid(payload_json)
+              AND json_extract(payload_json, '$.communication.eventId') = +message.communication_event_id
+          )
+        CROSS JOIN activation_sources source ON source.source_kind = 'communication' AND source.source_id = communication.id
+        JOIN agent_activations root ON root.id = source.activation_id
+        WHERE message.project_id = ? AND message.chat_kind = 'conversation' AND message.chat_id = ?
+          AND root.state IN ('failed','outcome_unknown','retry_pending')
+          AND EXISTS (SELECT 1 FROM scheduler_run_activations attached JOIN scheduler_runs run ON run.id = attached.run_id
+            WHERE attached.activation_id = root.id AND json_extract(run.provider_failure_json, '$.category') IN ('quota_exhausted','rate_limit','throttled','capacity','unavailable'))
+        UNION
+        SELECT chain.root, retry.successor_activation_id, chain.event_id FROM chain
+        JOIN activation_delivery_retry_lineage retry ON retry.predecessor_activation_id = chain.id
+        UNION
+        SELECT chain.root, reply.recovery_activation_id, chain.event_id FROM chain
+        JOIN required_reply_obligations reply ON reply.source_activation_id = chain.id
+        JOIN agent_activations root ON root.id = chain.root
+        WHERE reply.recovery_activation_id IS NOT NULL AND reply.project_id = root.project_id
+          AND reply.agent_id = root.agent_id AND reply.scope_key = root.scope_key
+      ), latest AS (
+        SELECT chain.root, chain.event_id, run.status, run.provider_failure_json,
+          ROW_NUMBER() OVER (PARTITION BY chain.root ORDER BY run.created_at DESC, run.rowid DESC) AS rank
+        FROM chain CROSS JOIN scheduler_run_activations attached ON attached.activation_id = chain.id
+        JOIN scheduler_runs run ON run.id = attached.run_id
+      ) SELECT DISTINCT event_id FROM latest WHERE rank = 1 AND status <> 'completed'
+        AND (provider_failure_json IS NULL OR json_extract(provider_failure_json, '$.category') IN ('quota_exhausted','rate_limit','throttled','capacity','unavailable'))
+      ORDER BY event_id LIMIT 101
+    `).all(conversation.projectId, conversationId) as Array<{event_id:string}>;
+    // ponytail: at most 100 full notices per response; expose overflow honestly.
+    // If this ceiling is reached, add cursor paging to this same read projection.
+    const failureMessages = withMessagePresentation(conversation.projectId, failedMessages.slice(0,100).flatMap(row => {
+      const message = store.getProjectedConversationMessageById(conversationId, "main", row.event_id);
+      return message ? [message] : [];
+    }), conversationId).filter(message => message.deliveryReceipts?.some(receipt => receipt.providerFailure));
     return {
       conversation,
+      providerFailureMessages: failureMessages,
+      ...(failedMessages.length > 100 ? { providerFailuresHasMore: true as const } : {}),
       agents: memberPage.items,
       members: {
         total: memberPage.total,
@@ -478,6 +627,7 @@ export function createServerReadModels(context: ReadModelContext) {
         conversationId,
         role: "assistant" as const,
         text: update.text.trim(),
+        ...requestHandoffPresentation(conversation.projectId, update.id, update.actorId, update.text.trim()),
         createdAt: update.createdAt,
         authorAgentId: update.actorId,
         coordinationRequests: [operation.request],
@@ -530,13 +680,25 @@ export function createServerReadModels(context: ReadModelContext) {
       ...(decisionPage.hasMore && oldestDecision ? { decisions: { createdAt: oldestDecision.createdAt, id: oldestDecision.id } } : { decisionsDone: true }) };
     return {
       ...detail,
+      activity:detail.activity.map(item=>({...item,event:projectReplyToolEvent(item.event)})),
       hasSubagentHistory:
         store.listAgents(detail.agent.projectId).some(candidate =>
           candidate.managerAgentId === agentId
         ) || store.readAgentOrganizationEvents(detail.agent.projectId).some(event =>
           event.managerAgentId === agentId
         ),
-      messages: withMessagePresentation(detail.agent.projectId, messagePage.messages, detail.agent.conversationId ?? ""),
+      messages: withMessagePresentation(detail.agent.projectId, messagePage.messages.filter(message => {
+        const id = message.communicationEventId;
+        if (!id?.startsWith("request-update-")) return true;
+        const link = requestUpdateCommunicationIdentity(store.getCommunicationEvent(detail.agent.projectId, id));
+        if (!link) return true;
+        const update = store.sqlite.prepare("SELECT resulting_version version, kind FROM coordination_request_updates WHERE id=? AND request_id=?")
+          .get(link.updateId, link.requestId) as {version: number; kind: string} | undefined;
+        const winner = update && reportedAssistantResult(store, agentId, requestResultKey(link.requestId, update.version));
+        if (winner) return winner === id;
+        return !update || !["completed", "failed", "blocked"].includes(update.kind) ||
+          !assistantEditorialRequest(store, agentId, link.requestId);
+      }), detail.agent.conversationId ?? ""),
       decisionEvents: decisionPage.events.map(event => withDecisionRecipient(store, event)),
       history: { limit, hasMore, ...(hasMore ? { cursor: Buffer.from(JSON.stringify(nextCursor)).toString("base64url") } : {}) },
       coordinationV3: coordinationV3.agentSnapshot(agentId),
@@ -552,11 +714,15 @@ export function createServerReadModels(context: ReadModelContext) {
   ): void {
     const agent = store.getAgent(agentId);
     if (isClosed() || !agent) return;
-    const stored = store.appendEvent(agentId, {
-      type: "coordination_v3_changed",
-      coordination: coordinationV3.agentSnapshot(agentId),
-    });
-    publish(agentId, stored);
+    const coordination = coordinationV3.agentSnapshot(agentId);
+    const fingerprint = createHash("sha256").update(JSON.stringify(coordination)).digest("hex");
+    if (coordinationFingerprints.get(agentId) !== fingerprint) {
+      const stored = store.appendEvent(agentId, { type: "coordination_v3_changed" });
+      coordinationFingerprints.delete(agentId);
+      coordinationFingerprints.set(agentId, fingerprint);
+      if (coordinationFingerprints.size > 1024) coordinationFingerprints.delete(coordinationFingerprints.keys().next().value!);
+      publish(agentId, stored);
+    }
     if (options.publishWorkspaceEvent !== false) {
       appendWorkspace({
         type: "coordination_changed",
@@ -582,6 +748,7 @@ export function createServerReadModels(context: ReadModelContext) {
   }
 
   function ensureDecisionResponseActivation(decision: DecisionDto): string | undefined {
+    if (isAppApproval(store, decision) && decision.appApproval?.state !== "resolved") return undefined;
     if (!decision.response || (decision.status !== "resolved" &&
         !(decision.status === "cancelled" && decision.response.skipped))) return undefined;
     const project = store.getProject(decision.projectId);
@@ -599,9 +766,12 @@ export function createServerReadModels(context: ReadModelContext) {
       messageId: `decision:${decision.id}:response`,
       kind: "human",
       payload: {
+        ...(decision.response.attachments?.length ? { dispatch: { attachments: decision.response.attachments.map(file => ({
+          id: file.id, name: file.name, mediaType: file.mediaType, size: file.size,
+        })) } } : {}),
         decision: {
           id: decision.id,
-          question: decision.question,
+          ...decisionQuestionPayload(decision),
           response: decision.response,
           // Data for this exact continuation, not filesystem or routing authority.
           ...(decision.approvalScope?.kind === "artifact_publication" && decision.response.optionId === "approve"
@@ -635,7 +805,7 @@ export function createServerReadModels(context: ReadModelContext) {
       if (run.ownershipState !== "running" || !run.lastEventReceivedAt) continue;
       const received = Date.parse(run.lastEventReceivedAt);
       const persisted = run.lastEventPersistedAt ? Date.parse(run.lastEventPersistedAt) : 0;
-      if (received > persisted && now - received >= runtimeStallAfterMs) transitionRun(agentId, run, "stalled");
+      if (received > persisted && now - received >= runtimeStallAfterMs && !run.pendingRuntimeApprovals?.size && !backgroundTasksPending(run, now)) transitionRun(agentId, run, "stalled");
     }
   }
 
@@ -649,16 +819,18 @@ export function createServerReadModels(context: ReadModelContext) {
     }
     const ownership = new Map<string, ActiveRunObservation>(
       [...activeRuns].map(([agentId, run]) => [agentId, {
+        conversationId: run.conversationId,
         startedAt: run.startedAt,
         lastActivityAt: run.lastMeaningfulActivityAt,
         executionId: run.executionId,
         schedulerRunId: run.v3SchedulerRunId,
         leaseExpiresAt: run.leaseExpiresAt,
         ownershipState: run.ownershipState,
+        backgroundTasksPending: backgroundTasksPending(run, Date.now()),
       }]),
     );
     for (const agent of agents) {
-      if (ownership.has(agent.id) || !context.runtimeCleanupPending?.(agent.id)) continue;
+      if (ownership.has(agent.id) || !context.runtimeCleanupFailed?.(agent.id)) continue;
       const retained = store.sqlite.prepare(`
         SELECT run_id, created_at FROM provider_process_authority
         WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1
@@ -681,19 +853,36 @@ export function createServerReadModels(context: ReadModelContext) {
         promptInjectionState: run.promptInjectionState,
       }]] as const : [];
     }));
-    const durableRolloverAgents = new Map(
-      coordinationV3.activeContextRollovers(scope.type === "project" ? scope.id : undefined)
-        .filter((rollover) => agents.some((agent) => agent.id === rollover.agentId))
-        .map((rollover) => [rollover.agentId, rollover.updatedAt]),
-    );
+    const durableRollovers = coordinationV3.activeContextRollovers(scope.type === "project" ? scope.id : undefined)
+      .filter(rollover => agents.some(agent => agent.id === rollover.agentId));
+    const retirementWaits = new Set<string>();
+    const compactingAgents = new Map(scheduledSessionRollovers);
+    for (const rollover of durableRollovers) {
+      if (rollover.retirementWaitReason) {
+        retirementWaits.add(rollover.agentId);
+        compactingAgents.delete(rollover.agentId);
+      } else compactingAgents.set(rollover.agentId, rollover.updatedAt);
+    }
     const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
     const projection = projectAgentHealth({
       scope,
       agents,
       activeRuns: ownership,
       preparingRuns,
-      compactingAgents: new Map([...scheduledSessionRollovers, ...durableRolloverAgents]),
-      availability: (agentId) => coordinationV3.getAgentAvailability(agentId),
+      compactingAgents,
+      availability: agentId => retirementWaits.has(agentId) ? "waiting" : coordinationV3.getAgentAvailability(agentId),
+      contextRecovery:agentId=>{
+        const recovery=coordinationV3.contextRecovery.active(agentId),boundary=recovery??store.uncertainProviderContextRecoveryBoundary(agentId);
+        if(!boundary)return undefined;
+        const agent=agentsById.get(agentId);
+        if(!recovery && agent && independentProviderSwitchInput(store,agent) &&
+           interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey)) return undefined;
+        if(!recovery&&!store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE agent_id=? AND project_id=? AND scope_key=? AND state IN ('pending','retry_pending') AND kind IN ('human_message','coordination_request') LIMIT 1").get(agentId,boundary.projectId,boundary.scopeKey))return undefined;
+        const source=store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=? AND agent_id=?').get(boundary.sourceRunId,agentId) as {terminal_at:string|null}|undefined;
+        const observedAt=recovery?.progress?.updatedAt??recovery?.createdAt??source?.terminal_at??agentsById.get(agentId)?.updatedAt;
+        const activity=context.contextRecoveryActivity?.(agentId)??'idle';
+        return observedAt?{state:activity==='idle'?'needs_action':activity,observedAt}:undefined;
+      },
       pendingDecisionAt: (agentId) => pendingDecisionAt.get(agentId),
       providerBlocked: (agentId) => coordinationV3.providerBlockedState(agentId),
       admissionBlocker: (agentId) => {
@@ -822,5 +1011,6 @@ export function createServerReadModels(context: ReadModelContext) {
     publishMessageDeliveryChanged,
     teamDirectory,
     withMessagePresentation,
+    deliveryReceiptsForCommunications,
   };
 }

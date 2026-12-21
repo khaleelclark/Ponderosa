@@ -4,7 +4,8 @@ import type {
   TokenUsage,
   ToolFailureCategory,
 } from "@ponderosa/core";
-import { providerResetAt, PROVIDER_FAILURE_CATEGORIES, PROVIDER_QUOTA_LIMITS } from "@ponderosa/core";
+import { PONDEROSA_REPLY_STREAM_TOOL, providerResetAt, PROVIDER_FAILURE_CATEGORIES, PROVIDER_QUOTA_LIMITS } from "@ponderosa/core";
+import { sanitizeTerminalOutput } from "./tool-result.js";
 import { isProxy } from "node:util/types";
 
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -116,11 +117,12 @@ function array<T>(
   }
 }
 
-function string(record: DataRecord, key: string, budget: Budget, depth: number, max = MAX_BYTES): string {
+function string(record: DataRecord, key: string, budget: Budget, depth: number, max = MAX_BYTES, sanitize = true): string {
   const value = record.get(key);
-  if (typeof value !== "string" || value.length > max || UNSAFE_CONTROL.test(value)) reject();
+  if (typeof value !== "string" || value.length > max || !sanitize && UNSAFE_CONTROL.test(value)) reject();
+  const projected = sanitize && UNSAFE_CONTROL.test(value) ? sanitizeTerminalOutput(value) : value;
   budget.string(value, depth);
-  return value;
+  return projected;
 }
 
 function optionalString(record: DataRecord, key: string, budget: Budget, depth: number, max = MAX_BYTES): string | undefined {
@@ -128,7 +130,7 @@ function optionalString(record: DataRecord, key: string, budget: Budget, depth: 
 }
 
 function identifier(record: DataRecord, key: string, budget: Budget, depth: number): string {
-  const value = string(record, key, budget, depth, MAX_IDENTIFIER);
+  const value = string(record, key, budget, depth, MAX_IDENTIFIER, false);
   if (!SAFE_IDENTIFIER.test(value)) reject();
   return value;
 }
@@ -166,7 +168,7 @@ function enumeration<T extends string>(
   budget: Budget,
   depth: number,
 ): T {
-  const value = string(record, key, budget, depth, MAX_IDENTIFIER);
+  const value = string(record, key, budget, depth, MAX_IDENTIFIER, false);
   if (!values.includes(value as T)) reject();
   return value as T;
 }
@@ -194,9 +196,10 @@ function jsonValue(value: unknown, budget: Budget, depth: number): unknown {
     return value;
   }
   if (typeof value === "string") {
-    if (value.length > MAX_BYTES || UNSAFE_CONTROL.test(value)) reject();
+    if (value.length > MAX_BYTES) reject();
+    const projected = UNSAFE_CONTROL.test(value) ? sanitizeTerminalOutput(value) : value;
     budget.string(value, depth);
-    return value;
+    return projected;
   }
   if (Array.isArray(value)) return array(value, budget, depth, (entry, next) => jsonValue(entry, budget, next));
   if (value === null || typeof value !== "object") reject();
@@ -261,6 +264,18 @@ function exact(value: unknown, keys: readonly string[], budget: Budget): DataRec
   return record(value, ["type", ...keys], budget, 1);
 }
 
+const TOOL_SCOPE_KEYS = ["providerTurnId", "operationAlias"] as const;
+
+function toolActivityScope(row: ReturnType<typeof exact>, budget: Budget) {
+  const providerTurnId = optionalIdentifier(row, "providerTurnId", budget, 2);
+  const operationAlias = optionalIdentifier(row, "operationAlias", budget, 2);
+  if (operationAlias !== undefined && providerTurnId === undefined) reject();
+  return {
+    ...(providerTurnId === undefined ? {} : { providerTurnId }),
+    ...(operationAlias === undefined ? {} : { operationAlias }),
+  };
+}
+
 /**
  * Build one accessor-free, closed AgentEvent immediately after an adapter
  * iterator yields. No provider-owned property may be inspected before this
@@ -272,23 +287,52 @@ export function projectAgentEvent(value: unknown): AgentEvent {
     "sessionId", "providerSessionId", "providerSessionGeneration", "usedTokens", "aggregateTokens", "windowTokens", "requestOutputIncluded",
     "executionId", "rolloverId", "lowWaterMark", "seedPromptUtf8Bytes", "contextSections",
     "previousProviderSessionId", "replacementProviderSessionId", "startingOccupancy", "delta", "id", "name", "input",
-    "output", "isError", "failureCategory", "retryable", "command", "cwd", "callId", "path", "kind", "diff", "passed", "summary", "status",
+    "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "command", "cwd", "callId", "path", "kind", "diff", "passed", "summary", "status",
     "controlOwner", "controlEpoch", "url", "title", "reason", "actor", "action", "level", "text", "artifactId",
-    "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "message", "code",
-    "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
+    "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "nativeFinalResult", "message", "code",
+    "explanation", "steps", "providerTurnId", "operationAlias", "itemId", "phase", "finalSnapshot", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
   ])], budget, 0);
   const type = enumeration(envelope, "type", [
-    "work_start", "session", "context_usage", "context_rollover_seed_overflow", "context_rollover_completed", "text", "reasoning",
+    "native_plan", "native_diff", "native_review", "work_start", "response_text", "session", "context_usage", "context_rollover_seed_overflow", "context_rollover_completed", "text", "reasoning",
     "tool_call", "tool_result", "command", "file_change", "test_result", "browser_session", "browser_action",
     "browser_console", "browser_screenshot", "work_item_update", "turn_done", "error",
   ] as const, budget, 1);
 
   switch (type) {
+    case "native_plan": {
+      const row = exact(value, ["providerTurnId", "explanation", "steps"], budget);
+      const explanation = optionalString(row, "explanation", budget, 2, 32_000);
+      return { type, providerTurnId: identifier(row, "providerTurnId", budget, 2),
+        ...(explanation === undefined ? {} : { explanation }),
+        steps: array(row.get("steps"), budget, 2, (entry, depth) => {
+          const step = record(entry, ["step", "status"], budget, depth);
+          return { step: string(step, "step", budget, depth + 1, 32_000),
+            status: enumeration(step, "status", ["pending", "inProgress", "completed"] as const, budget, depth + 1) };
+        }, 1_000) };
+    }
+    case "native_diff": {
+      const row = exact(value, ["providerTurnId", "diff"], budget);
+      return { type, providerTurnId: identifier(row, "providerTurnId", budget, 2), diff: string(row, "diff", budget, 2) };
+    }
+    case "native_review": {
+      const row = exact(value, ["providerTurnId", "phase", "text"], budget);
+      return { type, providerTurnId: identifier(row, "providerTurnId", budget, 2),
+        phase: enumeration(row, "phase", ["started", "completed"] as const, budget, 2), text: string(row, "text", budget, 2) };
+    }
     case "work_start": {
       const row = exact(value, ["kind", "callId"], budget);
       const callId = optionalIdentifier(row, "callId", budget, 2);
       return { type, kind: enumeration(row, "kind", ["command", "file_change", "native_tool"] as const, budget, 2),
         ...(callId === undefined ? {} : { callId }) };
+    }
+    case "response_text": {
+      const row = exact(value, ["providerTurnId", "itemId", "phase", "kind", "text", "finalSnapshot"], budget);
+      const phase = enumeration(row, "phase", ["final_answer", "commentary", "unknown"] as const, budget, 2);
+      const kind = enumeration(row, "kind", ["start", "delta", "complete"] as const, budget, 2);
+      const finalSnapshot = optionalBoolean(row, "finalSnapshot", budget, 2);
+      return { type, providerTurnId: identifier(row, "providerTurnId", budget, 2),
+        itemId: identifier(row, "itemId", budget, 2), phase, kind, text: string(row, "text", budget, 2),
+        ...(finalSnapshot && phase === "final_answer" && kind === "complete" ? { finalSnapshot: true } : {}) };
     }
     case "session": {
       const row = exact(value, ["sessionId"], budget);
@@ -347,12 +391,16 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       return { type, delta: string(row, "delta", budget, 2) };
     }
     case "tool_call": {
-      const row = exact(value, ["id", "name", "input"], budget);
-      return { type, id: identifier(row, "id", budget, 2), name: identifier(row, "name", budget, 2), input: jsonValue(row.get("input"), budget, 2) };
+      const row = exact(value, ["id", "name", "input", ...TOOL_SCOPE_KEYS], budget);
+      return { type, ...toolActivityScope(row, budget), id: identifier(row, "id", budget, 2), name: identifier(row, "name", budget, 2), input: jsonValue(row.get("input"), budget, 2) };
     }
     case "tool_result": {
-      const row = exact(value, ["id", "output", "isError", "failureCategory", "retryable", "exitCode", "signal", "retryAfterMs"], budget);
+      const row = exact(value, ["id", "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "exitCode", "signal", "retryAfterMs", ...TOOL_SCOPE_KEYS], budget);
       const isError = optionalBoolean(row, "isError", budget, 2);
+      const voiceReplyStreamId = optionalIdentifier(row, "voiceReplyStreamId", budget, 2);
+      const voiceReplyOperationId = optionalIdentifier(row, "voiceReplyOperationId", budget, 2);
+      if (voiceReplyOperationId !== undefined && voiceReplyStreamId === undefined) reject();
+      if (voiceReplyStreamId !== undefined && isError !== false) reject();
       const hasFailureCategory = row.has("failureCategory");
       const hasRetryable = row.has("retryable");
       if (hasFailureCategory !== hasRetryable) reject();
@@ -369,8 +417,11 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       if (retryAfterMs !== undefined && (retryAfterMs > 300_000 || failureCategory !== "connector_rate_limit")) reject();
       return {
         type,
+        ...toolActivityScope(row, budget),
         id: identifier(row, "id", budget, 2),
         output: string(row, "output", budget, 2),
+        ...(voiceReplyStreamId === undefined ? {} : { voiceReplyStreamId }),
+        ...(voiceReplyOperationId === undefined ? {} : { voiceReplyOperationId }),
         ...(isError === undefined ? {} : { isError }),
         ...(failureCategory === undefined ? {} : { failureCategory, retryable: retryable! }),
         ...(exitCode === undefined ? {} : { exitCode }),
@@ -379,15 +430,15 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       };
     }
     case "command": {
-      const row = exact(value, ["command", "cwd", "callId"], budget);
+      const row = exact(value, ["command", "cwd", "callId", ...TOOL_SCOPE_KEYS], budget);
       const callId = optionalIdentifier(row, "callId", budget, 2);
-      return { type, command: string(row, "command", budget, 2), cwd: string(row, "cwd", budget, 2), ...(callId === undefined ? {} : { callId }) };
+      return { type, ...toolActivityScope(row, budget), command: string(row, "command", budget, 2), cwd: string(row, "cwd", budget, 2, MAX_BYTES, false), ...(callId === undefined ? {} : { callId }) };
     }
     case "file_change": {
-      const row = exact(value, ["path", "kind", "diff", "callId"], budget);
+      const row = exact(value, ["path", "kind", "diff", "callId", ...TOOL_SCOPE_KEYS], budget);
       const diff = optionalString(row, "diff", budget, 2);
       const callId = optionalIdentifier(row, "callId", budget, 2);
-      return { type, path: string(row, "path", budget, 2), kind: enumeration(row, "kind", ["create", "edit", "delete"] as const, budget, 2), ...(diff === undefined ? {} : { diff }), ...(callId === undefined ? {} : { callId }) };
+      return { type, ...toolActivityScope(row, budget), path: string(row, "path", budget, 2, MAX_BYTES, false), kind: enumeration(row, "kind", ["create", "edit", "delete"] as const, budget, 2), ...(diff === undefined ? {} : { diff }), ...(callId === undefined ? {} : { callId }) };
     }
     case "test_result": {
       const row = exact(value, ["passed", "summary"], budget);
@@ -413,7 +464,7 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       const row = exact(value, ["sessionId", "executionId", "artifactId", "path", "width", "height", "size", "sha256"], budget);
       const sha256 = identifier(row, "sha256", budget, 2);
       if (!/^[a-f0-9]{64}$/u.test(sha256)) reject();
-      return { type, sessionId: identifier(row, "sessionId", budget, 2), executionId: identifier(row, "executionId", budget, 2), artifactId: identifier(row, "artifactId", budget, 2), path: string(row, "path", budget, 2), width: integer(row, "width", budget, 2, 1), height: integer(row, "height", budget, 2, 1), size: integer(row, "size", budget, 2, 0), sha256 };
+      return { type, sessionId: identifier(row, "sessionId", budget, 2), executionId: identifier(row, "executionId", budget, 2), artifactId: identifier(row, "artifactId", budget, 2), path: string(row, "path", budget, 2, MAX_BYTES, false), width: integer(row, "width", budget, 2, 1), height: integer(row, "height", budget, 2, 1), size: integer(row, "size", budget, 2, 0), sha256 };
     }
     case "work_item_update": {
       const row = exact(value, ["workItemId", "status", "title", "executionId"], budget);
@@ -422,12 +473,19 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       return { type, workItemId: identifier(row, "workItemId", budget, 2), status: enumeration(row, "status", ["running", "waiting_approval", "done"] as const, budget, 2), ...(title === undefined ? {} : { title }), ...(executionId === undefined ? {} : { executionId }) };
     }
     case "turn_done": {
-      const row = exact(value, ["usage", "providerRequestUsage"], budget);
+      const row = exact(value, ["usage", "providerRequestUsage", "nativeFinalResult"], budget);
       const projectedUsage = row.has("usage") && row.get("usage") !== undefined ? usage(row.get("usage"), budget, 2) : undefined;
       const requests = row.has("providerRequestUsage") && row.get("providerRequestUsage") !== undefined
         ? array(row.get("providerRequestUsage"), budget, 2, (entry, depth) => usage(entry, budget, depth), 1_000)
         : undefined;
-      return { type, ...(projectedUsage === undefined ? {} : { usage: projectedUsage }), ...(requests === undefined ? {} : { providerRequestUsage: requests }) };
+      const final = row.has("nativeFinalResult")
+        ? record(row.get("nativeFinalResult"), ["providerTurnId", "text"], budget, 2)
+        : undefined;
+      const text = final ? string(final, "text", budget, 3) : undefined;
+      const providerTurnId = final ? identifier(final, "providerTurnId", budget, 3) : undefined;
+      return { type, ...(projectedUsage === undefined ? {} : { usage: projectedUsage }),
+        ...(requests === undefined ? {} : { providerRequestUsage: requests }),
+        ...(providerTurnId && text !== undefined && text === final?.get("text") ? { nativeFinalResult: { providerTurnId, text } } : {}) };
     }
     case "error": {
       const row = exact(value, ["message", "code", "category", "remediation", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit", "retryAfterMs"], budget);
@@ -446,4 +504,11 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       return { type, message: string(row, "message", budget, 2), ...(quotaResetAt ? { quotaResetAt } : {}), ...(quotaLimit ? { quotaLimit } : {}), ...(code === undefined ? {} : { code }), ...(category === undefined ? {} : { category }), ...(remediation === undefined ? {} : { remediation }), ...(terminalStatus === undefined ? {} : { terminalStatus }), ...(httpStatusCode === undefined ? {} : { httpStatusCode }), ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
     }
   }
+}
+
+/** Read-only native tool-name projection; retain the original stored audit event. */
+export function projectReplyToolEvent<T extends {type:string;name?:unknown}>(event:T):T {
+  return event.type === "tool_call" && event.name === "mcp__ponderosa__reply_stream"
+    ? {...event,name:PONDEROSA_REPLY_STREAM_TOOL.name}
+    : event;
 }

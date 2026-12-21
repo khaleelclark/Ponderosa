@@ -1,3 +1,10 @@
+import {assistantIntakeDeadlineMs, assistantIntakeTextLimit} from "../assistant-message-intake.js";
+import { branchAdmissionHoldsRun } from "@ponderosa/agents";
+import { chatArchiveBlocksAgent } from "@ponderosa/agents";
+import { acceptedGoalResumeCommand } from "../native-goal-command-availability.js";
+import {localMemoryFor} from "../local-memory.js";
+import { selectNativeCommand } from "../native-command-selection.js";
+import { parseNativeTurnCommand } from "@ponderosa/core";
 import { AgentEventPersistenceError } from "@ponderosa/agents";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -65,7 +72,8 @@ import {
 } from "./conversation-deliveries.js";
 import { cleanupRuntimeAttachments } from "../runtime-attachments.js";
 import { leaseAgentDelivery, leaseConversationDelivery } from "../delivery-leases.js";
-import { prepareAgentRun } from "./agent-run-preparation.js";
+import { returnSettingsContractClaim, transitionFingerprint } from "../context-transition-admission.js";
+import { prepareAgentRun, PromptContractAdmissionChanged } from "./agent-run-preparation.js";
 import { startProviderRunExecution } from "./provider-run-executor.js";
 import { canonicalDefaultReplyRoute } from "../required-reply-route.js";
 import { ProviderDisabledError } from "../provider-admission.js";
@@ -148,10 +156,14 @@ export type AgentMessageRunContext =
   Pick<ServerReadModels,
     "canonicalConversationContext" | "publishCoordinationV3Changed" |
     "publishMessageDeliveryChanged" | "observeRuntimeStalls"> &
-  Pick<CommunicationDocumentAuthority, "agentCanReadRuntimeArtifact"> &
+  Pick<CommunicationDocumentAuthority, "agentCanReadRuntimeArtifact" | "authoritativeCommunicationDocument"> &
   Pick<OperationalNotifications,
     "createOperationalNotification" | "resolveOperationalNotification"> & {
+    engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication">;
     opts: CreateServerOptions;
+    assistantTaskStore(): import("@ponderosa/agents").AssistantTaskStore | undefined;
+    assistantAssignmentWait(engineId: string, agentId: string): "capacity" | "provider" | "access" | undefined;
+    isAssistantChatAgent(agentId: string, conversationId: string | undefined): boolean;
     store: AgentStore;
     workspace: WorkspaceStore;
     coordinationV3: CoordinationV3Store;
@@ -245,6 +257,7 @@ export function registerAgentMessageRunRoute(
     assetMetadata,
     reconcileRuntimeCommunicationProjections,
     notifyScheduler,
+    isClosed,
     reconcileProjectWorkspace,
     cachedModelOptions,
     discoverEngineCapabilities,
@@ -261,6 +274,7 @@ export function registerAgentMessageRunRoute(
     Params: { id: string };
     Body: {
       text: string;
+      assistantTask?: true;
       idempotencyKey?: string;
       engine?: string;
       model?: string;
@@ -296,7 +310,7 @@ export function registerAgentMessageRunRoute(
       }
       const candidate = rawBody as Record<string, unknown>;
       const allowedMessageFields = new Set([
-        "text", "idempotencyKey", "engine", "model", "effort", "speed", "agentMentionDepth", "agentMentionTrail", "sourceChannel",
+        "text", "assistantTask", "idempotencyKey", "engine", "model", "effort", "speed", "agentMentionDepth", "agentMentionTrail", "sourceChannel",
         "shareWithOrganization", "activeRunDelivery", "sourceConversationId",
         "attachmentIds", "draftAttachmentIds", "draftId", "draftOwnerId", "v3SchedulerRunId", "v3FencingToken", "v3InjectionId",
         "v3FreshProviderSession", "v3ActivationPrompt", "v3CommunicationEventId",
@@ -344,6 +358,8 @@ export function registerAgentMessageRunRoute(
       // Resolve live Chat context only after the historical replay path below.
       let project = store.getProject(projectId);
       if (!project) return reply.code(404).send({ error: "project not found" });
+      const explicitTask = candidate.assistantTask === true;
+      if (candidate.assistantTask !== undefined && !explicitTask) return reply.code(400).send({error: "assistantTask must be true"});
       const text = request.body?.text?.trim() ?? "";
       const userMessageIdempotencyKey = request.body?.idempotencyKey?.trim();
       if (userMessageIdempotencyKey && userMessageIdempotencyKey.length > 200) {
@@ -358,6 +374,7 @@ export function registerAgentMessageRunRoute(
       const requestFingerprint = proposedCommunicationEventId
         ? conversationDeliveryRequestFingerprint({
             version: 1,
+            ...(explicitTask ? {assistantTask: true} : {}),
             agentId,
             text,
             idempotencyKey: userMessageIdempotencyKey,
@@ -379,17 +396,6 @@ export function registerAgentMessageRunRoute(
             agentMentionTrail: request.body.agentMentionTrail ?? [],
           })
         : undefined;
-      const existingUserRuntime = proposedCommunicationEventId
-        ? coordinationV3.runtimeCommunication(`dispatch:${proposedCommunicationEventId}:${agentId}`)
-        : undefined;
-      const existingPayload = existingUserRuntime?.payload &&
-        typeof existingUserRuntime.payload === "object" &&
-        !Array.isArray(existingUserRuntime.payload)
-        ? existingUserRuntime.payload as {
-            requestFingerprint?: unknown;
-            communication?: CommunicationEvent;
-          }
-        : undefined;
       const carriesSchedulerIdentity = [
         candidate.v3SchedulerRunId,
         candidate.v3FencingToken,
@@ -398,15 +404,34 @@ export function registerAgentMessageRunRoute(
         candidate.v3ActivationPrompt,
         candidate.v3CommunicationEventId,
       ].some((value) => value !== undefined);
-      if (!carriesSchedulerIdentity && existingUserRuntime && existingPayload?.requestFingerprint) {
-        if (existingPayload.requestFingerprint !== requestFingerprint) {
+      const savedUserRuntime = () => !carriesSchedulerIdentity && proposedCommunicationEventId
+        ? coordinationV3.runtimeCommunication(`dispatch:${proposedCommunicationEventId}:${agentId}`)
+        : undefined;
+      const replayUserSubmission = async (existingUserRuntime: NonNullable<ReturnType<typeof savedUserRuntime>>) => {
+        const existingPayload = existingUserRuntime.payload as {
+          requestFingerprint?: unknown;
+          assistantAssignment?: string;
+          assistantInterpretation?: boolean;
+          communication?: CommunicationEvent;
+        } | undefined;
+        if (!existingPayload?.requestFingerprint || existingPayload.requestFingerprint !== requestFingerprint) {
           return reply.code(409).send({ error: "runtime communication ID collision" });
         }
         const activationId = existingUserRuntime.activations
           ?.find((activation) => activation.agentId === agentId)?.id;
         const replayConversationId = existingPayload.communication?.conversationId ?? agent?.conversationId;
+        if (existingPayload.assistantAssignment === agentId && proposedCommunicationEventId && replayConversationId) {
+          const id = runContext.assistantTaskStore()?.taskForSource({
+            projectId, agentId, conversationId: replayConversationId,
+          }, proposedCommunicationEventId);
+          const assignment = id && (!existingPayload.assistantInterpretation || runContext.assistantTaskStore()?.composerAssignment({
+            projectId, agentId, communicationEventId: proposedCommunicationEventId,
+          }));
+          if (id && assignment) return reply.code(202).send({queued: false, communicationEventId: proposedCommunicationEventId, assistantTask: {id}, replayed: true});
+          if (!existingPayload.assistantInterpretation) return reply.code(409).send({error: "Saved Assistant task is unavailable"});
+        }
         const canonicalActivation = activationId
-          ? coordinationV3.activation(activationId, project.id)
+          ? coordinationV3.activation(activationId, projectId)
           : undefined;
         const settledReplay = canonicalActivation &&
           canonicalActivation.state !== "pending" &&
@@ -434,13 +459,13 @@ export function registerAgentMessageRunRoute(
           : leaseAgentDelivery(agentDeliveryLeases, [agentId]);
         try {
           await reconcileRuntimeCommunicationProjections({
-            projectId: project.id,
+            projectId,
             communicationEventId: proposedCommunicationEventId,
           });
           if (settledReplay) return settledReplay;
           let position: number | undefined;
           try {
-            const pending = coordinationV3.pendingActivations(project.id)
+            const pending = coordinationV3.pendingActivations(projectId)
               .filter((activation) => activation.agentId === agentId);
             const index = pending.findIndex((activation) => activation.id === activationId);
             if (index >= 0) position = index + 1;
@@ -470,7 +495,9 @@ export function registerAgentMessageRunRoute(
         } finally {
           releaseReplayLease();
         }
-      }
+      };
+      const existingUserRuntime = savedUserRuntime();
+      if (existingUserRuntime) return replayUserSubmission(existingUserRuntime);
       if (!agent) return reply.code(404).send({ error: "agent not found" });
       if (deletingAgentIds.has(request.params.id)) {
         return reply.code(404).send({ error: "agent not found" });
@@ -478,6 +505,7 @@ export function registerAgentMessageRunRoute(
       if (deletingProjectIds.has(project.id)) {
         return reply.code(409).send({ error: "Project deletion is already in progress" });
       }
+      if (chatArchiveBlocksAgent(store.sqlite, agentId)) return reply.code(409).send({ error: "Restore the Chat before starting work" });
       const agentConversation = agent.conversationId
         ? store.getConversation(agent.conversationId)
         : undefined;
@@ -494,6 +522,24 @@ export function registerAgentMessageRunRoute(
       project = chatContext;
       if (assetReconciliationInProgress(agent.id)) {
         return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
+      }
+      const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
+        secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
+      const assistantDirectInput = !internalV3Dispatch && !request.body.sourceChannel &&
+        runContext.isAssistantChatAgent(agent.id, agent.conversationId);
+      const tasks = assistantDirectInput ? runContext.assistantTaskStore() : undefined;
+      const canSaveAssignment = tasks && userMessageIdempotencyKey &&
+        !request.body.shareWithOrganization && request.body.activeRunDelivery !== "queue" &&
+        !request.body.agentMentionDepth;
+      if (explicitTask && !canSaveAssignment) {
+        return reply.code(400).send({error: "Task intake requires a new, direct Assistant composer submission."});
+      }
+      if (explicitTask) {
+        try {
+          if (parseNativeTurnCommand(text)) return reply.code(400).send({error: "Native commands require the original Agent session."});
+        } catch (error) {
+          return reply.code(400).send({error: error instanceof Error ? error.message : "Invalid native action"});
+        }
       }
       const requestedAttachmentIds = request.body?.attachmentIds ?? [];
       if (!Array.isArray(requestedAttachmentIds) ||
@@ -519,13 +565,11 @@ export function registerAgentMessageRunRoute(
       // Saved Agent runtime settings are next-Run defaults. A message delivered
       // into an already-running Run must keep that Run's captured provider and
       // runtime selection, even if Settings changed while it was working.
-      const activeRunSnapshot = latestRun?.status === "running" ? latestRun : undefined;
+      const activeRunSnapshot = !assistantDirectInput && latestRun?.status === "running" ? latestRun : undefined;
       const requestedEngineId = request.body.engine?.trim();
       const runtimeEngineId = activeRunSnapshot?.engine ?? requestedEngineId ?? agent.activeEngine;
       const engine = engines.get(runtimeEngineId);
       if (!engine) return reply.code(400).send({ error: "unknown engine" });
-      const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
-        secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
       const v3SchedulerRunId = request.body.v3SchedulerRunId;
       const v3FencingToken = request.body.v3FencingToken;
       const v3InjectionId = request.body.v3InjectionId;
@@ -609,10 +653,12 @@ export function registerAgentMessageRunRoute(
           });
         }
       }
-      const activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
+      let activeRunDelivery = request.body?.activeRunDelivery ?? "steer";
       if (activeRunDelivery !== "steer" && activeRunDelivery !== "queue") {
         return reply.code(400).send({ error: "activeRunDelivery must be steer or queue" });
       }
+      // Exact Decision and task feedback routes own continuation authority.
+      if (assistantDirectInput) activeRunDelivery = "queue";
       const projectModelOptions = cachedModelOptions(engine.adapter, project.id);
       const recovered = concreteRuntimeSelection(engine.adapter, [
         activeRunSnapshot
@@ -624,8 +670,9 @@ export function registerAgentMessageRunRoute(
         project.defaultEngine === runtimeEngineId ? { model: project.defaultModel, effort: project.defaultEffort } : undefined,
         workspace.getPreferences().engineDefaults?.[runtimeEngineId],
       ], projectModelOptions);
-      const hasModelOverride = !activeRunSnapshot && request.body.model !== undefined;
+      // Blank overrides inherit the Agent selection, including in already queued work.
       const requestedModel = request.body.model?.trim() || undefined;
+      const hasModelOverride = !activeRunSnapshot && requestedModel !== undefined;
       if (hasModelOverride) {
         const modelError = runtimeSelectionError(engine.adapter, requestedModel, undefined, projectModelOptions);
         if (modelError) return reply.code(400).send({ error: modelError });
@@ -684,7 +731,9 @@ export function registerAgentMessageRunRoute(
                 error,
               );
         }
-        const command = catalog.commands.find((candidate) => candidate.name === providerSlash[1]);
+        const discovered = catalog.commands.find((candidate) => candidate.name === providerSlash[1]);
+        const command = discovered && acceptedGoalResumeCommand(discovered,
+          runtimeEngineId === "codex" && agent.activeEngine === runtimeEngineId && Boolean(store.resumeSessionState(agent.id)?.sessionId));
         if (!command || command.status !== "available") {
           return reply.code(409).send({
             error: command?.unavailableReason ?? `the active provider does not expose /${providerSlash[1]}`,
@@ -694,6 +743,15 @@ export function registerAgentMessageRunRoute(
         if (command.invocation !== "prompt") {
           return reply.code(409).send({ error: `/${command.name} must be invoked through its structured provider action` });
         }
+      }
+      if (!internalV3Dispatch) {
+        try {
+          const action = parseNativeTurnCommand(text);
+          if (action && !engine.adapter.nativeTurnActions?.includes(action.kind)) return reply.code(409).send({ error: "This provider does not implement the selected native action" });
+          // Native work must remain next-Run work even if another Run starts
+          // between human intake and scheduler delivery.
+          if (action) activeRunDelivery = "queue";
+        } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : "Invalid native action" }); }
       }
       const promotedDraftAssets: AssetDto[] = [];
       try {
@@ -775,7 +833,61 @@ export function registerAgentMessageRunRoute(
             createdAt: communicationCreatedAt,
             ...(userMessageIdempotencyKey ? { idempotencyKey: `user-message:${agent.id}:${userMessageIdempotencyKey}` } : {}),
           };
+      // Preparation can overlap a retry or a Run transition. Choose the lane
+      // at intake, and let a prior receipt win before either lane writes.
+      const concurrentReceipt = savedUserRuntime();
+      if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
+      const activeIntakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
+        !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
+        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access"
+        ? coordinationV3.activeAgentRun(agent.id) : undefined;
+      const intakeRun = activeIntakeRun && Date.parse(activeIntakeRun.leaseExpiresAt) > Date.now() &&
+        coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
+        ? activeIntakeRun : undefined;
+      const separateTask = canSaveAssignment && explicitTask;
+      const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
+      if (explicitTask && assignmentWait === "access") {
+        return reply.code(403).send({error: "Assistant assignment access is restricted."});
+      }
+      if (separateTask && assignmentWait !== "access" && tasks && proposedCommunication && directMessageConversationId) {
+        const owner = {projectId: project.id, conversationId: directMessageConversationId, agentId: agent.id};
+        const dispatch = {
+          text: publishedText,
+          engine: runtimeEngineId, model: effectiveModel, effort: effectiveEffort, speed: effectiveSpeed,
+          conversationAttachmentIds: attachmentIds,
+          recipients: [{agentId: agent.id, attachments: messageAttachments.map(({id,name,mediaType,size}) => ({id,name,mediaType,size}))}],
+        };
+        let taskId: string;
+        try {
+          taskId = store.sqlite.transaction(() => {
+            const runtimeId = `dispatch:${proposedCommunication.eventId}:${agent.id}`;
+            coordinationV3.recordRuntimeCommunication({
+              id: runtimeId, projectId: project.id, sender: proposedCommunication.sender,
+              audience: proposedCommunication.audience, intent: proposedCommunication.intent,
+              scopeKey: `conversation:${directMessageConversationId}`,
+              payload: {communication: proposedCommunication, requestFingerprint, assistantAssignment: agent.id, dispatch},
+              ...(userTextArtifact ? {artifacts: [runtimeArtifactMetadata(userTextArtifact)]} : {}),
+            });
+            return tasks.create(owner, {
+              communicationEventId: proposedCommunication.eventId,
+              outcome: Buffer.byteLength(text) <= 4096 && text ? text : text ? "Complete the attached user assignment." : "Review the attached files.",
+              acceptanceCriteria: ["Complete the assignment and report the result."],
+            }).id;
+          }).immediate();
+          promotedDraftAssetsCommitted = true;
+        } catch (error) {
+          return reply.code(409).send({error: error instanceof Error ? error.message : "Assistant task intake failed"});
+        }
+        try {
+          await reconcileRuntimeCommunicationProjections({projectId: project.id, communicationEventId: proposedCommunication.eventId});
+        } catch { /* The durable intake and exact task receipt remain available. */ }
+        notifyScheduler();
+        return reply.code(202).send({
+          queued: false, communicationEventId: proposedCommunication.eventId,
+          assistantTask: {id: taskId, ...(assignmentWait ? {wait: assignmentWait} : {})},
+        });
+      }
       let v3Intake: ReturnType<CoordinationV3Store["recordRuntimeCommunication"]> | undefined;
       if (!internalV3Dispatch && intendedCommunicationEventId && proposedCommunication) {
         try {
@@ -788,6 +900,8 @@ export function registerAgentMessageRunRoute(
             payload: {
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
+              ...(intakeRun ? {assistantInterpretation:true, assistantAssignment:agent.id,
+                assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
               dispatch: {
                 text: publishedText,
                 ...(shareWithOrganization ? { conversationText: publishedText } : {}),
@@ -804,21 +918,22 @@ export function registerAgentMessageRunRoute(
                 attachments: messageAttachments.map((item) => ({
                   id: item.id, name: item.name, mediaType: item.mediaType, size: item.size,
                 })),
-                engine: request.body.engine ?? null,
-                model: request.body.model ?? null,
-                effort: request.body.effort ?? null,
-                speed: request.body.speed ?? null,
+                engine: intakeRun ? runtimeEngineId : request.body.engine ?? null,
+                model: intakeRun ? effectiveModel : requestedModel ?? null,
+                effort: intakeRun ? effectiveEffort : request.body.effort ?? null,
+                speed: intakeRun ? effectiveSpeed : request.body.speed ?? null,
               },
             },
             ...(userTextArtifact ? { artifacts: [runtimeArtifactMetadata(userTextArtifact)] } : {}),
             activation: {
               agentId: agent.id,
               kind: "human_message",
-              priority: 100,
+              priority: request.body.activeRunDelivery === "steer" && activeRunDelivery === "steer" ? 120 : 100,
               dispatchPolicy: activeRunDelivery === "steer" ? "steer_or_run" : "next_run",
               promptClass: "human",
+              ...(intakeRun ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
             },
-            now: proposedCommunication.createdAt,
+            now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
           });
         } catch (error) {
           return reply.code(409).send({ error: error instanceof Error ? error.message : "message intake failed" });
@@ -897,7 +1012,7 @@ export function registerAgentMessageRunRoute(
       const pendingTurn: PendingTurn = {
         text: publishedText,
         communicationEventId,
-        model: request.body.model,
+        model: requestedModel,
         effort: request.body.effort,
         speed: request.body.speed,
         agentMentionDepth: mentionDepth ?? 0,
@@ -917,11 +1032,17 @@ export function registerAgentMessageRunRoute(
         }
         promotedDraftAssetsCommitted = true;
         let position: number | undefined;
+        let queuedMessage: import('@ponderosa/core').QueuedConversationMessageDto | undefined;
         try {
           const pendingForAgent = coordinationV3.pendingActivations(project.id)
             .filter((activation) => activation.agentId === agent.id);
           const pendingIndex = pendingForAgent.findIndex((activation) => activation.id === v3Intake.activationId);
           position = pendingIndex >= 0 ? pendingIndex + 1 : 1;
+          const queued=pendingForAgent[pendingIndex];
+          if(queued?.dispatchPolicy==='next_run'&&communication&&directMessageConversationId)queuedMessage={
+            deliveryId:queued.id,messageId:communication.eventId,communicationEventId:communication.eventId,
+            conversationId:directMessageConversationId,targetAgentId:agent.id,text:publishedText,position,createdAt:queued.createdAt,status:'queued',attachmentCount:messageAttachments.length,
+          };
         } catch {
           // Queue position is a projection; omit it while repair catches up.
         }
@@ -932,6 +1053,7 @@ export function registerAgentMessageRunRoute(
         return reply.code(202).send({
           queued: true,
           ...(position !== undefined ? { position } : {}),
+          ...(queuedMessage?{queuedMessage}:{}),
           deliveryId: v3Intake.activationId,
           communicationEventId,
           ...(position === undefined ? { committed: true, recovering: true } : {}),
@@ -942,20 +1064,73 @@ export function registerAgentMessageRunRoute(
         return reply.code(409).send({ error: "agent already has an active run", retryable: true });
       }
 
+      const sourceActivations = internalV3Dispatch
+        ? coordinationV3.activationPayloads(agent.id,
+            coordinationV3.activationIdsForInjection(v3InjectionId!, v3SchedulerRunId!), v3SchedulerRunId)
+        : [];
+      const sourceIds = internalV3Dispatch
+        ? sourceActivations.flatMap(({ payload }) => {
+            const source = payload && typeof payload === "object"
+              ? (payload as { communication?: { eventId?: unknown } }).communication : undefined;
+            return typeof source?.eventId === "string" ? [source.eventId] : [];
+          })
+        : communicationEventId ? [communicationEventId] : [];
+      let nativeAction: import("@ponderosa/core").NativeTurnAction | undefined;
+      try {
+        nativeAction = selectNativeCommand({
+          projectId: project.id, agentId: agent.id, conversationId: agent.conversationId,
+          communicationIds: sourceIds,
+          read: id => store.getCommunicationEvent(project.id, id),
+          documentText: event => {
+            const found = event.document && runContext.authoritativeCommunicationDocument(project.id, event.document.id);
+            return found && found.event.eventId === event.eventId ? found.document.content : undefined;
+          },
+        });
+      } catch (error) {
+        return reply.code(422).send({ error: error instanceof Error ? error.message : "Invalid canonical native command" });
+      }
+      if ((nativeAction?.kind === "review" || nativeAction?.kind === "goal-resume" || nativeAction?.kind === "goal-create") && sourceActivations.length > 1) {
+        return reply.code(422).send({ error: "This native action cannot consume coalesced sources; submit it as a separate Run" });
+      }
+      if (nativeAction && !engine.adapter.nativeTurnActions?.includes(nativeAction.kind)) {
+        return reply.code(422).send({ error: "Native action is unsupported by the selected provider" });
+      }
+
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
-      const preparedRun = await prepareAgentRun(runContext, {
+      const contractContext = { app, store, workspace, coordinationV3 };
+      const returnContractClaim = (error: PromptContractAdmissionChanged) => {
+        const returned = returnSettingsContractClaim(contractContext, {
+          projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,
+        });
+        publishCoordinationV3Changed(agent.id);
+        notifyScheduler();
+        return returned
+          ? { error: error.message, queued: true, claimReturned: true }
+          : { error: "The scheduler claim changed during preparation.", claimOwnershipChanged: true };
+      };
+      const primaryActivation = sourceActivations[0];
+      const preflightSession = internalV3Dispatch && primaryActivation &&
+        !primaryActivation.kind.startsWith("context_rollover_") ? store.resumeSessionState(agent.id)?.sessionId : undefined;
+      const readPreflightContract = preflightSession && primaryActivation ?
+        () => transitionFingerprint(contractContext, agent.projectId, agent.id, primaryActivation.id) : undefined;
+      const preflightContract = readPreflightContract?.();
+      let preparedRun: Awaited<ReturnType<typeof prepareAgentRun>>;
+      try { preparedRun = await prepareAgentRun(runContext, {
         agent,
         project,
         runtimeEngineId,
         engine,
+        memory:localMemoryFor(app),
         text,
         internalV3Dispatch,
         v3SchedulerRunId,
+        v3FencingToken,
         v3InjectionId,
         v3FreshProviderSession,
         v3ActivationPrompt,
         effectiveModel,
         effectiveEffort,
+        effectiveSpeed,
         messageAttachments,
         sourceConversationId,
         communicationEventId,
@@ -965,7 +1140,12 @@ export function registerAgentMessageRunRoute(
         sourceMasterMessage,
         pendingTurn,
         requestedSourceChannel: request.body.sourceChannel,
-      });
+      }); } catch(error) {
+        if(error instanceof PromptContractAdmissionChanged && internalV3Dispatch && v3SchedulerRunId && v3FencingToken!==undefined) {
+          return reply.code(409).send(returnContractClaim(error));
+        }
+        throw error;
+      }
       const {
         routingConversationId,
         sourceChannel,
@@ -994,10 +1174,19 @@ export function registerAgentMessageRunRoute(
         policySnapshotHash,
         systemPrompt,
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
+        retainedVerifiedContext,
+        assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
+        assertRetainedContextPolicy,
+        assertIndependentWorkflowRefresh,
+        assertSettingsTransitionPolicy,
+        validateSettingsTransitionSources,
         workingCopy,
         availableRuntimeTools,
+        capabilityRestrictions,
+        connectedToolApprovals,
         availableRuntimeToolNames,
         historyRetrievalBoundary,
+        importedHistoryArchiveVersion,
         historyRetrievalFrozenExclusions,
         prompt,
         freshPrompt,
@@ -1009,9 +1198,20 @@ export function registerAgentMessageRunRoute(
         freshProviderInputManifest,
         manifestArtifactIds,
         pendingCommunicationV4NextRunDeliveryIds,
+        assertAssistantAssignmentCurrent,
+        inputFiles,
         runtimeAttachmentDirectory,
         runtimeAttachmentCleanupAfterRun,
       } = preparedRun;
+
+      if (nativeAction) {
+        if ((nativeAction.kind === "goal-resume" || nativeAction.kind === "goal-create") && inputFiles.length) throw new Error("Native goals do not accept attached files; submit them separately.");
+        if (!engine.adapter.nativeTurnActions?.includes(nativeAction.kind)) throw new Error("Native action is unsupported by the selected provider");
+        if ((nativeAction.kind === "review" || nativeAction.kind === "goal-resume") && !resumeSessionId) throw new Error("This native action requires this Agent’s accepted retained session");
+        if (providerInputManifest.schemaVersion !== 3 || freshProviderInputManifest.schemaVersion !== 3) throw new Error("Native action requires an exact structured input manifest");
+        providerInputManifest.nativeAction = nativeAction;
+        freshProviderInputManifest.nativeAction = nativeAction;
+      }
 
       // Check deletion before attachment promotion as well as at the final
       // synchronous claim boundary below.
@@ -1049,13 +1249,37 @@ export function registerAgentMessageRunRoute(
         return reply.code(409).send({ error: error instanceof Error ? error.message : "working folder changed; retry safely", retryable: true });
       }
       const resourceHeld = await runContext.resourceAdmissionHeld?.() === true;
-      if (resourceHeld || !runContext.providerEnabled(runtimeEngineId)) {
+      // Preparation can yield across shutdown. No provider or Run authority
+      // may be claimed after the server starts closing; keep the work queued.
+      if (isClosed()) {
+        coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        return reply.code(409).send({ error: "Server is shutting down; work remains queued", queued: true, claimReturned: true });
+      }
+      const branchHeld = branchAdmissionHoldsRun(store.sqlite, runId);
+      if (branchHeld || resourceHeld || !runContext.providerEnabled(runtimeEngineId)) {
         coordinationV3.deferUninjectedRun(runId, v3FencingToken!);
         if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
         publishCoordinationV3Changed(agent.id);
-        if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true });
+        if (branchHeld) return reply.code(409).send({ error: "Branch admission is held by the host", queued: true, claimReturned: true });
+        if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true, claimReturned: true });
         const error = new ProviderDisabledError(runtimeEngineId);
-        return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true });
+        return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true, claimReturned: true });
+      }
+      const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
+      try {
+        assertOrdinaryResumeCurrent?.();
+        // Resource admission can yield after preparation and before durable input.
+        if (resumeSessionId && resumeSessionId === preflightSession && readPreflightContract?.() !== preflightContract) {
+          throw new PromptContractAdmissionChanged(
+            "Settings or access changed during final admission. The original work remains queued.",
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof PromptContractAdmissionChanged)) throw error;
+        const response = returnContractClaim(error);
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        return reply.code(409).send(response);
       }
       try {
         coordinationV3.markRunStarted(runId, v3FencingToken!);
@@ -1070,7 +1294,15 @@ export function registerAgentMessageRunRoute(
           fencingToken: v3FencingToken!,
           agentId: agent.id,
           projectId: project.id,
-          prompt: exactProviderInput,
+          prompt: nativeAction?.kind === "review" ? JSON.stringify({ method: "review/start", params: {
+            threadId: resumeSessionId, target: nativeAction.target, delivery: "inline",
+          } }) : nativeAction?.kind === "goal-resume" ? JSON.stringify({
+            method: "thread/goal/set", params: { threadId: resumeSessionId, status: "active", origin: "user" },
+          }) : nativeAction?.kind === "goal-create" ? JSON.stringify({
+            method: "thread/goal/set", params: { ...(resumeSessionId ? {threadId:resumeSessionId} : {}),
+              objective:nativeAction.objective, ...(Object.hasOwn(nativeAction,"tokenBudget") ? {tokenBudget:nativeAction.tokenBudget} : {}),
+              status:"active", origin:"user" },
+          }) : exactProviderInput,
           systemPrompt,
           sourceManifest: providerInputManifest,
         });
@@ -1110,11 +1342,16 @@ export function registerAgentMessageRunRoute(
 
       const startedAt = new Date().toISOString();
       const trackedV3FencingToken = internalV3Dispatch ? v3FencingToken : undefined;
+      const admittedHumanSource = sourceIds.map(id => store.getCommunicationEvent(project.id,id))
+        .find(event => event?.sender.kind === "user" && event.conversationId === routingConversationId);
       let runningLifecycle: ReturnType<typeof store.appendEvent>;
       try {
         runningLifecycle = store.appendEvent(agent.id, {
         type: "agent_lifecycle", status: "running", reason: "active_run", executionId: runId,
         engine: runtimeEngineId,
+        sourceCommunication: admittedHumanSource ? {
+          eventId: admittedHumanSource.eventId, text: admittedHumanSource.text.slice(0,80),
+        } : null,
         wakeCause: activationWakeCause ?? (sharedTaskTurn
           ? "project_request"
           : directUserTaskTurn
@@ -1134,7 +1371,7 @@ export function registerAgentMessageRunRoute(
         return reply.code(503).send({ error: "Agent event persistence requires repair before new work", retryable: false });
       }
       const activeRun: ActiveRun = {
-        runId, startedAt, executionId: runId, leaseExpiresAt: leaseExpiry(), controller, messageCapability,
+        runId, runtimeEngineId, homeConversationId:agent.conversationId, startedAt, executionId: runId, leaseExpiresAt: leaseExpiry(), controller, messageCapability,
         workingCopy,
         ...(routingConversationId ? { conversationId: routingConversationId } : {}),
         ...(trackedV3FencingToken !== undefined
@@ -1159,6 +1396,7 @@ export function registerAgentMessageRunRoute(
       // unambiguous without manufacturing acknowledgement or recovery work.
       const defaultReply = canonicalDefaultReplyRoute(coordinationV3, runId, agent.id);
       agentMessageCapabilities.set(messageCapability, {
+        ...(assertSettingsTransitionPolicy && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
         agentId: agent.id,
         conversationId: routingConversationId,
         runId,
@@ -1170,8 +1408,7 @@ export function registerAgentMessageRunRoute(
         availableToolNames: availableRuntimeToolNames,
         historyRetrievalExcludedCommunicationEventIds: historyRetrievalFrozenExclusions,
         ...(historyRetrievalBoundary ? { historyRetrievalBoundary } : {}),
-        ...(providerInputManifest.schemaVersion === 3 && providerInputManifest.historyContext?.importedArchiveVersion
-          ? { importedHistoryArchiveVersion: providerInputManifest.historyContext.importedArchiveVersion } : {}),
+        ...(importedHistoryArchiveVersion ? { importedHistoryArchiveVersion } : {}),
         ...(sharedTaskTurn ? { plainSharedReply: true } : {}),
         ...(defaultReply ? { defaultReply } : {}),
         ...(Object.keys(recoveredRequiredReply.fingerprints).length
@@ -1186,6 +1423,7 @@ export function registerAgentMessageRunRoute(
       // deletion guards before provider execution continues in background.
       releaseAgentDelivery();
       startProviderRunExecution(app, runContext, {
+        nativeAction,
         activeRun,
         agent,
         agentMessageUrl,
@@ -1225,8 +1463,18 @@ export function registerAgentMessageRunRoute(
         runId,
         runtimeEngineId,
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
+        retainedVerifiedContext,
+        assertOrdinaryResumeCurrent,
+        assertRetainedContextPolicy,
+        assertIndependentWorkflowRefresh,
+        assertSettingsTransitionPolicy,
+        validateSettingsTransitionSources,
         workingCopy,
         availableRuntimeTools,
+        capabilityRestrictions,
+        connectedToolApprovals,
+        assertAssistantAssignmentCurrent,
+        inputFiles,
         runtimeAttachmentDirectory,
         runtimeAttachmentCleanupAfterRun,
         seedHistory,

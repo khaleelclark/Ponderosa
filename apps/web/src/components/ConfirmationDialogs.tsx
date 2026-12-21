@@ -9,10 +9,12 @@ import {
   type DialogProps,
 } from "@mui/material";
 import type { ReactNode } from "react";
+import {WorkflowInspectorPage} from "./branches/WorkflowInspectorPage";
 import { useEffect, useRef, useState } from "react";
 
 interface FormDialogShellProps {
   open: boolean;
+  inWorkflowInspector?: boolean;
   title: ReactNode;
   children: ReactNode;
   pending?: boolean;
@@ -22,13 +24,21 @@ interface FormDialogShellProps {
   confirmColor?: "primary" | "error";
   confirmDisabled?: boolean;
   cancelLabel?: string;
+  focusCancel?: boolean;
+  focusConfirm?: boolean;
+  disableBackdropClose?: boolean;
+  disableRestoreFocus?: boolean;
+  prioritizeEscape?: boolean;
   maxWidth?: DialogProps["maxWidth"];
+  secondaryAction?: { label: string; onClick(): void; disabled?: boolean };
   onCancel(): void;
-  onConfirm(): void;
+  onExited?(): void;
+  onConfirm(): void | Promise<unknown>;
 }
 
 function FormDialogShell({
   open,
+  inWorkflowInspector,
   title,
   children,
   pending = false,
@@ -38,37 +48,71 @@ function FormDialogShell({
   confirmColor = "primary",
   confirmDisabled = false,
   cancelLabel = "Cancel",
+  focusCancel = false,
+  focusConfirm = true,
+  disableBackdropClose = false,
+  disableRestoreFocus,
+  prioritizeEscape,
   maxWidth = "xs",
+  secondaryAction,
   onCancel,
+  onExited,
   onConfirm,
 }: FormDialogShellProps): JSX.Element {
+  // Mutation pending arrives on a later render; fence the first click now.
+  const confirming = useRef(false);
   const close = (): void => {
-    if (!pending) onCancel();
+    if (!pending && !confirming.current) onCancel();
   };
-  return (
-    <Dialog
-      open={open}
-      onClose={close}
-      fullWidth
-      maxWidth={maxWidth}
-      aria-busy={pending || undefined}
-    >
-      <DialogTitle>{title}</DialogTitle>
-      <DialogContent>
+  const body = <>
         {children}
         {error ? <Alert severity="error" role="alert" sx={{ mt: 2 }}>{error}</Alert> : null}
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={close} disabled={pending}>{cancelLabel}</Button>
-        <Button
-          autoFocus
+  </>;
+  const secondary = secondaryAction && <Button onClick={secondaryAction.onClick} disabled={pending || secondaryAction.disabled}>{secondaryAction.label}</Button>;
+  const confirm = (
+    <Button
+          autoFocus={!inWorkflowInspector && !focusCancel && focusConfirm}
           color={confirmColor}
           variant="contained"
+          loading={pending}
+          loadingPosition="start"
           disabled={pending || confirmDisabled}
-          onClick={onConfirm}
+          onClick={() => {
+            if (pending || confirmDisabled || confirming.current) return;
+            confirming.current = true;
+            try {
+              const submission = onConfirm();
+              if (submission) {
+                // The caller owns error presentation; settlement only releases the click fence.
+                void submission.then(() => { confirming.current = false; }, () => { confirming.current = false; });
+              } else confirming.current = false;
+              return submission;
+            } catch (error) {
+              confirming.current = false;
+              throw error;
+            }
+          }}
         >
           {pending ? pendingLabel ?? `${confirmLabel.replace(/\s+$/, "")}…` : confirmLabel}
         </Button>
+  );
+  if (inWorkflowInspector) return open
+    ? <WorkflowInspectorPage title={title} pending={pending} onBack={close} actions={<>{secondary}{confirm}</>}>{body}</WorkflowInspectorPage>
+    : <></>;
+  return (
+    <Dialog open={open} onClose={(_event, reason) => {
+      if (reason !== "backdropClick" || !disableBackdropClose) close();
+    }} fullWidth maxWidth={maxWidth} disableRestoreFocus={disableRestoreFocus}
+      data-prioritize-escape={prioritizeEscape || undefined}
+      aria-busy={pending || undefined} slotProps={{ transition: { onExited } }}>
+      <DialogTitle>{title}</DialogTitle>
+      <DialogContent sx={secondary ? { overflowWrap: "anywhere" } : undefined}>{body}</DialogContent>
+      <DialogActions disableSpacing={Boolean(secondary)} sx={secondary ? {
+        flexWrap: "wrap", gap: 0.5, "& .MuiButton-root": { minHeight: 44, textAlign: "center" },
+      } : undefined}>
+        <Button autoFocus={focusCancel} onClick={close} disabled={pending}>{cancelLabel}</Button>
+        {secondary}
+        {confirm}
       </DialogActions>
     </Dialog>
   );
@@ -76,6 +120,7 @@ function FormDialogShell({
 
 export interface ConfirmDialogProps {
   open: boolean;
+  inWorkflowInspector?: boolean;
   title: ReactNode;
   children: ReactNode;
   confirmLabel?: string;
@@ -83,8 +128,17 @@ export interface ConfirmDialogProps {
   pending?: boolean;
   error?: ReactNode;
   confirmDisabled?: boolean;
+  cancelLabel?: string;
+  focusCancel?: boolean;
+  focusConfirm?: boolean;
+  disableBackdropClose?: boolean;
+  disableRestoreFocus?: boolean;
+  prioritizeEscape?: boolean;
+  secondaryAction?: FormDialogShellProps["secondaryAction"];
+  maxWidth?: DialogProps["maxWidth"];
   onCancel(): void;
-  onConfirm(): void;
+  onExited?(): void;
+  onConfirm(): void | Promise<unknown>;
 }
 
 export function ConfirmDialog({
@@ -181,7 +235,7 @@ export function TextInputDialog({
         helperText={validationError ?? helperText}
         sx={{ mt: 1 }}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !props.pending && !validationError) {
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !props.pending && !validationError) {
             event.preventDefault();
             onConfirm(value);
           }

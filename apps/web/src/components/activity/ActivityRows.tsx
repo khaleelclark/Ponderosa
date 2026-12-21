@@ -17,7 +17,7 @@ import { api } from "../../api";
 import { queryKeys } from "../../queryKeys";
 import { presentProjectPath } from "../../projectPathPresentation";
 import { telemetryElementId } from "../../telemetryFocus";
-import { ChatMessageBody } from "../chat/ChatMessages";
+import { AgentResponseText } from "../chat/AgentResponseText";
 import { FilePreview } from "../filePreview/FilePreview";
 import { recordedArtifactDiff } from "../filePreview/artifactDiff";
 import { ActivityOutput, RunOutputFullText } from "./ActivityOutput";
@@ -191,10 +191,10 @@ function GroupedActivityRow({
   return <Box
     id={telemetryElementId("activity", entry.id)}
     tabIndex={focusId === entry.id ? -1 : undefined}
-    sx={{ pr: 0.5, borderBottom: 1, borderColor: "divider", "&:last-child": { borderBottom: 0 } }}
+    sx={{ minWidth: 0, pr: 0.5, borderBottom: 1, borderColor: "divider", "&:last-child": { borderBottom: 0 } }}
   >
     <Stack direction="row" spacing={0.75} sx={{ py: 0.35, alignItems: "center", minWidth: 0 }}>
-      <Button
+      <Button variant="text"
         color="inherit"
         startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
         aria-expanded={expanded}
@@ -211,7 +211,7 @@ function GroupedActivityRow({
           fontWeight: 700,
         }}
       >
-        <Box component="span" sx={{ flexShrink: 0 }}>{label}</Box>
+        <Box component="span" sx={{ maxWidth: "65%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</Box>
         {preview ? <Box
           component="span"
           sx={{ ml: 0.75, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "text.secondary", fontFamily: entry.kind === "command" || entry.kind === "tool" ? "monospace" : "inherit", fontWeight: 500 }}
@@ -231,7 +231,7 @@ function GroupedActivityRow({
       /> : null}
       <ActivityTimestamp value={entry.createdAt} />
     </Stack>
-    {expanded ? <Box sx={{ pb: 0.75, pl: 3.25, pr: 0.5 }}>
+    {expanded ? <Box sx={{ pb: 0.75, pl: 3.25, pr: 0.5, overflowWrap: "anywhere" }}>
       {entry.kind === "command" ? (
         entry.internal
           ? <Typography color="text.secondary" sx={{ fontSize: 11.5 }}>
@@ -247,6 +247,9 @@ function GroupedActivityRow({
             </>
       ) : null}
       {entry.kind === "tool" ? <Box sx={{ pl: 1, borderLeft: 2, borderColor: "divider" }}>
+        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 0.25, fontWeight: 700 }}>
+          Input:
+        </Typography>
         <CollapsibleCode value={toolInput || "null"} maxLines={4} />
       </Box> : null}
       {entry.kind === "file" && (entry.additions !== undefined || entry.deletions !== undefined) ? <Typography sx={{ fontSize: 10.5 }}>
@@ -323,7 +326,7 @@ export function ActionGroupRow({
       spacing={1}
       sx={{ py: 0.7, alignItems: "center", borderBottom: 1, borderColor: "divider" }}
     >
-      <Button
+      <Button variant="text"
         color="inherit"
         startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
         aria-expanded={expanded}
@@ -333,7 +336,7 @@ export function ActionGroupRow({
       >
         {summary}
       </Button>
-      {failureCount ? <Chip size="small" color="error" label={`${failureCount} failed`} sx={{ height: 20, fontSize: 10.5 }} /> : null}
+      {failureCount ? <Chip size="small" color="error" label={`${failureCount} Failed`} sx={{ height: 20, fontSize: 10.5 }} /> : null}
       <Box sx={{ flex: 1 }} />
       {entries[0] ? <ActivityTimestamp value={entries[0].createdAt} /> : null}
     </Stack>
@@ -367,12 +370,12 @@ function CollapsibleCode({ value, maxLines }: { value: string; maxLines: number 
         maskImage: "linear-gradient(to bottom, black calc(100% - 2em), transparent)",
       } : {}),
     }}>{value}</Box>
-    {collapsible ? <Button
+    {collapsible ? <Button variant="text"
       size="small"
       color="inherit"
       startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
       onClick={() => setExpanded((value) => !value)}
-    >{expanded ? "Show less" : "Show more"}</Button> : null}
+    >{expanded ? "Show Less" : "Show More"}</Button> : null}
   </Box>;
 }
 
@@ -390,8 +393,8 @@ function ThinkingText({ text }: { text: string }): JSX.Element {
         maskImage: "linear-gradient(to bottom, black calc(100% - 2.5em), transparent)",
       } : {}),
     }}>{text}</Typography>
-    {collapsible ? <Button size="small" color="inherit" onClick={() => setExpanded((value) => !value)}>
-      {expanded ? "Show less" : "Show more"}
+    {collapsible ? <Button variant="text" size="small" color="inherit" onClick={() => setExpanded((value) => !value)}>
+      {expanded ? "Show Less" : "Show More"}
     </Button> : null}
   </Box>;
 }
@@ -408,7 +411,7 @@ export function ThinkingRow({
     if (focusId === entry.id) setExpanded(true);
   }, [entry.id, focusId]);
   return <Row entry={entry} focusId={focusId} stream="runOutput">
-    <Button
+    <Button variant="text"
       color="inherit"
       startIcon={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
       aria-expanded={expanded}
@@ -443,13 +446,12 @@ export function ResponseRow({
   return <Row entry={entry} focusId={focusId} stream="runOutput">
     <RunOutputFullText
       segment={entry.segment}
-      render={(text) => <ChatMessageBody
+      render={(text) => <AgentResponseText
         text={text}
-        collapseLongMessage={false}
+        completed={entry.segment.completed}
         projectId={projectId}
         fileScope={agentId ? { agentId } : undefined}
-        compactMarkdown
-        smallText
+        compact
       />}
     />
     {entry.segment.fileActivity?.length ? <ResponseFileActivity
@@ -475,7 +477,7 @@ function browserDescription(entry: Extract<ActivityStreamEntry, { kind: "browser
   }
   if (event.type === "browser_action") return { title: `Browser · ${event.action}`, detail: event.summary };
   if (event.type === "browser_console") return { title: `Browser console · ${event.level}`, detail: event.text };
-  return { title: "Browser screenshot", detail: `${event.path} · ${event.width}×${event.height}` };
+  return { title: "Browser Screenshot", detail: `${event.path} · ${event.width}×${event.height}` };
 }
 
 export function CompactActivityRow({
@@ -507,6 +509,6 @@ export function CompactActivityRow({
     {content.detail ? <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
       {content.detail}
     </Typography> : null}
-    {entry.kind === "notice" && entry.result ? <ActivityOutput result={entry.result} label="Tool output" collapsedLines={2} /> : null}
+    {entry.kind === "notice" && entry.result ? <ActivityOutput result={entry.result} label="Tool Output" collapsedLines={2} /> : null}
   </Row>;
 }

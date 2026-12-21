@@ -3,6 +3,7 @@ import type { AgentStore, CoordinationV3Store } from "@ponderosa/agents";
 import type {
   CommunicationEvent,
   CoordinationRequestUpdateKind,
+  CoordinationStoredRequestUpdateKind,
 } from "@ponderosa/core";
 
 const REQUEST_COMMUNICATION_HANDOFF_KINDS:
@@ -15,8 +16,9 @@ const REQUEST_COMMUNICATION_HANDOFF_KINDS:
 
 /** Only consequential Request handoffs belong in Team and Agent chat audits. */
 export function isRequestCommunicationHandoffKind(
-  kind: CoordinationRequestUpdateKind,
+  kind: CoordinationStoredRequestUpdateKind,
 ): boolean {
+  if(kind==='historical_question'||kind==='historical_answer')return false;
   return REQUEST_COMMUNICATION_HANDOFF_KINDS.has(kind);
 }
 
@@ -33,12 +35,12 @@ export function requestUpdateCommunicationEventId(
 
 /** Resolve only server-authored passive Request handoffs. Rendered text and
  * artifact pointers never establish this relationship. */
-export function requestUpdateCommunicationLink(
+export function requestUpdateCommunicationIdentity(
   communication: CommunicationEvent | undefined,
 ): {
   requestId: string;
   updateId: string;
-  sourceCommunicationEventId: string;
+  sourceCommunicationEventId?: string;
 } | undefined {
   if (
     !communication
@@ -49,7 +51,7 @@ export function requestUpdateCommunicationLink(
   const requestId = communication.correlationId?.trim();
   const sourceCommunicationEventId = communication.causationId?.trim();
   const idempotencyKey = communication.idempotencyKey?.trim();
-  if (!requestId || !sourceCommunicationEventId || !idempotencyKey) {
+  if (!requestId || !idempotencyKey) {
     return undefined;
   }
   const prefix = `request-update:${requestId}:`;
@@ -64,6 +66,12 @@ export function requestUpdateCommunicationLink(
     )
   ) return undefined;
   return { requestId, updateId, sourceCommunicationEventId };
+}
+
+export function requestUpdateCommunicationLink(communication: CommunicationEvent | undefined) {
+  const identity = requestUpdateCommunicationIdentity(communication);
+  return identity?.sourceCommunicationEventId
+    ? {...identity, sourceCommunicationEventId: identity.sourceCommunicationEventId} : undefined;
 }
 
 interface RequestUpdateProjectionContext {

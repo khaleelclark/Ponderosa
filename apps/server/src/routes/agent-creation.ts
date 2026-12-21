@@ -1,3 +1,5 @@
+import { chatArchiveBlocksChat } from "@ponderosa/agents";
+import { AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, normalizeAgentRole } from "@ponderosa/core";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentDto,
@@ -90,7 +92,7 @@ export function registerAgentCreationRoutes(
 
   app.post<{
     Params: { id: string };
-    Body: { title: string; engine: string; conversationId: string; model?: string; effort?: string; speed?: string; initialMessage?: string; draftAttachmentIds?: string[]; draftOwnerId?: string; presetId?: string; managerAgentId?: string; awaitResult?: boolean; idempotencyKey?: string; managementPermissions?: { allowAutomaticDescendantDeletion: boolean; allowAutomaticDescendantReorganization: boolean } };
+    Body: { title: string; role?: string; engine: string; conversationId: string; model?: string; effort?: string; speed?: string; initialMessage?: string; draftAttachmentIds?: string[]; draftOwnerId?: string; presetId?: string; managerAgentId?: string; awaitResult?: boolean; idempotencyKey?: string; managementPermissions?: { allowAutomaticDescendantDeletion: boolean; allowAutomaticDescendantReorganization: boolean } };
   }>(
     "/api/projects/:id/agents",
     async (request, reply) => {
@@ -100,7 +102,7 @@ export function registerAgentCreationRoutes(
       }
       const candidate = body as Record<string, unknown>;
       const allowedFields = new Set([
-        "title", "engine", "conversationId", "model", "effort", "speed", "initialMessage",
+        "title", "role", "engine", "conversationId", "model", "effort", "speed", "initialMessage",
         "draftAttachmentIds", "draftOwnerId", "presetId", "managerAgentId", "awaitResult",
         "idempotencyKey", "managementPermissions",
       ]);
@@ -108,7 +110,7 @@ export function registerAgentCreationRoutes(
       if (unknownFields.length) {
         return reply.code(400).send({ error: `unknown Agent field(s): ${unknownFields.join(", ")}` });
       }
-      for (const key of ["title", "engine", "conversationId", "model", "effort", "speed", "initialMessage", "draftOwnerId", "presetId", "managerAgentId", "idempotencyKey"] as const) {
+      for (const key of ["title", "role", "engine", "conversationId", "model", "effort", "speed", "initialMessage", "draftOwnerId", "presetId", "managerAgentId", "idempotencyKey"] as const) {
         if (candidate[key] !== undefined && typeof candidate[key] !== "string") {
           return reply.code(400).send({ error: `${key} must be a string` });
         }
@@ -139,6 +141,8 @@ export function registerAgentCreationRoutes(
       if (!request.body?.title || !request.body?.engine || !request.body?.conversationId) {
         return reply.code(400).send({ error: "title, engine, and Chat are required" });
       }
+      try { request.body.role = normalizeAgentRole(request.body.role); }
+      catch (error) { return reply.code(400).send({ error: (error as Error).message }); }
       const creationIdempotencyKey = request.body.idempotencyKey?.trim();
       if (creationIdempotencyKey && creationIdempotencyKey.length > 200) {
         return reply.code(400).send({ error: "idempotencyKey must be 200 characters or fewer" });
@@ -160,6 +164,7 @@ export function registerAgentCreationRoutes(
       const operationPayloadHash = createHash("sha256").update(stableJson({
         projectId: request.params.id,
         title: request.body.title,
+        ...(request.body.role === undefined ? {} : { role: request.body.role }),
         engine: request.body.engine,
         conversationId: request.body.conversationId,
         model: request.body.model ?? null,
@@ -184,6 +189,10 @@ export function registerAgentCreationRoutes(
         }).operation;
       } catch (error) {
         return reply.code(409).send({ error: error instanceof Error ? error.message : "Agent creation replay conflict" });
+      }
+      if (creationOperation.status === "rolled_back" &&
+          (creationOperation.result as { code?: string } | undefined)?.code === AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED) {
+        return reply.code(400).send(creationOperation.result);
       }
       if (creationOperation.status === "completed" && creationOperation.result) {
         return { ...(creationOperation.result as Record<string, unknown>), replayed: true };
@@ -228,20 +237,28 @@ export function registerAgentCreationRoutes(
           agentIds: creationOperation.agentIds,
         });
       }
-      const abandonMutationFreeOperation = (statusCode: number, error: string) => {
+      if (activeCreationOperations.has(creationOperation.id)) {
+        return reply.code(409).send({
+          error: "Agent creation is still in progress; retry with the same idempotency key",
+          operationId: creationOperation.id,
+        });
+      }
+      const abandonMutationFreeOperation = (statusCode: number, error: string, code?: string, unavailableAttachmentIds?: string[]) => {
         const current = store.getAgentCreationOperation(creationOperation.id);
-        if (!current || current.agentIds.length > 0) {
+        if (!current || current.status !== "preparing" || current.communicationEventId || current.agentIds.length > 0) {
           return reply.code(409).send({
             error: "Agent creation is still being recovered; retry with the same idempotency key",
             operationId: creationOperation.id,
             agentIds: current?.agentIds ?? [],
           });
         }
+        const result = { error, ...(code ? { code } : {}), ...(unavailableAttachmentIds ? { unavailableAttachmentIds } : {}) };
         store.updateAgentCreationOperation(current.id, {
           status: "rolled_back",
           lastError: error,
+          ...(code ? { result } : {}),
         });
-        return reply.code(statusCode).send({ error });
+        return reply.code(statusCode).send(result);
       };
       type PlannedHumanCreation = {
         phase: "planned_human_creation";
@@ -319,6 +336,7 @@ export function registerAgentCreationRoutes(
           result: savedPlan,
         });
       }
+      if (chatArchiveBlocksChat(store.sqlite, request.body.conversationId)) return abandonMutationFreeOperation(409, "Restore the Chat before adding Agents");
       if (deletingConversationIds.has(request.body.conversationId)) {
         return abandonMutationFreeOperation(409, "Chat deletion is already in progress");
       }
@@ -352,12 +370,6 @@ export function registerAgentCreationRoutes(
           return { ...legacyExisting, replayed: true };
         }
       }
-      if (activeCreationOperations.has(creationOperation.id)) {
-        return reply.code(409).send({
-          error: "Agent creation is still in progress; retry with the same idempotency key",
-          operationId: creationOperation.id,
-        });
-      }
       const executableOpening = Boolean(initialMessage || draftAttachmentIds.length);
       const assertOpeningAdmission = () => {
         if (executableOpening && workspace.getPreferences().providerAvailability[request.body.engine] === false) {
@@ -385,8 +397,11 @@ export function registerAgentCreationRoutes(
             ),
           ))
         : [];
-      if (draftAttachments.some((attachment) => !attachment)) {
-        return abandonMutationFreeOperation(400, "draft attachment is missing or belongs to another conversation");
+      const unavailableAttachmentIds = draftAttachmentIds.filter((_, index) => !draftAttachments[index]);
+      if (unavailableAttachmentIds.length) {
+        // Fence the old payload before a client can retry with replacement attachments.
+        return abandonMutationFreeOperation(400, "A staged attachment is unavailable.",
+          AGENT_CREATION_DRAFT_ATTACHMENTS_EXPIRED, unavailableAttachmentIds);
       }
       const hasInitialTurn = Boolean(initialMessage || draftAttachments.length);
       assertOpeningAdmission();
@@ -398,7 +413,7 @@ export function registerAgentCreationRoutes(
         return abandonMutationFreeOperation(409, "Project deletion is already in progress");
       }
       const creationConversation = store.getConversation(request.body.conversationId);
-      if (deletingConversationIds.has(request.body.conversationId) ||
+      if (chatArchiveBlocksChat(store.sqlite, request.body.conversationId) || deletingConversationIds.has(request.body.conversationId) ||
           !creationConversation || creationConversation.projectId !== request.params.id) {
         return abandonMutationFreeOperation(409, "Chat is unavailable for Agent creation");
       }

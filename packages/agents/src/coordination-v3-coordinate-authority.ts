@@ -8,7 +8,8 @@ import {
 } from "./coordination-v3-canonical-json.js";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
-import { isIso } from "./coordination-v3-runtime-validation.js";
+import type { CoordinationV3RuntimeAttachmentAuthority } from "./coordination-v3-runtime-attachment-authority.js";
+import { canonicalTimestamp, isIso } from "./coordination-v3-runtime-validation.js";
 import { REQUEST_SOURCE_LINEAGE_CTE } from "./coordination-v3-request-lineage.js";
 import { taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { CoordinationV3StoreSupport } from "./coordination-v3-store-support.js";
@@ -26,6 +27,7 @@ export class CoordinationV3CoordinateAuthority {
     private readonly sqlite: Database.Database,
     private readonly support: CoordinationV3StoreSupport,
     private readonly runtimeScopeAuthority: CoordinationV3RuntimeScopeAuthority,
+    private readonly runtimeAttachmentAuthority: CoordinationV3RuntimeAttachmentAuthority,
     private readonly requestRecoveryAuthority: CoordinationV3RequestRecoveryAuthority,
     private readonly createActivation: (input: CreateActivationV3Input) => string,
     private readonly insertQuestionSuspensions: (
@@ -167,6 +169,7 @@ export class CoordinationV3CoordinateAuthority {
       const requestIds: string[] = [];
       const requestActivationIds = new Map<string, string>();
       for (const request of input.requests) {
+        if (request.workflowQueue !== undefined && (request.workflowQueue !== true || !input.actorScope.startsWith("branch:") || input.runAuthorization)) throw new Error("workflow queue requires server-owned Branch coordination");
         this.support.requireAgent(
           input.projectId,
           request.recipientAgentId,
@@ -177,7 +180,7 @@ export class CoordinationV3CoordinateAuthority {
             request.recipientAgentId,
           );
         }
-        this.support.validateLifetime(request.lifetime, now);
+        const deadlineAt = this.support.validateLifetime(request.lifetime, now);
         const replyAuthority = request.replyAuthority
           ? {
             intent: request.replyAuthority.intent,
@@ -230,9 +233,7 @@ export class CoordinationV3CoordinateAuthority {
           stableJson(request.payload ?? null),
           replyAuthority ? stableJson(replyAuthority) : null,
           request.lifetime.kind,
-          request.lifetime.kind === "deadline"
-            ? request.lifetime.at
-            : null,
+          deadlineAt,
           now,
           now,
           input.runAuthorization?.runId ?? null,
@@ -257,8 +258,10 @@ export class CoordinationV3CoordinateAuthority {
           ),
           kind: "coordination_request",
           priority: PRIORITY.request,
+          dispatchPolicy: request.workflowQueue ? "next_run" : "steer_or_run",
           dedupeKey: `request:${requestId}:created`,
           payload: {
+            ...(request.workflowQueue ? { dispatch: { activeRunDelivery: "queue" } } : {}),
             requestId,
             requesterAgentId: input.requesterAgentId ?? null,
             request: request.payload ?? null,
@@ -406,7 +409,7 @@ export class CoordinationV3CoordinateAuthority {
           input.join.deadlineAt &&
           (
             !isIso(input.join.deadlineAt) ||
-            input.join.deadlineAt <= now
+            Date.parse(input.join.deadlineAt) <= Date.parse(now)
           )
         ) {
           throw new Error("join deadline must be a future ISO timestamp");
@@ -474,7 +477,7 @@ export class CoordinationV3CoordinateAuthority {
           wakePolicy,
           quorum,
           stableJson([...new Set(satisfying)]),
-          input.join.deadlineAt ?? null,
+          input.join.deadlineAt ? canonicalTimestamp(input.join.deadlineAt) : null,
           definitionHash,
           stableJson(continuationRequestIds),
           now,
@@ -542,6 +545,18 @@ export class CoordinationV3CoordinateAuthority {
     })();
   }
 
+  protectMessageAttachments(input: Pick<EnqueueMessageActivationInput, "projectId" | "agentId" | "messageId" | "payload">): unknown {
+    const prepared = this.runtimeAttachmentAuthority.bindRuntimeAttachments(input.projectId, input.payload, [input.agentId]);
+    if (!prepared.bindings.length) return prepared.payload;
+    return this.sqlite.transaction(() => {
+      this.support.requireProject(input.projectId);
+      this.support.requireAgent(input.projectId, input.agentId);
+      this.runtimeAttachmentAuthority.reserveRuntimeCommunication(input.messageId, prepared.bindings);
+      this.runtimeAttachmentAuthority.revalidateRuntimeAttachments(input.projectId, prepared.bindings);
+      return prepared.payload;
+    })();
+  }
+
   enqueueMessageActivation(input: EnqueueMessageActivationInput): string {
     const now = input.now ?? new Date().toISOString();
     return this.sqlite.transaction(() => {
@@ -589,7 +604,7 @@ export class CoordinationV3CoordinateAuthority {
                 : "ordinary"
           ),
         dedupeKey: `message:${input.messageId}`,
-        payload,
+        payload: this.protectMessageAttachments({ ...input, payload }),
         sourceKind: "message",
         sourceId: input.messageId,
         externalIntake: !input.bypassCapacity,

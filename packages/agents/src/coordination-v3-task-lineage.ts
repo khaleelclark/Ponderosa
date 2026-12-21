@@ -46,10 +46,50 @@ function delegationOriginsCte(candidateWhere: string, pending = false): string {
     )`;
 }
 
+/** Match a canonical, still-open worker question to the exact lead wake. */
+export function openWorkerQuestionSql(wake: string): string {
+  return `(${wake}.kind = 'coordination_question' AND EXISTS (
+    SELECT 1 FROM activation_sources source
+    JOIN coordination_request_updates question ON question.id = source.source_id AND question.kind = 'question'
+    JOIN coordination_requests request ON request.id = question.request_id AND request.open_question_update_id = question.id
+    WHERE source.activation_id = ${wake}.id AND source.source_kind = 'request_update'
+      AND request.state = 'awaiting_answer' AND request.project_id = ${wake}.project_id
+      AND request.requester_agent_id = ${wake}.agent_id AND ${wake}.scope_key = 'conversation:' || request.conversation_id
+      AND question.actor_kind = 'agent' AND question.actor_id = request.recipient_agent_id
+      AND request.id = json_extract(${wake}.payload_json, '$.requestId')
+      AND question.id = json_extract(${wake}.payload_json, '$.inReplyToUpdateId')
+      AND NOT EXISTS (SELECT 1 FROM coordination_question_suspensions suspension
+        WHERE suspension.question_update_id = question.id AND suspension.state = 'open')
+  ))`;
+}
+
 export function delegationOriginsForActivation(sqlite: Database.Database, activationId: string): string[] {
   return (sqlite.prepare(`${delegationOriginsCte("id=?")}
     SELECT DISTINCT origin_run_id AS id FROM delegation_origins`)
     .all(activationId) as Array<{ id: string }>).map(row => row.id);
+}
+
+/** Fence old source work while the exact successor owns its lease, and keep
+ * the fence after submission. A pre-submission failure releases this claim. */
+export function interruptedProviderSwitchSourceIds(sqlite:Database.Database,agentId:string,projectId:string,scopeKey:string):string[] {
+  return (sqlite.prepare(`
+    SELECT DISTINCT old.id FROM activation_sources reference
+    JOIN scheduler_run_activations attached ON attached.activation_id=reference.activation_id
+    JOIN scheduler_runs successor ON successor.id=attached.run_id
+    JOIN scheduler_runs old ON old.id=reference.source_id
+      AND old.agent_id=successor.agent_id AND old.project_id=successor.project_id AND old.scope_key=successor.scope_key
+      AND old.fencing_token<successor.fencing_token
+    WHERE reference.source_kind='interrupted_provider_switch'
+      AND successor.agent_id=? AND successor.project_id=? AND successor.scope_key=?
+      AND (successor.status IN ('leased','running') OR successor.prompt_injection_state<>'not_injected')
+  `).all(agentId,projectId,scopeKey) as {id:string}[]).map(row=>row.id);
+}
+
+export function wakesInterruptedProviderWork(sqlite:Database.Database,activationId:string,sourceRunIds:ReadonlySet<string>):boolean {
+  return sourceRunIds.size!==0 &&
+    // A separately reviewed continuation carries its own exact authority.
+    !sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'").get(activationId) &&
+    delegationOriginsForActivation(sqlite,activationId).some(id=>sourceRunIds.has(id));
 }
 
 /** Bound after structural lineage filtering, never after unrelated inbox rows. */

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderRootExitDetail } from "@ponderosa/core";
-import { AgentEventPersistenceError, type AgentStore, type CoordinationV3Store, type StoredLogEvent } from "@ponderosa/agents";
+import { AgentEventPersistenceError, canonicalRefreshRetirementPending, type AgentStore, type CoordinationV3Store, type StoredLogEvent } from "@ponderosa/agents";
 import type {
   ActiveRun,
   AgentMessageCapability,
@@ -11,6 +11,7 @@ import type {
   PersistentRuntimeTeardown,
   RuntimeOwnershipState,
 } from "./app-contracts.js";
+import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import { readProviderSessionIdentifier } from "./provider-session-success.js";
 import { runtimeObservation } from "./runtime-observation.js";
@@ -26,6 +27,7 @@ interface RuntimeAuthorityContext {
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   coordinationV3WorkerId: string;
+  providerProcessAuthority: ProviderProcessAuthority;
   runtimeAuthorityRetryBaseMs: number;
   runtimeAuthorityRetryMaxMs: number;
   runtimeAuthorityRetryRandom(): number;
@@ -56,6 +58,16 @@ interface RuntimeAuthorityContext {
   clearRunLivenessTimer(run: ActiveRun): void;
 }
 
+/** Health-only view of provider teardown. A recorded teardown error keeps the
+ * Agent failed through its retry window; healthy close after a finished Run is
+ * routine cleanup and must not be shown as interrupted work (UI034). */
+export function runtimeCleanupFailed(authority: AgentRuntimeAuthority | undefined): boolean {
+  if (!authority) return false;
+  const oneShots = [...authority.oneShots.values()];
+  return Boolean(authority.closing?.lastError || authority.opening?.lastError || oneShots.some(state => state.lastError)
+    || authority.retryAttempt > 0 || authority.retryTimer);
+}
+
 export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
   const {
     runtimeAuthorities,
@@ -66,6 +78,7 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
     store,
     coordinationV3,
     coordinationV3WorkerId,
+    providerProcessAuthority,
     runtimeAuthorityRetryBaseMs,
     runtimeAuthorityRetryMaxMs,
     runtimeAuthorityRetryRandom,
@@ -187,7 +200,7 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
           informational: true,
           category: "system",
           severity: "info",
-          title: "Automatic cleanup is still blocked",
+          title: "Automatic Cleanup Is Still Blocked",
           body: "New provider work for this Agent is waiting for its previous process to exit. Ponderosa is retrying automatically. No user action is required; Agent activity has recovery details.",
           projectId,
           agentId,
@@ -357,7 +370,10 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
     }
 
     const notificationKey = `context-rollover:${rollover.id}:session-retirement`;
+    const guardedRefresh = canonicalRefreshRetirementPending(store.sqlite, input.agentId, rollover.id);
     try {
+      if (guardedRefresh && [...(pendingRetirements.get(input.agentId) ?? [])].some(id => id !== rollover.id))
+        throw new Error("Unrelated provider retirement cleanup is still pending");
       if (rollover.handoffEventId && !rollover.continuityWaiting) {
         const consumed = store.consumeContinuationHandoff(
           input.agentId,
@@ -392,6 +408,20 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
           "completed context rollover retirement",
           input.projectId,
         );
+      }
+      if (guardedRefresh) {
+        // A saved generation can outlive its in-memory session wrapper. Drain
+        // the exact source Run's registered process before marking it retired.
+        await providerProcessAuthority.terminateRun(rollover.sourceRunId);
+        const authority = runtimeAuthority(input.agentId);
+        providerProcessAuthority.pruneExited();
+        if ((authority && pendingRuntimeAuthorityCount(authority)) ||
+            store.resumeSessionState(input.agentId) ||
+            providerProcessAuthority.count({agentId: input.agentId})) {
+          throw new Error("Guarded canonical refresh is waiting for exact runtime exit");
+        }
+        store.sqlite.prepare(`UPDATE context_rollovers SET continuation_ready_at=COALESCE(continuation_ready_at,?)
+          WHERE id=? AND agent_id=?`).run(new Date().toISOString(), rollover.id, input.agentId);
       }
       pendingRetirements.get(input.agentId)?.delete(rollover.id);
       if (!pendingRetirements.get(input.agentId)?.size) pendingRetirements.delete(input.agentId);
@@ -543,7 +573,9 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
       // A dead process is never reused. Only an adapter with a provider-verified
       // resume handshake may validate the saved session for a different Run.
       // Interrupted/uncertain work itself is still fenced and never replayed.
-      if(!observedHostOperation&&!session?.validatesResumeBeforeTurn){
+      const verifiedResumeOpening=matchedOpening && opening?.handle &&
+        "validatesResumeBeforeTurn" in opening.handle && opening.handle.validatesResumeBeforeTurn===true;
+      if(!observedHostOperation&&!session?.validatesResumeBeforeTurn&&!verifiedResumeOpening){
         try { clearAgentResumeSession(agentId, "provider_root_exit"); }
         catch(error){
           if(!(error instanceof AgentEventPersistenceError))throw error;
@@ -590,6 +622,21 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
     if (detail?.outputDraining || run.observedProviderFailure || run.observedProviderTerminalStatus === "completed") return;
     transitionRun(agentId, run, "cancelling");
     run.controller.abort();
+    // The Run callback has already projected and redacted this exact root-exit
+    // observation. Keep it as telemetry, without claiming stderr caused the exit.
+    if (!observedHostOperation && detail?.stderr) {
+      try {
+        const diagnostic = store.appendEvent(agentId, {
+          type: "error", message: `Provider root exited; observed stderr:\n${detail.stderr}`,
+        });
+        publish(agentId, diagnostic);
+      } catch (error) {
+        if (!(error instanceof AgentEventPersistenceError)) throw error;
+        auditPersistenceFailed = true;
+        logError({ agentId, runId: run.executionId, persistenceFailure: error.diagnostic },
+          "provider root exit diagnostic could not be recorded");
+      }
+    }
     try {
       const lifecycle = store.appendEvent(agentId, {
         type: "agent_lifecycle", status: "failed", reason: "runtime_error", executionId: run.executionId,

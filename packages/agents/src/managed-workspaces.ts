@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "@ponderosa/native-host/fs";
 import { join } from "node:path";
 
@@ -15,4 +16,8 @@ export function managedWorkspacePath(dataDir: string, name: string): string {
     throw new Error("Managed working-folder root is not retained storage");
   }
   return join(root, "workspaces", name);
+}
+
+export function managedProjectReceiptPath(workspaces: string, idempotencyKey: string): string {
+  return join(workspaces, `.project-creation-${createHash("sha256").update(idempotencyKey).digest("hex")}.jsonl`);
 }

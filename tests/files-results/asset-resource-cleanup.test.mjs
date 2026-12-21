@@ -8,6 +8,11 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { AssetStore } from '../../apps/server/dist/assets.js';
+import { AgentStore, withSourceMutation } from '../../packages/agents/dist/index.js';
+import { createServer } from '../../apps/server/dist/app.js';
+import { CoordinationV3Scheduler } from '../../apps/server/dist/coordination-v3-scheduler.js';
+import { deriveCommunicationBehavior } from '../../packages/core/dist/index.js';
+import { withFixture, until, fixtureTestOptions } from '../shared/fixture.mjs';
 const require = createRequire(new URL('../../apps/web/package.json', import.meta.url)), ts = require('typescript');
 const source = ts.createSourceFile('assets.ts', readFileSync(new URL('../../apps/server/src/assets.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
 const owner = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AssetStore');
@@ -20,7 +25,7 @@ function probe(fault, close = async () => {}) {
   const hit = phase => { if (fault === phase) throw failure; };
   const handle = { fd: 123, async close() { calls.close++; await close(); }, async sync() { hit('sync'); } };
   const info = { isFile: () => true, isDirectory: () => true, isSymbolicLink: () => false, dev: 1, ino: 2, size: 4, mtimeMs: 0 };
-  const context = { Buffer, Date, path: path.posix, createHash, Error, Set, Map, AssetError: class extends Error { constructor(status, message) { super(message); this.statusCode = status; } },
+  const context = { Buffer, Date, path: path.posix, createHash, withSourceMutation, Error, Set, Map, AssetError: class extends Error { constructor(status, message) { super(message); this.statusCode = status; } },
     fsConstants: { O_RDONLY: 0, O_DIRECTORY: 0, O_NOFOLLOW: 0 }, randomUUID: () => id, STAGED_TTL_MS: 1000, ID: /^[a-f0-9-]{36}$/u,
     lstat: async () => info, mkdir: async () => {},
     realpath: async name => { if (name.startsWith('/proc/')) { hit('realpath'); return fault === 'mismatch' ? '/replaced' : '/owned/projects/project/agents/agent/attachments'; } return name; },
@@ -31,7 +36,7 @@ function probe(fault, close = async () => {}) {
     canonicalFiles: () => ({ originalFile: id + '.bin' }), assetUrls: () => ({}), publicDto: asset => asset,
     writeAtomic: async () => { hit('write'); }, unlink: async () => {}, rm: async () => { hit('reconcile-rm'); },
   };
-  vm.runInNewContext(ts.transpileModule('class Probe {' + ['safeDirectory', 'syncDirectory', 'stage', 'reconcile'].map(method).join('\n') + '} exports.Probe=Probe;', { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { ...context, exports: context });
+  vm.runInNewContext(ts.transpileModule('class Probe {' + ['safeDirectory', 'syncDirectory', 'stage', 'stageUntracked', 'reconcile', 'reconcileUntracked', 'reconcileDeletionReceipts', 'withAssetReconciliationLease'].map(method).join('\n') + '} exports.Probe=Probe;', { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { ...context, exports: context });
   const value = new context.Probe(); value.dataDir = '/owned'; value.dir = () => '/owned/projects/project/agents/agent/attachments'; value.portableFiles = false;
   value.authority = {
     syncAgent() { hit('quota-sync'); }, reserve() { calls.reserve++; hit('reserve'); return 'owned-reservation'; },
@@ -122,4 +127,166 @@ test('Q07 staging cannot acknowledge success when closing its owned directory fa
 for (const operation of ['claim', 'reserve']) test('Q07 hosted ' + operation + ' cannot acknowledge success when close fails', async () => {
   const failure = Error('Owned close refusal'), p = hosted('none', async () => { throw failure; });
   await assert.rejects(p[operation](operation === 'claim' ? '/owned-claim' : 123), error => error === failure); assert.equal(p.calls.close, 1);
+});
+
+test('startup serves health during attachment maintenance and keeps historical recovery ordered', fixtureTestOptions, t => withFixture(t, async f => {
+  const chat = await f.createChat('Startup maintenance order');
+  await f.createIdleAgent(chat, 'Retained owner');
+  let reconcilingAssets = false, assetPasses = 0, overlappingHistoryReads = 0, laterHistoryReads = 0;
+  let releaseSweep;
+  const sweepGate = new Promise(resolve => { releaseSweep = resolve; });
+  const reconcile = AssetStore.prototype.reconcile, read = AgentStore.prototype.readCommunicationEvents;
+  AssetStore.prototype.reconcile = async function (...args) {
+    reconcilingAssets = true;
+    try { await sweepGate; return await reconcile.apply(this, args); }
+    finally { reconcilingAssets = false; assetPasses++; }
+  };
+  AgentStore.prototype.readCommunicationEvents = function (...args) {
+    if (reconcilingAssets) overlappingHistoryReads++;
+    if (assetPasses > 0 && !reconcilingAssets) laterHistoryReads++;
+    return read.apply(this, args);
+  };
+  try {
+    await f.reopen();
+    await until(() => reconcilingAssets, 'background attachment sweep');
+    assert.equal((await f.api('GET', '/api/health')).status, 200);
+    assert.equal(assetPasses, 0);
+    releaseSweep();
+    await until(() => laterHistoryReads > 0, 'historical recovery after startup asset work');
+    assert.equal(overlappingHistoryReads, 0);
+  } finally {
+    releaseSweep();
+    AssetStore.prototype.reconcile = reconcile;
+    AgentStore.prototype.readCommunicationEvents = read;
+  }
+}));
+
+test('historical recovery waits for later startup hooks before scanning any project', fixtureTestOptions, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-late-startup-hook-'));
+  const store = new AgentStore(root);
+  store.createProject({ label: 'Later startup owner', hostPath: root, defaultEngine: 'codex' });
+  let app, laterHookCompleted = false, prematureScans = 0, completedScans = 0;
+  const reconcile = AgentStore.prototype.reconcileCommunicationEvents;
+  const drain = CoordinationV3Scheduler.prototype.drainOnce;
+  let prematureSchedulerPasses = 0;
+  CoordinationV3Scheduler.prototype.drainOnce = function (...args) {
+    if (!laterHookCompleted) prematureSchedulerPasses++;
+    return drain.apply(this, args);
+  };
+  AgentStore.prototype.reconcileCommunicationEvents = function (...args) {
+    if (!laterHookCompleted) prematureScans++; else completedScans++;
+    return reconcile.apply(this, args);
+  };
+  try {
+    app = createServer({ dataDir: root, store, engines: [], logger: false, allowedBrowseRoots: [root] });
+    app.addHook('onReady', async () => {
+      await new Promise(resolve => setTimeout(resolve, 35));
+      laterHookCompleted = true;
+    });
+    await app.ready();
+    await until(() => completedScans > 0, 'historical repair after all startup hooks');
+    assert.equal(prematureScans, 0, 'Another startup owner was still inside its readiness barrier');
+    assert.equal(prematureSchedulerPasses, 0, 'Scheduler polling crossed the startup barrier');
+  } finally {
+    if (app) { app.prepareForShutdown(); await app.close(); } else store.close();
+    AgentStore.prototype.reconcileCommunicationEvents = reconcile;
+    CoordinationV3Scheduler.prototype.drainOnce = drain;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('attachment maintenance reads scoped, deduplicated IDs without hydrating message history', { timeout: 30000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-attachment-projection-'));
+  let store = new AgentStore(root);
+  const assets = new AssetStore(root);
+  let passed = false;
+  try {
+    const project = store.createProject({ label: 'Attachment projection', hostPath: root, defaultEngine: 'codex' });
+    const chat = store.createConversation(project.id, { title: 'Scoped attachment references' });
+    const agents = ['First', 'Second'].map(title => store.createAgent(project.id, { title, engine: 'codex', conversationId: chat.id }));
+    const staged = [];
+    for (const agent of agents) staged.push(await assets.stage({ projectId: project.id, agentId: agent.id, body: Buffer.from(agent.id), name: 'retained.txt' }));
+    for (const [index, agent] of agents.entries()) {
+      store.appendEvent(agent.id, { type: 'user_message', text: 'Retained attachment', attachments: [staged[index], staged[index]] });
+      store.appendEvent(agent.id, { type: 'user_message', text: 'Plain message without attachments' });
+    }
+    store.getMessages = () => { throw Error('Attachment maintenance must not hydrate message history'); };
+    for (const [index, agent] of agents.entries()) assert.deepEqual([...store.getMessageAttachmentIds(agent.id)], [staged[index].id]);
+    assert.deepEqual([...store.getMessageAttachmentIds('missing-agent')], []);
+    store.sqlite.exec('SAVEPOINT empty_attachment_projection');
+    try {
+      for (const value of ['null', '']) {
+        store.sqlite.prepare('UPDATE messages SET attachments_json=? WHERE agent_id=? AND attachments_json IS NULL').run(value, agents[0].id);
+        assert.deepEqual([...store.getMessageAttachmentIds(agents[0].id)], [staged[0].id]);
+        store.sqlite.prepare('UPDATE messages SET attachments_json=NULL WHERE agent_id=? AND attachments_json=?').run(agents[0].id, value);
+      }
+    } finally { store.sqlite.exec('ROLLBACK TO empty_attachment_projection; RELEASE empty_attachment_projection'); }
+    store.close(); store = new AgentStore(root);
+    for (const [index, agent] of agents.entries()) assert.deepEqual([...store.getMessageAttachmentIds(agent.id)], [staged[index].id]);
+    passed = true;
+  } finally {
+    assets.close(); store.close();
+    if (passed) await rm(root, { recursive: true, force: true });
+    else t.diagnostic('Retained attachment projection fixture: ' + root);
+  }
+});
+
+
+test('Chat attachment lookup preserves both surfaces and checks room ownership once', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-chat-attachment-reachability-'));
+  const store = new AgentStore(root);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const project = store.createProject({ label: 'Chat upload ownership', hostPath: root, defaultEngine: 'codex' });
+  const chat = store.createConversation(project.id, { title: 'Shared uploads' });
+  const agent = store.createAgent(project.id, { title: 'Recipient', engine: 'codex', conversationId: chat.id });
+  const createdAt = new Date().toISOString();
+  const recipient = store.createAgent(project.id, { title: 'Teammate', engine: 'codex', conversationId: chat.id });
+  const mainId = randomUUID(), teamId = randomUUID(), foreignId = randomUUID();
+  const base = { schemaVersion: 2, projectId: project.id, conversationId: chat.id,
+    text: 'Retained attachment reference', createdAt };
+  const sender = { kind: 'user', userId: 'local-operator' };
+  const main = { ...base, eventId: randomUUID(), sender, intent: 'broadcast', audience: { kind: 'organization', organizationId: project.id } };
+  const team = { ...base, eventId: randomUUID(), sender: { kind: 'agent', agentId: agent.id },
+    intent: 'collaboration', audience: { kind: 'agents', agentIds: [recipient.id] } };
+  for (const [event, surface, assetId] of [[main, 'conversation', mainId], [team, 'collaboration_view', teamId]]) {
+    store.appendCommunicationEvent(event);
+    assert.ok(deriveCommunicationBehavior(event).projectionTargets.some(target => target.surface === surface));
+    const attachment = (id, owner) => ({ id, agentId: owner, name: 'retained.txt', mediaType: 'text/plain', size: 1 });
+    store.appendCommunicationProjection(project.id, { eventId: event.eventId, surface, projectionKey: chat.id,
+      projectedAt: createdAt, message: { messageId: event.eventId, role: surface === 'conversation' ? 'user' : 'assistant',
+        createdAt, attachments: [attachment(assetId, chat.id), attachment(foreignId, agent.id)] } });
+  }
+  let roomReads = 0;
+  const getConversation = store.getConversation.bind(store);
+  store.getConversation = (...args) => { roomReads++; return getConversation(...args); };
+  store.readProjectedCommunicationMessages = () => { throw Error('Full histories are unnecessary'); };
+  assert.deepEqual(store.getConversationAttachmentIds(chat.id), new Set([mainId, teamId]));
+  assert.equal(roomReads, 1);
+  store.markConversationDeletionPending(chat.id);
+  assert.deepEqual(store.getConversationAttachmentIds(chat.id), new Set());
+});
+
+test('attachment maintenance rechecks retention after acquiring the mutation lease', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-attachment-gc-lease-'));
+  const assets = new AssetStore(root);
+  t.after(async () => { assets.close(); await rm(root, { recursive: true, force: true }); });
+  const projectId = randomUUID(), agentId = randomUUID(), body = Buffer.from('Referenced during maintenance');
+  const staged = await assets.stage({ projectId, agentId, body, name: 'retained.txt' });
+  let protectedByDraft = false, leases = 0;
+  const guard = {
+    shouldContinue: () => true,
+    acquire: () => {
+      leases++;
+      protectedByDraft = true;
+      return () => { leases--; };
+    },
+    protectedNow: id => leases === 1 && protectedByDraft && id === staged.id,
+  };
+  const expiredAt = Date.now() + 600_000;
+  assert.equal(await assets.reconcile(projectId, agentId, new Set(), expiredAt, new Set(), guard), 0);
+  assert.deepEqual((await assets.content(projectId, agentId, staged.id, false)).body, body);
+  assert.equal(leases, 0);
+  assert.equal(await assets.reconcile(projectId, agentId, new Set(), expiredAt), 1);
+  assert.equal(await assets.reconcile(projectId, agentId, new Set(), expiredAt), 0);
+  assert.equal(await assets.content(projectId, agentId, staged.id, false), undefined);
 });

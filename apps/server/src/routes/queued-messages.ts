@@ -1,3 +1,5 @@
+import { selectNativeCommand } from "../native-command-selection.js";
+import type { createCommunicationDocumentAuthority } from "../communication-document-authority.js";
 import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type {
@@ -20,7 +22,7 @@ import type {
   SteerQueuedMessageResponse,
 } from "@ponderosa/core";
 import { canonicalizeProviderText } from "@ponderosa/core";
-import { CoordinationIdempotencyConflictError } from "@ponderosa/agents";
+import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, ContextRecoveryConflictError, CoordinationIdempotencyConflictError } from "@ponderosa/agents";
 import type { AgentStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 import { AssetError } from "../assets.js";
 import { cleanupUncommittedCommunicationArtifact } from "../communication-artifacts.js";
@@ -33,14 +35,6 @@ export type QueuedEditRevisionOutboxPayload = {
   conversationId: string;
   revision: CommunicationRevisionEvent;
   artifact?: PreparedCommunicationArtifact;
-};
-
-export type QueuedMessageChangeOutboxPayload = {
-  activationId: string;
-  projectId: string;
-  agentId: string;
-  conversationId: string;
-  action: "cancelled";
 };
 
 export function applyQueuedMessageChangeOutbox(
@@ -84,6 +78,8 @@ type RuntimeArtifactInput = NonNullable<
 >[number];
 
 export interface QueuedMessageRouteDependencies {
+  deliveryReceiptsForCommunications: CoordinationV3Store["deliveryReceiptsForCommunications"];
+  authoritativeCommunicationDocument: ReturnType<typeof createCommunicationDocumentAuthority>["authoritativeCommunicationDocument"];
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   workspace: WorkspaceStore;
@@ -108,6 +104,7 @@ export interface QueuedMessageRouteDependencies {
   ) => void;
   publishMessageDeliveryChanged: (agentId: string) => void;
   notifyScheduler: () => void;
+  prepareDeliveryContextRetry: ReturnType<typeof import("./provider-commands.js").registerProviderCommandRoutes>["prepareDeliveryContextRetry"];
 }
 
 const MAX_TEXT_LENGTH = 64 * 1024;
@@ -163,6 +160,7 @@ export function registerQueuedMessageRoutes(
   dependencies: QueuedMessageRouteDependencies,
 ): void {
   const {
+    deliveryReceiptsForCommunications,
     store,
     coordinationV3,
     workspace,
@@ -180,6 +178,39 @@ export function registerQueuedMessageRoutes(
     publishMessageDeliveryChanged,
     notifyScheduler,
   } = dependencies;
+  const cancelMessage = (
+    reply: import("fastify").FastifyReply,
+    body: unknown,
+    deliveryId: string,
+    owner: { projectId: string; conversationId: string } | { projectId: string; agentId: string },
+  ) => {
+    const parsed = exactStringBody(body, ["idempotencyKey"]);
+    if ("error" in parsed) return reply.code(400).send({ error: parsed.error });
+    const idempotencyKey = parsed.value.idempotencyKey?.trim() ?? "";
+    if (!idempotencyKey || idempotencyKey.length > 200) {
+      return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
+    }
+    const queued = coordinationV3.queuedOperatorMessage(deliveryId, owner.projectId);
+    if (!queued || ("conversationId" in owner ? queued.conversationId !== owner.conversationId : queued.agentId !== owner.agentId) ||
+        store.getAgent(queued.agentId)?.projectId !== owner.projectId ||
+        store.getConversation(queued.conversationId)?.projectId !== owner.projectId) {
+      return reply.code(404).send({ error: "queued message not found" });
+    }
+    try {
+      const result = coordinationV3.cancelPendingActivation({
+        activationId: deliveryId, projectId: owner.projectId, idempotencyKey,
+      });
+      if (result.cancelled) bestEffort(notifyScheduler);
+      const { conversationId, communicationEventId, agentId } = queued;
+      const response = { ...result, message: { conversationId, communicationEventId, agentId,
+        deliveryReceipts: deliveryReceiptsForCommunications(owner.projectId, [communicationEventId]).get(communicationEventId) ?? [],
+      } } satisfies CancelQueuedMessageResponse;
+      return result.cancelled ? response : reply.code(409).send({ ...response, error: "Already started" });
+    } catch (error) {
+      if (error instanceof CoordinationIdempotencyConflictError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+  };
   app.post<{
     Params: { id: string };
     Body: ActiveMessageDeliveryReceiptsRequest;
@@ -194,6 +225,8 @@ export function registerQueuedMessageRoutes(
     const conversation = store.getConversation(request.params.id);
     if (!conversation) return reply.code(404).send({ error: "conversation not found" });
     const activationCommunicationIds = activationIds.flatMap(activationId => {
+      const queued = coordinationV3.queuedOperatorMessage(activationId, conversation.projectId);
+      if (queued) return queued.conversationId === conversation.id ? [queued.communicationEventId] : [];
       const activation = coordinationV3.activation(activationId, conversation.projectId);
       const payload = activation?.payload && typeof activation.payload === "object"
         ? activation.payload as { communication?: CommunicationEvent }
@@ -213,7 +246,7 @@ export function registerQueuedMessageRoutes(
       return runtime?.projectId === conversation.projectId &&
         payload?.communication?.conversationId === conversation.id;
     });
-    const receipts = coordinationV3.deliveryReceiptsForCommunications(
+    const receipts = deliveryReceiptsForCommunications(
       conversation.projectId,
       communicationEventIds,
     );
@@ -229,78 +262,35 @@ export function registerQueuedMessageRoutes(
     Params: { id: string; deliveryId: string };
     Body: CancelQueuedMessageRequest;
   }>("/api/conversations/:id/queued-messages/:deliveryId/cancel", async (request, reply) => {
-    const parsed = exactStringBody(request.body, ["idempotencyKey"]);
-    if ("error" in parsed) return reply.code(400).send({ error: parsed.error });
-    const idempotencyKey = parsed.value.idempotencyKey?.trim() ?? "";
-    if (!idempotencyKey || idempotencyKey.length > 200) return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
-    const projectId = coordinationV3.activationProjectId(request.params.deliveryId);
-    const activation = projectId
-      ? coordinationV3.activation(request.params.deliveryId, projectId)
-      : undefined;
-    const payload = activation?.payload && typeof activation.payload === "object"
-      ? activation.payload as { communication?: CommunicationEvent; dispatch?: { conversationId?: string } }
-      : undefined;
-    if (!activation || payload?.dispatch?.conversationId !== request.params.id) {
-      return reply.code(404).send({ error: "queued message not found" });
-    }
-    if (payload.communication?.sender.kind !== "user" || payload.communication.sender.userId !== "local-operator") {
-      return reply.code(403).send({ error: "only your own queued messages can be cancelled" });
-    }
-    try {
-      const replay = coordinationV3.replayCancelPendingActivation({
-        activationId: activation.id,
-        projectId: activation.projectId,
-        idempotencyKey,
-      });
-      if (replay) return replay satisfies CancelQueuedMessageResponse;
-    } catch (error) {
-      if (error instanceof CoordinationIdempotencyConflictError) {
-        return reply.code(409).send({ error: error.message });
-      }
-      throw error;
-    }
     const conversation = store.getConversation(request.params.id);
     if (!conversation) return reply.code(404).send({ error: "conversation not found" });
-    if (conversation.projectId !== activation.projectId || activation.dispatchPolicy !== "next_run") {
-      return reply.code(404).send({ error: "queued message not found" });
-    }
-    let result: ReturnType<CoordinationV3Store["cancelPendingActivation"]>;
-    try {
-      result = coordinationV3.cancelPendingActivation({
-        activationId: activation.id,
-        projectId: conversation.projectId,
-        idempotencyKey,
-      });
-    } catch (error) {
-      if (error instanceof CoordinationIdempotencyConflictError) {
-        return reply.code(409).send({ error: error.message });
-      }
-      throw error;
-    }
-    if (!result.cancelled) return reply.code(409).send(result satisfies CancelQueuedMessageResponse);
-    bestEffort(notifyScheduler);
-    return result satisfies CancelQueuedMessageResponse;
+    return cancelMessage(reply, request.body, request.params.deliveryId,
+      { projectId: conversation.projectId, conversationId: conversation.id });
   });
 
   app.get<{ Params: { id: string } }>("/api/agents/:id/queued-messages", async (request, reply) => {
     const agent = store.getAgent(request.params.id);
     if (!agent) return reply.code(404).send({ error: "agent not found" });
     let position = 0;
+    const policySha256 = canonicalRefreshPolicySha256(store.sqlite, agent.id, agent.activeEngine);
     return coordinationV3.pendingActivations(agent.projectId).flatMap((activation) => {
       if (activation.agentId !== agent.id ||
           activation.dispatchPolicy !== "next_run") return [];
-      const payload = activation.payload && typeof activation.payload === "object"
-        ? activation.payload as { communication?: CommunicationEvent; dispatch?: { text?: string; sourceConversationId?: string | null; conversationId?: string } }
-        : undefined;
-      const communication = payload?.communication;
-      if (communication?.sender.kind !== "user" || communication.sender.userId !== "local-operator") return [];
+      const queued = coordinationV3.queuedOperatorMessage(activation.id, agent.projectId);
+      if (!queued) return [];
       position += 1;
       return [{
         deliveryId: activation.id,
-        messageId: communication.eventId,
-        conversationId: payload?.dispatch?.sourceConversationId ?? payload?.dispatch?.conversationId ?? communication.conversationId ?? agent.conversationId ?? "",
+        ...(policySha256 ? {
+          canonicalRefreshDeliverySha256: canonicalRefreshDeliverySha256(store.sqlite, activation.id),
+          canonicalRefreshPolicySha256: policySha256,
+        } : {}),
+        communicationEventId: queued.communicationEventId,
+        attachmentCount: queued.attachmentCount,
+        messageId: queued.communicationEventId,
+        conversationId: queued.conversationId,
         targetAgentId: agent.id,
-        text: payload?.dispatch?.text ?? communication.text,
+        text: queued.text,
         position,
         createdAt: activation.createdAt,
         status: "queued",
@@ -312,53 +302,10 @@ export function registerQueuedMessageRoutes(
     Params: { id: string; deliveryId: string };
     Body: CancelQueuedMessageRequest;
   }>("/api/agents/:id/queued-messages/:deliveryId/cancel", async (request, reply) => {
-    const parsed = exactStringBody(request.body, ["idempotencyKey"]);
-    if ("error" in parsed) return reply.code(400).send({ error: parsed.error });
-    const idempotencyKey = parsed.value.idempotencyKey?.trim() ?? "";
-    if (!idempotencyKey || idempotencyKey.length > 200) return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
-    const projectId = coordinationV3.activationProjectId(request.params.deliveryId);
-    const activation = projectId
-      ? coordinationV3.activation(request.params.deliveryId, projectId)
-      : undefined;
-    const payload = activation?.payload && typeof activation.payload === "object"
-      ? activation.payload as { communication?: CommunicationEvent }
-      : undefined;
-    if (!activation || activation.agentId !== request.params.id ||
-        payload?.communication?.sender.kind !== "user" || payload.communication.sender.userId !== "local-operator") {
-      return reply.code(404).send({ error: "queued message not found" });
-    }
-    try {
-      const replay = coordinationV3.replayCancelPendingActivation({
-        activationId: activation.id,
-        projectId: activation.projectId,
-        idempotencyKey,
-      });
-      if (replay) return replay satisfies CancelQueuedMessageResponse;
-    } catch (error) {
-      if (error instanceof CoordinationIdempotencyConflictError) {
-        return reply.code(409).send({ error: error.message });
-      }
-      throw error;
-    }
     const agent = store.getAgent(request.params.id);
     if (!agent) return reply.code(404).send({ error: "agent not found" });
-    if (agent.projectId !== activation.projectId || activation.dispatchPolicy !== "next_run") {
-      return reply.code(404).send({ error: "queued message not found" });
-    }
-    let result: ReturnType<CoordinationV3Store["cancelPendingActivation"]>;
-    try {
-      result = coordinationV3.cancelPendingActivation({
-        activationId: activation.id, projectId: agent.projectId, idempotencyKey,
-      });
-    } catch (error) {
-      if (error instanceof CoordinationIdempotencyConflictError) {
-        return reply.code(409).send({ error: error.message });
-      }
-      throw error;
-    }
-    if (!result.cancelled) return reply.code(409).send(result satisfies CancelQueuedMessageResponse);
-    bestEffort(notifyScheduler);
-    return result satisfies CancelQueuedMessageResponse;
+    return cancelMessage(reply, request.body, request.params.deliveryId,
+      { projectId: agent.projectId, agentId: agent.id });
   });
 
   app.patch<{
@@ -519,7 +466,8 @@ export function registerQueuedMessageRoutes(
         projectId: activation.projectId,
         idempotencyKey,
       });
-      if (replay) return replay satisfies SteerQueuedMessageResponse;
+      if (replay) return { prioritized: replay.steered, replayed: true,
+        status: replay.steered ? "prioritized" : "delivery_started" } satisfies SteerQueuedMessageResponse;
     } catch (error) {
       if (error instanceof CoordinationIdempotencyConflictError) {
         return reply.code(409).send({ error: error.message });
@@ -531,6 +479,20 @@ export function registerQueuedMessageRoutes(
     if (agent.projectId !== activation.projectId || activation.dispatchPolicy !== "next_run" ||
         (activation.state !== "pending" && activation.state !== "retry_pending")) {
       return reply.code(404).send({ error: "queued message not found" });
+    }
+    try {
+      const native = selectNativeCommand({
+        projectId: agent.projectId, agentId: agent.id, conversationId: agent.conversationId,
+        communicationIds: [payload.communication.eventId],
+        read: id => store.getCommunicationEvent(agent.projectId, id),
+        documentText: event => {
+          const found = event.document && dependencies.authoritativeCommunicationDocument(agent.projectId, event.document.id);
+          return found && found.event.eventId === event.eventId ? found.document.content : undefined;
+        },
+      });
+      if (native) return reply.code(409).send({ error: "Native actions require a new scheduler-owned turn and cannot be steered" });
+    } catch (error) {
+      return reply.code(422).send({ error: error instanceof Error ? error.message : "Invalid canonical native command" });
     }
     const conversationId = payload.communication.conversationId ?? agent.conversationId;
     const conversation = conversationId ? store.getConversation(conversationId) : undefined;
@@ -555,13 +517,15 @@ export function registerQueuedMessageRoutes(
       const result = coordinationV3.steerPendingActivation({
         activationId: activation.id, projectId: agent.projectId, idempotencyKey,
       });
-      if (!result.steered) return reply.code(409).send(result satisfies SteerQueuedMessageResponse);
+      const response: SteerQueuedMessageResponse = { prioritized: result.steered, replayed: result.replayed,
+        status: result.steered ? "prioritized" : "delivery_started" };
+      if (!response.prioritized) return reply.code(409).send(response);
       if (conversationId) {
         bestEffort(() => appendWorkspace({ type: "queued_message_changed", conversationId, deliveryId: activation.id, action: "steered" }));
       }
       bestEffort(() => publishCoordinationV3Changed(agent.id, { conversationIds: conversationId ? [conversationId] : [] }));
       bestEffort(notifyScheduler);
-      return result satisfies SteerQueuedMessageResponse;
+      return response;
     } finally {
       releaseDeliveryLease();
     }
@@ -594,22 +558,60 @@ export function registerQueuedMessageRoutes(
     } satisfies LetCurrentRunFinishResponse);
   });
 
+  // Explicit human review of an unconfirmed interruption. The previous
+  // delivery and its external effects stay unknown; this is a new authorized
+  // continuation of the same task, not an automatic delivery retry.
+  app.get<{Params:{projectId:string;activationId:string}}>(
+    "/api/projects/:projectId/message-deliveries/:activationId/reviewed-continuation", async (request,reply) => {
+      const {projectId,activationId}=request.params;
+      try {
+        const receipt=coordinationV3.recordedReviewedSteering(projectId,activationId);
+        return receipt ? {status:"continuation_recorded",receipt}
+          : {status:"review_required",review:coordinationV3.previewReviewedSteering(projectId,activationId)};
+      } catch (error) {
+        try {
+          if (coordinationV3.reviewedSteeringSourceRetirementNeeded(projectId,activationId))
+            return {status:"source_retirement_required",originalOutcome:"unknown"};
+        } catch { /* Preserve the original eligibility failure. */ }
+        return reply.code(409).send({error:error instanceof Error ? error.message : "The original task cannot yet be reviewed."});
+      }
+    });
+
+  app.post<{Params:{projectId:string;activationId:string};Body:{reviewSha256:string;effectsReviewed:boolean;reviewNote?:string;idempotencyKey:string}}>(
+    "/api/projects/:projectId/message-deliveries/:activationId/reviewed-continuation", async (request,reply) => {
+      const body=request.body;
+      if(!body || typeof body!=="object" || Array.isArray(body) ||
+        Object.keys(body).some(key=>!["reviewSha256","effectsReviewed","reviewNote","idempotencyKey"].includes(key)) ||
+        typeof body.reviewSha256!=="string" || typeof body.idempotencyKey!=="string" ||
+        body.effectsReviewed!==true || (body.reviewNote!==undefined && typeof body.reviewNote!=="string"))
+        return reply.code(400).send({error:"Review the original task and uncertain effects before continuing."});
+      try {
+        const receipt=coordinationV3.continueReviewedSteering({...request.params,...body});
+        bestEffort(notifyScheduler);
+        bestEffort(()=>publishMessageDeliveryChanged(receipt.agentId));
+        return reply.code(202).send({status:"continuation_recorded",receipt});
+      } catch(error) {
+        return reply.code(409).send({error:error instanceof Error ? error.message : "The reviewed continuation remains held."});
+      }
+    });
+
   app.post<{
     Params: { projectId: string; activationId: string };
     Body: RetryMessageDeliveryRequest;
   }>("/api/projects/:projectId/message-deliveries/:activationId/retry", async (request, reply) => {
     const projectId = request.params.projectId?.trim() ?? "";
     const activationId = request.params.activationId?.trim() ?? "";
-    const parsed = exactStringBody(request.body, ["idempotencyKey"]);
+    const parsed = exactStringBody(request.body, ["idempotencyKey", "expectedRolloverAttemptId"]);
     if ("error" in parsed) return reply.code(400).send({ error: parsed.error });
     const idempotencyKey = parsed.value.idempotencyKey?.trim() ?? "";
+    const expectedRolloverAttemptId = parsed.value.expectedRolloverAttemptId?.trim() || undefined;
     if (!projectId) return reply.code(400).send({ error: "projectId is required" });
     if (!activationId) return reply.code(400).send({ error: "activationId is required" });
     if (!idempotencyKey || idempotencyKey.length > 200) {
       return reply.code(400).send({ error: "idempotencyKey must be 1 to 200 characters" });
     }
     try {
-      const replay = coordinationV3.replayRetryMessageDelivery({ projectId, activationId, idempotencyKey });
+      const replay = coordinationV3.replayRetryMessageDelivery({ projectId, activationId, idempotencyKey, expectedRolloverAttemptId });
       if (replay) return reply.code(replay.accepted ? 202 : replay.rejectionReason === "not_found" ? 404 : 409)
         .send(replay satisfies RetryMessageDeliveryResponse);
     } catch (error) {
@@ -647,11 +649,31 @@ export function registerQueuedMessageRoutes(
             currentConversation.projectId !== projectId))) {
         return reply.code(409).send({ error: "message delivery participants are no longer available" });
       }
-      const result = coordinationV3.retryMessageDelivery({ projectId, activationId, idempotencyKey });
+      const recoveryBoundary=coordinationV3.contextRecovery.active(agent.id) ??
+        coordinationV3.contextRecovery.dismissedDeliveryReconstruction(agent.id,activationId) ??
+        store.uncertainProviderContextRecoveryBoundary(agent.id);
+      const scope=store.sqlite.prepare('SELECT scope_key FROM agent_activations WHERE id=? AND agent_id=? AND project_id=?').get(activationId,agent.id,projectId) as {scope_key:string}|undefined;
+      let result: RetryMessageDeliveryResponse;
+      try {
+        let reserveContextRecovery: (() => string) | undefined;
+        if(recoveryBoundary && scope?.scope_key===recoveryBoundary.scopeKey && ["pending","retry_pending"].includes(activation.state)) {
+          if (!expectedRolloverAttemptId) reserveContextRecovery = await dependencies.prepareDeliveryContextRetry(recoveryBoundary, activationId);
+          if (!reserveContextRecovery) {
+            return reply.code(409).send({code:"context_recovery_required",error:"The earlier session was interrupted. Your message is saved. Recover the Agent before continuing.",retryable:false});
+          }
+        }
+        result = coordinationV3.retryMessageDelivery({ projectId, activationId, idempotencyKey, expectedRolloverAttemptId, reserveContextRecovery });
+      } catch(error) {
+        if(error instanceof ContextRecoveryConflictError)
+          return reply.code(409).send({code:"context_recovery_required",error:error.message});
+        if(error instanceof CoordinationIdempotencyConflictError) return reply.code(409).send({error:error.message});
+        throw error;
+      }
       if (!result.accepted || !result.targetAgentId) {
         const status = result.rejectionReason === "not_found" ? 404 : 409;
         return reply.code(status).send(result satisfies RetryMessageDeliveryResponse);
       }
+      // Keep the same incident until admission or recovery is verified.
       bestEffort(notifyScheduler);
       bestEffort(() => publishMessageDeliveryChanged(result.targetAgentId!));
       return reply.code(202).send(result satisfies RetryMessageDeliveryResponse);
@@ -679,7 +701,7 @@ export function registerQueuedMessageRoutes(
     bestEffort(() => {
       const cursor = workspace.cursor();
       workspace.forEachNotification((notification) => {
-        if (notification.dedupeKey?.startsWith(`communication-delivery:${activationId}:`)) {
+        if (notification.dedupeKey === "communication-delivery:" + activationId || notification.dedupeKey?.startsWith(`communication-delivery:${activationId}:`)) {
           workspace.setNotificationStatus(notification.id, "dismissed");
         }
       });

@@ -84,7 +84,7 @@ export class BrowserProfileAuthority {
     this.admission = admitDataDirectory(dataDir);
     dataDir = this.admission.dataDir;
     try {
-      this.retainedBrowsers = new BrowserRetainedInventory(dataDir);
+      this.retainedBrowsers = new BrowserRetainedInventory(dataDir, this.admission);
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       this.profileRoot = path.join(dataDir, "browser-profiles");
       mkdirSync(this.profileRoot, { recursive: true, mode: 0o700 });

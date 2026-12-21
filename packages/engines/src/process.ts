@@ -8,6 +8,7 @@ import type { AgentEvent, RuntimeProcessHandle } from "@ponderosa/core";
 import { spawnContainedCli } from "./contained-spawn.js";
 import { JSONL_MAX_RECORD_BYTES, JsonlRecordLimitError, parseJsonlChunks } from "./jsonl.js";
 import { runtimeProcessHandle } from "./process-termination.js";
+import { StderrTail } from "./stderr-tail.js";
 import { runtimeEnvironment } from "./runtime-environment.js";
 
 export interface StreamProcessOptions {
@@ -16,6 +17,7 @@ export interface StreamProcessOptions {
   cwd: string;
   signal: AbortSignal;
   onRuntimeSpawned?: (handle: RuntimeProcessHandle) => void;
+  beforeRuntimeSpawn?: () => void;
   /** Fence host capabilities as soon as the provider root exits. */
   onRuntimeRootExit?: () => void;
   environment?: Record<string, string>;
@@ -58,6 +60,7 @@ export async function* streamProcess(
     cwd,
     signal,
     onRuntimeSpawned,
+    beforeRuntimeSpawn,
     onRuntimeRootExit,
     environment,
     killGraceMs,
@@ -78,22 +81,14 @@ export async function* streamProcess(
     cwd,
     env: providerEnvironment,
     stdin: stdin === undefined ? "ignore" : "pipe",
+    beforeRuntimeSpawn,
   });
   const child: ChildProcess = contained.child;
 
-  // Large prompts cannot safely be argv entries: POSIX limits the combined
-  // argument and environment size and Node surfaces that launch failure as
-  // E2BIG. Stream prompt text after spawn instead. Ignore a late EPIPE here;
-  // the process exit/spawn error below remains the canonical error signal.
-  if (stdin !== undefined && child.stdin) {
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(stdin);
-  }
-
-  let stderrTail = "";
+  const stderrTail = new StderrTail();
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (d: string) => {
-    stderrTail = (stderrTail + d).slice(-8192);
+    stderrTail.append(d);
   });
 
   const handle = runtimeProcessHandle(child, {
@@ -101,7 +96,17 @@ export async function* streamProcess(
     termGraceMs: killGraceMs,
   }, contained.authority);
   const terminate = (): Promise<void> => handle.close();
-  onRuntimeSpawned?.(handle);
+  try {
+    onRuntimeSpawned?.(handle);
+  } catch (error) {
+    await terminate();
+    throw error;
+  }
+  // Give the process private input only after the host has registered it.
+  if (stdin !== undefined && child.stdin) {
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdin);
+  }
   const onAbort = (): void => {
     void terminate();
   };
@@ -234,7 +239,7 @@ export async function* streamProcess(
     } else if (signal.aborted) {
       yield { type: "error", message: "run cancelled" };
     } else if (code !== 0 && code !== null) {
-      const tail = stderrTail.trim();
+      const tail = stderrTail.text().trim();
       yield {
         type: "error",
         message: `${label} exited with code ${code}${tail ? `: ${tail}` : ""}`,

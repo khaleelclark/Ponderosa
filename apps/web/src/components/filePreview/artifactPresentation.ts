@@ -1,7 +1,7 @@
 import type { ArtifactDto } from "@ponderosa/core";
 import { presentedFileIdentity } from "../../projectPathPresentation.js";
 
-type PresentedArtifact = Pick<ArtifactDto, "kind" | "path" | "sourcePath" | "summary">;
+type PresentedArtifact = Pick<ArtifactDto, "kind" | "path" | "sourcePath" | "summary" | "requestResult">;
 
 /** Resolve the workspace path represented by an immutable file-change artifact. */
 export function artifactSourcePath(
@@ -30,6 +30,7 @@ export function artifactDisplayLabel(
   artifact: PresentedArtifact,
   displayPath = artifactDisplayPath(artifact),
 ): string {
+  if (artifact.requestResult) return "Request result";
   const action = artifact.summary?.trim().match(/^(create|edit|delete)(?:\s|$)/iu)?.[1];
   const actionLabel = action
     ? action[0]!.toLocaleUpperCase() + action.slice(1).toLocaleLowerCase()
@@ -42,13 +43,13 @@ export function artifactDisplayLabel(
     case "generated_file":
       return displayPath;
     case "screenshot":
-      return "Browser screenshot";
+      return "Browser Screenshot";
     case "test_report":
-      return "Test report";
+      return "Test Report";
     case "pr_summary":
-      return "Pull request summary";
+      return "Pull Request Summary";
     case "log":
-      return "Command output";
+      return "Command Output";
   }
 }
 

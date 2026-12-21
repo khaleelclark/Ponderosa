@@ -1,23 +1,27 @@
+import { ponderosaLayoutTokens as layout } from "../theme";
 import MenuIcon from "@mui/icons-material/Menu";
 import { IconButton, Tooltip } from "@mui/material";
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, type ReactNode, type Ref } from "react";
 
 const MobileNavigationContext = createContext<{
-  onOpen(): void;
+  onOpen(opener: HTMLButtonElement): void;
   desktopVisible: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 } | undefined>(undefined);
 
 export function MobileNavigationProvider({
   onOpen,
   desktopVisible = false,
+  buttonRef,
   children,
 }: {
-  onOpen(): void;
+  onOpen(opener: HTMLButtonElement): void;
   desktopVisible?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
   children: ReactNode;
 }): JSX.Element {
   return (
-    <MobileNavigationContext.Provider value={{ onOpen, desktopVisible }}>
+    <MobileNavigationContext.Provider value={{ onOpen, desktopVisible, buttonRef }}>
       {children}
     </MobileNavigationContext.Provider>
   );
@@ -27,14 +31,15 @@ export function MobileNavigationButton(): JSX.Element | null {
   const navigation = useContext(MobileNavigationContext);
   if (!navigation) return null;
   return (
-    <Tooltip title="Open navigation">
+    <Tooltip title="Open Navigation">
       <IconButton
-        aria-label="Open workspace navigation"
-        onClick={navigation.onOpen}
+        ref={navigation.buttonRef}
+        aria-label="Open Workspace Navigation"
+        onClick={event => navigation.onOpen(event.currentTarget)}
         sx={{
           display: { xs: "inline-flex", md: navigation.desktopVisible ? "inline-flex" : "none" },
-          width: 40,
-          height: 40,
+          width: { xs: layout.touchTarget, md: layout.iconControlSize },
+          height: { xs: layout.touchTarget, md: layout.iconControlSize },
           ml: -0.5,
           flex: "0 0 auto",
         }}

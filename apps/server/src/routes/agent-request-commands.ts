@@ -1,3 +1,6 @@
+import { acknowledgedInputSequence, legacyRequestReplayFenceMatches } from "../request-steering-evidence.js";
+import { assistantEditorialRequest, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
+import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import {
   PONDEROSA_UPDATE_REQUEST_TOOL,
   LONG_TEXT_MAX_UTF8_BYTES,
@@ -11,7 +14,9 @@ import type { AgentStore, CoordinationV3Store } from "@ponderosa/agents";
 import type { FastifyInstance } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import {
+  communicationArtifactId,
   communicationArtifactIdentity,
+  requestArtifactText,
   type createCommunicationArtifactAuthority,
 } from "../communication-artifacts.js";
 import type { PreparedCommunicationArtifact } from "./conversation-deliveries.js";
@@ -50,6 +55,7 @@ interface AgentRequestCommandRoutesContext {
   stageCommunicationArtifact: CommunicationArtifactAuthority["stageCommunicationArtifact"];
   removeRuntimeArtifactReservation(projectId: string, artifactId: string): void;
   recordCommunication(event: CommunicationEvent): CommunicationEvent;
+  assistantSpeaker(): string | null | undefined;
   scheduleCommunicationReconciliation(projectId: string): void;
   projectCommunicationToAgentAudit(
     agentId: string,
@@ -90,7 +96,7 @@ export function registerAgentRequestCommandRoutes(
   } = context;
 
   app.post<{
-    Body: { requestId?: string; updateId?: string; kind?: CoordinationRequestUpdateKind; text?: string; question?: string; inReplyToUpdateId?: string };
+    Body: { steeringInjectionId?: string; requestId?: string; updateId?: string; kind?: CoordinationRequestUpdateKind; text?: string; question?: string; inReplyToUpdateId?: string };
   }>("/api/agent-request-updates", async (request, reply) => {
     if (!coordinationV3) return reply.code(404).send({ error: "Communication V3 is not enabled" });
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, "");
@@ -108,11 +114,11 @@ export function registerAgentRequestCommandRoutes(
     }
     const candidate = body as Record<string, unknown>;
     const unknownFields = Object.keys(candidate).filter((key) =>
-      !["requestId", "updateId", "kind", "text", "question", "inReplyToUpdateId"].includes(key));
+      !["steeringInjectionId", "requestId", "updateId", "kind", "text", "question", "inReplyToUpdateId"].includes(key));
     if (unknownFields.length) {
       return reply.code(400).send({ error: `unknown request update field(s): ${unknownFields.join(", ")}` });
     }
-    for (const key of ["requestId", "updateId", "text", "question", "inReplyToUpdateId"] as const) {
+    for (const key of ["steeringInjectionId", "requestId", "updateId", "text", "question", "inReplyToUpdateId"] as const) {
       if (candidate[key] !== undefined && typeof candidate[key] !== "string") {
         return reply.code(400).send({ error: `${key} must be a string` });
       }
@@ -128,7 +134,11 @@ export function registerAgentRequestCommandRoutes(
       capability.v3SchedulerRunId,
       capability.agentId,
     );
-    const requestId = suppliedRequestId ?? (attachedRequestIds.length === 1 ? attachedRequestIds[0] : undefined);
+    const inferableRequestIds = attachedRequestIds.filter(id => {
+      const admission = coordinationV3.requestSteeringAdmission(capability.v3SchedulerRunId, capability.agentId, id);
+      return admission !== "steer" && admission !== "unconfirmed";
+    });
+    const requestId = suppliedRequestId ?? (inferableRequestIds.length === 1 ? inferableRequestIds[0] : undefined);
     const question = request.body?.question === undefined
       ? undefined
       : canonicalizeProviderText(request.body.question, steeringInjectionIds).trim();
@@ -148,8 +158,10 @@ export function registerAgentRequestCommandRoutes(
     if (!requestId) return reply.code(400).send({
       error: attachedRequestIds.length === 0
         ? "requestId is required because the current run has no attached correlated request"
-        : "requestId is required because the current run has multiple attached correlated requests",
-      currentRequestIds: attachedRequestIds,
+        : attachedRequestIds.length === 1 && inferableRequestIds.length === 0
+          ? "Use the exact requestId and prompt fence from the steered instruction"
+          : "requestId is required because the current run has multiple attached correlated requests",
+      currentRequestIds: inferableRequestIds,
     });
     const handoffText = question ?? canonicalText ?? "";
     if (Buffer.byteLength(handoffText, "utf8") > LONG_TEXT_MAX_UTF8_BYTES) {
@@ -160,10 +172,10 @@ export function registerAgentRequestCommandRoutes(
     }
     if (suppliedRequestId && !coordinationV3.getRequest(suppliedRequestId)) return reply.code(409).send({
       error: "request not found",
-      currentRequestIds: attachedRequestIds,
-      hint: attachedRequestIds.length === 1
+      currentRequestIds: inferableRequestIds,
+      hint: inferableRequestIds.length === 1
         ? "Retry without requestId to target the current run's attached request"
-        : "Retry with one exact currentRequestId",
+        : "Use the exact requestId from the relevant instruction",
     });
     const currentRequest = coordinationV3.getRequest(requestId);
     if (!currentRequest) return reply.code(409).send({ error: "request not found" });
@@ -173,45 +185,90 @@ export function registerAgentRequestCommandRoutes(
       text: handoffText,
       inReplyToUpdateId: request.body.inReplyToUpdateId?.trim() || null,
     });
-    const artifactIdentity = shouldBackTextWithArtifact(handoffText)
-      ? communicationArtifactIdentity({
-          communicationId: updateId,
-          role: "long_text",
-          title: kind === "question" ? "Blocking question" : "Request result",
-          content: handoffText,
-          originAgentId: capability.agentId,
-          executionId: capability.runId,
-        })
-      : undefined;
+    const reportTitle = kind === "question" ? "Blocking question" : "Request result";
+    const reportIdentity = () => communicationArtifactIdentity({
+      communicationId: updateId,
+      role: "long_text",
+      title: reportTitle,
+      content: handoffText,
+      originAgentId: capability.agentId,
+      executionId: capability.runId,
+    });
+    let artifactIdentity = shouldBackTextWithArtifact(handoffText) ? reportIdentity() : undefined;
+    let replyStream;
+    try { replyStream=textReplyPublicationCorrelation(request.headers['x-ponderosa-text-publication'],active,capability,
+      {kind:'request_update',requestId,updateKind:kind as 'completed'|'blocked'|'failed'},request.body.steeringInjectionId?.trim()); }
+    catch(error){return reply.code(409).send({error:(error as Error).message});}
+    const suppliedFence = request.body.steeringInjectionId?.trim() || undefined;
+    const inputSequence = acknowledgedInputSequence(store.sqlite, capability.runId, suppliedFence);
     const requestUpdateInput = (
       backingArtifact: ReturnType<typeof communicationArtifactIdentity> | undefined,
+      sequence: number | null | undefined = inputSequence,
+      includePreview = true,
     ) => ({
       requestId,
       updateId,
       kind,
+      ...(replyStream?{replyStream}:{}),
       actor: { kind: "agent" as const, id: capability.agentId },
       runAuthorization: runAuthorization(capability),
+      ...(suppliedFence ? { steeringInjectionId: suppliedFence } : {}),
       ...(request.body.inReplyToUpdateId?.trim() ? { inReplyToUpdateId: request.body.inReplyToUpdateId.trim() } : {}),
       payload: {
         text: backingArtifact
-          ? `Full ${kind === "question" ? "question" : "result"}: ponderosa://artifact/${backingArtifact.id}`
+          ? requestArtifactText(handoffText, backingArtifact.id, kind === "question", includePreview)
           : handoffText,
         ...(backingArtifact ? {
           artifactId: backingArtifact.id,
           resultRef: `ponderosa://artifact/${backingArtifact.id}`,
         } : {}),
         executionId: capability.runId,
+        ...(sequence !== null && sequence !== undefined ? { acknowledgedInputSequence: sequence } : {}),
         canonicalHandoff: (["completed", "blocked", "failed"] as CoordinationRequestUpdateKind[]).includes(kind),
       },
       ...(backingArtifact ? { artifacts: [runtimeArtifactMetadata(backingArtifact)] } : {}),
     });
     let durableResult: ReturnType<CoordinationV3Store["updateRequest"]> | undefined;
+    const legacyFenceMatches = () => legacyRequestReplayFenceMatches(store.sqlite, {
+      updateId, requestId, runId: capability.runId, agentId: capability.agentId,
+      projectId: currentRequest.projectId, conversationId: currentRequest.conversationId,
+      suppliedFence,
+    });
+    const collision = "request update idempotency collision";
     try {
-      durableResult = coordinationV3.replayRequestUpdate(
-        requestUpdateInput(artifactIdentity),
-      );
+      durableResult = coordinationV3.replayRequestUpdate(requestUpdateInput(artifactIdentity));
+      if (durableResult && inputSequence === undefined && !legacyFenceMatches()) {
+        return reply.code(409).send({ error: collision });
+      }
     } catch (error) {
-      return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
+      if (!(error instanceof Error) || error.message !== collision) {
+        return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
+      }
+      // Older receipts may lack the input sequence, use a pointer-only report, or both.
+      // Each candidate must reproduce the durable hash before any publication work.
+      const attempts: ReturnType<typeof requestUpdateInput>[] = [];
+      const legacy = legacyFenceMatches();
+      if (legacy && inputSequence !== undefined) attempts.push(requestUpdateInput(artifactIdentity, null));
+      const historical = coordinationV3.runtimeArtifact(communicationArtifactId(updateId, "long_text"));
+      const historicalIdentity = historical?.projectId === currentRequest.projectId &&
+        historical.ownerKind === "request_update" && historical.ownerId === updateId
+        ? reportIdentity() : undefined;
+      if (historicalIdentity) {
+        if (inputSequence !== undefined || legacy) attempts.push(requestUpdateInput(historicalIdentity, inputSequence, false));
+        if (legacy && inputSequence !== undefined) attempts.push(requestUpdateInput(historicalIdentity, null, false));
+      }
+      for (const attempt of attempts) {
+        try {
+          durableResult = coordinationV3.replayRequestUpdate(attempt);
+          if (durableResult) {
+            if (attempt.payload.artifactId === historicalIdentity?.id) artifactIdentity = historicalIdentity;
+            break;
+          }
+        } catch (retryError) {
+          if (!(retryError instanceof Error) || retryError.message !== collision) break;
+        }
+      }
+      if (!durableResult) return reply.code(409).send({ error: collision });
     }
     let artifact: PreparedCommunicationArtifact | undefined;
     const cleanupArtifact = () => {
@@ -228,7 +285,7 @@ export function registerAgentRequestCommandRoutes(
           projectId: currentRequest.projectId,
           communicationId: updateId,
           role: "long_text",
-          title: kind === "question" ? "Blocking question" : "Request result",
+          title: reportTitle,
           content: handoffText,
           originAgentId: capability.agentId,
           executionId: capability.runId,
@@ -243,6 +300,7 @@ export function registerAgentRequestCommandRoutes(
     if (!durableResult && artifact) {
       try {
         durableResult = coordinationV3.replayRequestUpdate(updateInput);
+        if (durableResult && inputSequence === undefined && !legacyFenceMatches()) throw new Error(collision);
       } catch (error) {
         cleanupArtifact();
         return reply.code(409).send({ error: error instanceof Error ? error.message : "request update replay failed" });
@@ -291,7 +349,38 @@ export function registerAgentRequestCommandRoutes(
         : leaseAgentDelivery(agentDeliveryLeases, leasedAgentIds);
     }
     try {
-      const result = durableResult ?? coordinationV3.updateRequest(updateInput);
+      if(!durableResult && active?.voiceReply &&
+        (await active.validateVoiceReplyContext?.() === false || active.validateVoiceReplyCommit?.() === false ||
+         coordinationV3.latestAcknowledgedSteeringInjection(capability.runId)!==active.voiceReply.snapshot.steeringInjectionId)){
+        cleanupArtifact();
+        return reply.code(409).send({error:"Reply context or steering changed before Request publication"});
+      }
+      const speaker = context.assistantSpeaker();
+      const nativeOwner = speaker && currentRequest.requesterAgentId === speaker && currentRequest.recipientAgentId === capability.agentId;
+      const result = durableResult ?? (nativeOwner && !assistantEditorialRequest(store, speaker, requestId) ? store.sqlite.transaction(() => {
+        const updated = coordinationV3.updateRequest(updateInput);
+        const source = requestResultVersion(store, requestId, updated.version);
+        if (!source?.text?.trim() || !source.chatId || store.getAgent(speaker)?.conversationId !== source.chatId) return updated;
+        const key = requestResultKey(requestId, updated.version);
+        if (reportedAssistantResult(store, speaker, key)) return updated;
+        const event: CommunicationEvent = {
+          eventId: requestUpdateCommunicationEventId(source.projectId, requestId, source.updateId),
+          schemaVersion: 2, projectId: source.projectId, conversationId: source.chatId,
+          sender: {kind: "agent", agentId: source.agentId},
+          intent: "collaboration", audience: {kind: "agents", agentIds: [speaker]},
+          text: source.text.trim(), createdAt: source.createdAt, correlationId: requestId,
+          ...(source.sourceId ? {causationId: source.sourceId} : {}),
+          idempotencyKey: `request-update:${requestId}:${source.updateId}`,
+        };
+        // The terminal row, its recoverable publication, and coverage commit together.
+        coordinationV3.recordRuntimeCommunication({
+          id: event.eventId, projectId: event.projectId, sender: event.sender,
+          intent: event.intent, audience: event.audience, payload: {communication: event, assistantNativeHandoff: true},
+          scopeKey: `conversation:${source.chatId}`, now: event.createdAt,
+        });
+        recordAssistantResult(store, speaker, key, event.eventId, event.createdAt);
+        return updated;
+      }).immediate() : coordinationV3.updateRequest(updateInput));
       durableResult = result;
       const changedRequest = coordinationV3.getRequest(requestId);
       if (artifact && changedRequest) projectCommunicationArtifact(
@@ -368,13 +457,14 @@ export function registerAgentRequestCommandRoutes(
         publishCoordinationV3Changed(changedRequest.recipientAgentId, { conversationIds });
       }
       notifyScheduler();
-      return { ...result, ...(resultArtifactId ? { resultRef: `ponderosa://artifact/${resultArtifactId}` } : {}) };
+      return { ...result, updateId, ...(resultArtifactId ? { resultRef: `ponderosa://artifact/${resultArtifactId}` } : {}) };
     } catch (error) {
       if (durableResult) {
         // The Request is committed. Passive views can be completed by an
         // exact idempotent replay or startup recovery; no new Run is queued.
         return reply.code(202).send({
           ...durableResult,
+          updateId,
           committed: true,
           recovering: true,
           ...(resultArtifactId ? { resultRef: `ponderosa://artifact/${resultArtifactId}` } : {}),

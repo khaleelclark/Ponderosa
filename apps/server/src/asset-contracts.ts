@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "@ponderosa/native-host/fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   DEFAULT_ASSET_LIMITS,
@@ -23,6 +23,19 @@ export const DRAFT_ASSET_LIMITS = Object.freeze({
 });
 export const ID = /^[a-f0-9-]{36}$/;
 export const RUNTIME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+/** Namespace browser retry keys by the validated owner and the storage surface. */
+export function recoverableUploadId(scope: readonly string[], key: string): string {
+  const hash = createHash("sha256").update(JSON.stringify([...scope, key])).digest("hex");
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+export const ATTACHMENT_UPLOAD_KEY = /^[0-9a-f]{64}$/u;
+export function recoverableUploadName(header: unknown): string {
+  if (typeof header !== "string") return "attachment";
+  try { return decodeURIComponent(header); }
+  catch { throw new AssetError(400, "invalid encoded attachment name"); }
+}
+
 export const OWNER_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export const BIDI_AND_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 
@@ -147,6 +160,8 @@ export function generatedArtifactMetadataIsValid(artifact: RegisteredGeneratedAr
   const extension = path.posix.extname(leaf).toLowerCase();
   const nameExtension = path.extname(artifact.summary).toLowerCase();
   const expectedMediaTypes = ({
+    ".webm": ["audio/webm", "application/octet-stream"], ".ogg": ["audio/ogg", "application/octet-stream"],
+    ".m4a": ["audio/mp4", "application/octet-stream"], ".mp4": ["audio/mp4", "application/octet-stream"],
     ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -164,9 +179,4 @@ export function generatedArtifactMetadataIsValid(artifact: RegisteredGeneratedAr
 
 export class AssetError extends Error {
   constructor(public statusCode: number, message: string) { super(message); }
-}
-
-export function mkdirSyncSafe(dataDir: string): void {
-  // The server creates this root before stores open their durable state.
-  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 }

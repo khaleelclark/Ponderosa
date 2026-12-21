@@ -129,6 +129,7 @@ export function projectEvent(
 
     case "text":
     case "agent_output":
+    case "provider_final_result":
       // Ordinary runtime output is execution data, never an inferred message.
       break;
 
@@ -221,13 +222,14 @@ export function projectEvent(
           row: {
             id: event.executionId,
             agentId,
-            title: next.pendingRunTitle,
+            title: event.sourceCommunication === undefined ? next.pendingRunTitle : truncate(event.sourceCommunication?.text ?? "") || "Run",
             status: event.status,
             reason: event.reason,
             engine: event.engine ?? next.activeEngine,
             model: event.model ?? null,
             effort: event.effort ?? null,
-            communicationEventId: next.pendingCommunicationEventId ?? null,
+            communicationEventId: event.sourceCommunication === undefined
+              ? next.pendingCommunicationEventId ?? null : event.sourceCommunication?.eventId ?? null,
             wakeCause: event.wakeCause ?? null,
             inputTokens: null,
             cachedInputTokens: null,
@@ -361,6 +363,7 @@ export function projectEvent(
       break;
     }
 
+    case "computer_use_control":
     case "browser_session":
     case "browser_action":
     case "browser_console":

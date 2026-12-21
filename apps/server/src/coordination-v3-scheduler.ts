@@ -1,10 +1,15 @@
+import type { RuntimeInputFile } from "@ponderosa/core";
 import type { ActivationTerminalOutcome, CoordinationV3Store, ProviderOperation, SchedulerLease, SteeringLease } from "@ponderosa/agents";
 
 export interface CoordinationV3DispatchResult {
   accepted: boolean;
+  claimReturned?: boolean;
+  claimOwnershipChanged?: boolean;
   retryable?: boolean;
   /** Keep steer-or-run semantics instead of silently converting to Queue. */
   retrySteering?: boolean;
+  activeTurnRefusedSteering?: boolean;
+  providerTurnEnded?: boolean;
   steeringWaitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   terminalOutcome?: Exclude<ActivationTerminalOutcome, "retry_exhausted">;
   outcomeUnknown?: boolean;
@@ -33,7 +38,14 @@ export interface CoordinationV3SchedulerMetrics {
 export const DISPATCH_LATENCY_SAMPLE_LIMIT = 256;
 
 export interface ActivationPromptCompilation {
+  inputFiles?: RuntimeInputFile[];
   prompt: string;
+}
+
+export interface WorkflowOperations {
+  tick(admit: boolean): Promise<void>;
+  requestStop?(): void;
+  stop(): Promise<void>;
 }
 
 export type ActivationPromptCompilationErrorCode =
@@ -89,9 +101,19 @@ export class CoordinationV3Scheduler {
   private timer?: NodeJS.Timeout;
   private draining = false;
   private readonly dispatchJobs = new Set<Promise<void>>();
+  private workflowJob?: Promise<void>;
+  private assistantIntakeJob?: Promise<void>;
+  private readonly assistantIntakeShutdown = new AbortController();
+  private contextRecoveryJob?: Promise<void>;
   private stopped = false;
+  private started = false;
   private leasingPaused = false;
+  private admissionHeld = false;
   private maintenanceDrains = 0;
+  private passFailures = 0;
+  private nextFailureLogAt = 0;
+  private passFailureNotified = false;
+  private passHealthyReported = false;
   private maxConcurrentRuns: number;
   private readonly stopWaiters = new Set<() => void>();
   private readonly metrics: CoordinationV3SchedulerMetrics = {
@@ -120,10 +142,10 @@ export class CoordinationV3Scheduler {
       workerId: string;
       maxConcurrentRuns?: number;
       pollMs?: number;
+      holdUntilStart?: boolean;
       leaseMs?: number;
       coalesceLimit?: number;
       maxDeliveryFailures?: number;
-      steeringRecoveryGraceMs?: number;
       dispatchSteering?: (
         lease: SteeringLease,
         prompt: string,
@@ -149,8 +171,19 @@ export class CoordinationV3Scheduler {
       }) => void | Promise<void>;
       onMessageDeliveryChanged?: (agentId: string) => void;
       onRunLeased?: (lease: SchedulerLease) => void;
-      /** Keep durable work queued while its provider is known unavailable. */
-      blockedAgentIds?: () => readonly string[] | Promise<readonly string[]>;
+      maintainRunAdmission?: () => void;
+      /** Null indicates maintenance found no candidate, even before provider exclusions. */
+      blockedAgentIds?: () => readonly string[] | null | Promise<readonly string[] | null>;
+      /** Fresh supervision check before new Run, steering or workflow admission. */
+      checkAdmission?: () => Promise<boolean>;
+      /** Preflight exactly the candidate that the subsequent claim may lease. */
+      prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
+      revalidateRunAdmission?: (activationId:string) => boolean;
+      workflowOperations?: WorkflowOperations;
+      beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
+      onPassError?: (error: unknown) => void;
+      onPassHealthChanged?: (healthy: boolean) => void;
+      reconcileContextRecoveries?: () => Promise<void>;
     },
   ) {
     this.maxConcurrentRuns = options.maxConcurrentRuns ?? 8;
@@ -158,17 +191,19 @@ export class CoordinationV3Scheduler {
 
   start(): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (this.started) return;
     this.store.pruneSettledOutboxes();
     this.store.maintainCommunicationV4NextRunDeliveries();
+    this.started = true;
     this.schedule(0);
   }
 
   notify(): void {
-    if (!this.stopped) this.schedule(0);
+    this.schedule(0);
   }
 
   isLeasingRuns(): boolean {
-    return !this.stopped && !this.leasingPaused;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused && !this.admissionHeld;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -197,19 +232,27 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
   }
 
-  resumeLeasing(): void {
+  resumeLeasing(browserLeaseVerified = false): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
+    if (browserLeaseVerified) this.admissionHeld = false;
     this.leasingPaused = false;
     this.schedule(0);
   }
 
-  async stop(): Promise<void> {
+  requestStop(): void {
     this.stopped = true;
+    this.assistantIntakeShutdown.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.options.workflowOperations?.requestStop?.();
+  }
+
+  async stop(): Promise<void> {
+    this.requestStop();
     if (this.draining || this.dispatchJobs.size) {
       await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
     }
+    await this.options.workflowOperations?.stop();
   }
 
   snapshotMetrics(): CoordinationV3SchedulerMetrics {
@@ -228,9 +271,6 @@ export class CoordinationV3Scheduler {
       // admission limit. Otherwise one stale injected Run can permanently fill
       // a saturated budget and prevent leaseNextRun's transactional recovery.
       this.store.recoverExpiredRuns(now);
-      for (const agentId of this.store.processDueSteeringRecoveries(now)) {
-        this.options.onMessageDeliveryChanged?.(agentId);
-      }
       for (const item of this.store.claimOutbox(this.options.workerId, 500, now)) {
         try {
           await this.options.processOutbox?.({
@@ -277,30 +317,77 @@ export class CoordinationV3Scheduler {
           if (typeof agentId === "string") this.options.onMessageDeliveryChanged?.(agentId);
         }
       }
-      if (this.isLeasingRuns() && this.options.dispatchSteering) {
+      if (this.options.checkAdmission) await this.checkAdmission();
+      if (this.isLeasingRuns() && this.options.reconcileContextRecoveries && !this.contextRecoveryJob) {
+        const job=this.trackDispatch(async()=>{
+          try { await this.options.reconcileContextRecoveries!(); }
+          catch(error) { this.metrics.lastDispatchError=error instanceof Error?error.message:String(error); }
+        });
+        this.contextRecoveryJob=job;
+        void job.then(()=>{if(this.contextRecoveryJob===job)this.contextRecoveryJob=undefined;});
+      }
+      if (this.options.workflowOperations && !this.workflowJob) {
+        // One supervised workflow pass may await filesystem/import work. Keep
+        // normal Run admission and exact-Run cancellation polling independent.
+        // Tracking it still makes pause/stop await its observed completion.
+        const operations = this.options.workflowOperations;
+        const job = this.trackDispatch(async () => {
+          try { await operations.tick(this.isLeasingRuns()); }
+          catch (error) {
+            this.metrics.lastDispatchError = error instanceof Error ? error.message : String(error);
+          }
+        });
+        this.workflowJob = job;
+        void job.then(() => { if (this.workflowJob === job) this.workflowJob = undefined; });
+      }
+      if (this.isLeasingRuns()) this.options.maintainRunAdmission?.();
+      if (this.isLeasingRuns() && this.options.dispatchSteering && this.store.activeRunCount() > 0) {
         while (this.isLeasingRuns()) {
           const steering = this.store.leaseNextSteering({ workerId: this.options.workerId, now });
           if (!steering) break;
           jobs.push(this.trackDispatch(() => this.dispatchSteeringLease(steering)));
         }
       }
-      while (this.isLeasingRuns() && this.store.activeRunCount() < this.maxConcurrentRuns) {
+      const usedCapacity = () => this.store.activeRunCount() + Number(Boolean(this.assistantIntakeJob));
+      while (this.isLeasingRuns() && usedCapacity() < this.maxConcurrentRuns) {
         // Dispatching yields to request handlers. Re-read quarantine before
         // each lease so newly creating/deleting Agents cannot cross this gate.
         const excludedAgentIds = await this.options.blockedAgentIds?.();
-        if (!this.isLeasingRuns() || this.store.activeRunCount() >= this.maxConcurrentRuns) break;
+        if (excludedAgentIds === null) break;
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
+        const expectedActivationId = this.options.prepareRunAdmission
+          ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
+        if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
+        if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
+        if (expectedActivationId === null && this.options.maintainRunAdmission) break;
+        if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
         const lease = this.store.leaseNextRun({
           workerId: this.options.workerId,
           leaseMs: this.options.leaseMs,
           coalesceLimit: this.options.coalesceLimit,
           now: new Date().toISOString(),
           excludedAgentIds,
+          ...(this.options.prepareRunAdmission ? { expectedActivationId } : {}),
         });
         if (!lease) break;
         this.options.onRunLeased?.(lease);
         dispatched += 1;
         this.metrics.claimedRuns += 1;
         jobs.push(this.trackDispatch(() => this.dispatchRunLease(lease)));
+      }
+      // Interpretation uses spare capacity after normal scheduler leases.
+      if (this.isLeasingRuns() && !this.assistantIntakeJob && this.store.activeRunCount() < this.maxConcurrentRuns) {
+        const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal);
+        if (work) {
+          const job = this.trackDispatch(() => work.catch(() => {
+            // If an intake cannot settle, its activation becomes normal work at the saved deadline.
+          }));
+          this.assistantIntakeJob = job;
+          void job.then(() => {
+            if (this.assistantIntakeJob === job) this.assistantIntakeJob = undefined;
+            this.notify();
+          });
+        }
       }
       this.maintenanceDrains += 1;
       if (this.maintenanceDrains % 256 === 0) {
@@ -318,6 +405,14 @@ export class CoordinationV3Scheduler {
     // Callers may await this pass's work, but the admission lock is already free.
     await Promise.all(jobs);
     return dispatched;
+  }
+
+  private async checkAdmission(): Promise<void> {
+    if (!this.options.checkAdmission || this.stopped || (this.options.holdUntilStart && !this.started) ||
+        (this.leasingPaused && !this.admissionHeld)) return;
+    // Updating the automatic hold cannot release a manual pause, including one
+    // set while this probe is in flight.
+    this.admissionHeld = !await this.options.checkAdmission();
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {
@@ -349,6 +444,7 @@ export class CoordinationV3Scheduler {
         runId: steering.runId,
         fencingToken: steering.fencingToken,
         prompt,
+        inputFiles: compilation.inputFiles,
       });
     } catch (error) {
       this.metrics.rejectedRuns += 1;
@@ -398,15 +494,16 @@ export class CoordinationV3Scheduler {
           injectionId: steering.injectionId,
           runId: steering.runId,
           fencingToken: steering.fencingToken,
-          recoveryGraceMs: this.options.steeringRecoveryGraceMs,
           error: result.error,
         });
         else this.store.deferSteering({
           injectionId: steering.injectionId,
           runId: steering.runId,
           fencingToken: steering.fencingToken,
-          retryDelayMs: result.retryable === false ? 30_000 : 500,
+          retryDelayMs: result.providerTurnEnded ? 0 : result.retryable === false ? 30_000 : 500,
+          providerTurnEnded: result.providerTurnEnded,
           preserveSteering: result.retrySteering === true,
+          activeTurnRefusedSteering: result.activeTurnRefusedSteering,
           waitReason: result.steeringWaitReason,
         });
       } catch (error) {
@@ -429,6 +526,7 @@ export class CoordinationV3Scheduler {
         runId: lease.runId,
         fencingToken: lease.fencingToken,
         prompt,
+        inputFiles: compilation.inputFiles,
       });
     } catch (error) {
       this.metrics.rejectedRuns += 1;
@@ -482,6 +580,10 @@ export class CoordinationV3Scheduler {
     } else {
       this.metrics.rejectedRuns += 1;
       this.metrics.lastDispatchError = result.error ?? "scheduler dispatch rejected";
+      if (result.claimReturned || result.claimOwnershipChanged) {
+        this.options.onMessageDeliveryChanged?.(lease.agentId);
+        return;
+      }
       try {
         this.store.failRun({
           runId: lease.runId,
@@ -540,17 +642,49 @@ export class CoordinationV3Scheduler {
   }
 
   private schedule(delayMs: number): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || (this.options.holdUntilStart && !this.started)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Poll admission independently of slow preparation/provider startup.
       this.schedule(this.options.pollMs ?? 250);
-      void this.drainOnce()
-        .catch((error) => {
-          this.metrics.lastDispatchError = error instanceof Error ? error.message : String(error);
-        });
+      if (!this.draining) void this.drainOnce().then(
+        () => this.recordPassResult(true),
+        error => this.recordPassResult(false, error),
+      );
     }, delayMs);
     this.timer.unref?.();
+  }
+
+  private recordPassResult(healthy: boolean, error?: unknown): void {
+    if (this.stopped) return;
+    const now = performance.now();
+    try {
+      if (healthy) {
+        const recovered = this.passFailures > 0;
+        this.passFailures = 0;
+        if (!this.passHealthyReported || this.passFailureNotified) {
+          if (!recovered && now < this.nextFailureLogAt) return;
+          this.nextFailureLogAt = now + 5_000;
+          this.options.onPassHealthChanged?.(true);
+          this.passFailureNotified = false;
+          this.passHealthyReported = true;
+        }
+        this.nextFailureLogAt = 0;
+        return;
+      }
+      this.metrics.lastDispatchError = error instanceof Error ? error.message : String(error);
+      this.passFailures += 1;
+      if (now < this.nextFailureLogAt) return;
+      // Bound logs and notice-write retries even when storage is unavailable.
+      this.nextFailureLogAt = now + (this.passFailures < 4 ? 1_000 : 30_000);
+      this.options.onPassError?.(error);
+      if (this.passFailures >= 4 && !this.passFailureNotified) {
+        this.options.onPassHealthChanged?.(false);
+        this.passFailureNotified = true;
+      }
+    } catch (reportError) {
+      this.options.onPassError?.(reportError);
+    }
   }
 
   private recordDispatchLatency(latencyMs: number): void {
@@ -631,7 +765,11 @@ export function compileActivationPrompt(
     const payload = activation.payload && typeof activation.payload === "object"
       ? activation.payload as Record<string, unknown>
       : {};
-    const activationInstruction = activation.kind === "coordination_join_progress"
+    const activationInstruction = activation.kind === "human_message" && payload.assistantCorrectionNeedsTarget === 1
+      ? "An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running."
+      : activation.kind === "coordination_outcome" || /^coordination_join_(satisfied|impossible|cancelled)$/u.test(activation.kind)
+      ? "Check each result against the latest relevant human criteria. An acknowledged instruction proves delivery only. Flag obsolete or unverified contributions, assign only the rework still needed, and complete the final reply after reconciling the results."
+      : activation.kind === "coordination_join_progress"
       ? "This is an intermediate aggregate result. Act on it now, but do not terminally update a continuation while the Join remains open; end the Run to return to durable waiting when no independent work remains."
       : activation.kind === "coordination_cancelled"
         ? "The requester cancelled this exact Request. Stop its work at the current safe operation boundary, perform only cleanup needed to leave owned processes and durable state safe, do not continue or restart the cancelled work, and end the Run when no other attached work remains."
@@ -676,13 +814,14 @@ export function compileActivationPrompt(
     const prompt = [
     "[ACTIVE WORK · SCHEDULER | AUTHORITATIVE]",
     `Run: ${lease.runId}. Prompt injection fence: ${lease.injectionId}.`,
-    `After acknowledging this prompt, include steeringInjectionId:${lease.injectionId} in any ponderosa_message call.`,
+    `After acknowledging this prompt, include steeringInjectionId:${lease.injectionId} in any ponderosa_message and ponderosa_update_request call; for a Request in this prompt also include its exact requestId in ponderosa_update_request.`,
     "Handle every source exactly once. A human or urgent activation does not cancel your open joins.",
     "Ordinary runtime output is only a Work log. For an uncorrelated human-authored message, reply with ponderosa_message({text}) when the Run has one canonical route. If coalesced human sources require different routes, publish once per required route with an explicit intent. An uncorrelated Agent-authored ordinary or urgent message is input, not an automatic reply obligation: act on explicit actionable asks and reply only when the payload actually requires a response; never bounce a terminal or no-reply acknowledgement.",
-    "For an inbound correlated Request, report its canonical result with ponderosa_update_request({text}), or ask its requester a blocking follow-up with ponderosa_update_request({question}). Ponderosa selects the sole attached Request and generates stable idempotency. Use advanced fields only for multiple Requests or other update kinds.",
+    "For an inbound correlated Request, report its canonical result with ponderosa_update_request({text}), or ask its requester a blocking follow-up with ponderosa_update_request({question}). For a Request steered into this Run, include its exact requestId and the latest steeringInjectionId. Otherwise Ponderosa selects the sole attached Request. It generates stable idempotency; specify requestId when multiple Requests are attached.",
     "A terminal join activation may include continuations: inbound parent requests suspended while you waited for child work. After integrating the final joined outcomes, terminally update every nonterminal continuation with ponderosa_update_request before ending. Intermediate coordination_join_progress activations preserve those continuations and return them to durable waiting when the Run ends.",
     "Recipients do not inherit a requester's hidden prompt or provider-session context. Work only from the durable request payload and referenced artifacts; ask one blocking question when required information is genuinely absent.",
-    "Keep bounded work bounded: inspect only what the request needs, verify once, publish one terminal result after work and edits are complete, then stop.",
+    "Work to the human's complete objective and completion criteria, incorporating later steering. A finished batch, peer report or provider Run is not completion of the whole objective. Follow the human's requested implementation and verification order. Publish a terminal result only when the whole request is complete; if a real prerequisite needs a human answer, create an actionable blocking Decision and preserve the unfinished task. A handoff-only Run stops after its handoff so the runtime can continue the task.",
+    "Keep peer exchanges concise: the ask or owned result, changed facts, exact blocker and evidence references. Put large outputs in artifacts instead of repeating the task or forwarding complete reports.",
     "For an outbound request, do not repeat or forward the recipient's update; consume its outcome directly. Only the requester or user may answer, cancel, or supersede it.",
     ...(resultMaterials.size ? [
       inlineResults

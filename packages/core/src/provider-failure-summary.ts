@@ -4,7 +4,6 @@ import type { EngineModelValidationError } from "./adapter.js";
 export const PROVIDER_QUOTA_LIMITS = ["five_hour", "weekly", "weekly_model", "extra_usage"] as const;
 export type ProviderQuotaLimit = typeof PROVIDER_QUOTA_LIMITS[number];
 
-export const MAX_PUBLIC_PROVIDER_FAILURE_CHARACTERS = 240;
 export const MAX_PROVIDER_FAILURE_CLASSIFICATION_CHARACTERS = 2_048;
 
 export const PROVIDER_FAILURE_CATEGORIES = [
@@ -89,6 +88,8 @@ const CLIENT_UPGRADE_SUMMARY = "The provider CLI needs an update for the selecte
 const CLIENT_UPGRADE_REMEDIATION = "Update the provider CLI on this host, recheck it, then retry.";
 const INVALID_MODEL_SUMMARY = "The selected model is unavailable for this provider. Choose another model, then retry.";
 const INVALID_MODEL_REMEDIATION = "Choose a model supported by the signed-in provider account, then retry.";
+const ACK_DEADLINE_SUMMARY = "The provider did not acknowledge the operation before its deadline. Its outcome is unconfirmed.";
+const ACK_DEADLINE_REMEDIATION = "Review the original Run and provider status before deciding whether to retry.";
 
 function organizationPolicyDetail(detail: string): boolean {
   if (detail.length > MAX_PROVIDER_FAILURE_CLASSIFICATION_CHARACTERS) return false;
@@ -149,6 +150,7 @@ const PUBLIC_PROVIDER_ERROR_CODES = new Set<ProviderErrorCode>([
   "organization_policy",
   "plan_entitlement",
   "network",
+  "provider_ack_deadline",
   "provider_error",
 ]);
 
@@ -229,7 +231,7 @@ function highConfidenceTextCategory(detail: string): ProviderFailureCategory {
   if (/\b(?:subscription (?:expired|inactive)|oauth session expired|failed to authenticate|unauthori[sz]ed|authentication (?:failed|rejected|required)|not authenticated|sign[- ]?in required|invalid credentials?)\b/u.test(value)) {
     return "authentication";
   }
-  if (/\b(?:0 weighted tokens left|usage limit (?:was )?reached|quota (?:exhausted|reached)|you(?: have|'ve) hit your (?:usage )?limit)\b/u.test(value)) return "quota_exhausted";
+  if (/\b(?:0 weighted tokens left|usage limit (?:was )?reached|out of usage credits|quota (?:exhausted|reached)|you(?: have|'ve) hit your (?:usage )?limit)\b/u.test(value)) return "quota_exhausted";
   if (/\b(?:temporary throttl(?:e|ing)|temporarily (?:throttl(?:ed|ing)|limiting requests))\b/u.test(value)) return "throttled";
   if (/\b(?:rate limit(?:ed)?|too many requests|http 429)\b/u.test(value)) {
     return "rate_limit";
@@ -271,7 +273,9 @@ export function publicProviderFailure(input: {
     ?? highConfidenceTextCategory(input.detail ?? "");
   return {
     category,
-    ...(category === "authentication" && (input.code === "plan_entitlement" || input.detail === PLAN_ENTITLEMENT_SUMMARY)
+    ...(input.code === "provider_ack_deadline" || input.detail === ACK_DEADLINE_SUMMARY
+      ? { summary: ACK_DEADLINE_SUMMARY, remediation: ACK_DEADLINE_REMEDIATION }
+      : category === "authentication" && (input.code === "plan_entitlement" || input.detail === PLAN_ENTITLEMENT_SUMMARY)
       ? { summary: PLAN_ENTITLEMENT_SUMMARY, remediation: PLAN_ENTITLEMENT_REMEDIATION }
       : category === "invalid_request" && (input.code === "client_upgrade_required" || input.detail === CLIENT_UPGRADE_SUMMARY)
       ? { summary: CLIENT_UPGRADE_SUMMARY, remediation: CLIENT_UPGRADE_REMEDIATION }
@@ -324,13 +328,6 @@ export function publicProviderFailureSummary(
 ): string | undefined {
   if (detail === undefined && category === undefined) return undefined;
   return publicProviderFailure({ detail, category }).summary;
-}
-
-export function publicProviderFailureCategorySummary(
-  detail: string | undefined,
-  category?: ProviderFailureCategory | string,
-): string | undefined {
-  return publicProviderFailureSummary(detail, category);
 }
 
 export function publicProviderFailureRemediation(

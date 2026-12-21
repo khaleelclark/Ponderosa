@@ -1,6 +1,8 @@
 /** Shared long-text contract. "Character" means one Unicode code point in
  * both browser and server code; byte ceilings are always measured as UTF-8. */
+// Independent inline limits (Decisions, Branch inputs and voice) retain this budget.
 export const INLINE_TEXT_MAX_CODE_POINTS = 10_000;
+export const MESSAGE_ARTIFACT_MIN_CODE_POINTS = 15_000;
 export const LONG_TEXT_MAX_UTF8_BYTES = 8 * 1024 * 1024;
 
 export function unicodeCodePointLength(value: string): number {
@@ -31,5 +33,5 @@ export function canonicalizeProviderText(value: string, steeringInjectionIds: It
 }
 
 export function shouldBackTextWithArtifact(value: string): boolean {
-  return unicodeCodePointLength(value) > INLINE_TEXT_MAX_CODE_POINTS;
+  return unicodeCodePointLength(value) >= MESSAGE_ARTIFACT_MIN_CODE_POINTS;
 }

@@ -1,3 +1,5 @@
+import {branchInstallationHoldSql,branchInstallationTables} from './branch-installation-hold.js';
+import {admissionStatement} from './coordination-v3-admission-statements.js';
 import type Database from "better-sqlite3";
 import type {
   CoordinationRequestUpdateKind,
@@ -20,13 +22,19 @@ export class CoordinationV3ActivationLifecycleAuthority {
       activationIds: string[],
       now: string,
     ) => void,
+    private readonly rejectPausedActivation: (activationId:string,error:string,now:string)=>boolean,
   ) {}
 
   settleUnauthorizedPendingActivations(now: string): number {
-    const pending = this.sqlite.prepare(`
+    const branchTables=branchInstallationTables(this.sqlite);
+    const installationFence=branchTables==='ready'
+      ? `AND NOT ${branchInstallationHoldSql('agent_id',"CASE WHEN scope_key LIKE 'conversation:%' THEN substr(scope_key,14) END")}`
+      : branchTables==='partial'?'AND 0':'';
+    const pending = admissionStatement(this.sqlite, `
       SELECT id, project_id, agent_id, scope_key
       FROM agent_activations
       WHERE state IN ('pending', 'retry_pending')
+        ${installationFence}
       ORDER BY rowid
     `).all() as Array<{
       id: string;
@@ -34,7 +42,7 @@ export class CoordinationV3ActivationLifecycleAuthority {
       agent_id: string;
       scope_key: string;
     }>;
-    const fail = this.sqlite.prepare(`
+    const fail = admissionStatement(this.sqlite, `
       UPDATE agent_activations
       SET state = 'failed', terminal_outcome = 'recipient_unavailable',
         terminal_at = COALESCE(terminal_at, ?), last_delivery_error = ?,
@@ -42,14 +50,20 @@ export class CoordinationV3ActivationLifecycleAuthority {
       WHERE id = ? AND state IN ('pending', 'retry_pending')
     `);
     let settled = 0;
+    const authorizedScopes = new Map<string, boolean>();
     for (const activation of pending) {
-      if (this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(
-        activation.project_id,
-        activation.agent_id,
-        activation.scope_key,
-      )) {
-        continue;
+      const key = JSON.stringify([activation.project_id, activation.agent_id, activation.scope_key]);
+      let authorized = authorizedScopes.get(key);
+      if (authorized === undefined) {
+        authorized = this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(
+          activation.project_id, activation.agent_id, activation.scope_key,
+        );
+        authorizedScopes.set(key, authorized);
       }
+      if (authorized) continue;
+      // Settling can change dependent requests, Activations and admission fences.
+      authorizedScopes.clear();
+      if(this.rejectPausedActivation(activation.id,'Recovery scope is no longer authorized; original work remains paused',now)){settled+=1;continue;}
       const changed = fail.run(
         now,
         "activation recipient is no longer authorized for its scope",

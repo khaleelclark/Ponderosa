@@ -1,13 +1,17 @@
+import { claudeBillingEnvironment } from "./runtime-environment.js";
 // The Claude adapter (SPEC §5, the planned second engine). Drives the
-// already-authenticated `claude` CLI (Claude Code) as a subscription-backed engine
-// — Claude Pro/Max via the on-disk OAuth profile, NEVER the Anthropic API and
-// NEVER an API key (AGENTS.md invariant 1). Spawns `claude -p --output-format
+// already-authenticated `claude` CLI (Claude Code) in its configured subscription
+// or API-key mode; no direct provider HTTP client. Spawns `claude -p --output-format
 // stream-json` and resumes with `--resume <session-id>`. The choice of the CLI
 // (vs the Agent SDK library) is invisible outside this file (invariant 2).
 
 import { createHash } from "node:crypto";
+import {mkdtemp, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import type {
   Adapter,
+  AssistantIntakeInput,
   AgentEvent,
   ContinueOptions,
   EngineCapabilities,
@@ -25,12 +29,13 @@ import type {
   RuntimeSession,
   SeedOptions,
 } from "@ponderosa/core";
-import { mapClaudeEvent } from "./claude-events.js";
+import { claudeStreamEventMapper } from "./claude-stream-events.js";
 import { renderSeedPrompt } from "./seed-history.js";
 import { streamProcess } from "./process.js";
 import { composerCapabilities, discoverCliMcps, parseClaudeMcpList } from "./capabilities.js";
 import { ClaudeStreamSession } from "./claude-stream-session.js";
 import { ClaudeModelCatalogProbe } from "./claude-models.js";
+import { CLAUDE_DEFAULT_MODEL, CLAUDE_MODEL_ENVIRONMENT, claudeModelGuard } from "./claude-model-fidelity.js";
 import { readClaudeProviderUsage } from "./provider-usage.js";
 
 export interface ClaudeAdapterOptions {
@@ -126,11 +131,13 @@ const DEFAULT_EFFORTS: EffortOption[] = [
 
 export class ClaudeAdapter implements Adapter {
   readonly id = "claude";
+  readonly supportsVoiceReplyStream = true;
+  readonly contextRecoverySupport = Object.freeze({ status: "managed_compaction" as const, crashReconciliation: "hold_without_native_query" as const });
   readonly displayName = "Claude";
   readonly trustedSystemPromptChannel = "system" as const;
   readonly providerUsageCommand = {
     name: "usage",
-    description: "Show Claude subscription usage",
+    description: "Show Claude usage",
   };
 
   private readonly bin: string;
@@ -233,7 +240,7 @@ export class ClaudeAdapter implements Adapter {
   }
 
   defaultModel(): string {
-    return "sonnet";
+    return CLAUDE_DEFAULT_MODEL;
   }
 
   defaultEffort(): string {
@@ -261,13 +268,19 @@ export class ClaudeAdapter implements Adapter {
     };
   }
 
-  openSession(opts: OpenRuntimeSessionOptions): Promise<RuntimeSession> {
-    return Promise.resolve(new ClaudeStreamSession({
+  async openSession(opts: OpenRuntimeSessionOptions): Promise<RuntimeSession> {
+    const session = new ClaudeStreamSession({
       ...opts,
       bin: this.bin,
       permissionMode: this.permissionMode,
       killGraceMs: this.killGraceMs,
-    }));
+    });
+    try { await session.awaitResumeInitialization(); return session; }
+    catch (error) {
+      try { await session.close(); }
+      catch (closeError) { throw new AggregateError([error,closeError], "Claude saved-session opening failed and cleanup is unconfirmed"); }
+      throw error;
+    }
   }
 
   readProviderUsage(options: ProviderUsageReadOptions): Promise<ProviderUsage> {
@@ -286,6 +299,7 @@ export class ClaudeAdapter implements Adapter {
       "--output-format",
       "stream-json",
       "--verbose",
+      "--include-partial-messages",
       "--permission-mode",
       this.permissionMode,
     ];
@@ -295,15 +309,48 @@ export class ClaudeAdapter implements Adapter {
     return args;
   }
 
+  async interpretAssistantIntake(input: AssistantIntakeInput): Promise<string> {
+    if (input.speed && input.speed !== "standard") throw new Error("Assistant intake does not support this Claude speed");
+    const cwd = await mkdtemp(join(tmpdir(), "ponderosa-assistant-intake-"));
+    try {
+      input.signal.throwIfAborted();
+      const args = [
+        "-p", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "dontAsk", "--tools", "", "--safe-mode",
+        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--max-turns", "1",
+        "--system-prompt", input.systemPrompt,
+        ...(input.model ? ["--model", input.model] : []),
+        ...(input.effort ? ["--effort", input.effort] : []),
+      ];
+      let answer = "";
+      let completed = false;
+      for await (const event of this.run(args, cwd, input.signal, CLAUDE_MODEL_ENVIRONMENT,
+        undefined, input.onRuntimeSpawned, input.model, input.prompt, input.beforeRuntimeSpawn ?? input.assertCurrent)) {
+        if (event.type === "text") answer += event.delta;
+        else if (event.type === "turn_done") completed = true;
+        else if (["error", "command", "file_change", "tool_call", "tool_result", "work_start"].includes(event.type)) {
+          throw new Error("Assistant intent probe did not complete without tools");
+        }
+        if (answer.length > 2048) throw new Error("Assistant intent response exceeds its bound");
+      }
+      input.signal.throwIfAborted();
+      if (!completed) throw new Error("Assistant intent probe did not complete");
+      return answer;
+    } finally {
+      await rm(cwd, {recursive: true, force: true});
+    }
+  }
+
   seed(opts: SeedOptions): AsyncIterable<AgentEvent> {
     const prompt = renderSeedPrompt(opts.history, opts.prompt);
     return this.run(
       this.baseArgs(prompt, opts.systemPrompt, opts.model, opts.effort),
       opts.cwd,
       opts.signal,
-      opts.environment,
+      { ...claudeBillingEnvironment(opts.environment, opts.expectedBillingMode), ...CLAUDE_MODEL_ENVIRONMENT },
       opts.onRuntimeRootExit,
       opts.onRuntimeSpawned,
+      opts.model,
     );
   }
 
@@ -313,7 +360,7 @@ export class ClaudeAdapter implements Adapter {
       "--resume",
       opts.resumeSessionId,
     ];
-    return this.run(args, opts.cwd, opts.signal, opts.environment, opts.onRuntimeRootExit, opts.onRuntimeSpawned);
+    return this.run(args, opts.cwd, opts.signal, { ...claudeBillingEnvironment(opts.environment, opts.expectedBillingMode), ...CLAUDE_MODEL_ENVIRONMENT }, opts.onRuntimeRootExit, opts.onRuntimeSpawned, opts.model);
   }
 
   private async *run(
@@ -323,23 +370,32 @@ export class ClaudeAdapter implements Adapter {
     environment?: Record<string, string>,
     onRuntimeRootExit?: () => void,
     onRuntimeSpawned?: (handle: RuntimeProcessHandle) => void,
+    model?: string,
+    stdin?: string,
+    beforeRuntimeSpawn?: () => void,
   ): AsyncGenerator<AgentEvent> {
+    const mapper = claudeStreamEventMapper(), guard = claudeModelGuard(model, environment);
     for await (const event of streamProcess({
       bin: this.bin,
       args,
       cwd,
       signal,
+      stdin,
+      beforeRuntimeSpawn,
       onRuntimeRootExit,
       onRuntimeSpawned,
       environment,
       killGraceMs: this.killGraceMs,
-      map: mapClaudeEvent,
+      map: (raw, context) => {
+        const substitution = guard(raw);
+        return substitution ? [substitution] : mapper(raw, context);
+      },
       label: "claude",
     })) {
       yield event;
       // Closing the source awaits observed process-group exit, including a
       // CLI watchdog that would otherwise retry independently after rejection.
-      if (event.type === "error" && event.code === "quota_exhausted") return;
+      if (event.type === "error" && (event.code === "quota_exhausted" || event.code === "invalid_model")) return;
     }
   }
 }

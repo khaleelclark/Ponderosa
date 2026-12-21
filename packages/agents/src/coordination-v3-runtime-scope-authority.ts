@@ -1,3 +1,7 @@
+import {admissionStatement} from './coordination-v3-admission-statements.js';
+import {branchInstallationHeld} from './branch-installation-hold.js';
+import {generationExitHeld} from './branch-generation-exit-fence.js';
+import {destinationAdmissionHeld} from './coordination-v3-destination-staging.js';
 import type Database from "better-sqlite3";
 import {
   type CommunicationAudience,
@@ -208,6 +212,7 @@ export class CoordinationV3RuntimeScopeAuthority {
     }
 
     for (const agentId of identityAgentIds) {
+      if(requireCurrentAuthorization&&(destinationAdmissionHeld(this.sqlite,agentId,conversationId)||branchInstallationHeld(this.sqlite,agentId,conversationId)||generationExitHeld(this.sqlite,agentId,conversationId)))return false;
       if (!this.sqlite.prepare(`
         SELECT 1 FROM agents WHERE id = ? AND project_id = ?
           AND (? = 0 OR deleted_at IS NULL)
@@ -224,6 +229,7 @@ export class CoordinationV3RuntimeScopeAuthority {
       }
     }
     for (const conversationId of conversationIds) {
+      if(requireCurrentAuthorization&&(destinationAdmissionHeld(this.sqlite,undefined,conversationId)||branchInstallationHeld(this.sqlite,undefined,conversationId)||generationExitHeld(this.sqlite,undefined,conversationId)))return false;
       if (!this.sqlite.prepare(`
         SELECT 1 FROM conversations
         WHERE id = ? AND project_id = ? AND (? = 0 OR NOT EXISTS (SELECT 1 FROM conversation_deletion_receipts deleting_chat WHERE deleting_chat.conversation_id = conversations.id))
@@ -278,17 +284,19 @@ export class CoordinationV3RuntimeScopeAuthority {
     agentId: string,
     scopeKey: string,
   ): boolean {
-    const activeAgent = this.sqlite.prepare(`
+    const conversationPrefix = "conversation:";
+    const conversationId = scopeKey.startsWith(conversationPrefix) ? scopeKey.slice(conversationPrefix.length) : undefined;
+    if (destinationAdmissionHeld(this.sqlite, agentId, conversationId)
+        || branchInstallationHeld(this.sqlite, agentId, conversationId)
+        || generationExitHeld(this.sqlite, agentId, conversationId)) return false;
+    const activeAgent = admissionStatement(this.sqlite, `
       SELECT 1 FROM agents
       WHERE id = ? AND project_id = ? AND deleted_at IS NULL
     `).get(agentId, projectId);
     if (!activeAgent) return false;
     if (scopeKey === `agent:${agentId}`) return true;
-    const conversationPrefix = "conversation:";
-    if (!scopeKey.startsWith(conversationPrefix)) return false;
-    const conversationId = scopeKey.slice(conversationPrefix.length);
     if (!conversationId) return false;
-    return Boolean(this.sqlite.prepare(`
+    return Boolean(admissionStatement(this.sqlite, `
       SELECT 1
       FROM conversations conversation
       JOIN agent_conversation_memberships membership

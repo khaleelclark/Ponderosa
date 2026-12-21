@@ -1,7 +1,15 @@
+import { isGuardedFixtureOpen } from "../guarded-browser-fixture.js";
+import {browserRouteUsesOwnerHandle} from "../browser-owner-route.js";
 import { browserOwnerId, browserOwnerFromId, chatBrowserOwnerId } from "@ponderosa/core";
 import type {
+  BrowserOperatorConsoleRequest,
+  BrowserOperatorObservationContext,
+  BrowserOperatorRecordingStartRequest,
+  BrowserOperatorRecordingStopRequest,
+  BrowserOperatorRecordingResult,
   CreateBrowserProfileRequest,
   BrowserControlRequest,
+  ChromeBrowserGrantMode,
   BrowserOperatorInputRequest,
   ProjectBrowserControlRequest,
   ProjectBrowserNavigateRequest,
@@ -23,15 +31,19 @@ import { createHostedDesktopAccess } from "../hosted-desktop-access.js";
 import { validateBrowserUrl } from "../browser-security.js";
 import { SAVED_BROWSER_SCOPE_ID } from "@ponderosa/core";
 
-export type ProjectBrowserGrant = { agentId: string; runId: string };
+export type ProjectBrowserGrant = {
+  agentId: string; runId: string; browser?: ChromeBrowserGrantMode; finalSubmissionAttemptId?: string;
+};
 
 interface ActiveProjectBrowserController {
   grant: ProjectBrowserGrant;
   privateScope(): BrowserScope | undefined;
+  sealBrowserGrant?(grant: ProjectBrowserGrant): void;
 }
 
 interface BrowserRoutesContext {
   browserProfiles: BrowserProfileAuthority;
+  onSavedBrowserAccessRevoked?(): void;
   browserSessions: BrowserSessionManager;
   projectBrowserSessions: BrowserSessionManager;
   projectExists(projectId: string): boolean;
@@ -76,7 +88,7 @@ export function registerBrowserRoutes(
   // Agent/Run paths retain their namespace locator and exact Run validation.
   app.addHook("preHandler", async (request, reply) => {
     const route = request.routeOptions.url;
-    if (!/^\/api\/projects\/:projectId\/(?:browser(?:[/-]|$)|local-browser(?:[/-]|$)|saved-browser-access(?:[/-]|$)|agents\/:agentId\/browser-(?:location|preference)$)/u.test(route ?? "")) return;
+    if (!browserRouteUsesOwnerHandle(route)) return;
     const params = request.params as { projectId: string; agentId?: string };
     try {
       const queryChat = (request.query as { conversationId?: string }).conversationId;
@@ -248,6 +260,7 @@ export function registerBrowserRoutes(
     try {
       browserProfiles.setSavedBrowserAccess(namespaceFor(projectId), agentId, request.body.allowed);
       if (!request.body.allowed) {
+        context.onSavedBrowserAccessRevoked?.();
         const scope = projectBrowserScope(SAVED_BROWSER_SCOPE_ID);
         const grant = getProjectBrowserGrant(SAVED_BROWSER_SCOPE_ID);
         const session = projectBrowserSessions.get(scope.agentId);
@@ -427,7 +440,8 @@ export function registerBrowserRoutes(
         }
         // The native desktop bridge uses Linux display tools. Other hosts use
         // the same in-app tabs and controls over the ordinary Chrome driver.
-        const nativeManual = process.platform === "linux";
+        const nativeManual = process.platform === "linux" &&
+          !(remember === false && isGuardedFixtureOpen(scope, request.body?.url));
         const session = await projectBrowserSessions.open(scope, request.body?.url, "operator", undefined, nativeManual, nativeManual);
         return projectBrowserDto(request.params.projectId, session);
       } catch (error) {
@@ -470,6 +484,32 @@ export function registerBrowserRoutes(
     },
   );
 
+  app.post<{
+    Params: { projectId: string };
+    Body: { sessionId?: string; expectedControlEpoch?: number };
+  }>(`${projectBrowserRoute}/close`, async (request, reply) => {
+    const { projectId } = request.params;
+    const blocked = projectMutationGuard(projectId, reply);
+    if (blocked) return blocked;
+    const { sessionId, expectedControlEpoch } = request.body ?? {};
+    if (typeof sessionId !== "string" || !sessionId || !Number.isSafeInteger(expectedControlEpoch)) {
+      return reply.code(400).send({ error: "A current browser session and control epoch are required." });
+    }
+    try {
+      const scope = projectBrowserScope(projectId);
+      const grant = getProjectBrowserGrant(projectId);
+      const session = await projectBrowserSessions.close(scope, "operator_closed", {
+        sessionId, controlEpoch: expectedControlEpoch!,
+      });
+      if (projectBrowserSessions.get(scope.agentId)?.id === sessionId && getProjectBrowserGrant(projectId) === grant) {
+        deleteProjectBrowserGrant(projectId);
+      }
+      return projectBrowserDto(projectId, session);
+    } catch (error) {
+      return browserRouteError(reply, error);
+    }
+  });
+
   app.delete<{ Params: { projectId: string } }>(projectBrowserRoute, async (request, reply) => {
     const blocked = projectMutationGuard(request.params.projectId, reply);
     if (blocked) return blocked;
@@ -498,7 +538,45 @@ export function registerBrowserRoutes(
         return reply.code(400).send({ error: "owner and expectedControlEpoch are required" });
       }
       try {
+        const browser = request.body.browser;
+        if (browser !== undefined && (
+          (browser !== "chrome" && browser !== "chrome_with_pine_fallback")
+          || request.body.owner !== "agent"
+          || projectId === SAVED_BROWSER_SCOPE_ID
+          || projectBrowserSessions.get(projectBrowserScope(projectId).agentId)?.location !== "local"
+        )) return reply.code(400).send({ error: "Select a supported mode when granting this Chat's Chrome browser to an Agent." });
         const previousGrant = getProjectBrowserGrant(projectId);
+        const preflight = request.body.preflight;
+        const hosted = request.body.hostedSubmission;
+        const submission = request.body.finalSubmission !== undefined ? request.body.finalSubmission :
+          hosted === undefined ? undefined : hosted && { ...hosted, location: "hosted" as const };
+        if (submission !== undefined && (
+          !submission || (hosted !== undefined && request.body.finalSubmission !== undefined) || browser !== undefined ||
+          (submission.location !== "hosted" && submission.location !== "local") || request.body.owner !== "agent" || request.body.nextRun || request.body.currentOrNext ||
+          !request.body.agentId || preflight !== undefined || previousGrant || projectId === SAVED_BROWSER_SCOPE_ID ||
+          ![submission.attemptId, submission.approvalId, submission.sessionId, submission.pageId, submission.runId]
+            .every(value => typeof value === "string" && value.length > 0 && value.length <= 120) ||
+          typeof submission.packetSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(submission.packetSha256) ||
+          typeof submission.url !== "string" || validateBrowserUrl(submission.url) !== submission.url
+        )) return reply.code(400).send({ error: "An exact current final submission grant is required." });
+        if (preflight !== undefined) {
+          if (request.body.owner !== "operator" || request.body.nextRun || projectId === SAVED_BROWSER_SCOPE_ID ||
+              !preflight || ![preflight.sessionId, preflight.pageId, preflight.agentId, preflight.runId]
+                .every(value => typeof value === "string" && value.length > 0)) {
+            return reply.code(400).send({ error: "An exact current Chat browser grant is required for preflight." });
+          }
+          if (!previousGrant || previousGrant.agentId !== preflight.agentId || previousGrant.runId !== preflight.runId) {
+            return reply.code(409).send({ error: "The preflight browser grant changed." });
+          }
+          const session = await projectBrowserSessions.setControl(
+            projectBrowserScope(projectId, previousGrant), "operator", request.body.expectedControlEpoch, preflight,
+          );
+          if (getProjectBrowserGrant(projectId) !== previousGrant) {
+            return reply.code(409).send({ error: "The preflight browser grant changed during handoff." });
+          }
+          deleteProjectBrowserGrant(projectId);
+          return { ...projectBrowserDto(projectId, session), preflightNonDispatch: session.preflightNonDispatch };
+        }
         const controllerProjectId = projectId === SAVED_BROWSER_SCOPE_ID ? request.body.controllerProjectId : projectId;
         if (request.body.owner === "agent" && (!controllerProjectId || !chatExists(controllerProjectId) || projectDeletionInProgress(controllerProjectId))) return reply.code(404).send({ error: "Select an agent from an available chat." });
         if (request.body.owner === "agent") {
@@ -518,7 +596,7 @@ export function registerBrowserRoutes(
         if (request.body.nextRun === true || (automatic && !automaticController)) {
           const agentId = request.body.owner === "agent" ? request.body.agentId : undefined;
           if (request.body.owner === "agent" && (!agentId || !agentExists(controllerProjectId!, agentId) || agentDeletionInProgress(agentId))) return reply.code(404).send({ error: "Agent is not available in this chat." });
-          return projectBrowserDto(projectId, projectBrowserSessions.authorizeNextRun(projectBrowserScope(projectId), agentId, request.body.expectedControlEpoch));
+          return projectBrowserDto(projectId, projectBrowserSessions.authorizeNextRun(projectBrowserScope(projectId), agentId, request.body.expectedControlEpoch, browser));
         }
         if (request.body.owner === "operator") {
           const current = projectBrowserSessions.get(projectBrowserScope(projectId).agentId);
@@ -542,21 +620,51 @@ export function registerBrowserRoutes(
         if (!controller) {
           return reply.code(409).send({ error: "agent control requires an active Run in this Project" });
         }
-        setProjectBrowserGrant(projectId, controller.grant);
+        if (submission && (!controller.sealBrowserGrant || submission.runId !== controller.grant.runId)) {
+          return reply.code(409).send({ error: "The approved Application Run changed." });
+        }
+        const previousMode = previousGrant?.runId === controller.grant.runId ? previousGrant.browser : undefined;
+        const modeDuringHandoff = previousMode ?? (browser !== undefined ? "chrome" : undefined);
+        const grant = {
+          ...controller.grant,
+          ...(modeDuringHandoff && { browser: modeDuringHandoff }),
+          ...(submission && { finalSubmissionAttemptId: submission.attemptId }),
+        };
+        setProjectBrowserGrant(projectId, grant);
         try {
+          const privateScope = controller.privateScope();
+          if (submission) {
+            // Fence alternate browser work before draining its already admitted actions.
+            controller.sealBrowserGrant!(grant);
+            if (privateScope) await browserSessions.closeRun(privateScope, "project_browser_granted");
+            if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);
+          }
           const session = await projectBrowserSessions.setControl(
-            projectBrowserScope(projectId, controller.grant),
+            projectBrowserScope(projectId, grant),
             "agent",
             request.body.expectedControlEpoch,
+            undefined,
+            submission && {
+              location: submission.location, attemptId: submission.attemptId, approvalId: submission.approvalId, packetSha256: submission.packetSha256,
+              sessionId: submission.sessionId, pageId: submission.pageId, runId: submission.runId, url: submission.url,
+            },
           );
-          const privateScope = controller.privateScope();
-          if (privateScope) {
+          if (!submission && privateScope) {
             await browserSessions.closeRun(privateScope, "project_browser_granted");
           }
-          return projectBrowserDto(projectId, session);
+          if (getProjectBrowserGrant(projectId) !== grant) throw new BrowserSessionError("Browser control changed during the handoff.", 409);
+          if (browser !== undefined && browser !== modeDuringHandoff) setProjectBrowserGrant(projectId, { ...grant, browser });
+          return {
+            ...projectBrowserDto(projectId, session),
+            ...(session.finalSubmissionAttemptId && (hosted !== undefined
+              ? { hostedSubmissionAttemptId: session.finalSubmissionAttemptId }
+              : { finalSubmissionAttemptId: session.finalSubmissionAttemptId })),
+          };
         } catch (error) {
-          if (previousGrant) setProjectBrowserGrant(projectId, previousGrant);
-          else deleteProjectBrowserGrant(projectId);
+          if (getProjectBrowserGrant(projectId) === grant) {
+            if (previousGrant) setProjectBrowserGrant(projectId, previousGrant);
+            else deleteProjectBrowserGrant(projectId);
+          }
           throw error;
         }
       } catch (error) {
@@ -900,6 +1008,40 @@ export function registerBrowserRoutes(
     const route = projectScoped ? projectBrowserRoute : browserRoute;
     const manager = projectScoped ? projectBrowserSessions : browserSessions;
     const scope = (params: BrowserRouteParams) => projectScoped ? projectBrowserScope(params.projectId) : operatorBrowserScope(params);
+    // Operator routes reuse exact canonical ownership and global origin checks; no Agent capability or grant is inferred.
+    app.post<{Params: BrowserRouteParams; Body: BrowserOperatorConsoleRequest}>(`${route}/observations/console`, async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      if (projectScoped) { const blocked = projectMutationGuard(request.params.projectId, reply); if (blocked) return blocked; }
+      try {
+        return await manager.operatorConsole(scope(request.params), request.body, request.body?.query);
+      } catch (error) { return browserRouteError(reply, error); }
+    });
+    app.post<{Params: BrowserRouteParams; Body: BrowserOperatorObservationContext}>(`${route}/observations/recording/status`, async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      if (projectScoped) { const blocked = projectMutationGuard(request.params.projectId, reply); if (blocked) return blocked; }
+      try {
+        const browserScope = scope(request.params);
+        const state = await manager.operatorRecordingStatus(browserScope, request.body);
+        return {...state, ...(state.artifact ? {artifact: {...state.artifact, downloadUrl: `/api/projects/${encodeURIComponent(state.artifact.destination?.projectId ?? browserScope.projectId)}/artifacts/${encodeURIComponent(state.artifact.artifactId)}/download`}} : {})};
+      } catch (error) { return browserRouteError(reply, error); }
+    });
+    app.post<{Params: BrowserRouteParams; Body: BrowserOperatorRecordingStartRequest}>(`${route}/observations/recording/start`, async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      if (projectScoped) { const blocked = projectMutationGuard(request.params.projectId, reply); if (blocked) return blocked; }
+      try {
+        return await manager.operatorRecordingStart(scope(request.params), request.body, request.body?.pageId);
+      } catch (error) { return browserRouteError(reply, error); }
+    });
+    app.post<{Params: BrowserRouteParams; Body: BrowserOperatorRecordingStopRequest}>(`${route}/observations/recording/stop`, async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      if (projectScoped) { const blocked = projectMutationGuard(request.params.projectId, reply); if (blocked) return blocked; }
+      try {
+        const browserScope = scope(request.params);
+        const artifact = await manager.operatorRecordingStop(browserScope, request.body, request.body?.recordingId);
+        const result: BrowserOperatorRecordingResult = {...artifact, downloadUrl: `/api/projects/${encodeURIComponent(artifact.destination?.projectId ?? browserScope.projectId)}/artifacts/${encodeURIComponent(artifact.artifactId)}/download`};
+        return result;
+      } catch (error) { return browserRouteError(reply, error); }
+    });
     app.post<{ Params: BrowserRouteParams; Body: { expectedControlEpoch: number } }>(`${route}/pages`, async (request, reply) => {
       if (projectScoped) { const blocked = projectMutationGuard(request.params.projectId, reply); if (blocked) return blocked; }
       if (!Number.isSafeInteger(request.body?.expectedControlEpoch)) return reply.code(400).send({ error: "expectedControlEpoch is required" });

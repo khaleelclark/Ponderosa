@@ -303,6 +303,7 @@ export class CoordinationV3RuntimeCommunicationAuthority {
           sourceKind: "communication",
           sourceId: input.id,
           externalIntake: true,
+          availableAt: activation.availableAt,
           now,
         }));
       const readActivation = this.sqlite.prepare(`

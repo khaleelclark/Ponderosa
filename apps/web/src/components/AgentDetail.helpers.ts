@@ -144,6 +144,10 @@ function directAgentDeliveryNotice(
     SendMessageRequest["activeRunDelivery"]
   > = "steer",
 ): string | undefined {
+  if ("assistantTask" in response) {
+    const waits = {capacity: "Waiting for a worker slot.", provider: "Waiting for the selected provider.", access: "Waiting for Assistant assignment access."};
+    return "Message saved. Task registered." + (response.assistantTask.wait ? " " + waits[response.assistantTask.wait] : "");
+  }
   if (response.queued) return undefined;
   return "steered" in response && response.steered
     ? "Steered into the active turn."
@@ -290,8 +294,8 @@ function mcpPresentation(
     usableCount: usable.length,
     toolCountLabel:
       inventoried.length === configured.length
-        ? `${discoveredTools} tools`
-        : `${discoveredTools} tools · inventory ${inventoried.length}/${configured.length}`,
+        ? `${discoveredTools} Tools`
+        : `${discoveredTools} Tools · Inventory ${inventoried.length}/${configured.length}`,
     summary:
       configured
         .map(server =>
@@ -375,7 +379,7 @@ function agentRelationshipPresentation(
     organizationalParent,
     lineageAgent: spawningAgent ?? organizationalParent,
     lineageAgentId: agent.spawnedByAgentId ?? agent.managerAgentId,
-    lineageLabel: agent.spawnedByAgentId ? "Created by" : "Delegated under",
+    lineageLabel: agent.spawnedByAgentId ? "Created By" : "Delegated Under",
     delegatedAgentCount: delegatedAgentIds.size,
   };
 }

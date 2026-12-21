@@ -2,12 +2,20 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { AgentStore, CoordinationV3Store } from '@ponderosa/agents';
-import { containedCliInvocation } from '../../packages/engines/dist/contained-spawn.js';
+import { containedCliInvocation, spawnContainedCli } from '../../packages/engines/dist/contained-spawn.js';
 import { runtimeEnvironment } from '../../packages/engines/dist/runtime-environment.js';
 import { withFixture, fixtureTestOptions as options } from '../shared/fixture.mjs';
 
 const input = { bin: '/owned/provider', args: ['literal ${HOME}', 'two words'], cwd: '/', env: {}, stdin: 'pipe' };
 const host = { PONDEROSA_AGENT_SCOPE_MODE: 'systemd', PONDEROSA_AGENT_PARENT_UNIT: 'owned-parent.service' };
+
+test('missing systemd launcher fails before native start admission', {skip:process.platform !== 'linux'}, () => {
+  let admitted = false;
+  assert.throws(() => spawnContainedCli({...input, bin:process.execPath, env:{PATH:process.execPath},
+    beforeRuntimeSpawn(){admitted = true;},
+  },host), /requires systemd-run/);
+  assert.equal(admitted,false);
+});
 
 test('opt-in Linux scopes enforce validated host memory limits without changing provider arguments', () => {
   for (const [setting, mib] of [[undefined, 8192], ['1', 1], ['192', 192], ['1048576', 1048576]]) {
@@ -72,8 +80,8 @@ test('orderly shutdown skips full replay and restart repairs projections without
     assert.equal(shutdownReplays, 0, 'Shutdown replayed the entire lifetime before releasing SQLite');
     assert.equal(store.startupProfile().mode, 'recovery');
     assert.deepEqual((await f.detail(answered.agent.id)).messages.map(message => message.id).sort(), messages);
-    assert.equal(f.ok(await f.api('GET', '/api/decisions?agentId=' + pending.agent.id)).find(decision => decision.id === pending.decision.id).status, 'pending');
-    assert.deepEqual(f.ok(await f.api('GET', '/api/decisions?agentId=' + answered.agent.id)).find(decision => decision.id === answered.decision.id), saved);
+    assert.equal(f.ok(await f.api('GET', '/api/decisions?id=' + pending.decision.id))[0].status, 'pending');
+    assert.deepEqual(f.ok(await f.api('GET', '/api/decisions?id=' + answered.decision.id))[0], saved);
     assert.deepEqual(f.ok(await f.api('POST', route, { text: 'Preserve this decision' })), saved);
     assert.deepEqual(store.sqlite.prepare('SELECT * FROM coordination_requests WHERE id=?').get(requestId), requestBefore);
     assert.equal(f.turns.length, turns, 'Restart or answer replay duplicated provider work');

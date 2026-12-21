@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { CoordinationV3Store } from '@ponderosa/agents';
+import { AgentStore, CoordinationV3Store } from '@ponderosa/agents';
 import { withFixture, until } from '../shared/fixture.mjs';
 import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admission.js';
 
@@ -106,11 +106,174 @@ test('passive next-Run communication uses the same acknowledged prompt authority
 });
 
 
+for (const activeTurnRefusedSteering of [false, true]) test(
+  activeTurnRefusedSteering
+    ? 'an unsteerable active turn keeps human Steer eligible and ends its backoff on completion'
+    : 'known steering refusals back off and eventually queue without consuming the message',
+  t => {
+  const f = fixture(t);
+  f.injection();
+  const start = Date.now();
+  const now = offset => new Date(start+offset).toISOString();
+  const activationId = f.store.enqueueMessageActivation({
+    projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey, messageId:randomUUID(),
+    kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Retain exact input'}, now:now(0),
+  });
+  const state = () => f.sqlite.prepare('SELECT dispatch_policy,available_at,steering_deferrals,state FROM agent_activations WHERE id=?').get(activationId);
+  let elapsed = 0;
+  const attempts = activeTurnRefusedSteering ? 8 : 6;
+  for (let attempt=0; attempt<attempts; attempt++) {
+    const lease = f.store.leaseNextSteering({workerId:'fixture',now:now(elapsed)});
+    assert.ok(lease);
+    f.store.preparePromptInjection({...lease,prompt:'Retain exact input',now:now(elapsed)});
+    f.store.deferSteering({...lease,retryDelayMs:500,preserveSteering:true,activeTurnRefusedSteering,waitReason:'provider_not_ready',now:now(elapsed)});
+    assert.equal(state().steering_deferrals, attempt+1);
+    assert.equal(state().state, 'retry_pending');
+    const delay = !activeTurnRefusedSteering && attempt===5 ? 500 : Math.min(30_000, 500*2**attempt);
+    assert.equal(state().available_at, now(elapsed+delay));
+    elapsed = Date.parse(state().available_at)-start;
+  }
+  assert.equal(state().dispatch_policy, activeTurnRefusedSteering ? 'steer_or_run' : 'next_run');
+  if (!activeTurnRefusedSteering) assert.equal(f.store.leaseNextSteering({workerId:'fixture',now:now(elapsed)}), undefined);
+  assert.equal(f.sqlite.prepare("SELECT count(*) AS n FROM scheduler_prompt_injections WHERE kind='steer' AND state='cancelled'").get().n,attempts);
+  f.sqlite.prepare("INSERT INTO scheduler_agent_fences(agent_id,next_fencing_token) VALUES(?,2)").run(f.agentId);
+  if (activeTurnRefusedSteering) elapsed -= 29_999;
+  f.store.completeRun(f.authorization.runId,f.authorization.fencingToken,now(elapsed));
+  assert.equal(state().state,'retry_pending');
+  assert.equal(state().available_at,now(elapsed));
+  const proof = {activationId, projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey};
+  assert.equal(f.store.settingsTransitionUnsubmittedActivation(proof), true);
+  const prior = f.sqlite.prepare("SELECT id FROM scheduler_prompt_injections WHERE kind='steer' ORDER BY sequence LIMIT 1").get();
+  const rollback = Error('Restore the controlled refusal history');
+  assert.throws(() => f.sqlite.transaction(() => {
+    f.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='outcome_unknown' WHERE id=?").run(prior.id);
+    assert.equal(f.store.settingsTransitionUnsubmittedActivation(proof), false);
+    throw rollback;
+  })(), error => error === rollback);
+  if (!activeTurnRefusedSteering) {
+    assert.equal(f.store.steerPendingActivation({...proof, idempotencyKey:randomUUID(), now:now(elapsed)}).steered, true);
+    assert.equal(f.store.settingsTransitionUnsubmittedActivation(proof), true, 'Steer from the queue preserves refusal evidence');
+    assert.deepEqual(state(), {dispatch_policy:'steer_or_run',available_at:now(elapsed),steering_deferrals:0,state:'retry_pending'});
+    assert.equal(f.sqlite.prepare("SELECT priority FROM agent_activations WHERE id=?").get(activationId).priority,120);
+  }
+  assert.ok(f.store.leaseNextRun({workerId:'fixture',now:now(elapsed)}).activationIds.includes(activationId));
+});
+
+test('offset deadlines and next-Run expiry compare as UTC without changing exact replay', t => {
+  const f = fixture(t);
+  const created = '2026-10-30T11:00:00.000Z', offset = '2026-10-30T10:00:00-08:00';
+  const input = {projectId:f.projectId,conversationId:f.conversationId,requesterAgentId:f.agentId,
+    actorScope:'user:local-operator',idempotencyKey:randomUUID(),now:created,
+    requests:[{recipientAgentId:f.otherAgentId,lifetime:{kind:'deadline',at:offset},payload:{text:'A timed request'}}],
+    join:{mode:'all',deadlineAt:offset}};
+  const {requestIds:[requestId],joinId} = f.store.coordinate(input,created);
+  assert.equal(f.store.coordinate(input,created).replayed,true);
+  const note = {projectId:f.projectId,conversationId:f.conversationId,publisherAgentId:f.agentId,
+    sourceRunId:f.authorization.runId,runAuthorization:f.authorization,steeringInjectionId:f.injection(),
+    idempotencyKey:randomUUID(),now:created,expiresAt:offset,recipientAgentIds:[f.otherAgentId],text:'A timed fact'};
+  assert.equal(f.store.publishAgentNextRunDelivery(note).delivery.expiresAt,'2026-10-30T18:00:00.000Z');
+  assert.equal(f.store.publishAgentNextRunDelivery(note).replayed,true);
+  const recipientState = () => f.sqlite.prepare('SELECT state FROM communication_v4_next_run_recipients').get().state;
+  f.store.maintainCommunicationV4NextRunDeliveries('2026-10-30T17:59:59.000Z');
+  assert.equal(recipientState(), 'pending');
+  f.store.expireDue('2026-10-30T17:59:59.000Z');
+  assert.notEqual(f.store.getRequest(requestId).state,'expired');
+  assert.equal(f.store.getJoin(joinId).state,'open');
+  f.store.expireDue('2026-10-30T18:00:00.000Z');
+  f.store.maintainCommunicationV4NextRunDeliveries('2026-10-30T18:00:00.000Z');
+  assert.equal(recipientState(), 'expired');
+  assert.equal(f.store.getRequest(requestId).state,'expired');
+  assert.notEqual(f.store.getJoin(joinId).state,'open');
+});
+
 test('current prompt identity does not relax operator-final delivery or communication scope requirements', t => {
   const f=fixture(t), turn=f.injection();
   assert.throws(()=>f.publish(turn,{taskDelivery:'final',payload:{text:'Unowned final',taskDelivery:'final'}}),/task delivery requires/);
   assert.throws(()=>f.publish(turn,{audience:{kind:'user_agent',userId:'local-operator',agentId:randomUUID()}}),/authority does not agree/);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM runtime_communications').get().n,0);
+});
+
+function taskRoot(f, text = 'Implement the whole objective, then validate everything together.') {
+  const id = randomUUID(), now = new Date().toISOString();
+  const communication = { schemaVersion: 2, eventId: randomUUID(), projectId: f.projectId,
+    conversationId: f.conversationId, sender: { kind: 'user', userId: 'local-operator' },
+    intent: 'user_dm', audience: { kind: 'user_agent', userId: 'local-operator', agentId: f.agentId }, text, createdAt: now };
+  f.sqlite.prepare(`INSERT INTO agent_activations
+    (id,project_id,agent_id,kind,priority,dispatch_policy,prompt_class,state,dedupe_key,payload_json,available_at,created_at,updated_at,scope_key)
+    VALUES (?,?,?,'human_message',100,'next_run','human','consumed',?,?,?,?,?,?)`)
+    .run(id, f.projectId, f.agentId, id, JSON.stringify({ communication }), now, now, now, f.scopeKey);
+  f.sqlite.prepare(`INSERT INTO required_reply_obligations
+    (run_id,source_activation_id,project_id,agent_id,scope_key,reply_authority_json,state,created_at,updated_at,delivery_phase)
+    VALUES (?,?,?,?,?,?,'pending',?,?,'final')`)
+    .run(f.authorization.runId, id, f.projectId, f.agentId, f.scopeKey, '{"intent":"direct_to_user"}', now, now);
+  return { id, communication };
+}
+
+function retireForTask(f, root) {
+  const generation = 'session:' + f.authorization.runId;
+  const { rollover } = f.store.requestContextRollover({ projectId: f.projectId, agentId: f.agentId,
+    oldProviderSessionId: generation, providerSessionGeneration: generation, detectedOccupancy: 160000,
+    threshold: 150000, lowWaterMark: 90000, sourceRunId: f.authorization.runId,
+    compactionCutoffOrdinal: 1, compactionCutoffEventId: root.communication.eventId,
+    recentTail: [{ communicationEventId: root.communication.eventId, contentSha256: 'a'.repeat(64) }],
+    sourceActivationIds: [root.id], scopeKey: f.scopeKey, conversationId: f.conversationId,
+    replyAuthority: { intent: 'direct_to_user' }, visibleResponseCommitted: true });
+  f.store.commitContextRolloverHandoff(rollover.id, randomUUID());
+  f.store.beginContextRolloverRetirement(rollover.id);
+  return f.store.prepareContextRolloverContinuation({ id: rollover.id });
+}
+
+test('an unfinished batch cannot claim blocked completion; a progress reply still allows one rollover continuation', t => {
+  const f = fixture(t), turn = f.injection(), root = taskRoot(f);
+  assert.throws(() => f.publish(turn, { satisfiesRequiredReply: true, taskDelivery: 'blocked',
+    payload: { text: 'Batch finished; much implementation remains.', taskDelivery: 'blocked' } }), /task_delivery_blocker_required/);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) n FROM runtime_communications').get().n, 0,
+    'Rejected closure and its receipt roll back together');
+  f.publish(turn, { satisfiesRequiredReply: true, payload: { text: 'Batch finished; continuing implementation.' } });
+  assert.equal(f.store.requiredReplyObligationsForRun(f.authorization.runId)[0].state, 'pending');
+  const rollover = retireForTask(f, root);
+  assert.equal(rollover.state, 'continuation_ready');
+  assert.ok(rollover.continuationActivationId);
+  assert.equal(f.store.prepareContextRolloverContinuation({ id: rollover.id }).continuationActivationId, rollover.continuationActivationId);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) n FROM agent_activations WHERE kind='context_rollover_continuation'").get().n, 1);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) n FROM runtime_communications').get().n, 1,
+    'Continuation reconstructs inputs; it never replays communication or unknown external effects');
+});
+
+test('a genuine blocking Decision keeps the task waiting instead of completing it or retrying forever', t => {
+  const f = fixture(t), turn = f.injection(), root = taskRoot(f), decisionId = randomUUID();
+  f.store.waitForTaskDecision({ runAuthorization: f.authorization, decisionId, scopeKey: f.scopeKey });
+  f.publish(turn, { satisfiesRequiredReply: true, taskDelivery: 'blocked',
+    payload: { text: 'Waiting for the exact prerequisite in the Decision.', taskDelivery: 'blocked' } });
+  const obligation = f.store.requiredReplyObligationsForRun(f.authorization.runId)[0];
+  assert.equal(obligation.state, 'pending'); assert.equal(obligation.blockingDecisionId, decisionId);
+  const rollover = retireForTask(f, root);
+  assert.equal(rollover.state, 'completed'); assert.equal(rollover.continuityWaiting, true);
+  assert.equal(rollover.continuationActivationId, undefined);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) n FROM agent_activations WHERE kind='required_reply_recovery'").get().n, 0);
+});
+
+test('true whole-task completion permits rollover retirement without a replacement loop', t => {
+  const f = fixture(t), turn = f.injection(), root = taskRoot(f);
+  f.publish(turn, { satisfiesRequiredReply: true, taskDelivery: 'final',
+    payload: { text: 'All required implementation and final checks complete.', taskDelivery: 'final' } });
+  assert.equal(f.store.requiredReplyObligationsForRun(f.authorization.runId)[0].state, 'satisfied');
+  const rollover = retireForTask(f, root);
+  assert.equal(rollover.state, 'completed'); assert.equal(rollover.completionReason, 'no_continuation_required');
+  assert.equal(rollover.continuationActivationId, undefined);
+  assert.deepEqual(f.store.unfinishedHumanSourceActivationIds(f.authorization.runId), []);
+});
+
+test('unfinished task reconstruction preserves the original objective and acknowledged human steering, excluding peer prose and other owners', t => {
+  const f = fixture(t), turn = f.injection(), root = taskRoot(f), correction = taskRoot(f, 'Do not test until ALL implementation is combined.');
+  f.sqlite.prepare("UPDATE required_reply_obligations SET state='satisfied',delivery_phase='initial' WHERE source_activation_id=?").run(correction.id);
+  f.sqlite.prepare('UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?')
+    .run(JSON.stringify([root.id, correction.id]), turn);
+  assert.deepEqual(f.store.unfinishedHumanSourceActivationIds(f.authorization.runId), [root.id, correction.id]);
+  f.sqlite.prepare("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.communication.sender.kind','agent') WHERE id=?").run(correction.id);
+  assert.deepEqual(f.store.unfinishedHumanSourceActivationIds(f.authorization.runId), [root.id]);
+  f.sqlite.prepare('UPDATE agent_activations SET agent_id=? WHERE id=?').run(f.otherAgentId, root.id);
+  assert.deepEqual(f.store.unfinishedHumanSourceActivationIds(f.authorization.runId), []);
 });
 
 
@@ -146,17 +309,75 @@ test('scheduler current-turn ID crosses the message route; unknown/wrong-Run and
   assert.equal(f.sessions.get(b.id).isAlive(),true,'Unrelated session was affected');
 }));
 
-test('cancelled Run and replaced session cannot use their old message capability', providerOptions, t => withFixture(t, async f => {
+test('cancelled Run and replaced session cannot use their old message capability', providerOptions, async t => {
+ let store;
+ await withFixture(t, async f => {
   const chat=await f.createChat('Cancelled prompt identity'), agent=await f.createIdleAgent(chat,'Owner'), session=await f.hold(agent.id);
   const turn=acknowledgedPrompt(f,agent.id).id;
   const run=(await f.detail(agent.id)).runs.find(x=>x.status==='running');
-  f.ok(await f.api('POST',`/api/agents/${agent.id}/cancel`,{targetRunId:run.id,idempotencyKey:randomUUID()}));
+  const cancellationKey=randomUUID();f.ok(await f.api('POST',`/api/agents/${agent.id}/cancel`,{targetRunId:run.id,idempotencyKey:cancellationKey}));
   const cancelled=await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Forbidden cancelled output',steeringInjectionId:turn,idempotencyKey:randomUUID()});
   assert.ok(cancelled.status>=400);
-  f.ok(await f.api('PATCH','/api/workspace/preferences',{globalInstructions:'Fresh controlled replacement policy'}));
-  const replacement=await f.hold(agent.id);
+  await until(()=>store.stoppedProviderSessionBoundary(agent.id)?.cleanupConfirmed,'cancelled root cleanup observed');
+  assert.equal(session.isAlive(),false);
+  const original=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run.id),packet=JSON.stringify(store.getProviderInput(run.id,true));
+  const status=f.ok(await f.api('GET',`/api/agents/${agent.id}/context-recoveries`)),boundary=status.boundary;
+  assert.equal(boundary.sourceRunId,run.id);assert.equal(status.sourceEvidence.sourceRunStatus,'cancelled');
+  assert.equal(status.operationState,'idle');
+  assert.equal(status.request,null,'reading the cancelled boundary does not initiate recovery');
+  assert.equal(f.commands.length,0);
+  const commandsBefore=f.commands.length,turnsBefore=f.turns.length,previous=(await f.detail(agent.id)).runs.map(x=>x.id),task='Controlled replacement task';
+  f.plans.set(agent.id,[{hold:true}]);const independent=await f.send(agent.id,task);
+  const queued=store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND kind='human_message' AND json_extract(payload_json,'$.communication.eventId')=?").get(agent.id,independent.communicationEventId);assert.ok(queued);
+  const recovered=await until(()=>store.sqlite.prepare("SELECT progress_json FROM provider_context_recovery_requests WHERE agent_id=? AND source_run_id=? AND state='dismissed'").get(agent.id,run.id),'automatic measured recovery');
+  const progress=JSON.parse(recovered.progress_json);
+  assert.equal(progress.phase,'context_accepted');
+  assert.equal(progress.sourceWork,'held_unknown','context acceptance cannot settle unknown prior effects');
+  assert.ok(progress.contextUsageEventSequence);
+  assert.equal(f.commands.length,commandsBefore+1);assert.equal(f.commands.at(-1).name,'compact');assert.equal(f.commands.at(-1).sessionId,boundary.providerSessionId);
+  await until(()=>f.turns.some(x=>x.agentId===agent.id&&x.input.prompt.includes(task)),'same independent replacement task admitted automatically');
+  const replacement=f.sessions.get(agent.id);
   assert.notEqual(replacement,session);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1);assert.equal(f.turns.length,turnsBefore+1);
+  assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run.id),original);assert.equal(JSON.stringify(store.getProviderInput(run.id,true)),packet);
   const stale=await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Forbidden old-session output',steeringInjectionId:turn,idempotencyKey:randomUUID()});
   assert.ok(stale.status>=400);
+  f.ok(await f.tool(replacement,'ponderosa_message',{intent:'direct_to_user',text:'Current replacement task completed',steeringInjectionId:acknowledgedPrompt(f,agent.id).id,idempotencyKey:randomUUID()}));
+  replacement.finish();const finished=await f.settled(agent.id,previous);
+  assert.equal(finished.runs.filter(x=>!previous.includes(x.id)&&x.status==='completed').length,1);assert.equal(f.turns.length,turnsBefore+1);
   assert.ok(!(await f.detail(agent.id)).messages.some(x=>x.text.startsWith('Forbidden')));
-}));
+ },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+  providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
+  providerCommandResult:({sessionId})=>({outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}})});
+});
+
+test('interrupted required-reply recovery yields to a separately authored turn', providerOptions, async t => {
+ let store;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Interrupted follow-through');
+  const agent=await f.createIdleAgent(chat,'Controlled Agent');
+  const session=await f.hold(agent.id);
+  const original=(await f.detail(agent.id)).runs.find(run=>run.status==='running');
+  const packet=JSON.stringify(store.getProviderInput(original.id,true));
+  await session.exitWithDetail({reason:'Controlled root exit after acknowledgement'});
+  const oldRun=()=>store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(original.id);
+  await until(()=>oldRun()?.status==='outcome_unknown','interrupted Run recorded');
+  const originalRecovery=()=>store.sqlite.prepare(`SELECT a.id,a.state FROM agent_activations a
+    WHERE a.kind='required_reply_recovery' AND a.agent_id=?
+      AND json_extract(a.payload_json,'$.requiredReplyRecovery.sourceRunId')=?`).get(agent.id,original.id);
+  const recovery=await until(originalRecovery,'recoverable reply receipt');
+  const before=f.turns.length;
+  const next=await f.send(agent.id,'Independent synthetic request after disconnect',{activeRunDelivery:'queue'});
+  await until(()=>f.turns.length>before,'independent turn reaches the provider');
+  assert.equal(f.turns.length,before+1);
+  assert(f.turns.at(-1).input.prompt.includes('Independent synthetic request after disconnect'));
+  assert.notEqual(f.sessions.get(agent.id),session);
+  assert.equal(originalRecovery()?.id,recovery.id);
+  assert.equal(originalRecovery()?.state,'pending');
+  assert.equal(oldRun().status,'outcome_unknown');
+  assert.equal(JSON.stringify(store.getProviderInput(original.id,true)),packet);
+  assert.equal(store.sqlite.prepare(`SELECT COUNT(*) n FROM scheduler_run_activations attached JOIN agent_activations a
+    ON a.id=attached.activation_id WHERE json_extract(a.payload_json,'$.communication.eventId')=?`).get(next.communicationEventId).n,1);
+ },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
+});

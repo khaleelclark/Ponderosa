@@ -1,5 +1,7 @@
+import type { ProjectionProgress } from "./projection-checkpoint.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
+import { communicationRecipientQuery } from "./communication-recipient-query.js";
 import {
   communicationHasProjectionTarget,
   type AgentDto,
@@ -51,6 +53,7 @@ export class AgentCommunicationProjectionLedger {
     artifact: ArtifactDto,
   ) => boolean;
   private suppressReplaySearchRefresh = false;
+  private longTextArtifact?: Database.Statement;
 
   constructor(
     private readonly dataDir: string,
@@ -98,6 +101,7 @@ export class AgentCommunicationProjectionLedger {
       artifactIds: readonly string[],
       metadataAuthority?: (projectId: string, artifact: ArtifactDto) => boolean,
     ) => CommunicationAttachmentDto[],
+    private readonly progress: ProjectionProgress,
   ) {}
 
   configureManagedArtifactAttachmentMetadataAuthority(
@@ -109,14 +113,15 @@ export class AgentCommunicationProjectionLedger {
   communicationProjectionAllowed(
     projectId: string,
     projection: Pick<CommunicationProjection, "eventId" | "surface" | "projectionKey" | "message">,
+    getConversation = this.getConversation,
   ): boolean {
     const event = this.communicationIndex(projectId).byId.get(projection.eventId);
     if (!event) throw new Error("communication projection source event not found");
     // Deleted rooms are hard context boundaries. Their retained append-only
     // records are historical storage only and may not materialize anywhere.
-    if (event.conversationId && !this.getConversation(event.conversationId)) return false;
+    if (event.conversationId && !getConversation(event.conversationId)) return false;
     const roomKeyAllowed = event.conversationId === projection.projectionKey && (() => {
-      const room = this.getConversation(projection.projectionKey);
+      const room = getConversation(projection.projectionKey);
       return Boolean(room && room.projectId === projectId);
     })();
     // A user-authored Project message remains an organization-scoped
@@ -127,16 +132,10 @@ export class AgentCommunicationProjectionLedger {
       projection.surface === "direct_agent_audit" &&
       Boolean(this.client.prepare(`
         SELECT 1
-        FROM activation_sources source
-        JOIN agent_activations activation ON activation.id = source.activation_id
-        JOIN runtime_communications communication ON communication.id = source.source_id
-        WHERE source.source_kind = 'communication'
-          AND communication.project_id = ?
-          AND activation.project_id = communication.project_id
-          AND activation.agent_id = ?
-          AND (source.source_id = ? OR json_extract(communication.payload_json, '$.communication.eventId') = ?)
+        ${communicationRecipientQuery}
+        AND activation.agent_id = ?
         LIMIT 1
-      `).get(projectId, projection.projectionKey, event.eventId, event.eventId));
+      `).get(event.eventId, event.eventId, projectId, projection.projectionKey));
     const targetAllowed = runtimeRecipientAllowed ||
       communicationHasProjectionTarget(event, projection.surface, projection.projectionKey);
     if (targetAllowed) {
@@ -151,6 +150,11 @@ export class AgentCommunicationProjectionLedger {
   }
 
   appendCommunicationProjection(projectId: string, projection: CommunicationProjection): { projection: CommunicationProjection; replayed: boolean } {
+    return this.progress.run([communicationProjectionsPath(this.dataDir, projectId)],
+      () => this.appendProjectedCommunication(projectId, projection));
+  }
+
+  private appendProjectedCommunication(projectId: string, projection: CommunicationProjection): { projection: CommunicationProjection; replayed: boolean } {
     if (!this.communicationProjectionAllowed(projectId, projection)) {
       throw new Error("communication scope cannot project to requested surface");
     }
@@ -159,6 +163,14 @@ export class AgentCommunicationProjectionLedger {
     const tuple = `${projection.eventId}\u0000${projection.surface}\u0000${projection.projectionKey}`;
     const existing = index.byTuple.get(tuple);
     if (existing) {
+      const commitEnrichment = (enriched: CommunicationProjection): { projection: CommunicationProjection; replayed: boolean } => {
+        appendFsyncedJsonl(file, [enriched]);
+        const position = index.projections.findIndex((candidate) => candidate === existing);
+        if (position >= 0) index.projections[position] = enriched;
+        index.byTuple.set(tuple, enriched);
+        this.upsertGlobalChatSearchProjection(projectId, enriched);
+        return { projection: enriched, replayed: false };
+      };
       if (existing.message && projection.message) {
         const existingText = existing.message.renderedText ?? "";
         const projectionText = projection.message.renderedText ?? "";
@@ -185,12 +197,7 @@ export class AgentCommunicationProjectionLedger {
           revision: (existing.revision ?? 1) + 1,
           message: projection.message,
         };
-        appendFsyncedJsonl(file, [enriched]);
-        const position = index.projections.findIndex((candidate) => candidate === existing);
-        if (position >= 0) index.projections[position] = enriched;
-        index.byTuple.set(tuple, enriched);
-        this.upsertGlobalChatSearchProjection(projectId, enriched);
-        return { projection: enriched, replayed: false };
+        return commitEnrichment(enriched);
       }
       if (existing.message && projection.message) {
         const enrichedMessage = {
@@ -210,12 +217,7 @@ export class AgentCommunicationProjectionLedger {
         };
         if (JSON.stringify(enrichedMessage) !== JSON.stringify(existing.message)) {
           const enriched = { ...existing, revision: (existing.revision ?? 1) + 1, message: enrichedMessage };
-          appendFsyncedJsonl(file, [enriched]);
-          const position = index.projections.findIndex((candidate) => candidate === existing);
-          if (position >= 0) index.projections[position] = enriched;
-          index.byTuple.set(tuple, enriched);
-          this.upsertGlobalChatSearchProjection(projectId, enriched);
-          return { projection: enriched, replayed: false };
+          return commitEnrichment(enriched);
         }
       }
       // Delivery retries may create new runtime-local IDs and timestamps, and
@@ -237,10 +239,10 @@ export class AgentCommunicationProjectionLedger {
     return { projection, replayed: false };
   }
 
-  readCommunicationProjections(projectId: string): CommunicationProjection[] {
+  readCommunicationProjections(projectId: string, getConversation = this.getConversation): CommunicationProjection[] {
     if (!this.getProject(projectId)) throw new Error("communication project not found");
     return this.projectionIndex(projectId).projections.filter((projection) =>
-      this.communicationProjectionAllowed(projectId, projection));
+      this.communicationProjectionAllowed(projectId, projection, getConversation));
   }
 
   getCommunicationProjection(
@@ -255,6 +257,34 @@ export class AgentCommunicationProjectionLedger {
     return projection && this.communicationProjectionAllowed(projectId, projection)
       ? projection
       : undefined;
+  }
+
+  getConversationAttachmentIds(conversationId: string): Set<string> {
+    const conversation = this.getConversation(conversationId);
+    const ids = new Set<string>();
+    if (!conversation) return ids;
+    const { projectId } = conversation;
+    const events = this.communicationIndex(projectId).byId;
+    const room = (id: string) => id === conversationId ? conversation : undefined;
+    for (const projection of this.projectionIndex(projectId).projections) {
+      if (projection.projectionKey !== conversationId ||
+          (projection.surface !== "conversation" && projection.surface !== "collaboration_view") ||
+          !projection.message) continue;
+      const artifactIds = events.get(projection.eventId)?.artifactIds;
+      if (!projection.message.attachments?.length && !artifactIds?.length) continue;
+      if (!this.communicationProjectionAllowed(projectId, projection, room)) continue;
+      for (const attachment of projection.message.attachments ?? []) {
+        if (attachment.agentId === conversationId) ids.add(attachment.id);
+      }
+      if (artifactIds?.length) {
+        for (const attachment of this.resolveManagedArtifactAttachments(
+          projectId, artifactIds, this.managedArtifactAttachmentMetadataAuthority,
+        )) {
+          if (attachment.agentId === conversationId) ids.add(attachment.id);
+        }
+      }
+    }
+    return ids;
   }
 
   readProjectedCommunicationMessages(
@@ -317,11 +347,32 @@ export class AgentCommunicationProjectionLedger {
               ] }
             : {}),
           ...(event.artifactIds?.length ? { artifactIds: event.artifactIds } : {}),
-          ...(!latestRevision && event.document ? { document: communicationDocumentReference(projectId, event.document) } : {}),
+          ...(!latestRevision && event.document ? { document: this.documentReference(event, event.document) } : {}),
           ...(event.citations?.length ? { citations: event.citations } : {}),
         }];
       })
       .sort((a, b) => (a.orderKey ?? a.createdAt).localeCompare(b.orderKey ?? b.createdAt) || a.eventId.localeCompare(b.eventId));
+  }
+
+  private documentReference(event: CommunicationEvent, document: NonNullable<CommunicationEvent["document"]>) {
+    if (document.presentation || event.sender.kind !== "agent") {
+      return communicationDocumentReference(event.projectId, document);
+    }
+    // Older explicit documents that repeated the reply could share its
+    // long_text artifact. Keep an authored title when the send-time label
+    // proves it differs from the generated title.
+    if (event.identity && document.title !== `${event.identity.senderLabel} response`) {
+      return communicationDocumentReference(event.projectId, document);
+    }
+    this.longTextArtifact ??= this.client.prepare(`
+      SELECT 1 FROM runtime_artifacts
+      WHERE id = ? AND project_id = ? AND owner_kind = 'communication' AND owner_id = ?
+        AND role = 'long_text' AND origin_agent_id = ? AND execution_id IS ?
+    `);
+    const inline = this.longTextArtifact.get(
+      document.artifactId, event.projectId, event.eventId, event.sender.agentId, event.sender.executionId ?? null,
+    );
+    return communicationDocumentReference(event.projectId, inline ? { ...document, presentation: "inline" } : document);
   }
 
   private encodeChatHistoryCursor(input: { chatKind: string; chatId: string; orderKey: string; rowKey: string }): string {
@@ -442,11 +493,17 @@ export class AgentCommunicationProjectionLedger {
 
   /** Verify that canonical events and their projections agree. */
   reconcileCommunicationEvents(projectId: string): CommunicationReconciliationReport {
+    // One synchronous pass shares current room metadata; nothing survives the pass.
+    const conversations = new Map<string, ConversationDto | undefined>();
+    const getConversation = (id: string): ConversationDto | undefined => {
+      if (!conversations.has(id)) conversations.set(id, this.getConversation(id));
+      return conversations.get(id);
+    };
     const allCanonical = this.readCommunicationEvents(projectId);
     const canonical = allCanonical.filter((event) =>
-      !event.conversationId || Boolean(this.getConversation(event.conversationId)));
+      !event.conversationId || Boolean(getConversation(event.conversationId)));
     const canonicalIds = new Set(canonical.map((event) => event.eventId));
-    const projections = this.readCommunicationProjections(projectId);
+    const projections = this.readCommunicationProjections(projectId, getConversation);
     const counts = new Map<string, number>();
     for (const projection of projections) counts.set(projection.eventId, (counts.get(projection.eventId) ?? 0) + 1);
     const tupleCounts = new Map<string, number>();
