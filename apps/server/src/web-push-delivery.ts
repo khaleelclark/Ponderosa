@@ -88,7 +88,9 @@ export class WebPushDeliveryManager {
         if (!current) return;
         const { notification, subscription } = current;
         if (!this.actionCurrent(notification, delivery.deviceId)) return;
-        await this.options.sender.send(subscription, JSON.stringify(pushPayload(notification,this.options.owners)), {
+        const verified = this.options.store.getNotification(notification.id);
+        if (!verified) return;
+        await this.options.sender.send(subscription, JSON.stringify(pushPayload(verified,this.options.owners)), {
           TTL: 60 * 60,
           urgency: "normal",
           topic: pushTopic(notification.id),

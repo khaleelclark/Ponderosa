@@ -327,7 +327,8 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   if(row.last_delivery_error===repeatedClaimReturnReason){
    if(stillHeld){
     const incident=ctx.workspace.getNotificationByDedupeKey(transitionIncidentKey(ctx,row.project_id,row.agent_id,row.id));
-    if(!incident || incident.status==='resolved' || incident.recoveredAt)
+    if(!incident || incident.status==='resolved' || incident.recoveredAt ||
+       !incident.workContext?.activationIds?.includes(row.id))
      transitionNotice(ctx,row.project_id,row.agent_id,row.id,repeatedClaimReturnReason);
    }else ctx.store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=NULL WHERE id=? AND last_delivery_error=?")
     .run(row.id,repeatedClaimReturnReason);

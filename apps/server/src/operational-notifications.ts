@@ -51,22 +51,30 @@ export function createOperationalNotifications(context: OperationalNotifications
   const heldContextRequestId = (notice: Partial<WorkspaceNotificationDto>): string | undefined => {
     const { projectId, agentId, workContext: work } = notice;
     if (!projectId || !agentId || !work || notice.category !== "coordination") return undefined;
-    const source = work.kind === "activation" ? store.sqlite.prepare(`
+    const sourceFor = work.kind === "activation" ? store.sqlite.prepare(`
       SELECT r.id FROM activation_sources source
       JOIN coordination_requests r ON r.id=source.source_id
       WHERE source.activation_id=? AND source.source_kind='request' AND r.project_id=? AND r.recipient_agent_id=?
-      LIMIT 2`).all(work.recordId, projectId, agentId) as { id: string }[] : undefined;
-    const requestId = work.kind === "request" ? work.recordId : source?.length === 1 ? source[0]?.id : undefined;
-    const request = requestId && coordinationV3.getRequest(requestId);
-    if (!request || request.projectId !== projectId || request.recipientAgentId !== agentId ||
-        (notice.conversationId && request.conversationId && request.conversationId !== notice.conversationId) ||
-        coordinationV3.requestRetryStatus(request.id).successorRequestId) return undefined;
+      LIMIT 2`) : undefined;
     const recipient = store.getAgent(agentId);
-    const requester = request.requesterAgentId && store.getAgent(request.requesterAgentId);
-    if (recipient?.projectId !== projectId || (request.requesterAgentId && (!requester || requester.projectId !== projectId)) ||
-        (request.conversationId && store.getConversation(request.conversationId)?.projectId !== projectId)) return undefined;
-    const hold = coordinationV3.settingsTransitionRequestHold({ projectId, requestId: request.id });
-    return hold?.retryable && (!source || hold.activationId === work.recordId) ? request.id : undefined;
+    if (recipient?.projectId !== projectId) return undefined;
+    const members = work.kind === "activation"
+      ? new Set([work.recordId, ...(notice.dedupeKey?.startsWith("settings-transition:") ? work.activationIds ?? [] : [])])
+      : [work.recordId];
+    for (const member of members) {
+      const sources = sourceFor?.all(member, projectId, agentId) as { id: string }[] | undefined;
+      const requestId = work.kind === "request" ? member : sources?.length === 1 ? sources[0]?.id : undefined;
+      const request = requestId && coordinationV3.getRequest(requestId);
+      if (!request || request.projectId !== projectId || request.recipientAgentId !== agentId ||
+          (notice.conversationId && request.conversationId && request.conversationId !== notice.conversationId) ||
+          coordinationV3.requestRetryStatus(request.id).successorRequestId) continue;
+      const requester = request.requesterAgentId && store.getAgent(request.requesterAgentId);
+      if ((request.requesterAgentId && (!requester || requester.projectId !== projectId)) ||
+          (request.conversationId && store.getConversation(request.conversationId)?.projectId !== projectId)) continue;
+      const hold = coordinationV3.settingsTransitionRequestHold({ projectId, requestId: request.id });
+      if (hold?.retryable && (!sourceFor || hold.activationId === member)) return request.id;
+    }
+    return undefined;
   };
 
   const managedAction = (notice: Partial<WorkspaceNotificationDto>): boolean => Boolean(
@@ -110,18 +118,24 @@ export function createOperationalNotifications(context: OperationalNotifications
       || !managedAction(notice) || hasOperatorAction(notice));
 
   const reconcileAction = (notice: WorkspaceNotificationDto): void => {
-    if (notice.kind !== "operational" || !managedAction(notice) || hasOperatorAction(notice)) return;
+    if (notice.kind !== "operational" || !managedAction(notice) || (notice.status ?? "open") !== "open") return;
+    const target = heldContextRequestId(notice);
+    if (target && target !== notice.heldContextRequestId) {
+      workspace.retargetHeldContextNotification(notice.id, target);
+      return;
+    }
+    if (target || hasOperatorAction(notice)) return;
     const gate = notice.dedupeKey?.startsWith("branch-gate:") ? branchAttentionRun(store, notice) : undefined;
     if (gate?.gateState && gate.gateState !== "open" && gate.branchId === notice.branchId &&
         gate.executionId === notice.branchExecutionId) workspace.setNotificationStatus(notice.id, "resolved");
     else workspace.classifyNotificationAsUpdate(notice.id);
   };
   const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): boolean => {
-    if (isNotificationPushCurrent(notice)) return true;
     const cursor = workspace.cursor();
     reconcileAction(notice);
     publishWorkspaceSince(cursor);
-    return false;
+    const current = workspace.getNotification(notice.id);
+    return Boolean(current && (current.status ?? "open") === "open" && isNotificationPushCurrent(current));
   };
   const legacyCandidates = workspace.unkeyedOperationalNotifications();
   let legacyComplete = false;

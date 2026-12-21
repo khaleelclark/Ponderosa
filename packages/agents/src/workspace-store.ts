@@ -1799,6 +1799,14 @@ export class WorkspaceStore {
     return undefined;
   }
 
+  retargetHeldContextNotification(id: string, requestId: string): void {
+    const current = this.notifications.get(id);
+    if (!current || current.kind !== "operational" || (current.status ?? "open") !== "open" ||
+        current.heldContextRequestId === requestId) return;
+    this.append({ type: "notification_changed", notificationId: id, conversationId: current.conversationId, action: "updated" },
+      { kind: "notification", notification: { ...current, heldContextRequestId: requestId } });
+  }
+
   /** Preserve an open operational outcome as an inbox update. */
   classifyNotificationAsUpdate(id: string): void {
     const current = this.notifications.get(id);

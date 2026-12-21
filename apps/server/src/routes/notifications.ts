@@ -118,18 +118,30 @@ export function registerNotificationListRoute(
     } satisfies WorkspaceNotificationPageDto;
   });
 
-  app.post<{ Body: { notificationIds?: unknown } }>("/api/notifications/active", async (request, reply) => {
+  app.post<{ Body: { notificationIds?: unknown; displayedRequestIds?: unknown } }>("/api/notifications/active", async (request, reply) => {
     const notificationIds = request.body?.notificationIds;
     if (!Array.isArray(notificationIds) || notificationIds.length > 100 ||
       notificationIds.some((id) => typeof id !== "string" || !id || id.length > 200)) {
       return reply.code(400).send({ error: "notificationIds must contain at most 100 notification IDs" });
     }
+    const displayed = request.body?.displayedRequestIds;
+    if (displayed !== undefined && (!displayed || typeof displayed !== "object" || Array.isArray(displayed) ||
+        Object.entries(displayed).some(([id, target]) => !notificationIds.includes(id) ||
+          typeof target !== "string" || !target || target.length > 200))) {
+      return reply.code(400).send({ error: "displayedRequestIds must map requested notifications to exact Request IDs" });
+    }
     const product = requestProduct(request);
     const uniqueIds = [...new Set(notificationIds)];
     const eligibleIds = uniqueIds.filter((id) => {
       const notification = options.workspace.getNotification(id);
-      return notification && notificationInProduct(options.store, notification, product) &&
-        options.isNotificationPushCurrent?.(notification) !== false;
+      if (!notification || !notificationInProduct(options.store, notification, product) ||
+          options.isNotificationPushCurrent?.(notification) === false) return false;
+      // A persistent incident can move to another Request without replaying
+      // the push. Close an OS notification whose exact old target has settled.
+      if (displayed && Object.hasOwn(displayed, id) && notification.dedupeKey?.startsWith("settings-transition:")) {
+        return options.workspace.getNotification(id)?.heldContextRequestId === (displayed as Record<string, string>)[id];
+      }
+      return true;
     });
     return {
       activeNotificationIds: options.workspace.activeNotificationIds(eligibleIds),

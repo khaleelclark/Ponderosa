@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 import { AgentStore, WorkspaceStore, CoordinationV3Store } from '@ponderosa/agents';
 import { createOperationalNotifications } from '../../apps/server/dist/operational-notifications.js';
 import { WebPushDeliveryManager, pushPayload } from '../../apps/server/dist/web-push-delivery.js';
-import { requestSettingsTransition, reconcileSettingsTransitionReservations } from '../../apps/server/dist/context-transition-admission.js';
+import { requestSettingsTransition, reconcileSettingsTransitionReservations, transitionFingerprint } from '../../apps/server/dist/context-transition-admission.js';
 import { EngineAuthStatusCache } from '../../apps/server/dist/engine-auth-cache.js';
 import { createRuntimeEventAuthority } from '../../apps/server/dist/runtime-event-authority.js';
 import { CoordinationV3Scheduler } from '../../apps/server/dist/coordination-v3-scheduler.js';
@@ -1342,4 +1342,62 @@ test('a superseded Branch gate revision cannot send a stale push', async t => {
  assert.equal(sent,0);
  assert.equal(f.workspace.getNotification(notice.id).status,'resolved');
  assert.deepEqual(f.workspace.activeNotificationIds([notice.id]),[]);
+});
+
+test('grouped retry advances to the remaining exact Request across settlement, push and reopen', async t => {
+  const f = quietRecoveryFixture(t);
+  const projectId = f.project.id, agentId = f.agent.id, conversationId = f.chat.id;
+  const manager = f.store.createAgent(projectId, {title:'Requester',engine:'codex',conversationId});
+  const holdOne = () => {
+    const requestId = randomUUID();
+    f.c.coordinate({projectId,conversationId,requesterAgentId:manager.id,actorScope:'user:local-operator',idempotencyKey:randomUUID(),
+      requests:[{requestId,recipientAgentId:agentId,lifetime:{kind:'indefinite'},payload:{text:'Synthetic peer task'}}]});
+    const activationId = f.store.sqlite.prepare("SELECT activation_id FROM activation_sources WHERE source_kind='request' AND source_id=?").get(requestId).activation_id;
+    const fingerprint = transitionFingerprint({app:{},store:f.store,workspace:f.workspace},projectId,agentId,activationId);
+    assert.ok(f.c.holdSettingsTransitionReservation({projectId,agentId,activationId,fingerprint}));
+    assert.equal(f.c.settingsTransitionRequestHold({projectId,requestId})?.retryable,true);
+    return {requestId,activationId};
+  };
+  const first = holdOne(), reviewOnly = holdOne(), second = holdOne();
+  f.store.sqlite.prepare(`INSERT INTO activation_sources(activation_id,source_kind,source_id)
+    VALUES(?,'task_reply_repair_wait','review-fixture')`).run(reviewOnly.activationId);
+  assert.equal(f.c.settingsTransitionRequestHold({projectId,requestId:reviewOnly.requestId})?.retryable,false);
+  const notice = f.ops.createOperationalNotification({
+    dedupeKey:'settings-transition:grouped-probe',category:'coordination',severity:'attention',projectId,agentId,conversationId,
+    title:'Grouped held inputs',body:'Review the held work.',action:{kind:'open_agent',targetId:agentId},
+    workContext:{kind:'activation',recordId:first.activationId,activationIds:[first.activationId,reviewOnly.activationId,second.activationId],traceId:'settings-transition:grouped-probe',state:'blocked',occurredAt:at},
+  });
+  assert.equal(notice.heldContextRequestId,first.requestId);
+  assert.equal(f.c.retryHeldSettingsTransitionRequest({projectId,requestId:first.requestId,idempotencyKey:randomUUID()}).accepted,true);
+  f.reconcile();
+  // Advance the already retried input to the settled state, leaving its group member held.
+  f.store.sqlite.prepare("UPDATE agent_activations SET state='consumed' WHERE id=?").run(first.activationId);
+  f.reconcile();
+  f.reopen();
+  f.reconcile();
+  const feed = f.workspace.listNotificationPage({limit:30});
+  const retained = f.workspace.getNotification(notice.id);
+  assert.equal(retained.kind,'operational');
+  assert.equal(retained.heldContextRequestId,second.requestId);
+  assert.equal(retained.workContext.recordId,first.activationId,'the incident anchor remains stable');
+  assert.deepEqual(retained.workContext.activationIds,[first.activationId,reviewOnly.activationId,second.activationId]);
+  assert.equal(feed.openActionCount,1);
+  assert.equal(f.workspace.duePushDeliveries().length,1);
+  assert.equal(f.c.retryHeldSettingsTransitionRequest({projectId,requestId:first.requestId,idempotencyKey:randomUUID()}).accepted,false);
+  assert.equal(f.c.retryHeldSettingsTransitionRequest({projectId,requestId:reviewOnly.requestId,idempotencyKey:randomUUID()}).accepted,false);
+  const sent=[];
+  const pushes=new WebPushDeliveryManager({store:f.workspace,sender:{async send(_subscription,payload){sent.push(JSON.parse(payload));}},
+    isNotificationPushCurrent:f.ops.reconcileNotificationPushEligibility,onWorkspaceEvents(){}});
+  t.after(()=>pushes.stop());
+  await pushes.drain();
+  assert.equal(sent.length,1);
+  assert.equal(new URL(sent[0].url,'https://fixture.invalid').searchParams.get('focus'),'request:'+second.requestId);
+  assert.equal(f.c.retryHeldSettingsTransitionRequest({projectId,requestId:second.requestId,idempotencyKey:randomUUID()}).accepted,true);
+  f.reconcile();
+  const review = f.workspace.getNotification(notice.id);
+  assert.equal(review.kind,'information');
+  assert.equal(review.heldContextRequestId,undefined);
+  assert.deepEqual(f.workspace.activeNotificationIds([notice.id]),[]);
+  assert.equal(f.workspace.listNotificationPage({limit:30}).unreadUpdateCount,1);
+  assert.equal(f.workspace.listPushDeliveries().length,1);
 });

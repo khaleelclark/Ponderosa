@@ -831,11 +831,11 @@ export const realApi = {
       signal,
     });
   },
-  async activeNotificationIds(notificationIds: string[]): Promise<string[]> {
+  async activeNotificationIds(notificationIds: string[], displayedRequestIds?: Record<string, string>): Promise<string[]> {
     if (!notificationIds.length) return [];
     const response = await requestJson<{ activeNotificationIds: string[] }>("/api/notifications/active", {
       method: "POST",
-      body: JSON.stringify({ notificationIds }),
+      body: JSON.stringify({ notificationIds, displayedRequestIds }),
     });
     return response.activeNotificationIds;
   },
