@@ -67,6 +67,7 @@ export async function branchDisclosureReviewRegression():Promise<void>{
   assert(sent[3].body.commandKey==='composer-key'&&sent[3].body.reviewHash==='current-admit','admission uses canonical composer key and fresh current human hash');
   button('Inspect Retained Command').click();await settle();await ready();assert(sent.length===4&&localStorage.getItem(storageKey)===null,'lost admission response reads canonical receipt without another activation effect');
   (Array.from(document.querySelectorAll('summary')).find(item=>item.textContent==='Prepare From Saved Checkpoint') as HTMLElement).click();await tick();
+  await waitForMountedCondition(()=>document.querySelectorAll('[role=combobox]').length>1,'saved checkpoint selector renders');
   openSelect(document.querySelectorAll('[role=combobox]')[1]);await tick();
   (Array.from(document.querySelectorAll('[role=option]')).find(item=>item.textContent?.startsWith('Checkpoint 4 ·')) as HTMLElement).click();await tick();
   (Array.from(document.querySelectorAll('input[type=checkbox]')).find(item=>item.closest('label')?.textContent?.includes('reconciled original external effects')) as HTMLInputElement).click();await tick();
