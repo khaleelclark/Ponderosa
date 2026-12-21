@@ -3,7 +3,7 @@ import {workspaceRead} from "../../workspaceAvailability";
 import {useReportWorkspaceRead} from "../WorkspaceRefreshContext";
 import {useBranchDraftGuard} from './BranchNavigation';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from "react";
-import {useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
+import {useIsMutating,useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
 import {Accordion,AccordionDetails,AccordionSummary,Alert,Box,Button,Checkbox,FormControlLabel,Paper,Stack,Switch,TextField,Typography} from "@mui/material";
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import type {BranchConfiguration,BranchDefinition,BranchDto,BranchLifecycleDto} from "@ponderosa/core";
@@ -18,14 +18,15 @@ import {ExecutionControlHelp} from './ExecutionControlHelp';
 
 export function useBranchAvailability(branchId?:string) {
  const client=useQueryClient();
+ const mutationKey=['branch-availability',branchId];
+ const pending=useIsMutating({mutationKey,exact:true})>0;
  const availability=useMutation({
-  mutationKey:['branch-availability',branchId],
-  mutationFn:({id,enabled}:{id:string;enabled:boolean})=>requestJson<BranchDto>(`/api/branches/${id}/availability`,{method:"PUT",body:JSON.stringify({enabled})}),
+  mutationKey,
+  mutationFn:({id,enabled}:{id:string;enabled:boolean;confirmation?:object})=>requestJson<BranchDto>(`/api/branches/${id}/availability`,{method:"PUT",body:JSON.stringify({enabled})}),
   onSuccess:next=>{client.setQueryData(["branch",next.id],next)},
   onSettled:(_data,_error,{id})=>Promise.all([client.invalidateQueries({queryKey:["branch",id],exact:true}),client.invalidateQueries({queryKey:["branches"]}),client.invalidateQueries({queryKey:["branch-lifecycle-summary",id]})]),
  });
- useBranchDraftGuard(`branch-availability:${branchId}`,availability.isPending);
- return availability;
+ return {...availability,pending};
 }
 
 export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<typeof useBranchAvailability>,disabled:boolean,onToggle:(compact?:boolean)=>void) {
@@ -35,9 +36,10 @@ export function branchAvailabilityControl(branch:BranchDto,mutation:ReturnType<t
    : !enabled?'Schedule off'
    : branch.triggerEnabled?'Scheduled':'Schedule status unavailable'
   : undefined;
- const pending=mutation.isPending&&mutation.variables?.id===branch.id;
- const error=mutation.variables?.id===branch.id?mutation.error?.message:undefined;
- return {checked:enabled,description:schedule,pending,error,disabled,onToggle};
+ const ownFeedback=mutation.variables?.id===branch.id&&!mutation.variables.confirmation;
+ const pending=ownFeedback&&mutation.isPending;
+ const error=ownFeedback?mutation.error?.message:undefined;
+ return {checked:enabled,description:schedule,pending,error,disabled:disabled||mutation.pending&&!pending,onToggle};
 }
 
 export function BranchAvailability({control:{checked:enabled,description:schedule,pending,error,disabled,onToggle}}:{
