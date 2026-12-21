@@ -12,7 +12,6 @@ import {
   publicActivationDeliveryError,
 } from "./coordination-v3-provider-failure-projection.js";
 import type {
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateKind,
   CoordinationAttentionCandidateV3View,
   CoordinationWaitCycleV3,
@@ -134,80 +133,58 @@ export class CoordinationV3ReadModel {
   constructor(private readonly sqlite: Database.Database) {}
 
   coordinationAttentionGeneration(projectId: string): bigint {
-    // Committed Chat receipts and Agent tombstones are permanent. Reusing a
-    // retired-source skip also requires the same candidate keys and roster.
+    // A mutation while a pass is yielded may put work behind its cursor.
     const row = this.sqlite.prepare("SELECT generation FROM collection_generations WHERE name = ?")
       .safeIntegers().get(`coordination-attention:project:${projectId}`) as { generation: bigint } | undefined;
     return row?.generation ?? 0n;
   }
 
-  /** Page raw attention states before checking retirement. Even a Project
-   * full of retired history must read only one bounded candidate page. */
-  coordinationAttentionCandidates(
-    projectId: string,
-    limit = 200,
-    cursor?: CoordinationAttentionCandidateCursor,
-  ): CoordinationAttentionCandidateV3View[] {
-    const ranks: Record<CoordinationAttentionCandidateKind, number> = { request: 0, join: 1 };
+  /** Seek one source identity at a time. The retirement predicate is constant
+   * for an explicit Chat, or for the exact owner/recipient of Chatless work. */
+  *coordinationAttentionCandidatePages(projectId: string, limit: number): Generator<CoordinationAttentionCandidateV3View[]> {
     const pageLimit = Math.max(1, Math.min(limit, 500));
-    const boundary = (kind: CoordinationAttentionCandidateKind): string => {
-      if (!cursor) return "";
-      if (kind === cursor.kind) return "AND (updated_at, id) < (@cursorUpdatedAt, @cursorRecordId)";
-      return ranks[kind] > ranks[cursor.kind]
-        ? "AND updated_at <= @cursorUpdatedAt"
-        : "AND updated_at < @cursorUpdatedAt";
-    };
-    const rows = this.sqlite.prepare(`
-      WITH request_candidates AS (
-        SELECT 0 AS kind_rank, 'request' AS kind, id AS record_id,
-          project_id, recipient_agent_id AS agent_id, updated_at
-        FROM coordination_requests work
-          INDEXED BY coordination_requests_project_attention
-        WHERE state IN ${requestAttentionStates}
-          AND work.project_id = @projectId
-          ${boundary("request")}
-        ORDER BY updated_at DESC, id DESC
-        LIMIT @branchLimit
-      ), join_candidates AS (
-        SELECT 1 AS kind_rank, 'join' AS kind, id AS record_id,
-          project_id, owner_agent_id AS agent_id, updated_at
-        FROM coordination_joins work
-          INDEXED BY coordination_joins_project_attention
-        WHERE state IN ${joinAttentionStates}
-          AND work.project_id = @projectId
-          ${boundary("join")}
-        ORDER BY updated_at DESC, id DESC
-        LIMIT @branchLimit
-      ), attention_candidates AS (
-        SELECT * FROM request_candidates
-        UNION ALL SELECT * FROM join_candidates
-      )
-      SELECT kind, record_id, project_id, agent_id, updated_at
-      FROM attention_candidates
-      ORDER BY updated_at DESC, kind_rank, record_id DESC
-      LIMIT @pageLimit
-    `).all({
-      projectId,
-      branchLimit: pageLimit,
-      pageLimit,
-      ...(cursor ? {
-        cursorUpdatedAt: cursor.updatedAt,
-        cursorRecordId: cursor.recordId,
-      } : {}),
-    }) as Array<{
-      kind: CoordinationAttentionCandidateKind;
-      record_id: string;
-      project_id: string;
-      agent_id: string;
-      updated_at: string;
-    }>;
-    return rows.map((row) => ({
-      kind: row.kind,
-      recordId: row.record_id,
-      projectId: row.project_id,
-      agentId: row.agent_id,
-      updatedAt: row.updated_at,
-    }));
+    for (const kind of ["request", "join"] as const) {
+      const request = kind === "request";
+      const table = request ? "coordination_requests" : "coordination_joins";
+      const states = request ? requestAttentionStates : joinAttentionStates;
+      const agent = request ? "recipient_agent_id" : "owner_agent_id";
+      // These expressions must match the indexed keys in migration 0067.
+      const scope = request
+        ? "json_array(conversation_id, CASE WHEN conversation_id IS NULL THEN requester_agent_id END, CASE WHEN conversation_id IS NULL THEN recipient_agent_id END)"
+        : "json_array(conversation_id, CASE WHEN conversation_id IS NULL THEN owner_agent_id END)";
+      const source = `FROM ${table} work INDEXED BY ${table}_attention_scope
+        WHERE project_id = @projectId AND state IN ${states}`;
+      const scopeStatus = `SELECT ${scope} AS scope,
+        (${retiredAttentionSourceSql(kind)} OR ${deletingAttentionSourceSql(kind)}) AS skip ${source}`;
+      const nextScope = this.sqlite.prepare(`${scopeStatus} AND ${scope} > @scope ORDER BY ${scope} LIMIT 1`);
+      const currentScope = this.sqlite.prepare(`${scopeStatus} AND ${scope} = @scope LIMIT 1`);
+      const pageSql = `SELECT id AS recordId, ${agent} AS agentId, updated_at AS updatedAt
+        ${source} AND ${scope} = @scope`;
+      const order = "ORDER BY updated_at DESC, id DESC LIMIT @pageLimit";
+      const firstPage = this.sqlite.prepare(`${pageSql} ${order}`);
+      const nextPage = this.sqlite.prepare(`${pageSql} AND (updated_at, id) < (@updatedAt, @recordId) ${order}`);
+      let scopeCursor = "";
+      for (;;) {
+        const group = nextScope.get({ projectId, scope: scopeCursor }) as { scope: string; skip: number } | undefined;
+        if (!group) break;
+        scopeCursor = group.scope;
+        if (group.skip) {
+          yield []; // Rotate Projects even when whole source groups can be skipped.
+          continue;
+        }
+        const params = { projectId, scope: scopeCursor, pageLimit };
+        let page = firstPage.all(params) as Array<Omit<CoordinationAttentionCandidateV3View, "kind" | "projectId">>;
+        for (;;) {
+          yield page.map(row => ({ ...row, kind, projectId }));
+          if (page.length < pageLimit) break;
+          // A Chat can retire while its current page is yielded.
+          const current = currentScope.get(params) as typeof group | undefined;
+          if (!current || current.skip) break;
+          const { updatedAt, recordId } = page.at(-1)!;
+          page = nextPage.all({ ...params, updatedAt, recordId }) as typeof page;
+        }
+      }
+    }
   }
 
   coordinationAttentionSourceStatus(kind: CoordinationAttentionCandidateKind, projectId: string, recordId: string):

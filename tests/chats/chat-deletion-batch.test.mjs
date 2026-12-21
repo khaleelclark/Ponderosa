@@ -22,8 +22,8 @@ function restorePreAttentionSchema(sqlite) {
     sqlite.exec(`DROP TRIGGER "${name.replaceAll('"', '""')}"`);
   }
   sqlite.exec(`
-    DROP INDEX coordination_requests_project_attention;
-    DROP INDEX coordination_joins_project_attention;
+    DROP INDEX coordination_requests_attention_scope;
+    DROP INDEX coordination_joins_attention_scope;
 CREATE INDEX coordination_requests_attention
   ON coordination_requests(updated_at DESC, id DESC)
   WHERE state IN ('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable');
@@ -31,7 +31,7 @@ CREATE INDEX coordination_joins_attention
   ON coordination_joins(updated_at DESC, id DESC)
   WHERE state IN ('impossible', 'expired');
     DELETE FROM _schema_version WHERE name IN (
-      '0065_project_coordination_attention.sql', '0066_coordination_attention_generations.sql'
+      '0065_project_coordination_attention.sql', '0066_coordination_attention_generations.sql', '0067_coordination_attention_scope.sql'
     );
   `);
 }

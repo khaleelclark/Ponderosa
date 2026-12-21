@@ -83,7 +83,6 @@ import type {
   TerminalActivationV3View,
   CommunicationAttentionActivationCursor,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateV3View,
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
@@ -130,7 +129,6 @@ export type {
   TerminalActivationV3View,
   CommunicationAttentionActivationCursor,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateCursor,
   CoordinationAttentionCandidateKind,
   CoordinationAttentionCandidateV3View,
   SettleUnavailableActivationResult,
@@ -1074,14 +1072,8 @@ export class CoordinationV3Store {
     return this.readModel.coordinationAttentionGeneration(projectId);
   }
 
-  /** Exact canonical records that may still produce an operator-attention
-   * trace, returned in bounded keyset pages. */
-  coordinationAttentionCandidates(
-    projectId: string,
-    limit = 200,
-    cursor?: CoordinationAttentionCandidateCursor,
-  ): CoordinationAttentionCandidateV3View[] {
-    return this.readModel.coordinationAttentionCandidates(projectId, limit, cursor);
+  coordinationAttentionCandidatePages(projectId: string, limit: number): Generator<CoordinationAttentionCandidateV3View[]> {
+    return this.readModel.coordinationAttentionCandidatePages(projectId, limit);
   }
 
   coordinationAttentionSourceStatus(...input: Parameters<CoordinationV3ReadModel["coordinationAttentionSourceStatus"]>) {

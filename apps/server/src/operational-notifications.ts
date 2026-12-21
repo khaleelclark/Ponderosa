@@ -3,13 +3,11 @@ import { outcomeCauseExplanation, type WorkspaceNotificationDto } from "@pondero
 import type {
   AgentStore,
   CommunicationAttentionActivationV3View,
-  CoordinationAttentionCandidateV3View,
   CoordinationV3Store,
   WorkspaceStore,
 } from "@ponderosa/agents";
 import { AgentWorkProjection } from "./routes/agent-work.js";
 import { setImmediate } from "node:timers/promises";
-import Database from "better-sqlite3";
 
 interface OperationalNotificationsContext {
   contextRecoveryRunning?(agentId:string):boolean;
@@ -166,100 +164,30 @@ export function createOperationalNotifications(context: OperationalNotifications
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
   const dirtyCoordinationProjects = new Set<string>();
   const coordinationPasses = new Map<string, Generator<"page" | void> | undefined>();
-  const coordinationCandidateCache = new Map<string, bigint>();
-  let candidateCacheDb: Database.Database | undefined;
-  const cacheCandidatePage = (projectId: string, page: number, candidates: CoordinationAttentionCandidateV3View[]): void => {
-    if (!candidateCacheDb) {
-      const db = new Database("");
-      db.exec(`CREATE TABLE coordination_attention_cache (
-        project_id TEXT NOT NULL, page INTEGER NOT NULL, candidates TEXT NOT NULL,
-        PRIMARY KEY(project_id, page)
-      ) WITHOUT ROWID`);
-      candidateCacheDb = db;
-    }
-    candidateCacheDb.prepare("INSERT OR REPLACE INTO coordination_attention_cache VALUES (?, ?, ?)")
-      .run(projectId, page, JSON.stringify(candidates));
-  };
-  const discardCandidateCache = (projectId: string): void => {
-    coordinationCandidateCache.delete(projectId);
-    candidateCacheDb?.prepare("DELETE FROM coordination_attention_cache WHERE project_id = ?").run(projectId);
-  };
-  const trimCandidateCache = (): void => {
-    if (coordinationCandidateCache.size <= 128) return;
-    for (const projectId of coordinationCandidateCache.keys()) {
-      // A paused pass may still be reading its cached pages.
-      if (coordinationPasses.get(projectId)) continue;
-      discardCandidateCache(projectId);
-      if (coordinationCandidateCache.size <= 128) break;
-    }
-  };
   let activeCoordinationProject: string | undefined;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
   function* coordinationAttentionNotifications(projectId: string | undefined): Generator<"page" | void> {
     const pageSize = 200;
     const generation = projectId ? coordinationV3.coordinationAttentionGeneration(projectId) : undefined;
-    const previous = projectId ? coordinationCandidateCache.get(projectId) : undefined;
-    const cached = previous !== undefined && previous === generation;
-    if (projectId) {
-      if (cached) {
-        coordinationCandidateCache.delete(projectId);
-        coordinationCandidateCache.set(projectId, previous);
-      } else {
-        discardCandidateCache(projectId);
-      }
-    }
-    let cachePage = -1;
-    let foundRetired = false;
-    let candidateCursor: Pick<
-      CoordinationAttentionCandidateV3View,
-      "updatedAt" | "kind" | "recordId"
-    > | undefined;
-    while (projectId) {
-      let candidates: CoordinationAttentionCandidateV3View[];
-      if (cached) {
-        const row = candidateCacheDb?.prepare(`SELECT page, candidates FROM coordination_attention_cache
-          WHERE project_id = ? AND page > ? ORDER BY page LIMIT 1`)
-          .get(projectId, cachePage) as { page: number; candidates: string } | undefined;
-        if (!row) break;
-        cachePage = row.page;
-        candidates = JSON.parse(row.candidates);
-      } else {
-        candidates = coordinationV3.coordinationAttentionCandidates(projectId, pageSize, candidateCursor);
-      }
-      const nonretired: CoordinationAttentionCandidateV3View[] = [];
+    const pages = projectId ? coordinationV3.coordinationAttentionCandidatePages(projectId, pageSize) : [];
+    let seenPage = false;
+    for (const candidates of pages) {
+      if (seenPage) yield "page";
+      seenPage = true;
       for (const candidate of candidates) {
         yield;
         if (coordinationNotificationsStopped) return;
-        if (candidate.projectId !== projectId) continue;
+        if (!projectId || candidate.projectId !== projectId) continue;
         // The page may precede a canonical deletion. Recheck after yielding,
         // in the same synchronous turn that can publish a notice.
         const status = coordinationV3.coordinationAttentionSourceStatus(candidate.kind, projectId, candidate.recordId);
-        if (status === "retired") {
-          foundRetired = true;
-          continue;
-        }
-        nonretired.push(candidate);
         if (status !== "eligible") continue;
         const project = store.getProject(candidate.projectId);
         if (!project) continue;
-        const focusId = `${candidate.kind}:${candidate.recordId}`;
-        const inspector = agentWorkProjection.inspect({
-          projectId: project.id,
-          agentId: candidate.agentId,
-          focusId,
-          limit: 200,
-        });
-        const items = new Map(inspector.items.map((item) => [item.id, item]));
         const candidateRequest = candidate.kind === "request"
           ? coordinationV3.getRequest(candidate.recordId)
           : undefined;
-        // The exact Request/Join owns the outcome; a graph's display state or
-        // unrelated completed Run cannot establish recovery.
-        const trace = inspector.traces.find(entry => entry.itemIds.includes(focusId));
-        const failedWork = items.get(focusId);
-        if (!trace || !failedWork || !["blocked", "failed", "outcome_unknown", "expired", "recipient_unavailable", "impossible"].includes(failedWork.state)) continue;
-        if (trace.itemIds.some(id => items.get(id)?.kind === "decision" && items.get(id)?.state === "pending")) continue;
         const retry = candidateRequest ? coordinationV3.requestRetryStatus(candidateRequest.id) : undefined;
         if ((retry?.recoveryState ?? retry?.successorState) === "completed") continue;
         if (retry?.successorRequestId) continue;
@@ -272,6 +200,21 @@ export function createOperationalNotifications(context: OperationalNotifications
         // explicit recovery or missing owner needs an operator's intervention.
         const operatorRecovery = candidateRequest ? coordinationV3.requestIsOperatorRecovery(candidateRequest.id) : false;
         if (internallyOwned && !operatorRecovery) continue;
+        // Only potentially actionable failures need the broader work graph.
+        const focusId = `${candidate.kind}:${candidate.recordId}`;
+        const inspector = agentWorkProjection.inspect({
+          projectId: project.id,
+          agentId: candidate.agentId,
+          focusId,
+          limit: 200,
+        });
+        const items = new Map(inspector.items.map((item) => [item.id, item]));
+        // The exact Request/Join owns the outcome; a graph's display state or
+        // unrelated completed Run cannot establish recovery.
+        const trace = inspector.traces.find(entry => entry.itemIds.includes(focusId));
+        const failedWork = items.get(focusId);
+        if (!trace || !failedWork || !["blocked", "failed", "outcome_unknown", "expired", "recipient_unavailable", "impossible"].includes(failedWork.state)) continue;
+        if (trace.itemIds.some(id => items.get(id)?.kind === "decision" && items.get(id)?.state === "pending")) continue;
         const failedRequest = failedWork.kind === "request" ? failedWork : undefined;
         const responsibleAgentId = failedRequest?.recipientAgentId ?? failedRequest?.requesterAgentId
           ?? failedWork.agentIds[0] ?? trace.agentIds[0];
@@ -358,41 +301,11 @@ export function createOperationalNotifications(context: OperationalNotifications
           } : {}),
         });
       }
-      if (cached) {
-        // A deletion can retire already cached entries without changing
-        // candidate keys. Drop those entries before the next routine wake.
-        if (!nonretired.length) {
-          candidateCacheDb!.prepare("DELETE FROM coordination_attention_cache WHERE project_id = ? AND page = ?")
-            .run(projectId, cachePage);
-        } else if (nonretired.length !== candidates.length) {
-          cacheCandidatePage(projectId, cachePage, nonretired);
-        }
-        yield "page";
-        continue;
-      }
-      if (nonretired.length && (foundRetired || candidates.length === pageSize)) {
-        cacheCandidatePage(projectId, ++cachePage, nonretired);
-      }
-      if (candidates.length < pageSize) break;
-      const last = candidates.at(-1)!;
-      candidateCursor = {
-        updatedAt: last.updatedAt,
-        kind: last.kind,
-        recordId: last.recordId,
-      };
-      yield "page";
     }
-    if (projectId && coordinationV3.coordinationAttentionGeneration(projectId) !== generation) {
-      discardCandidateCache(projectId);
-      if (activeCoordinationProject === projectId) dirtyCoordinationProjects.add(projectId);
-    } else if (projectId && generation !== undefined && !cached && foundRetired) {
-      // Keep filtered pages in SQLite so a large live set does not force
-      // later passes through retired history or consume unbounded JS heap.
-      coordinationCandidateCache.set(projectId, generation);
-    } else if (projectId && !cached && cachePage >= 0) {
-      discardCandidateCache(projectId);
+    if (projectId && coordinationV3.coordinationAttentionGeneration(projectId) !== generation &&
+        activeCoordinationProject === projectId) {
+      dirtyCoordinationProjects.add(projectId);
     }
-    trimCandidateCache();
     let examined = 0;
     let retiredNoticeUpdated = false;
     const refreshRetiredNotices = () => {
@@ -486,7 +399,6 @@ export function createOperationalNotifications(context: OperationalNotifications
                 if (!coordinationNotificationsStopped) next = pass.next();
               }
             } catch (err) {
-              discardCandidateCache(nextProject);
               context.logError({ err, projectId: nextProject }, "Workflow notification reconciliation failed");
             } finally {
               activeCoordinationProject = undefined;
@@ -511,10 +423,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     for (const pass of coordinationPasses.values()) pass?.return(undefined);
     coordinationPasses.clear();
     dirtyCoordinationProjects.clear();
-    coordinationCandidateCache.clear();
     await coordinationNotificationWork;
-    candidateCacheDb?.close();
-    candidateCacheDb = undefined;
   };
   const reconcileContextRolloverFormatNotifications = (): void => {
     // An episode observes this host's retained handles. After a host restart

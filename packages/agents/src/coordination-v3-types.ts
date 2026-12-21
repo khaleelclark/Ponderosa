@@ -390,11 +390,6 @@ export interface CoordinationAttentionCandidateV3View {
   updatedAt: string;
 }
 
-export type CoordinationAttentionCandidateCursor = Pick<
-  CoordinationAttentionCandidateV3View,
-  "updatedAt" | "kind" | "recordId"
->;
-
 export interface SettleUnavailableActivationResult {
   settled: boolean;
   replayed: boolean;
