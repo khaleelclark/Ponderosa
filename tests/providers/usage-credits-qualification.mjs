@@ -131,17 +131,32 @@ try {
         const codexAuth=async ()=>(await api('GET','/api/engines')).find(item=>item.id==='codex');
         const initial=await codexAuth();
         const clock=Date.now;
-        const beforeProbe=accountReads;
+        const beforeCheck=accountReads;
         const probe={starts:0,result:Promise.withResolvers()};
+        const check=Promise.withResolvers();
         proactiveProbe=probe;
+        identityHold=check;
         try{
-          Date.now=()=>Date.parse(initial.authObservedAt)+26_000;
-          const whilePending=await codexAuth();
+          await page.evaluate(()=>window.dispatchEvent(new Event('visibilitychange')));
+          await until(()=>accountReads>beforeCheck,'older account check started');
+          await balanceText.waitFor({state:'hidden'});
+          let whilePending;
+          try {
+            Date.now=()=>Date.parse(initial.authObservedAt)+26_000;
+            whilePending=await codexAuth();
+          } finally {
+            Date.now=clock;
+          }
           assert.equal(whilePending.authentication,'authenticated');
           assert.equal(whilePending.authObservedAt,initial.authObservedAt);
           assert.equal(probe.starts,1);
+          identityHold=undefined;
+          check.resolve();
+          await balanceText.waitFor();
+          assert.equal(await creditLabel.count(),1);
         }finally{
-          Date.now=clock;
+          identityHold=undefined;
+          check.resolve();
           probe.result.resolve({authenticated:false,status:'unknown',reason:'probe_failed',source:'cli_status'});
         }
         await balanceText.waitFor({state:'hidden',timeout:5_000});
@@ -150,14 +165,14 @@ try {
         const fallback=await codexAuth();
         assert.equal(fallback.authentication,'authenticated');
         assert.equal(fallback.authObservedAt,initial.authObservedAt);
-        const additionalAccountReadsBeforeClearing=accountReads-beforeProbe;
+        const additionalAccountReadsBeforeClearing=accountReads-beforeCheck-1;
         assert.equal(additionalAccountReadsBeforeClearing,0);
         assert.equal(probe.starts,1);
         proactiveProbe=undefined;
         await page.getByRole('button',{name:'Close Provider Usage',exact:true}).click();
         await openUsage();
         await balanceText.waitFor();
-        console.log(JSON.stringify({proactiveUnknownClearedBeforeExpiry:true,cachedAuthPreserved:true,
+        console.log(JSON.stringify({olderCheckFinishedBeforeUnknown:true,proactiveUnknownClearedBeforeExpiry:true,cachedAuthPreserved:true,
           proactiveProbes:probe.starts,additionalAccountReadsBeforeClearing}));
       }
       const beforeIdle=accountReads;

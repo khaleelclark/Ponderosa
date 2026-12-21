@@ -1584,6 +1584,79 @@ test('a proactive Codex auth failure revokes its captured credit proof while pre
   t.diagnostic('2 proactive probes, 1 combined credit revocation, 0 duplicate revocations, 1 quota read');
 });
 
+test('Codex credit authority follows observation start order regardless of completion order', async t => {
+  const { EngineAuthStatusCache } = await import('../../apps/server/dist/engine-auth-cache.js');
+  const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const drain = () => new Promise(resolve=>setImmediate(resolve));
+  const unknown = {authenticated:false,status:'unknown',reason:'probe_failed'};
+  for (const checkStartsFirst of [true,false]) for (const checkFinishesFirst of [true,false]) {
+    const usage = new ProviderUsageCache(process.cwd());
+    const revocations = [];
+    const auth = new EngineAuthStatusCache(undefined, () => {
+      const revoke = usage.captureCreditRevocation();
+      return authenticated => {
+        if (!authenticated && revoke(false)) revocations.push(usage.creditRevocationCursor());
+      };
+    });
+    const identity = {fingerprint:'fixture-account'};
+    const accountHold = Promise.withResolvers();
+    const authHold = Promise.withResolvers();
+    let accountReads = 0, quotaReads = 0, holdAccount = false;
+    const target = {displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login',
+      adapter:{id:'codex', async readProviderUsageAccountIdentity(){
+        ++accountReads;
+        if (holdAccount) await accountHold.promise;
+        return identity;
+      }, async readProviderUsageSnapshot(){
+        ++quotaReads;
+        return {identity,usage:normalizeCodexProviderUsage({}, {rateLimits:{primary:{usedPercent:100},
+          credits:{hasCredits:true,unlimited:false,balance:'12.00'}}})};
+      }}};
+    try {
+      await auth.get('codex',async()=>({authenticated:true,billingMode:'subscription'}));
+      usage.refresh(target,true);
+      await drain();
+      const initial = await usage.read(target);
+      assert.equal(initial.data.credits.balance,'12.00');
+      t.mock.timers.tick(26_000);
+      holdAccount = true;
+      let read;
+      if (checkStartsFirst) read = usage.read(target);
+      auth.refreshBeforeExpiry('codex',()=>authHold.promise);
+      if (!checkStartsFirst) read = usage.read(target);
+      const concurrent = usage.read(target,'stale');
+      if (checkFinishesFirst) {
+        accountHold.resolve();
+        await read;
+      }
+      authHold.resolve(unknown);
+      await drain();
+      accountHold.resolve();
+      const projected = await read;
+      assert.deepEqual(await concurrent,projected,'the same in-flight observation gives both consumers the same result');
+      assert.equal(projected.data.credits?.balance,checkStartsFirst&&!checkFinishesFirst ? undefined : '12.00');
+      assert.equal(revocations.length,checkStartsFirst||!checkFinishesFirst ? 1 : 0);
+      if (revocations.length) {
+        assert.equal(revocations[0].scope,initial.creditsObservation.scope);
+        assert.ok(initial.creditsObservation.order < revocations[0].order);
+        if (projected.creditsObservation) {
+          assert.equal(projected.creditsObservation.order < revocations[0].order,checkStartsFirst);
+        }
+      }
+      assert.equal(auth.snapshot('codex').authenticated,true);
+      assert.equal(accountReads,2);
+      assert.equal(quotaReads,1);
+      t.diagnostic(JSON.stringify({checkStartsFirst,checkFinishesFirst,revocations:revocations.length,
+        projectedCredits:Boolean(projected.data.credits),sharedAccountReads:accountReads-1,additionalQuotaReads:quotaReads-1}));
+    } finally {
+      accountHold.resolve();
+      authHold.resolve(unknown);
+      await usage.shutdown();
+    }
+  }
+});
+
 test('Codex usage verifies the current account even when login status and quota freshness are unchanged', async t => {
   const { ProviderUsageCache } = await import('../../apps/server/dist/provider-usage-cache.js');
   const { parseCodexLoginStatus } = await import('../../packages/engines/dist/auth.js');

@@ -472,11 +472,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const organizationEnvelopeStates = new Map<string, { sessionId: string; hash: string }>();
   let wakeProviderScheduler: (() => void) | undefined;
   let wakeAssistantSetup: (() => void) | undefined;
-  const providerStatusChanged = (engineId?: string, creditsInvalidated = false) => {
+  const providerStatusChanged = (engineId?: string, creditRevokedThrough?: import("@ponderosa/core").ProviderCreditObservationDto) => {
     appendWorkspace({
       type: "provider_status_changed",
       ...(engineId ? { engineId } : {}),
-      ...(creditsInvalidated ? { usageCreditsInvalidated: true, authenticationObserved: true } : {}),
+      ...(creditRevokedThrough ? { usageCreditsInvalidated: true, authenticationObserved: true, creditRevokedThrough } : {}),
     });
     wakeProviderScheduler?.();
     wakeAssistantSetup?.();
@@ -499,14 +499,15 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     providerProcessAuthority.register(handle, { purpose: `${providerId} provider usage` });
   }, (event) => {
     app.log.warn(event, "provider usage retrieval failed");
-  }, () => {
-    appendWorkspace({ type: "provider_status_changed", engineId: "codex", usageCreditsInvalidated: true });
+  }, (creditRevokedThrough) => {
+    appendWorkspace({ type: "provider_status_changed", engineId: "codex", usageCreditsInvalidated: true, creditRevokedThrough });
   });
   const engineAuthStatuses = new EngineAuthStatusCache(providerStatusChanged, (id) => {
     if (id !== "codex") return undefined;
     const revoke = providerUsage.captureCreditRevocation();
     return (authenticated, billingMode) => {
-      providerStatusChanged(id, (!authenticated || billingMode === "api") && revoke(false));
+      const revoked = (!authenticated || billingMode === "api") && revoke(false);
+      providerStatusChanged(id, revoked ? providerUsage.creditRevocationCursor() : undefined);
     };
   });
   const providerEnabled = (engineId: string): boolean => workspace.getPreferences().providerAvailability[engineId] !== false;

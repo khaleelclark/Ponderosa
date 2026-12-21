@@ -108,15 +108,15 @@ const formatCreditBalance = new Intl.NumberFormat(undefined, {
 });
 
 function useCreditAuthorityDeadline(state: ProviderUsageStateDto | undefined, receivedAt: number): number {
-  const { data: invalidatedAt } = useQuery<number>({
-    queryKey: queryKeys.providerUsage.creditInvalidatedAt,
+  const observation = state?.creditsObservation;
+  const { data: revokedThrough } = useQuery<number>({
+    queryKey: queryKeys.providerUsage.creditRevokedThrough(observation?.scope),
     enabled: false,
     initialData: 0,
     staleTime: Infinity,
-    gcTime: Infinity,
   });
   const verifiedAt = state?.creditsVerifiedAt ?? 0;
-  return verifiedAt > (invalidatedAt ?? 0) && receivedAt > 0
+  return observation && observation.order > (revokedThrough ?? 0) && verifiedAt > 0 && receivedAt > 0
     ? Math.min(verifiedAt, receivedAt) + PROVIDER_CREDIT_AUTHORITY_MS
     : 0;
 }

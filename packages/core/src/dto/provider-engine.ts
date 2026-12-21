@@ -237,6 +237,12 @@ export interface ProviderUsageFailureDto {
   runtimeVersion?: string;
 }
 
+/** Observation order is comparable only within one server's usage cache. */
+export interface ProviderCreditObservationDto {
+  scope: string;
+  order: number;
+}
+
 interface ProviderUsageStateBaseDto {
   provider: EngineId;
   displayName: string;
@@ -244,6 +250,7 @@ interface ProviderUsageStateBaseDto {
   refreshing: boolean;
   /** Server time when the current account check began, present only with verified credits. */
   creditsVerifiedAt?: number;
+  creditsObservation?: ProviderCreditObservationDto;
 }
 
 /** One provider's current quota-cache projection. Failed refreshes preserve a

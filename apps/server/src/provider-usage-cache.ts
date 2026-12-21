@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   type Adapter,
   type ProviderUsage,
+  type ProviderCreditObservationDto,
   type ProviderUsageAccountIdentity,
   type ProviderUsageReadOptions,
   PROVIDER_CREDIT_AUTHORITY_MS,
@@ -38,7 +39,7 @@ interface ProviderUsageOperation {
 }
 
 interface CreditAccountCheck {
-  proof: symbol;
+  order: number;
   usageGeneration: number | undefined;
   accountGeneration: number;
   startedAt: number;
@@ -122,7 +123,10 @@ export class ProviderUsageCache {
   private readonly identityChecks = new Set<Promise<ProviderUsageAccountIdentity | undefined>>();
   private creditCheck?: CreditAccountCheck;
   private creditAccountGeneration = 0;
-  private latestCreditProof?: symbol;
+  private readonly creditObservationScope = randomUUID();
+  private creditObservationOrder = 0;
+  private latestCreditProof = 0;
+  private revokedCreditThrough = 0;
   private creditsExposed = false;
   private closed = false;
 
@@ -132,7 +136,7 @@ export class ProviderUsageCache {
     private readonly timeoutMs = 15_000,
     private readonly registerProcess?: (handle: RuntimeProcessHandle, providerId: string) => void,
     private readonly reportFailure?: (event: ProviderUsageFailureEvent) => void,
-    private readonly reportCreditInvalidation?: () => void,
+    private readonly reportCreditInvalidation?: (through: ProviderCreditObservationDto) => void,
   ) {}
 
   async read(
@@ -150,6 +154,7 @@ export class ProviderUsageCache {
     const check = this.checkCreditAccount(target);
     const identity = await check.result;
     if (this.closed || check.accountGeneration !== this.creditAccountGeneration
+      || check.order <= this.revokedCreditThrough
       || check.usageGeneration !== this.generations.get(key) || entry !== this.activeEntry(key)) {
       return this.state(target);
     }
@@ -158,24 +163,27 @@ export class ProviderUsageCache {
       return this.state(target);
     }
     this.creditsExposed = true;
-    this.latestCreditProof = check.proof;
-    return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt });
+    this.latestCreditProof = Math.max(this.latestCreditProof, check.order);
+    return this.state(target, { accountKey: entry.accountKey, verifiedAt: check.startedAt, order: check.order });
   }
 
   private checkCreditAccount(target: ProviderUsageTarget): CreditAccountCheck {
     const usageGeneration = this.generations.get(target.adapter.id);
     const accountGeneration = this.creditAccountGeneration;
     const pending = this.creditCheck;
-    if (pending && pending.usageGeneration === usageGeneration && pending.accountGeneration === accountGeneration) {
+    if (pending && pending.order > this.revokedCreditThrough
+      && pending.usageGeneration === usageGeneration && pending.accountGeneration === accountGeneration) {
       return pending;
     }
 
     // Share only an in-flight observation. A later request must check the
     // account again even while the cached quota itself is still fresh.
     const startedAt = Date.now();
+    const order = ++this.creditObservationOrder;
     const result = this.readAccountIdentity(target, () =>
-      usageGeneration === this.generations.get(target.adapter.id) && accountGeneration === this.creditAccountGeneration);
-    const check = { proof: Symbol(), usageGeneration, accountGeneration, startedAt, result };
+      usageGeneration === this.generations.get(target.adapter.id) && accountGeneration === this.creditAccountGeneration
+      && order > this.revokedCreditThrough);
+    const check = { order, usageGeneration, accountGeneration, startedAt, result };
     this.creditCheck = check;
     this.identityChecks.add(result);
     const settled = () => {
@@ -186,29 +194,38 @@ export class ProviderUsageCache {
     return check;
   }
 
-  /** Bind an authentication probe's eventual refusal to the credit proof it began under. */
+  /** Revoke observations started no later than the authentication probe. */
   captureCreditRevocation(): (publish?: boolean) => boolean {
     const generation = this.creditAccountGeneration;
-    const proof = this.latestCreditProof;
-    return (publish = true) => !this.closed && generation === this.creditAccountGeneration
-      && proof === this.latestCreditProof && this.invalidateCreditAuthority(publish);
+    const order = ++this.creditObservationOrder;
+    return (publish = true) => {
+      if (this.closed || generation !== this.creditAccountGeneration || order <= this.revokedCreditThrough) return false;
+      this.revokedCreditThrough = order;
+      return this.latestCreditProof <= order && this.clearExposedCredits(publish);
+    };
+  }
+
+  creditRevocationCursor(): ProviderCreditObservationDto {
+    return { scope: this.creditObservationScope, order: this.revokedCreditThrough };
   }
 
   invalidateCreditAuthority(publish = true): boolean {
     this.creditAccountGeneration++;
+    this.revokedCreditThrough = this.creditObservationOrder;
     return this.clearExposedCredits(publish);
   }
 
   private clearExposedCredits(publish = true): boolean {
     if (!this.creditsExposed) return false;
     this.creditsExposed = false;
-    if (publish) this.reportCreditInvalidation?.();
+    this.revokedCreditThrough = Math.max(this.revokedCreditThrough, this.latestCreditProof);
+    if (publish) this.reportCreditInvalidation?.(this.creditRevocationCursor());
     return true;
   }
 
   private state(
     target: ProviderUsageTarget,
-    verifiedAccount?: { accountKey: string; verifiedAt: number },
+    verifiedAccount?: { accountKey: string; verifiedAt: number; order: number },
   ): ProviderUsageStateDto {
     const staticFailureCode: ProviderUsageFailureCode | undefined = !target.enabled
       ? "provider_disabled"
@@ -264,10 +281,14 @@ export class ProviderUsageCache {
             : {}),
         }
       : undefined;
+    const creditProof = data?.credits && verifiedAccount ? {
+      creditsVerifiedAt: verifiedAccount.verifiedAt,
+      creditsObservation: { scope: this.creditObservationScope, order: verifiedAccount.order },
+    } : {};
     if (data && entry?.failure) {
       return {
         ...base,
-        ...(data.credits && verifiedAccount ? { creditsVerifiedAt: verifiedAccount.verifiedAt } : {}),
+        ...creditProof,
         status: "stale",
         data: { ...data, stale: true },
         retrievedAt: data.fetchedAt,
@@ -277,7 +298,7 @@ export class ProviderUsageCache {
     if (data) {
       return {
         ...base,
-        ...(data.credits && verifiedAccount ? { creditsVerifiedAt: verifiedAccount.verifiedAt } : {}),
+        ...creditProof,
         status: "fresh", data, retrievedAt: data.fetchedAt,
       };
     }
@@ -310,6 +331,7 @@ export class ProviderUsageCache {
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
     const creditAccountGeneration = this.creditAccountGeneration;
+    const creditObservationOrder = key === "codex" ? ++this.creditObservationOrder : 0;
     const startedAt = Date.now();
     let observedIdentity: { fingerprint: string; accountLabel?: string } | undefined;
     const observeIdentity = (
@@ -365,7 +387,8 @@ export class ProviderUsageCache {
         this.activeAccounts.set(key, identity.fingerprint);
         const reading = usage;
         const projected = projectProviderUsage(reading, target.adapter.id);
-        if (key === "codex" && creditAccountGeneration !== this.creditAccountGeneration) {
+        if (key === "codex" && (creditAccountGeneration !== this.creditAccountGeneration
+          || creditObservationOrder <= this.revokedCreditThrough)) {
           delete projected.credits;
           delete projected.rateLimitReachedType;
         }

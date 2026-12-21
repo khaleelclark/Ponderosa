@@ -810,12 +810,10 @@ export function useWorkspaceStream(
       const changesPhaseEvidence = workspaceAgentEventChangesPhase(event)
         || event.type === "coordination_changed"
         || (event.type === "notification_changed" && Boolean(event.decisionId));
-      if (event.type === "provider_status_changed" && event.usageCreditsInvalidated) {
-        const at = Date.parse(envelope.ts);
-        if (Number.isFinite(at)) {
-          queryClient.setQueryData<number>(queryKeys.providerUsage.creditInvalidatedAt,
-            current => Math.max(current ?? 0, at));
-        }
+      if (event.type === "provider_status_changed" && event.creditRevokedThrough) {
+        const { scope, order } = event.creditRevokedThrough;
+        queryClient.setQueryData<number>(queryKeys.providerUsage.creditRevokedThrough(scope),
+          current => Math.max(current ?? 0, order));
       }
       if (reconciliation.gap && !awaitingRecovery) beginRecovery();
       if (reconciliation.gap || envelope.replayed || changesPhaseEvidence) {
