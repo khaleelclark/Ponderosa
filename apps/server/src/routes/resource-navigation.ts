@@ -76,6 +76,7 @@ function workflowPath(store: AgentStore, url: URL): string | undefined {
     if (nestedChat && nestedChat !== chat.id || nestedAgent && agentOwner(store, nestedAgent)?.id !== chat.id) return;
   }
   if (!query.has("branch")) query.set("branch", branchId);
+  if (chat && !stepId && !query.has("tab")) query.set("tab", "chats");
   return url.pathname + url.search + url.hash;
 }
 

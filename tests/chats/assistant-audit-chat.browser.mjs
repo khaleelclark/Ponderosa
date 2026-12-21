@@ -68,6 +68,10 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
         ['Unavailable workflow link','/branches?branch='+randomUUID()+'&tab=workflow'],
         ['Run without owner link','branches?execution='+executionId],
         ['Ponderosa Branding','/chat/'+core.id,corePath],
+        ['Branch Chat without tab',`/branches?chat=${chat.id}`,`/branches?chat=${chat.id}&branch=${branchId}&tab=chats`],
+        ['Branch Chat with explicit Workflow tab',base+`&tab=workflow&chat=${chat.id}`],
+        ['Branch Chat with conflicting owner',`/branches?chat=${chat.id}&branch=${randomUUID()}`,null,'Workflow unavailable.'],
+        ['Branch Chat with conflicting execution',`/branches?chat=${chat.id}&execution=${executionId}`,null,'Workflow unavailable.'],
         ['Branding canonical Chat',origin+located.href+'?view=team',corePath+'?view=team'],
         ['Legacy project Chat',`/projects/${core.projectId}?chat=${core.id}&view=agents`,corePath+'?view=agents'],
         ['Workspace Agent',work.agentHref],
@@ -233,11 +237,19 @@ for(const width of (process.env.PONDEROSA_AUDIT_WIDTH?[Number(process.env.PONDER
           const step=new URL(href,origin).searchParams.get('step');
           await tray.getByText('Step visit ID '+step,{exact:true}).waitFor();
         }
-        if(index===3){
-          await page.locator('input[title="Audit fixture Chat"]:visible').waitFor();
+        if(index===3 || label==='Branch Chat without tab'){
+          const chatTitle=page.locator('input[title="Audit fixture Chat"]:visible');
+          await chatTitle.waitFor();
           await editor.waitFor();
+          if(label==='Branch Chat without tab'){
+            await page.reload();
+            await page.waitForURL(origin+canonical);
+            await chatTitle.waitFor();
+            await editor.waitFor();
+          }
         }
         await page.goBack();
+        await page.waitForURL(assistantUrl);
         await editor.waitFor();
         await page.waitForFunction(text=>document.querySelector('.composer-editor-input').textContent===text,retained);
         await page.getByRole('button',{name:/Remove audit-fixture/}).waitFor();
