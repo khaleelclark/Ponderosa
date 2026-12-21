@@ -204,9 +204,20 @@ export type ContextUsageLogEvent = Extract<AgentEvent, { type: "context_usage" }
   providerCommand?: { name: "compact"; executionId: string; fencingToken: number; invocationId: string };
 };
 
+/** Internal receipt for a native final snapshot on the exact acknowledged Run. */
+interface ProviderFinalResultEvent {
+  type: "provider_final_result";
+  executionId: string;
+  fencingToken: number;
+  injectionId: string;
+  providerTurnId: string;
+  text: string;
+  outputHash: string;
+}
+
 /** Anything that can be appended to an agent's `events.jsonl`. */
 export type LogEvent = import("@ponderosa/core").MemoryChangedEvent | import("@ponderosa/core").VoiceReplyEvent | UserMessageEvent | SessionResetEvent | SessionSnapshotEvent | ContextRolloverSessionAcceptedEvent | ContinuationHandoffEvent | ContinuationHandoffConsumedEvent | CommunicationProjectionEvent | CompactionHistoryRetrievalEvent | AgentLifecycleEvent | CoordinationV3ChangedEvent | GeneratedArtifactEvent | ArtifactVisibilityEvent |
-  AgentOutputEvent | TurnDoneLogEvent | ContextRolloverTriggeredEvent | ContextUsageLogEvent |
+  AgentOutputEvent | ProviderFinalResultEvent | TurnDoneLogEvent | ContextRolloverTriggeredEvent | ContextUsageLogEvent |
   (Extract<AgentEvent, { type: "work_start" }> & { executionId: string; nativeRuntimeSetting?: true }) |
   (Extract<AgentEvent, { type: "tool_call" | "tool_result" }> & { nativeRuntimeSetting?: true }) | Exclude<AgentEvent, { type: "text" | "reasoning" | "turn_done" | "response_text" | "work_start" | "context_usage" }> | AgentExecutionDeltaEvent;
 

@@ -129,6 +129,7 @@ export function projectEvent(
 
     case "text":
     case "agent_output":
+    case "provider_final_result":
       // Ordinary runtime output is execution data, never an inferred message.
       break;
 

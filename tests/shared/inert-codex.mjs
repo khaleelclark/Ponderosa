@@ -40,7 +40,7 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
   adapter:new CodexAdapter({bin,killGraceMs:100}),
   async requests(){try{const data=await readFile(log,'utf8'),end=data.lastIndexOf('\n');return end<0?[]:data.slice(0,end).split('\n').filter(Boolean).map(line=>JSON.parse(line));}catch(error){if(error.code==='ENOENT')return [];throw error;}},
   async sendTool(tool,args,options={}){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({tool,arguments:args,...options}));await rename(temporary,command);},
-  async sendPartialAnswer(partialAnswer){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({partialAnswer}));await rename(temporary,command);},
+  async sendPartialAnswer(partialAnswer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({partialAnswer,threadId}));await rename(temporary,command);},
   async sendWorkResult(workResult){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({workResult}));await rename(temporary,command);},
   async sendAnswer(answer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({answer,threadId}));await rename(temporary,command);},
   async releaseThread(){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({releaseThread:true}));await rename(temporary,command);},

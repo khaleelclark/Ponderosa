@@ -29,7 +29,7 @@ import {
   publicProviderFailureSummary,
   safeProviderConnectionUrl,
 } from "@ponderosa/core";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   AgentEventPersistenceError,
   CapabilityPolicyStore,
@@ -315,7 +315,7 @@ export function startProviderRunExecution(
       | "context_rollover_boundary" | undefined;
     let finalText = "";
     let finalAnswer: string | undefined;
-    let finalResultSnapshot: string | undefined;
+    let finalResultSnapshot: {text:string;providerTurnId:string;injectionId:string} | undefined;
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
     let v3PromptInjected = false;
@@ -1291,7 +1291,10 @@ export function startProviderRunExecution(
             const receivedAt = new Date().toISOString();
             if (event.kind === "complete" && event.phase === "final_answer") {
               finalAnswer = Buffer.byteLength(event.text) <= LONG_TEXT_MAX_UTF8_BYTES ? event.text : undefined;
-              finalResultSnapshot = event.finalSnapshot ? finalAnswer : undefined;
+              const injection = event.finalSnapshot && v3PromptInjected
+                ? coordinationV3.latestAcknowledgedPromptInjection(runId) : undefined;
+              finalResultSnapshot = injection?.id === v3InjectionId && injection?.kind === "turn" && finalAnswer
+                ? {text:finalAnswer,providerTurnId:event.providerTurnId,injectionId:injection.id} : undefined;
             }
             if (!await validateVoiceReplyContext()) continue;
             if (activeRun.voiceReply && coordinationV3.latestAcknowledgedSteeringInjection(runId) !== activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate()) {
@@ -1919,10 +1922,21 @@ export function startProviderRunExecution(
             text: finalText.trimEnd(),
             sourceSeqStart: firstTextSeq,
             sourceSeqEnd: lastTextSeq,
-            ...(v3PromptInjected && activeRun.observedProviderTerminalStatus === "completed" &&
-              finalResultSnapshot === finalText ? { finalResult: true } : {}),
           });
           publish(agent.id, output);
+        }
+        if (!rolloverSucceeded && !suppressRolloverHandoffOutput && !schedulerCancelled && !runError &&
+            finalResultSnapshot?.text.trim() && activeRun.observedProviderTerminalStatus === "completed" &&
+            activeRun.v3SchedulerRunId === runId && activeRun.v3FencingToken !== undefined &&
+            coordinationV3.latestAcknowledgedPromptInjection(runId)?.id === finalResultSnapshot.injectionId &&
+            store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+              JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='request'
+              JOIN branch_attempts attempt ON attempt.request_id=source.source_id
+              WHERE attached.run_id=? AND attempt.state='waiting' AND attempt.cancel_requested=0`).get(runId)) {
+          store.appendEvent(agent.id, {
+            type:"provider_final_result",executionId:runId,fencingToken:activeRun.v3FencingToken,
+            ...finalResultSnapshot,outputHash:createHash("sha256").update(finalResultSnapshot.text).digest("hex"),
+          });
         }
         terminalLifecycle = store.appendEvent(agent.id, {
           type: "agent_lifecycle",

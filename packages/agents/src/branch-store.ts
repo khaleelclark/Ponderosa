@@ -50,7 +50,7 @@ import type Database from "better-sqlite3";
 import {realpathSync,statSync,accessSync,constants as fsConstants} from "node:fs";
 import {
   BranchValidationError, CAPABILITY_IDS, BRANCH_RESOURCE_RETIREMENT_ACTION_PROVENANCE,
-  TERMINAL_REQUEST_STATES, type ProjectSort, type BranchConfiguration, type BranchRuntimeOutcome, type BranchDefinition, type BranchStep, type BranchBindings, type BranchDto,
+  LONG_TEXT_MAX_UTF8_BYTES, TERMINAL_REQUEST_STATES, type ProjectSort, type BranchConfiguration, type BranchRuntimeOutcome, type BranchDefinition, type BranchStep, type BranchBindings, type BranchDto,
   type BranchExecutionDto, type BranchExecutionDetailDto, type BranchExecutionActionsDto, type BranchGateDto, type BranchStepExecutionDto, type BranchHomeExecutionDto, type BranchResult, type BranchVersionDto,
   type DeployBranchRequest, type RuntimeProcessIdentity, type CommunicationEvent,
   type BranchDeploymentPreviewDto, type AgentPortablePackageDto, type ImportAgentPackageResponse, type TriggerSourceConfig, type CoordinationRequestState, type WorkspaceEvent, type BranchGateResolution, type BranchIntervention,
@@ -3983,11 +3983,9 @@ export class BranchStore {
     const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,executionId);
     const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
     if(step?.kind!=='agent')return;
-    // Work log segments lack per-Request attribution. Require one submitted Request and a complete output receipt.
+    // Both forms of evidence require one exclusive, acknowledged Request.
     const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
-        output.first_seq AS outputSeq,output.last_seq AS outputEnd,source.agent_id AS agentId,
-        json_extract(receipt.payload_json,'$.text') AS outputText,
-        json_type(receipt.payload_json,'$.finalResult')='true' AS finalResult
+        source.agent_id AS agentId,source.fencing_token AS fence,source.terminal_at AS terminalAt
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
@@ -3999,19 +3997,9 @@ export class BranchStore {
           ELSE 'agent:'||request.recipient_agent_id END
       JOIN scheduler_runs source ON source.id=json_extract(report.payload_json,'$.resultRepair.sourceRunId')
         AND source.project_id=report.project_id AND source.agent_id=report.agent_id AND source.scope_key=report.scope_key
-      JOIN provider_inputs packet ON packet.scheduler_run_id=source.id AND packet.agent_id=source.agent_id
-        AND packet.project_id=source.project_id
-      JOIN run_output_segments output ON output.agent_id=source.agent_id AND output.execution_id=packet.execution_id
-        AND output.event_type='text'
-      JOIN events receipt ON receipt.agent_id=source.agent_id AND receipt.type='agent_output'
-        AND receipt.seq>output.last_seq AND json_extract(receipt.payload_json,'$.executionId')=packet.execution_id
-        AND json_extract(receipt.payload_json,'$.sourceSeqStart')=output.first_seq
-        AND json_extract(receipt.payload_json,'$.sourceSeqEnd')=output.last_seq
-        AND length(CAST(json_extract(receipt.payload_json,'$.text') AS BLOB))=output.canonical_utf8_bytes
+      JOIN provider_inputs packet ON packet.scheduler_run_id=source.id AND packet.execution_id=source.id
+        AND packet.agent_id=source.agent_id AND packet.project_id=source.project_id
       WHERE execution.id=? AND step.id=? AND execution.cancel_requested=0 AND attempt.cancel_requested=0
-        AND NOT EXISTS(SELECT 1 FROM run_output_segments fragment
-          WHERE fragment.agent_id=output.agent_id AND fragment.execution_id=output.execution_id
-            AND fragment.event_type='text' AND fragment.first_seq<>output.first_seq)
         AND step.state='waiting' AND attempt.state='waiting' AND request.state IN ('open','in_progress')
         AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
         AND json_extract(report.payload_json,'$.requestId')=request.id
@@ -4052,21 +4040,61 @@ export class BranchStore {
               JOIN scheduler_runs run ON run.id=held.run_id WHERE held.activation_id=handoff.id
                 AND (run.terminal_at IS NULL OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}))))
       LIMIT 2`,executionId,stepExecutionId);
-    if(rows.length!==1||!Number.isSafeInteger(rows[0]?.outputSeq))return;
-    const {requestId,sourceRunId,reportId,outputSeq,outputEnd,agentId,outputText}=rows[0]!;
-    if(typeof outputText!=='string')return;
+    if(rows.length!==1)return;
+    const {requestId,sourceRunId,reportId,agentId,fence,terminalAt}=rows[0]!;
+    const native=this.rows(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
+        json_extract(receipt.payload_json,'$.outputHash') AS outputHash,
+        delivery.id IS NOT NULL AND receipt.created_at>=delivery.acknowledged_at AND receipt.created_at<=?
+          AND json_extract(receipt.payload_json,'$.fencingToken')=?
+          AND json_type(receipt.payload_json,'$.providerTurnId')='text'
+          AND length(json_extract(receipt.payload_json,'$.providerTurnId')) BETWEEN 1 AND 512
+          AND (delivery.provider_turn_id IS NULL OR delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId')) AS valid
+      FROM events receipt LEFT JOIN scheduler_prompt_injections delivery
+        ON delivery.id=json_extract(receipt.payload_json,'$.injectionId') AND delivery.run_id=?
+        AND delivery.kind='turn' AND delivery.state='acknowledged'
+      WHERE receipt.agent_id=? AND receipt.type='provider_final_result'
+        AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`,
+      terminalAt,fence,sourceRunId,agentId,sourceRunId);
+    const proof=native.length===0
+      ? this.savedWorkLogResult(agentId,sourceRunId)
+      : native.length===1&&native[0]?.valid ? native[0] : undefined;
+    if(!proof||!Number.isSafeInteger(proof.outputSeq)||typeof proof.text!=='string')return;
     let text:string;
-    try{text=branchRequestResultText(outputText);}catch{return;}
-    if(!text.trim()||text!==outputText)return;
+    try{text=branchRequestResultText(proof.text);}catch{return;}
+    if(!text.trim()||text!==proof.text)return;
+    const outputHash=createHash('sha256').update(text).digest('hex');
+    if(native.length&&proof.outputHash!==outputHash)return;
+    return {requestId,sourceRunId,reportId,outputSeq:proof.outputSeq,text,outputHash,
+      finalResult:native.length===1,canComplete:!step.requireUserCommunication};
+  }
+
+  private savedWorkLogResult(agentId:string,sourceRunId:string):Row|undefined {
+    const receipts=this.rows(`SELECT output.first_seq AS outputSeq,output.last_seq AS outputEnd,
+        output.raw_utf8_bytes AS rawBytes,json_extract(receipt.payload_json,'$.text') AS text
+      FROM run_output_segments output JOIN events receipt ON receipt.agent_id=output.agent_id
+        AND receipt.type='agent_output' AND receipt.seq>output.last_seq
+        AND json_extract(receipt.payload_json,'$.executionId')=output.execution_id
+        AND json_extract(receipt.payload_json,'$.sourceSeqStart')=output.first_seq
+        AND json_extract(receipt.payload_json,'$.sourceSeqEnd')=output.last_seq
+        AND length(CAST(json_extract(receipt.payload_json,'$.text') AS BLOB))=output.canonical_utf8_bytes
+      WHERE output.agent_id=? AND output.execution_id=? AND output.event_type='text'
+        AND output.raw_utf8_bytes BETWEEN 1 AND ?
+        AND NOT EXISTS (SELECT 1 FROM run_output_segments fragment WHERE fragment.agent_id=output.agent_id
+          AND fragment.execution_id=output.execution_id AND fragment.event_type='text' AND fragment.first_seq<>output.first_seq)
+      LIMIT 2`,agentId,sourceRunId,LONG_TEXT_MAX_UTF8_BYTES);
+    const output=receipts[0];
+    if(receipts.length!==1||!output)return;
     const deltas=this.rows(`SELECT seq,json_extract(payload_json,'$.delta') AS delta FROM events
       WHERE agent_id=? AND seq BETWEEN ? AND ? AND type='text'
         AND json_extract(payload_json,'$.executionId')=?
         AND length(CAST(json_extract(payload_json,'$.delta') AS BLOB))<=?
-      ORDER BY seq LIMIT 8193`,agentId,outputSeq,outputEnd,sourceRunId,Buffer.byteLength(text));
-    if(deltas.length>8192||deltas[0]?.seq!==outputSeq||deltas.at(-1)?.seq!==outputEnd||
-      deltas.some(row=>typeof row.delta!=='string')||deltas.map(row=>row.delta).join('')!==text)return;
-    return {requestId,sourceRunId,reportId,outputSeq,text,outputHash:createHash('sha256').update(text).digest('hex'),
-      finalResult:rows[0]!.finalResult===1,canComplete:!step.requireUserCommunication};
+      ORDER BY seq LIMIT 8193`,agentId,output.outputSeq,output.outputEnd,sourceRunId,output.rawBytes);
+    if(deltas.length>8192||deltas[0]?.seq!==output.outputSeq||deltas.at(-1)?.seq!==output.outputEnd||
+      deltas.some(row=>typeof row.delta!=='string'))return;
+    const raw=deltas.map(row=>row.delta).join('');
+    // Historic Work log receipts trim display separators at the end only.
+    if(Buffer.byteLength(raw)!==output.rawBytes||raw.trimEnd()!==output.text)return;
+    return output;
   }
 
   recoverSavedResult(executionId:string,stepExecutionId:string,input:{commandKey:string;expectedRevision:number;

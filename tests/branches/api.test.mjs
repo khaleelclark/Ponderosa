@@ -1148,12 +1148,13 @@ test('a scheduled Branch exposes the exact pending tool approval and future turn
 });
 
 for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain',
- 'progress_only', 'required_communication', 'long_10001', 'long_14999', 'over_inline_limit']) {
+ 'progress_only', 'required_communication', 'long_10001', 'long_14999', 'over_inline_limit', 'native_codex_final', 'native_codex_commentary_then_final']) {
  const temporaryResult = fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
   fault==='over_inline_limit'?'x'.repeat(15000):'Lifecycle test complete.';
+ const nativeCodex=fault.startsWith('native_codex');
  const needsReview=['submission_uncertain','progress_only','required_communication','over_inline_limit'].includes(fault);
  test(`temporary Branch result-only recovery (${fault})`, {timeout:40000}, async t => {
-  let store, prior, allowRecovery = !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
+  let store, native, prior, allowRecovery = !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
   const turns = [];
   const recover = BranchStore.prototype.recoverExactResult;
   t.mock.method(BranchStore.prototype,'recoverExactResult',function(...args) {
@@ -1209,6 +1210,20 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
        ?{action:'retry',maxAttempts:2,delayMs:0}:{action:'stop'}}},
     bindings:{agents:{},directories:{},engines:{codex:'codex'}}});
    const execution = await post(`/api/branches/${owner.id}/executions`,{input:'Lifecycle test',occurrenceKey:randomUUID()});
+   if(nativeCodex){
+    const turn=await until(async()=> (await native.requests()).find(row=>row.method==='turn/start'),'native Codex Branch turn');
+    if(fault==='native_codex_commentary_then_final'){
+     await native.sendPartialAnswer('Checking the original work.',turn.params.threadId);
+     await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND instr(json_extract(payload_json,'$.delta'),?)>0")
+      .get('Checking the original work.'),'native commentary arrives before the final snapshot');
+    }
+    await native.sendAnswer(temporaryResult,turn.params.threadId);
+    const {payload_json}=await until(()=>store.sqlite.prepare("SELECT payload_json FROM events WHERE type='agent_output'").get(),'rendered Work log receipt');
+    const raw=store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND json_extract(payload_json,'$.delta')=?")
+      .get(temporaryResult+'\n\n');
+    assert.ok(raw,'native adapter added Work log separators');
+    assert.equal(JSON.parse(payload_json).text.includes('Checking the original work.'),fault==='native_codex_commentary_then_final');
+   }
    const url = `/api/branch-executions/${execution.id}`;
    const read = async () => f.ok(await f.api('GET',url));
    if (!allowRecovery) {
@@ -1240,7 +1255,7 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      bad("DELETE FROM provider_inputs WHERE scheduler_run_id=?",prior.runId);
      bad("DELETE FROM host_lifecycle_commits WHERE kind='provider-process-registration' AND json_extract(receipt_json,'$.runId')=?",prior.sourceRunId);
      bad("UPDATE scheduler_runs SET fencing_token=fencing_token+1000 WHERE id=?",prior.sourceRunId);
-     const wrong = db.prepare("SELECT seq FROM events WHERE type='agent_output' AND json_extract(payload_json,'$.executionId')=?").get(prior.sourceRunId);
+     const wrong = db.prepare("SELECT seq FROM events WHERE type='provider_final_result' AND json_extract(payload_json,'$.executionId')=?").get(prior.sourceRunId);
      const saved = new BranchStore(db,new CoordinationV3Store(db));
      const detail=await read();
      assert.equal(saved.savedResultCandidate(execution.id,detail.steps[0].id)?.text,temporaryResult);
@@ -1251,6 +1266,15 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
       assert.equal(saved.savedResultCandidate(execution.id,detail.steps[0].id),undefined);
       throw rollback;
      })(),error=>error===rollback);
+     for(const field of ['injectionId','fencingToken']){
+      assert.throws(()=>db.transaction(()=>{
+       db.prepare("UPDATE events SET payload_json=json_set(payload_json,?,?) WHERE agent_id=? AND seq=?")
+        .run('$.'+field,'foreign',prior.agentId,wrong.seq);
+       assert.equal(saved.savedResultCandidate(execution.id,detail.steps[0].id),undefined);
+       throw rollback;
+      })(),error=>error===rollback);
+     }
+
     }
     allowRecovery=true;
    }
@@ -1298,7 +1322,8 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
     const resource = store.sqlite.prepare('SELECT * FROM branch_resources WHERE execution_id=?').get(execution.id);
     return resource?.state === 'retired' && resource;
    }, 'temporary resource retired');
-   assert.equal(turns.length,1,'no replay, reporting provider, or extra tool effects');
+   assert.equal(nativeCodex?(await native.requests()).filter(row=>row.method==='turn/start').length:turns.length,1,
+    'no replay, reporting provider, or extra tool effects');
    await f.reopen();
    assert.deepEqual((await read()).sealedResults,done.sealedResults);
    const stepEvidence = f.ok(await f.api('GET',`${url}/steps/${done.steps[0].id}/evidence`));
@@ -1335,7 +1360,9 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
     assert.equal(terminal.recovery.mode,'exact_saved_output');
     assert.equal(terminal.recovery.reviewedBy,undefined);
    }
-  }, {storeFactory:root => (store = new AgentStore(root)), providerRunPlan:({input}) => {
+  }, {storeFactory:root => (store = new AgentStore(root)),
+   ...(nativeCodex?{nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter}:{}),
+   providerRunPlan:({input}) => {
    turns.push(input.prompt);
    assert.equal(turns.length,1,'an unscoped provider turn must never be used as repair');
    return {output:false,run:async (s,_input,turn) => {
@@ -1343,7 +1370,8 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
      return;
     }
-    s.events.push({type:'text',delta:temporaryResult,...(fault==='progress_only'?{presentation:'progress'}:{})});
+    s.events.push({type:'text',delta:fault==='progress_only'?temporaryResult+'\n\n':temporaryResult,
+     ...(fault==='progress_only'?{presentation:'progress'}:{})});
     s.events.push({type:'response_text',kind:'complete',phase:'final_answer',text:temporaryResult,
      providerTurnId:turn.turnId,itemId:'answer',...(fault==='progress_only'?{}:{finalSnapshot:true})});
    }};
