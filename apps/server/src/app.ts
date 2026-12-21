@@ -283,6 +283,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     const change = event.event;
     reconcileAssistantTasks(change);
     if (((change.type === "notification_changed" && change.decisionId) ||
+         (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
       void scheduleCoordinationAttentionNotifications(change.projectId);
     }
@@ -1055,6 +1056,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     processAgentDeletionCleanup,
     commitAgentDeletion,
   } = createAgentDeletionAuthority({
+    onDeletionCommitted: projectId => { void scheduleCoordinationAttentionNotifications(projectId); },
     purgeAgentMemory:receipt=>localMemoryFor(app)?.purgeAgents(receipt)??Promise.resolve(),
     opts,
     store,
@@ -1251,6 +1253,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       projectCommunicationToAgentAudit(agentId, event, renderedText, attachments),
   });
   const { processConversationDeletionCleanup } = createConversationDeletionAuthority({
+    onDeletionCommitted: projectId => { void scheduleCoordinationAttentionNotifications(projectId); },
     purgeChatMemory:id=>localMemoryFor(app)?.purgeChat(id)??Promise.resolve(),
     closeChatBrowsers: async conversationId => {
       await browserSessions.closeChat(conversationId, "chat_deleted", [projectBrowserSessions]);

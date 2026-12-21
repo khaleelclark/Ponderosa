@@ -257,6 +257,7 @@ export class WorkspaceStore {
   private readonly notifications = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly notificationsByWork = new Map<string, WorkspaceNotificationDto>();
+  private readonly openCoordinationAttentionById = new Map<string, WorkspaceNotificationDto>();
   private readonly openOperationalNotificationsByDedupeKey = new Map<string, WorkspaceNotificationDto>();
   private readonly activeNotifications: WorkspaceNotificationDto[] = [];
   private notificationOpenActionCount = 0;
@@ -380,6 +381,7 @@ export class WorkspaceStore {
   private unlinkNotificationIndexes(current: WorkspaceNotificationDto): void {
     this.updateNotificationSearchIndex(current, false);
     this.removeActiveNotification(current);
+    this.openCoordinationAttentionById.delete(current.id);
     if (current.dedupeKey && this.notificationsByDedupeKey.get(current.dedupeKey)?.id === current.id) {
       this.notificationsByDedupeKey.delete(current.dedupeKey);
     }
@@ -415,6 +417,9 @@ export class WorkspaceStore {
       }
     }
     if (item.dedupeKey) this.notificationsByDedupeKey.set(item.dedupeKey, item);
+    if (item.dedupeKey?.startsWith("coordination-attention:") && (item.status ?? "open") === "open") {
+      this.openCoordinationAttentionById.set(item.id, item);
+    }
     if (item.kind === "operational" && item.dedupeKey && (item.status ?? "open") === "open") {
       this.openOperationalNotificationsByDedupeKey.set(item.dedupeKey, item);
     }
@@ -1788,7 +1793,7 @@ export class WorkspaceStore {
   }
 
   forEachCoordinationNotification(visitor: (item: WorkspaceNotificationDto) => void): void {
-    for (const [key, item] of this.notificationsByDedupeKey) if (key.startsWith("coordination-attention:") && (item.status ?? "open") === "open") visitor(item);
+    for (const item of this.openCoordinationAttentionById.values()) visitor(item);
   }
 
   getNotificationByDedupeKey(key: string) { return this.notificationsByDedupeKey.get(key); }

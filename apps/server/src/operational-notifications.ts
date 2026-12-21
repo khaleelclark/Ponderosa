@@ -176,10 +176,15 @@ export function createOperationalNotifications(context: OperationalNotifications
       const candidates = coordinationV3.coordinationAttentionCandidates(
         pageSize,
         candidateCursor,
+        projectId,
       );
       for (const candidate of candidates) {
         yield;
+        if (coordinationNotificationsStopped) return;
         if (projectId && candidate.projectId !== projectId) continue;
+        // The page may precede a canonical deletion. Recheck after yielding,
+        // in the same synchronous turn that can publish a notice.
+        if (coordinationV3.coordinationAttentionSourceStatus(candidate.kind, candidate.projectId, candidate.recordId) !== "eligible") continue;
         const project = store.getProject(candidate.projectId);
         if (!project) continue;
         const focusId = `${candidate.kind}:${candidate.recordId}`;
@@ -316,6 +321,14 @@ export function createOperationalNotifications(context: OperationalNotifications
       yield;
       if (coordinationNotificationsStopped || (projectId && dirtyCoordinationProjects.has(projectId))) return;
       const work = notification.workContext;
+      const retired = notification.projectId && (work?.kind === "request" || work?.kind === "join") &&
+        coordinationV3.coordinationAttentionSourceStatus(work.kind, notification.projectId, work.recordId) === "retired";
+      if (retired) {
+        const cursor = workspace.cursor();
+        workspace.setNotificationStatus(notification.id, "resolved");
+        publishWorkspaceSince(cursor);
+        continue;
+      }
       let resolved = false, internal = !work;
       if (work?.kind === "request") {
         const request = coordinationV3.getRequest(work.recordId);
@@ -422,6 +435,14 @@ export function createOperationalNotifications(context: OperationalNotifications
     });
   };
   const reconcileProjectDeletionOperationalNotifications = (): void => {
+    workspace.forEachOpenOperationalNotification("agent-deletion:", notification => {
+      const match = notification.dedupeKey?.match(/^agent-deletion:([^:]+):cleanup-pending$/u);
+      if (!match || !notification.projectId) return;
+      const done = store.sqlite.prepare(`SELECT 1 FROM agent_deletion_receipts
+        WHERE id = ? AND project_id = ? AND storage_cleanup_completed = 1 AND server_cleanup_completed = 1`)
+        .get(match[1], notification.projectId);
+      if (done) resolveOperationalNotification(notification.dedupeKey!);
+    });
     for (const receipt of store.listPendingProjectDeletionReceipts()) {
       createOperationalNotification({
         dedupeKey: `project-deletion:${receipt.projectId}`,

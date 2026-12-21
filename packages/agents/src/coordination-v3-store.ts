@@ -1075,8 +1075,13 @@ export class CoordinationV3Store {
   coordinationAttentionCandidates(
     limit = 200,
     cursor?: CoordinationAttentionCandidateCursor,
+    projectId?: string,
   ): CoordinationAttentionCandidateV3View[] {
-    return this.readModel.coordinationAttentionCandidates(limit, cursor);
+    return this.readModel.coordinationAttentionCandidates(limit, cursor, projectId);
+  }
+
+  coordinationAttentionSourceStatus(...input: Parameters<CoordinationV3ReadModel["coordinationAttentionSourceStatus"]>) {
+    return this.readModel.coordinationAttentionSourceStatus(...input);
   }
 
   /** Loads one scoped Request and its canonical update history on demand. */

@@ -55,6 +55,7 @@ type AgentDeletionAuthorityContext =
     contextCursors: ContextCursorStore;
     appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): WorkspaceEventEnvelope;
     publishWorkspaceSince(cursor: number): void;
+    onDeletionCommitted?(projectId: string): void;
     closeLinkPreviewsForAgent(agentId: string, reason: string): void;
     detachPersistentRuntime(
       agentId: string,
@@ -404,6 +405,7 @@ export function createAgentDeletionAuthority(
       expectedAgentIds.forEach((agentId) => deletingAgentIds.delete(agentId));
       throw error;
     }
+    context.onDeletionCommitted?.(current.projectId);
     const deletedAgentIds = new Set(committed.affectedAgents.map((agent) => agent.id));
     try {
       const receipt = store.getAgentDeletionReceiptByPreviewHash(previewHash)!;

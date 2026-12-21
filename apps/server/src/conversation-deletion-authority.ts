@@ -22,6 +22,7 @@ export function createConversationDeletionAuthority(context: {
   ): Promise<number>;
   closeChatBrowsers?(conversationId: string): Promise<void>;
   purgeChatMemory?(conversationId:string):Promise<void>;
+  onDeletionCommitted?(projectId: string): void;
   commitAgentDeletion(
     rootAgentIds: string[],
     previewHash: string,
@@ -51,6 +52,7 @@ export function createConversationDeletionAuthority(context: {
             throw new Error("Chat deletion intent lost its canonical Chat");
           }
           receipt = superseded;
+          context.onDeletionCommitted?.(receipt.projectId);
         } else if (conversation.projectId !== receipt.projectId) {
           throw new Error("Chat deletion intent lost its canonical Chat");
         } else {
@@ -100,6 +102,7 @@ export function createConversationDeletionAuthority(context: {
             throw new Error("Chat deletion could not commit its canonical receipt");
           }
           receipt = committed;
+          context.onDeletionCommitted?.(receipt.projectId);
         }
       } catch (error) {
         try {
