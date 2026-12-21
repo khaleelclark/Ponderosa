@@ -9,37 +9,12 @@ import { publishCompletedChatDeletionBatches } from "../../apps/server/dist/rout
 import { registerChatArchiveRoutes } from "../../apps/server/dist/routes/chat-archives.js";
 import { registerConversationRoutes } from "../../apps/server/dist/routes/conversations.js";
 import { DraftService } from "../../apps/server/dist/routes/drafts.js";
+import { restorePreAttentionSchema } from "../shared/pre-0060-state.mjs";
 import { fixture, fixtureTestOptions, until } from "../shared/fixture.mjs";
 
 const Fastify = createRequire(new URL("../../apps/server/package.json", import.meta.url))("fastify");
 const batchPath = "/api/workspace/chat-deletion-batches";
 const initial = id => ({ id, expectedAgentIds: [] });
-
-function restorePreAttentionSchema(sqlite) {
-  // The batch fixtures below reconstruct 0062 and 0063. Remove the later
-  // attention objects as well so the startup admission sees an exact prefix.
-  for (const {name} of sqlite.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
-    AND (name GLOB 'coordination_*_attention_*' OR name GLOB '*_coordination_attention_*' OR name GLOB 'coordination_attention_*')`).all()) {
-    sqlite.exec(`DROP TRIGGER "${name.replaceAll('"', '""')}"`);
-  }
-  sqlite.exec(`
-    DROP INDEX coordination_requests_attention_scope;
-    DROP INDEX coordination_joins_attention_scope;
-    DROP INDEX coordination_requests_attention_requester;
-    DROP INDEX coordination_requests_attention_chatless_recipient;
-    DROP INDEX coordination_joins_attention_owner;
-    DROP TABLE coordination_attention_changes;
-CREATE INDEX coordination_requests_attention
-  ON coordination_requests(updated_at DESC, id DESC)
-  WHERE state IN ('blocked', 'failed', 'outcome_unknown', 'expired', 'recipient_unavailable');
-CREATE INDEX coordination_joins_attention
-  ON coordination_joins(updated_at DESC, id DESC)
-  WHERE state IN ('impossible', 'expired');
-    DELETE FROM _schema_version WHERE name IN (
-      '0065_project_coordination_attention.sql', '0066_coordination_attention_generations.sql', '0067_coordination_attention_scope.sql', '0068_coordination_attention_changes.sql'
-    );
-  `);
-}
 
 test("native cleanup restarts an admitted exact Chat batch and emits one completion notice", fixtureTestOptions, async () => {
   let store;

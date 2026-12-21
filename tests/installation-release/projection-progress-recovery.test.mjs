@@ -212,7 +212,9 @@ for (const loss of ['missing proof', 'unclean lifetime']) {
 function authorityRows(store) {
   const tables = store.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
     .map(row => row.name).filter(name => /^(coordination_|scheduler_|runtime_|provider_|activation_|required_reply_|context_rollover)/u.test(name)
-      || name === 'agent_activations');
+      || name === 'agent_activations')
+    // The notification queue is derived from canonical writes during projection repair.
+    .filter(name => name !== 'coordination_attention_changes');
   return Object.fromEntries(tables.map(table => [table,
     store.sqlite.prepare(`SELECT * FROM "${table}"`).all().map(row => JSON.stringify(row)).sort()]));
 }

@@ -829,6 +829,7 @@ test('cold Compact uses a future retained normal contract without task replay',{
   f.capabilities.commands.push({name:'compact',description:'Controlled structured compaction',source:'adapter-implemented',acceptsArguments:false,insertText:'/compact',status:'available',invocation:'runtime'});
   const turns=f.turns.length;
   await f.reopen();
+  f.ok(await f.api('POST','/api/engines/codex/recheck'));
   const result=f.ok(await f.api('POST',`/api/agents/${agent.id}/provider-commands`,{name:'compact'}));
   assert.equal(result.outcome,'completed');assert.equal(f.commands.at(-1).sessionId,session.sessionId);
   assert.equal(f.turns.length,turns);assert.equal(store.resumeSessionState(agent.id).sessionId,session.sessionId);
