@@ -113,9 +113,19 @@ export function createOperationalNotifications(context: OperationalNotifications
     return false;
   };
 
+  const coordinationNoticeSource = (notice: WorkspaceNotificationDto) => {
+    const work = notice.workContext;
+    if (notice.projectId && (work?.kind === "request" || work?.kind === "join")) {
+      return coordinationV3.coordinationAttentionSourceStatus(work.kind, notice.projectId, work.recordId);
+    }
+    return undefined;
+  };
+
   const isNotificationPushCurrent = (notice: WorkspaceNotificationDto): boolean =>
-    !notice.actionPushWithdrawn && ((notice.kind !== "operational" && notice.kind !== "decision")
-      || !managedAction(notice) || hasOperatorAction(notice));
+    !notice.actionPushWithdrawn &&
+    ((notice.kind !== "operational" && notice.kind !== "decision") || !managedAction(notice) || hasOperatorAction(notice)) &&
+    (!notice.dedupeKey?.startsWith("coordination-attention:") ||
+      !["deleting", "retired"].includes(coordinationNoticeSource(notice) ?? ""));
 
   const reconcileAction = (notice: WorkspaceNotificationDto): void => {
     if (notice.kind !== "operational" || !managedAction(notice) || (notice.status ?? "open") !== "open") return;
@@ -131,6 +141,10 @@ export function createOperationalNotifications(context: OperationalNotifications
     else workspace.classifyNotificationAsUpdate(notice.id);
   };
   const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): boolean => {
+    if (notice.dedupeKey?.startsWith("coordination-attention:")) {
+      const source = coordinationNoticeSource(notice);
+      if (source === "deleting" || source === "retired") return false;
+    }
     const cursor = workspace.cursor();
     reconcileAction(notice);
     publishWorkspaceSince(cursor);
@@ -154,7 +168,10 @@ export function createOperationalNotifications(context: OperationalNotifications
   };
   const reconcileOperationalActionClassification = (): void => {
     const cursor = workspace.cursor();
-    workspace.forEachOpenOperationalNotification("", reconcileAction);
+    workspace.forEachOpenOperationalNotification("", notice => {
+      // The scoped coordination pass checks deletion receipts and lifecycle first.
+      if (!notice.dedupeKey?.startsWith("coordination-attention:")) reconcileAction(notice);
+    });
     publishWorkspaceSince(cursor);
     reconcileLegacyOperationalActions();
   };
@@ -473,9 +490,7 @@ export function createOperationalNotifications(context: OperationalNotifications
         if (!notification || notification.projectId !== projectId || notification.dedupeKey !== retained.dedupeKey ||
             (notification.status ?? "open") !== "open") continue;
         const work = notification.workContext;
-        const source = notification.projectId && (work?.kind === "request" || work?.kind === "join")
-          ? coordinationV3.coordinationAttentionSourceStatus(work.kind, notification.projectId, work.recordId)
-          : undefined;
+        const source = coordinationNoticeSource(notification);
         if (source === "deleting") continue;
         if (source === "retired") {
           const cursor = workspace.cursor();

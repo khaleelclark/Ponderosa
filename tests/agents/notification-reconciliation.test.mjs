@@ -353,26 +353,26 @@ test('missing final handoff stays internal audit evidence, not an operator actio
  await f.ops.scheduleCoordinationAttentionNotifications('p');
  assert.equal(f.notice(request.id),undefined);assert.equal(request.state,'outcome_unknown','Related finished work never proves the parent complete');
 });
-test('diagnostic outcomes become Updates without a push while exact retries remain actions', t => {
+test('diagnostic outcomes become Updates without a push while exact retries remain actions', async t => {
   const f = recoveryFixture(t);
   f.w.putPushSubscription({ deviceId: 'fixture', endpoint: 'https://invalid.example/push',
     expirationTime: null, keys: { p256dh: 'sample', auth: 'sample' } });
   const legacy = f.w.createNotification({ kind: 'operational', severity: 'attention',
     dedupeKey: 'fixture:old-diagnostic', title: 'Automatic recovery failed', body: 'See Activity.' }, true);
   f.ops.reconcileOperationalActionClassification();
-  f.ops.reconcileCoordinationAttentionNotifications();
+  await f.ops.reconcileCoordinationAttentionNotifications();
   assert.equal(f.w.getNotification(legacy.id).kind, 'information');
   assert.equal(f.w.listNotificationPage({ limit: 10 }).openActionCount, 0);
   assert.equal(f.w.listNotificationPage({ limit: 10 }).unreadUpdateCount, 2);
   assert.equal(f.w.duePushDeliveries().length, 0);
   f.owner(true);
   f.r.operator = true;
-  f.ops.reconcileCoordinationAttentionNotifications();
+  await f.ops.reconcileCoordinationAttentionNotifications();
   const page = f.w.listNotificationPage({ limit: 10 });
   assert.equal(page.openActionCount, 1);
   assert.equal(page.items.find(item => item.resolution?.requestId === f.r.id)?.resolution.retryAvailable, true);
   f.r.retry = { successorRequestId: 'replacement', recoveryState: 'in_progress' };
-  f.ops.reconcileCoordinationAttentionNotifications();
+  await f.ops.reconcileCoordinationAttentionNotifications();
   assert.equal(f.w.listNotificationPage({ limit: 10 }).openActionCount, 0);
   assert.equal(f.w.duePushDeliveries().length, 0);
 });
@@ -988,6 +988,9 @@ test('retired notice pages rotate Projects and publish only an ownerless refresh
  }
  const foreign=f.stale('q','q-retired');
  f.add('q','q-retired').retired=true;
+ f.ops.reconcileOperationalActionClassification();
+ assert.equal(f.ops.reconcileNotificationPushEligibility(foreign),false);
+ assert.equal(f.workspace.getNotification(foreign.id).kind,'operational','receipt reconciliation owns the retirement');
  const cursor=f.workspace.cursor(), closed=[];
  let other;
  f.onResolve=notice=>{
@@ -1251,7 +1254,9 @@ test('historical repair progresses while another Project keeps producing exact c
  await until(()=>note('missed-wake')?.status==='open'&&coordination.coordinationAttentionPendingProjects().length===0,
   'durable marker recovers without an explicit wake',4000);
  t.diagnostic(JSON.stringify({missedWakeRecoveredMs:Math.round(performance.now()-waitStarted)}));
- assert.equal(workspace.listNotificationPage({limit:10}).openActionCount,2);
+ const page=workspace.listNotificationPage({limit:10});
+ assert.equal(page.openActionCount,0);
+ assert.equal(page.unreadUpdateCount,2);
  assert.deepEqual(errors,[]);
 });
 
