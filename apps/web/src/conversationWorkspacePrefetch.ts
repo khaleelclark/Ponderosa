@@ -12,7 +12,7 @@ export function prefetchConversationWorkspace(
   return Promise.all([
     client.prefetchQuery({
       queryKey: queryKeys.conversations.detail(conversationId, 100),
-      queryFn: () => transport.getConversation(conversationId, 100),
+      queryFn: ({signal}) => transport.getConversation(conversationId, 100, undefined, undefined, {signal, foreground:true}),
     }),
     ...(projectId ? [
       client.prefetchQuery({

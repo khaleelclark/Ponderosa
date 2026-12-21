@@ -1,6 +1,13 @@
 const STORAGE_KEY = "ponderosa.background-retry-after.v1";
 const MAX_COOLDOWN_MS = 5 * 60_000;
 let localUntil = 0;
+let foregroundUntil = 0;
+// Tabs share the admission deadline, but resume at different offsets.
+const resumeOffsetMs = 100 + Math.floor(Math.random() * 600);
+
+export function prioritizeForegroundWork(now = Date.now()): void {
+  foregroundUntil = now + 250;
+}
 
 export function parseRetryAfter(value: string | null, now = Date.now()): number {
   if (!value) return 1_000;
@@ -13,15 +20,18 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
     : 1_000;
 }
 
-export function backgroundCooldownRemaining(now = Date.now()): number {
+function cooldownDeadline(): number {
   let sharedUntil = 0;
   try {
     sharedUntil = Number(globalThis.localStorage?.getItem(STORAGE_KEY) ?? 0);
   } catch {
     // Private browsing may disallow storage; this tab still honors its cooldown.
   }
-  const until = Math.max(localUntil, Number.isFinite(sharedUntil) ? sharedUntil : 0);
-  return Math.max(0, Math.min(MAX_COOLDOWN_MS, until - now));
+  return Math.max(localUntil, Number.isFinite(sharedUntil) ? sharedUntil : 0);
+}
+
+export function backgroundCooldownRemaining(now = Date.now()): number {
+  return Math.max(0, Math.min(MAX_COOLDOWN_MS, cooldownDeadline() - now));
 }
 
 export function noteBackgroundRateLimit(retryAfter: string | null, now = Date.now()): number {
@@ -37,8 +47,13 @@ export function noteBackgroundRateLimit(retryAfter: string | null, now = Date.no
 export async function waitForBackgroundCooldown(signal?: AbortSignal): Promise<void> {
   for (;;) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const remaining = backgroundCooldownRemaining();
-    if (!remaining) return;
+    const now = Date.now();
+    const deadline = cooldownDeadline();
+    const remaining = Math.max(
+      Math.min(MAX_COOLDOWN_MS, deadline - now) + (deadline ? resumeOffsetMs : 0),
+      foregroundUntil - now,
+    );
+    if (remaining <= 0) return;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         signal?.removeEventListener("abort", abort);

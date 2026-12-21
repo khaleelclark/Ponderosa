@@ -165,6 +165,7 @@ import {
   backgroundCooldownRemaining,
   noteBackgroundRateLimit,
   parseRetryAfter,
+  prioritizeForegroundWork,
   waitForBackgroundCooldown,
 } from "./backgroundCooldown.js";
 
@@ -172,10 +173,10 @@ const API_BASE = "";
 const pendingBackgroundReads = new Map<string, Promise<unknown>>();
 
 function backgroundRead(method: string, path: string): boolean {
-  path=path.replace(/^\/api\/branches\/engine\//,"/api/");
   if (method === "GET") return true;
   if (method !== "POST") return false;
   return path === "/api/notifications/projection"
+    || path === "/api/workspace/directory/activity"
     || /^\/api\/conversations\/[^/]+\/message-delivery-receipts(?:\?|$)/u.test(path);
 }
 
@@ -205,11 +206,11 @@ async function probeStreamRateLimit(): Promise<void> {
 }
 
 /** Decode one error body for every response format; success handling stays local. */
-async function decodeHttpError(response: Response, isBackground: boolean): Promise<ApiRequestError> {
+async function decodeHttpError(response: Response): Promise<ApiRequestError> {
   const retryAfterMs = response.status === 429 || response.status === 503
     ? parseRetryAfter(response.headers.get("retry-after"))
     : undefined;
-  if (response.status === 429 && isBackground) noteBackgroundRateLimit(response.headers.get("retry-after"));
+  if (response.status === 429) noteBackgroundRateLimit(response.headers.get("retry-after"));
   let message = `${response.status} ${response.statusText}`;
   let body: unknown;
   try {
@@ -222,20 +223,22 @@ async function decodeHttpError(response: Response, isBackground: boolean): Promi
   return new ApiRequestError(response.status, message, body, retryAfterMs);
 }
 
-export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorStatuses: number[] = []): Promise<T> {
+export function requestJson<T>(path: string, init?: RequestInit & { foreground?: boolean }, acceptedErrorStatuses: number[] = []): Promise<T> {
+  const { foreground, ...request } = init ?? {};
+  const method = (request.method ?? "GET").toUpperCase();
+  const read = backgroundRead(method, path.replace(/^\/api\/branches\/engine\//, "/api/"));
+  if (foreground || !read) prioritizeForegroundWork();
   path=productApiPath(path);
-  const method = (init?.method ?? "GET").toUpperCase();
-  const isBackground = backgroundRead(method, path);
   const load = async (): Promise<T> => {
-    const headers = new Headers(init?.headers);
-    if (init?.body != null && !headers.has("content-type")) {
+    const headers = new Headers(request.headers);
+    if (request.body != null && !headers.has("content-type")) {
       headers.set("content-type", "application/json");
     }
 
-    if (isBackground) await waitForBackgroundCooldown(init?.signal ?? undefined);
+    if (read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined);
 
     const response = await fetch(`${API_BASE}${path}`, {
-      ...init,
+      ...request,
       headers,
     }).catch(error => {
       if (error instanceof Error && error.name === 'AbortError') throw error;
@@ -243,7 +246,7 @@ export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorSt
     });
 
     if (!response.ok && !acceptedErrorStatuses.includes(response.status)) {
-      throw await decodeHttpError(response, isBackground);
+      throw await decodeHttpError(response);
     }
 
     if (response.status === 204 || response.headers.get("content-length") === "0") {
@@ -255,8 +258,12 @@ export function requestJson<T>(path: string, init?: RequestInit, acceptedErrorSt
     });
     return (body ? JSON.parse(body) : undefined) as T;
   };
-  return isBackground && init === undefined && acceptedErrorStatuses.length === 0
-    ? coalesceBackgroundRead(`json:${path}`, load)
+  // Preserve independent cancellation and caller-specific headers/cache.
+  const coalescible = read && !foreground && !request.signal && !request.headers
+    && (init === undefined || method === "POST" && typeof request.body === "string"
+      && Object.keys(request).every(key => key === "method" || key === "body"));
+  return coalescible && acceptedErrorStatuses.length === 0
+    ? coalesceBackgroundRead(`json:${method}:${path}:${request.body ?? ""}`, load)
     : load();
 }
 
@@ -271,16 +278,16 @@ function withoutCursor(path: string): string {
   return `${parsed.pathname}${parsed.search}`;
 }
 
-export function requestCollectionPage<T>(path: string, resetOnStale = true): Promise<CollectionPage<T>> {
+export function requestCollectionPage<T>(path: string, resetOnStale = true, signal?: AbortSignal): Promise<CollectionPage<T>> {
   path=productApiPath(path);
-  return coalesceBackgroundRead(`page:${path}:${resetOnStale}`, async () => {
-    await waitForBackgroundCooldown();
-    const response = await fetch(`${API_BASE}${path}`);
+  const load = async () => {
+    await waitForBackgroundCooldown(signal);
+    const response = await fetch(`${API_BASE}${path}`, {signal});
     if (!response.ok) {
-      const error = await decodeHttpError(response, true);
+      const error = await decodeHttpError(response);
       const code = error.body && typeof error.body === "object" ? (error.body as { code?: unknown }).code : undefined;
       if (resetOnStale && response.status === 409 && code === "stale_collection_cursor") {
-        return { ...(await requestCollectionPage<T>(withoutCursor(path), false)), reset: true };
+        return { ...(await requestCollectionPage<T>(withoutCursor(path), false, signal)), reset: true };
       }
       throw error;
     }
@@ -290,7 +297,8 @@ export function requestCollectionPage<T>(path: string, resetOnStale = true): Pro
     const hasMore = response.headers.get("x-collection-has-more") === "true";
     const cursor = response.headers.get("x-next-cursor") ?? undefined;
     return { items, total, limit, hasMore, ...(cursor ? { cursor } : {}) };
-  });
+  };
+  return signal ? load() : coalesceBackgroundRead(`page:${path}:${resetOnStale}`, load);
 }
 
 async function collectCollectionPages<T>(path: string): Promise<T[]> {
@@ -318,7 +326,7 @@ async function readUnstagedPackage(path: string, input: Record<string, unknown>)
   headers: {'content-type':'application/json'},
   body: JSON.stringify({...input,download:false}),
  });
- if (!response.ok) throw await decodeHttpError(response,false);
+ if (!response.ok) throw await decodeHttpError(response);
  try { return await readAgentPackageClipboard(response); }
  catch (error) {
   if (!(error instanceof AgentPackageDownloadRequired)) throw error;
@@ -366,7 +374,7 @@ async function requestAgentPackageText(path:string,input:Record<string,unknown>,
  onPrepared?.(prepared);
  const url=preparedPackageExportUrl(prepared);
  try{
-  const response=await fetch(url);if(!response.ok)throw await decodeHttpError(response,false);
+  const response=await fetch(url);if(!response.ok)throw await decodeHttpError(response);
   return await readAgentPackageClipboard(response);
  }catch(error){
   // A bounded clipboard or interrupted read must keep the first source capture.
@@ -573,8 +581,8 @@ export const realApi = {
       method: "POST", headers: { "idempotency-key": idempotencyKey }, body: JSON.stringify(request),
     });
   },
-  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string): Promise<ConversationDetailDto> {
-    return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }));
+  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, read?: {signal?: AbortSignal; foreground?: boolean}): Promise<ConversationDetailDto> {
+    return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }), read);
   },
   getCollaborationView(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, operationCursor?: string): Promise<CollaborationViewDto> {
     return requestJson<CollaborationViewDto>(

@@ -14,6 +14,7 @@ import {isUnmodifiedPrimaryClick} from '../nativeNavigation';
 /** Opening Ponderosa initializes the default once; removed speakers stay disabled. */
 export function useInitializeAssistant(){
  return useQuery({queryKey:['assistant-initialize'],staleTime:Infinity,retry:false,retryOnMount:false,refetchOnMount:false,refetchOnWindowFocus:false,refetchOnReconnect:false,
+  meta:{skipStreamRefresh:true},
   refetchInterval:query=>query.state.data?.waitingForProvider?15000:false,
   queryFn:()=>requestJson<AssistantStatusDto>('/api/branches/assistant',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initialize:true})})});
 }

@@ -7,6 +7,8 @@ import { AGENT_DETAIL_PAGE_SIZE } from "../agentHistoryPagination";
 import { queryKeys } from "../queryKeys";
 import { WorkspacePreferencesWriter } from "../workspacePreferencesWriter";
 import {changedWorkspaceDirectoryKinds} from '../resourcePreferences';
+import { useWorkspaceConnection } from "../components/WorkspaceConnectionContext";
+import { shouldRetryQuery, queryRetryDelay } from "../api/queryRetry";
 
 const workspacePreferenceWriters = new WeakMap<QueryClient, WorkspacePreferencesWriter>();
 
@@ -184,11 +186,15 @@ export function useConversations(projectId: string | undefined, enabled = true) 
 }
 
 export function useAgentHealth(projectId: string | undefined, enabled = true) {
+  const connected = useWorkspaceConnection().status === "live";
   return useQuery({
     queryKey: queryKeys.agents.health(projectId),
     queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(projectId) && enabled,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchInterval: (query) => {
+      if (connected) return 60_000;
       const agents = query.state.data?.agents ?? [];
       return agents.some((agent) => agent.status === "running" || agent.status === "preparing" || agent.status === "waiting" || agent.status === "compacting")
         ? 5_000 : 30_000;
@@ -197,16 +203,25 @@ export function useAgentHealth(projectId: string | undefined, enabled = true) {
 }
 
 export function useConversation(conversationId: string | undefined, limit = 100, poll = true) {
+  const client = useQueryClient();
+  const connected = useWorkspaceConnection().status === "live";
+  const key = queryKeys.conversations.detail(conversationId, limit);
   return useQuery({
-    queryKey: queryKeys.conversations.detail(conversationId, limit),
-    queryFn: () => api.getConversation(conversationId ?? "", limit),
+    queryKey: key,
+    queryFn: ({signal}) => api.getConversation(conversationId ?? "", limit, undefined, undefined, {
+      signal,
+      foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(conversationId),
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
     // SSE remains the prompt path. A mounted-Chat fallback keeps a missed
     // delivery/reply event from leaving the visible timeline stale. Only a
     // recently active Chat uses the five-second cadence; old receipts cannot
     // hold every open tab on that cadence forever.
     refetchInterval: query => {
       if (!poll) return false;
+      if (connected) return 60_000;
       const messages = query.state.data?.messages ?? [];
       const newest = messages.at(-1);
       const recent = newest && Date.now() - Date.parse(newest.createdAt) < 120_000;

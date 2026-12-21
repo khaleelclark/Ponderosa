@@ -1094,6 +1094,14 @@
       "origin": "Exact reviewed continuation command hash across browser and server"
     },
     {
+      "path": "tests/chats/background-request-rate.test.mjs",
+      "feature": "chats",
+      "lane": "web",
+      "moduleBase": "apps/web/package.json",
+      "requirements": "Node24 and built workspace packages; controlled HTTP; no provider",
+      "origin": "Protect Chat navigation and cancel redundant reads during shared Retry-After cooldown"
+    },
+    {
       "path": "tests/chats/delivery-recovery.test.mjs",
       "feature": "chats",
       "lane": "web",

@@ -144,6 +144,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   onError:reason=>setError(`Could not save sidebar preferences: ${(reason as Error).message}`),
  });
  const connection=useWorkspaceStream({projectPreferences:value=>preferenceWriter.current!.projectCanonical(value)});
+ const directoryRefreshMs=connection.status==='live'?30_000:10_000;
  const preferences=useWorkspacePreferences(preferenceWriter.current);
  useWorkspaceFont(preferences.data?.fontFamily);
  const onGlobal=(global:NonNullable<BranchRoute['global']>)=>{navigate({...route,global},false,()=>{if(!route.global)setProviderReturn(undefined);setMobileNavOpen(false)})};
@@ -195,13 +196,13 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const draftHistory=useRef(emptyWorkflowHistory()),canvasViews=useRef(new Map<string,CanvasViewState>());
  const setDraft=(value:Draft|((draft:Draft)=>Draft),record=true)=>{const before=currentDraft.current,next=typeof value==='function'?value(before):value;if(record)draftHistory.current=recordWorkflowEdit(draftHistory.current,before,next);currentDraft.current=next;draftRevision.current=branchDraftRevision(next);workflowEdits.current++;updateDraft(next)};
  draftRevision.current=branchDraftRevision(draft);pendingAdvanced.current=advancedDirty;
- const branchPages=useInfiniteQuery({queryKey:['branches',search.trim(),preferences.data?.branchSort,preferences.data?.branchOrder],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestCollectionPage<BranchDto>('/api/branches?search='+encodeURIComponent(search.trim())+(pageParam?'&cursor='+encodeURIComponent(pageParam):'')),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,refetchInterval:5000});
+ const branchPages=useInfiniteQuery({queryKey:['branches',search.trim(),preferences.data?.branchSort,preferences.data?.branchOrder],initialPageParam:undefined as string|undefined,queryFn:({pageParam,signal})=>requestCollectionPage<BranchDto>('/api/branches?search='+encodeURIComponent(search.trim())+(pageParam?'&cursor='+encodeURIComponent(pageParam):''),true,signal),getNextPageParam:last=>last.hasMore?last.cursor:undefined,select:normalizeResetPages,refetchInterval:directoryRefreshMs});
  const organizedIds=[...new Set([...(preferences.data?.starredResourceIds??[]).filter(id=>id.startsWith('branch:')),...(preferences.data?.branchFolders??[]).flatMap(folder=>folder.branchIds.map(id=>`branch:${id}`))])].sort();
  const organizedKey=JSON.stringify([organizedIds,preferences.data?.branchSort,preferences.data?.branchOrder]);
- const organized=useQuery({queryKey:['branches','organized',search.trim(),organizedKey],enabled:Boolean(preferences.data&&organizedIds.length),queryFn:()=>requestJson<BranchDto[]>('/api/branches?section=organized&search='+encodeURIComponent(search.trim())),refetchInterval:5000});
+ const organized=useQuery({queryKey:['branches','organized',search.trim(),organizedKey],enabled:Boolean(preferences.data&&organizedIds.length),queryFn:({signal})=>requestJson<BranchDto[]>('/api/branches?section=organized&search='+encodeURIComponent(search.trim()),{signal}),refetchInterval:directoryRefreshMs});
  const branches={...branchPages,data:branchPages.data?Array.from(new Map([...(organized.data??[]),...branchPages.data.pages.flatMap(page=>page.items)].map(branch=>[branch.id,branch])).values()):undefined};
  const branchUnread=useNotificationProjection([],[],[],Boolean(branches.data),branches.data?.map(branch=>branch.id)??[]);
- const contextList=useQuery({queryKey:['branch-chats',draft.branchId],queryFn:()=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const contextList=useQuery({queryKey:['branch-chats',draft.branchId],queryFn:({signal})=>requestJson<Context[]>(`/api/branches/${draft.branchId}/chats`,{signal}),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const selectedContext=useQuery({queryKey:['branch-context',draft.chatId],queryFn:()=>requestJson<Context>(`/api/branches/contexts/${draft.chatId}`),enabled:Boolean(draft.chatId)});
  const setTab=(next:BranchRoute['tab'])=>{
   const owner=route.chatId?client.getQueryData<Context>(['branch-chat-owner',route.chatId]):undefined;
@@ -212,7 +213,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  };
  const contexts={...contextList,data:[...(contextList.data??[]),...(selectedContext.data&&!contextList.data?.some(c=>c.id===selectedContext.data!.id)?[selectedContext.data]:[])]};
  const engines=useQuery({queryKey:['engines'],queryFn:()=>realApi.listEngines()});
- const agents=useQuery({queryKey:['branch-agents',draft.branchId],queryFn:()=>requestCollectionPage<import('@ponderosa/core').AgentDto>(`/api/branches/${draft.branchId}/agents?limit=100`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const agents=useQuery({queryKey:['branch-agents',draft.branchId],queryFn:({signal})=>requestCollectionPage<import('@ponderosa/core').AgentDto>(`/api/branches/${draft.branchId}/agents?limit=100`,true,signal),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const attention=useBranchAttention(route,navigate);
  const filterKey=route.executionFilters?.join(',')??'';
  const [historyFilter,setHistoryFilter]=useState({key:filterKey,revision:0});
@@ -222,10 +223,10 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const histories=useInfiniteQuery({
   queryKey:['branch-executions',draft.branchId,filterKey,filterRevision],
   initialPageParam:undefined as string|undefined,
-  queryFn:({pageParam})=>{
+  queryFn:({pageParam,signal})=>{
    const params=new URLSearchParams(pageParam?{before:pageParam}:undefined);
    for(const state of route.executionFilters??[])params.append('state',state);
-   return requestJson<BranchExecutionDto[]>(`/api/branches/${draft.branchId}/executions?${params}`);
+   return requestJson<BranchExecutionDto[]>(`/api/branches/${draft.branchId}/executions?${params}`,{signal});
   },
   getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId),refetchInterval:3000,
  });
@@ -245,7 +246,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
  const [historyBranch,setHistoryBranch]=useState<string>(),[validationRequest,setValidationRequest]=useState(0);
  useEffect(()=>{setHistoryBranch(undefined);setInspectorPane(undefined);setDisableId(undefined);setValidationRequest(0);setProviderReturn(undefined)},[draft.branchId]);
  const versions=useInfiniteQuery({queryKey:['branch-versions',draft.branchId],initialPageParam:undefined as string|undefined,queryFn:({pageParam})=>requestJson<BranchVersionSummaryDto[]>(`/api/branches/${draft.branchId}/versions${pageParam?'?before='+encodeURIComponent(pageParam):''}`),getNextPageParam:last=>last.length===100?last.at(-1)?.id:undefined,enabled:Boolean(draft.branchId)&&historyBranch===draft.branchId});
- const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:()=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`),enabled:Boolean(draft.branchId),refetchInterval:5000});
+ const selectedBranch=useQuery({queryKey:['branch',draft.branchId],queryFn:({signal})=>requestJson<BranchDto>(`/api/branches/${draft.branchId}`,{signal}),enabled:Boolean(draft.branchId),refetchInterval:directoryRefreshMs});
  const current=selectedBranch.data;
  const inactiveDraft=current?.assistantDraftRevision!==undefined&&current.enabled===false;
  const [activationOpen,setActivationOpen]=useState(false);
@@ -295,9 +296,11 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
   useEffect(()=>{if(loading||!current||current.id!==draft.branchId||current.versionId===draft.expectedVersionId||deployedUpdate?.reason==='failed'&&deployedUpdate.branch.id===current.id)return;if(renameId===current.id)return;if(dirty){setDeployedUpdate({branch:current,reason:'dirty'});return;}setDeployedUpdate(undefined);void select(current,true,draftRevision.current)},[current?.id,current?.versionId,draft.branchId,draft.expectedVersionId,dirty,deployedUpdate?.reason,renameId,loading]);
  useEffect(()=>{let cancelled=false,stopOwner:(()=>void)|undefined;
   if(!route.branchId&&!route.executionId){selection.current++;draftHistory.current=emptyWorkflowHistory();setDraft(emptyDraft(),false);savedDraft.current=undefined;setAdvancedDirty(false);setLoading(false);setOpeningLink(false);return;}
+  const controller=new AbortController();
+  const openingRead={signal:controller.signal,foreground:true};
   setOpeningLink(Boolean(route.executionId&&!draft.branchId)||route.branchId!==draft.branchId);
   void(async()=>{try{
-   const executionBranchId=route.executionId?(await requestJson<BranchExecutionDetailDto>(`/api/branch-executions/${encodeURIComponent(route.executionId)}`)).execution.branchId:undefined;
+   const executionBranchId=route.executionId?(await requestJson<BranchExecutionDetailDto>(`/api/branch-executions/${encodeURIComponent(route.executionId)}`,openingRead)).execution.branchId:undefined;
    if(cancelled)return;
    const id=executionBranchId??route.branchId!;
    if(route.branchId!==id){navigate({...route,branchId:id},true);return;}
@@ -310,7 +313,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
    if(chatId&&(!route.workspace||route.workspace.kind==="conversation"&&route.workspace.conversationId===chatId)){
     // Remain active across the workspace snapshot's cancel/invalidate fence.
     // Consume its signal so the generic GET coalescer cannot reuse pre-baseline HTTP.
-    const observer=new QueryObserver<BranchContextDto>(client,{queryKey:["branch-chat-owner",chatId],queryFn:({signal})=>requestJson<BranchContextDto>(`/api/branches/contexts/${chatId}`,{signal}),retry:false});
+    const observer=new QueryObserver<BranchContextDto>(client,{queryKey:["branch-chat-owner",chatId],queryFn:({signal})=>requestJson<BranchContextDto>(`/api/branches/contexts/${chatId}`,{signal,foreground:true}),retry:false});
     let generation:number|undefined,dispatch:((chat:BranchContextDto)=>void)|undefined;
     const observe=()=>{
      const result=observer.getCurrentResult();
@@ -328,7 +331,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
      observe();
     };
    }
-   const branch=await requestJson<BranchDto>(`/api/branches/${encodeURIComponent(id)}`);
+   const branch=await requestJson<BranchDto>(`/api/branches/${encodeURIComponent(id)}`,openingRead);
    if(!cancelled){
     const selected=select(branch,true);
     ownerReady?.();
@@ -337,7 +340,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     }else stopOwner?.();
    }
   }catch(e){stopOwner?.();if(!cancelled){setLoading(false);setWorkflowReadError({owner:route.branchId??`execution:${route.executionId??''}`,error:e});setOpeningLink(false)}}})();
-  return()=>{cancelled=true;stopOwner?.();selection.current++};
+  return()=>{cancelled=true;controller.abort();stopOwner?.();selection.current++};
  },[route.branchId,route.executionId,openingAttempt,diagnosticId]);
  const deploymentPayload=(startedDraft:Draft):DeployBranchRequest=>{
   const {persistedDraft,...input}=startedDraft;

@@ -10,7 +10,7 @@ import type {
   WorkspacePreferencesDto,
 } from "@ponderosa/core";
 import { api } from "../api";
-import type { StreamSubscription } from "../api/types";
+import { ApiRequestError, type StreamSubscription } from "../api/types";
 import { queryKeys } from "../queryKeys";
 import {
   workspaceEventInvalidatesInbox,
@@ -887,7 +887,6 @@ export function useWorkspaceStream(
         if (event.action === "updated" || event.action === "deleted") directoryInvalidator.schedule("agent", event.projectId, true);
       } else if (workspaceAgentEventChangesPhase(event)) {
         if (event.category === "lifecycle") {
-          directoryInvalidator.schedule("agent", event.projectId, true);
           directoryInvalidator.schedule("project", event.projectId);
           directoryInvalidator.schedule("conversation", event.projectId);
         }
@@ -1103,11 +1102,14 @@ export function useWorkspaceStream(
             cursor.current = status.cursor;
             // A pre-baseline HTTP request may still be in flight. Cancel it
             // before refreshing, so an older response cannot win the bootstrap.
-            void queryClient.cancelQueries().then(() => {
+            const phaseOwned = new Set(phaseQueries());
+            const bootstrapReads = { predicate: (query: Query) => !query.meta?.skipStreamRefresh && !phaseOwned.has(query) };
+            void queryClient.cancelQueries({predicate: query => bootstrapReads.predicate(query)
+              && !(query.state.fetchFailureReason instanceof ApiRequestError && query.state.fetchFailureReason.status === 429)}).then(() => {
               if (stopped) return;
               // Include bootstrap queries such as preferences, not just the
               // event-specific projections covered by invalidateAll.
-              void queryClient.invalidateQueries({ refetchType: browserPageIsVisible() ? "active" : "none" });
+              void queryClient.invalidateQueries({ ...bootstrapReads, refetchType: browserPageIsVisible() ? "active" : "none" }, {cancelRefetch:false});
               schedulePhaseReconciliation(true);
             });
           } else if (status.reset || cursor.current > status.cursor) {
