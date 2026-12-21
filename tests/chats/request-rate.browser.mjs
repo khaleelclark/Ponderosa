@@ -10,6 +10,8 @@ const {chromium}=createRequire(new URL('../../apps/server/package.json',import.m
 const f=await fixture({shareWorkspaceActivity:process.env.RATE_REVIEW_ONLY!=="authority",webDist:process.env.RATE_WEB_DIST??new URL('../../apps/web/dist',import.meta.url).pathname});
 const activity='/api/workspace/directory/activity';
 const stream='/api/workspace/stream';
+const extendCooldown=process.env.RATE_REVIEW_ONLY==="staggered-extension";
+const staggeredRetry=extendCooldown||process.env.RATE_REVIEW_ONLY==="staggered";
 const cooldownKey='ponderosa.background-retry-after.v1';
 let browser,gateway;
 let inspect=()=>{},inspectResponse=()=>{},limitActivity,holdSnapshot,onActivitySnapshot;
@@ -72,6 +74,48 @@ async function listen(upstream) {
  });
  await new Promise(resolve=>gateway.listen(0,'127.0.0.1',resolve));
  return 'http://127.0.0.1:'+gateway.address().port;
+}
+
+// Both queries retry the same 429. Delay the second tab's worker registration
+// until the first signals readiness, without issuing a new lifecycle boundary.
+async function staggerActivityRetry(page, leader) {
+ await page.addInitScript(({isLeader,extend,key})=>{
+  const channel=new BroadcastChannel('fixture-staggered-activity');
+  const Worker=window.SharedWorker;
+  let retried=false, waiting=false;
+  const pending=[];
+  channel.onmessage=({data})=>{
+   if(data!=='first-ready')return;
+   setTimeout(()=>{
+    waiting=false;
+    for(const dispatch of pending.splice(0))dispatch();
+   },25);
+  };
+  window.SharedWorker=class extends Worker {
+   constructor(...args){
+    super(...args);
+    const port=this.port,post=port.postMessage.bind(port);
+    port.addEventListener('message',({data})=>{
+     if(data?.status===429){retried=true;waiting=!isLeader;}
+    });
+    port.postMessage=(data,...extra)=>{
+     if(retried&&data!=='cancel'&&waiting){
+      pending.push(()=>post(data,...extra));
+      return;
+     }
+     post(data,...extra);
+     if(isLeader&&retried&&data==='ready'){
+      retried=false;
+      if(extend){
+       window.fixtureExtendedUntil=Date.now()+1000;
+       localStorage.setItem(key,String(window.fixtureExtendedUntil));
+      }
+      channel.postMessage('first-ready');
+     }
+    };
+   }
+  };
+ },{isLeader:leader,extend:extendCooldown,key:cooldownKey});
 }
 
 async function visitRoute(page,path){
@@ -159,9 +203,10 @@ try {
   console.log(JSON.stringify({width,total:Object.values(paths).reduce((a,b)=>a+b,0),paths,phases,timeline,sseReconnectMs}));
   await context.close();
  }
- if(["1","activity"].includes(process.env.RATE_REVIEW_ONLY)){
+ if(["1","activity"].includes(process.env.RATE_REVIEW_ONLY)||staggeredRetry){
   const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
   const first=await context.newPage(),second=await context.newPage();
+  if(staggeredRetry)await Promise.all([staggerActivityRetry(first,true),staggerActivityRetry(second,false)]);
   await first.setExtraHTTPHeaders({"x-fixture-page":"activity-first"});
   await second.setExtraHTTPHeaders({"x-fixture-page":"activity-second"});
   const activityRequests=[];
@@ -182,11 +227,16 @@ try {
     await until(()=>limitActivity.dispatched,'shared activity retry dispatch');
     assert.ok(activityRequests[1].at-activityRequests[0].at>=2_950,'activity honors Retry-After: '+JSON.stringify(activityRequests));
     assert.equal(activityRequests[0].body,activityRequests[1].body);
+    if(extendCooldown){
+     const extendedUntil=await first.evaluate(()=>window.fixtureExtendedUntil);
+     assert.ok(extendedUntil>activityRequests[0].at&&activityRequests[1].at>=extendedUntil,
+      'a newer deadline during collection must still cover the physical retry');
+    }
     await pause(800);
     assert.equal(activityRequests.length,2,'one failed dispatch and one retry across both tabs: '+JSON.stringify(activityRequests));
     release.resolve();
     await Promise.all([badge(first,/1 working/).waitFor(),badge(second,/1 working/).waitFor()]);
-    console.log(JSON.stringify({activity:{dispatchesDuringChallenge:2,retryMs:activityRequests[1].at-activityRequests[0].at,bothTabsReadBack:true}}));
+    console.log(JSON.stringify({activity:{staggeredRetry,extendCooldown,dispatchesDuringChallenge:2,retryMs:activityRequests[1].at-activityRequests[0].at,bothTabsReadBack:true}}));
 
     const resumed=Promise.withResolvers();
     await pause(800);

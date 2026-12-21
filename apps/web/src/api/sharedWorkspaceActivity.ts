@@ -1,9 +1,10 @@
-import { waitForBackgroundCooldown } from "./backgroundCooldown.js";
+import { backgroundCooldownRemaining, waitForBackgroundCooldown } from "./backgroundCooldown.js";
 import { ApiTransportError } from "./types.js";
 
 export type ActivityWorkerReply =
   | { status: number; statusText: string; body: string; retryAfter: string | null }
-  | { error: string };
+  | { error: string }
+  | { readyToDispatch: true };
 
 const activityScopes = new Map<string, { id: string; controller: AbortController }>();
 
@@ -46,7 +47,23 @@ export async function sharedWorkspaceActivity(
     const abort = () => { cleanup(); reject(signal?.reason); };
     const scopeLost = () => { cleanup(); resolve(undefined); };
     worker.onerror = scopeLost;
+    const allowDispatch = (message: "ready" | "dispatch") =>
+      waitForBackgroundCooldown(cooldown.signal).then(() => {
+        if (cooldown.signal.aborted) return;
+        worker.port.postMessage(message);
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          cleanup();
+          reject(new ApiTransportError("The workspace activity worker did not respond."));
+        }, 17_000);
+      }, () => { /* Already settled or cancelled. */ });
     worker.port.onmessage = ({ data }: MessageEvent<ActivityWorkerReply>) => {
+      if ("readyToDispatch" in data) {
+        clearTimeout(timeout);
+        // Another tab may have extended Retry-After during the registration window.
+        void allowDispatch("dispatch");
+        return;
+      }
       cleanup();
       if ("error" in data) return reject(new ApiTransportError(data.error));
       if (data.status === 401 || data.status === 403) {
@@ -60,13 +77,7 @@ export async function sharedWorkspaceActivity(
     };
     signal?.addEventListener("abort", abort, { once: true });
     scope.controller.signal.addEventListener("abort", scopeLost, { once: true });
-    worker.port.postMessage({ path, body, scope: scope.id });
-    void waitForBackgroundCooldown(cooldown.signal).then(() => {
-      worker.port.postMessage("ready");
-      timeout = setTimeout(() => {
-        cleanup();
-        reject(new ApiTransportError("The workspace activity worker did not respond."));
-      }, 17_000);
-    }, () => { /* The subscription was already settled or cancelled. */ });
+    worker.port.postMessage({ path, body, scope: scope.id, coolingDown: backgroundCooldownRemaining() > 0 });
+    void allowDispatch("ready");
   });
 }
