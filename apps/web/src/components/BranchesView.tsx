@@ -327,7 +327,7 @@ function BranchesWorkspace({route:incomingRoute,navigate,leaveConfirmation,leave
     stopOwner=()=>{unsubscribe();observer.destroy();stopOwner=undefined;};
     ownerReady=()=>{
      generation=selection.current;
-     dispatch=chat=>{void Promise.all([client.prefetchQuery({queryKey:queryKeys.projects.detail(chat.projectId),queryFn:()=>realApi.getProject(chat.projectId)}),prefetchConversationWorkspace(client,chat.id,chat.projectId,realApi)]).catch(()=>{/* Existing workspace queries display their normal errors. */});};
+     dispatch=chat=>{void Promise.all([client.prefetchQuery({queryKey:queryKeys.projects.detail(chat.projectId),queryFn:({signal})=>realApi.getProject(chat.projectId,{signal:AbortSignal.any([signal,controller.signal]),foreground:true})}),prefetchConversationWorkspace(client,chat.id,chat.projectId,realApi)]).catch(()=>{/* Existing workspace queries display their normal errors. */});};
      observe();
     };
    }

@@ -73,7 +73,7 @@ function Root(): JSX.Element {
       void prefetchConversationWorkspace(queryClient, route.conversationId, route.projectId);
       void queryClient.prefetchQuery({
         queryKey: queryKeys.projects.detail(route.projectId),
-        queryFn: () => api.getProject(route.projectId),
+        queryFn: ({ signal }) => api.getProject(route.projectId, { signal, foreground: true }),
         retry: false,
       });
     }

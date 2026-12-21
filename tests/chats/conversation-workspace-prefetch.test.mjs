@@ -160,7 +160,7 @@ function realRequestTransport(fetch){
 function openingFixture(options={}){
  const f=fixture(),requests=[],pending=[],errors=[],state={draft:{},baseline:0},route={branchId:'branch-a',tab:'chats',chatId:'chat-a',...options.route};
  const requestJson=realRequestTransport((path,init)=>{requests.push(path);return new Promise((resolve,reject)=>{const row={path,signal:init?.signal,respond:resolve,resolve:value=>resolve(new Response(JSON.stringify(value),{status:200,headers:{'content-type':'application/json'}})),reject};pending.push(row);init?.signal?.addEventListener('abort',()=>{row.aborted=true;reject(init.signal.reason);},{once:true});});});
- const env={AbortController,QueryObserver,route,draft:state.draft,selection:{current:0},routeOwner:{current:route},client:f.client,realApi:f.api,queryKeys,prefetchConversationWorkspace:f.warm,requestJson,
+ const env={AbortController,AbortSignal,QueryObserver,route,draft:state.draft,selection:{current:0},routeOwner:{current:route},client:f.client,realApi:f.api,queryKeys,prefetchConversationWorkspace:f.warm,requestJson,
   navigate(next){env.routeOwner.current=next;},setLoading(){},setOpeningLink(){},setDeployedUpdate(){},setError:message=>errors.push(message),setWorkflowReadError:value=>errors.push(value.error.message),setInput(){},setRunOpen(){},setRerunVersion(){},run:{reset(){}},setOccurrenceKey(){},createClientId:()=> 'synthetic-id',currentDraft:{current:{}},draftRevision:{current:''},pendingAdvanced:{current:false},
   resetWorkflowBaseline(next){state.draft=next;state.baseline++;},newDefinition:()=>({steps:[]}),markWorkspaceResourceUsed(){},encodeURIComponent};
  if(options.cache)f.client.setQueryData(['branch-chat-owner','chat-a'],options.cache);

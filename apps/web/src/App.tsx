@@ -10,7 +10,7 @@ import {
   useTheme,
 } from "@mui/material";
 import type { ConversationDto } from "@ponderosa/core";
-import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { createClientId } from "./clientId";
@@ -40,6 +40,7 @@ import {
   useAgent,
   useNotifications,
   useProjects,
+  useRoutedProject,
   useWorkspacePreferences,
 } from "./hooks/queries";
 import { reconcileDeletedProjectClientState, useWorkspaceStream } from "./hooks/useWorkspaceStream";
@@ -207,11 +208,8 @@ export default function App({
   const projectsQuery = useProjects();
   const routedAgentQuery = useAgent(route.kind === "agent" ? route.agentId : undefined);
   const projectPage = projectsQuery.data ?? [];
-  const routedProjectQuery = useQuery({
-    queryKey: queryKeys.projects.detail(routedProjectId),
-    queryFn: () => api.getProject(routedProjectId ?? ""),
-    enabled: Boolean(routedProjectId) &&
-      !projectPage.some(project => project.id === routedProjectId),
+  const routedProjectQuery = useRoutedProject(routedProjectId, {
+    enabled: !projectPage.some(project => project.id === routedProjectId),
     retry: false,
   });
   const enginesQuery = useEngines();

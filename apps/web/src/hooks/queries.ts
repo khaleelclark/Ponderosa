@@ -35,6 +35,19 @@ export function useProjects() {
   });
 }
 
+export function useRoutedProject(projectId: string | undefined, options?: { enabled?: boolean; retry?: false }) {
+  const client = useQueryClient();
+  const key = queryKeys.projects.detail(projectId);
+  return useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => api.getProject(projectId!, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
+    ...options,
+    enabled: Boolean(projectId) && options?.enabled !== false,
+  });
+}
+
 export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter) {
   const queryClient = useQueryClient();
   if (writer) workspacePreferenceWriters.set(queryClient, writer);
@@ -257,9 +270,13 @@ export function useAgent(
   limit = AGENT_DETAIL_PAGE_SIZE,
   reconcileTranscript = false,
 ) {
+  const client = useQueryClient();
+  const key = queryKeys.agents.detail(agentId, limit);
   return useQuery({
-    queryKey: queryKeys.agents.detail(agentId, limit),
-    queryFn: () => api.getAgent(agentId ?? "", limit),
+    queryKey: key,
+    queryFn: ({ signal }) => api.getAgent(agentId ?? "", limit, undefined, undefined, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(agentId),
     // An open SSE connection can still miss the event that invalidates the transcript.
     refetchInterval: query => {
@@ -272,9 +289,13 @@ export function useAgent(
 
 /** Bounded, exact reads used to authorize a route independently of navigation lists. */
 export function useRoutedAgent(agentId: string | undefined, checkAccess = false) {
+  const client = useQueryClient();
+  const key = queryKeys.agents.detail(agentId, 1);
   return useQuery({
-    queryKey: queryKeys.agents.detail(agentId, 1),
-    queryFn: () => api.getAgent(agentId!, 1),
+    queryKey: key,
+    queryFn: ({ signal }) => api.getAgent(agentId!, 1, undefined, undefined, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(agentId),
     retry: false,
     refetchInterval: checkAccess ? 5000 : false,
@@ -282,9 +303,13 @@ export function useRoutedAgent(agentId: string | undefined, checkAccess = false)
 }
 
 export function useBranchChatOwner(chatId: string | undefined) {
+  const client = useQueryClient();
+  const key = ['branch-chat-owner', chatId];
   return useQuery({
-    queryKey: ['branch-chat-owner', chatId],
-    queryFn: ({ signal }) => requestJson<BranchContextDto>(`/api/branches/contexts/${encodeURIComponent(chatId!)}`, { signal }),
+    queryKey: key,
+    queryFn: ({ signal }) => requestJson<BranchContextDto>(`/api/branches/contexts/${encodeURIComponent(chatId!)}`, {
+      signal, foreground: client.getQueryData(key) === undefined,
+    }),
     enabled: Boolean(chatId),
     retry: false,
     refetchInterval: 5000,

@@ -2,12 +2,70 @@
 import '../shared/workspace-resolution.mjs';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
+import {createServer,request as forward} from 'node:http';
 import {setTimeout as pause} from 'node:timers/promises';
 import {fixture,until} from '../shared/fixture.mjs';
 
 const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
-const f=await fixture({webDist:new URL('../../apps/web/dist',import.meta.url).pathname});
-let browser;
+const f=await fixture({webDist:process.env.RATE_WEB_DIST??new URL('../../apps/web/dist',import.meta.url).pathname});
+const activity='/api/workspace/directory/activity';
+const stream='/api/workspace/stream';
+const cooldownKey='ponderosa.background-retry-after.v1';
+let browser,gateway;
+let inspect=()=>{},inspectResponse=()=>{},limitActivity;
+const openStreams=new Map();
+
+async function listen(upstream) {
+ gateway=createServer(async (incoming,outgoing)=>{
+  const url=new URL(incoming.url,upstream);
+  const page=incoming.headers['x-fixture-page']??'shared';
+  const row={page,method:incoming.method,path:url.pathname,at:Date.now()};
+  let body;
+  if(row.path===activity&&row.method==='POST'){
+   const chunks=[];
+   for await(const chunk of incoming)chunks.push(chunk);
+   body=Buffer.concat(chunks);
+   row.body=body.toString();
+  }
+  inspect(row);
+  if(row.body&&limitActivity&&JSON.parse(row.body).conversationIds.includes(limitActivity.chatId)){
+   const status=limitActivity.responses.shift();
+   if(status===429){
+    await pause(250);
+    if(outgoing.destroyed)return;
+    outgoing.writeHead(429,{'content-type':'application/json','Retry-After':'3'});
+    return outgoing.end('{"error":"Controlled activity rate limit"}');
+   }
+   if(status===200){
+    limitActivity.dispatched=true;
+    await limitActivity.release;
+    if(outgoing.destroyed)return;
+   }
+  }
+  const backend=forward(url,{method:incoming.method,headers:incoming.headers},response=>{
+   inspectResponse(row,response.statusCode);
+   outgoing.writeHead(response.statusCode,response.headers);
+   response.pipe(outgoing);
+   if(row.path===stream&&response.statusCode===200)openStreams.set(page,outgoing);
+  });
+  outgoing.once('close',()=>{
+   if(openStreams.get(page)===outgoing)openStreams.delete(page);
+   backend.destroy();
+  });
+  backend.on('error',()=>outgoing.destroy());
+  if(body)backend.end(body);
+  else incoming.pipe(backend);
+ });
+ await new Promise(resolve=>gateway.listen(0,'127.0.0.1',resolve));
+ return 'http://127.0.0.1:'+gateway.address().port;
+}
+
+async function visitRoute(page,path){
+ await page.evaluate(path=>{
+  history.pushState(null,'',path);
+  dispatchEvent(new PopStateEvent('popstate'));
+ },path);
+}
 const message=page=>page.getByLabel('Message',{exact:true});
 async function visibility(page,visible) {
  await page.evaluate(state=>{
@@ -21,25 +79,27 @@ try {
  const chat=await f.createChat('Rate fixture Chat');
  const agent=await f.createIdleAgent(chat,'Rate fixture worker');
  f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
- const origin=await f.listen();
+ const origin=await listen(await f.listen());
  const chatPath='/projects/'+chat.projectId+'/chats/'+chat.id;
- for(const width of process.env.RATE_INJECT_ONLY ? [] : [1365,390]){
+ for(const width of process.env.RATE_INJECT_ONLY||process.env.RATE_REVIEW_ONLY ? [] : [1365,390]){
   const context=await browser.newContext({viewport:{width,height:900},isMobile:width===390,hasTouch:width===390,serviceWorkers:'block'});
   const page=await context.newPage(),tab=await context.newPage();
-  const paths={},phases={},errors=[];
+  await page.setExtraHTTPHeaders({'x-fixture-page':'main'});
+  await tab.setExtraHTTPHeaders({'x-fixture-page':'second'});
+  const paths={},phases={},errors=[],timeline=[];
   let stage='ordinary';
-  context.on('request',request=>{
-   const url=new URL(request.url());
-   if(url.origin!==origin||!url.pathname.startsWith('/api/'))return;
-   const key=request.method()+' '+url.pathname;
+  const started=Date.now();
+  inspect=({page,method,path,at})=>{
+   if(!path.startsWith('/api/'))return;
+   const key=method+' '+path;
    paths[key]=(paths[key]??0)+1;
    (phases[stage]??={})[key]=(phases[stage][key]??0)+1;
-  });
-  context.on('response',response=>{if(response.status()===429)errors.push(response.url());});
+   timeline.push({page,stage,elapsedMs:at-started,method,path});
+  };
+  inspectResponse=(row,status)=>{if(status===429)errors.push(row);};
   await page.goto(origin+chatPath);
   await message(page).waitFor();
   if(width===390)await page.getByRole('button',{name:'Open Workspace Navigation',exact:true}).click();
-  const activity='/api/workspace/directory/activity';
   await until(()=>paths['POST '+activity], 'Chat sidebar activity');
   if(width===390)await page.getByRole('button',{name:'Close Workspace Navigation',exact:true}).click();
   stage='idle';
@@ -55,12 +115,20 @@ try {
   await pause(6_000);
   stage='hidden';
   await visibility(tab,false);
+  await pause(3_000);
+  stage='worker-completion-while-hidden';
   session.finish();
   await f.settled(agent.id);
-  await pause(6_000);
+  await pause(3_000);
   stage='return';
   await visibility(tab,true);
   await pause(6_000);
+  stage='sse-disconnect';
+  const connection=await until(()=>openStreams.get('second'),'second tab workspace SSE');
+  const disconnectedAt=Date.now();
+  connection.destroy();
+  await until(()=>openStreams.get('second')&&openStreams.get('second')!==connection,'real second tab SSE reconnect');
+  const sseReconnectMs=Date.now()-disconnectedAt;
   stage='agent';
   await tab.goto(origin+'/projects/'+chat.projectId+'/agents/'+agent.id);
   await message(tab).waitFor();
@@ -71,11 +139,110 @@ try {
   await pause(6_000);
   stage='branches';
   await tab.goto(origin+'/branches');
-  await tab.locator('main').first().waitFor();
+  await tab.getByText('Nothing currently needs your attention.',{exact:true}).waitFor();
   await pause(6_000);
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({width,total:Object.values(paths).reduce((a,b)=>a+b,0),paths,phases}));
+  console.log(JSON.stringify({width,total:Object.values(paths).reduce((a,b)=>a+b,0),paths,phases,timeline,sseReconnectMs}));
   await context.close();
+ }
+ if(["1","activity"].includes(process.env.RATE_REVIEW_ONLY)){
+  const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
+  const first=await context.newPage(),second=await context.newPage();
+  const activityRequests=[];
+  inspect=row=>{if(row.path===activity&&row.body&&JSON.parse(row.body).conversationIds.includes(chat.id))activityRequests.push(row);};
+  const release=Promise.withResolvers();
+  const badge=(page,name)=>page.getByRole('img',{name}).first();
+  try {
+   await Promise.all([first.goto(origin+chatPath),second.goto(origin+chatPath)]);
+   await Promise.all([visibility(first,true),visibility(second,true)]);
+   await Promise.all([badge(first,/1 idle, 0 unknown/).waitFor(),badge(second,/1 idle, 0 unknown/).waitFor()]);
+   await pause(750);
+   await visibility(second,false);
+   activityRequests.length=0;
+   limitActivity={chatId:chat.id,responses:[429,200],release:release.promise,dispatched:false};
+   const held=await f.hold(agent.id);
+   try {
+    await first.waitForFunction(key=>Number(localStorage.getItem(key))>Date.now(),cooldownKey);
+    await visibility(second,true);
+    await until(()=>limitActivity.dispatched,'shared activity retry dispatch');
+    assert.ok(activityRequests[1].at-activityRequests[0].at>=2_950,'activity honors Retry-After: '+JSON.stringify(activityRequests));
+    assert.equal(activityRequests[0].body,activityRequests[1].body);
+    release.resolve();
+    await Promise.all([badge(first,/1 working/).waitFor(),badge(second,/1 working/).waitFor()]);
+    await pause(1_100);
+    assert.equal(activityRequests.length,2,'one failed dispatch and one retry across both tabs: '+JSON.stringify(activityRequests));
+    console.log(JSON.stringify({activity:{dispatches:activityRequests.length,retryMs:activityRequests[1].at-activityRequests[0].at,bothTabsReadBack:true}}));
+
+    const resumed=Promise.withResolvers();
+    limitActivity={chatId:chat.id,responses:[200],release:resumed.promise,dispatched:false};
+    held.finish();
+    await f.settled(agent.id);
+    try {
+     await until(()=>limitActivity.dispatched,'held workspace activity refresh');
+     await first.close();
+     resumed.resolve();
+     await badge(second,/1 idle, 0 unknown/).waitFor();
+     assert.equal(activityRequests.length,3,'a leaving tab does not cancel or duplicate the other subscription');
+     console.log(JSON.stringify({activityAfterTabClose:{dispatches:1,remainingTabReadBack:true}}));
+    } finally {resumed.resolve();}
+   } finally {held.finish();await f.settled(agent.id);}
+  } finally{
+   release.resolve();
+   limitActivity=undefined;
+   await context.close();
+  }
+
+ }
+ if(["1","agent"].includes(process.env.RATE_REVIEW_ONLY)){
+  const direct=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
+  const page=await direct.newPage();
+  await page.setExtraHTTPHeaders({'x-fixture-page':'agent-direct'});
+  const agentPath='/projects/'+chat.projectId+'/agents/'+agent.id;
+  const detailPath='/api/agents/'+agent.id;
+  const projectPath='/api/projects/'+chat.projectId;
+  const observed=new Map();
+  const observedAt=new Map();
+  const hold=Promise.withResolvers();
+  await page.addInitScript(({key})=>{
+   localStorage.setItem(key,String(Date.now()+10_000));
+  },{key:cooldownKey});
+  const match=request=>[detailPath,projectPath].includes(new URL(request.url()).pathname);
+  await page.route(url=>url.pathname===detailPath||url.pathname===projectPath,async route=>{
+   const request=route.request();
+   const url=new URL(request.url());
+   const key=url.pathname+url.search;
+   observed.set(key,request);
+   observedAt.set(key,Date.now());
+   if(url.pathname===projectPath)return route.continue();
+   await hold.promise;
+   await route.continue().catch(()=>{});
+  });
+  try {
+   const started=Date.now();
+   await page.goto(origin+agentPath);
+   await until(()=>observed.size===3,'project, bounded Agent owner and Agent detail bypass active cooldown',4_000);
+   const agentRequests=[...observed.values()].filter(request=>new URL(request.url()).pathname===detailPath);
+   const cancelled=[];
+   page.on('requestfailed',request=>{if(match(request))cancelled.push(request);});
+   await visitRoute(page,'/');
+   await until(()=>agentRequests.every(request=>cancelled.includes(request)),'in-place navigation aborts both Agent reads',4_000);
+   assert.ok(Date.now()-started<8_000,'reads dispatch and cancel within the ten-second cooldown');
+   hold.resolve();
+   await visitRoute(page,agentPath);
+   await message(page).waitFor();
+   assert.equal(new URL(page.url()).pathname,agentPath);
+   const renderedMs=Date.now()-started;
+   assert.ok(renderedMs<9_000,'route renders before cooldown expires');
+   await until(()=>openStreams.get('agent-direct'),'foreground Agent workspace stream connects',15_000);
+   const refreshDeadline=Date.now()+2_500;
+   await page.evaluate(({key,deadline})=>localStorage.setItem(key,String(deadline)),{key:cooldownKey,deadline:refreshDeadline});
+   observedAt.clear();
+   f.ok(await f.api('PATCH',detailPath,{title:'Rate fixture refreshed worker'}));
+   const refreshedAt=await until(()=>[...observedAt].find(([key])=>key.startsWith(detailPath+'?'))?.[1],'invalidated Agent detail refresh',12_000);
+   assert.ok(refreshedAt>=refreshDeadline,'cached Agent refresh observes cooldown');
+   await page.getByText('Rate fixture refreshed worker',{exact:true}).first().waitFor();
+   console.log(JSON.stringify({agent:{foregroundRoutes:3,cancelledAgentReads:agentRequests.length,renderedMs,refreshRespectedCooldown:true}}));
+  }finally{hold.resolve();await direct.close();}
  }
  if(process.env.RATE_INJECT_ONLY){
   const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
@@ -158,5 +325,7 @@ try {
  }
 } finally {
  await browser?.close();
+ gateway?.closeAllConnections();
+ if(gateway)await new Promise(resolve=>gateway.close(resolve));
  await f.dispose();
 }

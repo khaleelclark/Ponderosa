@@ -20,7 +20,7 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
     : 1_000;
 }
 
-function cooldownDeadline(): number {
+export function backgroundCooldownDeadline(): number {
   let sharedUntil = 0;
   try {
     sharedUntil = Number(globalThis.localStorage?.getItem(STORAGE_KEY) ?? 0);
@@ -31,7 +31,7 @@ function cooldownDeadline(): number {
 }
 
 export function backgroundCooldownRemaining(now = Date.now()): number {
-  return Math.max(0, Math.min(MAX_COOLDOWN_MS, cooldownDeadline() - now));
+  return Math.max(0, Math.min(MAX_COOLDOWN_MS, backgroundCooldownDeadline() - now));
 }
 
 export function noteBackgroundRateLimit(retryAfter: string | null, now = Date.now()): number {
@@ -48,7 +48,7 @@ export async function waitForBackgroundCooldown(signal?: AbortSignal): Promise<v
   for (;;) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const now = Date.now();
-    const deadline = cooldownDeadline();
+    const deadline = backgroundCooldownDeadline();
     const remaining = Math.max(
       Math.min(MAX_COOLDOWN_MS, deadline - now) + (deadline ? resumeOffsetMs : 0),
       foregroundUntil - now,

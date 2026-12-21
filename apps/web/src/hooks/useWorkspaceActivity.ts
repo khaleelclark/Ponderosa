@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ChatFolderDto, WorkspaceActivityProjectionDto } from "@ponderosa/core";
 import { queryKeys } from "../queryKeys";
 import { requestJson } from "../api/real";
+import { ApiRequestError } from "../api/types";
+import { queryRetryDelay } from "../api/queryRetry";
 import { useWorkspaceConnection } from "../components/WorkspaceConnectionContext";
 
 /** Scope changes cannot reuse a previous folder's counts. SSE directory
@@ -30,6 +32,10 @@ export function useWorkspaceActivity(conversationIds: string[], folders: ChatFol
     refetchInterval: enabled ? connected ? 60_000 : 15_000 : false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+    // Subscribe to the shared activity refresh immediately. The transport still
+    // waits for Retry-After before dispatch and handles each tab's cancellation.
+    retryDelay: (count, error) => error instanceof ApiRequestError && error.status === 429
+      ? 0 : queryRetryDelay(count, error),
     queryFn: async ({ signal }): Promise<WorkspaceActivityProjectionDto> => {
       const result: WorkspaceActivityProjectionDto = { conversations: {}, chatFolders: {} };
       const batches = Math.max(Math.ceil(ids.length / 200), Math.ceil(groups.length / 200), 1);

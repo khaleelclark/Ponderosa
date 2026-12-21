@@ -169,7 +169,10 @@ import {
   waitForBackgroundCooldown,
 } from "./backgroundCooldown.js";
 
+import { sharedWorkspaceActivity } from "./sharedWorkspaceActivity.js";
+
 const API_BASE = "";
+type RouteRead = { signal?: AbortSignal; foreground?: boolean };
 const pendingBackgroundReads = new Map<string, Promise<unknown>>();
 
 function backgroundRead(method: string, path: string): boolean {
@@ -235,9 +238,15 @@ export function requestJson<T>(path: string, init?: RequestInit & { foreground?:
       headers.set("content-type", "application/json");
     }
 
-    if (read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined);
+    const workspaceActivity = method === "POST" && !foreground && typeof request.body === "string"
+      && Object.keys(request).every(key => key === "body" || key === "method" || key === "signal")
+      && acceptedErrorStatuses.length === 0;
+    const shared = workspaceActivity
+      ? await sharedWorkspaceActivity(path, request.body as string, request.signal ?? undefined)
+      : undefined;
+    if (!shared && read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined);
 
-    const response = await fetch(`${API_BASE}${path}`, {
+    const response = shared ?? await fetch(`${API_BASE}${path}`, {
       ...request,
       headers,
     }).catch(error => {
@@ -454,8 +463,8 @@ export const realApi = {
   listProjectsPage(options: { limit?: number; cursor?: string; search?: string } = {}): Promise<CollectionPage<ProjectDto>> {
     return requestCollectionPage<ProjectDto>(`/api/projects${toQuery({ limit: options.limit, cursor: options.cursor, search: options.search })}`);
   },
-  getProject(projectId: string): Promise<ProjectDto> {
-    return requestJson<ProjectDto>(`/api/projects/${encodeURIComponent(projectId)}`);
+  getProject(projectId: string, read?: RouteRead): Promise<ProjectDto> {
+    return requestJson<ProjectDto>(`/api/projects/${encodeURIComponent(projectId)}`, read);
   },
   listArchivedChats(): Promise<import("@ponderosa/core").ChatArchivesDto> {
     return requestJson("/api/chat-archives");
@@ -581,7 +590,7 @@ export const realApi = {
       method: "POST", headers: { "idempotency-key": idempotencyKey }, body: JSON.stringify(request),
     });
   },
-  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, read?: {signal?: AbortSignal; foreground?: boolean}): Promise<ConversationDetailDto> {
+  getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, read?: RouteRead): Promise<ConversationDetailDto> {
     return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }), read);
   },
   getCollaborationView(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, operationCursor?: string): Promise<CollaborationViewDto> {
@@ -925,8 +934,8 @@ export const realApi = {
       body: JSON.stringify(request satisfies CommitAgentDeletionRequest),
     });
   },
-  getAgent(agentId: string, limit: number = AGENT_DETAIL_PAGE_SIZE, cursor?: string, focusId?: string): Promise<AgentDetailDto> {
-    return requestJson<AgentDetailDto>(`/api/agents/${encodeURIComponent(agentId)}${toQuery({ limit: String(limit), cursor, focusId })}`);
+  getAgent(agentId: string, limit: number = AGENT_DETAIL_PAGE_SIZE, cursor?: string, focusId?: string, read?: RouteRead): Promise<AgentDetailDto> {
+    return requestJson<AgentDetailDto>(`/api/agents/${encodeURIComponent(agentId)}${toQuery({ limit: String(limit), cursor, focusId })}`, read);
   },
   getAgentHistory(agentId: string, stream: AgentTelemetryStream, limit: number = AGENT_HISTORY_PAGE_SIZE, cursor?: string, focusId?: string): Promise<AgentTelemetryPageDto> {
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}/history/${encodeURIComponent(stream)}${toQuery({ limit: String(limit), cursor, focusId })}`);

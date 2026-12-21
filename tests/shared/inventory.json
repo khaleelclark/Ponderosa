@@ -3393,6 +3393,14 @@
       "classification": "manual-qualification-entrypoint"
     },
     {
+      "path": "tests/chats/request-rate.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web, Chromium, disposable HTTP fault and two-tab fixtures",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
       "path": "tests/chats/assistant-foreground-load.browser.mjs",
       "feature": "chats",
       "lane": "manual",
