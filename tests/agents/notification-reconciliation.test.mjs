@@ -902,26 +902,44 @@ test('retired notice pages rotate Projects and publish only an ownerless refresh
  assert.ok(refreshes.every(event=>JSON.stringify(event)===JSON.stringify({type:'notification_changed',action:'resolved'})));
 });
 
-test('routine wakes reuse confirmed skips across 20,000 retained sources and still see canonical changes', async t => {
+test('routine wakes bypass 20,000 retired sources even with more than one page of live candidates', async t => {
  const root=mkdtempSync(path.join(tmpdir(),'ponderosa-attention-work-budget-'));
- const store=new AgentStore(root), workspace=new WorkspaceStore(root);
+ let store=new AgentStore(root), workspace=new WorkspaceStore(root);
  const project=store.createProject({label:'Working Project',hostPath:root,defaultEngine:'codex'});
  const removed=store.createConversation(project.id,{title:'Retired source'});
  const chat=store.createConversation(project.id,{title:'Current source'});
  const worker=store.createAgent(project.id,{title:'Worker',engine:'codex',conversationId:chat.id});
+ const other=store.createConversation(project.id,{title:'Source retired after warming the cache'});
+ const owner=store.createAgent(project.id,{title:'Recovery owner',engine:'codex',conversationId:other.id});
+ const overflowOwner=store.createAgent(project.id,{title:'Overflow recovery owner',engine:'codex',conversationId:chat.id});
  const db=store.sqlite, coordinationV3=new CoordinationV3Store(db);
  const errors=[];
- const ops=createOperationalNotifications({
-  store, workspace, coordinationV3, publishWorkspaceSince(){}, logError(meta){errors.push(meta.err);},
- });
+ const makeOps=coordination=>{
+  const ops=createOperationalNotifications({
+   store, workspace, coordinationV3:coordination, publishWorkspaceSince(){}, logError(meta){errors.push(meta.err);},
+  });
+  const inspect=ops.agentWorkProjection.inspect.bind(ops.agentWorkProjection);
+  ops.agentWorkProjection.inspect=input=>{
+   const id=input.focusId.slice('request:'.length);
+   if(!id.startsWith('internal-'))return inspect(input);
+   return {
+    items:[{id:input.focusId,recordId:id,kind:'request',state:'failed',agentIds:[worker.id],updatedAt:at}],
+    traces:[{id:'trace:'+id,itemIds:[input.focusId],agentIds:[worker.id]}],
+   };
+  };
+  return ops;
+ };
+ let ops=makeOps(coordinationV3);
  t.after(async()=>{await ops.stopCoordinationAttentionNotifications();workspace.close();store.close();rmSync(root,{recursive:true,force:true});});
 
  const insert=db.prepare(`INSERT INTO coordination_requests
   (id,project_id,conversation_id,requester_agent_id,recipient_agent_id,payload_json,state,lifetime_kind,created_at,updated_at,terminal_at)
-  VALUES(?,?,?,'missing-owner',?,'{"text":"Disposable assignment"}','failed','indefinite',?,?,?)`);
- const add=(id,conversationId=chat.id)=>insert.run(id,project.id,conversationId,worker.id,at,at,at);
+  VALUES(?,?,?,?,?,'{"text":"Disposable assignment"}','failed','indefinite',?,?,?)`);
+ const add=(id,conversationId=chat.id,ownerId='missing-owner')=>insert.run(id,project.id,conversationId,ownerId,worker.id,at,at,at);
  db.transaction(()=>{
   for(let i=0;i<20_000;i++)add('retired-'+String(i).padStart(5,'0'),removed.id);
+  // One page has a genuine action and 199 internally handled failures.
+  for(let i=0;i<199;i++)add('internal-normal-'+String(i).padStart(3,'0'),other.id,owner.id);
   add('live-failure');
  })();
  const receipt=store.commitConversationDeletion(removed.id);
@@ -930,7 +948,7 @@ test('routine wakes reuse confirmed skips across 20,000 retained sources and sti
 
  const page=coordinationV3.coordinationAttentionCandidates.bind(coordinationV3);
  const status=coordinationV3.coordinationAttentionSourceStatus.bind(coordinationV3);
- let pages=0, retiredChecks=0, afterPage;
+ let pages=0, retiredChecks=0, remainingChatChecks=0, afterPage;
  coordinationV3.coordinationAttentionCandidates=(...args)=>{
   pages++;
   const rows=page(...args);
@@ -939,12 +957,20 @@ test('routine wakes reuse confirmed skips across 20,000 retained sources and sti
  };
  coordinationV3.coordinationAttentionSourceStatus=(...args)=>{
   if(args[2].startsWith('retired-'))retiredChecks++;
+  if(args[2].startsWith('internal-normal-'))remainingChatChecks++;
   return status(...args);
  };
  const note=id=>workspace.getNotificationByDedupeKey('coordination-attention:request:'+id);
  ops.reconcileCoordinationAttentionNotifications();
- assert.deepEqual({pages,retiredChecks},{pages:101,retiredChecks:20_000});
+ assert.deepEqual({pages,retiredChecks},{pages:102,retiredChecks:20_000});
  assert.equal(note('live-failure')?.status,'open');
+
+ // Cross the old capacity after the initial pass, also with tied timestamps.
+ add('internal-extra-1',chat.id,worker.id);
+ add('internal-extra-2',chat.id,overflowOwner.id);
+ await ops.scheduleCoordinationAttentionNotifications(project.id);
+ assert.equal(note('internal-extra-1'),undefined);
+ assert.equal(note('internal-extra-2'),undefined);
 
  let pending;
  const models=createServerReadModels({
@@ -998,6 +1024,57 @@ test('routine wakes reuse confirmed skips across 20,000 retained sources and sti
  assert.equal(note('eligible-before-page')?.status,'open');
  assert.equal(note('z-eligible-after-page')?.status,'open');
  assert.equal(note('rolled-back'),undefined);
+ assert.equal(note('retired-00000'),undefined);
+ assert.deepEqual(errors,[]);
+
+ // The extra records sort onto the second filtered page. The current
+ // roster, rather than the cached candidate page, decides recovery ownership.
+ pages=0; retiredChecks=0;
+ const beforeDelete=coordinationV3.coordinationAttentionGeneration(project.id);
+ assert.ok(store.deleteAgent(overflowOwner.id));
+ assert.equal(coordinationV3.coordinationAttentionGeneration(project.id),beforeDelete);
+ await ops.scheduleCoordinationAttentionNotifications(project.id);
+ assert.equal(note('internal-extra-1'),undefined);
+ assert.equal(note('internal-extra-2')?.status,'open');
+ t.diagnostic(JSON.stringify({change:'owner deletion in the second cached page',pages,retiredChecks}));
+ assert.deepEqual({pages,retiredChecks},{pages:0,retiredChecks:0});
+
+ // The existing filtered cache must also forget work retired after warming.
+ // Normal deletion can change eligibility without moving any candidate key.
+ const beforeChatDelete=coordinationV3.coordinationAttentionGeneration(project.id);
+ assert.ok(store.deleteAgent(owner.id));
+ const secondReceipt=store.commitConversationDeletion(other.id);
+ store.finishConversationDeletionStorageCleanup(secondReceipt);
+ store.markConversationDeletionServerCleanupComplete(other.id);
+ assert.equal(coordinationV3.coordinationAttentionGeneration(project.id),beforeChatDelete);
+ remainingChatChecks=0;
+ await ops.scheduleCoordinationAttentionNotifications(project.id);
+ assert.equal(remainingChatChecks,199);
+ remainingChatChecks=0;
+ await ops.scheduleCoordinationAttentionNotifications(project.id);
+ assert.deepEqual({pages,retiredChecks,remainingChatChecks},{pages:0,retiredChecks:0,remainingChatChecks:0});
+ assert.equal(note('internal-normal-000'),undefined);
+ assert.equal(note('internal-extra-2')?.status,'open');
+
+ await ops.stopCoordinationAttentionNotifications();
+ coordinationV3.coordinate({projectId:project.id,conversationId:chat.id,
+  actorScope:'user:local-operator',idempotencyKey:randomUUID(),
+  requests:[{requestId:'failed-before-restart',recipientAgentId:worker.id,
+   lifetime:{kind:'indefinite'},payload:{text:'Report after restart'}}]},at);
+ assert.equal(fail('failed-before-restart').state,'failed');
+ workspace.close();
+ store.close();
+ store=new AgentStore(root);
+ workspace=new WorkspaceStore(root);
+ const reopened=new CoordinationV3Store(store.sqlite);
+ ops=makeOps(reopened);
+ ops.reconcileCoordinationAttentionNotifications();
+ assert.equal(note('failed-before-restart')?.status,'open');
+ const count=workspace.cursor();
+ ops.reconcileCoordinationAttentionNotifications();
+ assert.equal(workspace.cursor(),count,'startup repair preserves existing notices without duplicate writes');
+ assert.equal(note('internal-extra-2')?.status,'open');
+ assert.equal(note('z-eligible-after-page')?.status,'open');
  assert.equal(note('retired-00000'),undefined);
  assert.deepEqual(errors,[]);
 });

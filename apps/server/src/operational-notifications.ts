@@ -9,6 +9,7 @@ import type {
 } from "@ponderosa/agents";
 import { AgentWorkProjection } from "./routes/agent-work.js";
 import { setImmediate } from "node:timers/promises";
+import Database from "better-sqlite3";
 
 interface OperationalNotificationsContext {
   contextRecoveryRunning?(agentId:string):boolean;
@@ -165,10 +166,33 @@ export function createOperationalNotifications(context: OperationalNotifications
   const agentWorkProjection = new AgentWorkProjection(store, coordinationV3, workspace);
   const dirtyCoordinationProjects = new Set<string>();
   const coordinationPasses = new Map<string, Generator<"page" | void> | undefined>();
-  const coordinationCandidateCache = new Map<string, {
-    generation: bigint;
-    candidates: CoordinationAttentionCandidateV3View[];
-  }>();
+  const coordinationCandidateCache = new Map<string, bigint>();
+  let candidateCacheDb: Database.Database | undefined;
+  const cacheCandidatePage = (projectId: string, page: number, candidates: CoordinationAttentionCandidateV3View[]): void => {
+    if (!candidateCacheDb) {
+      const db = new Database("");
+      db.exec(`CREATE TABLE coordination_attention_cache (
+        project_id TEXT NOT NULL, page INTEGER NOT NULL, candidates TEXT NOT NULL,
+        PRIMARY KEY(project_id, page)
+      ) WITHOUT ROWID`);
+      candidateCacheDb = db;
+    }
+    candidateCacheDb.prepare("INSERT OR REPLACE INTO coordination_attention_cache VALUES (?, ?, ?)")
+      .run(projectId, page, JSON.stringify(candidates));
+  };
+  const discardCandidateCache = (projectId: string): void => {
+    coordinationCandidateCache.delete(projectId);
+    candidateCacheDb?.prepare("DELETE FROM coordination_attention_cache WHERE project_id = ?").run(projectId);
+  };
+  const trimCandidateCache = (): void => {
+    if (coordinationCandidateCache.size <= 128) return;
+    for (const projectId of coordinationCandidateCache.keys()) {
+      // A paused pass may still be reading its cached pages.
+      if (coordinationPasses.get(projectId)) continue;
+      discardCandidateCache(projectId);
+      if (coordinationCandidateCache.size <= 128) break;
+    }
+  };
   let activeCoordinationProject: string | undefined;
   let coordinationNotificationsStopped = false;
   let coordinationNotificationWork: Promise<void> | undefined;
@@ -176,19 +200,34 @@ export function createOperationalNotifications(context: OperationalNotifications
     const pageSize = 200;
     const generation = projectId ? coordinationV3.coordinationAttentionGeneration(projectId) : undefined;
     const previous = projectId ? coordinationCandidateCache.get(projectId) : undefined;
-    const cached = previous?.generation === generation ? previous : undefined;
+    const cached = previous !== undefined && previous === generation;
     if (projectId) {
-      coordinationCandidateCache.delete(projectId);
-      if (cached) coordinationCandidateCache.set(projectId, cached);
+      if (cached) {
+        coordinationCandidateCache.delete(projectId);
+        coordinationCandidateCache.set(projectId, previous);
+      } else {
+        discardCandidateCache(projectId);
+      }
     }
-    const nonretired: CoordinationAttentionCandidateV3View[] = [];
+    let cachePage = -1;
     let foundRetired = false;
     let candidateCursor: Pick<
       CoordinationAttentionCandidateV3View,
       "updatedAt" | "kind" | "recordId"
     > | undefined;
     while (projectId) {
-      const candidates = cached?.candidates ?? coordinationV3.coordinationAttentionCandidates(projectId, pageSize, candidateCursor);
+      let candidates: CoordinationAttentionCandidateV3View[];
+      if (cached) {
+        const row = candidateCacheDb?.prepare(`SELECT page, candidates FROM coordination_attention_cache
+          WHERE project_id = ? AND page > ? ORDER BY page LIMIT 1`)
+          .get(projectId, cachePage) as { page: number; candidates: string } | undefined;
+        if (!row) break;
+        cachePage = row.page;
+        candidates = JSON.parse(row.candidates);
+      } else {
+        candidates = coordinationV3.coordinationAttentionCandidates(projectId, pageSize, candidateCursor);
+      }
+      const nonretired: CoordinationAttentionCandidateV3View[] = [];
       for (const candidate of candidates) {
         yield;
         if (coordinationNotificationsStopped) return;
@@ -200,7 +239,7 @@ export function createOperationalNotifications(context: OperationalNotifications
           foundRetired = true;
           continue;
         }
-        if (!cached && nonretired.length <= pageSize) nonretired.push(candidate);
+        nonretired.push(candidate);
         if (status !== "eligible") continue;
         const project = store.getProject(candidate.projectId);
         if (!project) continue;
@@ -319,7 +358,22 @@ export function createOperationalNotifications(context: OperationalNotifications
           } : {}),
         });
       }
-      if (cached || candidates.length < pageSize) break;
+      if (cached) {
+        // A deletion can retire already cached entries without changing
+        // candidate keys. Drop those entries before the next routine wake.
+        if (!nonretired.length) {
+          candidateCacheDb!.prepare("DELETE FROM coordination_attention_cache WHERE project_id = ? AND page = ?")
+            .run(projectId, cachePage);
+        } else if (nonretired.length !== candidates.length) {
+          cacheCandidatePage(projectId, cachePage, nonretired);
+        }
+        yield "page";
+        continue;
+      }
+      if (nonretired.length && (foundRetired || candidates.length === pageSize)) {
+        cacheCandidatePage(projectId, ++cachePage, nonretired);
+      }
+      if (candidates.length < pageSize) break;
       const last = candidates.at(-1)!;
       candidateCursor = {
         updatedAt: last.updatedAt,
@@ -329,16 +383,16 @@ export function createOperationalNotifications(context: OperationalNotifications
       yield "page";
     }
     if (projectId && coordinationV3.coordinationAttentionGeneration(projectId) !== generation) {
-      coordinationCandidateCache.delete(projectId);
+      discardCandidateCache(projectId);
       if (activeCoordinationProject === projectId) dirtyCoordinationProjects.add(projectId);
-    } else if (projectId && generation !== undefined && !cached && foundRetired && nonretired.length <= pageSize) {
-      // Keep one page of live candidates per Project. Larger active backlogs
-      // still use the indexed, yielding repair path.
-      coordinationCandidateCache.set(projectId, { generation, candidates: nonretired });
-      if (coordinationCandidateCache.size > 128) {
-        coordinationCandidateCache.delete(coordinationCandidateCache.keys().next().value!);
-      }
+    } else if (projectId && generation !== undefined && !cached && foundRetired) {
+      // Keep filtered pages in SQLite so a large live set does not force
+      // later passes through retired history or consume unbounded JS heap.
+      coordinationCandidateCache.set(projectId, generation);
+    } else if (projectId && !cached && cachePage >= 0) {
+      discardCandidateCache(projectId);
     }
+    trimCandidateCache();
     let examined = 0;
     let retiredNoticeUpdated = false;
     const refreshRetiredNotices = () => {
@@ -432,6 +486,7 @@ export function createOperationalNotifications(context: OperationalNotifications
                 if (!coordinationNotificationsStopped) next = pass.next();
               }
             } catch (err) {
+              discardCandidateCache(nextProject);
               context.logError({ err, projectId: nextProject }, "Workflow notification reconciliation failed");
             } finally {
               activeCoordinationProject = undefined;
@@ -458,6 +513,8 @@ export function createOperationalNotifications(context: OperationalNotifications
     dirtyCoordinationProjects.clear();
     coordinationCandidateCache.clear();
     await coordinationNotificationWork;
+    candidateCacheDb?.close();
+    candidateCacheDb = undefined;
   };
   const reconcileContextRolloverFormatNotifications = (): void => {
     // An episode observes this host's retained handles. After a host restart
