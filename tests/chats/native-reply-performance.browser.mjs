@@ -12,22 +12,24 @@ const width=Number(process.env.REPLY_WIDTH??1328);
 const assistant=process.env.REPLY_SURFACE==='assistant';
 const warm=process.env.REPLY_WARM==='1';
 const throttle=process.env.REPLY_THROTTLE==='1';
+const assistantTabs=assistant&&process.env.REPLY_SECOND_TAB==='1';
+const assistantCooldown=assistantTabs&&process.env.REPLY_ASSISTANT_COOLDOWN==='1';
 const replyTraffic=url=>{
  const pathname=new URL(url).pathname;
  if(pathname.endsWith('/streams/probe'))return 'probe';
  if(pathname.includes('/reply-streams/'))return pathname.endsWith('/live')?'live':'status';
 };
 const breakReplyFeed=page=>page.evaluate(()=>{window.replyFeed.close();window.replyFeed.dispatchEvent(new Event('error'));});
-let store,browser;
+let store,browser,secondTab;
 const f=await fixture({
  supportsVoiceReplyStream:true,
- webDist:new URL('../../apps/web/dist',import.meta.url).pathname,
+ webDist:process.env.REPLY_WEB_DIST??new URL('../../apps/web/dist',import.meta.url).pathname,
  storeFactory:data=>(store=new AgentStore(data)),
 });
 const slices=Array.from({length:25},(_,i)=>'X'+String(i).padStart(3,'0')+'Y');
 const answer=slices.join('');
 const recoveryDelta=' Reconnected fragment.';
-const finalAnswer=throttle?answer+recoveryDelta:answer;
+const finalAnswer=throttle||assistantTabs?answer+recoveryDelta:answer;
 const sampling=Promise.withResolvers(), reconnectSample=Promise.withResolvers(), finish=Promise.withResolvers();
 
 try{
@@ -35,6 +37,14 @@ try{
  const chat=app?{id:app.conversationId??app.chatId,projectId:app.projectId}:await f.createChat('Native preview performance');
  const agent=app?{id:app.agentId}:await f.createIdleAgent(chat,'Reply worker');
  const apiPrefix=assistant?'/api/branches/engine':'/api';
+ const sockets=new Map();
+ if(assistantTabs)f.app.server.prependListener('request',(request,response)=>{
+  const path=new URL(request.url,'http://fixture.local').pathname;
+  if(!/\/(?:workspace\/stream|agents\/[^/]+\/stream|reply-streams\/[^/]+\/[^/]+\/live)$/.test(path))return;
+  const source=request.headers['x-fixture-page'];
+  sockets.set(response,{source,path});
+  response.once('close',()=>sockets.delete(response));
+ });
  const origin=await f.listen();
  const coord=new CoordinationV3Store(store.sqlite);
  let previousRuns=[];
@@ -61,7 +71,7 @@ try{
    session.events.push(event('delta',slice));
    await pause(200);
   }
-  if(throttle){
+  if(throttle||assistantTabs){
    await reconnectSample.promise;
    session.events.push(event('delta',recoveryDelta));
   }
@@ -112,6 +122,7 @@ try{
   traffic.push({tab:name,kind,at:Date.now()});
  });
  track(page,'primary');
+ if(assistantTabs)await page.setExtraHTTPHeaders({'x-fixture-page':'primary'});
  let denyNext=false, deniedAt, probedAt;
  if(throttle){
   await context.route('**/reply-streams/**/live?*',async request=>{
@@ -161,7 +172,7 @@ try{
  assert.equal(status.reply.streamId,streamId);
  if(!baseline){
   assert.equal(latencies.length,25,'all paced deltas rendered before final');
-  assert.ok(sorted[Math.ceil(sorted.length*.95)-1]<250,JSON.stringify(latencies));
+  if(!assistantTabs)assert.ok(sorted[Math.ceil(sorted.length*.95)-1]<250,JSON.stringify(latencies));
   assert.ok(visible,'existing row retains its DOM identity');
   assert.ok(checkpoints<10,'durable checkpoints independent of preview cadence');
   assert.ok(beforeFinalRequests-firstReadCount<=1,'the live window avoids repeat status GETs');
@@ -175,11 +186,35 @@ try{
  if(!assistant&&!baseline||throttle||process.env.REPLY_SECOND_TAB==='1'){
   const reload=await context.newPage();
   track(reload,'second');
+  if(assistantTabs)await reload.setExtraHTTPHeaders({'x-fixture-page':'second'});
   await reload.bringToFront();
+  const openedAt=Date.now(),deadline=openedAt+7_000;
+  if(assistantCooldown)await reload.addInitScript(until=>localStorage.setItem('ponderosa.background-retry-after.v1',String(until)),deadline);
   await reload.goto(route);
+  let foregroundMs;
+  if(assistantTabs){
+   await reload.getByLabel('Message',{exact:true}).waitFor({timeout:assistantCooldown?6_500:8_000});
+   foregroundMs=Date.now()-openedAt;
+   if(assistantCooldown)assert.ok(Date.now()<deadline,'the Assistant composer mounts during background cooldown');
+  }
   const preview=baseline?reload.getByText(/^X000Y/).first():reload.getByText(answer,{exact:true});
-  try{await preview.waitFor({timeout:8_000});}
-  catch(error){throw new Error('Second tab preview missing: '+(await reload.locator('body').innerText()).slice(-900),{cause:error});}
+  try{await preview.waitFor({timeout:assistantCooldown?13_000:8_000});}
+  catch(error){throw new Error('Second tab preview missing: '+JSON.stringify({body:(await reload.locator('body').innerText()).slice(-900),streams:[...sockets.values()]}),{cause:error});}
+  if(assistantTabs&&!throttle){
+   await until(async()=>(await Promise.all([page,reload].map(tab=>tab.evaluate(()=>window.replyFeed?.readyState===EventSource.OPEN)))).every(Boolean),
+    'both tabs open their exact reply streams');
+   const idleStreams=[...sockets.values()];
+   assert.equal(idleStreams.length,4,'two workspace feeds and two scoped reply feeds leave room for REST');
+   for(const source of ['primary','second']){
+    assert.equal(idleStreams.filter(stream=>stream.source===source&&stream.path.endsWith('/live')).length,1);
+    assert.equal(idleStreams.filter(stream=>stream.source===source&&stream.path==='/api/branches/engine/workspace/stream').length,1);
+   }
+   const appendAt=Date.now();
+   reconnectSample.resolve();
+   await Promise.all([page,reload].map(tab=>tab.getByText(finalAnswer,{exact:true}).waitFor({timeout:5000})));
+   console.log(JSON.stringify({assistantTabs:{assistantCooldown,foregroundMs,bothTabsAppendedMs:Date.now()-appendAt,streams:idleStreams}}));
+   secondTab=reload;
+  }
   if(throttle){
    try {
     await until(()=>reload.evaluate(()=>window.replyFeed?.readyState===EventSource.OPEN),'open second reply subscription');
@@ -212,7 +247,7 @@ try{
     'both reply subscriptions open after expiry');
    console.log(JSON.stringify({deniedAt,probedAt,cooldown,reconnectTraffic:traffic.slice(mark)}));
   }
-  await reload.close();
+  if(reload!==secondTab)await reload.close();
  }
  finish.resolve();
  await f.settled(agent.id,previousRuns,apiPrefix);
@@ -225,9 +260,21 @@ try{
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   assert.equal(await page.evaluate(()=>window.replyRowPreserved),true,'canonical publication retains the provisional DOM row');
   assert.equal(await page.locator('article').filter({hasText:finalAnswer}).count(),1);
+  if(secondTab){
+   await secondTab.waitForFunction(id=>Boolean(document.getElementById('message-'+id)||document.getElementById('master-message-'+id)),canonical[0].id);
+   assert.equal(await secondTab.locator('article').filter({hasText:finalAnswer}).count(),1);
+  }
  }
  const finalStatus=f.ok(await f.api('GET',statusPath));
  assert.equal(finalStatus.reply.canonicalReplyEventId,canonical[0].communicationEventId);
+ if(secondTab){
+  await page.evaluate(()=>{
+   history.pushState(null,'','/home');
+   dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await until(()=>[...sockets.values()].some(stream=>stream.source==='primary'&&stream.path==='/api/workspace/stream'),
+   'the core workspace feed resumes after leaving Assistant');
+ }
  const distinct=[...new Set(Object.values(paints))].sort((a,b)=>a-b);
  const lease=store.sqlite.prepare('SELECT created_at,started_at,terminal_at FROM scheduler_runs WHERE id=?').get(run.id);
  console.log(JSON.stringify({

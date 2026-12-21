@@ -93,6 +93,7 @@ export interface WorkspaceConnectionState {
 export type PhaseResource = "Agent Statuses" | "Agent Organization" | "Agent Directory";
 
 export interface WorkspaceStreamOptions {
+  paused?: boolean;
   onProjectDeleted?(projectId: string, at: string): void;
   onConversationDeleted?(projectId: string, conversationId: string): void;
   projectPreferences?(preferences: WorkspacePreferencesDto): WorkspacePreferencesDto;
@@ -464,6 +465,7 @@ export function useWorkspaceStream(
   options: WorkspaceStreamOptions = {},
 ): WorkspaceConnectionState {
   const queryClient = useQueryClient();
+  const paused = options.paused ?? false;
   const [retryGeneration, setRetryGeneration] = useState(0);
   const onProjectDeleted = useRef(options.onProjectDeleted);
   onProjectDeleted.current = options.onProjectDeleted;
@@ -478,6 +480,7 @@ export function useWorkspaceStream(
   });
 
   useEffect(() => {
+    if (paused) return;
     const invalidate = (queryKey: readonly unknown[]) => invalidateForBrowserPage(queryClient, queryKey);
     // Live Chat/search changes can arrive in a synchronous metadata burst.
     // Keep all affected projections fresh without cancelling/restarting their
@@ -1177,7 +1180,8 @@ export function useWorkspaceStream(
       capabilityRefresh.dispose();
       pendingCapabilityProjects.clear();
     };
-  }, [queryClient, retryGeneration]);
+  }, [paused, queryClient, retryGeneration]);
+  if (paused) return { status: "connecting", phaseEvidenceFresh: false, prolongedDisconnect: false };
   return { ...connection, retry: () => {
     if (connection.retrying) return;
     setConnection(current => ({ ...current, status: "reconnecting", phaseEvidenceFresh: false,

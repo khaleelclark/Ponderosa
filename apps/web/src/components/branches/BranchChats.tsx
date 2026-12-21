@@ -68,7 +68,7 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const chat=linkedOwner?(linkedOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
  const projectId=standalone?route?.projectId:chat?.projectId;
  const project=useRoutedProject(projectId);
- const preferences=useWorkspacePreferences(),preferenceWriter=useWorkspacePreferencesWriter();
+ const preferences=useWorkspacePreferences(undefined,standalone),preferenceWriter=useWorkspacePreferencesWriter();
  useEffect(()=>{if(!branchRoute.creationKey&&!routeAgentId&&!chatId&&chats.data?.length===1){const c=chats.data[0]!;openChat(c.id,c.projectId,true)}},[chatId,chats.data,branchRoute.creationKey,routeAgentId]);
  useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!linkedOwner&&!owner.isError&&!branchRoute.creationKey&&chatId&&context?.id===chatId&&context.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
   ? {...route,projectId:context.projectId,...('conversationId' in route?{conversationId:context.id}:{})}

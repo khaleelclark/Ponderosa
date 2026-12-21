@@ -172,14 +172,6 @@ export function AgentDetail({
   const [olderChatError, setOlderChatError] = useState<string>();
   const [olderTelemetryError, setOlderTelemetryError] = useState<string>();
   const focusedTelemetryRef = useRef<string>();
-  const stream = useAgentStream(agentId, projectId);
-  const workspaceConnection = useWorkspaceConnection();
-  useReportWorkspaceRefresh(stream.connectionStatus !== "live"
-    ? `${agentQuery.data?.agent.title ?? "This Agent"} live activity is reconnecting. Its last known status remains visible.` : undefined,
-    () => stream.retry?.());
-  const agentConnectionStatus = workspaceConnection.status === "live"
-    ? stream.connectionStatus
-    : workspaceConnection.status;
   const [tab, setTab] = useState<AgentTab>(() => {
     if (initialView) return initialView === "activity" ? "chat" : initialView;
     const saved = readChatState(chatStateKey("view", `agent.${agentId}`));
@@ -188,6 +180,17 @@ export function AgentDetail({
       ? (saved as AgentTab)
       : "chat";
   });
+  // The Assistant timeline already reconciles through its workspace feed.
+  // Only its work and diagnostics views need the dedicated telemetry feed.
+  const agentTelemetry = !assistantMessages || tab !== "chat" || Boolean(chrome?.activityOpen);
+  const stream = useAgentStream(agentTelemetry ? agentId : undefined, projectId);
+  const workspaceConnection = useWorkspaceConnection();
+  useReportWorkspaceRefresh(agentTelemetry && stream.connectionStatus !== "live"
+    ? `${agentQuery.data?.agent.title ?? "This Agent"} live activity is reconnecting. Its last known status remains visible.` : undefined,
+    () => stream.retry?.());
+  const agentConnectionStatus = agentTelemetry && workspaceConnection.status === "live"
+    ? stream.connectionStatus
+    : workspaceConnection.status;
   const changeTab=(value:typeof tab)=>{if(onViewChange?.(value)!==false)setTab(value);};
   useEffect(() => setOlderTelemetryError(undefined), [tab]);
   const [model, setModel] = useState("");

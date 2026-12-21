@@ -192,7 +192,10 @@ export default function App({
       navigate({ kind: "home" }, { replace: true });
     }
   };
+  const assistantRoute = route.kind === "assistant";
   const workspaceConnection = useWorkspaceStream({
+    // The embedded Assistant owns the live Branches feed while this route is open.
+    paused: assistantRoute,
     onProjectDeleted: reconcileDeletedProject,
     onConversationDeleted: (projectId, conversationId) => {
       const current = routeRef.current;
@@ -220,7 +223,7 @@ export default function App({
   });
   const enginesQuery = useEngines();
   const preferencesQuery = useWorkspacePreferences(preferencesWriter.current);
-  const notificationsQuery = useNotifications();
+  const notificationsQuery = useNotifications(assistantRoute ? 15_000 : false);
   const triggerPushCleanup = useRef<() => void>(() => undefined);
   const projectOrder = preferencesQuery.data?.projectOrder ?? [];
   const projects = [

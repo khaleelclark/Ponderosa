@@ -55,7 +55,7 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  const assistant=embedded||window.location.pathname==='/assistant';
  const id=assistant?undefined:decodeURIComponent(window.location.pathname.split('/')[2]??'');
  const connection=useWorkspaceStream();
- const preferences=useWorkspacePreferences();
+ const preferences=useWorkspacePreferences(undefined,assistant);
  useWorkspaceFont(preferences.data?.fontFamily);
  const [discardSettings,setDiscardSettings]=useState(false);
  const notify=useMutationNotification(),client=useQueryClient();
@@ -79,7 +79,10 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
   requestAnimationFrame(()=>browserTrigger.current?.focus({preventScroll:true}));
  };
  const [scheduleBase,setScheduleBase]=useState<OutputAgentAppDto>(),[runtimeBase,setRuntimeBase]=useState<OutputAgentAppDto>();
- const status=useQuery({queryKey:['assistant-status'],enabled:assistant,queryFn:({signal})=>requestJson<AssistantStatusDto>('/api/branches/assistant',{signal}),refetchInterval:15000});
+ const assistantStatusKey=['assistant-status'];
+ const status=useQuery({queryKey:assistantStatusKey,enabled:assistant,queryFn:({signal})=>requestJson<AssistantStatusDto>('/api/branches/assistant',{
+  signal,foreground:client.getQueryData(assistantStatusKey)===undefined,
+ }),refetchInterval:15000});
  const savedTimeZone=status.data?.timeZone;
  const recordedAssistant=assistant?status.data?.app:undefined;
  const hasAssistant=Boolean(recordedAssistant);

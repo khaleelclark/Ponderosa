@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto } from "@ponderosa/core";
+import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto, WorkspacePreferencesDto } from "@ponderosa/core";
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
 import { requestJson } from "../api/real";
@@ -48,17 +48,18 @@ export function useRoutedProject(projectId: string | undefined, options?: { enab
   });
 }
 
-export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter) {
+export function useWorkspacePreferences(writer?: WorkspacePreferencesWriter, foregroundFirstRead = false) {
   const queryClient = useQueryClient();
   if (writer) workspacePreferenceWriters.set(queryClient, writer);
-  return useQuery({
+  return useQuery<WorkspacePreferencesDto>({
     queryKey: queryKeys.workspacePreferences.all,
     refetchInterval: query => query.state.data?.pocketVoiceStatus?.state === "checking" ? 1_500 : false,
-    queryFn: () => {
+    queryFn: context => {
       const activeWriter = workspacePreferenceWriters.get(queryClient);
-      return activeWriter
-        ? activeWriter.fetchCanonical(() => api.getWorkspacePreferences())
+      const read = () => foregroundFirstRead && queryClient.getQueryData(queryKeys.workspacePreferences.all) === undefined
+        ? api.getWorkspacePreferences({ signal: context.signal, foreground: true })
         : api.getWorkspacePreferences();
+      return activeWriter ? activeWriter.fetchCanonical(read) : read();
     },
   });
 }
@@ -97,7 +98,7 @@ function notificationFetchRevisionStore(queryClient: QueryClient): NotificationF
   return store;
 }
 
-export function useNotifications() {
+export function useNotifications(refetchInterval: number | false = false) {
   const queryClient = useQueryClient();
   const revisionStore = notificationFetchRevisionStore(queryClient);
   const successfulFetchRevision = useSyncExternalStore(
@@ -105,7 +106,7 @@ export function useNotifications() {
     revisionStore.getSnapshot,
     revisionStore.getSnapshot,
   );
-  const query = useQuery({ queryKey: queryKeys.notifications.all, queryFn: () => api.listNotifications() });
+  const query = useQuery({ queryKey: queryKeys.notifications.all, queryFn: () => api.listNotifications(), refetchInterval });
   return {
     ...query,
     successfulFetchRevision,
