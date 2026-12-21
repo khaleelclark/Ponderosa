@@ -17,8 +17,8 @@ export function MemoryPreserveUnknown({id}:{id:string}):JSX.Element {
  const [open,setOpen]=useState(false),[reason,setReason]=useState(''),[ack,setAck]=useState(false),[confirm,setConfirm]=useState<MemoryPreserveCommand>();
  const [pending,setPending]=useState(restored.command),[receipt,setReceipt]=useState<MemoryMutationPreserveUnknownReceipt>(),[notice,setNotice]=useState(''),[storageError,setStorageError]=useState('');
  const readOnly=useWorkspaceReadOnly()||Boolean(restored.error)||Boolean(storageError),fence=useRef(false);
- const inventory=useQuery({queryKey:['memory-preserve-inventory',id],queryFn:async()=>{
-  const list=await requestJson<MemoryMutationHoldDto[]>('/api/local-memory/mutation-holds',{cache:'no-store'});
+ const inventory=useQuery({queryKey:['memory-preserve-inventory',id],queryFn:async({signal})=>{
+  const list=await requestJson<MemoryMutationHoldDto[]>('/api/local-memory/mutation-holds',{cache:'no-store',foreground:true,signal});
   if(!Array.isArray(list)||list.filter(hold=>hold?.id===id).length!==1)throw Error('Original hold unavailable');
   const hold=list.find(hold=>hold.id===id)!;
   if(!memoryPreserveHoldValid(hold,id))throw Error('Exact Preserve unknown evidence unavailable');

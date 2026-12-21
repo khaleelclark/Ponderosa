@@ -61,7 +61,7 @@ export function BranchDisclosureReview({branchId,executionId,enabled,onChanged,r
  const inspect=useMutation({retry:false,mutationFn:async()=>{
   if(!pending)throw Error('No retained command.');
   const path=pending.kind==='choice'?`${base}/${encodeURIComponent(pending.admissionId)}/disclosure?commandKey=${encodeURIComponent(pending.body.commandKey)}`:`${base}?commandKey=${encodeURIComponent(pending.body.commandKey)}`;
-  await accept(pending,await requestJson<BranchDisclosureReceipt|BranchIssuedDestinationDto>(path));
+  await accept(pending,await requestJson<BranchDisclosureReceipt|BranchIssuedDestinationDto>(path,{cache:'no-store',foreground:true}));
  }});
  const readDestination=useMutation({retry:false,mutationFn:async()=>{
   if(!target)throw Error('Choose a destination.');

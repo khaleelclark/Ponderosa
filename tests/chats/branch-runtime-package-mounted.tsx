@@ -1,3 +1,4 @@
+import {waitForMountedCondition} from '../shared/mounted-controls';
 import {readPackageCommand,savePackageCommand} from '../../apps/web/src/components/branches/branchPackageJournal';
 // Deferred DOM fixture. No Node/browser/provider execution or preparation authorized.
 import {createRoot} from 'react-dom/client';
@@ -27,6 +28,24 @@ export async function branchRuntimeReadbackRegression(){
   await click('Read Saved Runtime Data');assert(document.body.textContent?.includes('differs'),'foreign receipt held');assert(acknowledged===0,'cannot acknowledge wrong receipt');
   wrong=false;await click('Read Saved Runtime Data');assert(document.body.textContent?.includes('Unknown native effects')&&document.body.textContent?.includes('source-chat')&&document.body.textContent?.includes('fresh-chat'),'exact maps and evidence-only reason');assert(document.body.textContent?.includes('All retained bytes')&&document.body.textContent?.includes('traversals'),'every private fact byte retained in reveal');
   await click('Acknowledge Held Runtime Receipt');assert(acknowledged===1&&requests===2,'deliberate readback acknowledgment only');
+  let releaseRead!: (value:Response)=>void;
+  const lateRead=new Promise<Response>(resolve=>{releaseRead=resolve;});
+  globalThis.fetch=async(input,init)=>{
+   assert(!init?.method||init.method==='GET','held old scope cannot dispatch a write');
+   assert(String(input)==='/api/branches/installations/plan/runtime-data?branchId=destination','pending read retains original owner');
+   requests++;
+   return lateRead;
+  };
+  await click('Read Saved Runtime Data');
+  assert(requests===3,'one read is held for the old owner');
+  root.render(<><RuntimePrivateFacts data={data}/><BranchRuntimeReadback planId="plan" branchId="new-destination" manifestSha256={sha} expected={data} onVerified={()=>acknowledged++}/></>);
+  await settle();
+  assert(document.body.textContent?.includes('destination workflow new-destination'),'new owner is mounted before delivery');
+  releaseRead(new Response(JSON.stringify({receipt,data})));
+  await settle();
+  assert(!Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Acknowledge Held Runtime Receipt'),'late old-owner result cannot authorize the new view');
+  assert(requests===3&&acknowledged===1,'scope change neither replays the read nor acknowledges the result');
+
   const compressed:any={...data,schema:'ponderosa.branch-runtime-data.v2',owners:[{...data.owners[0],facts:[{kind:'import',key:'original',sha256:'e'.repeat(64),json:JSON.stringify({schema:'ponderosa.runtime-import-bytes.v1',dataEncoding:'gzip',dataBase64:'opaque-exact-bytes'})}]}]};
   let reads=0;
   globalThis.fetch=async(input,init)=>{
@@ -82,7 +101,7 @@ export async function branchTreePackageRecoveryRegression(){
   for(const [source,directory] of [['root-source','/root-destination'],['child-source','/child-destination']]){const field=document.querySelector(`textarea[aria-label="Destination bindings JSON: ${source}"]`)??Array.from(document.querySelectorAll('textarea')).find(t=>t.id===document.querySelector(`label[for="${t.id}"]`)?.getAttribute('for')&&document.querySelector(`label[for="${t.id}"]`)?.textContent?.includes(source));assert(field,source);const value=JSON.stringify({agents:{},directories:{workspace:directory},engines:{default:'claude'}});Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(field,value);field!.dispatchEvent(new Event('input',{bubbles:true}));await settle();}
   await click('Review Changes');const confirm=()=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Confirm Import')!;assert(confirm().disabled,'independent consents required');
   await acknowledge('every Branch definition');assert(confirm().disabled,'definition alone is insufficient');await acknowledge('all private runtime facts');assert(confirm().disabled,'runtime hashes do not replace full context');await acknowledge('imported Agent context and files');await click('Confirm Import');assert(posts===1&&Boolean(await readPackageCommand(key)),'unknown original retained');assert(opened===0,'unknown cannot open');
-  root.unmount();root=createRoot(host);known=true;await mount();assert(posts===1&&previews===1&&statusReads>0,'remount original status GET without preview/confirm replay');assert(opened===0,'completion does not adopt or open runtime data');await click('Acknowledge Saved Definition-Tree Receipt');assert(opened===0,'definition receipt alone cannot open');await click('Read Saved Runtime Data');assert(reads===1&&document.body.textContent?.includes('complete retained generation'),'exact tree facts available');await click('Acknowledge Held Runtime Receipt');assert(opened===1&&posts===1,'deliberate exact saved receipts permit navigation only');
+  root.unmount();root=createRoot(host);known=true;await mount();assert(posts===1&&previews===1&&statusReads>0,'remount original status GET without preview/confirm replay');assert(opened===0,'completion does not adopt or open runtime data');await click('Acknowledge Saved Definition-Tree Receipt');assert(opened===0,'definition receipt alone cannot open');await click('Read Saved Runtime Data');assert(reads===1&&document.body.textContent?.includes('complete retained generation'),'exact tree facts available');await click('Acknowledge Held Runtime Receipt');await waitForMountedCondition(()=>opened>0,'acknowledged destination read completes');assert(opened===1&&posts===1,'deliberate exact saved receipts permit navigation only');
   for(const target of [undefined,'existing-caption-target']){
    root.unmount();root=createRoot(host);
    const planId=target?'caption-update':'caption-import',destination=target??'fresh-caption-target';let confirmations=0,captionOpened=0;
@@ -99,7 +118,7 @@ export async function branchTreePackageRecoveryRegression(){
    root.render(<QueryClientProvider client={client}><BranchPackageDialog pkg={template} branchId={target} branches={[]} engines={[{id:'codex'}] as any} onClose={()=>{}} onInstalled={branch=>{assert(branch.id===destination,'Completed destination remains exact');captionOpened++;return true}}/></QueryClientProvider>);await settle();
    assert(!Array.from(document.querySelectorAll('label')).some(l=>l.textContent==='Default Working Folder'),'Approval-only import does not request an unused folder');
    await click('Review Changes');await click(target?'Confirm Update':'Confirm Import');
-   const noun=target?'update':'import',other=target?'import':'update';assert(document.body.textContent?.includes(`Workflow ${noun} completed. Review the mapped Settings and retained folders before opening it.`),'Completed caption matches the original target and keeps review guidance');assert(!document.body.textContent?.includes(`Workflow ${other} completed.`),'Result branchId cannot turn a fresh import into an update');assert(confirmations===1&&captionOpened>0,'One explicit confirmation per mode and completed readback reached');
+   const noun=target?'update':'import',other=target?'import':'update';await waitForMountedCondition(()=>captionOpened>0,'exact completed destination opens');assert(document.body.textContent?.includes(`Workflow ${noun} completed. Review the mapped Settings and retained folders before opening it.`),'Completed caption matches the original target and keeps review guidance');assert(!document.body.textContent?.includes(`Workflow ${other} completed.`),'Result branchId cannot turn a fresh import into an update');assert(confirmations===1&&captionOpened>0,'One explicit confirmation per mode and completed readback reached');
    root.unmount();client.clear();root=createRoot(host);
   }
 

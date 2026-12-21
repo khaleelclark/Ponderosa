@@ -86,9 +86,9 @@ export function ReviewedContinuationDialog({projectId,receipt,onClose,onOpenAgen
  const endpoint=`/api/projects/${encodeURIComponent(projectId)}/message-deliveries/${encodeURIComponent(receipt.activationId)}/reviewed-continuation`;
  const [status,setStatus]=useState<Status>(),[saved,setSaved]=useState<Saved>(),[error,setError]=useState(''),[notice,setNotice]=useState(''),[checked,setChecked]=useState(false),[note,setNote]=useState(''),[busy,setBusy]=useState(false),[releasePending,setReleasePending]=useState(false),[sameCommand,setSameCommand]=useState<boolean>();
  const lock=useRef(false),mounted=useRef(true),statusGeneration=useRef(0);
- const load=async(existing?:Saved):Promise<Status>=>{
+ const load=async(existing?:Saved,foreground=true):Promise<Status>=>{
   const generation=++statusGeneration.current;
-  const result=await requestJson<Status>(endpoint,{cache:'no-store'});
+  const result=await requestJson<Status>(endpoint,{cache:'no-store',foreground});
   if(result?.status==='review_required'&&!validReview(result.review,projectId,receipt))throw Error('The original task or instruction could not be verified. No continuation was requested.');
   if(result?.status==='continuation_recorded'&&!validReceipt(result.receipt,receipt,existing))throw Error('The continuation receipt could not be verified. Preserve browser data and check again.');
   if(result?.status==='source_retirement_required'&&result.originalOutcome!=='unknown')throw Error('The earlier session could not be verified. No continuation was requested.');
@@ -141,7 +141,7 @@ export function ReviewedContinuationDialog({projectId,receipt,onClose,onOpenAgen
   const timer=window.setInterval(()=>{
    if(lock.current)return;
    checks++;
-   const pending=load(saved),generation=statusGeneration.current;
+   const pending=load(saved,false),generation=statusGeneration.current;
    void pending.then(result=>{
     if(mounted.current&&generation===statusGeneration.current&&result.status!=='source_retirement_required'&&releasePending){setError('');setNotice('');}
    }).catch(cause=>{if(mounted.current&&generation===statusGeneration.current)setError(cause instanceof Error?cause.message:'Could not read continuation status.');});

@@ -57,7 +57,7 @@ export function LifecycleReview({kind,id,enabled=true}:{kind:LifecycleKind;id:st
  },onSettled:()=>{fence.current=false;setConfirm(undefined);setAck(false);}});
  const lookup=useMutation({retry:false,mutationFn:async()=>{
   if(!destination||pending&&(pending.id!==id||pending.path!==path))throw Error('Retirement scope unavailable.');
-  const value=await requestJson<Record<string,unknown>>(`${path}/receipt`,{cache:'no-store'});
+  const value=await requestJson<Record<string,unknown>>(`${path}/receipt`,{cache:'no-store',foreground:true});
   if(pending)accept({...pending,action:'retire'},value);
   else {
    if(value.admissionId!==id||typeof value.commandKey!=='string'||typeof value.retiredAt!=='string'||kind==='group'&&(!Array.isArray(value.resources)||value.resources.length<2||value.resources.length>32||!Array.isArray(value.groupChats)||typeof value.evidenceSha256!=='string'||!/^[a-f0-9]{64}$/.test(value.evidenceSha256)))throw Error('Retirement receipt identity or group evidence differs.');
