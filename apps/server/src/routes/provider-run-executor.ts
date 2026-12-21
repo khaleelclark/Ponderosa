@@ -315,6 +315,7 @@ export function startProviderRunExecution(
       | "context_rollover_boundary" | undefined;
     let finalText = "";
     let finalAnswer: string | undefined;
+    let nativeTurnId: string | undefined;
     let finalResultSnapshot: {text:string;providerTurnId:string;injectionId:string} | undefined;
     let firstTextSeq: number | undefined;
     let lastTextSeq: number | undefined;
@@ -979,6 +980,15 @@ export function startProviderRunExecution(
         });
         publishMessageDeliveryChanged(agent.id);
       };
+      const startOrdinaryTurn = async (runtimeInput: RuntimeTurnInput): Promise<void> => {
+        const {turnId} = await persistentRuntime!.session.startTurn(runtimeInput);
+        if (!runtimeInput.nativeAction && v3InjectionId && activeRun.v3SchedulerRunId === runId &&
+            activeRun.v3FencingToken !== undefined && ownsActiveRun(agent.id, activeRun) &&
+            coordinationV3.bindNativeTurnIdentity({injectionId:v3InjectionId,runId,
+              fencingToken:activeRun.v3FencingToken,workerId:coordinationV3WorkerId,providerTurnId:turnId})) {
+          nativeTurnId = turnId;
+        }
+      };
       const startStream = (sessionId?: string): AsyncIterable<AgentEvent> => sessionId
         ? persistentRuntime
           ? {
@@ -1029,7 +1039,7 @@ export function startProviderRunExecution(
                       activeRun.nativeGoalActive = true;
                       await persistentRuntime!.session.startNativeGoal(runtimeInput);
                     } else {
-                      await persistentRuntime!.session.startTurn(runtimeInput);
+                      await startOrdinaryTurn(runtimeInput);
                     }
                   } catch (error) {
                     providerStreamBoundaryFailure = {
@@ -1110,7 +1120,7 @@ export function startProviderRunExecution(
                       activeRun.nativeGoalActive = true;
                       await persistentRuntime!.session.startNativeGoal(runtimeInput);
                     } else {
-                      await persistentRuntime!.session.startTurn(runtimeInput);
+                      await startOrdinaryTurn(runtimeInput);
                     }
                   } catch (error) {
                     providerStreamBoundaryFailure = {
@@ -1267,7 +1277,15 @@ export function startProviderRunExecution(
               event.workItemId === `native-goal:${persistentRuntime.session.engineAgentId}`) {
             activeRun.nativeGoalActive = event.status === "running";
           }
-          if (event.type === "turn_done") activeRun.observedProviderTerminalStatus = "completed";
+          if (event.type === "turn_done") {
+            activeRun.observedProviderTerminalStatus = "completed";
+            const final = event.nativeFinalResult;
+            const injection = final && v3PromptInjected ? coordinationV3.latestAcknowledgedPromptInjection(runId) : undefined;
+            if (final && final.providerTurnId === nativeTurnId && injection?.id === v3InjectionId &&
+                injection?.kind === "turn" && Buffer.byteLength(final.text) <= LONG_TEXT_MAX_UTF8_BYTES) {
+              finalResultSnapshot = {...final,injectionId:injection.id};
+            }
+          }
           if (event.type === "error" && event.terminalStatus !== undefined) activeRun.observedProviderTerminalStatus = event.terminalStatus;
           if(event.type==='error')activeRun.observedProviderFailure=event;
           if (event.type === "error" && !input.nativeAction && !nativeSeed && sessionId && !frozenHandoffSessionId &&
@@ -1291,10 +1309,6 @@ export function startProviderRunExecution(
             const receivedAt = new Date().toISOString();
             if (event.kind === "complete" && event.phase === "final_answer") {
               finalAnswer = Buffer.byteLength(event.text) <= LONG_TEXT_MAX_UTF8_BYTES ? event.text : undefined;
-              const injection = event.finalSnapshot && v3PromptInjected
-                ? coordinationV3.latestAcknowledgedPromptInjection(runId) : undefined;
-              finalResultSnapshot = injection?.id === v3InjectionId && injection?.kind === "turn" && finalAnswer
-                ? {text:finalAnswer,providerTurnId:event.providerTurnId,injectionId:injection.id} : undefined;
             }
             if (!await validateVoiceReplyContext()) continue;
             if (activeRun.voiceReply && coordinationV3.latestAcknowledgedSteeringInjection(runId) !== activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate()) {
@@ -1318,11 +1332,12 @@ export function startProviderRunExecution(
           // the internal audit only; it is not Chat or ordinary activity output.
           if (event.type === "work_start") {
             finalAnswer = undefined;
-            finalResultSnapshot = undefined;
             if (!await persistRuntimeEvent(agent.id, activeRun, { ...event, executionId: runId })) break;
             continue;
           }
-          const logEvent: LogEvent = event.type === "text" || event.type === "reasoning" || event.type === "work_item_update" || event.type === "turn_done"
+          const logEvent: LogEvent = event.type === "turn_done"
+            ? { type:"turn_done", executionId:runId, usage:event.usage, providerRequestUsage:event.providerRequestUsage }
+            : event.type === "text" || event.type === "reasoning" || event.type === "work_item_update"
             ? { ...event, executionId: runId,
                 ...(event.type === "text" && event.presentation === "progress" && activeRun.v3SchedulerRunId
                   ? { progressInjectionId: coordinationV3.latestAcknowledgedPromptInjection(activeRun.v3SchedulerRunId)?.id ?? v3InjectionId }
@@ -1934,7 +1949,7 @@ export function startProviderRunExecution(
               JOIN branch_attempts attempt ON attempt.request_id=source.source_id
               WHERE attached.run_id=? AND attempt.state='waiting' AND attempt.cancel_requested=0`).get(runId)) {
           store.appendEvent(agent.id, {
-            type:"provider_final_result",executionId:runId,fencingToken:activeRun.v3FencingToken,
+            type:"provider_final_result",executionId:runId,fencingToken:activeRun.v3FencingToken,workerId:coordinationV3WorkerId,
             ...finalResultSnapshot,outputHash:createHash("sha256").update(finalResultSnapshot.text).digest("hex"),
           });
         }

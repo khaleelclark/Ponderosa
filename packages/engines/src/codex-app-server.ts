@@ -9,6 +9,7 @@ import { CodexBackgroundTasks } from "./codex-background-tasks.js";
 import { tokenCount, tokenSum } from "./token-count.js";
 import { normalizedToolResult, sanitizeTerminalOutput } from "./tool-result.js";
 import {
+  LONG_TEXT_MAX_UTF8_BYTES,
   truncateUnicodeCodePoints,
   type AgentEvent,
   type EngineCapabilities,
@@ -1370,6 +1371,7 @@ export class CodexAppServerSession implements RuntimeSession {
       yield goalMarker("running");
     }
     const responseText = new CodexResponseText(this.engineAgentId);
+    let finalSnapshot: Extract<AgentEvent, {type:"response_text"}> | undefined;
     for await (const notification of this.rpc.notifications) {
       if (this.goalOwned && !this.goalMarkerEmitted) {
         this.goalMarkerEmitted = true;
@@ -1415,13 +1417,17 @@ export class CodexAppServerSession implements RuntimeSession {
           const turn = object(params.turn);
           if (typeof turn?.id !== "string" || !turn.id) throw new Error("Native turn start has no identity");
           eventTurnId = turn.id;
+          finalSnapshot = undefined;
           consumedTurnStarts++;
         } else if (notification.method === "turn/completed") {
           if (object(params.turn)?.id !== eventTurnId || !eventTurnId) continue;
         } else if (params.turnId !== eventTurnId || !eventTurnId) continue;
       }
       yield* codexNativeObservation(notification.method, notification.params, this.engineAgentId, eventTurnId);
-      yield* responseText.map(notification.method, notification.params);
+      for (const event of responseText.map(notification.method, notification.params)) {
+        if (event.finalSnapshot) finalSnapshot = Buffer.byteLength(event.text) <= LONG_TEXT_MAX_UTF8_BYTES ? event : undefined;
+        yield event;
+      }
       if (notification.method === "thread/tokenUsage/updated") {
         const params = notification.params as { threadId?: unknown; turnId?: unknown; tokenUsage?: { total?: unknown; last?: unknown; modelContextWindow?: unknown } } | undefined;
         if (typeof params?.turnId === "string" && params.threadId === this.engineAgentId) {
@@ -1494,6 +1500,7 @@ export class CodexAppServerSession implements RuntimeSession {
         ? reconcileProviderRequestUsage(completedUsage, completedRequestUsage)
         : undefined;
       for (const event of mapCodexAppServerNotification(notification, this.cwd, completedUsage, providerRequestUsage)) {
+        if (event.type === "work_start") finalSnapshot = undefined;
         if (event.type === "turn_done" && this.nativeTaskReceiptSeen) {
           try { yield* this.retainBackgroundTasks(); }
           catch {
@@ -1541,7 +1548,11 @@ export class CodexAppServerSession implements RuntimeSession {
             continue;
           }
         }
-        yield event;
+        if (event.type === "turn_done" && finalSnapshot && finalSnapshot.providerTurnId === completedTurnId) {
+          yield { ...event, nativeFinalResult: { providerTurnId: completedTurnId, text: finalSnapshot.text } };
+        } else {
+          yield event;
+        }
       }
       if (typeof completedTurnId === "string") {
         eventTurnId = undefined;

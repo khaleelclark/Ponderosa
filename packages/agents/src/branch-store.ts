@@ -3985,7 +3985,7 @@ export class BranchStore {
     if(step?.kind!=='agent')return;
     // Both forms of evidence require one exclusive, acknowledged Request.
     const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
-        source.agent_id AS agentId,source.fencing_token AS fence,source.terminal_at AS terminalAt
+        source.agent_id AS agentId,source.fencing_token AS fence,source.lease_owner AS workerId,source.terminal_at AS terminalAt
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
@@ -4041,20 +4041,26 @@ export class BranchStore {
                 AND (run.terminal_at IS NULL OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}))))
       LIMIT 2`,executionId,stepExecutionId);
     if(rows.length!==1)return;
-    const {requestId,sourceRunId,reportId,agentId,fence,terminalAt}=rows[0]!;
+    const {requestId,sourceRunId,reportId,agentId,fence,workerId,terminalAt}=rows[0]!;
+    // Older receipts can still be reviewed. Only a matching worker and independently bound turn can auto-complete.
     const native=this.rows(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
         json_extract(receipt.payload_json,'$.outputHash') AS outputHash,
+        json_extract(receipt.payload_json,'$.workerId')=? AND
+          delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId') AS nativeCustody,
         delivery.id IS NOT NULL AND receipt.created_at>=delivery.acknowledged_at AND receipt.created_at<=?
           AND json_extract(receipt.payload_json,'$.fencingToken')=?
           AND json_type(receipt.payload_json,'$.providerTurnId')='text'
           AND length(json_extract(receipt.payload_json,'$.providerTurnId')) BETWEEN 1 AND 512
-          AND (delivery.provider_turn_id IS NULL OR delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId')) AS valid
+          AND (delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId')
+            OR (delivery.provider_turn_id IS NULL AND json_type(receipt.payload_json,'$.workerId') IS NULL))
+          AND (json_type(receipt.payload_json,'$.workerId') IS NULL
+            OR json_extract(receipt.payload_json,'$.workerId')=?) AS valid
       FROM events receipt LEFT JOIN scheduler_prompt_injections delivery
         ON delivery.id=json_extract(receipt.payload_json,'$.injectionId') AND delivery.run_id=?
         AND delivery.kind='turn' AND delivery.state='acknowledged'
       WHERE receipt.agent_id=? AND receipt.type='provider_final_result'
         AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`,
-      terminalAt,fence,sourceRunId,agentId,sourceRunId);
+      workerId,terminalAt,fence,workerId,sourceRunId,agentId,sourceRunId);
     const proof=native.length===0
       ? this.savedWorkLogResult(agentId,sourceRunId)
       : native.length===1&&native[0]?.valid ? native[0] : undefined;
@@ -4065,7 +4071,7 @@ export class BranchStore {
     const outputHash=createHash('sha256').update(text).digest('hex');
     if(native.length&&proof.outputHash!==outputHash)return;
     return {requestId,sourceRunId,reportId,outputSeq:proof.outputSeq,text,outputHash,
-      finalResult:native.length===1,canComplete:!step.requireUserCommunication};
+      finalResult:native.length===1&&proof.nativeCustody===1,canComplete:!step.requireUserCommunication};
   }
 
   private savedWorkLogResult(agentId:string,sourceRunId:string):Row|undefined {

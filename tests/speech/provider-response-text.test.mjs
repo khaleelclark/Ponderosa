@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CodexResponseText, projectAgentEvent, mapCodexAppServerNotification } from '../../packages/engines/dist/index.js';
+import { ClaudeTaskLifetime } from '../../packages/engines/dist/claude-task-lifetime.js';
 import { claudeStreamEventMapper } from '../../packages/engines/dist/claude-stream-events.js';
 const start = (map,id='turn') => map.map('turn/started',{threadId:'thread',turn:{id}});
 const item = (id='item',phase='final_answer',text='')=>({type:'agentMessage',id,phase,text});
@@ -64,4 +65,24 @@ test('voice acknowledgement receipt normalizes in the engine, independent of JSO
  for(const patch of [{tool:'foreign.ponderosa_voice_reply',contentItems},{success:false,contentItems},{contentItems:[{type:'inputText',text:'authorized prose'}]},{contentItems:[{type:'inputText',text:JSON.stringify({authorized:false,streamId:'exact-stream'})}]}])assert.equal(map(patch).voiceReplyStreamId,undefined);
  assert.throws(()=>projectAgentEvent({...ack,isError:true}));
  assert.throws(()=>projectAgentEvent({...ack,isError:undefined}));
+});
+
+test('Claude binds an accepted successful result to the active input through native drain',()=>{
+ const lifetime=new ClaudeTaskLifetime('session');
+ const result={type:'result',session_id:'session',uuid:'native-result',subtype:'success',is_error:false,result:'Exact report'};
+ const done={type:'turn_done'};
+ const state=state=>({type:'system',subtype:'session_state_changed',session_id:'session',state});
+ lifetime.beginTurn();
+ lifetime.observe(state('running'));
+ assert.deepEqual(lifetime.project(done,{...result,isReplay:true},'old-input'),[]);
+ assert.deepEqual(lifetime.project(done,{...result,session_id:'foreign'},'old-input'),[]);
+ assert.deepEqual(lifetime.project(done,result,'live-input'),[]);
+ assert.deepEqual(lifetime.project(done,{...result,result:'different bytes'},'old-input'),[]);
+ const [completion]=lifetime.observe(state('idle'));
+ assert.deepEqual(projectAgentEvent(completion).nativeFinalResult,{providerTurnId:'live-input',text:'Exact report'});
+ assert.throws(()=>projectAgentEvent({...completion,nativeFinalResult:{...completion.nativeFinalResult,userApproved:true}}));
+ lifetime.beginTurn();
+ assert.deepEqual(lifetime.project(done,result,'another-input'),[]);
+ assert.deepEqual(lifetime.project(done,{...result,uuid:undefined},'another-input'),[]);
+ assert.equal(lifetime.observe(state('idle'))[0].nativeFinalResult,undefined);
 });

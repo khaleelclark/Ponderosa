@@ -1485,6 +1485,22 @@ export class CoordinationV3Store {
     })();
   }
 
+  /** Bind an ordinary turn to its adapter-returned identity without acknowledging input or steering. */
+  bindNativeTurnIdentity(input: {
+    injectionId: string; runId: string; fencingToken: number; workerId: string; providerTurnId: string;
+  }): boolean {
+    if (typeof input.providerTurnId !== "string" || input.providerTurnId.length > 512 ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(input.providerTurnId)) return false;
+    return this.sqlite.prepare(`
+      UPDATE scheduler_prompt_injections SET provider_turn_id=?
+      WHERE id=? AND run_id=? AND kind='turn' AND sequence=0 AND submitted_at IS NOT NULL
+        AND state IN ('submitted','acknowledged') AND (provider_turn_id IS NULL OR provider_turn_id=?)
+        AND EXISTS (SELECT 1 FROM scheduler_runs
+          WHERE id=? AND fencing_token=? AND lease_owner=? AND status='running' AND side_effects_fenced_at IS NULL)
+    `).run(input.providerTurnId,input.injectionId,input.runId,input.providerTurnId,
+      input.runId,input.fencingToken,input.workerId).changes === 1;
+  }
+
   renewLease(runId: string, fence: number, workerId: string, leaseMs = 30_000, now = new Date().toISOString()): string {
     return this.runLifecycleAuthority.renewLease(runId, fence, workerId, leaseMs, now);
   }

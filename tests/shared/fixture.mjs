@@ -133,7 +133,8 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
         elicit: request => options.handleElicitation(request),
         tool: (name, args, id = randomUUID()) => options.handleDynamicToolCall({ id, name, arguments: args }),
         exitWithDetail: async detail => { record.rootExitDetail = detail; await session.close(); },
-        finish: () => events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 } }),
+        finish: nativeFinalResult => events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
+          ...(nativeFinalResult ? {nativeFinalResult} : {}) }),
         async startTurn(input) {
           const turnId = randomUUID(), plan = (plans.get(options.agentId) ?? []).shift() ?? providerRunPlan?.({agentId:options.agentId,input}) ?? {};
           const turn = { agentId: options.agentId, sessionId: session.engineAgentId, turnId, input, history: options.history };
@@ -153,7 +154,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
               }
               if (plan.finalAnswer) events.push({type:'response_text',providerTurnId:turnId,itemId:'final',
                 kind:'complete',phase:'final_answer',text:plan.finalAnswer});
-              session.finish();
+              session.finish(plan.nativeFinalResult ? {providerTurnId:turnId,text:plan.nativeFinalResult} : undefined);
             } catch (error) {
               failures.push(error); events.push({ type: 'error', terminalStatus: 'failed', message: error.message }); session.finish();
             }

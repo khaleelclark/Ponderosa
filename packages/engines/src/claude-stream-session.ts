@@ -101,6 +101,8 @@ export class ClaudeStreamSession implements RuntimeSession {
   private readonly initialization = new Promise<void>(resolve => { this.initializationReady = resolve; });
   private readonly controls = new ClaudeControls(frame => this.writeFrame(frame), () => this.engineAgentId);
   private activeInputId?: string;
+  private attestedInputId?: string;
+  private finalAttestationSuppressed = false;
   private selectedModel?: string;
   private readonly approvals = new Map<string, AbortController>();
   private readonly seenApprovalIds = new Set<string>();
@@ -302,6 +304,8 @@ export class ClaudeStreamSession implements RuntimeSession {
     this.contextObservations.beginTurn(turnId);
     this.active = true;
     this.activeInputId = turnId;
+    this.attestedInputId = undefined;
+    this.finalAttestationSuppressed = false;
     let receipt:Promise<void>|undefined,deadline:Promise<never>|undefined;
     if(input.requireVerifiedInput){
       let release!:()=>void;const released=new Promise<void>(resolve=>{release=resolve;});
@@ -495,6 +499,7 @@ export class ClaudeStreamSession implements RuntimeSession {
     const frame = this.inputFrame(input.prompt, turnId, input.inputFiles);
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     this.contextObservations.submit(turnId);
+    this.finalAttestationSuppressed = true;
     await this.writeInputFrame(frame);
     return { status: "accepted", turnId };
   }
@@ -722,15 +727,26 @@ export class ClaudeStreamSession implements RuntimeSession {
           // Native command output is not ordinary Agent work or publication.
           continue;
         }
+        // Claude's successful result has a session and result UUID, but no turn ID.
+        // Correlate it only after the main session echoes this exact input UUID.
+        const echo = raw as {type?:unknown;uuid?:unknown;session_id?:unknown;isReplay?:unknown;
+          parent_tool_use_id?:unknown;message?:{role?:unknown}} | null;
+        if (this.activeInputId && echo?.type === "user" && echo.isReplay === true &&
+            echo.session_id === this.engineAgentId && echo.uuid === this.activeInputId &&
+            echo.parent_tool_use_id === null && echo.message?.role === "user") {
+          this.attestedInputId = this.activeInputId;
+        }
         const observation = this.contextObservations.observe(raw);
         if (observation) { this.usageInvalidated = false; yield observation; }
         const lifetimeEvents = substitution ? [] : this.taskLifetime.observe(raw);
-        const projected = substitution ? [substitution] : map(raw, { cwd: this.opts.cwd }).flatMap(event => this.taskLifetime.project(event, raw));
+        const projected = substitution ? [substitution] : map(raw, { cwd: this.opts.cwd }).flatMap(event =>
+          this.taskLifetime.project(event, raw, this.attestedInputId));
         for (const event of [...lifetimeEvents, ...projected]) {
           if(event.type==='error'){this.terminalEvent=event;if(!this.initialized){this.initializationFailure=new Error(event.message);this.initializationReady();}}
           if (event.type === "turn_done" || event.type === "error") {
             this.active = false;
             this.activeInputId = undefined;
+            this.attestedInputId = undefined;
             this.cancelApprovals();
             this.contextObservations.endTurn();
           }
@@ -747,6 +763,7 @@ export class ClaudeStreamSession implements RuntimeSession {
             await closing;
             return;
           }
+          if (event.type === "turn_done" && this.finalAttestationSuppressed) delete event.nativeFinalResult;
           yield event;
         }
       }

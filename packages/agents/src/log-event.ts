@@ -197,7 +197,7 @@ export interface ArtifactVisibilityEvent {
 }
 
 /** Runtime completion enriched by the server with its canonical execution id. */
-export type TurnDoneLogEvent = Extract<AgentEvent, { type: "turn_done" }> & { executionId?: string };
+export type TurnDoneLogEvent = Omit<Extract<AgentEvent, { type: "turn_done" }>, "nativeFinalResult"> & { executionId?: string };
 
 /** Host-owned binding for fresh native-command telemetry, never provider input. */
 export type ContextUsageLogEvent = Extract<AgentEvent, { type: "context_usage" }> & {
@@ -210,6 +210,7 @@ interface ProviderFinalResultEvent {
   executionId: string;
   fencingToken: number;
   injectionId: string;
+  workerId: string;
   providerTurnId: string;
   text: string;
   outputHash: string;

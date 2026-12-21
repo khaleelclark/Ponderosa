@@ -180,6 +180,8 @@ export type AgentEvent =
   | { type: "work_item_update"; workItemId: string; status: WorkItemStatus; title?: string; executionId?: string }
   | {
       type: "turn_done";
+      /** Adapter-attested final bytes from this successful native invocation. */
+      nativeFinalResult?: { providerTurnId: string; text: string };
       usage?: TokenUsage;
       /** Individual provider requests, when reported, for request-tiered pricing. */
       providerRequestUsage?: TokenUsage[];

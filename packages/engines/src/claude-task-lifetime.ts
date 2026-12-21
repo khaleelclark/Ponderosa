@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentEvent, TokenUsage, NativeTask } from "@ponderosa/core";
+import { LONG_TEXT_MAX_UTF8_BYTES, type AgentEvent, type TokenUsage, type NativeTask } from "@ponderosa/core";
 
 type Done = Extract<AgentEvent, { type: "turn_done" }>;
 type Work = Extract<AgentEvent, { type: "work_item_update" }>;
@@ -185,14 +185,21 @@ export class ClaudeTaskLifetime {
     return events;
   }
 
-  project(event: AgentEvent, raw: unknown): AgentEvent[] {
-    if (event.type !== "turn_done") return [event];
+  project(event: AgentEvent, raw: unknown, activeInputId?: string): AgentEvent[] {
+    if (event.type !== "turn_done") {
+      if (event.type === "work_start" && this.pending) delete this.pending.nativeFinalResult;
+      return [event];
+    }
     const envelope = record(raw);
     if (!this.open || envelope?.session_id !== this.sessionId || envelope.isReplay === true) return [];
     if (identity(envelope.uuid)) {
       if (this.resultIds.has(envelope.uuid)) return [];
       if (this.resultIds.size >= 1000) throw new Error("Native result identity retention limit reached");
       this.resultIds.add(envelope.uuid);
+    }
+    if (activeInputId && identity(envelope.uuid) && envelope.subtype === "success" && envelope.is_error === false &&
+        typeof envelope.result === "string" && Buffer.byteLength(envelope.result) <= LONG_TEXT_MAX_UTF8_BYTES) {
+      event = { ...event, nativeFinalResult: { providerTurnId: activeInputId, text: envelope.result } };
     }
     if (!this.stateSeen && !this.obligationsSeen) {
       // Older producers without lifecycle signals retain ordinary-turn behavior.
@@ -208,7 +215,7 @@ export class ClaudeTaskLifetime {
         usage[name] = total;
       }
     }
-    this.pending = { type: "turn_done", usage };
+    this.pending = { ...event, usage };
     return [];
   }
 

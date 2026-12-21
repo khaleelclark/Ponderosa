@@ -184,7 +184,7 @@ for await (const line of createInterface({input:process.stdin})) {
   emit({type:'control_request',request_id:pending,request:{subtype:'hook_callback',callback_id:callback,
    input:{hook_event_name:'Stop',session_id:session,session_crons:[],background_tasks:[]}}});
  } else if(frame.type==='control_response' && frame.response.request_id===pending) {
-  emit({type:'result',uuid:'result-'+turn,session_id:session,is_error:false,usage:{input_tokens:turn}});
+  emit({type:'result',uuid:'result-'+turn,session_id:session,subtype:'success',is_error:false,result:'final exact native result',usage:{input_tokens:turn}});
   state('idle');
  }
 }
@@ -209,6 +209,12 @@ for await (const line of createInterface({input:process.stdin})) {
       if (next.value.type === 'turn_done') break;
     }
     assert.equal(events.filter(event => event.type === 'turn_done').length, 1);
+    assert.equal(events.at(-1).nativeFinalResult,undefined,'steered invocations cannot attest the original input');
+    await runtime.startTurn({prompt:'standalone report',clientMessageId:'standalone'});
+    let standalone;
+    do { standalone=await iterator.next(); } while (!standalone.done && standalone.value.type!=='turn_done');
+    assert.equal(standalone.done,false);
+    assert.deepEqual(standalone.value.nativeFinalResult,{providerTurnId:'standalone',text:'final exact native result'});
     assert.equal(events.some(event => event.type === 'text' && event.delta === 'native followup retained'), true);
     assert.equal(events.some(event => event.type === 'work_item_update' && event.status === 'done'), true);
     assert.equal(handles.length, 1);

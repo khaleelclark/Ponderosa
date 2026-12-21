@@ -289,7 +289,7 @@ export function projectAgentEvent(value: unknown): AgentEvent {
     "previousProviderSessionId", "replacementProviderSessionId", "startingOccupancy", "delta", "id", "name", "input",
     "output", "voiceReplyStreamId", "voiceReplyOperationId", "isError", "failureCategory", "retryable", "command", "cwd", "callId", "path", "kind", "diff", "passed", "summary", "status",
     "controlOwner", "controlEpoch", "url", "title", "reason", "actor", "action", "level", "text", "artifactId",
-    "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "message", "code",
+    "width", "height", "size", "sha256", "workItemId", "usage", "providerRequestUsage", "nativeFinalResult", "message", "code",
     "explanation", "steps", "providerTurnId", "operationAlias", "itemId", "phase", "finalSnapshot", "category", "remediation", "presentation", "exitCode", "signal", "retryAfterMs", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit",
   ])], budget, 0);
   const type = enumeration(envelope, "type", [
@@ -473,12 +473,19 @@ export function projectAgentEvent(value: unknown): AgentEvent {
       return { type, workItemId: identifier(row, "workItemId", budget, 2), status: enumeration(row, "status", ["running", "waiting_approval", "done"] as const, budget, 2), ...(title === undefined ? {} : { title }), ...(executionId === undefined ? {} : { executionId }) };
     }
     case "turn_done": {
-      const row = exact(value, ["usage", "providerRequestUsage"], budget);
+      const row = exact(value, ["usage", "providerRequestUsage", "nativeFinalResult"], budget);
       const projectedUsage = row.has("usage") && row.get("usage") !== undefined ? usage(row.get("usage"), budget, 2) : undefined;
       const requests = row.has("providerRequestUsage") && row.get("providerRequestUsage") !== undefined
         ? array(row.get("providerRequestUsage"), budget, 2, (entry, depth) => usage(entry, budget, depth), 1_000)
         : undefined;
-      return { type, ...(projectedUsage === undefined ? {} : { usage: projectedUsage }), ...(requests === undefined ? {} : { providerRequestUsage: requests }) };
+      const final = row.has("nativeFinalResult")
+        ? record(row.get("nativeFinalResult"), ["providerTurnId", "text"], budget, 2)
+        : undefined;
+      const text = final ? string(final, "text", budget, 3) : undefined;
+      const providerTurnId = final ? identifier(final, "providerTurnId", budget, 3) : undefined;
+      return { type, ...(projectedUsage === undefined ? {} : { usage: projectedUsage }),
+        ...(requests === undefined ? {} : { providerRequestUsage: requests }),
+        ...(providerTurnId && text !== undefined && text === final?.get("text") ? { nativeFinalResult: { providerTurnId, text } } : {}) };
     }
     case "error": {
       const row = exact(value, ["message", "code", "category", "remediation", "terminalStatus", "httpStatusCode", "quotaResetAt", "quotaLimit", "retryAfterMs"], budget);
