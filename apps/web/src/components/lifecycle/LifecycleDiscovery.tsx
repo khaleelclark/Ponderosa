@@ -19,7 +19,7 @@ const label=(entry:Entry)=>'sources' in entry?`${entry.captureKey} · ${entry.ex
 function Inventory({kind}:{kind:Kind}):JSX.Element {
  const [generation,setGeneration]=useState(0),[selected,setSelected]=useState('');
  const query=useInfiniteQuery({queryKey:['lifecycle-discovery',currentProductScope(),kind,generation],initialPageParam:undefined as {cursor:string;revision:string}|undefined,
-  queryFn:async({pageParam})=>{const page=lifecycleDiscoveryPage(await requestJson<LifecycleDiscoveryPage<Entry>>(`/api/lifecycle/${routes[kind]}?limit=50${pageParam?`&cursor=${encodeURIComponent(pageParam.cursor)}`:''}`,{cache:'no-store'}),pageParam?.revision);if(kind==='groupCaptures'&&!page.items.every(item=>groupCaptureEntryValid(item as LifecycleGroupCaptureEntry)))throw Error('Invalid whole-group source inventory; restart explicitly.');return page;},
+  queryFn:async({pageParam})=>{const page=lifecycleDiscoveryPage(await requestJson<LifecycleDiscoveryPage<Entry>>(`/api/lifecycle/${routes[kind]}?limit=50${pageParam?`&cursor=${encodeURIComponent(pageParam.cursor)}`:''}`,{cache:'no-store',foreground:generation>0||Boolean(pageParam)}),pageParam?.revision);if(kind==='groupCaptures'&&!page.items.every(item=>groupCaptureEntryValid(item as LifecycleGroupCaptureEntry)))throw Error('Invalid whole-group source inventory; restart explicitly.');return page;},
   getNextPageParam:last=>last.nextCursor?{cursor:last.nextCursor,revision:last.revision}:undefined,
   retry:false,refetchOnWindowFocus:false,refetchOnReconnect:false,staleTime:Infinity,gcTime:0});
  useEffect(()=>{if(query.isError)setSelected('');},[query.isError]);

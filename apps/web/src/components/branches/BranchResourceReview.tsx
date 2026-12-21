@@ -22,7 +22,7 @@ export function BranchResourceReview({branchId,executionId,stepId,enabled,onChan
  const [releaseStatus,setReleaseStatus]=useState<BranchResourceCustodyReleaseStatus>();
  const fence=useRef(false),ownApprovalRefresh=useRef(false);
  const inspection=useQuery({queryKey:['branch-resource-review',branchId,executionId,stepId],queryFn:async()=>{
-  const value=await requestJson<ResourceReviewInspection>(base);
+  const value=await requestJson<ResourceReviewInspection>(base,{foreground:true});
   if(!resourceInspectionMatches(value,branchId,executionId,stepId))throw Error('Resource identity changed. Reload this Run.');
   return value;
  },enabled:open,retry:(failures,error)=>ownApprovalRefresh.current&&failures<2&&error instanceof ApiRequestError&&error.status===409&&error.message==='Resource inspection changed; refresh',retryDelay:200,refetchOnWindowFocus:false,refetchOnReconnect:false});
@@ -52,7 +52,7 @@ export function BranchResourceReview({branchId,executionId,stepId,enabled,onChan
  },onError:error=>{setMessage(error.message);onChanged();if(error instanceof ApiRequestError&&error.status===409)void refresh();},onSettled:()=>{setConfirm(undefined);fence.current=false;}});
  const inspectRelease=useMutation({retry:false,mutationFn:async()=>{
   if(!retained)throw Error('No retained release command.');
-  const value=await requestJson<BranchResourceCustodyReleaseStatus>(`${base}/checkpoint-custody?commandKey=${encodeURIComponent(retained.commandKey)}`);
+  const value=await requestJson<BranchResourceCustodyReleaseStatus>(`${base}/checkpoint-custody?commandKey=${encodeURIComponent(retained.commandKey)}`,{foreground:true});
   acceptStatus(value,retained);return value;
  }});
  const value=inspection.data,review=value?.currentPolicyReview,refs=review?.source.filter(item=>item.settings!==undefined).map(item=>item.ref)??[];
