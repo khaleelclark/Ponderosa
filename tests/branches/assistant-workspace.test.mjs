@@ -826,7 +826,7 @@ test('Assistant and delegated Agent deletion require a plan-bound approval even 
  }, { storeFactory: dir => store = new AgentStore(dir) });
 });
 
-test('automatic deletion stays gated through an indirect durable workspace relay', options, async t => {
+test('automatic deletion stays gated through an indirect durable workspace relay after speaker removal', options, async t => {
  let store;
  await withFixture(t, async f => {
   const app=await assistant(f), middleChat=await f.createChat('Middle relay'), leafChat=await f.createChat('Final relay');
@@ -848,9 +848,12 @@ test('automatic deletion stays gated through an indirect durable workspace relay
     }));
    }catch(error){issue=error;}
   }}]);
-  await run(f,store,app,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
-   chatId:middleChat.id,agentId:middle.id,text:'Controlled first relay',idempotencyKey:randomUUID(),
-  })));
+  await run(f,store,app,async session=>{
+   assert.equal(f.ok(await f.api('POST','/api/branches/assistant',{enabled:false})).enabled,false);
+   f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+    chatId:middleChat.id,agentId:middle.id,text:'Controlled first relay',idempotencyKey:randomUUID(),
+   }));
+  });
   await until(()=>issue||finalPlan,'indirect relay approval');
   if(issue)throw issue;
   assert.ok(finalPlan.approvalDecisionId);
@@ -859,5 +862,137 @@ test('automatic deletion stays gated through an indirect durable workspace relay
   assert.equal(store.sqlite.prepare("SELECT source_run_id FROM workspace_agent_actions WHERE id=?").get(middleRelay.actionId).source_run_id,middleRelay.sourceRunId);
   assert.ok(store.getAgent(child.id));
   assert.equal(store.sqlite.prepare('SELECT 1 FROM agent_deletion_tombstones WHERE agent_id=?').get(child.id),undefined);
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('ordinary workspace delegation keeps its configured policy when the Assistant is disabled', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  await assistant(f);
+  const disabled = f.ok(await f.api('POST','/api/branches/assistant',{enabled:false}));
+  assert.equal(disabled.enabled,false);
+  const sourceChat = await f.createChat('Ordinary sender');
+  const targetChat = await f.createChat('Ordinary destination');
+  const source = await f.createIdleAgent(sourceChat,'Sender without Output designation');
+  const target = await f.createIdleAgent(targetChat,'Manager with automatic permission');
+  const child = await f.createIdleAgent(targetChat,'Disposable child',target.id);
+  f.ok(await f.api('PATCH','/api/agents/'+target.id,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  let plan, problem, applied;
+  f.plans.set(target.id,[{output:false,run:async session=>{
+   try {
+    plan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+     operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(plan.approvalDecisionId,undefined);
+    const result=f.ok(await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId}));
+    assert.deepEqual(result.result.deletedAgentIds,[child.id]);
+    applied=true;
+   } catch(error) { problem=error; }
+  }}]);
+  await run(f,store,source,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+   chatId:targetChat.id,agentId:target.id,text:'Check policy for a disposable management plan only.',idempotencyKey:randomUUID()
+  })));
+  await until(()=>applied||problem,'ordinary destination policy');
+  if(problem) throw problem;
+  assert.equal(plan.approvalDecisionId,undefined,
+   'a verified ordinary relay must keep the ordinary automatic permission when no speaker is designated');
+  assert.equal(store.getAgent(child.id),undefined);
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('a canonical Next Run delivery after review refuses the whole approved batch', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f);
+  const chat=await f.createChat('Next Run work');
+  const sibling=await f.createChat('Batch sibling');
+  const sender=await f.createIdleAgent(chat,'Information sender');
+  const recipient=await f.createIdleAgent(chat,'Information recipient');
+  const createPlan=(session, ids)=>f.tool(session,'ponderosa_workspace_delete_chats',{chatIds:ids,idempotencyKey:randomUUID()});
+  const plan=await run(f,store,app,async session=>f.ok(await createPlan(session,[chat.id,sibling.id])));
+  await run(f,store,sender,async session=>f.ok(await f.tool(session,'ponderosa_message',{
+   delivery:'next_run',recipientAgentIds:[recipient.id],text:'Retain this pending information.',idempotencyKey:randomUUID()
+  })));
+  const delivered=store.sqlite.prepare('SELECT state FROM communication_v4_next_run_recipients WHERE agent_id=?').get(recipient.id);
+  assert.equal(delivered.state,'pending');
+  await run(f,store,app,async session=>assert.equal((await createPlan(session,[chat.id])).status,409));
+  f.ok(await f.api('POST','/api/branches/engine/decisions/'+plan.decisionId+'/respond',{optionId:'approve'}));
+  const batch='assistant-chat-deletion:'+plan.decisionId;
+  await until(()=>store.sqlite.prepare(
+   "SELECT count(*) n FROM chat_deletion_batch_members WHERE batch_id=? AND refusal LIKE '%queued work%' AND receipt_ownership_token IS NULL"
+  ).get(batch).n===2,'whole batch refusal');
+  for(const target of [chat,sibling]) {
+   assert.equal(store.getConversationDeletionReceipt(target.id),undefined);
+   assert.ok(store.getConversation(target.id));
+  }
+  assert.ok(store.getAgent(recipient.id));
+  assert.equal(store.sqlite.prepare('SELECT state FROM communication_v4_next_run_recipients WHERE agent_id=?').get(recipient.id).state,'pending');
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('an already running Assistant never gains automatic descendant deletion on speaker removal', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const app=await assistant(f);
+  const child=store.createAgent(app.projectId,{title:'Protected child',engine:'codex',conversationId:app.chatId,managerAgentId:app.agentId});
+  f.ok(await f.api('PATCH','/api/branches/engine/agents/'+app.agentId,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  await restrict(f,`/api/branches/${app.branchId}/agents/${app.agentId}/capabilities`,[CAPABILITY_IDS.workspaceRead]);
+  await run(f,store,app,async session=>{
+   const {source_manifest_json}=store.sqlite.prepare(`SELECT source_manifest_json FROM provider_inputs
+    WHERE agent_id=? ORDER BY created_at DESC LIMIT 1`).get(app.agentId);
+   const packet=JSON.parse(source_manifest_json);
+   assert.equal(packet.assistantSpeakerAgentId,app.agentId);
+   assert.ok(!packet.normalRuntimeContract.dynamicTools.some(tool=>tool.name==='ponderosa_assistant_task'));
+   const before=f.ok(await f.tool(session,'ponderosa_manage',{action:'describe'}));
+   assert.ok(before.permissions.requiresApprovalDecision.includes('delete_agent'));
+   const disabled=f.ok(await f.api('POST','/api/branches/assistant',{enabled:false}));
+   assert.equal(disabled.enabled,false);
+   const current=await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+    operations:[{kind:'delete_agent',targetAgentId:child.id}]});
+   const plan=f.ok(current);
+   assert.equal(plan.approvalStatus,'pending');
+   assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId})).status,409);
+   assert.ok(store.getAgent(child.id));
+   assert.equal(store.sqlite.prepare('SELECT 1 FROM agent_deletion_tombstones WHERE agent_id=?').get(child.id),undefined);
+  });
+ },{storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('management holds an ordinary relay when its durable source binding does not match', options, async t => {
+ let store;
+ await withFixture(t, async f => {
+  await assistant(f);
+  const sourceChat=await f.createChat('Ordinary relay origin');
+  const targetChat=await f.createChat('Ordinary relay reception');
+  const source=await f.createIdleAgent(sourceChat,'Sender');
+  const target=await f.createIdleAgent(targetChat,'Automatic manager');
+  const child=await f.createIdleAgent(targetChat,'Protected child',target.id);
+  f.ok(await f.api('PATCH','/api/agents/'+target.id,{managementPermissions:{
+   allowAutomaticDescendantDeletion:true,allowAutomaticDescendantReorganization:false
+  }}));
+  let checked, problem;
+  f.plans.set(target.id,[{output:false,run:async session=>{
+   try {
+    const describe=async()=>f.ok(await f.tool(session,'ponderosa_manage',{action:'describe'})).permissions;
+    assert.ok((await describe()).autonomous.includes('delete_agent'));
+    const changed=store.sqlite.prepare("UPDATE workspace_agent_actions SET result_json=json_set(result_json,'$.sourceRunId',?) WHERE source_agent_id=? AND operation='start_work'").run(randomUUID(),source.id);
+    assert.equal(changed.changes,1);
+    assert.ok((await describe()).requiresApprovalDecision.includes('delete_agent'));
+    const plan=f.ok(await f.tool(session,'ponderosa_manage',{action:'plan',idempotencyKey:randomUUID(),
+     operations:[{kind:'delete_agent',targetAgentId:child.id}]}));
+    assert.equal(plan.approvalStatus,'pending');
+    assert.equal((await f.tool(session,'ponderosa_manage',{action:'apply',planId:plan.planId})).status,409);
+    assert.ok(store.getAgent(child.id));
+    checked=true;
+   } catch(error) { problem=error; }
+  }}]);
+  await run(f,store,source,async session=>f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+   chatId:targetChat.id,agentId:target.id,text:'Check normal permissions in a disposable fixture.',idempotencyKey:randomUUID()
+  })));
+  await until(()=>checked||problem,'verified and uncertain relay checks');
+  if(problem) throw problem;
  },{storeFactory:dir=>store=new AgentStore(dir)});
 });

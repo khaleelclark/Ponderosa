@@ -19,7 +19,7 @@ interface AgentManagementRoutesContext {
   cachedModelOptions(adapter: EngineRegistration["adapter"], projectId?: string): ModelOption[] | undefined;
   capabilityOwnsAuthoritativeRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   publicManagementOperations(operations: ManagementOperation[]): ManagementOperation[];
-  commitAgentDeletion(rootAgentIds: string[], previewHash: string, authorization?: AgentManagementAuthorization): Promise<CommitAgentDeletionResponse>;
+  commitAgentDeletion(rootAgentIds: string[], previewHash: string, authorization?: AgentManagementAuthorization, applyingRunId?: string): Promise<CommitAgentDeletionResponse>;
   appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): unknown;
   publishWorkspaceSince(cursor: number): void;
   notifyScheduler(): void;
@@ -221,7 +221,7 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
             planId: plan.id, projectId: plan.projectId, conversationId: plan.conversationId,
             ownerAgentId: owner.id, runId: plan.runId, scopeHash: plan.scopeHash, permission: "deletion",
             ...(plan.approvalDecisionId ? { approvalDecisionId: plan.approvalDecisionId } : {}),
-          });
+          }, capability.v3SchedulerRunId);
           deletion.deletedAgentIds.forEach((id) => changed.add(id));
           const result = { changedAgentIds: [...changed], deletedAgentIds: deletion.deletedAgentIds, refs: {} };
           plan = updatePlan(plan.id, { status: "completed", appliedAt: new Date().toISOString(), result, changedAgentIds: [...changed] });

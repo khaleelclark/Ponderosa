@@ -305,6 +305,7 @@ export function createAgentDeletionAuthority(
     rootAgentIds: string[],
     previewHash: string,
     authorization?: AgentManagementAuthorization,
+    applyingRunId = authorization?.runId,
   ): Promise<CommitAgentDeletionResponse> => {
     const previous = store.getAgentDeletionReceiptByPreviewHash(previewHash);
     if (previous) {
@@ -328,7 +329,9 @@ export function createAgentDeletionAuthority(
     }
     const requireManagedApproval = () => {
       if (authorization && !authorization.approvalDecisionId &&
-          assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, authorization.runId)) {
+          (assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, authorization.runId) ||
+           (applyingRunId !== undefined && applyingRunId !== authorization.runId &&
+            assistantDeletionRequiresApproval(store, workspace, coordinationV3, authorization.ownerAgentId, applyingRunId)))) {
         throw new Error("Assistant-initiated Agent deletion requires an exact human approval.");
       }
     };

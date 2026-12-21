@@ -65,6 +65,8 @@ export interface RetainedNormalRuntimeContract {
 }
 
 export interface ProviderInputSourceManifestV3 {
+  /** Speaker identity observed by the host when authorizing this packet. */
+  assistantSpeakerAgentId?: string | null;
   /** Exact additional structured input submitted alongside this accepted packet. */
   nativeAction?: import("../native-turn.js").NativeTurnAction;
   /** Exact original/representation digests; bytes stay in managed storage, not logs. */

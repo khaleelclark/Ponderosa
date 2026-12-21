@@ -1,5 +1,6 @@
 import { CapabilityPolicyStore, stableJson, withSourceMutation, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from "@ponderosa/agents";
-import { CAPABILITY_IDS, type DecisionDto } from "@ponderosa/core";
+import { CAPABILITY_IDS, PONDEROSA_ASSISTANT_TASK_TOOL, PONDEROSA_BRANCHES_TOOL,
+  PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL, type DecisionDto } from "@ponderosa/core";
 import type { OutputAgentApps } from "./output-agent-apps.js";
 import { activeChatResourceOwner } from "./branch-resource-owner.js";
 import { decisionPayloadError } from "./decision-payload.js";
@@ -204,6 +205,9 @@ export function assistantDeletionRequiresApproval(
 ): boolean {
   const roles = workspace.getPreferences().outputApps;
   const assistant = roles?.speakerAgentId;
+  const assistantToolNames: readonly string[] = [
+    PONDEROSA_ASSISTANT_TASK_TOOL.name, PONDEROSA_BRANCHES_TOOL.name, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL.name,
+  ];
 
   const runExists = store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND agent_id=?");
   const requestOrigin = store.sqlite.prepare(`
@@ -227,14 +231,19 @@ export function assistantDeletionRequiresApproval(
   while (pending.length) {
     const current = pending.pop()!;
     if (current.agentId === assistant) return true;
-    // An earlier Output designation can outlive the current Assistant speaker.
-    // Require approval when a delegated ancestor's role has since changed.
-    if (current.runId !== runId && (roles?.agentEpochs?.[current.agentId] ?? 0) > 0) return true;
     const key = JSON.stringify([current.agentId, current.runId]);
     if (seen.has(key)) continue;
     // Incomplete or unusually deep delegated provenance cannot grant automatic deletion.
     if (seen.size >= 100 || !runExists.get(current.runId, current.agentId)) return true;
     seen.add(key);
+    const packet = store.getProviderInput(current.runId);
+    if (!packet || packet.schedulerRunId !== current.runId) return true;
+    const manifest = packet.sourceManifest;
+    const speaker = manifest.schemaVersion === 3 ? manifest.assistantSpeakerAgentId : undefined;
+    if (speaker != null || (manifest.schemaVersion === 3 &&
+        manifest.normalRuntimeContract?.dynamicTools?.some(tool => assistantToolNames.includes(tool.name)))) return true;
+    // Older packets cannot disambiguate an Output change from a speaker change.
+    if (speaker === undefined && (roles?.agentEpochs?.[current.agentId] ?? 0) > 0) return true;
     for (const requestId of coordination.requestIdsAttachedToRun(current.runId, current.agentId)) {
       const source = requestOrigin.get(requestId, current.agentId) as {
         agentId: string | null; runId: string | null; communicationId: string | null;
@@ -248,7 +257,7 @@ export function assistantDeletionRequiresApproval(
       } else if (source.communicationId?.startsWith("workspace:")) {
         return true;
       }
-      if (source.agentId === assistant) return true;
+      if (assistant && source.agentId === assistant) return true;
       if (source.agentId && source.runId) pending.push({ agentId: source.agentId, runId: source.runId });
       else if (source.agentId || source.runId) return true;
     }

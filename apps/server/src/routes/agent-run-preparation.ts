@@ -487,8 +487,9 @@ export async function prepareAgentRun(
     throw new Error('Access changed during context transition; the original work remains queued.');
   const retainedHandoffTools=acceptedHandoffPacket?.sourceManifest.schemaVersion===3?retainedRuntimeTools(acceptedHandoffPacket.sourceManifest.normalRuntimeContract):undefined;
   if(transitionActivation?.kind==='context_rollover_handoff'&&!retainedHandoffTools)throw new Error('The saved handoff tool contract is unavailable; original context remains retained.');
+  const assistantSpeakerAtPreparation = assistantToolsEnabled(workspace.getPreferences(), agent.id);
   const availableRuntimeTools: RuntimeDynamicToolSpec[] = retainedHandoffTools??filterRuntimeToolsForCapabilities([
-    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id)),
+    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantSpeakerAtPreparation),
     PONDEROSA_HISTORY_TOOL,
   ],capabilityPolicy);
   const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
@@ -2022,6 +2023,8 @@ export async function prepareAgentRun(
     capabilityRestrictions,
     connectedToolApprovals,
     availableRuntimeToolNames,
+    assistantSpeakerAtPreparation,
+    replayingExactProviderPacket: Boolean(recoveryManifest),
     historyRetrievalBoundary: effectiveProviderInputManifest.schemaVersion === 3
       ? effectiveProviderInputManifest.historyContext?.boundary : undefined,
     importedHistoryArchiveVersion: effectiveProviderInputManifest.schemaVersion === 3
