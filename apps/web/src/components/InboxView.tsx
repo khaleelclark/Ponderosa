@@ -1506,7 +1506,7 @@ export function InboxView({
                     <ChatMessageBody
                       document={item.document}
                       citations={item.citations}
-                      artifactSource={{communicationEventId:item.communicationEventId,conversationId:item.source.conversationId,artifactIds:item.artifactIds}}
+                      artifactSource={{communicationEventId:item.communicationEventId,conversationId:item.source.conversationId,artifactIds:item.artifactIds,attachments:item.attachments}}
                       collaborationRecipients={item.communicationIntent === "collaboration" ? item.collaborationRecipients ?? [] : undefined}
                       agentMentions={item.agentMentions}
                       text={communicationVisibleText({
@@ -1545,7 +1545,7 @@ export function InboxView({
                   ),
                   afterBody: (
                     <>
-                      {item.document ? <CommunicationDocumentCard document={item.document} projectId={item.project.id} /> : null}
+                      {item.document ? <CommunicationDocumentCard document={item.document} attachments={item.attachments} projectId={item.project.id} /> : null}
                     <Stack
                       direction="row"
                       spacing={0.65}

@@ -16,7 +16,12 @@ try {
     executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome',
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
-  for (const phone of [false, true]) {
+  for (const [phone, long] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const soundOnly = phone && !long;
+    const reviewedText = long
+      ? 'Long reviewed transcript starts here. ' + 'word '.repeat(3020) + 'End.'
+      : 'Reviewed exact transcript.';
+    const authoredText = soundOnly ? 'Separate typed note.' : 'Separate typed note.\n\n' + reviewedText;
     const context = await browser.newContext({
       viewport: phone ? { width: 390, height: 844 } : { width: 1328, height: 900 },
       hasTouch: phone, isMobile: phone, serviceWorkers: 'block',
@@ -67,6 +72,7 @@ try {
         }
         const id = new URL(page.url()).pathname.split('/').at(-1);
         const [agent] = f.ok(await f.api('GET', '/api/conversations/' + id + '/members'));
+        await until(() => f.turns.slice(since).some(turn => turn.agentId === agent.id), 'recorded voice opening delivered', 30_000);
         await f.settled(agent.id);
         const turns = f.turns.slice(since).filter(turn => turn.agentId === agent.id);
         assert.equal(turns.length, 1);
@@ -75,6 +81,7 @@ try {
       const emit = (...results) => page.evaluate(events => window.recognizers.at(-1).emit(...events), results);
       const provisional = page.getByRole('status', { name: 'Provisional dictation' });
 
+      const priorTurns = f.turns.length;
       await openDraft();
       await editor.fill('Before after');
       await voiceOption(/^Dictation/u);
@@ -117,23 +124,23 @@ try {
       assert.equal(await editor.textContent(), '');
       await page.goto(oldUrl);
       await editor.getByText('Before very very, after!', { exact: true }).waitFor();
-      assert.equal(f.turns.length, phone ? 2 : 0, 'Dictation never sends');
+      assert.equal(f.turns.length, priorTurns, 'Dictation never sends');
       console.log(`Passed provisional dictation replacement, punctuation, manual edits, pause/resume and navigation (${phone ? 'touch' : 'desktop'})`);
 
       await openDraft();
       await editor.fill('Separate typed note.');
-      await page.evaluate(noSpeech => { window.soundOnly = noSpeech; }, phone);
+      await page.evaluate(noSpeech => { window.soundOnly = noSpeech; }, soundOnly);
       await voiceOption('Record Voice Message');
       await button('Finish Recording').waitFor();
       await page.waitForFunction(() => document.body.innerText.includes('0:01'));
       await press(button('Finish Recording'));
       await page.getByRole('group', { name: 'Voice Message Preview' }).waitFor();
-      if (phone) {
+      if (soundOnly) {
         await page.getByText(/No transcript was captured/u).waitFor();
       } else {
         const transcript = page.getByRole('textbox', { name: 'Message text' });
         await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(node => node.value === 'Recognized recording.'));
-        await transcript.fill('Reviewed exact transcript.');
+        await transcript.fill(reviewedText);
       }
       const [local] = await Promise.all([
         page.waitForEvent('download'),
@@ -152,28 +159,70 @@ try {
       const firstFiles = first.turn.input.inputFiles?.map(file => file.original.localPath) ?? firstPaths;
       assert.equal((await Promise.all(firstFiles.map(file => readFile(file)))).filter(bytes => bytes.equals(original)).length, 1);
 
-      await page.reload();
-      const message = page.getByRole('article').filter({ has: page.getByRole('group', { name: 'Play ' + fileName, exact: true }) });
-      await message.waitFor();
-      assert.equal(await message.count(), 1);
-      await message.getByText(/Separate typed note\./u).waitFor();
-      assert.equal(firstPacket.split('Separate typed note.').length, 2);
       const firstRow = f.ok(await f.api('GET', '/api/conversations/' + first.id)).messages.find(row =>
         row.attachments?.some(attachment => attachment.name === fileName));
-      assert.equal(firstRow.attachments[0].voiceTranscript, phone ? '' : 'Reviewed exact transcript.');
-      assert.equal(firstRow.authoredText, phone ? 'Separate typed note.' : 'Separate typed note.\n\nReviewed exact transcript.');
-      if (phone) {
+      assert.equal(firstRow.attachments[0].voiceTranscript, soundOnly ? '' : reviewedText);
+      const message = page.getByRole('article').filter({ has: page.getByRole('group', { name: 'Play ' + fileName, exact: true }) });
+      if (long) {
+        await message.getByText('Show Transcript', { exact: true }).waitFor();
+        await message.getByText('Separate typed note.', { exact: true }).waitFor();
+        assert.ok(!(await message.innerText()).includes('Long reviewed transcript starts here.'));
+      }
+      let documentRoute;
+      let releaseRead;
+      if (long) {
+        assert.match(firstRow.authoredText, /^Message preview \(first 4,000 UTF-8 bytes\):/u);
+        assert.ok(firstRow.document?.previewUrl);
+        documentRoute = new URL(firstRow.document.previewUrl, origin).href;
+        const readHeld = new Promise(resolve => { releaseRead = resolve; });
+        await page.route(documentRoute, async route => {
+          await readHeld;
+          await route.fulfill({ status: 503, json: { error: 'Fixture document unavailable' } });
+        });
+      } else {
+        assert.equal(firstRow.authoredText, authoredText);
+      }
+      await page.reload();
+      await message.waitFor();
+      assert.equal(await message.count(), 1);
+      if (long) {
+        try {
+          assert.ok(!(await message.innerText()).includes('Long reviewed transcript starts here.'), 'The bounded preview must stay hidden while the document loads');
+          await message.getByText('Loading message…', { exact: true }).waitFor();
+        } finally {
+          releaseRead();
+        }
+        await message.getByText('Message text is unavailable.', { exact: true }).waitFor();
+        assert.ok(!(await message.innerText()).includes('Long reviewed transcript starts here.'), 'Unavailable documents must not fall back to the bounded preview');
+        await page.unroute(documentRoute);
+        await press(message.getByRole('button', { name: 'Try again', exact: true }));
+        const [fullMessage] = await Promise.all([
+          page.waitForEvent('download'),
+          press(message.getByRole('link', { name: 'Download full message', exact: true })),
+        ]);
+        assert.equal(await readFile(await fullMessage.path(), 'utf8'), authoredText);
+      }
+      await message.getByText(/Separate typed note\./u).waitFor();
+      assert.equal(firstPacket.split('Separate typed note.').length, 2);
+      if (soundOnly) {
         await message.getByText('No transcript available', { exact: true }).waitFor();
         assert.equal(await message.getByText('Show Transcript', { exact: true }).count(), 0);
       } else {
-        assert.equal(firstPacket.split('Reviewed exact transcript.').length, 2);
-
+        if (long) {
+          // Long authored text is delivered as a bounded prefix and its canonical artifact reference.
+          const fullMessageRef = 'ponderosa://artifact/' + firstRow.document.artifactId;
+          assert.ok(first.turn.input.prompt.includes(fullMessageRef));
+          assert.ok(first.turn.input.prompt.includes(reviewedText.slice(0, 100)));
+        } else {
+          assert.equal(firstPacket.split(reviewedText).length, 2);
+        }
         const show = message.getByText('Show Transcript', { exact: true });
         await show.waitFor();
-        assert.ok(!(await message.innerText()).includes('Reviewed exact transcript.'));
+        assert.ok(!(await message.innerText()).includes(reviewedText.slice(0, 40)));
         await press(show);
-        await message.getByText(/Reviewed exact transcript/u).waitFor();
+        await message.getByText(reviewedText, { exact: true }).waitFor();
         await press(message.getByText('Hide Transcript', { exact: true }));
+        assert.equal(await message.getByText(reviewedText, { exact: true }).count(), 0);
       }
       await press(message.getByRole('button', { name: 'Play Audio', exact: true }));
       await page.waitForFunction(() => document.querySelector('article audio')?.currentTime > 0);
@@ -220,7 +269,7 @@ try {
       await button('Play Audio').waitFor();
       await press(button('Play Audio'));
       await page.waitForFunction(() => document.querySelector('audio')?.currentTime > 0);
-      console.log(`Passed record, send, playback, download, and video/webm reattach with exact bytes (${phone ? 'touch, sound only' : 'desktop, reviewed transcript'})`);
+      console.log(`Passed record, send, playback, download, and video/webm reattach with exact bytes (${phone ? 'touch' : 'desktop'}, ${long ? 'document-backed transcript' : soundOnly ? 'sound only' : 'short transcript'})`);
     } finally {
       await context.close();
     }

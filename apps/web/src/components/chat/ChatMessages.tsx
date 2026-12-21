@@ -620,8 +620,13 @@ const ChatMarkdown = memo(function ChatMarkdown({
   );
 });
 
-export function CommunicationDocumentCard({ document, projectId, fileScope }: { document: CommunicationDocumentReference; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
-  if (document.presentation === "inline") return <></>;
+function hasReviewedVoiceTranscript(attachments: MessageDto["attachments"]): boolean {
+  return attachments?.some(attachment =>
+    attachment.mediaType.startsWith("audio/") && Boolean(attachment.voiceTranscript)) ?? false;
+}
+
+export function CommunicationDocumentCard({ document, attachments, projectId, fileScope }: { document: CommunicationDocumentReference; attachments?: MessageDto["attachments"]; projectId?: string; fileScope?: WorkspaceFileOwnerDto }): JSX.Element {
+  if (document.presentation === "inline" || hasReviewedVoiceTranscript(attachments)) return <></>;
   const displayDocument = document.title === "Pasted text" && document.authorUserId
     ? { ...document, title: "Full message" }
     : document;
@@ -659,7 +664,7 @@ function VoiceTranscript({ body }: { body: ChatMessageBodyProps }): JSX.Element 
     <Box component="summary" sx={{ cursor: "pointer", typography: "body2", py: 0.75 }}>
       {open ? "Hide Transcript" : "Show Transcript"}
     </Box>
-    {open && <MarkdownMessageBody {...body} />}
+    {open && <MarkdownMessageBody {...body} collapseLongMessage={false} />}
   </Box>;
 }
 
@@ -690,8 +695,10 @@ function AuthoredMessageText(body: ChatMessageBodyProps): JSX.Element {
 
 function MessageText(props: ChatMessageBodyProps): JSX.Element {
   const document = props.document;
-  if (document?.presentation === "inline") {
-    return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} />;
+  const reviewedVoice = hasReviewedVoiceTranscript(props.artifactSource?.attachments);
+  // A bounded preview can end inside the reviewed transcript and cannot prove the split.
+  if (document && (document.presentation === "inline" || reviewedVoice)) {
+    return <StoredMarkdownMessage key={document.previewUrl} document={document} body={props} label={reviewedVoice ? "message" : "reply"} />;
   }
   const pointer = document && `\n\nFull message: ponderosa://artifact/${document.artifactId}`;
   const text = pointer && props.text.endsWith(pointer)
@@ -700,9 +707,9 @@ function MessageText(props: ChatMessageBodyProps): JSX.Element {
   return <AuthoredMessageText {...props} text={text} />;
 }
 
-function StoredMarkdownMessage({ document, body }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps }): JSX.Element {
+function StoredMarkdownMessage({ document, body, label }: { document: CommunicationDocumentReference; body: ChatMessageBodyProps; label: "reply" | "message" }): JSX.Element {
   const query = useQuery({
-    queryKey: ["inline-communication-text", document.previewUrl],
+    queryKey: ["inline-communication-text", document.previewUrl, document.id, document.artifactId],
     queryFn: async () => {
       const result = await api.getCommunicationDocument(document.previewUrl);
       if (result.id !== document.id || result.artifactId !== document.artifactId) {
@@ -711,9 +718,9 @@ function StoredMarkdownMessage({ document, body }: { document: CommunicationDocu
       return result.content;
     },
   });
-  if (query.isPending) return <Typography role="status" variant="body2">Loading reply…</Typography>;
+  if (query.isPending) return <Typography role="status" variant="body2">Loading {label}…</Typography>;
   if (query.isError) return <Alert severity="error" action={<Button onClick={() => void query.refetch()}>Try again</Button>}>
-    Reply text is unavailable.
+    {label === "message" ? "Message" : "Reply"} text is unavailable.
   </Alert>;
   return <>
     <AuthoredMessageText {...body} text={query.data} collapseLongMessage />

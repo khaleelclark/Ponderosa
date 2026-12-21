@@ -561,7 +561,7 @@ function ChatPaneComponent({
               afterBody: (
                 <>
                   {message.document ? (
-                    <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileOwnerForMessage(message, fileOwnerAgentId)} />
+                    <CommunicationDocumentCard document={message.document} attachments={message.attachments} projectId={projectId} fileScope={fileOwnerForMessage(message, fileOwnerAgentId)} />
                   ) : null}
                 </>
               ),

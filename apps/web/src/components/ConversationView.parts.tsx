@@ -194,7 +194,7 @@ function ConversationMessageComponent({
               />
             ) : null}
             {message.document ? (
-              <CommunicationDocumentCard document={message.document} projectId={projectId} fileScope={fileScope} />
+              <CommunicationDocumentCard document={message.document} attachments={message.attachments} projectId={projectId} fileScope={fileScope} />
             ) : null}
             {message.fileActivity?.length ? (
               <ResponseFileActivity
