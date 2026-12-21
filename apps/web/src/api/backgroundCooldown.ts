@@ -20,7 +20,7 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
     : 1_000;
 }
 
-export function backgroundCooldownDeadline(): number {
+function backgroundCooldownDeadline(): number {
   let sharedUntil = 0;
   try {
     sharedUntil = Number(globalThis.localStorage?.getItem(STORAGE_KEY) ?? 0);

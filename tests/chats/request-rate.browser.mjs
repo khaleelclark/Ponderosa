@@ -7,12 +7,12 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {fixture,until} from '../shared/fixture.mjs';
 
 const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
-const f=await fixture({webDist:process.env.RATE_WEB_DIST??new URL('../../apps/web/dist',import.meta.url).pathname});
+const f=await fixture({shareWorkspaceActivity:process.env.RATE_REVIEW_ONLY!=="authority",webDist:process.env.RATE_WEB_DIST??new URL('../../apps/web/dist',import.meta.url).pathname});
 const activity='/api/workspace/directory/activity';
 const stream='/api/workspace/stream';
 const cooldownKey='ponderosa.background-retry-after.v1';
 let browser,gateway;
-let inspect=()=>{},inspectResponse=()=>{},limitActivity;
+let inspect=()=>{},inspectResponse=()=>{},limitActivity,holdSnapshot,onActivitySnapshot;
 const openStreams=new Map();
 
 async function listen(upstream) {
@@ -42,8 +42,22 @@ async function listen(upstream) {
     if(outgoing.destroyed)return;
    }
   }
-  const backend=forward(url,{method:incoming.method,headers:incoming.headers},response=>{
+  const snapshot=row.body&&holdSnapshot?.chatId&&JSON.parse(row.body).conversationIds.includes(holdSnapshot.chatId)
+   ? holdSnapshot : undefined;
+  if(snapshot){holdSnapshot=undefined;snapshot.page=page;}
+  const backend=forward(url,{method:incoming.method,headers:incoming.headers},async response=>{
    inspectResponse(row,response.statusCode);
+   if(snapshot||row.body&&onActivitySnapshot&&response.statusCode===200){
+    const chunks=[];
+    for await(const chunk of response)chunks.push(chunk);
+    const bytes=Buffer.concat(chunks);
+    if(snapshot){
+     snapshot.captured.resolve(JSON.parse(bytes));
+     await snapshot.release.promise;
+    } else onActivitySnapshot?.(row,JSON.parse(bytes));
+    if(!outgoing.destroyed){outgoing.writeHead(response.statusCode,response.headers);outgoing.end(bytes);}
+    return;
+   }
    outgoing.writeHead(response.statusCode,response.headers);
    response.pipe(outgoing);
    if(row.path===stream&&response.statusCode===200)openStreams.set(page,outgoing);
@@ -148,6 +162,8 @@ try {
  if(["1","activity"].includes(process.env.RATE_REVIEW_ONLY)){
   const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
   const first=await context.newPage(),second=await context.newPage();
+  await first.setExtraHTTPHeaders({"x-fixture-page":"activity-first"});
+  await second.setExtraHTTPHeaders({"x-fixture-page":"activity-second"});
   const activityRequests=[];
   inspect=row=>{if(row.path===activity&&row.body&&JSON.parse(row.body).conversationIds.includes(chat.id))activityRequests.push(row);};
   const release=Promise.withResolvers();
@@ -157,23 +173,25 @@ try {
    await Promise.all([visibility(first,true),visibility(second,true)]);
    await Promise.all([badge(first,/1 idle, 0 unknown/).waitFor(),badge(second,/1 idle, 0 unknown/).waitFor()]);
    await pause(750);
-   await visibility(second,false);
+   await until(()=>openStreams.has('activity-first')&&openStreams.has('activity-second'),'both activity feeds connected');
+   await first.evaluate(key=>localStorage.setItem(key,String(Date.now()+1_500)),cooldownKey);
    activityRequests.length=0;
    limitActivity={chatId:chat.id,responses:[429,200],release:release.promise,dispatched:false};
    const held=await f.hold(agent.id);
    try {
-    await first.waitForFunction(key=>Number(localStorage.getItem(key))>Date.now(),cooldownKey);
-    await visibility(second,true);
     await until(()=>limitActivity.dispatched,'shared activity retry dispatch');
     assert.ok(activityRequests[1].at-activityRequests[0].at>=2_950,'activity honors Retry-After: '+JSON.stringify(activityRequests));
     assert.equal(activityRequests[0].body,activityRequests[1].body);
+    await pause(800);
+    assert.equal(activityRequests.length,2,'one failed dispatch and one retry across both tabs: '+JSON.stringify(activityRequests));
     release.resolve();
     await Promise.all([badge(first,/1 working/).waitFor(),badge(second,/1 working/).waitFor()]);
-    await pause(1_100);
-    assert.equal(activityRequests.length,2,'one failed dispatch and one retry across both tabs: '+JSON.stringify(activityRequests));
-    console.log(JSON.stringify({activity:{dispatches:activityRequests.length,retryMs:activityRequests[1].at-activityRequests[0].at,bothTabsReadBack:true}}));
+    console.log(JSON.stringify({activity:{dispatchesDuringChallenge:2,retryMs:activityRequests[1].at-activityRequests[0].at,bothTabsReadBack:true}}));
 
     const resumed=Promise.withResolvers();
+    await pause(800);
+    await first.evaluate(key=>localStorage.setItem(key,String(Date.now()+1_500)),cooldownKey);
+    const beforeClose=activityRequests.length;
     limitActivity={chatId:chat.id,responses:[200],release:resumed.promise,dispatched:false};
     held.finish();
     await f.settled(agent.id);
@@ -182,7 +200,7 @@ try {
      await first.close();
      resumed.resolve();
      await badge(second,/1 idle, 0 unknown/).waitFor();
-     assert.equal(activityRequests.length,3,'a leaving tab does not cancel or duplicate the other subscription');
+     assert.equal(activityRequests.length,beforeClose+1,'a leaving tab does not cancel or duplicate the other subscription');
      console.log(JSON.stringify({activityAfterTabClose:{dispatches:1,remainingTabReadBack:true}}));
     } finally {resumed.resolve();}
    } finally {held.finish();await f.settled(agent.id);}
@@ -192,6 +210,78 @@ try {
    await context.close();
   }
 
+ }
+ if(["1","boundary"].includes(process.env.RATE_REVIEW_ONLY)){
+  const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
+  const first=await context.newPage(),second=await context.newPage();
+  await first.setExtraHTTPHeaders({'x-fixture-page':'boundary-first'});
+  await second.setExtraHTTPHeaders({'x-fixture-page':'boundary-second'});
+  const badge=(page,name)=>page.getByRole('img',{name}).first();
+  const freshSnapshots=[];
+  onActivitySnapshot=(row,body)=>{
+   const status=body.conversations[chat.id];
+   if(status?.idleCount===1&&status.lastConfirmedAt)freshSnapshots.push({row,status});
+  };
+  const snapshot={chatId:chat.id,captured:Promise.withResolvers(),release:Promise.withResolvers()};
+  try {
+   await Promise.all([first.goto(origin+chatPath),second.goto(origin+chatPath)]);
+   await Promise.all([visibility(first,true),visibility(second,true)]);
+   await Promise.all([badge(first,/1 idle, 0 unknown/).waitFor(),badge(second,/1 idle, 0 unknown/).waitFor()]);
+   const held=await f.hold(agent.id);
+   try{
+    await Promise.all([badge(first,/1 working/).waitFor(),badge(second,/1 working/).waitFor()]);
+    await pause(800);
+    await visibility(second,false);
+    holdSnapshot=snapshot;
+    f.ok(await f.api('PATCH','/api/agents/'+agent.id,{title:'Worker before boundary'}));
+    const stale=await Promise.race([snapshot.captured.promise,pause(8_000).then(()=>{throw Error('Old activity snapshot did not dispatch');})]);
+    assert.equal(stale.conversations[chat.id].runningCount,1);
+    assert.equal(snapshot.page,'shared','the held snapshot used the worker');
+    held.finish();
+    await f.settled(agent.id);
+    const afterMutation=Date.now();
+    const oldStream=openStreams.get('boundary-second');
+    oldStream?.destroy();
+    await visibility(second,true);
+    await until(()=>openStreams.get('boundary-second')&&openStreams.get('boundary-second')!==oldStream,'Tab B SSE reconnect');
+    const fresh=await until(()=>freshSnapshots.find(({row})=>row.at>=afterMutation),'fresh activity response before releasing the old one',7_000);
+    const expectedLabel=page=>page.getByRole('img',{name:new RegExp('1 idle, 0 unknown.*'+fresh.status.lastConfirmedAt.replace(/[.]/g,'\\.'))}).first();
+    await expectedLabel(second).waitFor({timeout:5_000});
+    console.log(JSON.stringify({heldBoundary:{oldWorking:1,tabBFreshIdle:1,freshResponseRendered:true}}));
+   }finally{snapshot.release.resolve();held.finish();await f.settled(agent.id);}
+  }finally{
+   onActivitySnapshot=undefined;
+   holdSnapshot=undefined;
+   snapshot.release.resolve();
+   await context.close();
+  }
+ }
+ if(["authority","credentialed"].includes(process.env.RATE_REVIEW_ONLY)){
+  const context=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});
+  const first=await context.newPage(),second=await context.newPage();
+  const credentialTransition=process.env.RATE_REVIEW_ONLY==='credentialed';
+  const callers=new Set();
+  await first.setExtraHTTPHeaders({'x-fixture-page':'authority-first'});
+  await second.setExtraHTTPHeaders({'x-fixture-page':'authority-second'});
+  inspect=row=>{if(row.body&&JSON.parse(row.body).conversationIds.includes(chat.id))callers.add(row.page);};
+  try {
+   await Promise.all([first.goto(origin+chatPath),second.goto(origin+chatPath)]);
+   await Promise.all([visibility(first,true),visibility(second,true)]);
+   const idle=page=>page.getByRole('img',{name:/1 idle, 0 unknown/}).first();
+   await Promise.all([idle(first).waitFor(),idle(second).waitFor()]);
+   if(credentialTransition){
+    await until(()=>callers.has('shared'),'opted-in sharing before the session changes');
+    const streamA=await until(()=>openStreams.get('authority-first'),'first authority stream');
+    const streamB=await until(()=>openStreams.get('authority-second'),'second authority stream');
+    await context.addCookies([{name:'fixture_operator',value:'controlled',url:origin}]);
+    callers.clear();
+    streamA.destroy();
+    streamB.destroy();
+    await until(()=>callers.has('authority-first')&&callers.has('authority-second'),'credentialed reconnect uses each tab');
+   }
+   assert.deepEqual(callers,new Set(['authority-first','authority-second']));
+   console.log(JSON.stringify({unconfirmedAuthority:{credentialTransition,perTab:true,sharedDispatches:0}}));
+  }finally{await context.close();}
  }
  if(["1","agent"].includes(process.env.RATE_REVIEW_ONLY)){
   const direct=await browser.newContext({viewport:{width:1365,height:900},serviceWorkers:'block'});

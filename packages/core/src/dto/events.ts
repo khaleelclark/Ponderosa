@@ -50,6 +50,8 @@ export interface WorkspaceStreamStatusDto {
   reset: boolean;
   /** Client must refresh current projections instead of replaying pre-baseline events. */
   snapshot?: boolean;
+  /** Server explicitly serves one stable operator authority without proxy authentication. */
+  shareWorkspaceActivity?: true;
 }
 
 export interface ContextRolloverTriggeredEvent {

@@ -57,3 +57,54 @@ test('concurrent read-only POSTs coalesce by exact request and never coalesce Se
  await responses;
  assert.equal(fetch.mock.callCount(),4);
 });
+
+test('worker shares only subscribers registered before dispatch and retains no completed snapshot', async t=>{
+ const calls=[],ports=[];
+ const previous=globalThis.onconnect;
+ t.after(async()=>{
+  for(const port of ports)await port.send('cancel');
+  for(const call of calls)call.response.resolve(Response.json(null));
+  if(previous===undefined)delete globalThis.onconnect;else globalThis.onconnect=previous;
+ });
+ t.mock.method(globalThis,'fetch',(_path,options)=>{
+  const response=Promise.withResolvers();
+  calls.push({response,options});
+  return response.promise;
+ });
+ await import('../../apps/web/src/api/workspaceActivityWorker.ts');
+ const subscribe=async()=>{
+  const replies=[];
+  const port={addEventListener(){},close(){},postMessage:reply=>replies.push(reply)};
+  const send=data=>port.onmessage({data});
+  globalThis.onconnect({ports:[port]});
+  ports.push({send});
+  await send({path:'/api/workspace/directory/activity',body:'{}',scope:'fixture-instance'});
+  return {send,replies};
+ };
+ const first=await subscribe(),paired=await subscribe();
+ const inFlight=first.send('ready');
+ await paired.send('ready');
+ await first.send('cancel');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].options.signal.aborted,false);
+ assert.equal(calls[0].options.credentials,'omit');
+
+ const late=await subscribe();
+ const fresh=late.send('ready');
+ assert.equal(calls.length,2);
+ calls[0].response.resolve(Response.json({snapshot:'old'}));
+ await inFlight;
+ assert.equal(first.replies.length,0);
+ assert.equal(late.replies.length,0);
+ assert.equal(JSON.parse(paired.replies[0].body).snapshot,'old');
+
+ calls[1].response.resolve(Response.json({snapshot:'fresh'}));
+ await fresh;
+ assert.equal(JSON.parse(late.replies[0].body).snapshot,'fresh');
+ const next=await subscribe();
+ const nextFetch=next.send('ready');
+ assert.equal(calls.length,3);
+ calls[2].response.resolve(Response.json({snapshot:'new'}));
+ await nextFetch;
+ assert.equal(JSON.parse(next.replies[0].body).snapshot,'new');
+});

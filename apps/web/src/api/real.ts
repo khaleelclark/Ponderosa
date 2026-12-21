@@ -169,7 +169,7 @@ import {
   waitForBackgroundCooldown,
 } from "./backgroundCooldown.js";
 
-import { sharedWorkspaceActivity } from "./sharedWorkspaceActivity.js";
+import { setActivitySharingScope, sharedWorkspaceActivity } from "./sharedWorkspaceActivity.js";
 
 const API_BASE = "";
 type RouteRead = { signal?: AbortSignal; foreground?: boolean };
@@ -1408,12 +1408,15 @@ export const realApi = {
   },
   subscribeWorkspace(lastSeenId: number | undefined, handlers: WorkspaceStreamHandlers): StreamSubscription {
     let cursor = lastSeenId;
-    return createResilientEventSource({
+    const activityPath = productApiPath("/api/workspace/directory/activity");
+    const streamPath = productApiPath("/api/workspace/stream");
+    const clearActivityScope = () => setActivitySharingScope(activityPath);
+    const subscription = createResilientEventSource({
       probeRateLimit: probeStreamRateLimit,
       reconnectCooldownMs: backgroundCooldownRemaining,
-      createSource: () => new EventSource(productApiPath(`/api/workspace/stream${toQuery({ lastEventId: cursor })}`)),
+      createSource: () => new EventSource(`${streamPath}${toQuery({ lastEventId: cursor })}`),
       onOpen: () => handlers.onOpen?.(),
-      onError: (event) => handlers.onError?.(event),
+      onError: (event) => { clearActivityScope(); handlers.onError?.(event); },
       configure(source, isCurrent) {
         source.addEventListener("message", (event) => {
           if (!isCurrent()) return;
@@ -1431,11 +1434,13 @@ export const realApi = {
         source.addEventListener("workspace_status", (event) => {
           if (!isCurrent()) return;
           const status = JSON.parse(event.data as string) as WorkspaceStreamStatusDto;
+          setActivitySharingScope(activityPath, status.shareWorkspaceActivity === true ? status.instanceId : undefined);
           if (status.snapshot) cursor = status.cursor;
           else if (status.reset) cursor = 0;
           handlers.onStatus?.(status);
         });
       },
     });
+    return { close() { clearActivityScope(); subscription.close(); } };
   },
 };

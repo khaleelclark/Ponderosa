@@ -114,6 +114,7 @@ export function workspaceEventInProduct(
 }
 
 interface StreamRoutesContext {
+  shareWorkspaceActivity?: boolean;
   store: Pick<AgentStore, "sqlite"|"getConversation"|"getConversationDeletionReceipt"|"getProjectDeletionReceipt"|"getAgent" | "lastSeqOf" | "readEventsSince">;
   workspace: Pick<WorkspaceStore, "cursor" | "instanceId" | "readSince"|"getNotification"|"getDecision">;
   serverClosed(): boolean;
@@ -157,6 +158,9 @@ export function registerStreamRoutes(
       const parsed = Number(Array.isArray(lastEventId) ? lastEventId[0] : lastEventId);
       const requestedCursor = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
       const highWaterMark = workspace.cursor();
+      const shareWorkspaceActivity = context.shareWorkspaceActivity === true
+        && !request.headers.authorization && !request.headers.cookie;
+
       let reset = requestedCursor > highWaterMark ||
         (requestedCursor !== 0 && highWaterMark - requestedCursor > MAX_SSE_REPLAY_EVENTS);
       let snapshot = requestedCursor === 0 || reset;
@@ -211,6 +215,7 @@ export function registerStreamRoutes(
         cursor: highWaterMark,
         reset,
         ...(snapshot ? { snapshot: true } : {}),
+        ...(shareWorkspaceActivity ? { shareWorkspaceActivity: true } : {}),
       } satisfies import("@ponderosa/core").WorkspaceStreamStatusDto) ||
           !writer.write("heartbeat", undefined, { ts: new Date().toISOString() })) {
         serverMetrics.sseBackpressure();
@@ -241,6 +246,7 @@ export function registerStreamRoutes(
           filteredCursor = undefined;
           if (!writer.write("workspace_status", event.id, {
             instanceId: workspace.instanceId(), cursor, reset: true, snapshot: true,
+            ...(shareWorkspaceActivity ? { shareWorkspaceActivity: true } : {}),
           } satisfies import("@ponderosa/core").WorkspaceStreamStatusDto)) {
             serverMetrics.sseBackpressure();
             closeStream();

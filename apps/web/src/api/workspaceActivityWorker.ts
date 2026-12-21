@@ -6,12 +6,10 @@ type Refresh = {
 };
 
 const pending = new Map<string, Refresh>();
-const resumed = new Map<string, { deadline: number; response: ActivityWorkerReply }>();
-const resumeWindowMs = 1_000;
 const scope = globalThis as unknown as { onconnect: (event: { ports: [MessagePort] }) => void };
 
-// A shared worker is origin- and browser-storage-partition scoped. Both routes
-// use the same-origin operator session and retain their own server scope checks.
+// Scope is established by the opted-in listener. The product path preserves
+// server-side resource checks, and worker transport never sends credentials.
 scope.onconnect = ({ ports: [port] }) => {
   let refresh: Refresh | undefined;
   let key: string;
@@ -30,24 +28,19 @@ scope.onconnect = ({ ports: [port] }) => {
     if (data === "cancel") return leave();
     if (!refresh) {
       if (typeof data?.body !== "string" ||
-        !["/api/workspace/directory/activity", "/api/branches/engine/workspace/directory/activity"].includes(data.path)) {
+        typeof data.scope !== "string" || !["/api/workspace/directory/activity", "/api/branches/engine/workspace/directory/activity"].includes(data.path)) {
         return leave();
       }
       ({ path, body } = data);
-      key = JSON.stringify([path, body]);
+      key = JSON.stringify([data.scope, path, body]);
       refresh = pending.get(key) ?? { subscribers: new Set() };
       pending.set(key, refresh);
       refresh.subscribers.add(port);
       return;
     }
-    const deadline = data?.resumeAfter;
-    if (typeof deadline !== "number") return;
-    const recent = resumed.get(key);
-    if (recent?.deadline === deadline && Date.now() < deadline + resumeWindowMs) {
-      port.postMessage(recent.response);
-      return;
-    }
-    if (refresh.controller) return;
+    if (data !== "ready" || pending.get(key) !== refresh) return;
+    // Only subscribers registered before dispatch can share this snapshot.
+    pending.delete(key);
     const { subscribers } = refresh;
     const controller = new AbortController();
     refresh.controller = controller;
@@ -56,7 +49,7 @@ scope.onconnect = ({ ports: [port] }) => {
     try {
       const response = await fetch(path, {
         method: "POST", body, headers: { "content-type": "application/json" },
-        credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal,
+        credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       result = {
         status: response.status, statusText: response.statusText,
@@ -66,19 +59,6 @@ scope.onconnect = ({ ports: [port] }) => {
       result = { error: "The workspace activity connection was interrupted." };
     } finally {
       clearTimeout(timeout);
-    }
-    if (pending.get(key) === refresh) {
-      pending.delete(key);
-      const now = Date.now();
-      if ("status" in result && result.status === 200 && deadline <= now && now < deadline + resumeWindowMs) {
-        // Another tab can resume after the first gets its response. Retain only
-        // this cooldown wave in memory through the stagger.
-        const completed = { deadline, response: result };
-        resumed.set(key, completed);
-        setTimeout(() => {
-          if (resumed.get(key) === completed) resumed.delete(key);
-        }, deadline + resumeWindowMs - now);
-      }
     }
     for (const subscriber of subscribers) subscriber.postMessage(result);
   };

@@ -122,6 +122,7 @@ try { app = createServer({
   webDist,
   networkSecurity: config.networkSecurity,
   operatorOrigins: config.operatorOrigins,
+  shareWorkspaceActivity: process.env.PONDEROSA_SINGLE_OPERATOR_ACTIVITY_SHARING === "1",
   requestLimits: { maxRequestsPerMinute: 600, maxCriticalRequestsPerMinute: 120, maxStreamRequestsPerMinute: 120, maxMonitorRequestsPerMinute: 120, maxInflight: 128 },
   buildRevision: process.env.PONDEROSA_BUILD_SHA,
   buildVersion: process.env.PONDEROSA_BUILD_VERSION,

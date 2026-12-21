@@ -1038,6 +1038,7 @@ registerPushRoutes(app, {
 });
 
 registerStreamRoutes(app, {
+  shareWorkspaceActivity: opts.shareWorkspaceActivity,
   store,
   workspace,
   serverClosed: isClosed,

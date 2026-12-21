@@ -48,6 +48,12 @@ Environment=PONDEROSA_OPERATOR_ORIGINS=https://ponderosa.example.com
 HTTP and HTTPS origins are supported. Cross-site browser API requests are refused.
 Requests without a browser Origin header need no operator credentials. Readiness
 reports `trusted_network`, the actual bind address, and no authentication requirement.
+By default, each tab reads activity through its own browser session. A deployment
+with one stable operator authority and no external authentication can set
+`PONDEROSA_SINGLE_OPERATOR_ACTIVITY_SHARING=1` to share pending sidebar activity
+reads across tabs. Leave it unset when a proxy authenticates users or the same
+origin can serve multiple authorities.
+
 Resource admission limits remain to protect server capacity; all operator requests
 share the same budget regardless of supplied identity headers.
 

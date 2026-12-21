@@ -48,7 +48,7 @@ export function runtimeAttachmentPaths(value) {
 // The child is real but inert: no shell, network, provider account or user data.
 // Inert Windows roots cannot spawn descendants and are assigned to an exact
 // kill-on-close Job before publication; POSIX roots keep their detached group.
-export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
+export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, shareWorkspaceActivity, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
   const root = suppliedRoot ?? await mkdtemp(path.join(tmpdir(), 'ponderosa-regression-'));
   const dataDir = path.join(root, 'data');
   const plans = new Map(), sessions = new Map(), turns = [], children = [], failures = [], openingSessions = new Set(), commands = [], steers = [];
@@ -178,7 +178,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
   };
   const registeredAdapter = nativeAdapterForEngine ? await nativeAdapterForEngine(root) : adapter;
   const localMemory = localMemoryForRoot ? await localMemoryForRoot(root) : undefined;
-  const options = { ...(webDist ? {webDist} : {}), ...(localMemory ? {localMemory} : {}), ...(agentBaseUrl ? {agentBaseUrl} : {}), dataDir, logger: false, operatorOrigins, allowedBrowseRoots: [root], ...(authToken ? { authToken } : {}),
+  const options = { ...(webDist ? {webDist} : {}), ...(localMemory ? {localMemory} : {}), ...(agentBaseUrl ? {agentBaseUrl} : {}), dataDir, logger: false, operatorOrigins, shareWorkspaceActivity, allowedBrowseRoots: [root], ...(authToken ? { authToken } : {}),
     // Controlled inert providers use a fixed sample, independent of CI host pressure.
     resourceAdmissionObservation: resourceAdmissionObservation ?? { sample: async () => ({ availableBytes: 8 * 1024 ** 3, memoryFullPercent: 0, ioFullPercent: 0, source: 'linux_host' }) },
     assistantGmailArrival,
