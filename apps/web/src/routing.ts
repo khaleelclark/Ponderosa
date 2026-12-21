@@ -1,4 +1,4 @@
-import { handleChatMovePop, replaceChatMoveOnNavigation, skipStaleChatMove } from "./chatMoveHistory";
+import { replaceChatMoveOnNavigation, settleChatMoveHistory } from "./chatMoveHistory";
 import { preloadAssistantRuntime } from "./assistantRuntime";
 // Lightweight URL-driven navigation (no router dependency). Durable URLs let a
 // refresh or browser back/forward restore the Chat or Agent selection:
@@ -318,8 +318,10 @@ export function useRoute(): {
   currentRoute.current = route;
   const acceptedLocation = useRef(`${window.location.pathname}${window.location.search}`);
   useEffect(() => {
+    let startup: number | undefined;
     const onPop = () => {
-      if (handleChatMovePop(acceptedLocation.current)) return;
+      window.clearTimeout(startup);
+      if (settleChatMoveHistory()) return;
       const next = parseRouteLocation(
         window.location.pathname,
         window.location.search,
@@ -341,10 +343,15 @@ export function useRoute(): {
     acceptedLocation.current = `${window.location.pathname}${window.location.search}`;
     setRoute(initial.route);
     // Defer traversal until this mount owns the popstate listener.
-    const startup = window.setTimeout(() => skipStaleChatMove(), 0);
+    startup = window.setTimeout(() => settleChatMoveHistory(true), 0);
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) settleChatMoveHistory(true);
+    };
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       window.clearTimeout(startup);
       window.removeEventListener("popstate", onPop);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, []);
 

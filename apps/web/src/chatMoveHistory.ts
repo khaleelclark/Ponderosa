@@ -1,19 +1,29 @@
+import { readBrowserStorage, removeBrowserStorage, writeBrowserStorage } from "./browserStorage";
 import { createClientId } from "./clientId";
 
+// The paired entry survives document changes. Remember which half this tab last visited.
+const lastEntryKey = "ponderosa.chat-move-history";
 let active: {
   id: string;
   href: string;
   dismiss(restoreFocus: boolean): void;
-  returning?: boolean;
+  returning: boolean;
 } | undefined;
+let retreating: string | undefined;
+let advancing: string | undefined;
 
 export function openChatMoveHistory(dismiss: (restoreFocus: boolean) => void): () => void {
-  const entry = { id: createClientId(), href: window.location.href, dismiss, returning: false };
-  window.history.pushState({
-    ...window.history.state,
-    chatMovePicker: entry.id,
-  }, "");
-  window.history.replaceState({ ...window.history.state, chatMovePosition: window.history.length }, "");
+  const { chatMoveAlias: alias, chatMoveBase: _base, chatMovePicker: _picker, ...state } = window.history.state ?? {};
+  const entry = { id: typeof alias === "string" ? alias : createClientId(), href: window.location.href, dismiss, returning: false };
+  if (typeof alias === "string") {
+    window.history.replaceState({ ...state, chatMovePicker: entry.id }, "");
+  } else {
+    window.history.replaceState({ ...state, chatMoveBase: entry.id }, "");
+    window.history.pushState({ ...state, chatMovePicker: entry.id }, "");
+  }
+  advancing = undefined;
+  retreating = undefined;
+  removeBrowserStorage("sessionStorage", lastEntryKey);
   active = entry;
   return () => {
     if (active !== entry || entry.returning) return;
@@ -26,39 +36,55 @@ export function openChatMoveHistory(dismiss: (restoreFocus: boolean) => void): (
   };
 }
 
-export function skipStaleChatMove(fromPath?: string): boolean {
+export function settleChatMoveHistory(restoringDocument = false): boolean {
   const state = window.history.state;
-  if (!state?.chatMovePicker || state.chatMovePicker === active?.id || window.history.length < 2) return false;
-  const path = window.location.pathname + window.location.search;
-  const navigation = (window as Window & { navigation?: {
-    canGoForward: boolean;
-    activation?: { navigationType: string; from?: { index: number }; entry?: { index: number } };
-  } }).navigation;
-  const hasNext = navigation?.canGoForward ?? window.history.length > state.chatMovePosition;
-  const activation = navigation?.activation;
-  const forwardAfterDocumentChange = fromPath === undefined && activation?.navigationType === "traverse"
-    && activation.from && activation.from.index >= 0 && (activation.entry?.index ?? -1) > activation.from.index;
-  // If a real destination follows the old picker, keep moving Forward to it.
-  // At the end of the stack or after reload, return to the underlying page.
-  if (hasNext && (fromPath === path || forwardAfterDocumentChange)) window.history.forward();
-  else window.history.back();
-  return true;
-}
-
-export function handleChatMovePop(fromPath: string): boolean {
+  const picker: string | undefined = state?.chatMovePicker ?? state?.chatMoveAlias;
+  const base: string | undefined = state?.chatMoveBase;
+  const previous = readBrowserStorage("sessionStorage", lastEntryKey);
+  if (restoringDocument) retreating = undefined;
+  if (restoringDocument || !picker) advancing = undefined;
   const entry = active;
-  const marker = window.history.state?.chatMovePicker;
-  if (entry && marker !== entry.id) {
+  if (entry && (state?.chatMovePicker !== entry.id || restoringDocument)) {
     active = undefined;
-    const samePage = entry.href === window.location.href;
+    const samePage = entry.href === window.location.href && !picker;
     if (!entry.returning) entry.dismiss(samePage);
-    if (samePage && !marker) return true;
+    if (samePage && base === entry.id) {
+      writeBrowserStorage("sessionStorage", lastEntryKey, `base:${base}`);
+      return true;
+    }
   }
-  return skipStaleChatMove(fromPath);
+  if (picker && picker !== active?.id) {
+    if (retreating === picker || advancing === picker) return true;
+    if (previous === `base:${picker}`) {
+      // Forward can have a real successor even when its existence is opaque.
+      // If it has none, the alias stays on this Chat and Back skips its twin.
+      const { chatMovePicker: _picker, ...rest } = state;
+      window.history.replaceState({ ...rest, chatMoveAlias: picker }, "");
+      writeBrowserStorage("sessionStorage", lastEntryKey, `alias:${picker}`);
+      advancing = picker;
+      window.history.forward();
+    } else {
+      writeBrowserStorage("sessionStorage", lastEntryKey, `base:${picker}`);
+      retreating = picker;
+      window.history.back();
+    }
+    return true;
+  }
+  retreating = undefined;
+  if (base && previous === `alias:${base}`) {
+    removeBrowserStorage("sessionStorage", lastEntryKey);
+    window.history.back();
+    return true;
+  }
+  if (base) writeBrowserStorage("sessionStorage", lastEntryKey, `base:${base}`);
+  else removeBrowserStorage("sessionStorage", lastEntryKey);
+  return false;
 }
 
 export function replaceChatMoveOnNavigation(): boolean {
-  if (!window.history.state?.chatMovePicker) return false;
+  removeBrowserStorage("sessionStorage", lastEntryKey);
+  const state = window.history.state;
+  if (!state?.chatMovePicker && !state?.chatMoveAlias) return false;
   const entry = active;
   active = undefined;
   if (entry && !entry.returning) entry.dismiss(false);

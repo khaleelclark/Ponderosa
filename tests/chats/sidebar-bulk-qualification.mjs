@@ -125,6 +125,7 @@ try {
         return;
       }
       const cdp = await context.newCDPSession(page);
+      await row.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
       await row.scrollIntoViewIfNeeded();
       const { x, y, width: rowWidth, height } = await row.boundingBox();
       await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{ x:x+rowWidth/2,y:y+height/2 }]});
@@ -182,6 +183,15 @@ try {
       await page.waitForFunction(() => !history.state?.chatMovePicker);
       assert.equal(page.url(), anchorUrl);
       assert.equal(await singlePicker.isVisible(), false);
+      await backToManage();
+      await returnToChat();
+
+      await page.goForward();
+      await page.waitForFunction(() => !history.state?.chatMovePicker);
+      await openSingle();
+      await page.keyboard.press("Escape");
+      await singlePicker.waitFor({ state: "hidden" });
+      await waitFocus(chatFocus);
       await backToManage();
       await returnToChat();
 
