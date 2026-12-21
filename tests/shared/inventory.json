@@ -1078,6 +1078,14 @@
       "origin": "F11 clipboard error handling and support report feedback"
     },
     {
+      "path": "tests/chats/chat-deletion-batch.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built workspaces; disposable deletion, archive and restart fixtures; no provider account",
+      "origin": "Sidebar batch deletion and exact receipt recovery"
+    },
+    {
       "path": "tests/chats/deletion-cleanup-feedback.test.mjs",
       "feature": "chats",
       "lane": "web",
