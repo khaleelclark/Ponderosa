@@ -1,4 +1,5 @@
 import {isContextMenuKey} from "./contextMenuKeys";
+import {openChatMoveHistory} from "../chatMoveHistory";
 import {restoreOverlayFocus} from "../overlayFocus";
 import {createClientId} from '../clientId';
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
@@ -94,24 +95,7 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
   const desktopHover = useMediaQuery("(min-width: 600px) and (hover: hover) and (pointer: fine)");
   const [moveAnchor, setMoveAnchor] = useState<HTMLElement>();
   const pickerReturnFocus = useRef<() => void>();
-  const pickerHistory = useRef<{ id: string; href: string; returning?: boolean }>();
-  useEffect(() => {
-    if (resourceKind !== "conversation") return;
-    const pop = (event: PopStateEvent) => {
-      const entry = pickerHistory.current;
-      if (!entry || event.state?.chatMovePicker === entry.id) return;
-      pickerHistory.current = undefined;
-      setMoving(undefined);
-      if (window.location.href === entry.href) {
-        // The picker owns this same-URL Back, so the Chat router can keep its current route.
-        event.stopImmediatePropagation();
-      } else {
-        pickerReturnFocus.current = undefined;
-      }
-    };
-    window.addEventListener("popstate", pop, true);
-    return () => window.removeEventListener("popstate", pop, true);
-  }, [resourceKind]);
+  const endPickerHistory = useRef<() => void>();
   const pickerPaper = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>();
   const stopTimer = () => { clearTimeout(hoverTimer.current); };
@@ -120,14 +104,14 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     setMoving(undefined);
     setMoveAnchor(undefined);
     bulkMove?.onClose();
-    const entry = pickerHistory.current;
-    if (entry && !entry.returning && window.history.state?.chatMovePicker === entry.id) {
-      entry.returning = true;
-      window.history.back();
-    }
+    endPickerHistory.current?.();
+    endPickerHistory.current = undefined;
   };
   const closeMenu = () => { closePicker(); setMenu(undefined); };
-  useEffect(() => () => clearTimeout(hoverTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(hoverTimer.current);
+    endPickerHistory.current?.();
+  }, []);
   const openPicker = (anchor: HTMLElement, focus = false) => {
     if (!menu?.item) return;
     stopTimer(); setFolderSearch(""); setMoving(menu.item);
@@ -137,18 +121,27 @@ export function ResourceFolders<Item extends FolderResource>({ resourceKind, res
     } else {
       const opener = menu.anchor;
       pickerReturnFocus.current = () => restoreOverlayFocus(opener);
-      if (resourceKind === "conversation" && !pickerHistory.current) {
-        const entry = { id: createClientId(), href: window.location.href };
-        window.history.pushState({ ...window.history.state, chatMovePicker: entry.id }, "");
-        pickerHistory.current = entry;
+      if (resourceKind === "conversation") {
+        endPickerHistory.current = openChatMoveHistory(restoreFocus => {
+          if (!restoreFocus) pickerReturnFocus.current = undefined;
+          endPickerHistory.current = undefined;
+          setMoving(undefined);
+        });
       }
       setMenu(undefined);
     }
   };
-  const bulkMoveOpen = Boolean(bulkMove);
+  const closeBulkMove = bulkMove?.onClose;
   useEffect(() => {
-    if (bulkMoveOpen) setFolderSearch("");
-  }, [bulkMoveOpen]);
+    if (!closeBulkMove) return;
+    setFolderSearch("");
+    if (resourceKind === "conversation" && !desktopHover && !endPickerHistory.current) {
+      endPickerHistory.current = openChatMoveHistory(() => {
+        endPickerHistory.current = undefined;
+        closeBulkMove();
+      });
+    }
+  }, [closeBulkMove, desktopHover, resourceKind]);
   const leavePicker = () => {
     stopTimer();
     if (!pickerPaper.current?.contains(document.activeElement)) hoverTimer.current = setTimeout(closePicker, 250);

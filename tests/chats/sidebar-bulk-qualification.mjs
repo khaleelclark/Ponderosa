@@ -36,7 +36,7 @@ try {
   });
   const anchor = await f.createChat("Unrelated open Chat");
   const notices = () => f.api("GET", "/api/notifications").then(f.ok);
-  const pages = process.env.TEST_WIDTH ? [Number(process.env.TEST_WIDTH)] : [1440, 390];
+  const pages = process.env.TEST_WIDTH ? [Number(process.env.TEST_WIDTH)] : [1440, 390, 320];
   for (const width of pages) {
     const phone = width < 600;
     const context = await browser.newContext({
@@ -178,6 +178,31 @@ try {
     if (phone) {
       await backToManage();
       await returnToChat();
+      await page.goForward();
+      await page.waitForFunction(() => !history.state?.chatMovePicker);
+      assert.equal(page.url(), anchorUrl);
+      assert.equal(await singlePicker.isVisible(), false);
+      await backToManage();
+      await returnToChat();
+
+      await openSingle();
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => !history.state?.chatMovePicker);
+      assert.equal(page.url(), anchorUrl);
+      assert.equal(await singlePicker.isVisible(), false);
+      await backToManage();
+      await returnToChat();
+      await openSingle();
+      await manage();
+      await page.goBack();
+      await page.waitForURL(anchorUrl);
+      await page.waitForFunction(() => !history.state?.chatMovePicker);
+      await page.goForward();
+      await page.waitForURL(origin + "/manage/chats");
+      await page.getByRole("heading", {name:"Manage Chats",exact:true}).waitFor();
+      await page.goto(anchorUrl);
+      await page.getByRole("button", {name:"Open Workspace Navigation",exact:true}).click();
+      console.log(JSON.stringify({ width, staleForwardSkipped: true, reloadRetiredPicker: true, realForwardReached: true }));
     } else {
       await single.click({ button: "right" });
       await moveItem.hover();
@@ -226,13 +251,29 @@ try {
     console.log(JSON.stringify({ width, singleMove: "keyboard, dismissal, remount and collapsed destination", narrowBack: phone }));
     if (process.env.MOVE_ONLY) { await context.close(); continue; }
     const search = sidebar.getByRole("textbox", { name: "Search Chats", exact: true });
-    await search.fill(`${width} Scoped`);
     const chatRow = sidebar.getByRole("link", { name: `Open Chat ${scoped.at(-1).title}`, exact: true });
-    await chatRow.waitFor();
-    await openActions(chatRow);
-    await page.getByRole("menuitem", { name: "Select", exact: true }).click();
     const toolbar = sidebar.getByRole("group", { name: "Chat selection" });
-    await toolbar.getByText("1 selected", { exact: true }).waitFor();
+    const move = toolbar.getByRole("button", { name: "Move", exact: true });
+    const selectOne = async () => {
+      await search.fill(`${width} Scoped`);
+      await openActions(chatRow);
+      await page.getByRole("menuitem", { name: "Select", exact: true }).click();
+      await toolbar.getByText("1 selected", { exact: true }).waitFor();
+    };
+    await selectOne();
+    if (phone) {
+      await move.tap();
+      await singlePicker.waitFor();
+      await page.goBack();
+      await singlePicker.waitFor({ state: "hidden" });
+      assert.equal(page.url(), anchorUrl);
+      await toolbar.getByText("1 selected", { exact: true }).waitFor();
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Move");
+      await backToManage();
+      await returnToChat();
+      await selectOne();
+      console.log(JSON.stringify({ width, bulkBackKeptSelectionAndFocus: true }));
+    }
     await search.fill(scoped.at(-1).title);
     await toolbar.getByRole("button", { name: "Clear All", exact: true }).waitFor();
     await search.fill(`${width} Scoped`);
@@ -247,8 +288,7 @@ try {
     await toolbar.getByText("0 selected", { exact: true }).waitFor();
     await toolbar.getByRole("button", { name: "Select All", exact: true }).click();
     await toolbar.getByText("28 selected", { exact: true }).waitFor();
-    const move = toolbar.getByRole("button", { name: "Move", exact: true });
-    const picker = page.getByRole("dialog", { name: "Move To", exact: true });
+    const picker = singlePicker;
     await move.click();
     await picker.waitFor();
     assert.equal(await picker.getByRole("button", { name: "Cancel", exact: true }).count(), 0);

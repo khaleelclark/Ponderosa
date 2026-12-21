@@ -32,7 +32,7 @@ import type {
   WorkspaceProjectDirectoryItemDto,
 } from "@ponderosa/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { isOpenAttention, isUnreadNotificationUpdate } from "../attention";
 import {
@@ -368,6 +368,7 @@ export function WorkspaceSidebar({
   const [selectionRead, setSelectionRead] = useState(false);
   const [selectionError, setSelectionError] = useState<string>();
   const [moveTargets, setMoveTargets] = useState<string[]>();
+  const closeBulkMove = useCallback(() => setMoveTargets(undefined), []);
   const [deleteTargets, setDeleteTargets] = useState<ChatSelectionItemDto[]>();
   const selectionLookup = useRef<AbortController>();
   const selectionSearch = filters.chats.trim();
@@ -554,7 +555,7 @@ export function WorkspaceSidebar({
       renderRow={item => globalChatResourceRows([item])}
       onSelect={item => changeSelection(item, true)}
       selecting={Boolean(selection)}
-      bulkMove={moveTargets ? { ids: moveTargets, onClose: () => setMoveTargets(undefined) } : undefined}
+      bulkMove={moveTargets ? { ids: moveTargets, onClose: closeBulkMove } : undefined}
       onChange={(chatFolders, customOrder) => onPreferences({ chatFolders, ...(customOrder ? {
         chatSort: "custom",
         ...(chatSort === "custom" ? {} : { chatOrder: customOrderSeed(preferences.chatOrder, inboxRows.map(row => row.conversation.id)) }),
