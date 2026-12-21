@@ -388,7 +388,9 @@ test('private streamed Request first insert binds exact source/Run/fence without
  },{storeFactory:data=>(store=new AgentStore(data))});
 });
 
-for(const engine of ['codex','claude'])test(engine+' private Request stream adopts exact canonical update without entering main Chat',options,async t=>{
+for(const {engine, revoke} of [{engine:'codex'}, {engine:'claude'}, {engine:'codex',revoke:true}])test(
+ revoke ? 'private Request reply discards unsent synthetic frames when context changes before drain' :
+ engine+' private Request stream adopts exact canonical update without entering main Chat',options,async t=>{
  let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Private streamed result'),manager=await f.createIdleAgent(chat,'Manager');
@@ -404,15 +406,45 @@ for(const engine of ['codex','claude'])test(engine+' private Request stream adop
   session.events.push(response('start'));session.events.push(response('delta','Private **first** chunk. '));
   await until(()=>store.latestVoiceReply(worker.id,requestId,run.id)?.text==='Private **first** chunk. ','Authorized private text');
   const url=`/api/conversations/${chat.id}/reply-streams/${requestId}/${worker.id}`,early=f.ok(await f.api('GET',url));assert.equal(early.reply.publication.kind,'request_update');
+  const livePath=url+'/live?streamId='+armed.streamId;
+  let delayed;
+  const written=[];
+  if(revoke){
+   f.app.server.prependListener('request',(request,raw)=>{
+    if(request.url!==livePath)return;
+    delayed=raw;
+    const write=raw.write.bind(raw);
+    raw.write=(frame,...args)=>{
+     written.push(String(frame));
+     const ready=write(frame,...args);
+     return written.length>1&&ready;
+    };
+   });
+  }
   const listener=await f.listen();
   const denied=await f.api('GET',`/api/conversations/${chat.id}/reply-streams/${requestId}/${manager.id}/live?streamId=${armed.streamId}`);
   assert.equal(denied.status,404);
-  const live=await fetch(listener+url+'/live?streamId='+armed.streamId,{signal:AbortSignal.timeout(5_000)});
+  const live=await fetch(listener+livePath,{signal:AbortSignal.timeout(5_000)});
   assert.equal(live.status,200);
   const reader=live.body.getReader();
   const initialFrame=new TextDecoder().decode((await reader.read()).value);
   assert.match(initialFrame,/event: reply\n/);
   assert.match(initialFrame,/Private \*\*first\*\* chunk/);
+  if(revoke){
+   const pending='Synthetic pending fragment.';
+   session.events.push(response('delta',pending));
+   await until(async()=>f.ok(await f.api('GET',url)).reply?.text.endsWith(pending),'fresh status contains the authorized synthetic fragment');
+   assert.equal(written.length,1,'application frame is queued behind the accepted write');
+   store.appendEvent(worker.id,{type:'session_reset',reason:'explicit_compaction'});
+   delayed.emit('drain');
+   assert.equal(written.length,1,'no further application bytes reach the writable after the context fence changed');
+   assert.equal(delayed.listenerCount('drain'),0);
+   await reader.cancel().catch(()=>undefined);
+   const reconciled=f.ok(await f.api('GET',url));
+   assert.equal(reconciled.reply.state,'failed');
+   assert.equal(reconciled.reply.text,'');
+   return;
+  }
   await reader.cancel();
   session.events.push(response('delta','Final chunk.'));session.events.push(response('complete','Private **first** chunk. Final chunk.'));session.finish();
   await until(()=>!v3.activeAgentRun(worker.id),'Exact Request stream finalized');

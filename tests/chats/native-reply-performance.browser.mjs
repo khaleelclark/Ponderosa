@@ -11,6 +11,13 @@ const baseline=process.env.REPLY_BASELINE==='1';
 const width=Number(process.env.REPLY_WIDTH??1328);
 const assistant=process.env.REPLY_SURFACE==='assistant';
 const warm=process.env.REPLY_WARM==='1';
+const throttle=process.env.REPLY_THROTTLE==='1';
+const replyTraffic=url=>{
+ const pathname=new URL(url).pathname;
+ if(pathname.endsWith('/streams/probe'))return 'probe';
+ if(pathname.includes('/reply-streams/'))return pathname.endsWith('/live')?'live':'status';
+};
+const breakReplyFeed=page=>page.evaluate(()=>{window.replyFeed.close();window.replyFeed.dispatchEvent(new Event('error'));});
 let store,browser;
 const f=await fixture({
  supportsVoiceReplyStream:true,
@@ -19,7 +26,9 @@ const f=await fixture({
 });
 const slices=Array.from({length:25},(_,i)=>'X'+String(i).padStart(3,'0')+'Y');
 const answer=slices.join('');
-const sampling=Promise.withResolvers(), finish=Promise.withResolvers();
+const recoveryDelta=' Reconnected fragment.';
+const finalAnswer=throttle?answer+recoveryDelta:answer;
+const sampling=Promise.withResolvers(), reconnectSample=Promise.withResolvers(), finish=Promise.withResolvers();
 
 try{
  const app=assistant?f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app:undefined;
@@ -52,19 +61,30 @@ try{
    session.events.push(event('delta',slice));
    await pause(200);
   }
+  if(throttle){
+   await reconnectSample.promise;
+   session.events.push(event('delta',recoveryDelta));
+  }
   await finish.promise;
-  session.events.push(event('complete',answer));
+  session.events.push(event('complete',finalAnswer));
  }}]);
  browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH??'/usr/bin/google-chrome'});
  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block',...width===390?{isMobile:true,hasTouch:true}:{}});
  const page=await context.newPage();
- await page.addInitScript(()=>{
+ await context.addInitScript(()=>{
   window.replyPaints={};
+  window.replyFeedStates=[];
   const NativeEventSource=window.EventSource;
   window.EventSource=class extends NativeEventSource{
    constructor(url,options){
     super(url,options);
-    if(new URL(url,location.origin).pathname.endsWith('/live'))window.replyFeed=this;
+    const pathname=new URL(url,location.origin).pathname;
+    if(pathname.endsWith('/live')){
+     window.replyFeed=this;
+     window.replyFeedStates.push('connecting');
+     this.addEventListener('open',()=>window.replyFeedStates.push('open'));
+     this.addEventListener('error',()=>window.replyFeedStates.push('error'));
+    }
    }
   };
   let firstRow,queued=false;
@@ -84,8 +104,28 @@ try{
   };
   new MutationObserver(observe).observe(document,{childList:true,characterData:true,subtree:true});
  });
- const requests=[];
- page.on('request',r=>{if(new URL(r.url()).pathname.includes('/reply-streams/'))requests.push(new URL(r.url()).pathname.endsWith('/live')?'live':'status');});
+ const requests=[], traffic=[];
+ const track=(tab,name)=>tab.on('request',request=>{
+  const kind=replyTraffic(request.url());
+  if(!kind)return;
+  if(name==='primary')requests.push(kind);
+  traffic.push({tab:name,kind,at:Date.now()});
+ });
+ track(page,'primary');
+ let denyNext=false, deniedAt, probedAt;
+ if(throttle){
+  await context.route('**/reply-streams/**/live?*',async request=>{
+   if(!denyNext)return request.continue();
+   denyNext=false;
+   deniedAt=Date.now();
+   await request.fulfill({status:429,headers:{'Retry-After':'3'},json:{error:'Controlled stream admission limit'}});
+  });
+  await context.route('**/streams/probe',async request=>{
+   if(!deniedAt||probedAt)return request.continue();
+   probedAt=Date.now();
+   await request.fulfill({status:429,headers:{'Retry-After':'3'},json:{error:'Controlled stream admission limit'}});
+  });
+ }
  const route=assistant?origin+'/assistant':origin+'/projects/'+chat.projectId+'/chats/'+chat.id;
  await page.goto(route);
  await page.getByLabel('Message',{exact:true}).waitFor();
@@ -128,30 +168,63 @@ try{
   const foreign=await f.api('GET',statusPath+'/live?streamId=foreign');
   assert.equal(foreign.status,404);
   const liveCount=requests.filter(method=>method==='live').length;
-  await page.evaluate(()=>{window.replyFeed.close();window.replyFeed.dispatchEvent(new Event('error'));});
+  await breakReplyFeed(page);
   await until(()=>requests.filter(method=>method==='live').length>liveCount,'interrupted subscriber reconnects through a fresh status read');
   assert.ok(requests.filter(method=>method==='status').length>beforeFinalRequests);
  }
- if(!assistant&&!baseline||process.env.REPLY_SECOND_TAB==='1'){
+ if(!assistant&&!baseline||throttle||process.env.REPLY_SECOND_TAB==='1'){
   const reload=await context.newPage();
+  track(reload,'second');
   await reload.bringToFront();
   await reload.goto(route);
   const preview=baseline?reload.getByText(/^X000Y/).first():reload.getByText(answer,{exact:true});
   try{await preview.waitFor({timeout:8_000});}
   catch(error){throw new Error('Second tab preview missing: '+(await reload.locator('body').innerText()).slice(-900),{cause:error});}
+  if(throttle){
+   try {
+    await until(()=>reload.evaluate(()=>window.replyFeed?.readyState===EventSource.OPEN),'open second reply subscription');
+   } catch(error) {
+    const second=await reload.evaluate(()=>({states:window.replyFeedStates,visibility:document.visibilityState}));
+    throw new Error(JSON.stringify({traffic,second}),{cause:error});
+   }
+   const mark=traffic.length;
+   denyNext=true;
+   await breakReplyFeed(page);
+   await until(()=>probedAt,'same admission-class probe after reply denial');
+   const key='ponderosa.background-retry-after.v1';
+   const untilShared=await reload.waitForFunction(({key,probedAt})=>Number(localStorage.getItem(key))>=probedAt+2900&&Number(localStorage.getItem(key)),{key,probedAt});
+   const cooldown=await untilShared.jsonValue();
+   assert.ok(cooldown>deniedAt+2800);
+   await breakReplyFeed(reload);
+   reconnectSample.resolve();
+   const tabs=['primary','second'];
+   await until(()=>tabs.every(tab=>traffic.slice(mark).some(event=>event.tab===tab&&event.kind==='live'&&event.at>=cooldown)),
+    'both tabs reconnect after the shared admission deadline');
+   for(const tab of tabs){
+    const resume=traffic.slice(mark).filter(event=>event.tab===tab&&event.at>=cooldown);
+    assert.equal(resume[0]?.kind,'status','each reconnect starts with a fresh scoped read');
+    assert.ok(resume.some(event=>event.kind==='live'));
+   }
+   assert.deepEqual(traffic.slice(mark).filter(event=>event.at>=probedAt+150&&event.at<cooldown),[],
+    'neither tab dispatches a status read, stream, or probe during the shared cooldown');
+   await Promise.all([page,reload].map(tab=>tab.getByText(finalAnswer,{exact:true}).waitFor()));
+   await until(async()=> (await Promise.all([page,reload].map(tab=>tab.evaluate(()=>window.replyFeed?.readyState===EventSource.OPEN)))).every(Boolean),
+    'both reply subscriptions open after expiry');
+   console.log(JSON.stringify({deniedAt,probedAt,cooldown,reconnectTraffic:traffic.slice(mark)}));
+  }
   await reload.close();
  }
  finish.resolve();
  await f.settled(agent.id,previousRuns,apiPrefix);
  const transcript=assistant?await f.detail(agent.id,apiPrefix):f.ok(await f.api('GET',apiPrefix+'/conversations/'+chat.id));
- const canonical=transcript.messages.filter(m=>m.authorAgentId===agent.id&&m.text===answer);
+ const canonical=transcript.messages.filter(m=>m.authorAgentId===agent.id&&m.text===finalAnswer);
  assert.equal(canonical.length,1,'one exact canonical reply');
- await page.getByText(answer,{exact:true}).waitFor();
+ await page.getByText(finalAnswer,{exact:true}).waitFor();
  if(!baseline){
   await page.waitForFunction(id=>Boolean(document.getElementById('message-'+id)||document.getElementById('master-message-'+id)),canonical[0].id);
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   assert.equal(await page.evaluate(()=>window.replyRowPreserved),true,'canonical publication retains the provisional DOM row');
-  assert.equal(await page.locator('article').filter({hasText:answer}).count(),1);
+  assert.equal(await page.locator('article').filter({hasText:finalAnswer}).count(),1);
  }
  const finalStatus=f.ok(await f.api('GET',statusPath));
  assert.equal(finalStatus.reply.canonicalReplyEventId,canonical[0].communicationEventId);
@@ -161,6 +234,7 @@ try{
   width,baseline,warm,surface:assistant?'assistant':'chat',runId:run.id,firstDeltaMs:latencies[0],p95Ms:sorted[Math.ceil(sorted.length*.95)-1],
   deltasPainted:latencies.length,maxPaintGapMs:Math.round(Math.max(0,...distinct.slice(1).map((value,i)=>value-distinct[i]))),
   statusReads:beforeFinalRequests,streamingStatusReads:beforeFinalRequests-firstReadCount,checkpoints,
+  replyTraffic:Object.fromEntries(['status','live','probe'].map(kind=>[kind,traffic.filter(item=>item.kind===kind).length])),
   accepted:input.createdAt,runAccepted:lease.created_at,runStarted:lease.started_at,
   providerSubmitted:status.reply.submittedAt,firstObservedModelText:status.reply.firstModelTextAt,firstEligibleReceipt:received[0],
   authorizationAt:authorizedAt,firstPreview:status.reply.firstTextAt,
@@ -168,6 +242,7 @@ try{
  }));
 }finally{
  sampling.resolve();
+ reconnectSample.resolve();
  finish.resolve();
  await browser?.close();
  await f.dispose();

@@ -41,6 +41,7 @@ function settledSource(source:Source,item:Canonical){
  * Receipt changes update the read fence without replacing the stream owner. */
 const FIRST_STALL_MS = 1500;
 const MAX_STALL_MS = 8000;
+const MAX_RECONNECT_MS = 30_000;
 
 function useReplyStreams(projectId:string,owner:string,sources:Source[],canonical:Canonical[],active=true){
  const queryClient=useQueryClient();
@@ -66,7 +67,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
    let disposed=false,busy=false,pendingHint=false;
    let scheduled: ReturnType<typeof setTimeout> | undefined;
    let hintScheduled=false, stall=FIRST_STALL_MS, canonicalPending=false, liveRun=false;
-   let live:StreamSubscription|undefined, reconnectAfter=0;
+   let live:StreamSubscription|undefined, reconnectAfter=0, reconnectDelay=FIRST_STALL_MS;
    // Active Runs can stall indefinitely, but unconfirmed or completed reads
    // use a finite catch-up burst until an explicit wake or a fresh view.
    let idleRetries=3;
@@ -123,6 +124,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
       await refetchCanonical();
       scheduleRead(FIRST_STALL_MS,false);
      }
+     return liveRun && (next.state==='open'||next.state==='streaming');
    };
    const refresh=async()=>{
     if(disposed||busy||entry.blocked||entry.settled||!browserPageIsVisible())return;
@@ -134,12 +136,19 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     entry.source=source;busy=true;
     try{
      if(canonicalPending){await refetchCanonical();return;}
-     await applyStatus(await api.getTextReplyStatus(source.conversationId,source.sourceId,source.agentId,controller.signal));
+     const eligible=await applyStatus(await api.getTextReplyStatus(source.conversationId,source.sourceId,source.agentId,controller.signal));
      const reply=entry.reply;
-     if(!disposed&&!live&&liveRun&&reply&&(reply.state==='open'||reply.state==='streaming')&&Date.now()>=reconnectAfter){
+     if(eligible&&!disposed&&!live&&reply&&Date.now()>=reconnectAfter){
+      const connectingAt=Date.now();
       live=api.subscribeTextReply?.(source.conversationId,source.sourceId,source.agentId,reply.streamId,
        status=>{void applyStatus(status).catch(readFailed);},
-       ()=>{live=undefined;reconnectAfter=Date.now()+FIRST_STALL_MS;scheduleRead(FIRST_STALL_MS,false);});
+       ()=>{
+        live=undefined;
+        if(Date.now()-connectingAt>=10_000)reconnectDelay=FIRST_STALL_MS;
+        reconnectAfter=Date.now()+reconnectDelay;
+        reconnectDelay=Math.min(reconnectDelay*2,MAX_RECONNECT_MS);
+        scheduleRead(FIRST_STALL_MS,false);
+       });
      }
     }catch(error){readFailed(error);}
     finally{

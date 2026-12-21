@@ -1,8 +1,8 @@
-import {envelope} from '../../apps/server/dist/sse.js';
+import {BoundedSseWriter,envelope} from '../../apps/server/dist/sse.js';
 import assert from 'node:assert/strict';
 import test,{after} from 'node:test';
 import {spawn,spawnSync} from 'node:child_process';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import net from 'node:net';
 import {CapabilityPolicyStore} from '../../packages/agents/dist/index.js';
 import {CAPABILITY_IDS} from '../../packages/core/dist/index.js';
@@ -29,6 +29,31 @@ test('candidate bytes cannot precede an exact explicit-success normalized acknow
  assert.equal(s.snapshot.state,'failed');
  s.observeWork({type:'tool_result',id:'authorize',output:'',isError:false,voiceReplyStreamId:'s'});
  assert.equal(s.accept(candidate('complete','Forbidden'),'at'),false);assert.equal(s.finalText(),undefined);
+});
+test('scoped SSE checks current authority at drain and discards every unsent frame on revocation', () => {
+ for (const revoked of [false,true]) {
+  const raw=new EventEmitter(), frames=[];
+  raw.write=frame=>{frames.push(frame);return frames.length>1;};
+  let allowed=true, failures=0;
+  const writer=new BoundedSseWriter(raw,()=>failures++,()=>allowed);
+  assert.ok(writer.write('reply',0,{text:'synthetic first frame'}));
+  assert.ok(writer.write('reply',1,{text:'synthetic pending frame'}));
+  assert.ok(writer.write('heartbeat',undefined,{}));
+  assert.equal(frames.length,1,'nothing queued reaches the writable before drain');
+  allowed=!revoked;
+  raw.emit('drain');
+  if(revoked){
+   assert.equal(frames.length,1,'revocation discards queued application frames');
+   assert.equal(failures,1);
+   assert.equal(raw.listenerCount('drain'),0);
+   assert.equal(writer.write('reply',2,{text:'synthetic late frame'}),false);
+  }else{
+   assert.match(frames[1],/synthetic pending frame/);
+   assert.match(frames[2],/event: heartbeat/);
+   assert.equal(failures,0);
+  }
+  writer.dispose();
+ }
 });
 test('voice publishes the first sentence while the next sentence is partial',()=>{
  const stream=armedStream();stream.accept(candidate('start'),'start');
@@ -900,7 +925,8 @@ test('frozen text preview still loses canonical publication on native work inval
 },async f=>{
  const early=(await f.app.inject({method:'GET',url:f.url,headers:f.headers})).json();
  assert.equal(early.reply.state,'failed');
- assert.equal([...early.reply.text].length,15000);
+ assert.equal(early.reply.text,'','failed text status withholds the former preview');
+ assert.equal([...f.store.latestVoiceReply(f.agent.id,f.messageId,early.runId).text].length,15000);
  f.release();await f.done;
  await boundedWait(()=>f.coord.activeAgentRun(f.agent.id)===undefined,'invalidated text Run completed');
  assert.equal(f.coord.runtimeCommunications(f.project.id).filter(x=>x.payload.communication?.sender.kind==='agent'&&

@@ -84,6 +84,42 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
     const result = run.voiceReply.authorizationResult();
     return result.authorized ? result : reply.code(409).send(result);
   });
+  function textReplyRecipientAllowed(snapshot: VoiceReplySnapshot): boolean {
+    const {agentId, projectId, conversationId, messageId, state, publication} = snapshot;
+    if (publication?.kind === "request_update") {
+      const source = c.coordinationV3.getRequest(messageId);
+      return Boolean(source && source.recipientAgentId === agentId && source.projectId === projectId &&
+        source.conversationId === conversationId && (!TERMINAL_REQUEST_STATES.has(source.state) ||
+        state === "completed" && snapshot.canonicalRequestUpdateId));
+    }
+    if (publication?.intent === "collaboration") {
+      const recipientId = publication.recipientAgentIds?.[0];
+      const recipient = recipientId && c.store.getAgent(recipientId);
+      return Boolean(recipient && recipient.conversationId === conversationId && recipient.projectId === projectId &&
+        activeChatResourceOwner(c.store, "agent", recipient.id));
+    }
+    return true;
+  }
+
+  function textReplyAllowed(request: FastifyRequest, run: ActiveRun, stream: VoiceReplyStream,
+    cap: AgentMessageCapability, exposureSeq: number | undefined): boolean {
+    const {agentId, projectId, conversationId, state} = stream.snapshot;
+    const product = requestProduct(request);
+    try {
+      const author = c.store.getAgent(agentId);
+      if (state === "failed" || c.activeRuns.get(agentId) !== run || run.voiceReply !== stream ||
+          c.agentMessageCapabilities.get(run.messageCapability) !== cap ||
+          !c.capabilityOwnsAuthoritativeRun(cap, run) ||
+          c.coordinationV3.latestAcknowledgedSteeringInjection(cap.runId) !== stream.snapshot.steeringInjectionId ||
+          author?.conversationId !== conversationId || author.projectId !== projectId ||
+          c.memoryPorts.unavailable(projectId, agentId, conversationId) ||
+          !activeChatResourceOwner(c.store, "agent", agentId) || !activeChatResourceOwner(c.store, "conversation", conversationId) ||
+          !resourceInProduct(c.store, "agent", agentId, product) || !resourceInProduct(c.store, "conversation", conversationId, product) ||
+          memorySessionResetSeq(c.store, agentId) !== exposureSeq || run.validateVoiceReplyCommit?.() !== true) return false;
+      return textReplyRecipientAllowed(stream.snapshot);
+    } catch { return false; }
+  }
+
   const status = async (request: FastifyRequest, id: string, messageId: string, agentId: string,
     presentation: "voice" | "text" = "voice"): Promise<VoiceReplyStatus | undefined> => {
       const chat = c.store.getConversation(id); const agent = c.store.getAgent(agentId);
@@ -103,7 +139,9 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
         (reportSource ? c.coordinationV3.requestReplyRunTiming(messageId,agentId)
           : c.coordinationV3.voiceReplyRunTiming(messageId,agentId,presentation)) ?? {};
       const {sourceActivationId,...t}=timing;
-      const active = c.activeRuns.get(agentId)?.voiceReply?.snapshot;
+      const liveRun = c.activeRuns.get(agentId);
+      const liveStream = liveRun?.voiceReply;
+      const active = liveStream?.snapshot;
       let s = active?.messageId === messageId && active.runId === t?.runId ? active
         : t?.runId ? c.store.latestVoiceReply(agentId, messageId, t.runId) : undefined;
       // A persisted draft is never a completed reply. After a crashed/ended Run,
@@ -132,9 +170,24 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       const canonicalReplyEventId = presentation === "text" ? s?.canonicalReplyEventId
         : requiredRecovery?.canonicalReplyEventId ?? steeringRecovery?.satisfiedCommunicationId ?? obligation?.satisfiedCommunicationId
           ?? (recoveryState ? undefined : obligation?.interimCommunicationId);
+      const memoryExposure = await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false},
+        { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId, sourceKind: reportSource ? "request" : "communication" });
+      if (presentation === "text" && s && s.state !== "completed") {
+        if (s.state === "failed" || memoryExposure.state === "invalid" ||
+            c.coordinationV3.latestAcknowledgedSteeringInjection(s.runId) !== s.steeringInjectionId ||
+            !textReplyRecipientAllowed(s)) {
+          s = { ...s, state: "failed", text: "" };
+        } else if (memoryExposure.state === "pending") {
+          s = undefined;
+        } else if (s === active) {
+          const cap = liveRun && c.agentMessageCapabilities.get(liveRun.messageCapability);
+          if (!liveRun || !liveStream || !cap || !textReplyAllowed(request, liveRun, liveStream, cap, memoryExposure.sessionResetSeq)) {
+            s = { ...s, state: "failed", text: "" };
+          }
+        }
+      }
       return { ...(recoveryState ? { recoveryState } : {}), messageId, acceptedAt: reportSource?.created_at??input!.createdAt, ...t, ...(canonicalReplyEventId ? {canonicalReplyEventId} : {}),
-        memoryExposure:await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false}, { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId,sourceKind:reportSource?'request':'communication' }),
-        ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
+        memoryExposure, ...(s?.messageId === messageId && s.runId === t?.runId ? { reply: { ...s } } : {}) } satisfies VoiceReplyStatus;
   };
   const liveReplies = new Set<() => void>();
   app.get<{ Params: { id: string; messageId: string; agentId: string }; Querystring: { streamId?: string } }>(
@@ -151,52 +204,25 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
           !["open", "streaming"].includes(stream.snapshot.state)) {
         return reply.code(404).send({ error: "live reply unavailable" });
       }
-      const projectId = stream.snapshot.projectId;
-      const product = requestProduct(request);
-      const exposureSeq = initial.memoryExposure?.sessionResetSeq;
-      const allowed = () => {
-        try {
-          if (c.activeRuns.get(agentId) !== run || run.voiceReply !== stream ||
-              c.agentMessageCapabilities.get(run.messageCapability) !== cap ||
-              !c.capabilityOwnsAuthoritativeRun(cap, run) ||
-              c.coordinationV3.latestAcknowledgedSteeringInjection(cap.runId) !== stream.snapshot.steeringInjectionId ||
-              c.memoryPorts.unavailable(projectId, agentId, id) ||
-              !activeChatResourceOwner(c.store, "agent", agentId) || !activeChatResourceOwner(c.store, "conversation", id) ||
-              !resourceInProduct(c.store, "agent", agentId, product) || !resourceInProduct(c.store, "conversation", id, product) ||
-              memorySessionResetSeq(c.store, agentId) !== exposureSeq ||
-              run.validateVoiceReplyCommit?.() !== true) return false;
-          if (stream.snapshot.publication?.kind !== "request_update") return true;
-          const source = c.coordinationV3.getRequest(messageId);
-          return Boolean(source && source.recipientAgentId === agentId && source.projectId === projectId &&
-            source.conversationId === id && (!TERMINAL_REQUEST_STATES.has(source.state) ||
-            stream.snapshot.state === "completed" && stream.snapshot.canonicalRequestUpdateId));
-        } catch { return false; }
-      };
+      const allowed = () => textReplyAllowed(request, run, stream, cap, initial.memoryExposure?.sessionResetSeq);
       if (!allowed()) return reply.code(404).send({ error: "live reply unavailable" });
       if (liveReplies.size >= 64) return reply.header("Retry-After", "2").code(503).send({ error: "live reply capacity reached" });
 
       let previous: VoiceReplySnapshot | undefined;
       let unsubscribe: (() => void) | undefined;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
-      const writer = new BoundedSseWriter(reply.raw, abort);
-      function abort() { close(); reply.raw.destroy(); }
+      const writer = new BoundedSseWriter(reply.raw, abort, allowed);
+      function abort() { reply.raw.destroy(); close(); }
       function close() {
         unsubscribe?.();
         writer.dispose();
         clearInterval(heartbeat);
         liveReplies.delete(close);
         c.liveSseClosures.delete(abort);
-        if (!reply.raw.destroyed) reply.raw.end();
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
       }
       function emit() {
         const next = stream!.snapshot;
-        // Failed streams contain former preview bytes. Signal a reconnect
-        // without forwarding them past the invalidation boundary.
-        if (next.state === "failed") {
-          writer.write("reply", next.sequence, { ...initial!, reply: { ...next, text: "" } } satisfies TextReplyFrame);
-          return close();
-        }
-        if (!allowed()) return close();
         const append = previous && next.text.startsWith(previous.text) ? previous : undefined;
         const frame: TextReplyFrame = {
           ...initial!,
@@ -217,9 +243,9 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       });
       liveReplies.add(close);
       c.liveSseClosures.add(abort);
-      reply.raw.on("close", close);
+      reply.raw.once("close", close);
       heartbeat = setInterval(() => {
-        if (!allowed() || !writer.write("heartbeat", undefined, {})) close();
+        if (!writer.write("heartbeat", undefined, {})) abort();
       }, 2_000);
       emit();
     },

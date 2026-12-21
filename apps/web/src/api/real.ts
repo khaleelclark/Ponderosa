@@ -200,13 +200,13 @@ function coalesceBackgroundRead<T>(key: string, load: () => Promise<T>): Promise
   return result;
 }
 
-async function probeStreamRateLimit(): Promise<void> {
+async function probeStreamRateLimit(signal?: AbortSignal): Promise<void> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2_000);
   try {
     const response = await fetch(productApiPath("/api/streams/probe"), {
       cache: "no-store",
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
     if (response.status === 429) noteBackgroundRateLimit(response.headers.get("retry-after"));
     await response.body?.cancel();
@@ -492,21 +492,39 @@ export const realApi = {
     onStatus: (status: import("@ponderosa/core").VoiceReplyStatus) => void,
     onInterrupted: () => void,
   ): StreamSubscription | undefined {
-    if (typeof EventSource === "undefined") return;
+    // A status response can race another tab's admission failure.
+    if (typeof EventSource === "undefined" || backgroundCooldownRemaining() > 0) return;
     const pathname = [conversationId, messageId, agentId].map(encodeURIComponent);
     const source = new EventSource(productApiPath(
       `/api/conversations/${pathname[0]}/reply-streams/${pathname[1]}/${pathname[2]}/live${toQuery({streamId})}`,
     ));
     let previous: import("@ponderosa/core").VoiceReplySnapshot | undefined;
     let timer: ReturnType<typeof setTimeout>;
-    let closed = false;
-    const close = () => { closed = true; clearTimeout(timer); source.close(); };
-    const interrupted = () => { if (!closed) { close(); onInterrupted(); } };
-    const arm = () => { clearTimeout(timer); timer = setTimeout(interrupted, 7_000); };
+    const controller = new AbortController();
+    let interruptedOnce = false;
+    const close = () => { controller.abort(); clearTimeout(timer); source.close(); };
+    const interrupted = () => {
+      if (controller.signal.aborted || interruptedOnce) return;
+      interruptedOnce = true;
+      clearTimeout(timer);
+      source.close();
+      // Native EventSource does not expose the HTTP status or Retry-After.
+      const probe = navigator.onLine && backgroundCooldownRemaining() === 0
+        ? probeStreamRateLimit(controller.signal)
+        : Promise.resolve();
+      void probe.catch(() => undefined).then(() => {
+        if (!controller.signal.aborted) onInterrupted();
+      });
+    };
+    const arm = () => {
+      if (controller.signal.aborted || interruptedOnce) return;
+      clearTimeout(timer);
+      timer = setTimeout(interrupted, 7_000);
+    };
     source.onerror = interrupted;
     source.addEventListener("heartbeat", arm);
     source.addEventListener("reply", event => {
-      if (closed) return;
+      if (controller.signal.aborted || interruptedOnce) return;
       try {
         const { appendAfter, ...frame } = JSON.parse(event.data) as import("@ponderosa/core").TextReplyFrame;
         const next = frame.reply;
