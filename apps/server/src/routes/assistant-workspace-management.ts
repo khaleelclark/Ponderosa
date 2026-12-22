@@ -7,11 +7,12 @@ import {
   ASSISTANT_WORKSPACE_ACTION_FIELDS, CAPABILITY_IDS, canonicalizeProviderText, normalizeAgentRole,
   normalizeAgentTitle, ownedChatPath, projectAgentPath, type AssistantWorkspaceAction, type CommunicationEvent,
   type CommitAgentDeletionResponse, type ResolveDecisionRequest, type WorkspaceFileReviewDto, type ArtifactDto,
-  type AgentDto, type WorkspacePreferencesDto,
+  type AgentDto, type AgentRuntimeSettingsSnapshot, type WorkspacePreferencesDto,
 } from "@ponderosa/core";
 import type { FastifyInstance, FastifyRequest, InjectOptions } from "fastify";
 import { isAppApproval } from "../app-approval.js";
 import type { AgentMessageCapability } from "../app-contracts.js";
+import { assistantRuntimeSettingsInstruction, isAgentRuntimeSettingsSnapshot } from "../assistant-message-intake.js";
 import { assistantWorkLink } from "../assistant-result-delivery.js";
 import { activeChatResourceOwner } from "../branch-resource-owner.js";
 import { decisionPayloadError } from "../decision-payload.js";
@@ -44,6 +45,20 @@ const text = (value: unknown, name: string, max = 200): string => {
   }
   return value.trim();
 };
+
+const runtimeSettings = (agent: AgentDto): AgentRuntimeSettingsSnapshot => ({
+  activeEngine: agent.activeEngine,
+  model: agent.model ?? null,
+  effort: agent.effort ?? null,
+  speed: agent.speed ?? null,
+});
+
+function exactRuntimeSettings(value: unknown, field: string): AgentRuntimeSettingsSnapshot {
+  if (!isAgentRuntimeSettingsSnapshot(value)) {
+    throw failure(`Supply exact ${field} with activeEngine, model, effort and speed. Use null for an unset override.`, 400);
+  }
+  return value;
+}
 
 export function registerAssistantWorkspaceManagement(app: FastifyInstance, context: Context) {
   const { store, workspace, coordinationV3, tasks } = context;
@@ -251,7 +266,7 @@ export function registerAssistantWorkspaceManagement(app: FastifyInstance, conte
       return { agent: { id: agent.id, chatId, projectId: agent.projectId, title: agent.title, role: agent.role ?? null,
         engine: agent.activeEngine, model: agent.model, effort: agent.effort, speed: agent.speed, managerAgentId: agent.managerAgentId,
         state: agent.state, updatedAt: agent.updatedAt, href: ownedChatPath(chat, projectAgentPath(agent.projectId, agent.id)) },
-        activeRunId: runtime.activeRun?.id, pause: runtime.pause };
+        runtimeSettings: runtimeSettings(agent), activeRunId: runtime.activeRun?.id, pause: runtime.pause };
     }
     if (action === "list_runs") {
       const agent = target(agentId!);
@@ -567,6 +582,32 @@ export function registerAssistantWorkspaceManagement(app: FastifyInstance, conte
               throw failure("Could not verify that this reporting line change committed.");
             }
             return { agentId, managerAgentId, sourceEventId: source.eventId };
+          });
+        }
+        case "update_agent_runtime": {
+          if (saved?.pending) {
+            throw failure("Could not verify that this runtime settings action committed. Inspect the Agent before requesting another change.");
+          }
+          const expected = exactRuntimeSettings(body.expectedRuntimeSettings, "expectedRuntimeSettings");
+          const requested = exactRuntimeSettings(body.runtimeSettings, "runtimeSettings");
+          const source = attachedHumanSource();
+          const authorized = assistantRuntimeSettingsInstruction(source.text);
+          if (!authorized || authorized.agentId !== agentId ||
+              stableJson(authorized.expectedRuntimeSettings) !== stableJson(expected) ||
+              stableJson(authorized.runtimeSettings) !== stableJson(requested)) {
+            throw failure("The exact human instruction must specify this Agent, its observed settings and its requested next-Run settings", 403);
+          }
+          if (stableJson(expected) === stableJson(requested)) throw failure("Supply a change to the saved runtime settings", 400);
+          return await mutateWithReceipt("PATCH", agentUrl!, { ...requested, expectedRuntimeSettings: expected }, () => {
+            recheck();
+            attachedHumanSource();
+          }, payload => {
+            const updated = payload as AgentDto;
+            const persisted = runtimeSettings(updated);
+            if (updated.id !== agentId || stableJson(persisted) !== stableJson(requested)) {
+              throw failure("Could not verify that this runtime settings action committed.");
+            }
+            return { agentId, runtimeSettings: persisted, sourceEventId: source.eventId };
           });
         }
         case "update_agent_role": {

@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {activeAgentProductSql, type AgentStore, type AssistantTaskStore, type CoordinationV3Store} from "@ponderosa/agents";
-import type {AssistantIntakeInput, CommunicationEvent} from "@ponderosa/core";
+import type {AgentRuntimeSettingsSnapshot, AssistantIntakeInput, CommunicationEvent} from "@ponderosa/core";
 import {reportedAssistantResult, requestResultKey} from "./assistant-result-delivery.js";
 
 export const assistantIntakeDeadlineMs = 3_000;
@@ -35,6 +35,26 @@ export function conflictsWithNamedCorrectionTarget(text: string, candidates: Rea
 const command = (text: string) => text.trim().replace(/^(?:(?:please|(?:can|could|would|will) you)\s+)+/iu, "");
 const scopedClause = (text: string) => /^for [^,]+,\s*(.+)$/iu.exec(text.trim())?.[1];
 
+export function isAgentRuntimeSettingsSnapshot(value: unknown): value is AgentRuntimeSettingsSnapshot {
+  const settings = value as AgentRuntimeSettingsSnapshot;
+  return Boolean(settings && typeof settings === "object" && !Array.isArray(settings) &&
+    Object.keys(settings).sort().join("|") === "activeEngine|effort|model|speed" &&
+    typeof settings.activeEngine === "string" && settings.activeEngine && settings.activeEngine.trim() === settings.activeEngine &&
+    [settings.model, settings.effort, settings.speed].every(option =>
+      option === null || (typeof option === "string" && option !== "" && option.trim() === option)));
+}
+
+export function assistantRuntimeSettingsInstruction(text: string) {
+  const match = /^Set next-Run settings for Agent (\S+): (\{[\s\S]*\})$/u.exec(text.trim());
+  if (!match) return undefined;
+  let payload: {expectedRuntimeSettings?: unknown; runtimeSettings?: unknown};
+  try { payload = JSON.parse(match[2]!); }
+  catch { return undefined; }
+  if (Object.keys(payload).length !== 2 || !isAgentRuntimeSettingsSnapshot(payload.expectedRuntimeSettings) ||
+      !isAgentRuntimeSettingsSnapshot(payload.runtimeSettings)) return undefined;
+  return {agentId: match[1]!, expectedRuntimeSettings: payload.expectedRuntimeSettings, runtimeSettings: payload.runtimeSettings};
+}
+
 // Recognize explicit foreground controls without inferring intent from arbitrary prose.
 export function assistantForegroundControl(text: string, candidates: ReadonlyArray<TaskName>): boolean {
   const phrase = command(command(text).replace(/^change of plans:\s*/iu, ""));
@@ -42,7 +62,7 @@ export function assistantForegroundControl(text: string, candidates: ReadonlyArr
   const decisionChoice = /^Choose \S+ for Decision \S+$/u;
   const agentMove = /^Move Agent \S+ under Agent \S+$/u;
   if (operation.test(phrase) || operation.test(command(scopedClause(phrase) ?? "")) ||
-      decisionChoice.test(phrase) || agentMove.test(phrase)) return true;
+      decisionChoice.test(phrase) || agentMove.test(phrase) || assistantRuntimeSettingsInstruction(text)) return true;
   const status = words(phrase);
   return candidates.some(task => status === words(task.id) + " status" ||
     status === words(task.outcome.split("\n", 1)[0] ?? "") + " status");

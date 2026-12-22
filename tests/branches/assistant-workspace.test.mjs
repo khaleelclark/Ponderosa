@@ -1232,7 +1232,12 @@ test('native Assistant Agent deletion consumes the exact human-approved plan', o
   }, { storeFactory: directory => store = new AgentStore(directory) });
 });
 
-for (const engine of ['codex', 'claude']) test(`native Assistant workspace management on the controlled ${engine} harness`, { timeout: 60000 }, async t => {
+const runtimePatch = (activeEngine, model = null, effort = null, speed = null) => ({ activeEngine, model, effort, speed });
+const runtimeIntent = (agentId, expectedRuntimeSettings, runtimeSettings) =>
+  `Set next-Run settings for Agent ${agentId}: ${JSON.stringify({expectedRuntimeSettings, runtimeSettings})}`;
+
+for (const [engine, action] of [['codex', 'rename_chat'], ['claude', 'rename_chat'],
+  ['codex', 'update_agent_runtime'], ['claude', 'update_agent_runtime']]) test(`native Assistant workspace management ${action} on the controlled ${engine} harness`, { timeout: 60000 }, async t => {
   let native;
   const listener = createTcpServer();
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
@@ -1246,8 +1251,21 @@ for (const engine of ['codex', 'claude']) test(`native Assistant workspace manag
       label: 'Provider-neutral workspace target', defaultEngine: engine, defaultModel: engine === 'codex' ? 'fixture' : 'sonnet',
     }, { 'idempotency-key': randomUUID() }));
     const path = `/api/branches/engine/agents/${app.agentId}/messages`;
-    f.ok(await f.api('POST', path, { text: 'Rename the workspace fixture.', idempotencyKey: randomUUID() }));
-    const args = { action: 'rename_chat', chatId: target.id, expectedTitle: target.title, title: `${engine} native rename`, idempotencyKey: randomUUID() };
+    const args = { action, chatId: target.id, idempotencyKey: randomUUID() };
+    if (action === 'update_agent_runtime') {
+      const worker = f.ok(await f.api('POST', `/api/projects/${target.projectId}/agents`, {
+        conversationId: target.id, title: 'Next-Run target', engine, idempotencyKey: randomUUID(),
+      }));
+      const expectedRuntimeSettings = runtimePatch(worker.activeEngine, worker.model, worker.effort, worker.speed);
+      const runtimeSettings = runtimePatch(engine, expectedRuntimeSettings.model === null ? (engine === 'codex' ? 'fixture' : 'sonnet') : null);
+      const sent = f.ok(await f.api('POST', path, {
+        text: runtimeIntent(worker.id, expectedRuntimeSettings, runtimeSettings), idempotencyKey: randomUUID(),
+      }));
+      Object.assign(args, {agentId: worker.id, expectedRuntimeSettings, runtimeSettings, sourceEventId: sent.communicationEventId});
+    } else {
+      f.ok(await f.api('POST', path, { text: 'Rename the workspace fixture.', idempotencyKey: randomUUID() }));
+      Object.assign(args, {expectedTitle: target.title, title: `${engine} native rename`});
+    }
     if (engine === 'codex') {
       await until(async () => (await native.requests()).some(frame => frame.method === 'turn/start'), 'Codex received the Assistant turn', 25000);
       await native.sendTool('ponderosa_workspace_manage', args);
@@ -1260,8 +1278,13 @@ for (const engine of ['codex', 'claude']) test(`native Assistant workspace manag
       assert.notEqual(frame.result.isError, true, JSON.stringify(frame.result));
       await native.answer('Renamed the workspace fixture.');
     }
-    const verified = f.ok(await f.api('GET', `/api/conversations/${target.id}`));
-    assert.equal(verified.conversation.title, args.title);
+    if (action === 'update_agent_runtime') {
+      const {agent} = f.ok(await f.api('GET', `/api/agents/${args.agentId}`));
+      assert.deepEqual(runtimePatch(agent.activeEngine, agent.model, agent.effort, agent.speed), args.runtimeSettings);
+    } else {
+      const verified = f.ok(await f.api('GET', `/api/conversations/${target.id}`));
+      assert.equal(verified.conversation.title, args.title);
+    }
   }, { agentBaseUrl, nativeAdapterForEngine: async root => {
     native = engine === 'codex' ? await inertCodex(root, { uniqueThreads: true, advertiseModels: true }) : await inertClaudeHandoff(root, { expectedOrigin: agentBaseUrl });
     return native.adapter;
@@ -1608,3 +1631,160 @@ for (const action of ['rename_chat_folder', 'move_agent']) {
     });
   }
 }
+
+for (const committed of [true, false]) test(`next-Run runtime settings ${committed ? 'replay exact native receipts and preserve the held Run' : 'refuse unrelated operator attribution'}`, options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const app = await assistant(f);
+    const chat = await f.createChat('Runtime selection target');
+    const foreign = await f.createChat('Different Chat');
+    const worker = await f.createIdleAgent(chat, 'Existing worker');
+    const restricted = await f.createIdleAgent(chat, 'Restricted worker');
+    await restrict(f, `/api/agents/${restricted.id}/capabilities`, [CAPABILITY_IDS.workspaceManage]);
+    const path = `/api/agents/${worker.id}`;
+    const operatorSettings = async settings => f.ok(await f.api('PATCH', path, settings));
+    const read = () => {
+      const row = store.getAgent(worker.id);
+      return runtimePatch(row.activeEngine, row.model, row.effort, row.speed);
+    };
+    const baseline = read();
+    const next = runtimePatch('claude', 'fixture', 'medium', 'standard');
+    const held = await f.hold(worker.id);
+    const coordination = new CoordinationV3Store(store.sqlite);
+    const activeRun = coordination.agentSnapshot(worker.id).activeRun.id;
+    let sent, args, receipt, problem, done;
+    const key = randomUUID();
+    const receipts = () => store.sqlite.prepare(
+      "SELECT result_json FROM workspace_agent_actions WHERE operation='manage' AND idempotency_key=?",
+    ).all(key).map(row => JSON.parse(row.result_json));
+    f.plans.set(app.agentId, [{output: false, run: async session => {
+      try {
+        const invoke = input => f.tool(session, 'ponderosa_workspace_manage', input);
+        args = {action: 'update_agent_runtime', chatId: chat.id, agentId: worker.id, runtimeSettings: next,
+          expectedRuntimeSettings: baseline, sourceEventId: sent.communicationEventId, idempotencyKey: key};
+        assert.deepEqual(f.ok(await invoke({action: 'inspect_agent', chatId: chat.id, agentId: worker.id})).runtimeSettings, baseline);
+        assert.equal((await invoke({...args, chatId: foreign.id})).status, 404);
+        assert.equal((await invoke({...args, runtimeSettings: {...next, model: null}})).status, 403);
+        assert.equal((await invoke({...args, runtimeSettings: {...next, workingCopyMode: 'shared'}})).status, 400);
+        const denied = await invoke({...args, agentId: restricted.id});
+        assert.equal(denied.status, 403);
+        assert.match(denied.body.error, /capability settings restrict/i);
+        await operatorSettings({...baseline, model: baseline.model === null ? 'fixture' : null});
+        const stale = await invoke({...args, idempotencyKey: randomUUID()});
+        assert.equal(stale.status, 409);
+        assert.match(stale.body.error, /model settings changed/i);
+        await operatorSettings(baseline);
+
+        const inject = f.app.inject;
+        let dispatches = 0;
+        f.app.inject = async function(options, ...rest) {
+          if (options.method !== 'PATCH' || options.url !== path ||
+              !options.headers?.['x-ponderosa-assistant-workspace-dispatch']) {
+            return inject.call(this, options, ...rest);
+          }
+          dispatches++;
+          if (committed) assert.equal((await inject.call(this, options, ...rest)).statusCode, 200);
+          return {statusCode: 503, json: () => ({error: 'Synthetic loss at the native dispatch boundary'})};
+        };
+        try {
+          assert.equal((await invoke(args)).status, 503);
+          assert.deepEqual(read(), committed ? next : baseline);
+          [receipt] = receipts();
+          if (committed) {
+            assert.deepEqual(receipt.runtimeSettings, next);
+            assert.equal(receipt.sourceEventId, sent.communicationEventId);
+            assert.deepEqual(f.ok(await invoke(args)), {...receipt, replayed: true});
+            const conflict = await invoke({...args, runtimeSettings: {...next, speed: null}});
+            assert.equal(conflict.status, 409);
+            assert.match(conflict.body.error, /idempotency conflict/i);
+          } else {
+            assert.equal(receipt.pending, true);
+            await operatorSettings(next);
+            const refused = await invoke(args);
+            assert.equal(refused.status, 409);
+            assert.match(refused.body.error, /could not verify/i);
+          }
+          assert.equal(dispatches, 1);
+          assert.deepEqual(receipts(), [receipt]);
+          assert.equal(coordination.agentSnapshot(worker.id).activeRun.id, activeRun);
+          assert.equal(f.sessions.get(worker.id), held);
+          assert.equal((await f.detail(worker.id)).runs.find(run => run.id === activeRun).engine, 'codex');
+        } finally {
+          f.app.inject = inject;
+        }
+      } catch (error) {
+        problem = error;
+      } finally {
+        done = true;
+      }
+    }}]);
+    sent = f.ok(await f.api('POST', `/api/branches/engine/agents/${app.agentId}/messages`, {
+      text: runtimeIntent(worker.id, baseline, next), idempotencyKey: randomUUID(),
+    }));
+    await until(() => done, 'runtime settings dispatch');
+    if (problem) throw problem;
+    held.finish();
+    await f.settled(worker.id);
+    await f.send(worker.id, 'Run using the saved selection');
+    const detail = await f.settled(worker.id, [activeRun]);
+    assert.equal(detail.runs.find(run => run.id !== activeRun).engine, 'claude');
+    await f.settled(app.agentId, [], '/api/branches/engine');
+    await f.reopen();
+    await run(f, store, app, async session => {
+      const replay = await f.tool(session, 'ponderosa_workspace_manage', args);
+      if (committed) {
+        assert.deepEqual(f.ok(replay), {...receipt, replayed: true});
+        await restrict(f, `${path}/capabilities`, [CAPABILITY_IDS.workspaceManage]);
+        const denied = await f.tool(session, 'ponderosa_workspace_manage', args);
+        assert.equal(denied.status, 403);
+        assert.match(denied.body.error, /capability settings restrict/i);
+      } else assert.equal(replay.status, 409);
+    });
+    assert.deepEqual(read(), next);
+  }, {diagnosticProvider: true, storeFactory: directory => store = new AgentStore(directory)});
+});
+
+test('busy Assistant routes exact next-Run settings Send to foreground with no assignment', options, t => {
+  let store, proposals = 0;
+  return withFixture(t, async f => {
+    const app = await assistant(f);
+    const chat = await f.createChat('Foreground settings target');
+    const worker = await f.createIdleAgent(chat, 'Existing settings target');
+    const expected = runtimePatch(worker.activeEngine, worker.model, worker.effort, worker.speed);
+    const requested = {...expected, speed: expected.speed === null ? 'standard' : null};
+    const path = `/api/branches/engine/agents/${app.agentId}/messages`;
+    const send = async text => f.ok(await f.api('POST', path, {text, idempotencyKey: randomUUID()}));
+
+    await send('Hold this foreground turn for the routing check.');
+    await until(() => f.turns.some(turn => turn.agentId === app.agentId), 'held foreground Assistant');
+    const held = f.sessions.get(app.agentId);
+    const source = await send(runtimeIntent(worker.id, expected, requested));
+    const classified = await until(() => {
+      const row = store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(source.deliveryId);
+      const payload = row && JSON.parse(row.payload_json);
+      return payload?.assistantDisposition && payload;
+    }, 'settings Send disposition');
+    assert.equal(classified.assistantDisposition, 'conversation');
+    assert.equal(classified.assistantClassification.reason, 'foreground_control');
+    assert.equal(proposals, 0);
+
+    held.finish();
+    await until(() => f.turns.filter(turn => turn.agentId === app.agentId).length === 2, 'queued foreground settings turn');
+    const foreground = f.sessions.get(app.agentId);
+    const response = f.ok(await f.tool(foreground, 'ponderosa_workspace_manage', {
+      action: 'update_agent_runtime', chatId: chat.id, agentId: worker.id,
+      expectedRuntimeSettings: expected, runtimeSettings: requested, sourceEventId: source.communicationEventId,
+      idempotencyKey: randomUUID(),
+    }));
+    assert.equal(response.sourceEventId, source.communicationEventId);
+    assert.deepEqual(response.runtimeSettings, requested);
+    assert.equal(store.getAgent(worker.id).speed ?? null, requested.speed);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n, 0);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM coordination_requests').get().n, 0);
+    foreground.finish();
+  }, {
+    storeFactory: directory => store = new AgentStore(directory),
+    providerRunPlan: () => ({hold: true, output: false}),
+    assistantIntakeOracle: async () => { proposals++; return '{"kind":"assignment"}'; },
+  });
+});

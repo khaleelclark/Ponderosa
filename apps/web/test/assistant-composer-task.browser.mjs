@@ -12,7 +12,8 @@ const oracleInput = prompt => JSON.parse(prompt.split("\n").at(-1));
 const assignment = JSON.stringify({kind:"assignment"});
 const flightCorrection = 'For “Look into flights”, depart on Friday.';
 
-test('A3/A4 ordinary Send applies a clear named correction through native authority', {timeout:30_000}, async t => {
+for (const classifier of [true, false])
+test(`A3/A4 ordinary Send applies a clear named correction through native authority (${classifier ? 'with' : 'without'} intake classifier)`, {timeout:30_000}, async t => {
   const {AgentStore} = await import('../../../packages/agents/dist/index.js');
   const {fixture, until} = await import('../../../tests/shared/fixture.mjs');
   let store;
@@ -20,11 +21,11 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
     webDist:fileURLToPath(new URL('../dist', import.meta.url)),
     storeFactory:directory => (store = new AgentStore(directory)),
     providerRunPlan:() => ({hold:true}),
-    assistantIntakeOracle:async ({prompt}) => {
+    ...(classifier ? {assistantIntakeOracle:async ({prompt}) => {
       const {tasks} = oracleInput(prompt);
       const rent = tasks.find(task=>task.outcome==='Rent calculator');
       return JSON.stringify({kind:'follow_up',taskId:rent.id,revision:rent.revision,sourceId:rent.sourceId});
-    },
+    }} : {}),
   });
   let browser;
   t.after(async () => {await browser?.close(); await f.dispose();});
@@ -49,7 +50,7 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
   page.setDefaultTimeout(10_000);
   await page.route('**/*', route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
   await page.goto(origin+'/assistant');
-  const send = async (text, waitForClassification = true) => {
+  const send = async (text, waitForClassification = classifier) => {
     await page.getByLabel('Message',{exact:true}).fill(text);
     const receipt = page.waitForResponse(response=>response.url().endsWith(messagePath) && response.request().method()==='POST');
     await page.getByRole('button',{name:'Send Message',exact:true}).click();
@@ -69,7 +70,7 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
   };
   const text = 'Rent calculator should use 716';
   const sent = await send(text);
-  assert.equal(sent.clarification,0);
+  assert.equal(sent.clarification,classifier ? 0 : null);
   const row = page.locator('.chat-message-frame').filter({hasText:text});
   await row.waitFor();
   assert.equal(await row.getByRole('button',{name:'Use as task correction',exact:true}).count(),0);
@@ -125,11 +126,11 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
   };
   const beginClarification = async (session, instruction, typed = true) => {
     const sent = await send(instruction);
-    assert.equal(sent.clarification,1);
+    assert.equal(sent.clarification,classifier ? 1 : null);
     await replyAndFinish(session,'I answered the preceding message.');
     const clarificationRun = await turnFor(sent,instruction);
     const correction = {operation:'correct',taskId:rent.id,revision:current,sourceEventId:sent.communicationEventId};
-    assert.equal((await clarificationRun.tool('ponderosa_assistant_task',correction)).success,false);
+    if (classifier) assert.equal((await clarificationRun.tool('ponderosa_assistant_task',correction)).success,false);
     const text = 'Which task should this change?';
     if (typed) {
       const question = {text, assistantCorrectionSourceEventId:sent.communicationEventId};
@@ -137,6 +138,9 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
         ...question, assistantCorrectionSourceEventId:'unrelated-saved-source',
       })).success,false);
       const saved = f.ok(await f.tool(clarificationRun,'ponderosa_message',question));
+      const unresolved = await clarificationRun.tool('ponderosa_assistant_task',correction);
+      assert.equal(unresolved.success,false,'the typed question keeps the source unresolved until the answer');
+      assert.equal((await list()).find(task=>task.id===rent.id).revision,current);
       const retry = f.ok(await f.tool(clarificationRun,'ponderosa_message',question));
       assert.equal(retry.eventId,saved.eventId);
       assert.equal(retry.replayed,true);
@@ -174,6 +178,9 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
   const receipt = f.ok(await f.tool(answerRun,'ponderosa_assistant_task',clarified));
   assert.equal(receipt.correction.sourceId,clarified.sourceEventId);
   assert.equal(receipt.correction.resolution.answerId,answer.communicationEventId);
+  const typedQuestion = store.sqlite.prepare(`SELECT json_extract(payload_json,'$.assistantCorrectionSourceEventId') source
+    FROM runtime_communications WHERE id=?`).get(receipt.correction.resolution.questionId);
+  assert.equal(typedQuestion.source,clarified.sourceEventId);
   assert.equal(receipt.correction.revision,current+1);
   const retried = f.ok(await f.tool(answerRun,'ponderosa_assistant_task',clarified));
   assert.equal(retried.replayed,true);
@@ -181,6 +188,26 @@ test('A3/A4 ordinary Send applies a clear named correction through native author
   const request = store.sqlite.prepare('SELECT payload_json FROM coordination_requests WHERE id=?')
     .get(receipt.correction.requestId);
   assert.ok(JSON.parse(request.payload_json).text.endsWith('Correction: '+newInstruction));
+
+  const labelOnly = await send(answerText,false);
+  await replyAndFinish(answerRun,'The revised request is saved.');
+  const labelRun = await turnFor(labelOnly,answerText);
+  const labelCorrection = {...clarified,revision:current+1,sourceEventId:labelOnly.communicationEventId};
+  assert.equal((await labelRun.tool('ponderosa_assistant_task',labelCorrection)).success,false);
+  f.ok(await f.tool(labelRun,'ponderosa_message', {
+    text:'Which task should this change?', assistantCorrectionSourceEventId:labelOnly.communicationEventId,
+  }));
+  labelRun.finish();
+
+  const labelAnswer = await send(tooLateText,false);
+  const labelAnswerRun = await turnFor(labelAnswer,tooLateText);
+  const refused = await labelAnswerRun.tool('ponderosa_assistant_task',labelCorrection);
+  assert.equal(refused.success,false,'a task label alone cannot become a correction through clarification');
+  assert.match(refused.text,/clarify the correction/);
+  assert.equal((await list()).find(task=>task.id===rent.id).revision,current+1);
+  assert.equal((await list()).find(task=>task.id===desk.id).revision,desk.revision);
+  assert.equal(store.sqlite.prepare(`SELECT count(*) count FROM coordination_requests
+    WHERE json_extract(payload_json,'$.assistantCorrectionSource')=?`).get(labelOnly.communicationEventId).count,0);
 
 });
 

@@ -1796,9 +1796,11 @@ test("Assistant specialists retain exact identity across interruption and isolat
 
 for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses native capacity ${capacity} and one Join`, {timeout:30000}, async t=>{
   const {withFixture,until}=await import('../shared/fixture.mjs');
-  let store, root, researchers, coordination, receipt;
+  let store, root, researchers, coordination, receipt, tool, staleVersion, publicationError;
+  const final='Plan A is cheaper by 7.';
   const path='/api/branches/engine';
   await withFixture(t,async f=>{
+    tool=f.tool;
     root=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     f.ok(await f.api('PUT','/api/branches/output-apps/'+root.agentId+'/schedule',{
       expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,
@@ -1813,7 +1815,11 @@ for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses nat
     const active=()=>researchers.filter(agent=>coordination.activeAgentRun(agent.id)?.promptInjectionState==='injected');
     const finish=async(agent)=>{
       const index=researchers.indexOf(agent), session=f.sessions.get(agent.id);
-      f.ok(await f.tool(session,'ponderosa_update_request',{requestId:receipt.requestIds[index],text:index===0?'Plan A totals 110.':'Plan B totals 117.'}));
+      const requestId=receipt.requestIds[index];
+      if (index===0) {
+        staleVersion=f.ok(await f.tool(session,'ponderosa_update_request',{requestId,kind:'progress',text:'Checking Plan A.'})).version;
+      }
+      f.ok(await f.tool(session,'ponderosa_update_request',{requestId,text:index===0?'Plan A totals 110.':'Plan B totals 117.'}));
       session.finish();
     };
     await send('Compare both isolated plans and report the difference.','v8-parallel-objective');
@@ -1835,11 +1841,12 @@ for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses nat
       await finish(other);
       await until(()=>replied('The answer is 42.'),'foreground answer after capacity frees');
     }
-    const final='Plan A is cheaper by 7.';
-    await until(()=>replied(final),'one verified comparison');
+    const finalMessages=async()=> (await read()).messages.filter(message=>message.text.endsWith(final));
+    await until(async()=>{if(publicationError) throw publicationError; return (await finalMessages()).length===1;},'one verified comparison');
     await f.settled(root.agentId,[],path);
     const detail=await read();
-    assert.equal(detail.messages.filter(message=>message.text===final).length,1);
+    assert.equal((await finalMessages()).length,1);
+    assert.equal((await finalMessages())[0].text.match(/\[Verified result \d\]/gu)?.length,2);
     assert.equal(detail.coordinationV3.activations.filter(item=>item.kind==='coordination_join_satisfied'&&item.state==='consumed').length,1);
     for (const agent of researchers) assert.equal(f.turns.filter(turn=>turn.agentId===agent.id).length,1);
   },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
@@ -1861,7 +1868,37 @@ for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses nat
       if (receipt?.joinId && input.prompt.includes(receipt.joinId) && receipt.requestIds.every(id=>coordination.getRequest(id)?.state==='completed')) {
         assert.match(input.prompt,/Plan A totals 110/);
         assert.match(input.prompt,/Plan B totals 117/);
-        await call('ponderosa_message',{intent:'direct_to_user',text:'Plan A is cheaper by 7.'});
+        try {
+          const terminalResults=receipt.requestIds.map(requestId=>({requestId,version:coordination.getRequest(requestId).version}));
+          const keys=terminalResults.map(({requestId,version})=>`request:${requestId}:${version}`);
+          const covered=key=>store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?').get(root.agentId,key)?.id;
+          const internal=keys.map(covered);
+          for (const id of internal) {
+            const {communication,assistantNativeHandoff}=coordination.runtimeCommunication(id).payload;
+            assert.equal(assistantNativeHandoff,true);
+            assert.equal(communication.intent,'collaboration');
+            assert.deepEqual(communication.audience,{kind:'agents',agentIds:[root.agentId]});
+          }
+          const message={intent:'direct_to_user',text:final,terminalResults,idempotencyKey:'verified-v8-comparison'};
+          const [first,second]=terminalResults;
+          assert(staleVersion>0 && staleVersion<first.version);
+          assert.equal((await tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:staleVersion},second]})).status,409);
+          assert.equal((await tool(session,'ponderosa_message',{...message,terminalResults:[first,{...second,requestId:randomUUID()}]})).status,409);
+          assert.deepEqual(keys.map(covered),internal);
+          const published=await call('ponderosa_message',message);
+          const replay=await call('ponderosa_message',message);
+          assert.equal(replay.eventId,published.eventId);
+          assert.equal(replay.replayed,true);
+          const duplicate=await tool(session,'ponderosa_message',{...message,idempotencyKey:'duplicate-v8-comparison'});
+          assert.equal(duplicate.status,409);
+          assert.match(duplicate.body.error,/Terminal result already reported/);
+          assert.deepEqual(keys.map(covered),[published.eventId,published.eventId]);
+          assert.equal(coordination.runtimeCommunication(published.eventId).payload.communication.intent,'user_dm');
+          assert(internal.every(id=>coordination.runtimeCommunication(id).payload.assistantNativeHandoff));
+        } catch(error) {
+          publicationError=error;
+          throw error;
+        }
       }
     }};
   }});

@@ -2435,7 +2435,7 @@ Current Assistant only. Resolve exact Chat IDs with workspace discovery, then re
 
 ### `ponderosa_workspace_manage`
 
-Current Assistant only. Manage a registered ordinary or persistent Branch Chat by exact IDs and current access settings. Inspect Chat/Agent state, shared Chat history, Run history, exact Requests, visible artifact links (inspect_artifact uses an exact artifactId) or a workspace file. Import a deliverable from your own Run with ponderosa_import_file. Pass the returned cursor for later pages. Rename Chats or Agents, create a navigation folder for a Chat, rename an authorized folder, or move a Chat between folders, edit standing Agent roles, archive/restore ordinary Chats, and stop/pause/resume exact Runs. Move an Agent and its authorized reporting subtree within the same Chat; use null for expectedManagerAgentId when the Agent has no manager. Move only with an attached human message in the form 'Move Agent <id> under Agent <managerId>'. Cancel or retry an exact Request originated through this Assistant, using its observed version. Mutations require idempotencyKey except apply_agent_deletion, which uses the approved planId alone as its apply key. To relay a Decision answer, supply the current Decision ID, updatedAt and its exact current human source event. The human message must say 'Answer Decision <id>: <text>' or 'Choose <optionId> for Decision <id>'. Use plan_agent_deletion with an exact ordinary Chat and Agent ID to ask for native approval. Apply only the returned exact plan after the human Decision resumes the Assistant. For an owned Task, pause, resume, or cancel using the exact revision and attached human instruction, for example 'Cancel Task <id>'. Scoped approvals and provider forms use their own native controls. Use workspace_delete_chats for permanent ordinary Chat deletion. On failure, inspect the exact resource and error before escalating. Read back an uncertain result and use the same mutation key when the native operation can be retried. Report the precise missing action if the available native tools cannot perform it.
+Current Assistant only. Manage a registered ordinary or persistent Branch Chat by exact IDs and current access settings. Inspect Chat/Agent state, shared Chat history, Run history, exact Requests, visible artifact links (inspect_artifact uses an exact artifactId) or a workspace file. Import a deliverable from your own Run with ponderosa_import_file. Pass the returned cursor for later pages. Rename Chats or Agents, create a navigation folder for a Chat, rename an authorized folder, or move a Chat between folders, edit standing Agent roles, archive/restore ordinary Chats, and stop/pause/resume exact Runs. Move an Agent and its authorized reporting subtree within the same Chat; use null for expectedManagerAgentId when the Agent has no manager. Move only with an attached human message in the form 'Move Agent <id> under Agent <managerId>'. Cancel or retry an exact Request originated through this Assistant, using its observed version. Mutations require idempotencyKey except apply_agent_deletion, which uses the approved planId alone as its apply key. To relay a Decision answer, supply the current Decision ID, updatedAt and its exact current human source event. The human message must say 'Answer Decision <id>: <text>' or 'Choose <optionId> for Decision <id>'. Use plan_agent_deletion with an exact ordinary Chat and Agent ID to ask for native approval. Apply only the returned exact plan after the human Decision resumes the Assistant. For an owned Task, pause, resume, or cancel using the exact revision and attached human instruction, for example 'Cancel Task <id>'. Use update_agent_runtime for an existing Agent's next Run. Read runtimeSettings with inspect_agent, then use the attached human instruction 'Set next-Run settings for Agent <id>: <JSON>'. That JSON must contain expectedRuntimeSettings and runtimeSettings matching the call. Each includes activeEngine, model, effort and speed. Null clears an override. Scoped approvals and provider forms use their own native controls. Use workspace_delete_chats for permanent ordinary Chat deletion. On failure, inspect the exact resource and error before escalating. Read back an uncertain result and use the same mutation key when the native operation can be retried. Report the precise missing action if the available native tools cannot perform it.
 
 [Source](../../packages/core/src/assistant-workspace-management.ts)
 
@@ -2468,6 +2468,7 @@ Current Assistant only. Manage a registered ordinary or persistent Branch Chat b
         "rename_agent",
         "move_agent",
         "update_agent_role",
+        "update_agent_runtime",
         "stop_run",
         "pause_run",
         "resume_run",
@@ -2562,6 +2563,72 @@ Current Assistant only. Manage a registered ordinary or persistent Branch Chat b
     },
     "expectedUpdatedAt": {
       "type": "string"
+    },
+    "expectedRuntimeSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activeEngine",
+        "model",
+        "effort",
+        "speed"
+      ],
+      "properties": {
+        "activeEngine": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "runtimeSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activeEngine",
+        "model",
+        "effort",
+        "speed"
+      ],
+      "properties": {
+        "activeEngine": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     },
     "idempotencyKey": {
       "type": "string"

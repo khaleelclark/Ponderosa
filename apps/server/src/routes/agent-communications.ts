@@ -2,7 +2,8 @@ import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
-import { assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey } from "../assistant-result-delivery.js";
+import { assistantWorkLink, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey } from "../assistant-result-delivery.js";
+import { requestUpdateCommunicationEventId } from "../request-update-communication.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -765,7 +766,11 @@ export function registerAgentCommunicationRoutes(
         }
         const key = assistantRequestDeliveryKey(store, context.assistantTaskStore(),
           {agentId:speaker, projectId:currentAuthor.projectId, conversationId:capability.conversationId!}, requestId, version, text);
-        const already = reportedAssistantResult(store, speaker, key) ?? previouslyProjectedRequestResult(store, speaker, key);
+        const covered = reportedAssistantResult(store, speaker, key);
+        // A passive handoff covers the digest, while its first operator milestone owns publication.
+        const replacesHandoff = covered && result.requesterId === speaker && key === requestResultKey(requestId, version) &&
+          covered === requestUpdateCommunicationEventId(result.projectId, requestId, result.updateId) ? covered : undefined;
+        const already = replacesHandoff ? undefined : covered;
         if (already && already !== communicationEventId) throw Error(`Terminal result already reported: ${key}`);
 
         let evidenceLink = assistantWorkLink({...owner, id:result.chatId}, result.agentId, `request:${requestId}`);
@@ -779,7 +784,7 @@ export function registerAgentCommunicationRoutes(
           const prefix = product === "branches" ? "/api/branches/engine" : "/api";
           evidenceLink = `${prefix}/projects/${encodeURIComponent(result.projectId)}/artifacts/${encodeURIComponent(result.artifactId)}/download`;
         }
-        return {key, already, markdown: `[Verified result ${index + 1}](${evidenceLink})`};
+        return {key, already, replacesHandoff, markdown: `[Verified result ${index + 1}](${evidenceLink})`};
       });
     };
     let verifiedResults: ReturnType<typeof verifyTerminalResults> = [];
@@ -926,12 +931,15 @@ export function registerAgentCommunicationRoutes(
           const scope = `conversation:${capability.conversationId}`;
           if (!prompt || !capability.conversationId || speaker !== capability.agentId ||
               restrictions.restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead) ||
-              !inferredReplyFingerprint || !source || source.sender.kind !== "user" ||
+              !inferredReplyFingerprint || !source || !source.text.trim() || source.document || source.attachments?.length ||
+              source.sender.kind !== "user" ||
               source.conversationId !== capability.conversationId || source.intent !== "user_dm" ||
               source.audience.kind !== "user_agent" || source.audience.agentId !== capability.agentId ||
               source.sender.userId !== proposedCommunication.audience.userId) {
             throw Error("Task-target clarification requires the current Assistant and exact human input");
           }
+          // The foreground declares unresolved intent in this typed publication. The
+          // advisory classifier may be unavailable even for a valid human source.
           const admission = store.sqlite.prepare(`
             SELECT a.id FROM scheduler_prompt_injections injection
             JOIN json_each(injection.activation_ids_json) member
@@ -940,11 +948,11 @@ export function registerAgentCommunicationRoutes(
               AND obligation.run_id=injection.run_id AND obligation.state='pending'
             WHERE injection.id=? AND a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message'
               AND json_extract(a.payload_json,'$.assistantForegroundInput')=1
-              AND json_extract(a.payload_json,'$.assistantCorrectionNeedsTarget')=1
+              AND json_extract(a.payload_json,'$.assistantAcknowledgementTaskId') IS NULL
               AND json_extract(a.payload_json,'$.communication.eventId')=?
           `).get(prompt.id,capability.agentId,currentAuthor.projectId,scope,assistantCorrectionSourceEventId) as {id:string} | undefined;
           if (!admission || !replyRequest.sourceActivationIds.includes(admission.id)) {
-            throw Error("Task-target clarification requires the current unresolved correction");
+            throw Error("Task-target clarification requires the exact current unanswered human instruction");
           }
           const receipt = publishDirect();
           const bound = coordinationV3.requiredReplyObligationsForRun(capability.v3SchedulerRunId)
@@ -958,8 +966,17 @@ export function registerAgentCommunicationRoutes(
             throw Error("Terminal results changed before publication");
           }
           const receipt = publishDirect();
-          const newKeys = new Set(verified.filter(result => !result.already).map(result => result.key));
-          for (const key of newKeys) recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+          for (const {key, already, replacesHandoff} of new Map(verified.map(result => [result.key, result])).values()) {
+            if (already) continue;
+            if (replacesHandoff) {
+              const replaced = store.sqlite.prepare(`UPDATE assistant_report_sources SET communication_id=?,reported_at=?
+                WHERE speaker_agent_id=? AND source_key=? AND communication_id=?`)
+                .run(proposedCommunication.eventId, proposedCommunication.createdAt, capability.agentId, key, replacesHandoff);
+              if (replaced.changes !== 1) throw Error("Terminal result coverage changed before publication");
+            } else {
+              recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+            }
+          }
           return receipt;
         }).immediate() : publishDirect();
         artifactsCommitted = true;

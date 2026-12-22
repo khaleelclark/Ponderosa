@@ -78,7 +78,15 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       AND json_extract(c.sender_json,'$.kind')='user'
       AND json_extract(a.payload_json,'$.assistantCorrectionNeedsTarget') IS NOT 1
       AND json_extract(a.payload_json,'$.assistantAcknowledgementTaskId') IS NULL
-      AND json_extract(c.payload_json,'$.communication.eventId')=?`);
+      AND json_extract(c.payload_json,'$.communication.eventId')=?
+      AND NOT EXISTS (
+        SELECT 1 FROM required_reply_obligations reply
+        JOIN runtime_communications clarification ON clarification.id=reply.satisfied_communication_id
+          AND clarification.project_id=a.project_id
+          AND json_extract(clarification.payload_json,'$.assistantCorrectionSourceEventId')=json_extract(c.payload_json,'$.communication.eventId')
+        WHERE reply.source_activation_id=a.id AND reply.agent_id=a.agent_id
+          AND reply.project_id=a.project_id AND reply.scope_key=a.scope_key AND reply.state='satisfied'
+      )`);
 
   // The typed publication and the exact required reply must bind the same instruction.
   const correctionResolution = store.sqlite.prepare(`
@@ -96,7 +104,6 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       AND json_extract(clarification.payload_json,'$.assistantCorrectionSourceEventId')=instruction.communication_event_id
     JOIN messages answer ON answer.agent_id=original.agent_id AND answer.role='user' AND answer.seq>question.seq
     WHERE original.agent_id=? AND original.project_id=? AND original.scope_key=? AND original.kind='human_message'
-      AND json_extract(original.payload_json,'$.assistantCorrectionNeedsTarget')=1
       AND json_extract(original.payload_json,'$.assistantForegroundInput')=1
       AND instruction.communication_event_id=?
       AND NOT EXISTS(SELECT 1 FROM messages intervening WHERE intervening.agent_id=original.agent_id
@@ -678,7 +685,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           }
           const candidates = tasks.intakeCandidates(current);
           if (!source || !source.text.trim() || assistantForegroundControl(source.text,candidates) || /[?？]$/u.test(source.text.trim()) ||
-              tasks.taskForSource(current,sourceEventId) || (!prior && direct && targetsForAnswer(current,source.text).length)) {
+              tasks.taskForSource(current,sourceEventId) || (!prior && targetsForAnswer(current,source.text).length)) {
             throw failure('Use the exact operator task or Decision control for this source, or clarify the correction.',409);
           }
           if ((prior?.previousRevision ?? task.revision) !== revision) {
