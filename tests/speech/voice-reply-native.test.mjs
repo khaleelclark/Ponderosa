@@ -826,7 +826,15 @@ test('failed, foreign and arbitrary Claude tool receipts cannot manufacture voic
   const events=map({type:'user',session_id:kind==='foreign'?'foreign':'s',parent_tool_use_id:null,isReplay:kind==='replayed',message:{content:[{type:'tool_result',tool_use_id:'call',is_error:kind==='failed',content:[{type:'text',text:JSON.stringify({authorized:true,streamId:'s',operationId:'op'})}]}]}});
   assert.ok(events.every(event=>!event.voiceReplyStreamId));
   const answer=map({type:'assistant',session_id:'s',parent_tool_use_id:null,message:{id:'answer',content:[{type:'text',text:'Not authorized for speech'}]}});
-  assert.ok(answer.every(event=>event.type!=='response_text'));
+  const candidates=answer.filter(event=>event.type==='response_text');
+  assert.deepEqual(candidates.map(event=>event.phase),['unknown','unknown']);
+  const speech=new VoiceReplyStream(snapshot(),[],'op');
+  for(const event of [...events,...candidates]){
+   if(event.type==='response_text')speech.accept(event,'fixture');
+   else speech.observeWork(event);
+  }
+  assert.equal(speech.snapshot.text,'');
+  assert.equal(speech.finalText(),undefined);
  }
 });
 

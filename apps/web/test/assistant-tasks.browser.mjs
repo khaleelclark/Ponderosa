@@ -20,7 +20,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
     ? await webkit.launch()
     : await chromium.launch({executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
 
-  const page = await browser.newPage({viewport: {width: 1365, height: 800}, serviceWorkers: 'block'});
+  const page = await browser.newPage({viewport: {width: Number(process.env.TEST_WIDTH ?? 1365), height: 800}, serviceWorkers: 'block'});
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -38,6 +38,11 @@ test('Assistant displays canonical task details and submits explicit follow-thro
     ...task, id: 'other-'+index, state, outcome: 'Task '+(index+2)+'\nA short description',
     result: 'A long result with full detail. '.repeat(90), evidenceLinks: [],
   }));
+  const phases = ['delivered','capacity','review','decision','running','saved','result_ready'];
+  const phaseLabels = ['Complete','Waiting for capacity','In independent review','Needs your decision',
+    'In progress','Saved','Result ready for follow-up'];
+  const phaseSamples = phases.map((phase,index) => ({...task,id:'phase-'+phase,
+    state:phase==='delivered'?'completed':'open',outcome:'Status sample '+index,phase}));
   const environment = {host: 'test-host', workingDirectory: '/home/fixture/very/long/sandbox/path'};
   const actions = [];
   const submissions = [];
@@ -48,7 +53,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
     if (request.method() === 'GET') {
       reads++;
       if (reads === 1) return route.fulfill({status: 503, json: {error: 'Task service recovering'}});
-      return route.fulfill({json: {tasks: [...others, task], environment}});
+      return route.fulfill({json: {tasks: [...others, task, ...phaseSamples], environment}});
     }
     if (request.method() === 'POST') {
       submissions.push([new URL(request.url()).pathname, request.postDataJSON()]);
@@ -80,6 +85,9 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   assert.equal(await card.getByText("Owner", {exact:true}).isVisible(),false);
   assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
   assert.equal(await dialog.getByText('Acceptance criteria', {exact:true}).count(),0);
+  for (const [index,phase] of phases.entries()) {
+    assert.equal(await dialog.locator(`[data-task-disclosure="phase-${phase}"]`).getByText(phaseLabels[index],{exact:true}).count(),1);
+  }
   const compactRows = await dialog.locator('[data-task-disclosure]').evaluateAll(rows =>
     rows.filter(row => row.getBoundingClientRect().top < row.closest('.MuiDialogContent-root').getBoundingClientRect().bottom).length);
   assert(compactRows >= 4);
@@ -100,17 +108,18 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   assert.equal(new URL(await evidence.getAttribute('href')).searchParams.get('execution'), 'sample');
   assert.equal(await card.getByRole('link', {name: 'Unsafe evidence'}).count(), 0);
 
-  await dialog.getByRole('textbox',{name:'New assignment'}).fill('Research flights');
-  await dialog.getByRole('button',{name:'Add assignment'}).click();
-  await dialog.getByRole('status').filter({hasText:'Other work is still running.'}).waitFor();
-  assert.equal(submissions[0][0],'/api/branches/assistant/tasks');
-  assert.equal(submissions[0][1].text,'Research flights');
+  assert.equal(await dialog.getByRole('textbox').count(),0);
+  assert.equal(await page.getByLabel('Message',{exact:true}).count(),1);
+  assert.equal(await dialog.getByRole('button',{name:'Add assignment'}).count(),0);
+  const taskLink = await card.getByRole('link',{name:'Link to task'}).getAttribute('href');
+  await page.goto(origin + '/assistant' + taskLink);
+  await card.getByText(task.result,{exact:true}).waitFor();
   await card.getByRole('button',{name:'Add correction'}).click();
   await dialog.getByRole('textbox',{name:'Task correction'}).fill('Make the workflow faster');
   await dialog.getByRole('button',{name:'Save correction'}).click();
   await dialog.getByRole('status').filter({hasText:'Correction saved to this task.'}).waitFor();
-  assert.equal(submissions[1][0],'/api/branches/assistant/tasks/task%2Fid/feedback');
-  assert.equal(submissions[1][1].text,'Make the workflow faster');
+  assert.equal(submissions[0][0],'/api/branches/assistant/tasks/task%2Fid/feedback');
+  assert.equal(submissions[0][1].text,'Make the workflow faster');
 
   await card.getByRole('button', {name: 'Pause'}).click();
   await dialog.getByRole('alert').filter({hasText: 'The task just changed'}).waitFor();
@@ -119,7 +128,7 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   await card.getByRole('button', {name: 'Pause'}).click();
   await card.getByText('Paused', {exact: true}).waitFor();
   await card.getByRole('button', {name: 'Resume'}).click();
-  await card.getByText('Open', {exact: true}).waitFor();
+  await card.getByText('Saved', {exact: true}).waitFor();
 
   await card.getByRole('button', {name: 'Cancel task'}).click();
   const confirmation = page.getByRole('dialog', {name: 'Cancel this task?'});
@@ -133,14 +142,60 @@ test('Assistant displays canonical task details and submits explicit follow-thro
   assert.deepEqual(actions, ['pause', 'pause', 'resume', 'cancel']);
 
   await page.reload();
-  await opener.click();
   await card.getByText('Cancelled', {exact: true}).waitFor();
+  assert.equal(await disclosure.getAttribute('aria-expanded'),'true');
   await page.setViewportSize({width:390,height:800});
-  assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
-  await disclosure.click();
   await card.getByText(task.result,{exact:true}).waitFor();
   await page.goto(origin + app.url);
   await page.getByLabel('Message', {exact: true}).waitFor();
   assert.equal(await opener.count(), 0, 'Task controls appear only in the Assistant chat');
   assert.deepEqual(errors, []);
+});
+
+test('Assistant task links reopen the exact owned task past the recent list', {timeout: 60_000}, async t => {
+  const {AgentStore} = await import('../../../packages/agents/dist/index.js');
+  const {fixture} = await import('../../../tests/shared/fixture.mjs');
+  let store;
+  const server = await fixture({webDist: fileURLToPath(new URL('../dist',import.meta.url)),
+    storeFactory: directory => (store = new AgentStore(directory))});
+  let browser;
+  t.after(async () => { await browser?.close(); await server.dispose(); });
+  const {app} = server.ok(await server.api('POST','/api/branches/assistant',{initialize:true}));
+  const foreignChat = await server.createChat('Foreign task Chat');
+  const foreignAgent = await server.createIdleAgent(foreignChat,'Foreign task Agent');
+  const seed = store.sqlite.prepare(`INSERT INTO assistant_tasks
+    (id,project_id,conversation_id,agent_id,communication_id,authored_json,details_json,state,revision,created_at,updated_at)
+    VALUES (?,?,?,?,?, '{}',?,'completed',1,?,?)`);
+  const add = (id, scope, date) => seed.run(id,scope.projectId,scope.chatId,scope.agentId,'source-'+id,JSON.stringify({
+    outcome: 'Outcome for '+id, acceptanceCriteria:['Exact sample'], links:[], result:'Result for '+id, resultRevision:0,
+  }),date,date);
+  add('exact-older-task',app,'2026-01-01T00:00:00.000Z');
+  for (let index=0; index<100; index++) add('newer-'+index,app,'2026-02-01T00:00:00.000Z');
+  add('foreign-task',{projectId:foreignChat.projectId,chatId:foreignChat.id,agentId:foreignAgent.id},'2026-02-01T00:00:00.000Z');
+  const headers = {'x-ponderosa-assistant':app.agentId};
+  const {tasks} = server.ok(await server.api('GET','/api/branches/assistant/tasks',undefined,headers));
+  assert.equal(tasks.length,100);
+  assert(!tasks.some(task => task.id === 'exact-older-task'));
+  assert.equal((await server.api('GET','/api/branches/assistant/tasks?taskId=foreign-task',undefined,
+    {'x-ponderosa-assistant':foreignAgent.id})).status,409);
+
+  const origin = await server.listen();
+  browser = process.env.PONDEROSA_MOUNTED_BROWSER === 'webkit' ? await webkit.launch()
+    : await chromium.launch({executablePath: process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+  const page = await browser.newPage({viewport:{width:Number(process.env.TEST_WIDTH ?? 1365),height:800},serviceWorkers:'block'});
+  page.setDefaultTimeout(8000);
+  const dialog = page.getByRole('dialog',{name:'Assistant tasks'});
+  await page.goto(origin+'/assistant#assistant-task=exact-older-task');
+  await dialog.getByText('Result for exact-older-task',{exact:true}).waitFor();
+  assert.equal(await dialog.getByRole('button',{name:/Outcome for exact-older-task/}).getAttribute('aria-expanded'),'true');
+  await page.reload();
+  await dialog.getByText('Result for exact-older-task',{exact:true}).waitFor();
+  for (const id of ['foreign-task','missing-task']) {
+    await page.evaluate(id => { window.location.hash = 'assistant-task='+id; }, id);
+    await dialog.getByText('Assistant task unavailable.',{exact:true}).waitFor();
+    assert.equal(await dialog.getByText('Outcome for '+id,{exact:true}).count(),0);
+    assert.equal(await dialog.locator('[data-task-disclosure][aria-expanded="true"]').count(),0);
+  }
+  await page.evaluate(() => { window.location.hash = 'assistant-task=exact-older-task'; });
+  await dialog.getByText('Result for exact-older-task',{exact:true}).waitFor();
 });

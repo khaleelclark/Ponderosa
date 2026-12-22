@@ -2,6 +2,8 @@
 
 Baseline: Ponderosa PR #125 at commit `4a9ac9334dfef3ea8036f80de1a57918a73167f1`. This is a source baseline. Installed releases, provider accounts and host configuration can offer different behavior.
 
+The provisional Assistant redesign reference uses the composed PR #127 source at `66578aa06140c33346b5679e6f31473a9676d8e5`. The native Branch lifecycle, including enabled-workflow deletion review, uses Step 3 revision `c5a11f76e237fd6e868c02f4e1ef090482787d45`. See the [verification record](../documentation-verification.md) for candidate and provider qualification.
+
 | Reference | Use it to find |
 | --- | --- |
 | [Architecture and storage](architecture.md) | Process boundaries, provider adapters, canonical state, storage and recovery. |

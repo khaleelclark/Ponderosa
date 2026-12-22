@@ -22,7 +22,7 @@ export const PONDEROSA_WORKSPACE_TOOLS: RuntimeDynamicToolSpec[] = [
  {name:'ponderosa_workspace_projects',description:"List readable Chats/Projects and Agents, with stable IDs, canonical hrefs and pagination (up to 50 each); no private history. For Chats pass afterId while hasMore. For a Chat with hasMoreAgents pass chatId and afterAgentId; omit afterAgentId to restart. Never combine chatId with afterId.",inputSchema:{type:'object',additionalProperties:false,properties:{afterId:{type:'string'},chatId:{type:'string'},afterAgentId:{type:'string'}}}},
  {name:'ponderosa_workspace_chat_status',description:"Read current Agent health and pending Decisions in an authorized Chat. Pass an exact chatId or title. Ambiguous titles return candidate Chats. Use returned hrefs when linking to resources. This is an on-demand read.",inputSchema:{type:'object',additionalProperties:false,oneOf:[{required:['chatId']},{required:['title']}],properties:{chatId:{type:'string'},title:{type:'string'}}}},
  {name:'ponderosa_workspace_create_chat',description:"Create an empty managed Chat using the user's workspace/provider settings; access stays unchanged. Use the same idempotencyKey after uncertainty. Returns Chat/Project, the canonical Chat href and source receipt.",inputSchema:{type:'object',additionalProperties:false,required:['label','engine','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},label:{type:'string'},engine:{type:'string'},idempotencyKey:{type:'string'}}}},
- {name:'ponderosa_workspace_start_work',description:"Start ordinary next-Run work in a registered Chat, including another Project, under human source and destination settings; never interrupts. Supply chatId, text, idempotencyKey, and either agentId or title/engine. Returns task/activation and source provenance; reuse the key after uncertainty.",inputSchema:{type:'object',additionalProperties:false,required:['chatId','text','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},chatId:{type:'string'},agentId:{type:'string'},title:{type:'string'},engine:{type:'string'},text:{type:'string'},idempotencyKey:{type:'string'}}}},
+ {name:'ponderosa_workspace_start_work',description:"Start tracked work in a registered Chat, including another Project, under human source and destination settings. Existing active Agents receive tracked steering when supported, otherwise the Request waits for a Run. Read the returned Request to confirm delivery. Supply chatId, text, idempotencyKey, and either agentId or title/engine. The current Assistant may provide role when creating an Agent. Returns a Request and source provenance; reuse the key after uncertainty.",inputSchema:{type:'object',additionalProperties:false,required:['chatId','text','idempotencyKey'],properties:{steeringInjectionId:{type:'string'},chatId:{type:'string'},agentId:{type:'string'},title:{type:'string'},engine:{type:'string'},role:{type:'string'},text:{type:'string'},idempotencyKey:{type:'string'}}}},
  {name:'ponderosa_assistant_check',description:"Current Assistant speaker: check granted Projects for explicit completed work and issues. Publish at most one bounded, deduplicated digest per interval under quiet/unread and notification settings; no changes means no message. Do not repeat it via ponderosa_message. Returns evidence IDs and publication status.",inputSchema:{type:'object',additionalProperties:false,properties:{steeringInjectionId:{type:'string'}}}},
 ];
 
@@ -278,6 +278,9 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
             { required: ["citations"] },
             { required: ["taskDelivery"] },
             { required: ["terminalResults"] },
+            { required: ["assistantCorrectionSourceEventId"] },
+            { required: ["assistantCorrectionChoices"] },
+            { required: ["assistantCorrectionAnswerEventId"] },
           ],
         },
       },
@@ -292,6 +295,21 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         description: "Omit for immediate communication.",
       },
       text: { type: "string", minLength: 1, description: `Complete message text. Canonical content at or above ${MESSAGE_ARTIFACT_MIN_CODE_POINTS.toLocaleString("en-US")} Unicode code points is stored as one durable artifact; maximum ${LONG_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.` },
+      assistantCorrectionSourceEventId: {
+        type: "string", minLength: 1, maxLength: 200,
+        description: "Current Assistant only. On a private reply asking solely which task an unresolved correction means, supply the exact saved human instruction ID from current input. Never set this for an ordinary question or status check.",
+      },
+      assistantCorrectionChoices: {
+        type: "array", minItems: 1, maxItems: 10,
+        description: "Required with assistantCorrectionSourceEventId. List eligible tasks from the current Assistant task list in display order. The server appends numbered choices using these short labels. Keep text to the question itself.",
+        items: { type: "object", additionalProperties: false, required: ["taskId", "revision", "label"],
+          properties: { taskId: {type: "string", minLength: 1, maxLength: 200}, revision: {type: "integer", minimum: 0},
+            label: {type: "string", minLength: 1, maxLength: 160} } },
+      },
+      assistantCorrectionAnswerEventId: {
+        type: "string", minLength: 1, maxLength: 200,
+        description: "Only when reoffering choices because the previous answer was unusable, ambiguous or its selection changed. Set this to the exact current saved answer and keep assistantCorrectionSourceEventId set to the original instruction.",
+      },
       terminalResults: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
         description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. Write a concise milestone with the project name, change and verification. The server adds exact result links and records coverage atomically. Keep raw worker output in its trace. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",

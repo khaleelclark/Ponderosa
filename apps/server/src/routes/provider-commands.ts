@@ -1,3 +1,4 @@
+import { assistantMemoryRetirements } from "../assistant-memory-retirement.js";
 import { branchAdmissionHoldsAgent } from "@ponderosa/agents";
 import { localMemoryFor } from "../local-memory.js";
 import { hasKnownRetainedMemory } from "../context-transition-admission.js";
@@ -199,7 +200,7 @@ const assertRetainedCommand = (agentId: string, session?: RuntimeSession, expect
   const saved = store.resumeSessionState(agentId);
   const packet = store.acceptedProviderSessionInput(agentId);
   const contract = packet?.sourceManifest.schemaVersion === 3 ? packet.sourceManifest.normalRuntimeContract : undefined;
-  if (!agent || !saved || !contract || contract.contractHash !== saved.toolContractHash ||
+  if (!agent || !saved || assistantMemoryRetirements(store,agentId,saved.sessionId).length || !contract || contract.contractHash !== saved.toolContractHash ||
       contract.engineId !== agent.activeEngine || agent.workingCopy.state !== "ready" ||
       contract.workingCopyId !== agent.workingCopy.id || contract.cwd !== agent.workingCopy.rootPath ||
       packet?.exactSystemPrompt === undefined ||
@@ -1341,6 +1342,8 @@ app.post<{ Params: { id: string }; Body: {
   if (!persisted || !latestRun) {
     return reply.code(409).send({ error: "the agent has no accepted provider session to roll over" });
   }
+  if (assistantMemoryRetirements(store,agent.id,persisted.sessionId).length)
+    return reply.code(409).send({error:"This native context contains retired memory. Continue with an ordinary Assistant message after any existing hold is resolved."});
   const commandBoundary = store.providerCommandContextBoundary(agent.id);
   const unmeasuredContext = !store.acceptedProviderSessionContextUsage(agent.id) && !store.acceptedProviderSessionInputEstimate(agent.id);
   const canonicalRefresh = unmeasuredContext || explicitRefresh;

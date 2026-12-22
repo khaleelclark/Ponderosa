@@ -295,6 +295,7 @@ export class AgentCatalogAuthority {
     origin?: AgentSpawnOrigin,
     predeterminedId: string = randomUUID(),
     resolvedPresetSnapshot?: AgentDto["presetSnapshot"] | null,
+    onFreshAgentCommit?: (agentId: string) => void,
   ): AgentDto {
     const creationIdempotencyKey = input.idempotencyKey?.trim() || undefined;
     if (creationIdempotencyKey) {
@@ -455,6 +456,7 @@ export class AgentCatalogAuthority {
         conversationId: input.conversationId,
         position: 0,
       }).run();
+      onFreshAgentCommit?.(id);
     })();
     } catch (error) {
       try {

@@ -30,7 +30,7 @@ async function fixture(run:(f:any)=>Promise<void>){
  api.subscribeAgent=(()=>{opened++;return {close(){closed++;}};}) as any;
  const render=(element:JSX.Element)=>{flushSync(()=>root.render(<ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><MutationNotificationProvider>{element}</MutationNotificationProvider></QueryClientProvider></ThemeProvider>));};
  const pane=(messages:any[],assistant=false,owner='agent',work:any={})=>render(<ConversationChromeContext.Provider value={assistant?{assistantAgentId:owner,statusHost:null,callActionsHost:null}:undefined}><div style={{height:480,display:'flex',flexDirection:'column'}}><ChatPane {...work} messages={messages} projectId="project" fileOwnerAgentId={owner} agentNameForId={id=>'Real '+id} onOpenAgent={()=>{}} scrollStorageKey={'stable-'+owner}/></div></ConversationChromeContext.Provider>);
- const wake=(agent='agent',eventType='voice_reply')=>window.dispatchEvent(new CustomEvent('ponderosa:reply-hint',{detail:{agentId:agent,projectId:'project',eventType}}));
+ const wake=(agent='agent',eventType='voice_reply',executionId?:string)=>window.dispatchEvent(new CustomEvent('ponderosa:reply-hint',{detail:{agentId:agent,projectId:'project',eventType,executionId}}));
  try{await run({host,client,render,pane,wake,statuses,setError:(value:unknown)=>{error=value;},counts:()=>({opened,closed,reads})});}
  finally{root.unmount();host.remove();client.clear();api.getTextReplyStatus=oldRead;api.subscribeTextReply=oldLive;api.subscribeAgent=oldSubscribe;api.getWorkspacePreferences=oldPreferences;}
 }
@@ -244,4 +244,59 @@ export async function replyStreamPrependContinuityRegression():Promise<void>{awa
  f.statuses.set('input:agent',{...status,reply:{...status.reply,sequence:2,text:'Growing below the reader\n\n'+('New response prose. '.repeat(160))}});f.wake();await until(()=>row(f.host)?.textContent?.includes('Growing below the reader')===true,'Reply grows while the earlier page is pending');
  const prefix=[{...history[0],id:'prepended',communicationEventId:'prepended',seq:1,text:'Earlier page\n\n'+('Older readable prose. '.repeat(25)),createdAt:new Date(Date.parse(stamp)-200000).toISOString()}];render(prefix,false);await settle();
  assert(anchor.isConnected&&Math.abs(anchor.getBoundingClientRect().top-region.getBoundingClientRect().top-offset)<2,'Prepending and removing pagination preserve the mounted reading anchor despite reply growth below');
+});}
+
+export async function replyUnknownRunInvalidationRegression():Promise<void>{await fixture(async(f:any)=>{
+ const sent=source();
+ const unknown={...sent,deliveryReceipts:[{...receipt(),executionId:undefined}]};
+ const withdrawn=snapshot('input','agent','withdrawn','old-stream','Withdrawn bytes');
+ const successor=snapshot('input','agent','successor','new-stream','Current reply');
+ const read=api.getTextReplyStatus;
+ const held=Promise.withResolvers<typeof withdrawn>();
+ let started=false;
+ let frame:((status:typeof successor)=>void)|undefined;
+ api.getTextReplyStatus=async(...args)=>{
+  if(!started){started=true;return held.promise;}
+  return read(...args);
+ };
+ api.subscribeTextReply=(_conversation,_source,_agent,_stream,onStatus)=>{
+  frame=onStatus;
+  return {close(){}};
+ };
+ f.statuses.set('input:agent',withdrawn);
+ f.pane([unknown],true);
+ await until(()=>started,'Initial scoped status is in flight with no Run identity');
+ f.wake('agent','memory_changed','withdrawn');
+ held.resolve(withdrawn);
+ await settle();
+ assert(!row(f.host)&&!frame,'Late withdrawn status cannot paint or open a stream');
+
+ f.pane([{...sent,deliveryReceipts:[receipt('delivered','agent','withdrawn')]}],true);
+ f.wake();
+ await settle();
+ assert(!row(f.host)&&!frame,'Delivery receipt cannot restore withdrawn bytes');
+
+ f.statuses.set('input:agent',successor);
+ f.pane([{...sent,deliveryReceipts:[{...receipt('delivered','agent','successor'),activationId:'replacement'}]}],true);
+ await until(()=>Boolean(frame)&&row(f.host)?.textContent?.includes('Current reply')===true,'A different Run streams for the same source');
+ f.wake('agent','memory_changed','withdrawn');
+ frame!(withdrawn);
+ await settle();
+ assert(row(f.host)?.textContent?.includes('Current reply'),'Earlier Run hint and late frame do not remove the successor');
+ frame!({...successor,reply:{...successor.reply,sequence:2,text:'Current reply grows'}});
+ await until(()=>row(f.host)?.textContent?.includes('Current reply grows')===true,'Authorized successor continues progressively');
+ const previousFrame=frame!;
+ f.wake('agent','memory_changed','successor');
+ previousFrame(successor);
+ await settle();
+ assert(!row(f.host),'An exact Run hint removes its preview and fences queued stream events');
+
+ const replacement=snapshot('replacement','agent','withdrawn','third-stream','Independent source reply');
+ f.statuses.set('replacement:agent',replacement);
+ f.pane([source('replacement','agent','withdrawn')],true);
+ await until(()=>row(f.host)?.textContent?.includes('Independent source reply')===true,'A replaced source has independent view state');
+ f.wake('agent','memory_changed');
+ frame!(replacement);
+ await settle();
+ assert(!row(f.host),'An identity-less hint fails closed');
 });}

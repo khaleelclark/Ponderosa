@@ -1,3 +1,4 @@
+import { assistantWorkerAvailable } from "./assistant-worker-availability.js";
 import type { CommunicationEvent } from "@ponderosa/core";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -20,7 +21,10 @@ type TaskRow = AssistantTaskOwner & {
   createdAt: string; updatedAt: string;
 };
 type Correction = Omit<AssistantCorrectionReceipt, "status" | "resultVersion" | "reviewState">;
-type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "resultRevision" | "resultEvidence" | "feedbackEventIds" | "links"> & { corrections?: Correction[] };
+type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "resultRevision" | "resultEvidence" | "resultVerification" | "feedbackEventIds" | "links"> & {
+  corrections?: Correction[];
+  legacyResultReceipt?: {revision: number; lineage: string};
+};
 type WatchRow = { id: string; taskId: string; input: string; nextCheckAt: string | null; createdAt: string; cursor: string | null; lastCheckedAt: string | null };
 type Observation = { key: string; state: string; referenceId: string; legacyRecordedSince?: string };
 type NativeTarget = Exclude<AssistantTaskWatchTarget, { kind: "external" | "gmail_arrival" }>;
@@ -56,8 +60,14 @@ const committedComposerAssignment = (source: string) => `(
   COALESCE(json_extract(${source}.payload_json,'$.assistantInterpretation'),0)=0 OR EXISTS(
     SELECT 1 FROM runtime_communication_activation_intake i
     JOIN agent_activations a ON a.id=i.activation_id
-    WHERE i.communication_id=${source}.id AND a.state='consumed'
-      AND json_extract(a.payload_json,'$.assistantDisposition')='assignment'
+    WHERE i.communication_id=${source}.id AND json_extract(a.payload_json,'$.assistantDisposition')='assignment'
+      AND (a.state='consumed' OR EXISTS(
+        SELECT 1 FROM assistant_tasks acknowledgement
+        WHERE acknowledgement.id=json_extract(a.payload_json,'$.assistantAcknowledgementTaskId')
+          AND acknowledgement.agent_id=a.agent_id AND acknowledgement.project_id=a.project_id
+          AND a.scope_key='conversation:'||acknowledgement.conversation_id
+          AND acknowledgement.communication_id=json_extract(${source}.payload_json,'$.communication.eventId')
+      ))
   )
 )`;
 const active = (status: AssistantTaskState) => status === "open" || status === "waiting";
@@ -119,7 +129,7 @@ function watchInput(input: AssistantTaskWatchInput): AssistantTaskWatchInput {
 export class AssistantTaskStore {
   constructor(
     private readonly store: AgentStore, private readonly coordination: CoordinationV3Store,
-    private readonly workspace: Pick<WorkspaceStore, "getDecision">, private readonly access: Access,
+    private readonly workspace: Pick<WorkspaceStore, "getDecision"> & Partial<Pick<WorkspaceStore, "listDecisions">>, private readonly access: Access,
   ) {}
 
   private get db() { return this.store.sqlite; }
@@ -165,7 +175,7 @@ export class AssistantTaskStore {
       ORDER BY COALESCE(e.activation_id=?,0) DESC,e.recorded_at DESC,e.rowid DESC LIMIT ?`)
       .all(row.id, JSON.stringify(visible.map(watch => watch.id)),row.activationId,maxWakeEvidence) as AssistantTaskWatchEvidence[];
     const saved: Details = JSON.parse(details);
-    const { corrections, ...detailsView } = saved;
+    const { corrections, legacyResultReceipt: _legacyResultReceipt, ...detailsView } = saved;
     return { ...task, ...detailsView, ...(corrections ? {
       corrections: corrections.map(correction => this.correctionReceipt(row.id, correction)),
     } : {}), links:saved.links.filter(link=>this.linkReadable(row,link)), watches:watches.flatMap(watch=>{
@@ -175,6 +185,56 @@ export class AssistantTaskStore {
       return projected.target.kind === "gmail_arrival" ? [{...projected,needsConnection:true}] : [];
     }), evidence };
   }
+  currentNativeEvidence(task: AssistantTask, evidence: AssistantTaskWatchEvidence): string | undefined {
+    const watch = task.watches.find(watch => watch.id === evidence.watchId);
+    if (!watch || watch.target.kind === "external" || watch.target.kind === "gmail_arrival") return;
+    const row = this.db.prepare(`SELECT e.transition_key key FROM assistant_task_watch_evidence e
+      JOIN assistant_task_watches w ON w.id=e.watch_id WHERE e.id=? AND w.id=? AND w.task_id=?`)
+      .get(evidence.id, watch.id, task.id) as {key:string}|undefined;
+    const key = row?.key.replace(/:delivery-recovery$/u, "");
+    return key && this.observe(task,watch)?.some(item => item.key === key && item.state === evidence.state &&
+      item.referenceId === evidence.referenceId) ? key : undefined;
+  }
+
+  private completedResultSources(task: AssistantTask): string[] {
+    const correction = task.corrections?.at(-1);
+    const keys = task.watches.flatMap(watch => {
+      if (watch.event !== "terminal") return [];
+      const {target} = watch;
+      if (target.kind !== "request" && target.kind !== "execution") return [];
+      if (target.kind === "request" && ((correction && correction.requestId !== target.id) ||
+          this.coordination.getRequest(target.id)?.recoverySuccessorRequestId)) return [];
+      const result = this.observe(task, watch)?.find(item => item.state === "completed");
+      if (!result) return [];
+      return [target.kind === "request" ? result.key : `execution:${target.id}:${target.versionId}:completed`];
+    });
+    return [...new Set(keys)].sort();
+  }
+
+  private resultLineage(details: Details, sources: string[]): string {
+    return createHash("sha256").update(stableJson([details.corrections?.at(-1)?.sourceId ?? null,sources])).digest("hex");
+  }
+
+  private rememberLegacyResultReceipt(details: Details): void {
+    const saved = details.resultVerification;
+    if (saved && !saved.receiptId && !details.legacyResultReceipt) {
+      details.legacyResultReceipt = {revision:saved.revision,lineage:this.resultLineage(details,saved.sources)};
+    }
+  }
+
+  verifiedResultKey(task: AssistantTask, source?: string): string | undefined {
+    const saved = task.resultVerification;
+    const correction = task.corrections?.at(-1);
+    if (!task.result || !saved?.sources.length || task.state === "paused" || task.state === "cancelled" ||
+        (correction && (task.resultRevision !== correction.revision || task.resultEvidence?.requestId !== correction.requestId ||
+          task.resultEvidence?.version !== correction.resultVersion ||
+          (correction.reviewRequired && correction.reviewState !== "accepted"))) ||
+        (source && !saved.sources.includes(source))) return;
+    if (stableJson(this.completedResultSources(task)) === stableJson(saved.sources)) {
+      return `task-result:${task.id}:${saved.receiptId ?? saved.revision}`;
+    }
+  }
+
   private projectWatch(row: WatchRow): AssistantTaskWatch {
     const input: AssistantTaskWatchInput = JSON.parse(row.input);
     if (input.target.kind === "external" && row.nextCheckAt) input.target.nextCheckAt = row.nextCheckAt;
@@ -216,9 +276,9 @@ export class AssistantTaskStore {
     return row?.dispatch ? JSON.parse(row.dispatch) : undefined;
   }
 
-  nextParallelAssignment(owner: AssistantTaskOwner, defaultEngine: string, readyEngines: readonly string[]): AssistantTask | undefined {
+  *parallelAssignments(owner: AssistantTaskOwner, defaultEngine: string, readyEngines: readonly string[]): Iterable<AssistantTask> {
     this.requireOwner(owner);
-    const row = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
+    const rows = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
       WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
       AND (CASE WHEN communication_id LIKE 'assistant-assignment:%' THEN ? ELSE (
         SELECT json_extract(c.payload_json,'$.dispatch.engine') FROM runtime_communications c
@@ -227,9 +287,9 @@ export class AssistantTaskStore {
         AND ${committedComposerAssignment("c")}
       ) END) IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM coordination_requests WHERE id='assistant-assignment:' || assistant_tasks.id)
-      ORDER BY created_at,id LIMIT 1`).get(owner.agentId, owner.conversationId, owner.projectId, defaultEngine,
-        JSON.stringify(readyEngines)) as TaskRow | undefined;
-    return row && this.project(row);
+      ORDER BY created_at,id`).iterate(owner.agentId, owner.conversationId, owner.projectId, defaultEngine,
+        JSON.stringify(readyEngines)) as Iterable<TaskRow>;
+    for (const row of rows) yield this.project(row);
   }
 
   create(owner: AssistantTaskOwner, input: AssistantTaskCreate, now = new Date().toISOString()): AssistantTask {
@@ -275,6 +335,12 @@ export class AssistantTaskStore {
         throw Error("Changes to corrected acceptance require a new exact operator correction");
       }
       const latestCorrection = details.corrections?.at(-1);
+      const previousResult = details.result;
+      const previousEvidence = details.resultEvidence;
+      const suppliedEvidence = patch.resultEvidence;
+      if (suppliedEvidence !== undefined && (!suppliedEvidence || !id(suppliedEvidence.requestId) ||
+          !Number.isSafeInteger(suppliedEvidence.version) || suppliedEvidence.version < 1 ||
+          Object.keys(suppliedEvidence).length !== 2)) throw Error("Exact task result evidence is required");
       for (const key of ["outcome", "nextAction", "progress", "waitingOn", "result"] as const) {
         if (key === "result" && latestCorrection) continue;
         if ((key === "waitingOn" || key === "nextAction") && patch[key] === null) delete details[key];
@@ -301,7 +367,7 @@ export class AssistantTaskStore {
         if (links.size > 100) throw Error("Assistant task link limit reached");
         details.links = [...links.values()];
       }
-      if (latestCorrection && (state === "completed" || patch.result !== undefined)) {
+      if (latestCorrection && (state === "completed" || patch.result !== undefined || suppliedEvidence !== undefined)) {
         const receipt = this.correctionReceipt(row.id, latestCorrection);
         const version = receipt.resultVersion;
         const workerResult = version && receipt.requestId && this.workerResult(receipt.requestId,version);
@@ -320,8 +386,38 @@ export class AssistantTaskStore {
         details.result = reviewedText;
         details.resultRevision = latestCorrection.revision;
         details.resultEvidence = {requestId:receipt.requestId,version};
-      } else if (patch.result !== undefined) {
+      } else if (suppliedEvidence) {
+        const task = this.project(row);
+        const key = `request:${suppliedEvidence.requestId}:${suppliedEvidence.version}`;
+        const worker = this.completedResultSources(task).includes(key) &&
+          this.workerResult(suppliedEvidence.requestId, suppliedEvidence.version);
+        if (!worker || (patch.result !== undefined && details.result !== worker.text.trim())) {
+          throw Error("Assistant task result must match the exact current watched worker evidence");
+        }
+        details.result = note(worker.text, "result");
+        details.resultEvidence = {requestId:suppliedEvidence.requestId,version:suppliedEvidence.version};
+        if (details.result !== previousResult || stableJson(details.resultEvidence) !== stableJson(previousEvidence ?? null)) {
+          details.resultRevision = row.revision;
+        }
+      } else if (patch.result !== undefined && details.result !== previousResult) {
         details.resultRevision = row.revision;
+        delete details.resultEvidence;
+      }
+      this.rememberLegacyResultReceipt(details);
+      const criteriaChanged = patch.outcome !== undefined || patch.acceptanceCriteria !== undefined || patch.constraints !== undefined;
+      if (criteriaChanged) delete details.resultVerification;
+      if (patch.result !== undefined || suppliedEvidence !== undefined) {
+        const sources = this.completedResultSources(this.project(row));
+        if (!sources.length) delete details.resultVerification;
+        else if (!details.resultVerification || details.result !== previousResult ||
+            stableJson(details.resultEvidence ?? null) !== stableJson(previousEvidence ?? null) ||
+            stableJson(sources) !== stableJson(details.resultVerification.sources)) {
+          // Delivery identity follows native evidence and the operator correction across wording edits.
+          const lineage = this.resultLineage(details,sources);
+          const receiptId = details.legacyResultReceipt?.lineage === lineage
+            ? String(details.legacyResultReceipt.revision) : lineage;
+          details.resultVerification = {revision:row.revision,sources,receiptId};
+        }
       }
       if (state === "completed" && !details.result) throw Error("Assistant task completion requires a result");
       this.db.prepare("UPDATE assistant_tasks SET state=?,details_json=?,revision=revision+1,updated_at=? WHERE id=?")
@@ -379,12 +475,16 @@ export class AssistantTaskStore {
         }
         return correction;
       }
+      if (!assistantWorkerAvailable(this.db,reviewer) ||
+          this.workspace.listDecisions?.({agentId:reviewer.id,status:"pending"}).length) {
+        throw Error("The independent reviewer has outstanding work");
+      }
       const requestId = "assistant-correction-review:" + createHash("sha256").update(worker.id).digest("hex");
       const source = this.correctionSource(owner,correction.sourceId);
       if (!source) throw Error("Exact operator correction is unavailable");
       this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
         requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
-        requests:[{requestId,recipientAgentId:reviewerAgentId,lifetime:{kind:"indefinite"},payload:{
+        requests:[{requestId,recipientAgentId:reviewerAgentId,assistantTaskQueue:true,lifetime:{kind:"indefinite"},payload:{
           assistantTaskId:taskId,assistantTaskRevision:correction.revision,
           reviewedRequestId:worker.id,reviewedRequestVersion:worker.version,
           text:`Review the exact result for task ${taskId}, revision ${correction.revision}. Verify the operator correction, applicable original criteria and evidence independently. Return JSON with accepted true only for a verified result. Otherwise return accepted false and the correction needed.\n\nCriteria: ${JSON.stringify(task.acceptanceCriteria)}\nExact operator correction: ${source.text}\nWorker result: ${result.text}`,
@@ -392,12 +492,32 @@ export class AssistantTaskStore {
       },now);
       const row = this.row(owner,taskId)!;
       const details: Details = JSON.parse(row.details);
+      this.rememberLegacyResultReceipt(details);
       details.corrections!.at(-1)!.reviewRequestId = requestId;
       details.corrections!.at(-1)!.reviewRequired = true;
+      delete details.resultEvidence;
+      delete details.resultVerification;
       this.db.prepare("UPDATE assistant_tasks SET details_json=? WHERE id=?").run(stableJson(details),taskId);
       this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
       return this.get(owner,taskId)!.corrections!.at(-1)!;
     }).immediate();
+  }
+
+  private hasOtherWorkerTask(agentId: string, taskId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM coordination_requests request
+      WHERE request.recipient_agent_id=@agent
+        AND json_extract(request.payload_json,'$.assistantTaskId') IS NOT @task
+        AND (request.state IN ('open','in_progress','waiting_dependency','awaiting_answer') OR request.rowid=(
+          SELECT MAX(recent.rowid) FROM coordination_requests recent WHERE recent.recipient_agent_id=@agent
+        ))
+      UNION ALL SELECT 1 FROM scheduler_runs run
+      WHERE run.agent_id=@agent AND run.status IN ('leased','running') AND NOT EXISTS (
+        SELECT 1 FROM scheduler_run_activations attached
+        JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='request'
+        JOIN coordination_requests request ON request.id=source.source_id AND request.recipient_agent_id=@agent
+        WHERE attached.run_id=run.id AND json_extract(request.payload_json,'$.assistantTaskId')=@task
+      )
+      LIMIT 1`).get({agent:agentId,task:taskId}));
   }
 
   private correctionSource(owner: AssistantTaskOwner, sourceId: string): CommunicationEvent | undefined {
@@ -422,7 +542,8 @@ export class AssistantTaskStore {
           !worker || !result || !source) throw Error("An exact reviewer result requiring changes is needed");
       this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
         requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
-        requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},payload:{
+        requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},
+          ...(this.hasOtherWorkerTask(worker.recipientAgentId,taskId) ? {assistantTaskQueue:true as const} : {}),payload:{
           assistantTaskId:taskId,assistantTaskRevision:correction.revision,
           assistantCorrectionSource:source.eventId,reviewRequestId,reviewVersion:review!.version,
           text:`Address the independent review of task ${taskId}, revision ${correction.revision}. Return the changed result and fresh verification on this Request.\n\nOperator correction: ${source.text}\nReviewer result: ${result.text}`,
@@ -432,6 +553,8 @@ export class AssistantTaskStore {
       const saved = details.corrections!.at(-1)!;
       saved.requestId = requestId;
       delete saved.reviewRequestId;
+      delete details.resultEvidence;
+      delete details.resultVerification;
       this.db.prepare("UPDATE assistant_tasks SET details_json=? WHERE id=?").run(stableJson(details),taskId);
       this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
       return this.get(owner,taskId)!.corrections!.at(-1)!;
@@ -472,13 +595,19 @@ export class AssistantTaskStore {
   }
 
   /** Records a single original operator instruction and admits its exact worker handoff atomically. */
-  correct(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, source: CommunicationEvent, now = new Date().toISOString()): AssistantTask {
+  correct(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, source: CommunicationEvent,
+    now = new Date().toISOString(), resolution?: AssistantCorrectionReceipt["resolution"]): AssistantTask {
     return this.db.transaction(() => {
       this.requireHumanSource(owner, source.eventId);
       const previous = this.get(owner, taskId);
       if (!previous) throw Error("Assistant task unavailable");
       const prior = previous.corrections?.find(item => item.sourceId === source.eventId);
-      if (prior) return previous;
+      if (prior) {
+        if (prior.resolution?.questionId !== resolution?.questionId || prior.resolution?.answerId !== resolution?.answerId) {
+          throw Error("This operator correction already has a different clarification receipt");
+        }
+        return previous;
+      }
       if (this.db.prepare(`SELECT 1 FROM assistant_tasks task, json_each(task.details_json,'$.corrections') receipt
         WHERE task.project_id=? AND task.conversation_id=? AND task.agent_id=?
           AND json_extract(receipt.value,'$.sourceId')=? LIMIT 1`)
@@ -506,12 +635,14 @@ export class AssistantTaskStore {
         candidate.conversationId === owner.conversationId ? candidate : undefined;
       const revision = previous.revision + 1;
       const correction: Correction = {sourceId:source.eventId, previousRevision:expectedRevision, revision,
+        ...(resolution ? {resolution} : {}),
         ...(previous.corrections?.at(-1)?.reviewRequired ? {reviewRequired:true} : {})};
       if (worker) {
         const requestId = "assistant-correction:" + source.eventId;
         this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
           requesterAgentId:owner.agentId,actorScope:"user:local-operator",idempotencyKey:requestId,
           requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},
+            ...(this.hasOtherWorkerTask(worker.recipientAgentId,taskId) ? {assistantTaskQueue:true as const} : {}),
             payload:{assistantTaskId:taskId,assistantTaskRevision:revision,assistantCorrectionSource:source.eventId,
               text:`Apply this exact operator correction to Assistant task ${taskId}, revision ${revision}. Retain its result and verification on this Request. Earlier work remains available as earlier evidence.\n\nObjective: ${previous.outcome}\nCriteria: ${JSON.stringify(previous.acceptanceCriteria)}\nCorrection: ${source.text}`}}],
         }, now);
@@ -526,6 +657,7 @@ export class AssistantTaskStore {
       if (details.feedbackEventIds.length >= 100) throw Error("Assistant task feedback limit reached");
       if (!details.feedbackEventIds.includes(source.eventId)) details.feedbackEventIds.push(source.eventId);
       details.corrections = [...(details.corrections ?? []), correction];
+      delete details.resultVerification;
       details.nextAction = "Review the operator feedback for this task.";
       if (details.result && details.resultRevision === undefined) details.resultRevision = previous.revision;
       this.db.prepare(`UPDATE assistant_tasks SET state='open',details_json=?,revision=?,updated_at=? WHERE id=?`)
@@ -775,11 +907,28 @@ export class AssistantTaskStore {
         continue;
       }
       this.record(watch,observation,now);
+      if (input.event === "terminal" && input.commitment === "follow_through" &&
+          (input.target.kind === "execution" || input.target.kind === "request")) {
+        for (const item of observation.filter(item => item.state === "completed")) {
+          this.db.prepare(`INSERT OR IGNORE INTO assistant_task_watch_evidence
+            (id,watch_id,transition_key,state,reference_id,recorded_at)
+            SELECT ?,e.watch_id,e.transition_key||':delivery-recovery',e.state,e.reference_id,?
+            FROM assistant_task_watch_evidence e JOIN agent_activations a ON a.id=e.activation_id
+            WHERE e.watch_id=? AND e.transition_key=? AND a.state='outcome_unknown'`)
+            .run(randomUUID(),now,watch.id,item.key);
+        }
+      }
       if (input.target.kind === "external" && includeDue && watch.nextCheckAt && watch.nextCheckAt <= now) {
-        this.record(watch,[{key:watch.nextCheckAt,state:"check_due",referenceId:input.target.id}],now);
+        // A queued read checks current state. Missed occurrences do not need their own Runs.
+        const pending = this.db.prepare(`SELECT 1 FROM assistant_task_watch_evidence e
+          LEFT JOIN agent_activations a ON a.id=e.activation_id
+          WHERE e.watch_id=? AND e.state='check_due'
+            AND (e.activation_id IS NULL OR a.state IN ('pending','retry_pending')) LIMIT 1`).get(watch.id);
+        if (!pending) this.record(watch,[{key:watch.nextCheckAt,state:"check_due",referenceId:input.target.id}],now);
+        const dueAt = Date.parse(watch.nextCheckAt);
         const next = input.target.recurrence
           ? this.access.nextExternalCron?.(input.target.recurrence,now) ?? null
-          : new Date(Date.parse(now)+input.target.cadenceMs).toISOString();
+          : new Date(dueAt + (Math.floor((Date.parse(now)-dueAt)/input.target.cadenceMs)+1)*input.target.cadenceMs).toISOString();
         this.db.prepare("UPDATE assistant_task_watches SET next_check_at=? WHERE id=?").run(next,watch.id);
       }
     }

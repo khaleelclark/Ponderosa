@@ -1,5 +1,5 @@
 import { Alert, Box, Stack } from "@mui/material";
-import { Children, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Children, Component, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { afterPaintBackgroundTask } from "../../afterPaintBackgroundTask";
 import { readScrollPosition } from "../../chatState";
@@ -12,6 +12,17 @@ import { ConversationChromeContext } from "../ConversationChromeContext";
 import { composerSurfaceWidth } from "./Composer.styles";
 
 export type ChatSurfaceLayout = "agent" | "project" | "workspace";
+
+// React's snapshot phase is the last point at which the current rows and
+// scrollTop can be read together before a cursor page changes the DOM.
+class ReadingSnapshot extends Component<{beforeLayout(): void; children: ReactNode}> {
+  override getSnapshotBeforeUpdate() {
+    this.props.beforeLayout();
+    return null;
+  }
+  override componentDidUpdate() {}
+  override render() { return this.props.children; }
+}
 
 export function ChatSurface({
   layoutKey,
@@ -67,9 +78,7 @@ export function ChatSurface({
   const revealAll = !initialTranscript || initialTranscript.reveal || savedPosition !== undefined;
   let firstMountedIndex = revealAll ? 0 : Math.max(0, rowIds.length - mountedRows);
   if (!revealAll && sequenceChanged && mountedRows !== Infinity) {
-    // Keep every surviving mounted row until the pre-paint full reveal can use
-    // its real geometry. Directly adding an unseen prefix here would skip the
-    // existing prepend snapshot when the reader is away from the bottom.
+    // Keep surviving rows mounted until the pre-paint full reveal.
     const retained = new Set(initialRows.current!.slice(-mountedRows));
     const firstRetained = rowIds.findIndex(id => retained.has(id));
     firstMountedIndex = Math.max(0, firstRetained);
@@ -80,10 +89,14 @@ export function ChatSurface({
   // that would incorrectly classify a genuine saved zero as following latest.
   const activeFollow = initialTranscript && savedPosition !== undefined && !rowIds.length && follow
     ? { ...follow, storageKey: undefined } : follow;
-  const scroll = useChatScroll(`${layoutKey}:${pendingId ?? ""}:${firstMountedIndex}`, activeFollow, Boolean(assistantChrome?.assistantAgentId));
+  const loadEarlier = () => {
+    if (!history?.hasEarlier || history.loading) return;
+    revealTranscript();
+    history.onLoadEarlier();
+  };
+  const scroll = useChatScroll(`${layoutKey}:${pendingId ?? ""}:${firstMountedIndex}`, activeFollow, Boolean(assistantChrome?.assistantAgentId), loadEarlier);
   const revealTranscript = () => {
     if (!transcriptLoading) return;
-    scroll.preparePrepend();
     flushSync(() => setMountedRows(Infinity));
   };
 
@@ -100,7 +113,6 @@ export function ChatSurface({
     }
     if (!transcriptLoading) return;
     if (sequenceChanged) {
-      scroll.preparePrepend();
       setMountedRows(Infinity);
       return;
     }
@@ -109,7 +121,6 @@ export function ChatSurface({
       setMountedRows(Infinity);
     } else if (rows.getBoundingClientRect().height < container.clientHeight) {
       // Fill the actual viewport before paint. No row-height estimates or spacers.
-      scroll.preparePrepend();
       setMountedRows(count => count + 8);
     }
   }, [revealAll, sequenceChanged, transcriptLoading, firstMountedIndex, mountedRows, scroll.scrollRef]);
@@ -117,9 +128,6 @@ export function ChatSurface({
   useEffect(() => {
     if (!transcriptLoading) return;
     const cancelBatch = afterPaintBackgroundTask(() => {
-      // Capture immediately before this bounded commit, not before a yield in
-      // which the reader could move. The existing scroll hook restores geometry.
-      scroll.preparePrepend();
       flushSync(() => setMountedRows(count => count + 8));
     });
     const findOrSelect = (event: KeyboardEvent) => {
@@ -156,6 +164,7 @@ export function ChatSurface({
   return (
     <Box sx={{ position: "relative", height: "100%", minHeight: 0, minWidth: 0, overflow: "hidden", ...(bottomPanel ? { display: "grid", gridTemplateRows: "minmax(0, 1fr) auto" } : {}) }}>
       <Box sx={{ position: "relative", height: "100%", minHeight: 0, minWidth: 0, overflow: "hidden" }}>
+      <ReadingSnapshot beforeLayout={scroll.beforeLayout}>
       <Stack
         component="section"
         aria-label={label}
@@ -180,6 +189,8 @@ export function ChatSurface({
           minHeight: 0,
           overflowY: "auto",
           overflowX: "hidden",
+          // Native anchoring can lose its reading row when a preview is removed.
+          // Let the bounded row snapshot own the displacement in every engine.
           overflowAnchor: "none",
           overscrollBehavior: "contain",
         }}
@@ -199,19 +210,13 @@ export function ChatSurface({
           }}
         >
           {beforeMessages}
-          <ChatPagination page={history ? {
-            ...history,
-            onLoadEarlier: () => {
-              revealTranscript();
-              scroll.preparePrepend();
-              history.onLoadEarlier();
-            },
-          } : undefined} />
+          <ChatPagination page={history ? { ...history, onLoadEarlier: loadEarlier } : undefined} />
           {initialTranscript ? <div ref={rowsRef} style={{ minWidth: 0 }}>{renderedChildren}</div> : renderedChildren}
           {showOutgoingMessage && !outgoingInTimeline ? <OutgoingMessageRow canonicalCommunicationIds={canonicalCommunicationIds} /> : null}
           {isEmpty && empty ? typeof empty === "string" ? <Alert severity="info">{empty}</Alert> : empty : null}
         </Stack>
       </Stack>
+      </ReadingSnapshot>
       {transcriptLoading ? <span role="status" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)" }}>Loading Chat messages…</span> : null}
       {overlay}
       <ScrollToLatestButton

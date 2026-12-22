@@ -480,6 +480,19 @@ export class BranchStore {
       ...(row.assistant_draft_json ? JSON.parse(row.assistant_draft_json) : {}),
     };
   }
+  stageAssistantDraft(branchId:string, versionId:string, bindingRevisionId:string, assistantAgentId:string):BranchDto {
+    return this.unitTransaction(()=>{
+      const branch=this.getBranch(branchId);
+      if(!branch||branch.enabled||!versionId||!bindingRevisionId||branch.versionId!==versionId||
+        branch.bindingRevisionId!==bindingRevisionId||this.trigger(branchId)?.enabled||
+        this.row('SELECT deleting FROM branches WHERE id=?',branchId)?.deleting)
+        throw new Error('Stage requires the exact published workflow, with the workflow and its trigger disabled.');
+      const existing=this.assistantDraft(branchId);
+      if(existing&&existing.assistantAgentId!==assistantAgentId)throw new Error('Another Assistant owns this draft.');
+      if(!existing)this.run('UPDATE branches SET assistant_author_id=?,assistant_draft_revision=0 WHERE id=?',assistantAgentId,branchId);
+      return this.getBranch(branchId)!;
+    }).immediate();
+  }
   saveAssistantDraft(input:DeployBranchRequest): import('@ponderosa/core').AssistantBranchDraftDto {
     const definition=validateBranchDefinition(input.definition),bindings=validateBranchBindings(input.bindings,definition);
     return this.unitTransaction(()=>{

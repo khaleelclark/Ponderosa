@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, stableJson, type AgentStore, type AssistantTaskStore, type BranchStore } from '@ponderosa/agents';
-import { BUILT_IN_CAPABILITIES, CAPABILITY_IDS, type BranchActivationReviewDto, type DeployBranchRequest } from '@ponderosa/core';
+import { BUILT_IN_CAPABILITIES, CAPABILITY_IDS, resolveCapabilityPolicy, type BranchActivationReviewDto, type DeployBranchRequest } from '@ponderosa/core';
 import { assertBranchEditable, validateLocalBranchDeployment } from './branch-deployment-validation.js';
 import { normalizeTriggerSourceConfig } from './branch-trigger-service.js';
 import { activeChatResourceOwner } from './branch-resource-owner.js';
@@ -9,11 +9,11 @@ type Context = { store: AgentStore; branches: BranchStore; engineAvailable?(id:s
 type Owner = Parameters<AssistantTaskStore['get']>[0];
 type Pins = { branchId: string; versionId: string; bindingRevisionId: string };
 
-export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:string, runId?:string) {
+export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:string, runId?:string, allowOrdinary = false) {
   const {store,branches}=context;
   const branch=branches.getBranch(pins.branchId);
   const draft=branches.assistantDraft(pins.branchId);
-  if(!branch||branch.enabled||!draft||draft.assistantAgentId!==assistantId||draft.definition||
+  if(!branch||branch.enabled||(!draft&&!allowOrdinary)||draft&&(draft.assistantAgentId!==assistantId||draft.definition)||
     !pins.versionId||!pins.bindingRevisionId||branch.versionId!==pins.versionId||branch.bindingRevisionId!==pins.bindingRevisionId||
     !store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(branch.id))
     throw new Error('Review the current published, inactive workflow and binding first.');
@@ -22,7 +22,7 @@ export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:
   const definition=branches.version(branch.id,branch.versionId)!.definition;
   const bindings=branches.bindingRevision(branch.id,branch.bindingRevisionId)!;
   const input:DeployBranchRequest={chatId:branch.chatId,branchId:branch.id,expectedVersionId:branch.versionId,
-    expectedDraftRevision:draft.revision,definition,bindings,idempotencyKey:'review-assistant-draft'};
+    expectedDraftRevision:draft?.revision,definition,bindings,idempotencyKey:'review-assistant-draft'};
   const trigger=validateLocalBranchDeployment(context,input);
   const policies=new CapabilityPolicyStore(store.sqlite);
   const source=policies.resolveForAgent(assistantId,runId);
@@ -51,9 +51,9 @@ export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:
     return {id,name:called.name,versionId:called.versionId,bindingRevisionId:called.bindingRevisionId,policy:policies.resolveForBranch(id)};
   });
   const sourceKind=definition.trigger.kind;
-  const automatic=sourceKind!=='manual'&&Boolean(bindings.triggers?.[definition.trigger.configRef]?.enabled);
   const live=branches.trigger(branch.id);
-  if(live?.enabled||sourceKind!=='manual'&&(!trigger||live?.sourceKind!==sourceKind))
+  const automatic=sourceKind!=='manual'&&Boolean(draft ? bindings.triggers?.[definition.trigger.configRef]?.enabled : live?.enabled);
+  if(draft&&live?.enabled||sourceKind!=='manual'&&(!trigger||live?.sourceKind!==sourceKind))
     throw new Error('The inactive trigger changed.');
   const grants=[
     ...agents.map(agent=>'Agent: '+agent.name+' ('+agent.engine+') · '+agent.root),
@@ -71,17 +71,26 @@ export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:
   const labels=restrictions.map(id=>BUILT_IN_CAPABILITIES.find(entry=>entry.id===id)?.label??id);
   const policyRevisions=[source,destination,...agents.map(agent=>agent.policy),...calls.map(call=>call.policy)]
     .map(policy=>policy.layers.map(layer=>policies.get(layer.scopeKind,layer.scopeId)?.revision??0));
-  const reviewHash=createHash('sha256').update(stableJson({pins,draftRevision:draft.revision,triggerId:live?.id,
-    sourceConfig:trigger?.sourceConfig,automatic,configuration:branches.configuration(branch.id),source,destination,agents,calls,policyRevisions})).digest('hex');
+  // The applying Run rechecks its own policy. Only its ephemeral identity is outside the review.
+  const reviewedSource=runId ? resolveCapabilityPolicy(source.layers.map(layer=>
+    layer.scopeKind==='run' ? {...layer,scopeId:''} : layer)) : source;
+  const reviewHash=createHash('sha256').update(stableJson({pins,draftRevision:draft?.revision,triggerId:live?.id,
+    sourceConfig:trigger?.sourceConfig,automatic,configuration:branches.configuration(branch.id),
+    configurationRevision:store.sqlite.prepare('SELECT configuration_revision FROM branches WHERE id=?').pluck().get(branch.id),
+    source:reviewedSource,destination,agents,calls,policyRevisions})).digest('hex');
   const review:BranchActivationReviewDto={reviewHash,versionId:branch.versionId,bindingRevisionId:branch.bindingRevisionId,
     sourceKind,sourceConfig:trigger?.sourceConfig,automatic,actions,grants,restrictions:labels,results};
   return { branch, review };
 }
 
-export function activateAssistantBranch(context:Context,pins:Pins,assistantId:string,reviewHash:string) {
+export function activateAssistantBranch(context:Context,pins:Pins,assistantId:string,reviewHash:string,runId?:string,allowOrdinary=false) {
   return context.branches.unitTransaction(()=>{
-    const {branch,review}=reviewedAssistantBranch(context,pins,assistantId);
+    const {branch,review}=reviewedAssistantBranch(context,pins,assistantId,runId,allowOrdinary);
     if(review.reviewHash!==reviewHash)throw new Error('Workflow, bindings or access changed. Review again before enabling.');
+    if(branch.assistantDraftRevision===undefined){
+      context.branches.setEnabled(branch.id,true);
+      return context.branches.getBranch(branch.id)!;
+    }
     const normalized=review.automatic&&review.sourceKind!=='manual'
       ? normalizeTriggerSourceConfig(review.sourceKind,review.sourceConfig!) : undefined;
     return context.branches.activateAssistantDraft(branch.id,branch,review.automatic,

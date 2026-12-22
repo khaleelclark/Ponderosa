@@ -233,8 +233,8 @@ async function decodeHttpError(response: Response): Promise<ApiRequestError> {
   return new ApiRequestError(response.status, message, body, retryAfterMs);
 }
 
-export function requestJson<T>(path: string, init?: RequestInit & { foreground?: boolean }, acceptedErrorStatuses: number[] = []): Promise<T> {
-  const { foreground, ...request } = init ?? {};
+export function requestJson<T>(path: string, init?: RequestInit & { foreground?: boolean; yieldToForeground?: boolean }, acceptedErrorStatuses: number[] = []): Promise<T> {
+  const { foreground, yieldToForeground, ...request } = init ?? {};
   const method = (request.method ?? "GET").toUpperCase();
   const read = backgroundRead(method, path.replace(/^\/api\/branches\/engine\//, "/api/"));
   if (foreground || !read) prioritizeForegroundWork();
@@ -251,7 +251,7 @@ export function requestJson<T>(path: string, init?: RequestInit & { foreground?:
     const shared = workspaceActivity
       ? await sharedWorkspaceActivity(path, request.body as string, request.signal ?? undefined)
       : undefined;
-    if (!shared && read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined);
+    if (!shared && read && !foreground) await waitForBackgroundCooldown(request.signal ?? undefined, yieldToForeground);
 
     const response = shared ?? await fetch(`${API_BASE}${path}`, {
       ...request,
@@ -484,7 +484,9 @@ export const realApi = {
   },
 
   getTextReplyStatus(conversationId:string,messageId:string,agentId:string,signal?:AbortSignal):Promise<import("@ponderosa/core").VoiceReplyStatus>{
-    return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/reply-streams/${encodeURIComponent(messageId)}/${encodeURIComponent(agentId)}`,{cache:"no-store",signal});
+    // This exact, cancellable read drives the active reply. Keep shared
+    // Retry-After admission without the local foreground grace period.
+    return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/reply-streams/${encodeURIComponent(messageId)}/${encodeURIComponent(agentId)}`,{cache:"no-store",signal,yieldToForeground:false});
   },
 
   subscribeTextReply(

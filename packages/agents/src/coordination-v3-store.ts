@@ -1,3 +1,4 @@
+import { PRIORITY } from "./coordination-v3-activation.js";
 import { backfillPromptInjectionMembership } from "./prompt-injection-membership.js";
 import { assertCanonicalRefreshDispatch } from "./coordination-v3-canonical-refresh.js";
 import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js";
@@ -1885,8 +1886,7 @@ export class CoordinationV3Store {
   enqueueAssistantTaskWake(input: { projectId: string; agentId: string; conversationId: string; taskId: string; taskRevision: number; sequence: number; now: string }): string {
     return this.createActivation({
       projectId: input.projectId, agentId: input.agentId, scopeKey: `conversation:${input.conversationId}`,
-      // Give ready follow-through a turn ahead of ordinary queued messages, after urgent steering.
-      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: 105,
+      kind: "assistant_task_watch", promptClass: "ordinary", dispatchPolicy: "next_run", priority: PRIORITY.satisfied,
       dedupeKey: `assistant-task:${input.taskId}:${input.sequence}`, sourceKind: "assistant_task", sourceId: input.taskId,
       payload: { taskId: input.taskId, taskRevision: input.taskRevision, instruction: "Read this Assistant task and its native watch evidence using the task tool. Follow through under current permissions only while the task remains open or waiting. Check existing attempts before retrying an effect." },
       now: input.now, externalIntake: true,

@@ -1,6 +1,9 @@
-import { ownedChatPath, projectAgentPath } from "@ponderosa/core";
-import type { AgentStore } from "@ponderosa/agents";
+import { ownedChatPath, projectAgentPath, type AssistantTaskOwner } from "@ponderosa/core";
+import type { AgentStore, AssistantTaskStore } from "@ponderosa/agents";
 import { requestUpdateCommunicationEventId } from "./request-update-communication.js";
+
+export const executionResultKey = (executionId: string, versionId: string, state: string) =>
+  `execution:${executionId}:${versionId}:${state}`;
 
 export const requestResultKey = (requestId: string, version: number) => `request:${requestId}:${version}`;
 
@@ -21,11 +24,27 @@ export function assistantEditorialRequest(store: AgentStore, speaker: string, re
   return store.sqlite.prepare(`SELECT json_extract(task.details_json,'$.outcome') title
     FROM assistant_task_watches watch
     JOIN assistant_tasks task ON task.id=watch.task_id
-    JOIN coordination_requests request ON request.id=watch.target_id
-      AND request.project_id=task.project_id AND request.conversation_id=task.conversation_id
     WHERE watch.target_kind='request' AND watch.target_id=? AND task.agent_id=?
-      AND request.requester_agent_id=task.agent_id AND json_extract(watch.input_json,'$.event')='terminal'
+      AND json_extract(watch.input_json,'$.event')='terminal'
     ORDER BY task.id LIMIT 1`).get(requestId, speaker) as {title: string} | undefined;
+}
+
+/** Watched Requests can be linked in a final reply only with its exact saved result. */
+export function assistantRequestDeliveryKey(store: AgentStore, tasks: AssistantTaskStore | undefined,
+  owner: AssistantTaskOwner, requestId: string, version: number, text: string): string {
+  const sourceKey = requestResultKey(requestId,version);
+  const watched = store.sqlite.prepare(`SELECT DISTINCT task.id FROM assistant_task_watches watch
+    JOIN assistant_tasks task ON task.id=watch.task_id
+    WHERE watch.target_kind='request' AND watch.target_id=? AND task.agent_id=? AND task.project_id=? AND task.conversation_id=?
+      AND json_extract(watch.input_json,'$.event')='terminal'`)
+    .all(requestId,owner.agentId,owner.projectId,owner.conversationId) as Array<{id:string}>;
+  if (!watched.length) return sourceKey;
+  if (watched.length === 1) {
+    const task = tasks?.get(owner,watched[0]!.id);
+    const verified = task?.result === text && tasks?.verifiedResultKey(task,sourceKey);
+    if (verified) return verified;
+  }
+  throw Error("Record the verified current task revision and publish its exact saved result.");
 }
 
 export function assistantWorkLink(chat: {id: string; projectId: string; branchId?: string | null; executionId?: string | null},
@@ -46,7 +65,7 @@ export function requestResultVersion(store: AgentStore, requestId: string, versi
     FROM assistant_status_sources s JOIN coordination_requests r ON r.id=s.source_id
     JOIN coordination_request_updates u ON u.request_id=r.id AND u.resulting_version=s.source_version
       AND u.actor_kind='agent' AND u.actor_id=r.recipient_agent_id
-    WHERE s.source_key=? AND u.kind IN ('completed','blocked','failed')`)
+    WHERE s.source_key=? AND r.version=u.resulting_version AND u.kind IN ('completed','blocked','failed')`)
     .get(requestResultKey(requestId, version)) as {
       projectId: string; chatId: string | null; requesterId: string | null; agentId: string;
       updateId: string; createdAt: string; kind: string; text: string | null; artifactId: string | null; sourceId: string | null;

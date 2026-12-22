@@ -35,3 +35,11 @@ An Agent can use the current Chat, its saved instructions, and authorized histor
 - The **Memory** settings and eligible Chat settings also show forgotten-memory controls. Read the exact scope before acting. If a write or cleanup has an unknown outcome, review the saved hold and lifecycle status before retrying.
 
 Saved facts can be stale. Ask the Agent to distinguish the source and scope of a remembered fact from what you have instructed it to do now. Agent and workflow package transfers have separate memory rules. [Package contents and migration limits](../combined-migration-contract.md)
+
+### Use a preference in Assistant
+
+In a disposable Chat with Local Memory available, ask Assistant to remember a harmless preference, such as “For my sample travel plans, prefer refundable tickets.” In a later turn, ask for two sample options and check whether it used the preference. If you change the standing preference, name the old and new values. For a one-time exception, say it applies only to the current task.
+
+If a correction affects work already in progress, name the assignment as well. Check the saved preference, the assignment's correction and the worker's updated result separately. To retire the preference from ordinary recall, ask Assistant to forget it and check that the operation succeeded. The **Memory** settings provide separate operator controls for permanent deletion.
+
+After a verified private Chat memory update or forget, Assistant can refresh its provider session before the next eligible saved message. This also works after verified session rollovers. Your Assistant and Chat stay the same. Fresh context excludes the retired entry and affected earlier material while the visible Chat history remains available. If the message is held before it reaches the provider, inspect that saved message and its hold reason. Use the recovery or retry action offered for the original input. Check the memory receipt and any worker correction separately. Each can succeed while the next message is still held.

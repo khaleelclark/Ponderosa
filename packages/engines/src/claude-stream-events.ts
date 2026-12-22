@@ -10,8 +10,8 @@ function identity(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 512;
 }
 
-/** Partials remain execution telemetry. Only a matched native result from the
- * explicit host voice tool can arm candidate bytes; the host retains authority. */
+/** Main-thread native text can be a provisional preview. Only a matched
+ * host tool result arms explicit speech, and the host controls publication. */
 export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapContext) => AgentEvent[] {
   let activityTurnId = randomUUID();
   let sessionId: string | undefined;
@@ -23,7 +23,7 @@ export function claudeStreamEventMapper(): (raw: unknown, context?: CodexMapCont
   let paused = false;
   const clear = () => { messageId = undefined; blocks.clear(); bytes = 0; paused = false; };
   const candidate = (id: string, index: number, kind: "start" | "delta" | "complete", text: string): AgentEvent[] =>
-    voiceReady ? [{ type: "response_text", providerTurnId: id, itemId: String(index), phase: "final_answer", kind, text }] : [];
+    [{ type: "response_text", providerTurnId: id, itemId: String(index), phase: voiceReady ? "final_answer" : "unknown", kind, text }];
   const map = (raw: unknown, context: CodexMapContext): AgentEvent[] => {
     const envelope = object(raw);
     if (!envelope) return mapClaudeEvent(raw, context);

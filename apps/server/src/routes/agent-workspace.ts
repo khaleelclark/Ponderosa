@@ -1,7 +1,7 @@
-import { assistantEditorialRequest, assistantProjectTitle, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
+import { assistantEditorialRequest, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
-import {CapabilityPolicyStore,stableJson,type AgentStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_TOOLS,ownedChatPath,projectAgentPath,type ConversationDto,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
+import {CapabilityPolicyStore,stableJson,type AgentStore,type AssistantTaskStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
+import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_MANAGE_TOOL,PONDEROSA_WORKSPACE_TOOLS,canonicalizeProviderText,normalizeAgentRole,ownedChatPath,projectAgentPath,type ConversationDto,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
@@ -9,10 +9,13 @@ import type {OutputAgentApps} from '../output-agent-apps.js';
 import {validatedObject,exactObjectFields} from '../object-validation.js';
 import type {createAssistantChatDeletion} from '../assistant-chat-deletion.js';
 import {activeChatResourceOwner} from '../product-scope.js';
+import {registerAssistantWorkspaceManagement} from './assistant-workspace-management.js';
 
 interface Context {
- store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;outputApps:OutputAgentApps;createChat:ChatCreator;
+ store:AgentStore;tasks:AssistantTaskStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;outputApps:OutputAgentApps;createChat:ChatCreator;
  assistantChatDeletion:ReturnType<typeof createAssistantChatDeletion>;
+ commitAgentDeletion:Parameters<typeof registerAssistantWorkspaceManagement>[1]["commitAgentDeletion"];
+ publishWorkspaceSince(cursor:number):void;
  capabilities:ReadonlyMap<string,AgentMessageCapability>;activeRuns:ReadonlyMap<string,ActiveRun>;
  ownsRun(capability:AgentMessageCapability,run:ActiveRun|undefined):boolean;
  recordCommunication(event:CommunicationEvent):CommunicationEvent;
@@ -48,7 +51,8 @@ export function scanAssistantReport(store:AgentStore,agentId:string,everyMs:numb
       if(owner&&!owner.executionId&&!policies.resolveForChat(row.chatId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)&&
           activeChatResourceOwner(store,'agent',row.agentId)&&!policies.resolveForAgent(row.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)&&
           !reportedAssistantResult(store,agentId,row.sourceKey)&&
-          !(row.kind==='request'&&previouslyProjectedRequestResult(store,agentId,row.sourceKey)))fresh.push(row);
+          !(row.kind==='request'&&(assistantEditorialRequest(store,agentId,row.sourceId) ||
+            previouslyProjectedRequestResult(store,agentId,row.sourceKey))))fresh.push(row);
       if(fresh.length===50)break;
     }
     const sequence=scanned?.sequence??(store.sqlite.prepare('SELECT COALESCE(MAX(sequence),0) sequence FROM assistant_status_sources').get() as {sequence:number}).sequence;
@@ -59,6 +63,7 @@ export function scanAssistantReport(store:AgentStore,agentId:string,everyMs:numb
 /** Workspace actions are a separate host relay, never cross-Chat Communication authority. */
 export function registerAgentWorkspaceActions(app:FastifyInstance,context:Context):void {
  const {store,coordinationV3}=context,policies=new CapabilityPolicyStore(store.sqlite);
+ const manage=registerAssistantWorkspaceManagement(app,context);
  const denied=(ids:readonly string[],id:string)=>ids.includes(id);
  const chatAllowed=(chatId:string,id:string)=>{
   const owner=activeChatResourceOwner(store,'chat',chatId);
@@ -70,7 +75,8 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    const live=()=>{const active=capability&&context.activeRuns.get(capability.agentId);if(!capability||!context.ownsRun(capability,active)||active?.messageCapability!==token||!activeChatResourceOwner(store,'agent',capability.agentId))throw failure('Invalid or expired workspace Run capability',401);};live();
    const cap=capability!,author=store.getAgent(cap.agentId)!;
    const body=validatedObject(request.body,'workspace action'),operation=required(body,'operation'),tool=toolFor(operation);
-   if((tool!==PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL.name&&!PONDEROSA_WORKSPACE_TOOLS.some(t=>t.name===tool))||!cap.availableToolNames.includes(tool))throw failure('Workspace tool unavailable for this Run');
+   if((tool!==PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL.name&&tool!==PONDEROSA_WORKSPACE_MANAGE_TOOL.name&&!PONDEROSA_WORKSPACE_TOOLS.some(t=>t.name===tool))||!cap.availableToolNames.includes(tool))throw failure('Workspace tool unavailable for this Run');
+   if(operation==='manage')return await manage(body,cap,live);
    const authorization={runId:cap.v3SchedulerRunId,agentId:cap.agentId,fencingToken:cap.v3FencingToken};
    const sourceAllows=()=>{live();const ids=policies.resolveForAgent(cap.agentId,cap.runId).restrictedCapabilityIds;
     const id=operation==='create_chat'?CAPABILITY_IDS.workspaceCreateChat:operation==='start_work'?CAPABILITY_IDS.workspaceStartWork:CAPABILITY_IDS.workspaceRead;
@@ -160,9 +166,8 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
       advance();
       if(!fresh.length)return {published:false as const,changes:0,hasMore};
       const text = fresh.map(row => {
-        const task = row.kind === 'request' ? assistantEditorialRequest(store,author.id,row.sourceId) : undefined;
         const chat = store.getConversation(row.chatId);
-        const label = task ? assistantProjectTitle(task.title) : `${chat?.title ?? 'Chat'} / ${store.getAgent(row.agentId)?.title ?? 'Agent'}`;
+        const label = `${chat?.title ?? 'Chat'} / ${store.getAgent(row.agentId)?.title ?? 'Agent'}`;
         const line = `${row.state === 'completed' ? 'Completed' : 'Issue'} — ${label}: ${String(row.text ?? 'Work requires attention').slice(0,300)}`
           .replace(/\s+/gu,' ').replace(/[\\`*_[\]{}<>!#|]/gu,"\\$&");
         const href = row.kind === 'request' && chat && assistantWorkLink(chat,row.agentId,`request:${row.sourceId}`);
@@ -193,6 +198,11 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     if(replay.hash!==payloadHash)throw failure('Workspace action idempotency conflict',409);
     const result=JSON.parse(replay.result);
     if(!result.pending){
+     if(operation==='start_work'&&body.role!==undefined){
+      const assistant=context.outputApps.status().app;
+      if(assistant?.agentId!==author.id||assistant.chatId!==cap.conversationId||sourceAllows().includes(CAPABILITY_IDS.workspaceManage)||!chatAllowed(result.chatId,CAPABILITY_IDS.workspaceManage))
+       throw failure('Workspace management access changed');
+     }
      if(operation==='create_chat'&&(policies.resolveForProduct('interactive').restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceCreateChat)||!activeChatResourceOwner(store,'chat',result.chat.id)))throw failure('Created Chat is unavailable or restricted');
      if(operation==='start_work'&&(!chatAllowed(result.chatId,CAPABILITY_IDS.workspaceStartWork)||!activeChatResourceOwner(store,'agent',result.agentId)||policies.resolveForAgent(result.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)))throw failure('Destination work is unavailable or restricted');
      return {...withLinks(result),replayed:true};
@@ -210,19 +220,27 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     const result={chat,actionId:id,sourceAgentId:accepted.sourceAgentId,sourceRunId:accepted.sourceRunId};
     store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(result),id);return withLinks(result);
    }
-   exactObjectFields(body,['operation','chatId','agentId','title','engine','text','idempotencyKey','steeringInjectionId'],'work request');
+   exactObjectFields(body,['operation','chatId','agentId','title','engine','role','text','idempotencyKey','steeringInjectionId'],'work request');
    const chatId=required(body,'chatId'),chat=store.getConversation(chatId);if(!chat||!chatAllowed(chatId,CAPABILITY_IDS.workspaceStartWork))throw failure('Human destination settings restrict work in this Chat');
    const text=required(body,'text',16000),existing=body.agentId===undefined?undefined:store.getAgent(required(body,'agentId'));
    if(body.agentId!==undefined&&(!existing||existing.conversationId!==chatId||!activeChatResourceOwner(store,'agent',existing.id)||policies.resolveForAgent(existing.id).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)))throw failure('Destination Agent is unavailable or restricted');
    const engine=existing?.activeEngine??required(body,'engine'),title=existing?.title??required(body,'title',240);
-   if(!existing&&sourceAllows().includes(CAPABILITY_IDS.managedAgentCreate))throw failure('Human settings restrict Agent creation');
+   if(!existing&&(sourceAllows().includes(CAPABILITY_IDS.managedAgentCreate)||!chatAllowed(chatId,CAPABILITY_IDS.managedAgentCreate)))throw failure('Human settings restrict Agent creation');
+   let role:string|undefined;
+   if(body.role!==undefined){
+    if(existing)throw failure('Use workspace_manage to change the standing role of an existing Agent',400);
+    const assistant=context.outputApps.status().app;
+    if(assistant?.agentId!==author.id||assistant.chatId!==cap.conversationId||sourceAllows().includes(CAPABILITY_IDS.workspaceManage)||!chatAllowed(chatId,CAPABILITY_IDS.workspaceManage))
+     throw failure('Only the current Assistant with workspace management access can set a new Agent role');
+    role=normalizeAgentRole(canonicalizeProviderText(required(body,'role',32000),coordinationV3.steeringInjectionIds(cap.runId)));
+   }
    if(!context.providerEnabled(engine))throw failure('Selected provider is unavailable',409);
    const result=store.sqlite.transaction(()=>{
     fence();
     let agent=existing;
     if(!agent){
      const creation=store.beginAgentCreationOperation({projectId:chat.projectId,actorScope:`agent:${author.id}:workspace`,kind:'managed',idempotencyKey:id,payloadHash});
-     agent=store.createAgent(chat.projectId,{title,engine,conversationId:chatId},{agentId:author.id,executionId:cap.runId,idempotencyKey,prompt:text});
+     agent=store.createAgent(chat.projectId,{title,engine,conversationId:chatId,...(role?{role}:{})},{agentId:author.id,executionId:cap.runId,idempotencyKey,prompt:text});
      store.addAgentCreationOperationMember(creation.operation.id,agent.id,0);
      store.updateAgentCreationOperation(creation.operation.id,{status:'completed',result:{agentId:agent.id}});
     }

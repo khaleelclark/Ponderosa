@@ -838,11 +838,11 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
     }
     return reply.code(503).send({ error: "Job Radar could not verify the approval. Check the Decision for a receipt before trying again." });
   }
-  if (current.approvalScope?.kind === "assistant_chat_deletion") {
+  if (current.approvalScope?.kind === "assistant_chat_deletion" || current.approvalScope?.kind === "assistant_branch_lifecycle") {
     if (!decisionInProduct(store, current, requestProduct(request))) return reply.code(404).send({ error: "Decision not found" });
     if (!body || (body.skip !== true && body.optionId !== "approve" && body.optionId !== "decline") ||
         Object.keys(body).some(key => key !== "skip" && key !== "optionId")) {
-      return reply.code(400).send({ error: "Approve or decline this exact Chat deletion plan." });
+      return reply.code(400).send({ error: "Approve or decline the exact reviewed plan." });
     }
   }
   if (!body || typeof body !== "object" || Array.isArray(body) ||

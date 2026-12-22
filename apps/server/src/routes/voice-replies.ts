@@ -49,6 +49,10 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       return reply.code(400).send({ error: "invalid voice operation identity" });
     }
     try{localMemoryFor(app)?.beginSpeech(token!);}catch{return reply.code(409).send({error:'Memory changed before voice authorization; start a fresh turn'});}
+    if (run.voiceReply?.nativeSource) {
+      if (run.voiceReply.invalidate()) c.publish(cap.agentId,c.store.appendEvent(cap.agentId,{type:"voice_reply",reply:{...run.voiceReply.snapshot}}));
+      run.voiceReply=undefined;
+    }
     const purpose=args.acknowledgement?"acknowledgement":"answer";
     // Successful exact-source authorization after a new acknowledged steering
     // fence replaces the old stream; persist its invalidation before releasing it.
@@ -116,7 +120,8 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
           !activeChatResourceOwner(c.store, "agent", agentId) || !activeChatResourceOwner(c.store, "conversation", conversationId) ||
           !resourceInProduct(c.store, "agent", agentId, product) || !resourceInProduct(c.store, "conversation", conversationId, product) ||
           memorySessionResetSeq(c.store, agentId) !== exposureSeq || run.validateVoiceReplyCommit?.() !== true) return false;
-      return textReplyRecipientAllowed(stream.snapshot);
+      return (!stream.nativeSource || state === "completed" || run.nativeTextReplyCurrent?.() === true) &&
+        textReplyRecipientAllowed(stream.snapshot);
     } catch { return false; }
   }
 
@@ -170,7 +175,7 @@ export function registerVoiceReplyRoutes(app: FastifyInstance, c: Context): void
       const canonicalReplyEventId = presentation === "text" ? s?.canonicalReplyEventId
         : requiredRecovery?.canonicalReplyEventId ?? steeringRecovery?.satisfiedCommunicationId ?? obligation?.satisfiedCommunicationId
           ?? (recoveryState ? undefined : obligation?.interimCommunicationId);
-      const memoryExposure = await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId)??false},
+      const memoryExposure = await voiceMemoryExposure({...c.memoryPorts,validateMemory:async runId=>localMemoryFor(app)?.speechStatus(runId,presentation)??false},
         { agentId, projectId: chat.projectId, conversationId: id, messageId, runId: t?.runId, sourceKind: reportSource ? "request" : "communication" });
       if (presentation === "text" && s && s.state !== "completed") {
         if (s.state === "failed" || memoryExposure.state === "invalid" ||

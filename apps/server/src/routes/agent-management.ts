@@ -175,6 +175,7 @@ export function registerAgentManagementRoutes(app: FastifyInstance, context: Age
       if (!loadedPlan || loadedPlan.agentId !== owner.id || loadedPlan.conversationId !== capability.conversationId) {
         return reply.code(404).send({ error: "management plan is absent or does not belong to this Agent" });
       }
+      if (loadedPlan.assistantDeletion) return reply.code(403).send({ error: "Use the scoped Assistant workspace deletion operation" });
       let plan: ManagementPlan = loadedPlan;
       if (plan.status === "completed" || plan.appliedAt) return { planId: plan.id, replayed: true, result: plan.result };
       if ((plan.approvalRequired || (plan.deletionPreview && requiresAssistantApproval)) && !plan.approvalDecisionId) {

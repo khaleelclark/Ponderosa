@@ -17,28 +17,70 @@ export interface ChatScrollController {
   showScrollToLatest: boolean;
   onScroll(): void;
   scrollToLatest(): void;
-  preparePrepend(): void;
+  beforeLayout(): void;
 }
 
 export function useChatScroll(
   layoutKey: string,
   follow: ChatFollowLatest = { kind: "latest" },
   protectReadingIntent = false,
+  onReadEarlier?: () => void,
 ): ChatScrollController {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
-  const scrollInput = useRef({ until: 0, away: false });
+  const pendingInput = useRef<{ direction: number; event: Event }>();
   const touching = useRef(false);
   const touchSettling = useRef(false);
   const pendingScroll = useRef<number>();
   const firstLayout = useRef(true);
+  const previousLayoutKey = useRef<string>();
   const restoredStorageKey = useRef<string>();
-  const restoreDistance = useRef<number>();
-  const readingAnchor = useRef<{ id: string; key?: string; offset: number; orderKey?: string }[]>([]);
+  const readingAnchor = useRef<{ node: HTMLElement; id: string; key?: string; offset: number; contentTop: number; orderKey?: string }[]>([]);
+  const indexedRows = useRef<HTMLElement[]>();
+  const previousMotion = useRef(-Infinity);
+  const navigationTarget = useRef<number>();
+  const earlierFrame = useRef<number>();
+  const readEarlier = useRef(onReadEarlier);
+  readEarlier.current = onReadEarlier;
+  const pendingSave = useRef<{ key: string; value: string; timer: number }>();
+
+  const considerEarlier = useCallback((top: number, previousTop: number) => {
+    if (top >= previousTop || top > 320 || navigationTarget.current !== undefined || earlierFrame.current !== undefined) return;
+    earlierFrame.current = requestAnimationFrame(() => {
+      earlierFrame.current = undefined;
+      // Recheck after the current commit. A prepend could have already moved
+      // the anchored viewport away from the threshold before this frame.
+      const region = scrollRef.current;
+      if (region?.clientHeight && navigationTarget.current === undefined &&
+        scrollPosition(region) <= 320 && document.visibilityState === "visible") readEarlier.current?.();
+    });
+  }, []);
   // Keep programmatic position changes from being interpreted as reader intent.
   const position = useRef({ top: 0, height: 0, viewport: 0 });
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
+
+  const clearInput = useCallback(() => {
+    pendingInput.current = undefined;
+    previousMotion.current = -Infinity;
+    touching.current = false;
+    touchSettling.current = false;
+  }, []);
+
+  const acknowledgeInput = useCallback((top: number, previousTop: number) => {
+    const input = pendingInput.current;
+    if (!input) return false;
+    if (input.event.defaultPrevented) {
+      pendingInput.current = undefined;
+      return false;
+    }
+    const direction = Math.sign(top - previousTop);
+    if (!direction || (input.direction && input.direction !== direction)) return false;
+    // A render can run before the compositor delivers the first movement.
+    pendingInput.current = undefined;
+    previousMotion.current = performance.now();
+    return true;
+  }, []);
 
   const recordPosition = (region: HTMLElement) => {
     position.current = { top: scrollPosition(region), height: region.scrollHeight, viewport: region.clientHeight };
@@ -48,75 +90,144 @@ export function useChatScroll(
     const region = scrollRef.current;
     if (!region?.clientHeight || followLatest.current) return;
     const bounds = region.getBoundingClientRect();
-    const rows = [...region.querySelectorAll<HTMLElement>(anchorSelector)].map(node => {
-      const rect = anchorElement(node).getBoundingClientRect();
-      return { id: node.id, key: node.dataset.chatScrollRow, offset: rect.top - bounds.top, bottom: rect.bottom, orderKey: node.dataset.historyOrderKey };
-    });
-    const index = rows.findIndex(row => row.bottom > bounds.top && row.offset < bounds.height);
-    if (index < 0) return;
-    // Store the neighboring offsets as well. A cancelled preview or removed
-    // Decision can disappear before the next layout effect has run.
-    readingAnchor.current = [rows[index]!];
-    for (let distance = 1; distance < rows.length; distance++) {
-      if (rows[index + distance]) readingAnchor.current.push(rows[index + distance]!);
-      if (rows[index - distance]) readingAnchor.current.push(rows[index - distance]!);
+    const rows = indexedRows.current ??= Array.from(region.querySelectorAll<HTMLElement>(anchorSelector))
+      .filter(node => !node.parentElement?.closest(anchorSelector));
+    // Timeline rows are in document order. Find the first visible frame with
+    // logarithmic geometry reads, then keep only nearby replacement anchors.
+    let low = 0, high = rows.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (rows[mid]!.getBoundingClientRect().bottom > bounds.top) high = mid;
+      else low = mid + 1;
     }
+    const top = region.scrollTop;
+    const first = rows[low];
+    readingAnchor.current = !first || first.getBoundingClientRect().top >= bounds.bottom ? [] :
+      [low, low + 1, low - 1, low + 2, low - 2].flatMap(index => {
+        const node = rows[index];
+        if (!node) return [];
+        const offset = anchorElement(node).getBoundingClientRect().top - bounds.top;
+        return [{ node, id: node.id, key: node.dataset.chatScrollRow, offset, contentTop: offset + top, orderKey: node.dataset.historyOrderKey }];
+      });
   }, []);
+
+  const flushSave = useCallback(() => {
+    const pending = pendingSave.current;
+    if (!pending) return;
+    pendingSave.current = undefined;
+    window.clearTimeout(pending.timer);
+    writeChatState(pending.key, pending.value);
+  }, []);
+
+  useLayoutEffect(() => {
+    window.addEventListener("pagehide", flushSave);
+    return () => {
+      window.removeEventListener("pagehide", flushSave);
+      flushSave();
+    };
+  }, [flushSave, follow.storageKey]);
 
   const scrollToLatest = useCallback(() => {
     const element = scrollRef.current;
     if (!element) return;
     followLatest.current = true;
-    scrollInput.current.until = 0;
-    touching.current = false;
-    touchSettling.current = false;
+    clearInput();
+    navigationTarget.current = undefined;
     readingAnchor.current = [];
-    restoreDistance.current = undefined;
+    flushSave();
     scrollChatToBottom(element);
     recordPosition(element);
     if (follow.storageKey) writeChatState(follow.storageKey, JSON.stringify({top:position.current.top, followLatest:true}));
     setShowScrollToLatest(false);
     follow.onPositionChange?.(element, true);
-  }, [follow.onPositionChange, follow.storageKey]);
+  }, [clearInput, follow.onPositionChange, follow.storageKey, flushSave]);
 
-  const preservePosition = useCallback((restoreAnchor = false) => {
+  const updateReadingState = useCallback((region: HTMLElement) => {
+    captureAnchor();
+    setShowScrollToLatest(!followLatest.current);
+    follow.onPositionChange?.(region, followLatest.current);
+    if (!follow.storageKey) return;
+    const reading = readingAnchor.current.find(anchor => anchor.orderKey) ?? readingAnchor.current[0];
+    const value = JSON.stringify(reading && !followLatest.current ? {
+      top: position.current.top,
+      anchor: { messageId: reading.id, orderKey: reading.orderKey ?? "", offset: reading.offset },
+    } : { top: position.current.top, followLatest: followLatest.current });
+    window.clearTimeout(pendingSave.current?.timer);
+    pendingSave.current = { key: follow.storageKey, value, timer: window.setTimeout(flushSave, 180) };
+  }, [captureAnchor, flushSave, follow.onPositionChange, follow.storageKey]);
+
+  const preservePosition = useCallback((layoutChanged = false, restoreIdleDrift = false) => {
     const region = scrollRef.current;
     if (!region?.clientHeight) return;
-    if (touching.current || touchSettling.current) return;
     const previous = position.current;
+    const raw = region.scrollTop;
     const top = scrollPosition(region);
     const resized = previous.viewport !== region.clientHeight || previous.height !== region.scrollHeight;
-    if (!restoreAnchor && !resized && top !== previous.top) return;
-    // A scroll can reach the old end before the resize and scroll handlers run.
-    // With native scroll anchoring disabled, resizing alone cannot move top forward.
-    const previousEnd = previous.height - previous.viewport;
-    if (resized && !restoreAnchor && !followLatest.current && top > previous.top &&
-      (Math.abs(previousEnd - top) <= 1 || atBottom(region))) {
-      scrollToLatest();
-      return;
+    if (!layoutChanged && !resized && !restoreIdleDrift) return;
+    // Rubber-band samples are not scroll commands. A subsequent in-range
+    // frame can apply any remaining displacement against the same snapshot.
+    if (Math.abs(raw - top) > 1) return;
+    const moved = Math.abs(top - previous.top) > .5;
+    const clamped = previous.top > scrollEnd(region) && atBottom(region);
+    const inputActive = moved && !clamped && (acknowledgeInput(top, previous.top) ||
+      !protectReadingIntent || touching.current || touchSettling.current || navigationTarget.current !== undefined);
+    // A keyboard/compositor scroll can reach the old end before the browser
+    // delivers the scroll event that follows an accompanying layout change.
+    const reachedOldEnd = resized && top > previous.top && Math.abs(previous.height - previous.viewport - top) <= 1;
+    if (reachedOldEnd) followLatest.current = true;
+    else if (inputActive) {
+      followLatest.current = atBottom(region);
+      considerEarlier(top, previous.top);
     }
     if (followLatest.current) {
       if (!atBottom(region)) scrollChatToBottom(region);
+      readingAnchor.current = [];
     } else {
       const bounds = region.getBoundingClientRect();
       for (const anchor of readingAnchor.current) {
-        const node = region.querySelector<HTMLElement>(anchor.key
+        const node = region.contains(anchor.node) ? anchor.node : region.querySelector<HTMLElement>(anchor.key
           ? `[data-chat-scroll-row="${CSS.escape(anchor.key)}"]` : `#${CSS.escape(anchor.id)}`);
         if (!node) continue;
-        const delta = anchorElement(node).getBoundingClientRect().top - bounds.top - anchor.offset;
-        if (Math.abs(delta) > .5) region.scrollTop += delta;
-        if (anchor !== readingAnchor.current[0]) captureAnchor();
+        const offset = anchorElement(node).getBoundingClientRect().top - bounds.top;
+        // Compare positions inside the scrollable content. The reader may
+        // have moved before the resize/commit, so keep their live scrollTop.
+        const delta = restoreIdleDrift ? offset - anchor.offset : offset + raw - anchor.contentTop;
+        if (Math.abs(delta) > .5) region.scrollTop = raw + delta;
         break;
       }
     }
     recordPosition(region);
-  }, [captureAnchor, scrollToLatest]);
+    if (layoutChanged || resized) indexedRows.current = undefined;
+    updateReadingState(region);
+  }, [acknowledgeInput, considerEarlier, protectReadingIntent, updateReadingState]);
+
+  const beforeLayout = useCallback(() => {
+    const region = scrollRef.current;
+    if (!region?.clientHeight || follow.readingPosition?.loading) return;
+    if (position.current.height !== region.scrollHeight || position.current.viewport !== region.clientHeight) return;
+    const top = scrollPosition(region);
+    if (Math.abs(region.scrollTop - top) > 1) return;
+    if (top !== position.current.top) {
+      const inputActive = acknowledgeInput(top, position.current.top) ||
+        !protectReadingIntent || touching.current || touchSettling.current || navigationTarget.current !== undefined;
+      if (inputActive) {
+        followLatest.current = atBottom(region);
+        considerEarlier(top, position.current.top);
+        recordPosition(region);
+      }
+    }
+    if (top === position.current.top) captureAnchor();
+  }, [acknowledgeInput, captureAnchor, considerEarlier, follow.readingPosition?.loading, protectReadingIntent]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
     // Hidden Chat tabs have no scroll geometry. Restore when their layout becomes visible.
-    if (!element?.clientHeight || follow.readingPosition?.loading) return;
+    if (!element?.clientHeight || follow.readingPosition?.loading) {
+      clearInput();
+      return;
+    }
     if (follow.storageKey && restoredStorageKey.current !== follow.storageKey) {
+      clearInput();
       restoredStorageKey.current = follow.storageKey;
       const saved = readChatScrollPosition(follow.storageKey);
       if (saved.top !== undefined) {
@@ -127,42 +238,27 @@ export function useChatScroll(
           : saved.top;
         followLatest.current = saved.followLatest ?? (!anchor && atBottom(element));
         if (followLatest.current) scrollChatToBottom(element);
-        setShowScrollToLatest(!followLatest.current);
-        follow.onPositionChange?.(element, followLatest.current);
         firstLayout.current = false;
+        indexedRows.current = undefined;
         recordPosition(element);
-        captureAnchor();
+        updateReadingState(element);
         return;
       }
-    }
-    if (restoreDistance.current !== undefined) {
-      if (!readingAnchor.current.length && !followLatest.current) {
-        element.scrollTop = element.scrollHeight - restoreDistance.current;
-        captureAnchor();
-      }
-      restoreDistance.current = undefined;
     }
     if (firstLayout.current) {
       scrollChatToBottom(element);
       recordPosition(element);
       firstLayout.current = false;
     }
-    preservePosition();
-    if (followLatest.current) {
-      setShowScrollToLatest(false);
-      follow.onPositionChange?.(element, true);
-    }
-  }, [layoutKey, follow.storageKey, follow.readingPosition?.anchor, follow.readingPosition?.loading, preservePosition]);
-
-  useLayoutEffect(() => {
-    if (!follow.readingPosition?.loading && follow.followResizes !== false) preservePosition();
+    if (follow.followResizes !== false || previousLayoutKey.current !== layoutKey) preservePosition(true);
+    previousLayoutKey.current = layoutKey;
   });
 
   useLayoutEffect(() => {
     const element = scrollRef.current, content = contentRef.current;
     if (!element || !content || follow.followResizes === false || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (!follow.readingPosition?.loading) preservePosition();
+      if (!follow.readingPosition?.loading) preservePosition(true);
     });
     observer.observe(content);
     observer.observe(element);
@@ -174,12 +270,14 @@ export function useChatScroll(
     if (!element) return;
     const navigateToMessage = (event: Event) => {
       const requested = (event as CustomEvent<number>).detail;
-      followLatest.current = requested >= element.scrollHeight - element.clientHeight - 1;
-      scrollInput.current = { until: performance.now() + 1000, away: true };
+      navigationTarget.current = requested;
+      followLatest.current = requested >= scrollEnd(element) - 1;
+      clearInput();
       readingAnchor.current = [];
       setShowScrollToLatest(!followLatest.current);
     };
     const preserveReadingPosition = () => {
+      clearInput();
       followLatest.current = false;
       recordPosition(element);
       captureAnchor();
@@ -191,11 +289,11 @@ export function useChatScroll(
       element.removeEventListener(CHAT_MESSAGE_NAVIGATION_EVENT, navigateToMessage);
       element.removeEventListener(CHAT_PRESERVE_READING_POSITION_EVENT, preserveReadingPosition);
     };
-  }, [captureAnchor]);
+  }, [captureAnchor, clearInput]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (!element || !protectReadingIntent) return;
+    if (!element) return;
     let touchY: number | undefined;
     let draggingScrollbar = false;
     let settleTimer: number | undefined;
@@ -203,7 +301,6 @@ export function useChatScroll(
       window.clearTimeout(settleTimer);
       settleTimer = window.setTimeout(() => {
         touchSettling.current = false;
-        preservePosition(true);
       }, 180);
     };
     const endTouch = () => {
@@ -212,17 +309,36 @@ export function useChatScroll(
       touchSettling.current = true;
       settleTouch();
     };
-    const markInput = (away: boolean) => { scrollInput.current = { until: performance.now() + 300, away }; };
+    const markInput = (direction: number, event: Event) => {
+      navigationTarget.current = undefined;
+      const {top, height, viewport} = position.current;
+      if ((direction < 0 && top <= 0) || (direction > 0 && top >= height - viewport - 1)) {
+        pendingInput.current = undefined;
+        return;
+      }
+      pendingInput.current = { direction, event };
+    };
     const wheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.shiftKey || !event.deltaY) return;
-      markInput(event.deltaY < 0);
+      if (event.defaultPrevented || event.ctrlKey || event.shiftKey || !event.deltaY) return;
+      for (const target of event.composedPath()) {
+        if (target === element) break;
+        if (!(target instanceof Element)) continue;
+        const { overflowY, overscrollBehaviorY } = getComputedStyle(target);
+        if ((overscrollBehaviorY === "contain" || overscrollBehaviorY === "none") &&
+          (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden")) {
+          // At a contained edge, neither viewport moves or emits a scroll event.
+          pendingInput.current = undefined;
+          return;
+        }
+      }
+      markInput(Math.sign(event.deltaY), event);
     };
     const keydown = (event: KeyboardEvent) => {
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (event.defaultPrevented || target?.closest("input, textarea, select, [contenteditable=true]")) return;
       if (["ArrowUp", "PageUp", "Home", "ArrowDown", "PageDown", "End"].includes(event.key)) {
-        markInput(["ArrowUp", "PageUp", "Home"].includes(event.key));
-      } else if (event.key === " " && target === element) markInput(event.shiftKey);
+        markInput(["ArrowUp", "PageUp", "Home"].includes(event.key) ? -1 : 1, event);
+      } else if (event.key === " " && target === element) markInput(event.shiftKey ? -1 : 1, event);
     };
     const touchmove = (event: TouchEvent) => {
       const y = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
@@ -230,7 +346,7 @@ export function useChatScroll(
         touching.current = true;
         touchSettling.current = false;
         window.clearTimeout(settleTimer);
-        markInput(y > touchY);
+        markInput(y > touchY ? -1 : 1, event);
       }
       touchY = y;
     };
@@ -240,47 +356,65 @@ export function useChatScroll(
       const bounds = element.getBoundingClientRect();
       if (event.clientX < bounds.right - Math.max(8, element.offsetWidth - element.clientWidth)) return;
       draggingScrollbar = true;
-      markInput(true);
+      markInput(0, event);
     };
     const moveDrag = (event: PointerEvent) => {
-      if (draggingScrollbar && (event.buttons & 1)) markInput(true);
+      if (draggingScrollbar && (event.buttons & 1)) markInput(0, event);
     };
-    const endDrag = () => {
-      if (!draggingScrollbar) return;
+    const endDrag = () => { draggingScrollbar = false; };
+    const cancelDrag = () => { if (draggingScrollbar) resetGesture(); };
+    const resetGesture = () => {
       draggingScrollbar = false;
-      markInput(true);
+      touchY = undefined;
+      window.clearTimeout(settleTimer);
+      clearInput();
+    };
+    const pageHidden = () => { if (document.hidden) resetGesture(); };
+    const settleScroll = (event: Event) => {
+      if (event.target === element) {
+        if (touchSettling.current) settleTouch();
+        return;
+      }
+      const input = pendingInput.current?.event;
+      if (event.target instanceof Element && input?.type === "wheel" &&
+        input.target instanceof Node && event.target.contains(input.target)) pendingInput.current = undefined;
     };
     element.addEventListener("wheel", wheel, { passive: true });
     element.addEventListener("keydown", keydown);
     element.addEventListener("touchstart", startTouch, { passive: true });
     element.addEventListener("touchmove", touchmove, { passive: true });
     element.addEventListener("touchend", endTouch, { passive: true });
-    element.addEventListener("touchcancel", endTouch, { passive: true });
-    element.addEventListener("scroll", settleInertia, { passive: true });
-    function settleInertia() { if (touchSettling.current) settleTouch(); }
+    element.addEventListener("touchcancel", resetGesture, { passive: true });
+    element.addEventListener("scroll", settleScroll, { passive: true, capture: true });
     element.addEventListener("pointerdown", startDrag);
     window.addEventListener("pointermove", moveDrag, { passive: true });
     window.addEventListener("pointerup", endDrag);
-    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("pointercancel", cancelDrag);
+    window.addEventListener("pointerdown", resetGesture, true);
+    window.addEventListener("blur", resetGesture);
+    document.addEventListener("visibilitychange", pageHidden);
     return () => {
       element.removeEventListener("wheel", wheel);
       element.removeEventListener("keydown", keydown);
       element.removeEventListener("touchstart", startTouch);
       element.removeEventListener("touchmove", touchmove);
       element.removeEventListener("touchend", endTouch);
-      element.removeEventListener("touchcancel", endTouch);
-      element.removeEventListener("scroll", settleInertia);
-      window.clearTimeout(settleTimer);
-      touching.current = false;
-      touchSettling.current = false;
+      element.removeEventListener("touchcancel", resetGesture);
+      element.removeEventListener("scroll", settleScroll, true);
+      resetGesture();
       element.removeEventListener("pointerdown", startDrag);
       window.removeEventListener("pointermove", moveDrag);
       window.removeEventListener("pointerup", endDrag);
-      window.removeEventListener("pointercancel", endDrag);
+      window.removeEventListener("pointercancel", cancelDrag);
+      window.removeEventListener("pointerdown", resetGesture, true);
+      window.removeEventListener("blur", resetGesture);
+      document.removeEventListener("visibilitychange", pageHidden);
       if (pendingScroll.current !== undefined) cancelAnimationFrame(pendingScroll.current);
+      if (earlierFrame.current !== undefined) cancelAnimationFrame(earlierFrame.current);
       pendingScroll.current = undefined;
+      earlierFrame.current = undefined;
     };
-  }, [protectReadingIntent, preservePosition]);
+  }, [clearInput]);
 
   const onScroll = useCallback(() => {
     const reconcileScroll = (afterInput: boolean) => {
@@ -288,19 +422,20 @@ export function useChatScroll(
       if (!element?.clientHeight || follow.readingPosition?.loading) return;
       revealChatScrollbar(element);
       const previous = position.current;
-      const touchActive = touching.current || touchSettling.current;
-      if (!touchActive && (previous.viewport !== element.clientHeight || previous.height !== element.scrollHeight)) {
+      if (previous.viewport !== element.clientHeight || previous.height !== element.scrollHeight) {
         preservePosition();
         return;
       }
       const top = scrollPosition(element);
-      if (top === previous.top) return;
-      const input = scrollInput.current;
+      if (top === previous.top || Math.abs(element.scrollTop - top) > 1) return;
       const following = followLatest.current;
-      const hasIntent = (touchActive || performance.now() < input.until) && (!following || input.away);
-      const movedFromAnchor = following ? !atBottom(element) : readingAnchor.current.length > 0;
-      if (protectReadingIntent && movedFromAnchor && !hasIntent) {
-        // Safari can report a compositor scroll before delivering its input.
+      const now = performance.now();
+      const requested = navigationTarget.current;
+      const hasIntent = acknowledgeInput(top, previous.top) || requested !== undefined ||
+        touching.current || touchSettling.current || (!following && now - previousMotion.current < 180);
+      if (protectReadingIntent && (following ? !atBottom(element) : readingAnchor.current.length > 0) && !hasIntent) {
+        // A compositor scroll can precede its first input event. Only repair
+        // an isolated idle move, never movement within an ongoing gesture.
         if (!afterInput) {
           pendingScroll.current ??= requestAnimationFrame(() => {
             pendingScroll.current = undefined;
@@ -308,32 +443,20 @@ export function useChatScroll(
           });
           return;
         }
-        preservePosition(true);
+        preservePosition(false, true);
         return;
       }
-      followLatest.current = atBottom(element) && (following || top > previous.top);
+      previousMotion.current = now;
+      followLatest.current = atBottom(element);
+      if (followLatest.current) readingAnchor.current = [];
       recordPosition(element);
-      setShowScrollToLatest(!followLatest.current);
-      if (followLatest.current) {
-        scrollInput.current.until = 0;
-        readingAnchor.current = [];
-      } else captureAnchor();
-      follow.onPositionChange?.(element, followLatest.current);
-      if (follow.storageKey) {
-        const reading = readingAnchor.current[0];
-        writeChatState(follow.storageKey, reading ? JSON.stringify({
-          top,
-          anchor: { messageId: reading.id, orderKey: reading.orderKey ?? "", offset: reading.offset },
-        }) : JSON.stringify({top, followLatest:followLatest.current}));
-      }
+      updateReadingState(element);
+      if (requested !== undefined) {
+        if (Math.abs(top - Math.min(scrollEnd(element), Math.max(0, requested))) <= 1) navigationTarget.current = undefined;
+      } else considerEarlier(top, previous.top);
     };
     reconcileScroll(false);
-  }, [follow.storageKey, follow.readingPosition?.loading, follow.onPositionChange, captureAnchor, preservePosition, protectReadingIntent]);
-
-  const preparePrepend = useCallback(() => {
-    const element = scrollRef.current;
-    if (element) restoreDistance.current = element.scrollHeight - element.scrollTop;
-  }, []);
+  }, [acknowledgeInput, considerEarlier, follow.readingPosition?.loading, preservePosition, protectReadingIntent, updateReadingState]);
 
   return {
     scrollRef,
@@ -341,6 +464,6 @@ export function useChatScroll(
     showScrollToLatest,
     onScroll,
     scrollToLatest,
-    preparePrepend,
+    beforeLayout,
   };
 }

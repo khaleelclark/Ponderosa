@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
+import { scanAssistantReport } from "../../apps/server/dist/routes/agent-workspace.js";
 import { removeAssistantIntakeSql, removePromptInjectionMembershipSql, restorePreAttentionSchema } from "../shared/pre-0060-state.mjs";
 import { AgentStore, AssistantTaskStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store, WorkspaceStore } from "@ponderosa/agents";
 
@@ -133,6 +134,51 @@ test("Canonical Branch evidence coalesces, survives a missed event, and remains 
   assert.throws(()=>f.tasks.update(f.owner,task.id,task.revision,{state:"open"}),/unavailable/);
 });
 
+test("Interrupted native follow-through gets one durable delivery recovery without repeating the workflow",t=>{
+  const f=fixture(t),task=f.tasks.create(f.owner,f.draft()),{target,gate}=f.execution();
+  f.tasks.watch(f.owner,task.id,{target,event:"terminal",commitment:"follow_through"});
+  f.branches.resolveGate(gate.id,{commandKey:"recover-answer",expectedRevision:gate.revision,decision:"approve"});
+  f.branches.advance();
+  assert.equal(f.tasks.reconcile(),1);
+  function interrupt() {
+    const run=f.coordination.leaseNextRun({workerId:"watch-fixture"});
+    const {runId,injectionId,fencingToken}=run;
+    const authorization={runId,injectionId,fencingToken};
+    f.coordination.preparePromptInjection({...authorization,prompt:"Follow through from the exact watch"});
+    f.coordination.markPromptSubmitted(authorization);
+    assert.equal(f.coordination.failRun({runId,fencingToken,workerId:"watch-fixture",sameRunResumable:false}),"outcome_unknown");
+  }
+  interrupt();
+  f.reopen();
+  assert.equal(f.tasks.reconcile(),1);
+  const saved=f.tasks.get(f.owner,task.id);
+  assert.equal(saved.revision,task.revision);
+  assert.equal(saved.evidence.length,2);
+  assert.equal(f.tasks.currentNativeEvidence(saved,saved.evidence[0]),"completed");
+  assert.equal(saved.evidence[0].referenceId,target.id);
+  assert.equal(f.branches.execution(target.id).state,"completed");
+  interrupt();
+  f.reopen();
+  assert.equal(f.tasks.reconcile(),0);
+  assert.equal(f.wakeRows().length,2);
+});
+
+test("Missed periodic checks coalesce per watch and preserve cadence and other tasks",t=>{
+  const f=fixture(t),first=f.tasks.create(f.owner,f.draft()),second=f.tasks.create(f.owner,f.draft());
+  const target={kind:"external",id:"approved-target",cadenceMs:600000,nextCheckAt:"2026-12-14T12:00:00.000Z"};
+  for (const task of [first,second]) f.tasks.watch(f.owner,task.id,{target,event:"poll",commitment:"notify"},
+    "2026-12-14T11:59:00.000Z");
+  assert.equal(f.tasks.reconcile({includeDue:true,now:"2026-12-14T12:00:00.000Z"}),2);
+  f.reopen();
+  assert.equal(f.tasks.reconcile({includeDue:true,now:"2026-12-14T13:47:00.000Z"}),0);
+  for (const task of [first,second]) {
+    const current=f.tasks.get(f.owner,task.id);
+    assert.equal(current.evidence.filter(e=>e.state==="check_due").length,1);
+    assert.equal(current.watches[0].target.nextCheckAt,"2026-12-14T13:50:00.000Z");
+  }
+  assert.deepEqual(f.wakeRows().map(row=>JSON.parse(row.payload_json).taskId).sort(),[first.id,second.id].sort());
+});
+
 test("Watch reads exclude revoked or foreign evidence, and external cadence only runs on a due sweep",t=>{
   const f=fixture(t);
   const task=f.tasks.create(f.owner,f.draft()),{target,gate}=f.execution();
@@ -243,6 +289,7 @@ test("The Engine's native Decision event enqueues task follow-through with the s
 
 test("Assistant runtime creates an owned task and resumes the exact execution after an operator pause", async t => {
   const {withFixture, until} = await import('../shared/fixture.mjs');
+  let store;
   await withFixture(t, async f => {
     const assistant = f.ok(await f.api('POST', '/api/branches/assistant', {initialize: true})).app;
     f.ok(await f.api('PUT', `/api/branches/output-apps/${assistant.agentId}/schedule`, {
@@ -258,7 +305,9 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
       assert.equal(result.success, true, result.text);
       return JSON.parse(result.text);
     };
-    let taskId, executionId, branchId;
+    let taskId, executionId, branchId, start, originalDelivery, secondExecutionId, secondDelivery, savedOpposite;
+    const approved = 'Exact sample approved.';
+    const rejected = 'The exact sample was rejected.';
     f.plans.set(assistant.agentId, [{run: async (session, input) => {
       const match = input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./);
       assert.ok(match, 'the exact authored source appears in the Assistant input');
@@ -275,7 +324,7 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
           edges:[], controls:[], policy:{maxConcurrentExecutions:1, failure:{action:'stop'}}},
         bindings:{agents:{}, directories:{}}});
       const saved=await call(session,'ponderosa_branches',{operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:'publish-sample'});
-      const start = {operation:'test', branchId, versionId:saved.versionId,
+      start = {operation:'test', branchId, versionId:saved.versionId,
         bindingRevisionId:saved.bindingRevisionId, input:'review sample', idempotencyKey:'run-sample', taskId};
       const refused = await session.tool('ponderosa_branches', {...start, taskId:randomUUID()});
       assert.equal(refused.success, false);
@@ -301,6 +350,8 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
     assert.ok(waiting.evidenceLinks.some(link => new URL(link.href, 'http://localhost').searchParams.get('execution') === executionId));
 
     const patch = (action, revision) => f.api('PATCH', listPath + '/' + taskId, {action, revision}, headers);
+    assert.equal(waiting.phase,'decision');
+    assert.ok(waiting.evidenceLinks.some(link => link.label==='Open workflow decision' && link.href.includes('step=')));
     const paused = f.ok(await patch('pause', waiting.revision)).task;
     assert.equal(paused.state, 'paused');
     assert.equal((await patch('cancel', waiting.revision)).status, 409);
@@ -323,30 +374,169 @@ test("Assistant runtime creates an owned task and resumes the exact execution af
       assert.ok(task.evidence.some(evidence => evidence.state === 'completed' && evidence.referenceId === executionId));
       const result = await call(session, 'ponderosa_branches', {operation:'execution', branchId, executionId});
       assert.equal(result.execution.state, 'completed');
-      await call(session, 'ponderosa_assistant_task', {operation:'update', taskId, revision:task.revision,
-        patch:{state:'completed', result:'Exact sample approved.'}});
+      const closeTask = {operation:'update', taskId, revision:task.revision,
+        patch:{state:'completed', result:'Exact sample approved.'}};
+      const undelivered = await session.tool('ponderosa_assistant_task', closeTask);
+      assert.equal(undelivered.success,false,'A completed Branch is still internal evidence');
+      assert.match(undelivered.text,/Publish the verified current native result/);
       const evidence = task.evidence.find(item => item.referenceId === executionId);
       const notice = {operation:'notify', taskId, evidenceId:evidence.id, text:'Exact sample approved.'};
+      const progressText = 'The workflow is done. I will report the verified result after review.';
+      const progress = await call(session, 'ponderosa_assistant_task', {...notice,text:progressText});
+      assert.equal((await call(session, 'ponderosa_assistant_task', {operation:'get',taskId})).deliveries.length,0);
+      assert.equal((await session.tool('ponderosa_assistant_task',closeTask)).success,false);
+      const {task:verified} = await call(session, 'ponderosa_assistant_task', {...closeTask,patch:{result:notice.text}});
+      assert.equal((await call(session, 'ponderosa_assistant_task', {...notice,text:progressText})).communicationEventId,progress.communicationEventId);
+      // Seed the previous format before its first delivery, using the real ledger and publisher.
+      store.sqlite.prepare("UPDATE assistant_tasks SET details_json=json_remove(details_json,'$.resultVerification.receiptId') WHERE id=?").run(taskId);
       const first = await call(session, 'ponderosa_assistant_task', notice);
+      assert.notEqual(first.communicationEventId,progress.communicationEventId);
       const replay = await call(session, 'ponderosa_assistant_task', notice);
       assert.equal(first.replayed, false);
+      originalDelivery = first.communicationEventId;
+      store.sqlite.prepare("UPDATE runtime_communications SET payload_json=json_remove(payload_json,'$.assistantResultText') WHERE id=?").run(originalDelivery);
+      assert.equal(originalDelivery,`assistant-watch-task-result:${taskId}:${verified.resultVerification.revision}`);
       assert.equal(replay.replayed, true);
       assert.equal(first.communicationEventId, replay.communicationEventId);
+      const reported = await call(session, 'ponderosa_assistant_task', {operation:'get', taskId});
+      assert.equal(reported.deliveries[0].communicationEventId, first.communicationEventId);
+      const changed = await session.tool('ponderosa_assistant_task', {...closeTask,revision:verified.revision,
+        patch:{state:'completed',result:'Different result never published.'}});
+      assert.equal(changed.success,false);
+      const reread = await call(session, 'ponderosa_assistant_task', {operation:'get',taskId});
+      assert.equal(reread.task.revision,verified.revision);
     }}]);
     f.ok(await patch('resume', paused.revision));
-    const completed = await until(async () => {
-      const task = await get();
-      return task?.state === 'completed' && task;
-    }, 'Assistant completion from persisted evidence');
-    assert.equal(completed.result, 'Exact sample approved.');
-    const history = await until(async () => {
-      const detail = await f.detail(assistant.agentId, '/api/branches/engine');
-      return detail.messages.some(message => message.text.startsWith('Exact sample approved.')) && detail;
-    }, 'canonical Assistant reply');
-    const updates = history.messages.filter(message => message.text.startsWith('Exact sample approved.'));
-    assert.equal(updates.length, 1);
-    assert.ok(updates[0].text.includes('execution=' + executionId));
-  });
+    await until(() => originalDelivery,'first delivery');
+    await f.settled(assistant.agentId, [], '/api/branches/engine');
+    await f.reopen();
+    const reworded = 'The exact sample was approved.';
+    f.plans.set(assistant.agentId, [{run: async session => {
+      const {task,deliveries} = await call(session, 'ponderosa_assistant_task', {operation:'get',taskId});
+      assert.equal(deliveries[0].communicationEventId,originalDelivery);
+      assert.equal(deliveries[0].result,approved);
+      const evidence = task.evidence.find(item => item.referenceId === executionId && item.state === 'completed');
+      const {task:edited} = await call(session, 'ponderosa_assistant_task', {operation:'update',taskId,
+        revision:task.revision,patch:{result:reworded}});
+      assert.equal(edited.result,reworded);
+      const replay = await call(session, 'ponderosa_assistant_task', {
+        operation:'notify',taskId,evidenceId:evidence.id,text:edited.result,
+      });
+      assert.deepEqual(replay,{communicationEventId:originalDelivery,replayed:true});
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',{operation:'notify',taskId,
+        evidenceId:evidence.id,text:approved}),{communicationEventId:originalDelivery,replayed:true});
+      const criteria = ['Review the result and its recorded gate decision'];
+      const refusedCriteria = await session.tool('ponderosa_assistant_task', {operation:'update',taskId,
+        revision:edited.revision,patch:{acceptanceCriteria:criteria}});
+      assert.equal(refusedCriteria.success,false,'Foreground authority cannot rewrite the human acceptance criteria');
+      const owner = {agentId:assistant.agentId,projectId:assistant.projectId,conversationId:assistant.chatId};
+      const workspace = new WorkspaceStore(f.dataDir);
+      let reviewed;
+      try {
+        const taskStore = new AssistantTaskStore(store,new CoordinationV3Store(store.sqlite),workspace,{
+          isAssistant: candidate => candidate.agentId === owner.agentId,
+        });
+        // Exercise invalidation after a criteria revision in the store fixture, separately from provider authority.
+        reviewed = taskStore.update(owner,taskId,edited.revision,{acceptanceCriteria:criteria});
+      } finally {
+        workspace.close();
+      }
+      const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:reviewed.result};
+      assert.equal((await session.tool('ponderosa_assistant_task',notice)).success,false,'edited criteria require fresh verification');
+      const {task:reverified} = await call(session, 'ponderosa_assistant_task', {operation:'update',taskId,
+        revision:reviewed.revision,patch:{result:reviewed.result}});
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',{...notice,text:reverified.result}),
+        {communicationEventId:originalDelivery,replayed:true},'criteria edits alone do not create new evidence');
+      const {task:opposite} = await call(session,'ponderosa_assistant_task',{operation:'update',taskId,
+        revision:reverified.revision,patch:{result:rejected}});
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',{...notice,text:rejected}),
+        {communicationEventId:originalDelivery,replayed:true});
+      savedOpposite = opposite.revision;
+    }}]);
+    f.ok(await f.api('POST',agentPath + '/messages',{text:'Recheck the first receipt.',idempotencyKey:randomUUID()}));
+    await until(() => savedOpposite,'opposite wording saved as a draft');
+    await f.settled(assistant.agentId, [], '/api/branches/engine');
+    const previousConnection = store.sqlite;
+    await f.reopen();
+    assert.equal(previousConnection.open,false,'The fixture releases every reference before readmission');
+    f.plans.set(assistant.agentId, [{run: async session => {
+      const {task,deliveries} = await call(session,'ponderosa_assistant_task',{operation:'get',taskId});
+      assert.equal(task.revision,savedOpposite);
+      assert.equal(task.result,rejected);
+      assert.equal(deliveries[0].result,approved);
+      const evidence = task.evidence.find(item => item.referenceId === executionId && item.state === 'completed');
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',{operation:'notify',taskId,
+        evidenceId:evidence.id,text:approved}),{communicationEventId:originalDelivery,replayed:true});
+      const denied = await session.tool('ponderosa_assistant_task',{operation:'update',taskId,
+        revision:task.revision,patch:{state:'completed'}});
+      assert.equal(denied.success,false);
+      assert.match(denied.text,/Restore the exact delivered result/);
+      assert.equal((await call(session,'ponderosa_assistant_task',{operation:'get',taskId})).task.revision,savedOpposite);
+      // Start a distinct execution on the same task and version, requiring a fresh decision.
+      const result = await call(session, 'ponderosa_branches', {...start,idempotencyKey:'run-second-sample'});
+      secondExecutionId = result.executionId;
+    }}]);
+    f.ok(await f.api('POST',agentPath + '/messages',{text:'Recheck the receipt and run another sample.',idempotencyKey:randomUUID()}));
+    await until(() => secondExecutionId, 'distinct verified source admitted');
+    assert.notEqual(secondExecutionId,executionId);
+    const secondGate = await until(async () => {
+      const response = f.ok(await f.api('GET', '/api/branch-executions/' + secondExecutionId));
+      return response.gates.find(gate => gate.state === 'waiting');
+    },'second exact sample gate');
+    f.plans.set(assistant.agentId, [{run: async session => {
+      const {task,deliveries} = await call(session, 'ponderosa_assistant_task', {operation:'get',taskId});
+      assert.equal(deliveries.length,0,'the earlier receipt cannot cover newly completed evidence');
+      const evidence = task.evidence.find(item => item.referenceId === secondExecutionId && item.state === 'completed');
+      const result = 'Both exact samples were approved.';
+      const {task:verified} = await call(session, 'ponderosa_assistant_task', {operation:'update',taskId,
+        revision:task.revision,patch:{result}});
+      const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:result};
+      const receipt = await call(session,'ponderosa_assistant_task',notice);
+      assert.equal(receipt.replayed,false);
+      assert.notEqual(receipt.communicationEventId,originalDelivery);
+      const {task:revised} = await call(session,'ponderosa_assistant_task',{operation:'update',taskId,
+        revision:verified.revision,patch:{result:'The two exact samples were approved.'}});
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',{...notice,text:revised.result}),
+        {communicationEventId:receipt.communicationEventId,replayed:true});
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',notice),
+        {communicationEventId:receipt.communicationEventId,replayed:true},'an exact retry cannot become progress');
+      const {task:restored} = await call(session,'ponderosa_assistant_task',{operation:'update',taskId,
+        revision:revised.revision,patch:{result}});
+      await call(session,'ponderosa_assistant_task',{operation:'update',taskId,
+        revision:restored.revision,patch:{state:'completed'}});
+      secondDelivery = receipt.communicationEventId;
+    }}]);
+    f.ok(await f.api('POST', '/api/branch-gates/' + secondGate.id + '/resolve',
+      {commandKey:'approve-second-sample',expectedRevision:secondGate.revision,decision:'approve'}));
+    await until(() => secondDelivery, 'final receipt for distinct verified evidence');
+    assert.equal((await get()).state,'completed');
+    assert.equal((await get()).result,'Both exact samples were approved.');
+    await f.settled(assistant.agentId, [], '/api/branches/engine');
+    await f.reopen();
+    const previousRuns = (await f.detail(assistant.agentId,'/api/branches/engine')).runs.map(run => run.id);
+    f.plans.set(assistant.agentId, [{run: async session => {
+      const {task,deliveries} = await call(session,'ponderosa_assistant_task',{operation:'get',taskId});
+      assert.equal(deliveries[0].communicationEventId,secondDelivery);
+      const firstEvidence = task.evidence.find(item => item.referenceId === executionId && item.state === 'completed');
+      const retry = {operation:'notify',taskId,evidenceId:firstEvidence.id,text:approved};
+      const missing = await session.tool('ponderosa_assistant_task',{...retry,evidenceId:randomUUID()});
+      assert.equal(missing.success,false);
+      assert.match(missing.text,/Exact current watch evidence/);
+      assert.deepEqual(await call(session,'ponderosa_assistant_task',retry),
+        {communicationEventId:originalDelivery,replayed:true});
+      assert.equal((await call(session,'ponderosa_assistant_task',{operation:'get',taskId})).deliveries[0].communicationEventId,
+        secondDelivery,'a historical retry does not change the current receipt');
+    }}]);
+    f.ok(await f.api('POST',agentPath + '/messages',{text:'Retry the original sample receipt.',idempotencyKey:randomUUID()}));
+    await f.settled(assistant.agentId, previousRuns, '/api/branches/engine');
+    const history = (await f.detail(assistant.agentId,'/api/branches/engine')).messages;
+    const finals = history.filter(message => message.communicationEventId?.startsWith('assistant-watch-task-result:'));
+    assert.deepEqual(finals.map(message => message.communicationEventId).sort(),[originalDelivery,secondDelivery].sort());
+    assert.ok(finals.find(message => message.communicationEventId === originalDelivery).text.includes('execution=' + executionId));
+    assert.ok(finals.find(message => message.communicationEventId === secondDelivery).text.includes('execution=' + secondExecutionId));
+    assert(!history.some(message => [reworded,rejected,'The two exact samples were approved.'].some(text => message.text.startsWith(text))));
+    assert.equal(history.filter(message => message.text.startsWith(approved)).length,1);
+  }, {storeFactory: directory => (store = new AgentStore(directory))});
 });
 
 test("Scheduled sweep wakes an actionable revision once and leaves quiet and waiting tasks alone", t => {
@@ -502,7 +692,12 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
       assert.equal(second.dispatch,'queued');
       assert.equal(f.ok(await intake('Compare train options','trains-once')).task.id,second.id);
       assert.equal((await intake('Replace the train request','trains-once')).status,409);
-      assert.ok((await tasks()).some(task => task.id === first.id && task.dispatch === 'working'));
+      const activeTasks = await tasks();
+      const working = activeTasks.find(task => task.id === first.id);
+      assert.equal(working.dispatch,'working');
+      assert.equal(working.phase,'running');
+      assert.equal(working.workerRunIds.length,1);
+      assert.equal(activeTasks.find(task => task.id === second.id).phase,'capacity');
       assert.equal(f.turns.length,2,'at capacity the new assignment is saved without starting or steering a turn');
       assert.equal(f.steers.length,0);
       const feedbackPath = path + '/' + second.id + '/feedback';
@@ -528,7 +723,7 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         });
       const updates = await until(async () => {
         const detail = await f.detail(rootId, '/api/branches/engine');
-        const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
+        const saved = detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-task-result:'));
         assert(!detail.messages.some(message=>message.communicationEventId?.startsWith('request-update-')));
         return saved.some(message=>message.text.includes('Flight evidence collected.')) &&
           saved.some(message=>message.text.includes('Controlled worker result')) && saved;
@@ -536,9 +731,13 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
       assert.equal(updates.filter(message=>message.text.includes('Flight evidence collected.')).length,1);
       assert.equal(updates.filter(message=>message.text.includes('Controlled worker result')).length,1);
       const dispositions=store.sqlite.prepare(`SELECT source_key,communication_id FROM assistant_report_sources
-        WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-watch-update:%'`).all(rootId);
+        WHERE speaker_agent_id=? AND communication_id LIKE 'assistant-watch-task-result:%'`).all(rootId);
       assert.equal(dispositions.length,2);
-      assert(dispositions.every(item=>/^request:assistant-assignment:.*:\d+$/.test(item.source_key)));
+      assert(dispositions.every(item=>/^task-result:.*:[a-f0-9]{64}$/.test(item.source_key)));
+      assert(dispositions.every(item => {
+        const payload = new CoordinationV3Store(store.sqlite).runtimeCommunication(item.communication_id).payload.assistantWatch;
+        return payload.resultKey === item.source_key && /^request:assistant-assignment:.*:\d+$/.test(payload.sourceKey);
+      }));
       const firstId = await held;
       const secondId = f.turns.find(turn=>turn.agentId!==rootId && turn.input.prompt.includes('Compare train options')).agentId;
       for (const id of [rootId,firstId,secondId]) await f.settled(id, [], '/api/branches/engine');
@@ -603,8 +802,24 @@ test("new Assistant assignments acknowledge at capacity and lease independently 
         const saved = requestResults.find(item=>item.state==='completed'&&item.text);
         const evidence = task.evidence.find(item=>item.referenceId===saved?.requestId);
         if (!evidence || task.state==='completed') continue;
-        await call({operation:'update',taskId,revision:task.revision,patch:{state:'completed',result:saved.text}});
-        await call({operation:'notify',taskId,evidenceId:evidence.id,text:saved.text});
+        const scan = scanAssistantReport(store,rootId,0,new CapabilityPolicyStore(store.sqlite));
+        assert.ok(!scan.fresh.some(source=>source.sourceKey===`request:${saved.requestId}:${saved.version}`),
+          'The background digest cannot publish a watched internal handoff');
+        const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:saved.text};
+        const resultEvidence = {requestId:saved.requestId,version:saved.version};
+        const wrong = await session.tool('ponderosa_assistant_task', {operation:'update',taskId,revision:task.revision,
+          patch:{resultEvidence:{...resultEvidence,version:saved.version+1}}});
+        assert.equal(wrong.success,false);
+        assert.equal((await call({operation:'get',taskId})).task.revision,task.revision);
+        const {task:verified} = await call({operation:'update',taskId,revision:task.revision,patch:{resultEvidence}});
+        assert.deepEqual(verified.resultEvidence,resultEvidence);
+        assert.equal(verified.result,saved.text);
+        await call({operation:'update',taskId,revision:verified.revision,patch:{progress:'Verified the retained worker output.'}});
+        const {task:reread} = await call({operation:'get',taskId});
+        assert.deepEqual(reread.resultEvidence,resultEvidence);
+        assert.deepEqual(reread.resultVerification,verified.resultVerification);
+        await call(notice);
+        await call({operation:'update',taskId,revision:reread.revision,patch:{state:'completed'}});
       }
     }};
   }});
@@ -695,7 +910,7 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       releaseSecond();
       const replies=await until(async()=>{
         const detail=await f.detail(assistantId,'/api/branches/engine');
-        const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-update:'));
+        const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-task-result:'));
         return updates.length===2 && detail.messages;
       },'two verified result notices');
       const runs=(await f.detail(assistantId,'/api/branches/engine')).runs;
@@ -744,8 +959,10 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
           const evidence=task.evidence.find(item=>item.referenceId===execution.id);
           assert(evidence);
           const result='Verified: '+task.outcome;
-          await taskTool({operation:'update',taskId,revision:task.revision,patch:{state:'completed',result}});
+          await taskTool({operation:'update',taskId,revision:task.revision,patch:{result}});
           await taskTool({operation:'notify',taskId,evidenceId:evidence.id,text:result});
+          const {task:published} = await taskTool({operation:'get',taskId});
+          await taskTool({operation:'update',taskId,revision:published.revision,patch:{state:'completed'}});
         }
         return;
       }
@@ -1233,8 +1450,19 @@ for (const longResult of [false, true]) test(`STRESS716-STEER revision receipts 
   f.coordination.coordinate({projectId:f.owner.projectId,conversationId:f.owner.conversationId,requesterAgentId:f.owner.agentId,
     actorScope:'user:local-operator',idempotencyKey:oldId,requests:[{requestId:oldId,recipientAgentId:worker.id,
       lifetime:{kind:'indefinite'},payload:{text:'Original rent',assistantTaskId:rent.id,assistantTaskRevision:rent.revision}}]});
-  const complete = (requestId,actorId,text) => f.coordination.updateRequest({requestId,updateId:randomUUID(),
-    actor:{kind:'agent',id:actorId},kind:'completed',payload:{text}});
+  const complete = (requestId,actorId,text) => {
+    const lease = f.coordination.leaseNextRun({workerId:'exact-result-fixture',
+      excludedAgentIds:[worker.id,reviewer.id,f.owner.agentId].filter(id=>id!==actorId)});
+    assert.equal(lease.agentId,actorId);
+    assert(lease.activations.some(activation=>activation.payload.requestId===requestId));
+    f.coordination.markRunStarted(lease.runId,lease.fencingToken);
+    f.coordination.preparePromptInjection({...lease,prompt:'Exact fixture Request'});
+    f.coordination.markPromptSubmitted(lease);
+    f.coordination.acknowledgePromptInjection(lease);
+    f.coordination.updateRequest({requestId,updateId:randomUUID(),
+      actor:{kind:'agent',id:actorId},kind:'completed',payload:{text}});
+    f.coordination.completeRun(lease.runId,lease.fencingToken);
+  };
   complete(oldId,worker.id,'Rent 700');
   const earlier = f.tasks.update(f.owner,rent.id,rent.revision,{result:'Rent 700',state:'completed'});
   const source = f.store.getCommunicationEvent(f.owner.projectId,f.human('Use rent 716'));
@@ -1254,6 +1482,11 @@ for (const longResult of [false, true]) test(`STRESS716-STEER revision receipts 
   f.coordination.markRunStarted(lease.runId,lease.fencingToken);
   const authorization = {runId:lease.runId,agentId:f.owner.agentId,fencingToken:lease.fencingToken};
   assert.throws(()=>f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,worker.id,authorization),/independent/);
+  const occupied = f.coordination.coordinate({projectId:f.owner.projectId,conversationId:f.owner.conversationId,
+    requesterAgentId:f.owner.agentId,actorScope:'user:local-operator',idempotencyKey:randomUUID(),
+    requests:[{recipientAgentId:reviewer.id,lifetime:{kind:'indefinite'},payload:{text:'Separate review already assigned'}}]});
+  assert.throws(()=>f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization),/outstanding work/);
+  complete(occupied.requestIds[0],reviewer.id,'Other review settled');
   const firstReview = f.tasks.reviewCorrection(f.owner,rent.id,saved.revision,reviewer.id,authorization);
   const reviewRequest = f.coordination.getRequest(firstReview.reviewRequestId);
   assert.equal(reviewRequest.payload.reviewedRequestId,receipt.requestId);
@@ -1285,9 +1518,10 @@ for (const longResult of [false, true]) test(`STRESS716-STEER revision receipts 
   assert.deepEqual(f.tasks.get(f.owner,music.id),music);
 });
 
-test("STRESS716-STEER ordinary Send only applies the uniquely named correction", {timeout:30_000}, async t => {
+test("STRESS716-STEER ordinary Send proposals require exact operator correction authority", {timeout:30_000}, async t => {
   const {withFixture,until} = await import('../shared/fixture.mjs');
   let store;
+  const interpreted = [];
   await withFixture(t,async f=>{
     const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     f.ok(await f.api('PUT','/api/branches/output-apps/'+root.agentId+'/schedule',{
@@ -1296,7 +1530,7 @@ test("STRESS716-STEER ordinary Send only applies the uniquely named correction",
     f.ok(await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:5}));
     const path = '/api/branches/assistant/tasks';
     const headers = {'x-ponderosa-assistant':root.agentId};
-    const ordinary = text => f.api('POST','/api/branches/engine/agents/'+root.agentId+'/messages',{text,idempotencyKey:randomUUID()});
+    const ordinary = text => f.api('POST','/api/branches/engine/agents/'+root.agentId+'/messages',{text,idempotencyKey:randomUUID(),effort:""});
     f.ok(await ordinary('Keep this foreground question open'));
     await until(()=>f.turns.some(turn=>turn.agentId===root.agentId),'foreground in progress');
     for (const [name,key] of [['Rent calculator','rent-assignment'],['Desk plan','desk-assignment'],['Music cue','music-assignment']]) {
@@ -1305,6 +1539,7 @@ test("STRESS716-STEER ordinary Send only applies the uniquely named correction",
     await until(()=>f.turns.length>=4,'all three jobs started');
     const list = () => f.api('GET',path,undefined,headers).then(f.ok).then(x=>x.tasks);
     const baseline = (await list()).map(({id,revision})=>({id,revision}));
+    let sourceId;
     const send = async text => {
       const {communicationEventId} = f.ok(await ordinary(text));
       const lookup = store.sqlite.prepare(`SELECT json_extract(a.payload_json,'$.assistantDisposition') disposition,
@@ -1312,11 +1547,53 @@ test("STRESS716-STEER ordinary Send only applies the uniquely named correction",
         FROM agent_activations a JOIN activation_sources s ON s.activation_id=a.id
         JOIN runtime_communications r ON r.id=s.source_id
         WHERE json_extract(r.payload_json,'$.communication.eventId')=? AND a.kind='human_message'`);
-      return until(()=>{const row=lookup.get(communicationEventId);return row?.disposition && row;},'one-Send intake disposition');
+      sourceId = communicationEventId;
+      return until(()=>{
+        const rows = lookup.all(communicationEventId);
+        assert.equal(rows.length,1,'one durable source activation');
+        return rows[0]?.disposition && rows[0];
+      },'one-Send intake disposition');
     };
-    assert.deepEqual(await send('Use 716 for that one'),{disposition:'conversation',clarification:1});
+    const blockedBeforeForeground = async () => {
+      const rent = (await list()).find(task=>task.outcome==='Rent calculator');
+      const blocked = await f.sessions.get(root.agentId).tool('ponderosa_assistant_task',{operation:'correct',
+        taskId:rent.id,revision:rent.revision,sourceEventId:sourceId});
+      assert.equal(blocked.success,false);
+      assert.match(blocked.text,/current foreground input/);
+    };
+    assert.deepEqual(await send('Stop Rent calculator.'),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes('Stop Rent calculator.'),false,'native Stop bypasses interpretation');
+    assert.deepEqual(await send('Rent calculator status.'),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes('Rent calculator status.'),false,'an exact task status check belongs in the foreground');
+    const decisionChoice = 'Choose approve for Decision fixture-decision';
+    assert.deepEqual(await send(decisionChoice),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes(decisionChoice),false,'an exact Decision choice belongs in the foreground');
+    assert.deepEqual(await send('Change of plans: stop Rent calculator.'),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes('Change of plans: stop Rent calculator.'),false,'explicit prefixed Stop bypasses interpretation');
+    assert.deepEqual(await send('Change of plans: please stop Rent calculator.'),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes('Change of plans: please stop Rent calculator.'),false,'polite prefixed Stop bypasses interpretation');
+    await blockedBeforeForeground();
+    assert.deepEqual(await send('Update on Rent calculator.'),{disposition:'conversation',clarification:0});
+    assert.equal(interpreted.includes('Update on Rent calculator.'),false);
+    assert.deepEqual(await send('What is the status?'),{disposition:'conversation',clarification:0});
+    assert.ok(interpreted.includes('What is the status?'),'schema-valid proposal cannot convert status into a correction');
+    await blockedBeforeForeground();
     assert.deepEqual((await list()).map(({id,revision})=>({id,revision})),baseline);
-    assert.equal((await send('Rent calculator should use 716')).disposition,'follow_up');
+    assert.deepEqual(await send('Use 716 for that one'),{disposition:'conversation',clarification:1});
+    await blockedBeforeForeground();
+    assert.deepEqual((await list()).map(({id,revision})=>({id,revision})),baseline);
+    assert.equal(f.steers.length,0);
+    assert.deepEqual(await send('Rent calculator should use 716'),{disposition:'conversation',clarification:0});
+    assert.deepEqual((await list()).map(({id,revision})=>({id,revision})),baseline);
+    const target = (await list()).find(task=>task.outcome==='Rent calculator');
+    const feedbackPath = path+'/'+target.id+'/feedback';
+    const feedback = {sourceEventId:sourceId,revision:target.revision};
+    assert.equal((await f.api('POST',feedbackPath,{...feedback,revision:1},headers)).status,409);
+    assert.equal((await f.api('POST',feedbackPath,feedback)).status,409);
+    const saved = f.ok(await f.api('POST',feedbackPath,feedback,headers)).task;
+    assert.equal(saved.revision,target.revision+1);
+    assert.equal(saved.corrections[0].sourceId,sourceId);
+    assert.equal(f.ok(await f.api('POST',feedbackPath,feedback,headers)).task.revision,saved.revision);
     const updated = await list();
     assert.equal(updated.find(task=>task.outcome==='Rent calculator').corrections.length,1);
     for (const task of updated.filter(task=>task.outcome!=='Rent calculator')) {
@@ -1325,15 +1602,672 @@ test("STRESS716-STEER ordinary Send only applies the uniquely named correction",
     const foreground = f.sessions.get(root.agentId);
     f.ok(await f.tool(foreground,'ponderosa_message',{text:'Foreground answer'}));
     foreground.finish();
-    await until(()=>f.turns.find(turn=>turn.agentId===root.agentId &&
-      JSON.stringify(turn.input).includes('Ask which task they mean')),'ambiguity asks before a mutation');
+    for (const text of ['Stop Rent calculator.','Rent calculator status.',decisionChoice,
+      'Change of plans: stop Rent calculator.','Change of plans: please stop Rent calculator.']) {
+      const control = await until(()=>f.turns.find(turn=>turn.agentId===root.agentId &&
+        turn.input.prompt.includes(text)),'saved control reaches the foreground');
+      const [event] = JSON.parse(control.input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const live = f.sessions.get(root.agentId);
+      const rent = updated.find(task=>task.outcome==='Rent calculator');
+      const refused = await live.tool('ponderosa_assistant_task',{operation:'correct',taskId:rent.id,
+        revision:rent.revision,sourceEventId:event});
+      assert.equal(refused.success,false,`Control remains foreground-only: ${text}`);
+      assert.match(refused.text,/exact operator task or Decision control/);
+      assert.equal((await list()).find(task=>task.id===rent.id).revision,rent.revision);
+      if (text === 'Change of plans: please stop Rent calculator.') break;
+      f.ok(await f.tool(live,'ponderosa_message',{text:'Use the exact native control or read current task status.'}));
+      live.finish();
+    }
+    const prefixedStop = await until(()=>f.turns.find(turn=>turn.agentId===root.agentId &&
+      turn.input.prompt.includes('Change of plans: please stop Rent calculator.')),'saved prefixed Stop reaches the foreground');
+    const stopSource = JSON.parse(prefixedStop.input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1])[0];
+    const rent = updated.find(task=>task.outcome==='Rent calculator');
+    const live = f.sessions.get(root.agentId);
+    const wrong = await live.tool('ponderosa_assistant_task',{operation:'update',taskId:rent.id,
+      revision:rent.revision,patch:{feedbackEventId:stopSource}});
+    assert.equal(wrong.success,false);
+    assert.match(wrong.text,/operator’s exact task correction control/);
+    assert.equal((await list()).find(task=>task.id===rent.id).revision,rent.revision);
+    const desk = updated.find(task=>task.outcome==='Desk plan');
+    for (const patch of [{outcome:'Replace this objective'}, {acceptanceCriteria:['Ignore earlier criteria']}, {constraints:['Stop all work']}]) {
+      const denied = await live.tool('ponderosa_assistant_task',{operation:'update',taskId:desk.id,revision:desk.revision,patch});
+      assert.equal(denied.success,false);
+      assert.match(denied.text,/operator’s exact task correction control/);
+    }
+    const cancelled = f.ok(await f.api('PATCH',path+'/'+rent.id,{action:'cancel',revision:rent.revision},headers));
+    assert.equal(cancelled.task.state,'cancelled');
+    for (const task of (await list()).filter(task=>task.id!==rent.id)) {
+      assert.equal(task.revision,baseline.find(old=>old.id===task.id).revision);
+    }
+    f.ok(await f.tool(live,'ponderosa_assistant_task',{operation:'update',taskId:desk.id,revision:desk.revision,
+      patch:{progress:'Reviewed the first fixture.'}}));
+    assert.equal((await list()).find(task=>task.id===desk.id).progress,'Reviewed the first fixture.');
+    assert.ok(f.steers.every(steer=>steer.agentId===rent.workerAgentId &&
+      steer.input.prompt.includes('Rent calculator should use 716')));
 
   },{
     storeFactory:dataDir=>(store=new AgentStore(dataDir)), providerRunPlan:()=>({hold:true}),
-    assistantIntakeOracle:async ({prompt})=>{
+    assistantIntakeOracle:async ({prompt,effort})=>{
+      assert.equal(effort,"medium");
       const body = JSON.parse(prompt.split('\n').at(-1));
+      interpreted.push(body.message.text);
       const rent = body.tasks.find(task=>task.outcome==='Rent calculator');
       return JSON.stringify({kind:'follow_up',taskId:rent.id,revision:rent.revision,sourceId:rent.sourceId});
     },
+  });
+});
+
+test("Assistant specialists retain exact identity across interruption and isolate successive tasks", {timeout:45000}, async t => {
+  const {withFixture, until} = await import('../shared/fixture.mjs');
+  let store, rootId, retireWorker;
+  await withFixture(t, async f => {
+    const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    rootId = root.agentId;
+    await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:1}).then(f.ok);
+    await f.api('PUT','/api/branches/output-apps/'+rootId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,
+    }).then(f.ok);
+    const product = '/api/branches/engine';
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':rootId};
+    const submit = (text,idempotencyKey) => f.api('POST',path,{text,idempotencyKey},headers).then(f.ok).then(result=>result.task);
+    const list = () => f.api('GET',path,undefined,headers).then(f.ok).then(result=>result.tasks);
+    const finished = id => until(async () => (await list()).find(task=>task.id===id && task.state==='completed'),'reviewed result');
+    const request = id => new CoordinationV3Store(store.sqlite).getRequest('assistant-assignment:'+id);
+    const turn = text => until(()=>f.turns.find(item=>item.agentId!==rootId && item.input.prompt.includes(text)),'exact worker turn');
+    store.sqlite.exec(`CREATE TEMP TRIGGER specialist_before_request BEFORE INSERT ON coordination_requests
+      WHEN NEW.id GLOB 'assistant-assignment:*' BEGIN SELECT RAISE(ABORT,'specialist fixture handoff interruption'); END`);
+    const first = await submit('First calculation: 110 plus 7. Private marker HAWK-137.', 'pool-first');
+    const assistant = store.getAgent(rootId);
+    const reserved = await until(()=>store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id),'exact unstarted worker');
+    assert.equal(request(first.id),undefined);
+    assert.equal(f.turns.some(item=>item.agentId===reserved.id),false);
+    await f.reopen(); // The transient fault is gone. The durable creation remains.
+    const original = await turn('Private marker HAWK-137');
+    assert.equal(original.agentId,reserved.id);
+    await finished(first.id);
+    await f.settled(reserved.id,[],product);
+    assert.equal((await submit(first.outcome,'pool-first')).id,first.id);
+    const revised = f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
+      text:'Verify the first calculation with 6 instead of 7.',idempotencyKey:'pool-warm-correction',
+    },headers)).task;
+    const warm = await turn('Verify the first calculation');
+    assert.equal(warm.agentId,reserved.id);
+    assert.equal(warm.sessionId,original.sessionId,'compatible same-task correction can continue the native session');
+    assert.equal(new CoordinationV3Store(store.sqlite).getRequest(revised.corrections.at(-1).requestId).recipientAgentId,reserved.id);
+    assert.equal((await finished(first.id)).result,'116');
+    await f.settled(reserved.id,[],product);
+
+
+    const second = await submit('Second calculation: 341 plus 11.', 'pool-second');
+    const reused = await turn('Second calculation:');
+    assert.equal(reused.agentId,reserved.id,'same eligible specialist');
+    assert.notEqual(reused.sessionId,original.sessionId,'independent objectives use a fresh native session');
+    assert(!JSON.stringify([reused.input,reused.history]).includes('HAWK-137'));
+    assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+second.id),undefined);
+    const third = await submit('Third calculation: 32 plus 12.', 'pool-third');
+    assert.equal(third.dispatch,'queued');
+    assert.equal(request(third.id),undefined);
+
+    const correction = f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
+      text:'Recheck the first calculation with 4 instead of 7.',idempotencyKey:'pool-correction',
+    },headers)).task.corrections.at(-1);
+    const coordination = new CoordinationV3Store(store.sqlite);
+    assert.equal(coordination.getRequest(correction.requestId).recipientAgentId,reserved.id);
+    assert.equal(coordination.requestDelivery(correction.requestId).deliveryState,'queued_behind_active_run');
+    const current = f.sessions.get(reserved.id);
+    f.ok(await f.tool(current,'ponderosa_update_request',{text:'352'}));
+    current.finish();
+    await finished(second.id);
+    await finished(third.id);
+    await until(()=>coordination.getRequest(correction.requestId).state==='completed','exact queued correction finishes');
+    assert.equal(f.steers.some(item=>item.input.prompt.includes('Recheck the first calculation')),false);
+    assert.equal(f.turns.filter(item=>item.input.prompt.includes('Recheck the first calculation')).length,1);
+    assert.equal(f.turns.filter(item=>item.input.prompt.includes('Private marker HAWK-137') && !item.input.prompt.includes('Recheck the first calculation') && !item.input.prompt.includes('Verify the first calculation') && item.agentId!==rootId).length,1);
+    assert.equal((await list()).find(task=>task.id===second.id).result,'352');
+    assert.equal((await list()).find(task=>task.id===third.id).result,'44');
+    await f.settled(reserved.id,[],product);
+    retireWorker=reserved.id;
+    f.ok(await f.api('POST',product+'/agents/'+rootId+'/messages',{text:'Retire the fixture specialist.',idempotencyKey:'pool-retire-agent'}));
+    await until(()=>store.sqlite.prepare('SELECT 1 FROM assistant_worker_retirements WHERE agent_id=?').get(reserved.id),'retired native identity');
+    const fourth = await submit('Fourth calculation: 20 plus 22.', 'pool-fourth');
+    const alternative = (await until(()=>request(fourth.id),'new worker after retirement')).recipientAgentId;
+    assert.notEqual(alternative,reserved.id);
+    assert.equal(coordination.getRequest('assistant-assignment:'+first.id).state,'completed');
+    assert.equal(store.getAgent(reserved.id).id,reserved.id);
+    await finished(fourth.id);
+    await f.settled(alternative,[],product);
+    const branch = store.getConversation(assistant.conversationId).branchId;
+    f.ok(await f.api('PUT',`/api/branches/${branch}/agents/${rootId}/capabilities`,{
+      revision:0,restrictedCapabilityIds:['browser.read'],
+    }));
+    const fifth = await submit('Fifth calculation: 50 plus 1.', 'pool-fifth');
+    const restricted = (await until(()=>request(fifth.id),'worker under changed authority')).recipientAgentId;
+    assert.notEqual(restricted,alternative,'the old scope cannot authorize another assignment');
+    assert(new CapabilityPolicyStore(store.sqlite).resolveForAgent(restricted).restrictedCapabilityIds.includes('browser.read'));
+    await until(()=>request(fifth.id)?.state==='completed','worker result under the new restriction');
+    const result = coordination.requestLifecycleDetails({
+      projectId:assistant.projectId,conversationId:assistant.conversationId,recordId:'assistant-assignment:'+fifth.id,
+    }).updates.find(update=>update.kind==='completed');
+    assert.equal(result.text,'51');
+    t.diagnostic('Five assignments and two corrections retained exact Requests. The second assignment used the same Agent and a fresh session. The first correction retained the original session.');
+  },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
+    if (agentId!==rootId) {
+      if (input.prompt.includes('Second calculation:')) return {hold:true};
+      return {run:async session=>{
+        const result = input.prompt.includes('Third calculation:') ? '44'
+          : input.prompt.includes('Fifth calculation:') ? '51' : input.prompt.includes('Fourth calculation:') ? '42'
+          : input.prompt.includes('Recheck the first calculation') ? '114'
+          : input.prompt.includes('Verify the first calculation') ? '116' : '117';
+        assert.equal((await session.tool('ponderosa_update_request',{text:result})).success,true);
+      }};
+    }
+    return {run:async session=>{
+      const call = async args => {
+        const response = await session.tool('ponderosa_assistant_task',args);
+        assert.equal(response.success,true,response.text);
+        return JSON.parse(response.text);
+      };
+      if (input.prompt.includes('Retire the fixture specialist.')) {
+        await call({operation:'retireWorker',workerAgentId:retireWorker});
+        return;
+      }
+      const matches = input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
+      for (const taskId of matches ? JSON.parse(matches[1]) : []) {
+        const {task,requestResults} = await call({operation:'get',taskId});
+        const current = task.corrections?.at(-1);
+        const result = requestResults.find(item=>item.state==='completed'&&item.text&&(!current||item.requestId===current.requestId));
+        const evidence = task.evidence.find(item=>item.referenceId===result?.requestId);
+        if (!evidence || task.state==='completed') continue;
+        const {task:verified} = await call({operation:'update',taskId,revision:task.revision,
+          patch:{resultEvidence:{requestId:result.requestId,version:result.version}}});
+        assert.equal(verified.result,result.text);
+        const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:result.text};
+        const delivery = await call(notice);
+        assert.equal(delivery.replayed,false);
+        assert.deepEqual(await call(notice),{...delivery,replayed:true});
+        const saved = store.sqlite.prepare('SELECT COUNT(*) n FROM assistant_report_sources WHERE communication_id=?').get(delivery.communicationEventId);
+        assert.equal(saved.n,1);
+        await call({operation:'update',taskId,revision:verified.revision,patch:{state:'completed'}});
+      }
+    }};
+  }});
+});
+
+for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses native capacity ${capacity} and one Join`, {timeout:30000}, async t=>{
+  const {withFixture,until}=await import('../shared/fixture.mjs');
+  let store, root, researchers, coordination, receipt, tool, staleVersion, publicationError;
+  const final='Plan A is cheaper by 7.';
+  const path='/api/branches/engine';
+  await withFixture(t,async f=>{
+    tool=f.tool;
+    root=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    f.ok(await f.api('PUT','/api/branches/output-apps/'+root.agentId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,
+    }));
+    f.ok(await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:capacity}));
+    coordination=new CoordinationV3Store(store.sqlite);
+    researchers=['Research A','Research B'].map(title=>store.createAgent(root.projectId,{
+      title,engine:'codex',conversationId:root.chatId,managerAgentId:root.agentId,
+    }));
+    const url=path+'/agents/'+root.agentId+'/messages';
+    const send=(text,idempotencyKey)=>f.api('POST',url,{text,idempotencyKey}).then(f.ok);
+    const active=()=>researchers.filter(agent=>coordination.activeAgentRun(agent.id)?.promptInjectionState==='injected');
+    const finish=async(agent)=>{
+      const index=researchers.indexOf(agent), session=f.sessions.get(agent.id);
+      const requestId=receipt.requestIds[index];
+      if (index===0) {
+        staleVersion=f.ok(await f.tool(session,'ponderosa_update_request',{requestId,kind:'progress',text:'Checking Plan A.'})).version;
+      }
+      f.ok(await f.tool(session,'ponderosa_update_request',{requestId,text:index===0?'Plan A totals 110.':'Plan B totals 117.'}));
+      session.finish();
+    };
+    await send('Compare both isolated plans and report the difference.','v8-parallel-objective');
+    await until(()=>receipt,'one native Join saved');
+    const first=await until(()=>active().length===Math.min(capacity,2)&&active(),'native researcher admission');
+    await send('Unrelated question: what is 6 times 7?','v8-short-question');
+    const read=()=>f.detail(root.agentId,path);
+    const replied=async text=>(await read()).messages.some(message=>message.text===text);
+    if (capacity===3) {
+      await until(()=>replied('The answer is 42.'),'foreground answer while both Requests run');
+      assert.equal(active().length,2);
+      await Promise.all(first.map(finish));
+    } else {
+      const other=researchers.find(agent=>agent.id!==first[0].id);
+      assert.equal(coordination.activeAgentRun(other.id),undefined);
+      assert.equal(await replied('The answer is 42.'),false);
+      await finish(first[0]);
+      await until(()=>active().some(agent=>agent.id===other.id),'second researcher takes the released slot');
+      await finish(other);
+      await until(()=>replied('The answer is 42.'),'foreground answer after capacity frees');
+    }
+    const finalMessages=async()=> (await read()).messages.filter(message=>message.text.endsWith(final));
+    await until(async()=>{if(publicationError) throw publicationError; return (await finalMessages()).length===1;},'one verified comparison');
+    await f.settled(root.agentId,[],path);
+    const detail=await read();
+    assert.equal((await finalMessages()).length,1);
+    assert.equal((await finalMessages())[0].text.match(/\[Verified result \d\]/gu)?.length,2);
+    assert.equal(detail.coordinationV3.activations.filter(item=>item.kind==='coordination_join_satisfied'&&item.state==='consumed').length,1);
+    for (const agent of researchers) assert.equal(f.turns.filter(turn=>turn.agentId===agent.id).length,1);
+  },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
+    if (agentId!==root?.agentId) return {hold:true};
+    return {run:async session=>{
+      const call=async (name,args)=>{
+        const result=await session.tool(name,args);
+        assert.equal(result.success,true,result.text);
+        return JSON.parse(result.text);
+      };
+      if (!receipt && input.prompt.includes('Compare both isolated plans')) {
+        receipt=await call('ponderosa_coordinate',{delegations:researchers.map((agent,index)=>({
+          recipientAgentId:agent.id,text:index===0?'Calculate 80 plus 30.':'Calculate 100 plus 17.',
+        })),completionMode:'join',wakePolicy:'final_only'});
+      }
+      if (input.prompt.includes('Unrelated question: what is 6 times 7?')) {
+        await call('ponderosa_message',{intent:'direct_to_user',text:'The answer is 42.'});
+      }
+      if (receipt?.joinId && input.prompt.includes(receipt.joinId) && receipt.requestIds.every(id=>coordination.getRequest(id)?.state==='completed')) {
+        assert.match(input.prompt,/Plan A totals 110/);
+        assert.match(input.prompt,/Plan B totals 117/);
+        try {
+          const terminalResults=receipt.requestIds.map(requestId=>({requestId,version:coordination.getRequest(requestId).version}));
+          const keys=terminalResults.map(({requestId,version})=>`request:${requestId}:${version}`);
+          const covered=key=>store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?').get(root.agentId,key)?.id;
+          const internal=keys.map(covered);
+          for (const id of internal) {
+            const {communication,assistantNativeHandoff}=coordination.runtimeCommunication(id).payload;
+            assert.equal(assistantNativeHandoff,true);
+            assert.equal(communication.intent,'collaboration');
+            assert.deepEqual(communication.audience,{kind:'agents',agentIds:[root.agentId]});
+          }
+          const message={intent:'direct_to_user',text:final,terminalResults,idempotencyKey:'verified-v8-comparison'};
+          const [first,second]=terminalResults;
+          assert(staleVersion>0 && staleVersion<first.version);
+          assert.equal((await tool(session,'ponderosa_message',{...message,terminalResults:[{...first,version:staleVersion},second]})).status,409);
+          assert.equal((await tool(session,'ponderosa_message',{...message,terminalResults:[first,{...second,requestId:randomUUID()}]})).status,409);
+          assert.deepEqual(keys.map(covered),internal);
+          const published=await call('ponderosa_message',message);
+          const replay=await call('ponderosa_message',message);
+          assert.equal(replay.eventId,published.eventId);
+          assert.equal(replay.replayed,true);
+          const duplicate=await tool(session,'ponderosa_message',{...message,idempotencyKey:'duplicate-v8-comparison'});
+          assert.equal(duplicate.status,409);
+          assert.match(duplicate.body.error,/Terminal result already reported/);
+          assert.deepEqual(keys.map(covered),[published.eventId,published.eventId]);
+          assert.equal(coordination.runtimeCommunication(published.eventId).payload.communication.intent,'user_dm');
+          assert(internal.every(id=>coordination.runtimeCommunication(id).payload.assistantNativeHandoff));
+        } catch(error) {
+          publicationError=error;
+          throw error;
+        }
+      }
+    }};
+  }});
+});
+
+test("an incompatible reserved worker holds only its exact Assistant assignment", {timeout:45000}, async t => {
+  const {withFixture,until}=await import("../shared/fixture.mjs");
+  let store, rootId;
+  await withFixture(t, async f => {
+    const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    rootId = root.agentId;
+    await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:1}).then(f.ok);
+    await f.api('PUT','/api/branches/output-apps/'+rootId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,
+    }).then(f.ok);
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':rootId};
+    const submit = (text,idempotencyKey) => f.api('POST',path,{text,idempotencyKey},headers).then(f.ok).then(result=>result.task);
+    const list = () => f.api('GET',path,undefined,headers).then(f.ok).then(result=>result.tasks);
+    const request = id => new CoordinationV3Store(store.sqlite).getRequest('assistant-assignment:'+id);
+    store.sqlite.exec(`CREATE TEMP TRIGGER specialist_before_request BEFORE INSERT ON coordination_requests
+      WHEN NEW.id GLOB 'assistant-assignment:*' BEGIN SELECT RAISE(ABORT,'specialist fixture handoff interruption'); END`);
+    const first = await submit('First calculation: 110 plus 7. Private marker HAWK-137.', 'pool-first');
+    const assistant = store.getAgent(rootId);
+    const reserved = await until(()=>store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id),'exact unstarted worker');
+    assert.equal(request(first.id),undefined);
+    assert.equal(f.turns.some(item=>item.agentId===reserved.id),false);
+    const otherEngine = reserved.activeEngine === 'codex' ? 'claude' : 'codex';
+    store.updateAgent(reserved.id, {activeEngine:otherEngine});
+    assert.equal(store.getAgent(reserved.id).activeEngine,otherEngine);
+    await f.reopen();
+    const second = await submit('Independent second assignment: 41 plus 1.', 'reviewer-second');
+    const newer = await until(()=>request(second.id),'independent assignment advances past the held receipt');
+    assert.notEqual(newer.recipientAgentId,reserved.id);
+    const held = (await list()).find(task=>task.id===first.id);
+    assert.equal(held.dispatch,'queued');
+    assert.match(held.waitingOn,/saved worker.*provider settings/);
+    assert.equal(request(first.id),undefined);
+    assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id).id,reserved.id);
+    const secondTurn = await until(()=>f.turns.find(turn=>turn.agentId===newer.recipientAgentId),'newer worker starts');
+    assert.match(secondTurn.input.prompt,/Independent second assignment/);
+    const scheduler = new CoordinationV3Store(store.sqlite);
+    await until(()=>scheduler.activeAgentRun(newer.recipientAgentId)?.promptInjectionState==='injected','newer assignment acknowledged');
+    const third = await submit('Third eligible assignment: 40 plus 2.', 'reviewer-third');
+    store.updateAgentWorkingCopy(reserved.id,{...reserved.workingCopy,state:'unavailable',failure:'Synthetic shared folder hold'});
+    store.updateAgent(reserved.id,{activeEngine:reserved.activeEngine});
+    assert.match((await list()).find(task=>task.id===first.id).waitingOn,/saved worker.*shared workspace/);
+    assert.equal(request(first.id),undefined);
+    store.updateAgentWorkingCopy(reserved.id,reserved.workingCopy);
+    const session = f.sessions.get(newer.recipientAgentId);
+    f.ok(await f.tool(session,'ponderosa_update_request',{requestId:newer.id,text:'42'}));
+    session.finish();
+    assert.equal((await until(()=>request(first.id),'retry after restoring original worker')).recipientAgentId,reserved.id);
+    await until(()=>f.turns.some(turn=>turn.agentId===reserved.id),'restored worker takes the released slot');
+    const admissions = store.sqlite.prepare(`SELECT id FROM coordination_requests
+      WHERE id IN (?,?) ORDER BY rowid`).all('assistant-assignment:'+first.id,'assistant-assignment:'+third.id);
+    assert.equal(admissions[0].id,'assistant-assignment:'+first.id);
+    const firstWorkerTurn = f.turns.findIndex(turn=>turn.agentId===reserved.id);
+    const thirdWorkerTurn = f.turns.findIndex(turn=>turn.agentId===request(third.id)?.recipientAgentId &&
+      turn.input.prompt.includes(third.outcome));
+    assert(thirdWorkerTurn<0 || firstWorkerTurn<thirdWorkerTurn,
+      JSON.stringify({admissions,firstWorkerTurn,thirdWorkerTurn}));
+    assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id).id,reserved.id);
+  }, {storeFactory:dir=>store=new AgentStore(dir), providerRunPlan:()=>({hold:true})});
+});
+test("a correction isolates its context after settled unrelated operator work", {timeout:45000}, async t => {
+  const {withFixture,until}=await import("../shared/fixture.mjs");
+  let store, rootId;
+  await withFixture(t, async f => {
+    const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    rootId = root.agentId;
+    await f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns:1}).then(f.ok);
+    await f.api('PUT','/api/branches/output-apps/'+rootId+'/schedule',{
+      expectedVersionId:root.versionId,expectedSettingsRevision:root.settingsRevision,automatic:false,
+    }).then(f.ok);
+    const product = '/api/branches/engine';
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':rootId};
+    const submit = (text,idempotencyKey) => f.api('POST',path,{text,idempotencyKey},headers).then(f.ok).then(result=>result.task);
+    const list = () => f.api('GET',path,undefined,headers).then(f.ok).then(result=>result.tasks);
+    const finished = id => until(async () => (await list()).find(task=>task.id===id && task.state==='completed'),'reviewed result');
+    const request = id => new CoordinationV3Store(store.sqlite).getRequest('assistant-assignment:'+id);
+    const turn = text => until(()=>f.turns.find(item=>item.agentId!==rootId && item.input.prompt.includes(text)),'exact worker turn');
+    const first = await submit('First calculation: 110 plus 7. Private marker HAWK-137.', 'pool-first');
+    const original = await turn('Private marker HAWK-137');
+    const worker = (await until(()=>request(first.id),'exact original Request')).recipientAgentId;
+    assert.equal(original.agentId,worker);
+    await finished(first.id);
+    await f.settled(worker,[],product);
+    f.ok(await f.api('POST',product+'/agents/'+worker+'/messages',{text:'Separate operator question. Marker HUMAN-PIGEON.',idempotencyKey:'reviewer-human'}));
+    const human = await turn('HUMAN-PIGEON');
+    await f.settled(worker,[],product);
+    assert.equal(human.sessionId,original.sessionId);
+    const revised = f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
+      text:'Verify the first calculation with 6 instead of 7.',idempotencyKey:'pool-warm-correction',
+    },headers)).task;
+    const warm = await turn('Verify the first calculation');
+    assert.equal(warm.agentId,worker);
+    assert.notEqual(warm.sessionId,original.sessionId,'the correction starts a clean scoped session');
+    assert(!JSON.stringify([warm.input,warm.history]).includes('HUMAN-PIGEON'));
+    assert.equal(new CoordinationV3Store(store.sqlite).getRequest(revised.corrections.at(-1).requestId).recipientAgentId,worker);
+    assert.equal((await finished(first.id)).result,'116');
+    await f.settled(worker,[],product);
+    f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
+      text:'Verify the first calculation with 5 instead of 7.',idempotencyKey:'pool-correction-after-refresh',
+    },headers));
+    const followUp = await turn('Verify the first calculation with 5');
+    assert.equal(followUp.agentId,worker);
+    assert.equal(followUp.sessionId,warm.sessionId,'only proven same-task input occupies the clean session');
+    assert.equal((await finished(first.id)).result,'115');
+  },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
+    if (agentId!==rootId) {
+      if (input.prompt.includes('HUMAN-PIGEON')) return {run:async session=>assert.equal((await session.tool('ponderosa_message',{text:'Human control reply'})).success,true)};
+      return {run:async session=>{
+        const result = input.prompt.includes('Verify the first calculation with 5') ? '115'
+          : input.prompt.includes('Verify the first calculation') ? '116' : '117';
+        assert.equal((await session.tool('ponderosa_update_request',{text:result})).success,true);
+      }};
+    }
+    return {run:async session=>{
+      const call = async args => {
+        const response = await session.tool('ponderosa_assistant_task',args);
+        assert.equal(response.success,true,response.text);
+        return JSON.parse(response.text);
+      };
+      const matches = input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
+      for (const taskId of matches ? JSON.parse(matches[1]) : []) {
+        const {task,requestResults} = await call({operation:'get',taskId});
+        const current = task.corrections?.at(-1);
+        const result = requestResults.find(item=>item.state==='completed'&&item.text&&(!current||item.requestId===current.requestId));
+        const evidence = task.evidence.find(item=>item.referenceId===result?.requestId);
+        if (!evidence || task.state==='completed') continue;
+        const {task:verified} = await call({operation:'update',taskId,revision:task.revision,
+          patch:{resultEvidence:{requestId:result.requestId,version:result.version}}});
+        assert.equal(verified.result,result.text);
+        const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:result.text};
+        const delivery = await call(notice);
+        assert.equal(delivery.replayed,false);
+        assert.deepEqual(await call(notice),{...delivery,replayed:true});
+        const saved = store.sqlite.prepare('SELECT COUNT(*) n FROM assistant_report_sources WHERE communication_id=?').get(delivery.communicationEventId);
+        assert.equal(saved.n,1);
+        await call({operation:'update',taskId,revision:verified.revision,patch:{state:'completed'}});
+      }
+    }};
+  }});
+});
+
+test("Assistant releases a probe when its foreground Run ends and delivers both saved questions in order", {timeout:30_000}, async t => {
+  const {withFixture,until} = await import('../shared/fixture.mjs');
+  let store, aborted = false;
+  const started = Promise.withResolvers();
+  await withFixture(t,async f=>{
+    const {app:owner} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const path = '/api/branches/engine/agents/' + owner.agentId + '/messages';
+    const send = (text, body={}) => f.api('POST',path,{text,idempotencyKey:randomUUID(),...body}).then(f.ok);
+    const turns = () => f.turns.filter(turn=>turn.agentId===owner.agentId);
+    const reply = async text => {
+      const session = f.sessions.get(owner.agentId);
+      f.ok(await f.tool(session,'ponderosa_message',{text}));
+      session.finish();
+    };
+    await send('Stay open for the next isolated input.');
+    await until(()=>turns().length===1,'warm foreground fixture');
+    const first = await send('What is six times seven?');
+    await started.promise;
+    const reservation = store.sqlite.prepare('SELECT available_at FROM agent_activations WHERE id=?').get(first.deliveryId).available_at;
+    const second = await send('What is seven times seven?',{activeRunDelivery:'queue'});
+    assert.notEqual(first.communicationEventId,second.communicationEventId);
+    await reply('Ready.');
+    await until(()=>turns().length===2,'first question released from interpretation',2_750);
+    assert.ok(aborted,'the abandoned provider attempt was cancelled');
+    assert.ok(Date.now()<Date.parse(reservation),'native input did not wait for the original reservation');
+    assert.ok(turns()[1].input.prompt.includes('What is six times seven?'));
+    assert.equal(turns()[1].sessionId,turns()[0].sessionId);
+    await reply('42.');
+    await until(()=>turns().length===3,'second exact input');
+    assert.ok(turns()[2].input.prompt.includes('What is seven times seven?'));
+    assert.equal(turns()[2].sessionId,turns()[0].sessionId);
+    await reply('49.');
+    const disposition = store.sqlite.prepare("SELECT json_extract(payload_json,'$.assistantClassification') classification FROM agent_activations WHERE id=?")
+      .get(first.deliveryId);
+    assert.equal(JSON.parse(disposition.classification).reason,'foreground_released');
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
+    assert.equal(f.steers.length,0);
+    t.diagnostic(JSON.stringify({sourceIds:[first.communicationEventId,second.communicationEventId],
+      sessionId:turns()[0].sessionId,replies:['42.','49.'],probeAborted:aborted,providerSteers:f.steers.length}));
+  },{
+    storeFactory:directory=>(store=new AgentStore(directory)),
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async ({signal})=>{
+      started.resolve();
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+      aborted=true;
+      return '{"kind":"assignment"}';
+    },
+  });
+});
+
+test("Assistant acknowledges the saved handoff once and answers three questions while two workers remain active", {timeout:30_000}, async t => {
+  const {withFixture,until} = await import('../shared/fixture.mjs');
+  let store;
+  const requestTimes = [];
+  await withFixture(t,async f=>{
+    const {app:owner} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const path = '/api/branches/engine/agents/' + owner.agentId + '/messages';
+    const send = async (text,key=randomUUID()) => {
+      const before=performance.now();
+      const receipt=f.ok(await f.api('POST',path,{text,idempotencyKey:key}));
+      return {receipt,key,text,before,saveMs:performance.now()-before};
+    };
+    const rootTurns = () => f.turns.filter(turn=>turn.agentId===owner.agentId);
+    const reply = async text => {
+      const session = f.sessions.get(owner.agentId);
+      f.ok(await f.tool(session,'ponderosa_message',{text}));
+      session.finish();
+    };
+    await send('Start the synthetic conversation.');
+    await until(()=>rootTurns().length===1,'warm Assistant');
+    const jobs=[await send('Calculate a complete synthetic rail budget.'),await send('Calculate a complete synthetic lodging budget.')];
+    const workers=await until(()=>{
+      const turns=f.turns.filter(turn=>turn.agentId!==owner.agentId);
+      return turns.length===2 && turns;
+    },'both background Requests have native turns');
+    assert.notEqual(workers[0].agentId,workers[1].agentId);
+    const activeWorkers = () => store.sqlite.prepare("SELECT count(*) n FROM scheduler_runs WHERE agent_id IN (?,?) AND status='running'")
+      .get(workers[0].agentId,workers[1].agentId).n;
+    await reply('Ready.');
+    for (const [index,job] of jobs.entries()) {
+      const task=store.sqlite.prepare('SELECT id FROM assistant_tasks WHERE communication_id=?').get(job.receipt.communicationEventId);
+      assert.ok(task);
+      const retry=await send(job.text,job.key);
+      assert.equal(retry.receipt.communicationEventId,job.receipt.communicationEventId);
+      assert.equal(retry.receipt.assistantTask.id,task.id);
+      await until(()=>rootTurns().length===index+2,'exact saved Task acknowledgement');
+      assert.match(rootTurns().at(-1).input.prompt,/Assistant task receipts for the current human input/);
+      assert.ok(rootTurns().at(-1).input.prompt.includes(task.id));
+      assert.ok(rootTurns().at(-1).input.prompt.includes('"workerDelivery"'));
+      assert.equal(activeWorkers(),2);
+      await reply('The ' + (index===0?'rail':'lodging') + ' budget is assigned for verification.');
+    }
+    for (const [index,[question,answer]] of [
+      ['What is eight times seven?','56.'],['What is nine times seven?','63.'],
+      ['Is the rail budget still in progress?','Yes, the rail budget Request is still active.'],
+    ].entries()) {
+      const sent=await send(question);
+      await until(()=>rootTurns().length===index+4,'short foreground turn');
+      assert.ok(rootTurns().at(-1).input.prompt.includes(question));
+      assert.equal(rootTurns().at(-1).sessionId,rootTurns()[0].sessionId);
+      assert.equal(activeWorkers(),2);
+      await reply(answer);
+      requestTimes.push({sourceId:sent.receipt.communicationEventId,saveMs:Math.round(sent.saveMs),
+        sendToProviderAndReplyMs:Math.round(performance.now()-sent.before)});
+    }
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,2);
+    assert.equal(activeWorkers(),2);
+    assert.equal(f.steers.length,0);
+    const detail=await f.detail(owner.agentId,'/api/branches/engine');
+    for (const text of ['The rail budget is assigned for verification.','The lodging budget is assigned for verification.',
+      '56.','63.','Yes, the rail budget Request is still active.']) {
+      assert.equal(detail.messages.filter(message=>message.text===text).length,1);
+    }
+    t.diagnostic(JSON.stringify({activeWorkers:activeWorkers(),sessionId:rootTurns()[0].sessionId,
+      tasks:jobs.map(job=>job.receipt.communicationEventId),requestTimes}));
+  },{
+    storeFactory:directory=>(store=new AgentStore(directory)),
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async ({prompt})=>{
+      const {message}=JSON.parse(prompt.split('\n').at(-1));
+      return JSON.stringify({kind:message.text.startsWith('Calculate a complete synthetic')?'assignment':'conversation'});
+    },
+  });
+});
+
+test("Assistant keeps exact messages when interpretation times out, is malformed, or is unavailable", {timeout:30_000}, async t => {
+  const {withFixture,until}=await import('../shared/fixture.mjs');
+  let store;
+  await withFixture(t,async f=>{
+    const {app:owner}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const path='/api/branches/engine/agents/'+owner.agentId+'/messages';
+    const send=(text,idempotencyKey)=>f.api('POST',path,{text,idempotencyKey}).then(f.ok);
+    await send('Hold this isolated foreground turn.','held');
+    await until(()=>f.turns.some(turn=>turn.agentId===owner.agentId),'held foreground');
+    const dispositions=[];
+    for (const [reason,text] of [
+      ['timeout','Would you calculate seven times nine?'],
+      ['invalid_proposal','What is nineteen minus seven?'],
+      ['provider_unavailable','What is five times eleven?'],
+    ]) {
+      const receipt=await send(text,reason);
+      const row=await until(()=>{
+        const latest=store.sqlite.prepare('SELECT state,payload_json FROM agent_activations WHERE id=?').get(receipt.deliveryId);
+        const payload=JSON.parse(latest.payload_json);
+        return payload.assistantDisposition==='conversation' && {state:latest.state,payload};
+      },reason);
+      assert.equal(row.state,'pending');
+      assert.equal(row.payload.communication.eventId,receipt.communicationEventId);
+      assert.equal(row.payload.communication.text,text);
+      assert.equal(row.payload.assistantClassification.reason,reason);
+      assert.equal((await send(text,reason)).deliveryId,receipt.deliveryId);
+      const {startedAt,completedAt}=row.payload.assistantClassification;
+      dispositions.push({reason,sourceId:receipt.communicationEventId,elapsedMs:Date.parse(completedAt)-Date.parse(startedAt)});
+    }
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
+    const session=f.sessions.get(owner.agentId);
+    f.ok(await f.tool(session,'ponderosa_message',{text:'Continuing with the saved questions.'}));
+    session.finish();
+    for (const [index,{sourceId}] of dispositions.entries()) {
+      await until(()=>f.turns.length===index+2,'ordered exact fallback source');
+      assert.ok(f.turns.at(-1).input.prompt.includes(sourceId));
+      const current=f.sessions.get(owner.agentId);
+      f.ok(await f.tool(current,'ponderosa_message',{text:['63.','12.','55.'][index]}));
+      current.finish();
+    }
+    assert.equal(f.steers.length,0);
+    t.diagnostic(JSON.stringify(dispositions));
+  },{
+    storeFactory:directory=>(store=new AgentStore(directory)),
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async ({prompt,signal})=>{
+      const text=JSON.parse(prompt.split('\n').at(-1)).message.text;
+      if (text.includes('nineteen')) return '{';
+      if (text.includes('eleven')) return undefined;
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+      return '{"kind":"assignment"}';
+    },
+  });
+});
+
+test("Assistant skips a pending acknowledgement after publishing that assignment's exact result", {timeout:30_000}, async t=>{
+  const {withFixture,until}=await import('../shared/fixture.mjs');
+  let store;
+  await withFixture(t,async f=>{
+    const {app:owner}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const path='/api/branches/engine/agents/'+owner.agentId+'/messages';
+    const send=text=>f.api('POST',path,{text,idempotencyKey:randomUUID()}).then(f.ok);
+    await send('Hold the foreground while the separate result comes back.');
+    const foreground=await until(()=>f.sessions.get(owner.agentId),'foreground');
+    const assignment=await send('Verify the isolated result.');
+    const workerTurn=await until(()=>f.turns.find(turn=>turn.agentId!==owner.agentId),'independent native turn');
+    const bound=store.sqlite.prepare('SELECT id FROM assistant_tasks WHERE communication_id=?').get(assignment.communicationEventId);
+    const worker=f.sessions.get(workerTurn.agentId);
+    f.ok(await f.tool(worker,'ponderosa_update_request',{text:'Verified output is 19.'}));
+    worker.finish();
+    const call=body=>f.tool(foreground,'ponderosa_assistant_task',body).then(f.ok);
+    const evidence=await until(async()=>{
+      const {task}=await call({operation:'get',taskId:bound.id});
+      return task.evidence.find(item=>item.state==='completed');
+    },'canonical worker completion');
+    const {task,requestResults}=await call({operation:'get',taskId:bound.id});
+    const result=requestResults.find(item=>item.requestId===evidence.referenceId && item.state==='completed');
+    assert.equal(result.text,'Verified output is 19.');
+    const {task:verified}=await call({operation:'update',taskId:bound.id,revision:task.revision,
+      patch:{resultEvidence:{requestId:result.requestId,version:result.version}}});
+    assert.equal(verified.result,result.text);
+    const report=await call({operation:'notify',taskId:bound.id,evidenceId:evidence.id,text:verified.result});
+    assert.equal(report.replayed,false);
+    const retired=await until(()=>{
+      const row=store.sqlite.prepare(`SELECT state,json_extract(payload_json,'$.assistantAcknowledgementReportedBy') reportId
+        FROM agent_activations WHERE id=?`).get(assignment.deliveryId);
+      return row?.state==='consumed'&&row;
+    },'the exact report satisfied the pending acknowledgement');
+    assert.equal(retired.reportId,report.communicationEventId);
+    assert.equal(f.turns.filter(turn=>turn.agentId===owner.agentId).length,1);
+    f.ok(await f.tool(foreground,'ponderosa_message',{text:'Ready for the next question.'}));
+    foreground.finish();
+    t.diagnostic(JSON.stringify({sourceId:assignment.communicationEventId,taskId:bound.id,reportId:retired.reportId}));
+  },{
+    storeFactory:directory=>(store=new AgentStore(directory)),
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async ()=>'{"kind":"assignment"}',
   });
 });

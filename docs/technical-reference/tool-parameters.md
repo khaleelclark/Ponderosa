@@ -1233,6 +1233,21 @@ Send immediately, or delivery:next_run for one-way information to explicit recip
             "required": [
               "terminalResults"
             ]
+          },
+          {
+            "required": [
+              "assistantCorrectionSourceEventId"
+            ]
+          },
+          {
+            "required": [
+              "assistantCorrectionChoices"
+            ]
+          },
+          {
+            "required": [
+              "assistantCorrectionAnswerEventId"
+            ]
           }
         ]
       }
@@ -1256,6 +1271,49 @@ Send immediately, or delivery:next_run for one-way information to explicit recip
       "type": "string",
       "minLength": 1,
       "description": "Complete message text. Canonical content at or above 15,000 Unicode code points is stored as one durable artifact; maximum 8388608 UTF-8 bytes."
+    },
+    "assistantCorrectionSourceEventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Current Assistant only. On a private reply asking solely which task an unresolved correction means, supply the exact saved human instruction ID from current input. Never set this for an ordinary question or status check."
+    },
+    "assistantCorrectionChoices": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "description": "Required with assistantCorrectionSourceEventId. List eligible tasks from the current Assistant task list in display order. The server appends numbered choices using these short labels. Keep text to the question itself.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "taskId",
+          "revision",
+          "label"
+        ],
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        }
+      }
+    },
+    "assistantCorrectionAnswerEventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Only when reoffering choices because the previous answer was unusable, ambiguous or its selection changed. Set this to the exact current saved answer and keep assistantCorrectionSourceEventId set to the original instruction."
     },
     "terminalResults": {
       "type": "array",
@@ -1729,7 +1787,7 @@ List readable Chats/Projects and Agents, with stable IDs, canonical hrefs and pa
 
 ### `ponderosa_workspace_start_work`
 
-Start ordinary next-Run work in a registered Chat, including another Project, under human source and destination settings; never interrupts. Supply chatId, text, idempotencyKey, and either agentId or title/engine. Returns task/activation and source provenance; reuse the key after uncertainty.
+Start tracked work in a registered Chat, including another Project, under human source and destination settings. Existing active Agents receive tracked steering when supported, otherwise the Request waits for a Run. Read the returned Request to confirm delivery. Supply chatId, text, idempotencyKey, and either agentId or title/engine. The current Assistant may provide role when creating an Agent. Returns a Request and source provenance; reuse the key after uncertainty.
 
 [Source](../../packages/core/src/managed-tools.ts)
 
@@ -1756,6 +1814,9 @@ Start ordinary next-Run work in a registered Chat, including another Project, un
       "type": "string"
     },
     "engine": {
+      "type": "string"
+    },
+    "role": {
       "type": "string"
     },
     "text": {
@@ -2122,7 +2183,7 @@ Use Desktop for authorized Mac app tasks and @Computer. @Computer requests the c
 
 ### `ponderosa_assistant_task`
 
-Own durable assignments for the current Assistant. Create one task from the exact human communication ID of the original request. Use list or get on a continuation to load the current revision, criteria and evidence. Get includes exact terminal Request results for watched workers. Review the worker result before closing a task or reporting it. Use reviewCorrection to assign an independent reviewer for the latest corrected result. Use reworkCorrection when that review requests changes, then review the newly verified result again before completing. Update the same task with exact feedback and evidence. Register a watch on exact asynchronous work before promising follow-up. On native_check_due, use checkpoint with the exact evidence ID from the wake. Reconcile active or uncertain work and never start parallel replacements. A replacement receipt identifies the only Request eligible to supply the result. A watch receipt means the Engine can wake you without an open provider turn. Do not describe Gmail search as an arrival subscription. For Gmail on arrival, check watch with target kind gmail_arrival; if unavailable, record the blocker and ask before switching to a scheduled mode. Use checked with exact check_due evidence after verifying a successful scheduled check, even when there is nothing to notify. Use notify with exact watch evidence when a meaningful result, blocker, decision or handoff changes the project. Say what changed and what you verified. Keep assignments and routine worker chatter in the trace. For a direct milestone reply use ponderosa_message with terminalResults and the exact result versions from get. The receipt deduplicates publication across Runs. Close a task only after checking its acceptance criteria and recording its result. Use host with an owned task to discover current file grants, SSH targets and external watch targets. Use named grants for additional locations or remote work. A saved unknown outcome needs reconciliation before any new attempt. Use retireWorker to retire an idle Assistant-owned worker without deleting its history or results.
+Own durable assignments for the current Assistant. Create one task from the exact human communication ID of the original request. Use list or get on a continuation to load the current revision, criteria and evidence. Get includes exact terminal Request results for watched workers. Review the worker result before closing a task or reporting it. Use reviewCorrection to assign an independent reviewer for the latest corrected result. Use reworkCorrection when that review requests changes, then review the newly verified result again before completing. For a clear non-destructive correction explicitly requested by the current human message, use correct with its saved sourceEventId and the exact taskId and revision from list or get. Read the original instruction and task evidence yourself. Never use correct for a question, status check, stop, cancellation, Decision answer, quoted instruction, or materially ambiguous request. Ask one focused question when unsure. When you asked which task an unresolved correction meant using ponderosa_message with assistantCorrectionSourceEventId and assistantCorrectionChoices and the immediately following human answer solely identifies an offered choice, use correct with the original instruction’s sourceEventId and the resolved task’s current ID and revision. The server binds the adjacent answer to the saved options and their revisions. When a selection is unusable or ambiguous among the offered choices, or its selected revision is stale, ask again with refreshed choices, the original instruction ID and assistantCorrectionAnswerEventId set to the exact current saved answer. Update records progress and verified evidence. Register a watch on exact asynchronous work before promising follow-up. On native_check_due, use checkpoint with the exact evidence ID from the wake. Reconcile active or uncertain work and never start parallel replacements. A replacement receipt identifies the only Request eligible to supply the result. A watch receipt means the Engine can wake you without an open provider turn. Do not describe Gmail search as an arrival subscription. For Gmail on arrival, check watch with target kind gmail_arrival; if unavailable, record the blocker and ask before switching to a scheduled mode. Use checked with exact check_due evidence after verifying a successful scheduled check, even when there is nothing to notify. Use notify with exact watch evidence when a meaningful result, blocker, decision or handoff changes the project. Say what changed and what you verified. Keep assignments and routine worker chatter in the trace. For a direct milestone reply use ponderosa_message with terminalResults and the exact result versions from get. The receipt deduplicates publication across Runs. Check the current acceptance criteria and save the verified result before publishing it. For a corrected task, save exact resultEvidence from the current reviewed Request. An evidence-only update saves its exact worker result. Publish the exact saved result text via notify with current terminal watch evidence, or in a direct reply with the matching terminalResults. Other watch notices are progress. Read the canonical delivery receipt before marking the task completed. Internal worker handoffs and workflow settlement are evidence, not delivery to the operator. Use host with an owned task to discover current file grants, SSH targets and external watch targets. Use named grants for additional locations or remote work. A saved unknown outcome needs reconciliation before any new attempt. Use retireWorker to retire an idle Assistant-owned worker without deleting its history or results.
 
 [Source](../../packages/core/src/assistant-task-api.ts)
 
@@ -2141,6 +2202,7 @@ Own durable assignments for the current Assistant. Create one task from the exac
         "get",
         "create",
         "update",
+        "correct",
         "watch",
         "checkpoint",
         "notify",
@@ -2153,6 +2215,10 @@ Own durable assignments for the current Assistant. Create one task from the exac
     },
     "taskId": {
       "type": "string"
+    },
+    "sourceEventId": {
+      "type": "string",
+      "description": "Exact saved human instruction for correct, from the current input or its immediately clarified exchange."
     },
     "reviewRequestId": {
       "type": "string",
@@ -2176,7 +2242,7 @@ Own durable assignments for the current Assistant. Create one task from the exac
     },
     "patch": {
       "type": "object",
-      "description": "outcome, acceptanceCriteria, constraints, progress, waitingOn, nextAction, result, resultEvidence (exact worker requestId and version), feedbackEventId, links, or state open/waiting/completed. Use null to clear waitingOn or nextAction. Links are exact branch_version (branchId, versionId) or artifact (projectId, id) references."
+      "description": "progress, waitingOn, nextAction, result, resultEvidence (exact current worker requestId and version, which saves the exact worker result when sent on its own), links, or state open/waiting/completed. Use null to clear waitingOn or nextAction. Links are exact branch_version (branchId, versionId) or artifact (projectId, id) references."
     },
     "watch": {
       "type": "object",
@@ -2203,7 +2269,7 @@ Own durable assignments for the current Assistant. Create one task from the exac
 
 ### `ponderosa_branches`
 
-List and inspect authorized workflows. Create makes an inactive draft. Save its definition and intended bindings with the exact draftRevision, then publish that saved draft without enabling it. Test runs the exact published version and binding once while disabled and requires an active owned taskId. Review_enable shows the current consent summary and opens the workflow for the operator to enable. Start runs an already enabled workflow and requires an active owned taskId. Test and start save the exact execution watch in the same transaction. Reuse the same idempotencyKey for a retry. Existing enabled workflows retain their ordinary save behavior.
+List and inspect authorized workflows. Inspect the current version, binding and trigger before changing ownership or creating resources. Use list_chats and list_residents to reuse existing persistent resources in the exact workflow. Create_chat and create_resident require current version and binding pins. They create an empty managed Chat or an idle Agent, respectively. Create makes an inactive draft. Stage prepares an already disabled workflow for Assistant draft edits without changing its published version or enabling anything. Save its definition and intended bindings with the exact draftRevision, then publish that saved draft without enabling it. Test runs the exact published version and binding once while disabled and requires an active owned taskId. Review_enable previews consent. Request_enable or request_delete creates an exact native Decision. After the human approves, enable or delete applies that Decision to the same reviewed state. Disable pauses admission. History lists exact saved versions or executions, diff previews intended changes, and configure updates non-secret workflow settings by revision. Retry_attempt and resume_checkpoint act on exact admitted work and preserve existing recovery fences. Start runs an already enabled workflow and requires an active owned taskId. Test and start save the exact execution watch in the same transaction. Reuse the same idempotencyKey for a retry. Existing enabled workflows retain their ordinary save behavior.
 
 [Source](../../packages/core/src/assistant-branches.ts)
 
@@ -2220,12 +2286,27 @@ List and inspect authorized workflows. Create makes an inactive draft. Save its 
       "enum": [
         "list",
         "inspect",
+        "list_chats",
+        "create_chat",
+        "list_residents",
+        "create_resident",
+        "stage",
         "create",
         "validate",
         "save",
         "publish",
         "test",
         "review_enable",
+        "request_enable",
+        "enable",
+        "disable",
+        "request_delete",
+        "delete",
+        "history",
+        "diff",
+        "configure",
+        "retry_attempt",
+        "resume_checkpoint",
         "start",
         "execution"
       ]
@@ -2234,16 +2315,70 @@ List and inspect authorized workflows. Create makes an inactive draft. Save its 
       "type": "string",
       "description": "Optional workflow name search for list."
     },
+    "historyKind": {
+      "type": "string",
+      "enum": [
+        "versions",
+        "executions"
+      ],
+      "description": "Which history to list."
+    },
+    "configuration": {
+      "type": "object",
+      "description": "Complete non-secret workflow configuration for configure. Existing secret integration bindings stay in place."
+    },
+    "configurationRevision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Exact configuration revision from inspect."
+    },
+    "decisionId": {
+      "type": "string",
+      "description": "Native operator Decision ID from request_enable or request_delete."
+    },
+    "attemptId": {
+      "type": "string",
+      "description": "Exact failed execution attempt for retry_attempt."
+    },
+    "executionRevision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Exact execution revision for retry_attempt."
+    },
+    "interruptionId": {
+      "type": "string",
+      "description": "Exact checkpoint interruption identifier for resume_checkpoint."
+    },
+    "reason": {
+      "type": "string",
+      "description": "Why this exact failed attempt should be retried."
+    },
+    "chatId": {
+      "type": "string",
+      "description": "Exact persistent Chat owned by this Branch for list_residents or create_resident."
+    },
+    "label": {
+      "type": "string",
+      "description": "Label for a new persistent Branch Chat."
+    },
+    "engine": {
+      "type": "string",
+      "description": "Configured engine for a new Chat or resident."
+    },
+    "instructions": {
+      "type": "string",
+      "description": "Standing role instructions for a new resident."
+    },
     "cursor": {
       "type": "string",
-      "description": "Continuation from list or execution."
+      "description": "Continuation from list, list_chats, list_residents, history or execution."
     },
     "branchId": {
       "type": "string"
     },
     "versionId": {
       "type": "string",
-      "description": "Exact saved version for inspect or start. On save/validate, use the current version, or the empty string for a draft."
+      "description": "Exact version for inspection and preflight. For unpublished drafts use the empty string on write operations."
     },
     "draftRevision": {
       "type": "integer",
@@ -2252,15 +2387,15 @@ List and inspect authorized workflows. Create makes an inactive draft. Save its 
     },
     "bindingRevisionId": {
       "type": "string",
-      "description": "The saved version’s exact binding revision for an exact start; optional with explicit version on inspect."
+      "description": "Exact binding revision for resource creation, stage, test and start. Include the current binding on validate, save or publish to fence binding changes. Use the empty string for an unpublished draft."
     },
     "executionId": {
       "type": "string",
-      "description": "Exact execution ID for execution, together with its branchId."
+      "description": "Exact Branch execution ID for inspection or recovery."
     },
     "name": {
       "type": "string",
-      "description": "Draft workflow name for create."
+      "description": "Draft workflow name for create, or Agent name for create_resident."
     },
     "definition": {
       "type": "object",
@@ -2283,7 +2418,8 @@ List and inspect authorized workflows. Create makes an inactive draft. Save its 
       "description": "Required on test or start. Active Assistant task for the exact execution watch."
     },
     "idempotencyKey": {
-      "type": "string"
+      "type": "string",
+      "description": "Stable key for each new write or approval request. Enable and delete use the exact Decision ID as their durable key."
     },
     "steeringInjectionId": {
       "type": "string"
@@ -2336,6 +2472,213 @@ Current Assistant only. Resolve exact Chat IDs with workspace discovery, then re
       "type": "string",
       "minLength": 1,
       "maxLength": 200
+    },
+    "steeringInjectionId": {
+      "type": "string"
+    }
+  }
+}
+```
+
+### `ponderosa_workspace_manage`
+
+Current Assistant only. Manage a registered ordinary or persistent Branch Chat by exact IDs and current access settings. Inspect Chat/Agent state, shared Chat history, Run history, exact Requests, visible artifact links (inspect_artifact uses an exact artifactId) or a workspace file. Import a deliverable from your own Run with ponderosa_import_file. Pass the returned cursor for later pages. Rename Chats or Agents, create a navigation folder for a Chat, rename an authorized folder, or move a Chat between folders, edit standing Agent roles, archive/restore ordinary Chats, and stop/pause/resume exact Runs. Move an Agent and its authorized reporting subtree within the same Chat; use null for expectedManagerAgentId when the Agent has no manager. Move only with an attached human message in the form 'Move Agent <id> under Agent <managerId>'. Cancel or retry an exact Request originated through this Assistant, using its observed version. Mutations require idempotencyKey except apply_agent_deletion, which uses the approved planId alone as its apply key. To relay a Decision answer, supply the current Decision ID, updatedAt and its exact current human source event. The human message must say 'Answer Decision <id>: <text>' or 'Choose <optionId> for Decision <id>'. Use plan_agent_deletion with an exact ordinary Chat and Agent ID to ask for native approval. Apply only the returned exact plan after the human Decision resumes the Assistant. For an owned Task, pause, resume, or cancel using the exact revision and attached human instruction, for example 'Cancel Task <id>'. Use update_agent_runtime for an existing Agent's next Run. Read runtimeSettings with inspect_agent, then use the attached human instruction 'Set next-Run settings for Agent <id>: <JSON>'. That JSON must contain expectedRuntimeSettings and runtimeSettings matching the call. Each includes activeEngine, model, effort and speed. Null clears an override. Scoped approvals and provider forms use their own native controls. Use workspace_delete_chats for permanent ordinary Chat deletion. On failure, inspect the exact resource and error before escalating. Read back an uncertain result and use the same mutation key when the native operation can be retried. Report the precise missing action if the available native tools cannot perform it.
+
+[Source](../../packages/core/src/assistant-workspace-management.ts)
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action",
+    "chatId"
+  ],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "inspect_chat",
+        "chat_history",
+        "list_artifacts",
+        "inspect_artifact",
+        "inspect_agent",
+        "list_runs",
+        "read_file",
+        "inspect_request",
+        "create_chat_folder",
+        "rename_chat_folder",
+        "move_chat_to_folder",
+        "rename_chat",
+        "archive_chat",
+        "restore_chat",
+        "rename_agent",
+        "move_agent",
+        "update_agent_role",
+        "update_agent_runtime",
+        "stop_run",
+        "pause_run",
+        "resume_run",
+        "cancel_request",
+        "retry_request",
+        "plan_agent_deletion",
+        "apply_agent_deletion",
+        "change_task_state",
+        "answer_decision"
+      ]
+    },
+    "chatId": {
+      "type": "string"
+    },
+    "cursor": {
+      "type": "string"
+    },
+    "artifactId": {
+      "type": "string"
+    },
+    "agentId": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "expectedRevision": {
+      "type": "integer"
+    },
+    "folderId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expectedTitle": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "managerAgentId": {
+      "type": "string"
+    },
+    "expectedManagerAgentId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sourceEventId": {
+      "type": "string"
+    },
+    "expectedRole": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "role": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "targetRunId": {
+      "type": "string"
+    },
+    "pauseId": {
+      "type": "string"
+    },
+    "expectedVersion": {
+      "type": "integer"
+    },
+    "planId": {
+      "type": "string"
+    },
+    "taskId": {
+      "type": "string"
+    },
+    "taskAction": {
+      "type": "string"
+    },
+    "decisionId": {
+      "type": "string"
+    },
+    "expectedUpdatedAt": {
+      "type": "string"
+    },
+    "expectedRuntimeSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activeEngine",
+        "model",
+        "effort",
+        "speed"
+      ],
+      "properties": {
+        "activeEngine": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "runtimeSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activeEngine",
+        "model",
+        "effort",
+        "speed"
+      ],
+      "properties": {
+        "activeEngine": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "idempotencyKey": {
+      "type": "string"
     },
     "steeringInjectionId": {
       "type": "string"

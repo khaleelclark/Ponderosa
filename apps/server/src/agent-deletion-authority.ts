@@ -306,7 +306,12 @@ export function createAgentDeletionAuthority(
     previewHash: string,
     authorization?: AgentManagementAuthorization,
     applyingRunId = authorization?.runId,
+    requireCurrentAssistantAuthority?: () => void,
   ): Promise<CommitAgentDeletionResponse> => {
+    if (authorization?.assistantTargetChatId && !requireCurrentAssistantAuthority) {
+      throw new Error("Assistant deletion requires a live workspace authorization");
+    }
+    requireCurrentAssistantAuthority?.();
     const previous = store.getAgentDeletionReceiptByPreviewHash(previewHash);
     if (previous) {
       const normalized = [...new Set(rootAgentIds)].sort();
@@ -406,6 +411,7 @@ export function createAgentDeletionAuthority(
         }
       }
       requireManagedApproval();
+      requireCurrentAssistantAuthority?.();
       committed = store.deleteAgentSubtrees(
         current.rootAgentIds,
         previewHash,

@@ -100,8 +100,12 @@ test('Native Assistant deadline qualification', {concurrency:2,timeout:130_000},
         assert.equal(accepted.text,label);
         const evidence=task.evidence.find(item=>item.referenceId===winner&&item.state==='completed');
         assert(evidence);
+        await taskCall(session,{operation:'update',taskId,revision:task.revision,
+          patch:{resultEvidence:{requestId:accepted.requestId,version:accepted.version}}});
         await announce(session,evidence.id);
-        await taskCall(session,{operation:'update',taskId,revision:task.revision,patch:{state:'completed',result:accepted.text}});
+        const {task:published,deliveries} = await taskCall(session,{operation:'get',taskId});
+        assert.equal(deliveries[0].communicationEventId,milestoneId);
+        await taskCall(session,{operation:'update',taskId,revision:published.revision,patch:{state:'completed'}});
       });
       const settles=replace ? [initial,wake,completion] : [initial,wake];
       if(replace) {

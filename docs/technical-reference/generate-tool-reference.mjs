@@ -22,10 +22,11 @@ const hook = registerHooks({
   },
 });
 
-const [managed, branches, tasks, memory] = await Promise.all([
+const [managed, branches, tasks, workspace, memory] = await Promise.all([
   import(new URL('managed-tools.ts', core)),
   import(new URL('assistant-branches.ts', core)),
   import(new URL('assistant-task-api.ts', core)),
+  import(new URL('assistant-workspace-management.ts', core)),
   import(new URL('local-memory-catalog.ts', server)),
 ]);
 hook.deregister();
@@ -40,12 +41,14 @@ const groups = [
   ['Computer Use', 'packages/core/src/managed-tools.ts', [managed.PONDEROSA_COMPUTER_USE_TOOL]],
   ['Current Assistant speaker', '', [
     managed.PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,
+    workspace.PONDEROSA_WORKSPACE_MANAGE_TOOL,
     branches.PONDEROSA_BRANCHES_TOOL,
     tasks.PONDEROSA_ASSISTANT_TASK_TOOL,
   ]],
 ];
 const sourceByTool = new Map([
   [managed.PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL, 'packages/core/src/managed-tools.ts'],
+  [workspace.PONDEROSA_WORKSPACE_MANAGE_TOOL, 'packages/core/src/assistant-workspace-management.ts'],
   [branches.PONDEROSA_BRANCHES_TOOL, 'packages/core/src/assistant-branches.ts'],
   [tasks.PONDEROSA_ASSISTANT_TASK_TOOL, 'packages/core/src/assistant-task-api.ts'],
 ]);

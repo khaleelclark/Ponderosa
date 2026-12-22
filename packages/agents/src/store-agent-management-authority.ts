@@ -283,13 +283,30 @@ export class AgentManagementAuthority {
     if (owner.conversationId !== authorization.conversationId) {
       throw new Error("management owner no longer belongs to the authorized Chat");
     }
-    const subtree = this.listAgentSubtree(owner.id);
-    if (subtree.some((agent) => agent.conversationId !== authorization.conversationId)) {
-      throw new Error("management authority cannot cross Chat ownership boundaries");
-    }
-    const descendants = new Set(subtree.slice(1).map((agent) => agent.id));
-    if (targetAgentIds.some((id) => !descendants.has(id))) {
-      throw new Error("management authority changed; a target is no longer inside the owner's subtree");
+    if (authorization.assistantTargetChatId) {
+      const plan = this.getAgentManagementPlan(authorization.planId);
+      const preview = plan?.deletionPreview;
+      const approvedIds = preview?.affectedAgents.map(agent => agent.id).sort() ?? [];
+      if (authorization.permission !== "deletion" || !authorization.approvalDecisionId ||
+          plan?.assistantDeletion?.chatId !== authorization.assistantTargetChatId ||
+          plan.approvalDecisionId !== authorization.approvalDecisionId ||
+          plan.scopeHash !== authorization.scopeHash ||
+          !preview || JSON.stringify([...targetAgentIds].sort()) !== JSON.stringify(approvedIds) ||
+          targetAgentIds.some(id => {
+            const agent = this.getAgent(id);
+            return id === owner.id || agent?.projectId !== preview.projectId || agent?.conversationId !== authorization.assistantTargetChatId;
+          })) {
+        throw new Error("Assistant deletion targets must match the exact approved Chat and Agent plan");
+      }
+    } else {
+      const subtree = this.listAgentSubtree(owner.id);
+      if (subtree.some((agent) => agent.conversationId !== authorization.conversationId)) {
+        throw new Error("management authority cannot cross Chat ownership boundaries");
+      }
+      const descendants = new Set(subtree.slice(1).map((agent) => agent.id));
+      if (targetAgentIds.some((id) => !descendants.has(id))) {
+        throw new Error("management authority changed; a target is no longer inside the owner's subtree");
+      }
     }
     const permissionEnabled = authorization.permission === "deletion"
       ? owner.managementPermissions.allowAutomaticDescendantDeletion

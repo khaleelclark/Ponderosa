@@ -259,3 +259,4 @@ export { chatArchiveBlocksAgent, chatArchiveBlocksChat, chatArchiveActivationSql
 
 export { configureBranchAdmissionHold, branchAdmissionHeld, branchAdmissionHoldsAgent, branchAdmissionHoldActivationSql, branchAdmissionHoldsRun } from "./branch-admission-hold.js";
 export { AssistantTaskStore, type AssistantGmailArrivalSource } from "./assistant-task-store.js";
+export { assistantWorkerAvailable } from "./assistant-worker-availability.js";

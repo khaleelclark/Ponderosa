@@ -10,6 +10,36 @@ function runUnsubmittedSql(run:string):string {
     AND NOT EXISTS(SELECT 1 FROM provider_inputs input WHERE input.scheduler_run_id=${run}.id OR input.execution_id=${run}.id))`;
 }
 
+/** The fresh memory replacement packet can only use the native guarded write
+ * path. Its immutable membership and absence of write/process evidence let
+ * startup return the input without reopening the retired generation. */
+export function assistantMemoryRefreshUnsubmittedSql(run:string):string {
+  return `(${noSubmissionSql(run)}
+    AND ${run}.context_disposition IN ('fresh_task','reseeded')
+    AND NOT ${runExitUnprovenSql(`${run}.id`,`${run}.prompt_injection_state`)}
+    AND EXISTS(SELECT 1 FROM scheduler_run_activations attached
+      JOIN agent_activations a ON a.id=attached.activation_id AND a.kind='human_message'
+      JOIN activation_sources marker ON marker.activation_id=a.id AND marker.source_kind='assistant_memory_refresh'
+      JOIN scheduler_runs retired ON retired.id=marker.source_id AND retired.agent_id=${run}.agent_id
+        AND retired.project_id=${run}.project_id AND retired.scope_key=${run}.scope_key
+        AND retired.status='completed' AND retired.prompt_injection_state='injected'
+        AND retired.fencing_token<${run}.fencing_token
+      JOIN memory_exposure_runs receipt ON receipt.run_id=retired.id
+        AND json_type(receipt.assistant_retirement_json,'$.cutoff_ordinal') IN ('integer','real')
+      JOIN provider_inputs packet ON packet.scheduler_run_id=${run}.id AND packet.execution_id=${run}.id
+        AND packet.agent_id=${run}.agent_id AND packet.project_id=${run}.project_id
+      JOIN scheduler_prompt_injections injection ON injection.run_id=${run}.id AND injection.kind='turn'
+      WHERE attached.run_id=${run}.id AND attached.consumed_at IS NULL
+        AND a.agent_id=${run}.agent_id AND a.project_id=${run}.project_id AND a.scope_key=${run}.scope_key
+        AND json_extract(packet.source_manifest_json,'$.schemaVersion')=3
+        AND json_extract(packet.source_manifest_json,'$.providerSessionDisposition')=${run}.context_disposition
+        AND json_array_length(packet.source_manifest_json,'$.activationIds')=1
+        AND json_extract(packet.source_manifest_json,'$.activationIds[0]')=a.id
+        AND json_array_length(injection.activation_ids_json)=1
+        AND json_extract(injection.activation_ids_json,'$[0]')=a.id
+        AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations other WHERE other.run_id=${run}.id AND other.activation_id<>a.id)))`;
+}
+
 // Only the fenced host return before native submission can attest a prepared
 // ordinary continuation. Keep the exact packet and injection as audit evidence.
 function deferredRetainedPromptSql(activation:string, run:string):string {
@@ -40,7 +70,8 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
           run.id IS NULL OR run.project_id<>${activation}.project_id OR run.agent_id<>${activation}.agent_id
           OR run.scope_key<>${activation}.scope_key OR run.status NOT IN ('failed','cancelled')
           OR run.terminal_at IS NULL OR attached.consumed_at IS NOT NULL
-          OR NOT (${runUnsubmittedSql('run')} OR ${deferredRetainedPromptSql(activation,'run')})
+          OR NOT (${runUnsubmittedSql('run')} OR ${deferredRetainedPromptSql(activation,'run')}
+            OR ${assistantMemoryRefreshUnsubmittedSql('run')})
         )
       ))
     OR CASE WHEN ${activation}.state='retry_pending' THEN

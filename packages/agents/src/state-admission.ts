@@ -111,6 +111,7 @@ function expectedContract(budget = new StateReadBudget()): string {
 // Only exact published additive predecessors may upgrade online. Reconstruct
 // each from its ordered DDL prefix, so later extensions cannot contaminate it.
 const predecessorVersions = [
+  "0068_coordination_attention_changes.sql",
   "0067_coordination_attention_scope.sql",
   "0066_coordination_attention_generations.sql",
   "0065_project_coordination_attention.sql",

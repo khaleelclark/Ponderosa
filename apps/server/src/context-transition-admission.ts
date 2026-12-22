@@ -1,3 +1,4 @@
+import { assistantMemoryRefreshInput, assistantMemoryRetirements, oldestAssistantMemoryRefreshInput, unfinishedAssistantMemoryRetirement } from "./assistant-memory-retirement.js";
 import { independentWorkflowRefreshProof } from "./independent-workflow-refresh.js";
 import { ContextTransitionWake } from "./context-transition-wake.js";
 import { branchAdmissionHoldActivationSql, branchAdmissionHoldsRun, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
@@ -135,6 +136,13 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
   row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId)];
+ // A persisted pre-fix hold gets one new admission check on startup. The
+ // oldest eligible exact input stays ahead of later inputs through backoff.
+ if(memory&&agent&&session&&row?.kind==='human_message'&&assistantMemoryRefreshInput(store,activationId,agentId,projectId,agent.conversationId)){
+  const retirements=assistantMemoryRetirements(store,agentId,session.sessionId);
+  if(retirements.length)fingerprint.push('assistant-memory-retirement-lineage-v1',retirements,
+   oldestAssistantMemoryRefreshInput(store,agentId,projectId,agent.conversationId,agent.activeEngine));
+ }
  // A newly drained interrupted session changes admission only for independent input.
  if(ctx.coordinationV3 && agent && row) {
   const boundary=interruptedProviderSwitch({...ctx,coordinationV3:ctx.coordinationV3},agent,(row as {scope_key:string}).scope_key);
@@ -293,12 +301,14 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
  })();
 }
 
-const transitionWakes = new WeakMap<AgentStore, ContextTransitionWake>();
+// TEMP triggers belong to the SQLite connection, which can outlive an AgentStore wrapper.
+const transitionWakes = new WeakMap<AgentStore["sqlite"], ContextTransitionWake>();
 export function pollSettingsTransitionReservations(ctx: TransitionContext): void {
- let wake = transitionWakes.get(ctx.store);
+ const db = ctx.store.sqlite;
+ let wake = transitionWakes.get(db);
  if (!wake) {
-  wake = new ContextTransitionWake(ctx.store.sqlite);
-  transitionWakes.set(ctx.store, wake);
+  wake = new ContextTransitionWake(db);
+  transitionWakes.set(db, wake);
  }
  const pass = wake.take(ctx.workspace.getPreferences(), performance.now());
  if (pass) reconcileSettingsTransitionReservations(ctx, pass);
@@ -522,6 +532,8 @@ export async function requestSettingsTransition(input: {
    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='interrupted_provider_switch' AND source_id IS NOT ?")
     .run(pending.id,providerSwitch?.sourceRunId??null);
    const accepted=agent&&store.resumeSessionState(agent.id);
+   if(agent&&!accepted&&unfinishedAssistantMemoryRetirement(store,agent.id,pending.projectId))
+    return hold('The saved provider session for the memory retirement is unavailable. The original work remains queued for review.');
    const stopped=agent&&store.stoppedProviderSessionBoundary(agent.id);
    const stoppedUsage=stopped&&store.acceptedProviderSessionContextUsage(agent!.id);
    if(providerSwitch) {
@@ -551,6 +563,53 @@ export async function requestSettingsTransition(input: {
    try{packet=queuedPacket??(agent?(store.acceptedProviderSessionInput(agent.id)??(recovered?store.acceptedProviderSessionInput(agent.id,true):undefined)):undefined);void packet?.exactSystemPrompt;}
    catch(cause){return hold(freshFailureDiagnostic(cause,'Saved context evidence is unavailable; Ponderosa retains the original work.'),true);}
    const contract=packet?.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:undefined;
+   const retirements=agent&&accepted?assistantMemoryRetirements(store,agent.id,accepted.sessionId):[];
+   if(retirements.length){
+    shouldHold=true;
+    const retirement=retirements[0]!,memory=localMemoryFor(app);
+    const origin=agent&&accepted&&store.providerSessionOriginRunId(agent.id,accepted.sessionId);
+    const blocked=(detail='The saved memory transition authority is incomplete or no longer current.')=>
+     hold(`${detail} The original message remains queued. Use Retry on its delivery after the missing evidence or access is restored.`);
+    if(agent&&row&&!assistantMemoryRefreshInput(store,pending.id,agent.id,pending.projectId,retirement.chat_id))
+     return hold('This delivery has no exact Assistant Send for the memory refresh. It remains queued for separate review.');
+    if(!row||!agent||!accepted||!memory||!nativeAdapter||!boundary||!origin||retirements.length!==1||
+       !contract||contract.version!==1||contract.engineId!==agent.activeEngine||typeof packet?.exactSystemPrompt!=='string'||
+       boundary.providerSessionId!==accepted.sessionId||boundary.toolContractHash!==contract.contractHash||
+       createHash('sha256').update(packet.exactSystemPrompt).digest('hex')!==packet.systemPromptHash||
+       !contract.capabilityRestrictions||contract.cwd!==agent.workingCopy.rootPath||
+       contract.workingCopyId!==agent.workingCopy.id||agent.workingCopy.state!=='ready'||
+       stopped||recovered||coordinationV3.activeContextRollover(agent.id)||
+       retirement.run_id!==boundary.executionId||retirement.fencing_token!==boundary.fencingToken||
+       retirement.chat_id!==agent.conversationId||retirement.project_id!==pending.projectId||
+       (typeof dispatch?.engine==='string'&&dispatch.engine!==agent.activeEngine))return blocked();
+    const oldest=()=>oldestAssistantMemoryRefreshInput(store,agent.id,pending.projectId,retirement.chat_id,agent.activeEngine);
+    if(oldest()!==pending.id)return hold('An earlier Assistant message owns the memory refresh. This message remains queued behind it.');
+    const proof=await memory.prepareRetainedInputProof({agentId:agent.id,chatId:retirement.chat_id,
+     sessionId:accepted.sessionId,originRunId:origin,sourceRunId:retirement.run_id,currentRunId:retirement.run_id,retirement});
+    if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
+    if(proof.status!=='valid'||!proof.isCurrent())return blocked(proof.issue??(proof.status==='changed'
+     ? 'A disclosed memory version or its access changed outside the confirmed update or forget.'
+     : 'The saved memory version, rollover lineage, or exposure receipt could not be verified.'));
+    return store.sqlite.transaction(()=>{
+     const selected=coordinationV3.peekNextRunnable({excludedAgentIds});
+     if(selected?.activationId!==pending.id||selected.scopeKey!==row.scope_key||oldest()!==pending.id||!proof.isCurrent()||
+        !coordinationV3.settingsTransitionUnsubmittedActivation({projectId:pending.projectId,agentId:agent.id,activationId:pending.id,scopeKey:row.scope_key}))return false;
+     const cutoff=store.communicationHistoryBoundary(pending.projectId)?.canonicalOrdinal;
+     if(!cutoff)return blocked();
+     // Passive deliveries have no transcript ordinal. Capture their exact recipient boundary in the same transaction.
+     if(!Array.isArray(retirement.pending_delivery_cutoff))store.sqlite.prepare(`UPDATE memory_exposure_runs
+       SET assistant_retirement_json=json_set(assistant_retirement_json,'$.cutoff_ordinal',?,
+         '$.pending_delivery_cutoff', json((SELECT json_group_array(delivery.id)
+           FROM communication_v4_next_run_recipients recipient
+           JOIN communication_v4_next_run_deliveries delivery ON delivery.id=recipient.delivery_id
+           WHERE recipient.agent_id=? AND recipient.state='pending' AND delivery.project_id=? AND delivery.conversation_id=?)))
+       WHERE run_id=?`).run(retirement.cutoff_ordinal??cutoff,agent.id,retirement.project_id,retirement.chat_id,retirement.run_id);
+     store.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+       VALUES(?,'settings_transition_retry_pending','preflight'),(?,'assistant_memory_refresh',?)`)
+       .run(pending.id,pending.id,retirement.run_id);
+     return true;
+    }).immediate();
+   }
    // An engine switch cannot hand off a native session; run preparation
    // retires it and seeds a fresh session from bounded canonical context.
    if(row&&agent&&contract&&contract.engineId!==agent.activeEngine)return true;

@@ -27,6 +27,7 @@ export type AssistantTaskLink =
 
 export interface AssistantCorrectionReceipt {
   sourceId: string;
+  resolution?: {questionId: string; answerId: string};
   previousRevision: number;
   revision: number;
   requestId?: string;
@@ -79,6 +80,7 @@ export interface AssistantTask extends AssistantTaskCreate, AssistantTaskOwner {
   result?: string;
   resultRevision?: number;
   resultEvidence?: {requestId: string; version: number};
+  resultVerification?: {revision: number; sources: string[]; receiptId?: string};
   feedbackEventIds: string[];
   corrections?: AssistantCorrectionReceipt[];
   links: AssistantTaskLink[];

@@ -1,6 +1,6 @@
 # Ponderosa documentation
 
-These documents describe the source baseline in [PR #125](https://github.com/khaleelclark/Ponderosa/pull/125). For an installed release, use the guide for that version and check which features are configured on your installation.
+These documents describe the source baseline in [PR #125](https://github.com/khaleelclark/Ponderosa/pull/125). The provisional Assistant redesign reference uses the composed PR #127 source at `66578aa06140c33346b5679e6f31473a9676d8e5`. Consult the [verification record](documentation-verification.md) for the tested scope. For an installed release, use the guide for that version and check which features are configured on your installation.
 
 | I want to | Start here |
 | --- | --- |

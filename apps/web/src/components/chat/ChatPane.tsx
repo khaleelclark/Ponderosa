@@ -1,3 +1,4 @@
+import type { ChatFollowLatest } from "./contracts";
 import {attachmentsOutsideVisualizations} from "./messageMarkdown";
 import { OutgoingMessageRow } from "./OutgoingMessage";
 import {ConversationChromeContext} from "../ConversationChromeContext";
@@ -125,6 +126,7 @@ function ChatPaneComponent({
   onScrollPositionChange,
   previewScope,
   scrollStorageKey,
+  readingPosition,
   operatorProfile,
   projectId,
   fileOwnerAgentId,
@@ -160,6 +162,7 @@ function ChatPaneComponent({
   onScrollPositionChange?(element: HTMLElement, nearBottom: boolean): void;
   previewScope?: LinkPreviewScope;
   scrollStorageKey?: string;
+  readingPosition?: ChatFollowLatest["readingPosition"];
   operatorProfile?: OperatorProfileDto;
   projectId?: string;
   fileOwnerAgentId?: string;
@@ -389,6 +392,7 @@ function ChatPaneComponent({
       follow={{
         kind: "latest",
         ...(scrollStorageKey ? { storageKey: scrollStorageKey } : {}),
+        readingPosition,
         onPositionChange: onScrollPositionChange,
       }}
       history={{
@@ -492,6 +496,7 @@ function ChatPaneComponent({
               message={{
               id: `message-${message.id}`,
               scrollAnchorKey: item.id,
+              historyOrderKey: item.provisional ? undefined : message.createdAt,
               author: fromUser
                 ? { kind: "operator", profile: operatorProfile }
                 : receivedFromAgent

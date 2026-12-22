@@ -42,25 +42,35 @@ export async function generationOnePreparationRegression(generation=1,historyKin
  const hash='a'.repeat(64),selection={executionId:'run',stepId:'step',generation:0,checkpointId:1,checkpointHash:hash,envelopeSha256:hash,intakeFence:{identity:'fence',sha256:hash},discloseTo:['current-ref']};
  const selections=Array.from({length:generation},(_,i)=>({...selection,generation:i,checkpointId:i+1,envelopeSha256:(i+1).toString(16).padStart(64,'0'),intakeFence:{identity:`fence${i}`,sha256:hash}}));
  const capture={historyKind,consumedAttempts:generation+1,maxAttempts:33,retryBudget:{state:'verified',consumedAttempts:generation+1,maxAttempts:33,evidenceHash:hash},generation,commandKey:'canonical capture',state:'retained',checkpointId:1000,checkpointHash:hash,restoreSupported:false,reviewHash:hash,historicalReviewHash:hash,historicalPartition:selections};
- const key='branch-disclosure-command:branch:run',old=localStorage.getItem(key);localStorage.removeItem(key);let posts=0,prepared:any,wrong=false;
+ const key='branch-disclosure-command:branch:run',old=localStorage.getItem(key);localStorage.removeItem(key);let posts=0,prepared:any,wrong=false,checkpointReads=0;
  const result=()=>({commandKey:prepared.commandKey,admissionId:'admission',checkpointId:1000,checkpointHash:hash,state:'awaiting_disclosure',historicalPartition:wrong?selections.slice(0,-1):selections,destination:{projectId:'fresh-project',conversationId:'fresh-chat',executionId:'fresh-run',resourceStepId:'fresh-step',resourceGeneration:0},disclosure:{state:'unreviewed',revision:0}});
  const json=(v:unknown)=>new Response(JSON.stringify(v),{status:200,headers:{'content-type':'application/json'}});
  globalThis.fetch=async(input,init)=>{const url=String(input);
   if(init?.method==='POST'){posts++;prepared=JSON.parse(String(init.body));assert(prepared.historicalReviewHash===hash&&prepared.checkpointId===1000,'exact server historical hash and retained current cut');assert(!('historicalPartition' in prepared),'no human-constructed wire selection');const saved=JSON.parse(localStorage.getItem(key)!);assert(saved.generationOne.preview.historyKind===historyKind&&saved.generationOne.capture.historyKind===historyKind,'matching classification stored for preparation');assert(JSON.stringify(saved.generationOne.preview.historicalPartition)===JSON.stringify(selections),'whole original selection saved before preparation');throw Error('lost prepare response');}
   if(url.includes('/generation-history-captures'))return json([capture]);
   if(url.includes('/issued-checkpoint?'))return json(capture);
-  if(url.includes('/historical-checkpoints'))return json([]);
+  if(url==='/api/branches/branch/executions/run/historical-checkpoints'){checkpointReads++;return json([]);}
   if(url.includes('/destinations?commandKey='))return json(result());
   if(url.endsWith('/destinations'))return json(prepared?[result()]:[]);
   throw Error('unexpected read '+url);
  };
  const render=()=>root.render(<QueryClientProvider client={client}><BranchDisclosureReview branchId="branch" executionId="run" resourceStepIds={['step']} enabled onChanged={()=>{}}/></QueryClientProvider>);
+ const openReview=async(expectedReads:number)=>{
+  render();await waitForMountedCondition(()=>button('Review Fresh Destination'),'fresh destination control renders');
+  button('Review Fresh Destination').click();
+  // The checkpoint read can wait behind the foreground destination inventory.
+  await waitForMountedCondition(
+   ()=>checkpointReads>=expectedReads&&client.isFetching({queryKey:['branch-disclosure-checkpoints','branch','run']})===0
+    &&document.body.textContent?.includes('No saved checkpoints are available for this run.'),
+   'historical checkpoints settle with the fixture mock installed',
+  );
+ };
  try{
-  render();await settle();button('Review Fresh Destination').click();await waitForMountedCondition(()=>button('Discover Generation-History Captures')?.disabled===false,'destination inventory enables capture discovery');button('Discover Generation-History Captures').click();await settle();button('Read Exact Capture For Preparation').click();await settle();
+  await openReview(1);await waitForMountedCondition(()=>button('Discover Generation-History Captures')?.disabled===false,'destination inventory enables capture discovery');button('Discover Generation-History Captures').click();await settle();button('Read Exact Capture For Preparation').click();await settle();
   const details=Array.from(document.querySelectorAll('summary')).find(s=>s.textContent==='Prepare From Saved Checkpoint')!;details.click();await settle();
   const label=Array.from(document.querySelectorAll('label')).find(l=>l.textContent?.includes('I reconciled original external effects'))!;(label.querySelector('input') as HTMLInputElement).click();await settle();button('Prepare Fresh Destination').click();await settle();button('Prepare Destination').click();await settle();assert(posts===1&&localStorage.getItem(key),'lost response held');
-  root.unmount();root=createRoot(host);render();await settle();button('Review Fresh Destination').click();await settle();wrong=true;button('Inspect Retained Command').click();await waitForMountedCondition(()=>document.body.textContent?.includes('Historical selection differs'),'wrong receipt is resolved before switching the synthetic result');assert(Boolean(localStorage.getItem(key)),'wrong historical receipt cannot resolve original command');
-  wrong=false;button('Inspect Retained Command').click();await settle();assert(!localStorage.getItem(key)&&posts===1,'exact pure GET resolves preparation without POST replay');
+  root.unmount();root=createRoot(host);await openReview(2);wrong=true;button('Inspect Retained Command').click();await waitForMountedCondition(()=>document.body.textContent?.includes('Historical selection differs'),'wrong receipt is resolved before switching the synthetic result');assert(Boolean(localStorage.getItem(key)),'wrong historical receipt cannot resolve original command');
+  wrong=false;button('Inspect Retained Command').click();await waitForMountedCondition(()=>!localStorage.getItem(key)&&button('Refresh Destinations')?.disabled===false,'exact retained command resolves and destination inventory refreshes');assert(!localStorage.getItem(key)&&posts===1,'exact pure GET resolves preparation without POST replay');
  }finally{root.unmount();host.remove();client.clear();globalThis.fetch=originalFetch;if(old===null)localStorage.removeItem(key);else localStorage.setItem(key,old);}
 }
 

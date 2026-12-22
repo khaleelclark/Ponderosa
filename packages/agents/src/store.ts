@@ -848,6 +848,12 @@ export class AgentStore extends AgentEventSessionFacade {
     return [...new Set([...tailIds.filter((id,index)=>matches(id,tailHashes[index])), ...providerInputIds])];
   }
 
+  assistantMemoryHistoryFloor(agentId: string, projectId: string): number {
+    return (this.client.prepare(`SELECT MAX(json_extract(e.assistant_retirement_json,'$.cutoff_ordinal')) AS floor
+      FROM scheduler_runs r JOIN memory_exposure_runs e ON e.run_id=r.id
+      WHERE r.agent_id=? AND r.project_id=? AND e.assistant_retirement_json IS NOT NULL`).get(agentId, projectId) as {floor:number|null}).floor ?? 0;
+  }
+
   bindContextRolloverBoundary(input: {
     agentId: string;
     currentConversationId?: string;
@@ -856,10 +862,15 @@ export class AgentStore extends AgentEventSessionFacade {
   }): ContextRolloverBoundaryBinding {
     const agent = this.getAgent(input.agentId);
     if (!agent) throw new Error("context rollover agent is unavailable");
+    const floor = this.assistantMemoryHistoryFloor(agent.id,agent.projectId);
+    const allowed = floor ? this.client.prepare(`SELECT 1 FROM compaction_history_messages
+      WHERE project_id=? AND communication_event_id=? AND canonical_ordinal>?`) : undefined;
     return bindContextRolloverBoundary({
       ...input,
+      submittedCommunicationEventIds: allowed ? input.submittedCommunicationEventIds.filter(id=>allowed.get(agent.projectId,id,floor)) : input.submittedCommunicationEventIds,
       sqlite: this.client,
       agent,
+      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -882,6 +893,7 @@ export class AgentStore extends AgentEventSessionFacade {
       ...input,
       sqlite: this.client,
       agent,
+      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -904,6 +916,7 @@ export class AgentStore extends AgentEventSessionFacade {
       ...input,
       sqlite: this.client,
       agent,
+      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -928,6 +941,7 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
+      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -950,6 +964,7 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
+      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -1724,6 +1739,7 @@ export class AgentStore extends AgentEventSessionFacade {
     origin?: AgentSpawnOrigin,
     predeterminedId?: string,
     resolvedPresetSnapshot?: AgentDto["presetSnapshot"] | null,
+    onFreshAgentCommit?: (agentId: string) => void,
   ): AgentDto {
     return this.agentCatalog.createAgent(
       projectId,
@@ -1731,6 +1747,7 @@ export class AgentStore extends AgentEventSessionFacade {
       origin,
       predeterminedId,
       resolvedPresetSnapshot,
+      onFreshAgentCommit,
     );
   }
 

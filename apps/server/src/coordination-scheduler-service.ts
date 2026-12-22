@@ -270,6 +270,7 @@ interface CoordinationSchedulerContext {
   runtimeAdmissionBlocker: ReturnType<typeof import("./engine-control-plane.js").createEngineControlPlane>["runtimeAdmissionBlocker"];
   workflowOperations?: WorkflowOperations;
   beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
+  releaseAssistantIntakeReservations?: () => void;
 }
 
 export function createCoordinationScheduler(
@@ -764,6 +765,7 @@ export function createCoordinationScheduler(
     },
     maintainRunAdmission: () => {
       coordinationV3.maintainRunAdmission();
+      context.releaseAssistantIntakeReservations?.();
       context.reconcileAssistantDeadlines?.();
     },
     blockedAgentIds: async () => {
