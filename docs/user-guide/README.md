@@ -21,4 +21,6 @@ A **Chat** holds your conversation, its Agents, instructions and working folder.
 
 The feature instructions describe the source at PR #125, commit `4a9ac9334dfef3ea8036f80de1a57918a73167f1`. If you downloaded v0.1.1, use its release notes for the installer contents and platform limits. That release excludes Branches and Local Memory. The integrated Assistant, newer Computer Use options and other later controls in this guide require a build that provides them. Features such as Local Memory, browser grants and native desktop control also need the configuration described on their pages. [Ponderosa v0.1.1 release notes](https://github.com/khaleelclark/Ponderosa/releases/tag/v0.1.1)
 
+The provisional Assistant redesign reference uses the composed PR #127 source at `66578aa06140c33346b5679e6f31473a9676d8e5`. The native Branch lifecycle, including enabled-workflow deletion review, uses Step 3 revision `c5a11f76e237fd6e868c02f4e1ef090482787d45`. See the [verification record](../documentation-verification.md) for candidate and provider qualification.
+
 For a guided tour of messages, delegation and saved work, open the [interactive learning guide](../learning/index.html). Reviewers can use the [procedure inventory](verification.md) to locate the source and reproduce each walkthrough.

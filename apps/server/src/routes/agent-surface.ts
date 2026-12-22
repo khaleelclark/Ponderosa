@@ -23,6 +23,7 @@ type RequestRoutes = Parameters<typeof registerAgentRequestCommandRoutes>[1];
 type CommunicationRoutes = Parameters<typeof registerAgentCommunicationRoutes>[1];
 
 interface AgentSurfaceContext {
+  assistantTaskStore: CommunicationRoutes["assistantTaskStore"];
   opts: CreateServerOptions;
   liveSseClosures: Set<() => void>;
   pocketVoice: Parameters<typeof registerVoiceReplyRoutes>[1]["pocketVoice"];
@@ -257,6 +258,7 @@ registerVoiceReplyRoutes(app, {liveSseClosures: context.liveSseClosures, pocketV
     !!agentId && deletingAgentIds.has(agentId) || !!conversationId && deletingConversationIds.has(conversationId)},
 });
 registerAgentCommunicationRoutes(app, {
+  assistantTaskStore: context.assistantTaskStore,
   store,
   coordinationV3,
   workspace,

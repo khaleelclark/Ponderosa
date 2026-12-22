@@ -682,8 +682,9 @@ export function registerAgentMessageRunRoute(
       // to another model when discovery refreshes.
       const effectiveModel = hasModelOverride ? requestedModel
         : activeRunSnapshot?.model ?? agent.model ?? agent.presetSnapshot?.model ?? recovered.model;
-      const hasEffortOverride = !activeRunSnapshot && request.body.effort !== undefined;
       const requestedEffort = request.body.effort?.trim() || undefined;
+      const hasEffortOverride = !activeRunSnapshot && request.body.effort !== undefined &&
+        (!assistantDirectInput || requestedEffort !== undefined);
       if (hasEffortOverride) {
         const effortError = runtimeSelectionError(engine.adapter, effectiveModel, requestedEffort, projectModelOptions);
         if (effortError) return reply.code(400).send({ error: effortError });
@@ -900,6 +901,7 @@ export function registerAgentMessageRunRoute(
             payload: {
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
+              ...(assistantDirectInput ? {assistantForegroundInput:true} : {}),
               ...(intakeRun ? {assistantInterpretation:true, assistantAssignment:agent.id,
                 assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
               dispatch: {
@@ -1178,6 +1180,7 @@ export function registerAgentMessageRunRoute(
         assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,
         workingCopy,
@@ -1206,6 +1209,13 @@ export function registerAgentMessageRunRoute(
         runtimeAttachmentCleanupAfterRun,
       } = preparedRun;
 
+      if (nativeAction && memoryRefreshSession) {
+        const response = returnContractClaim(new PromptContractAdmissionChanged(
+          "A native command cannot reopen the retired memory context. Continue with an ordinary Assistant message.",
+        ));
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        return reply.code(409).send(response);
+      }
       if (nativeAction) {
         if ((nativeAction.kind === "goal-resume" || nativeAction.kind === "goal-create") && inputFiles.length) throw new Error("Native goals do not accept attached files; submit them separately.");
         if (!engine.adapter.nativeTurnActions?.includes(nativeAction.kind)) throw new Error("Native action is unsupported by the selected provider");
@@ -1405,7 +1415,7 @@ export function registerAgentMessageRunRoute(
       // unambiguous without manufacturing acknowledgement or recovery work.
       const defaultReply = canonicalDefaultReplyRoute(coordinationV3, runId, agent.id);
       agentMessageCapabilities.set(messageCapability, {
-        ...(assertSettingsTransitionPolicy && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
+        ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
         agentId: agent.id,
         conversationId: routingConversationId,
         runId,
@@ -1476,6 +1486,7 @@ export function registerAgentMessageRunRoute(
         assertOrdinaryResumeCurrent,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,
         workingCopy,

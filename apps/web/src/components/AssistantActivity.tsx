@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useId, useMemo } from "react";
 import { api } from "../api";
 import { buildActivityStream, groupActivityByRun, type ActivityStreamEntry } from "./activity/activityStream";
-import { assistantTaskTitle, useAssistantTasks } from "./AssistantTasks";
+import { assistantTaskStatus, assistantTaskTitle, useAssistantTasks } from "./AssistantTasks";
 import { AgentWorkReceipt } from "./chat/AgentWorkReceipt";
 import { LiveAgentProgress } from "./chat/LiveAgentProgress";
 
@@ -22,16 +22,17 @@ function AssignmentActivity({ task, agentId, projectId, conversationId }: {
   const query = useQuery({
     queryKey: ["assistant-assignment-activity", projectId, conversationId, agentId],
     queryFn: () => api.getAgent(agentId, 30),
-    refetchInterval: query => task.dispatch === "working" || query.state.data?.runs.some(run => run.status === "running" || run.status === "compacting") ? 2500 : false,
+    refetchInterval: task.dispatch === "working" ? 2500 : false,
   });
   const detail = query.data?.agent.id === agentId && query.data.agent.projectId === projectId &&
     query.data.agent.conversationId === conversationId ? query.data : undefined;
-  const runs = detail?.runs;
+  const runs = detail?.runs.filter(run => task.workerRunIds?.includes(run.id));
   const entries = useMemo(() => detail ? groupActivityByRun(buildActivityStream({
     activity: detail.activity, runOutput: detail.runOutput, runs: detail.runs, messages: detail.messages,
   })) : undefined, [detail]);
   return <Stack spacing={.5} component="section">
     <Typography component="h3" variant="subtitle2">{assistantTaskTitle(task.outcome)}</Typography>
+    <Typography variant="body2">{assistantTaskStatus(task)}</Typography>
     {task.waitingOn && <Typography variant="body2">{task.waitingOn}</Typography>}
     {query.isError && <Alert severity="warning">Assignment activity could not be refreshed.</Alert>}
     {query.isPending && <Typography variant="body2" role="status">Loading assignment activity…</Typography>}
@@ -91,7 +92,8 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
             projectId={projectId} conversationId={conversationId}/>
           : <Box component="section" key={task.id}>
             <Typography component="h3" variant="subtitle2">{assistantTaskTitle(task.outcome)}</Typography>
-            <Typography variant="body2">{task.waitingOn ?? task.progress ?? task.result ?? task.state}</Typography>
+            <Typography variant="body2">{assistantTaskStatus(task)}</Typography>
+            {(task.waitingOn ?? task.progress ?? task.result) && <Typography variant="body2">{task.waitingOn ?? task.progress ?? task.result}</Typography>}
           </Box>)}
       </Stack>
     </DialogContent>

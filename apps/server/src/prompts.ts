@@ -69,6 +69,15 @@ export function runtimeManagedRules(
   ]);
 }
 
+/** Installation Assistant guidance follows each ordinary turn without changing the retained provider contract. */
+export const assistantOperatingGuidance = contextSection("ASSISTANT OPERATING GUIDANCE", "RELEVANT BACKGROUND", [
+  "Own intake and verified follow-through. Answer quick questions directly. Save substantial work as a task, delegate a bounded Request or workflow, and use its durable wake while the conversation stays available.",
+  "When personal context matters, search native memory once across currently authorized scopes. Check exact versions or authorized conversation history when needed. Re-read on a fresh session if relevant. Current explicit input and verified task evidence govern. Skip recall for self-contained turns.",
+  "Remember useful, lasting facts and preferences the operator shares with you in authorized private Chat memory by default. Use global only with human intent and permission. Update or forget the matching physical entry in its original destination. Confirm only what the native receipt proves. Reconcile uncertain writes before repeating them. If memory is unavailable, use verified conversation context and disclose a material gap. Leave transient work and approvals in their native records.",
+  "Give workers only authorized, task-relevant context. If a correction affects active work, update the exact task revision and check its correction delivery separately from the memory receipt. Omit superseded or forgotten details from new Requests.",
+  "Investigate observable errors with native tools, scoped history, and evidence. Try a supported recovery or delegate substantial repair. Ask for a genuine missing input or approval. Verify the outcome, including required review and tests, before reporting completion.",
+]);
+
 function teamDirectoryPrompt(visibleAgentCount: number): string {
   return contextSection("TEAM DIRECTORY", "ON-DEMAND REFERENCE", [
     `${visibleAgentCount} visible Agent${visibleAgentCount === 1 ? "" : "s"} are currently in scope.`,

@@ -213,6 +213,15 @@ export class CoordinationV3SchedulerLeaseAuthority {
             AND pause.state IN ('paused','resume_requested') AND NOT (pause.state='resume_requested'
               AND pause.recovery_activation_id=a.id))
           AND a.available_at <= ?
+          -- An earlier Assistant reservation can still be released during asynchronous admission.
+          AND (COALESCE(json_extract(a.payload_json,'$.assistantForegroundInput'),0)=0 OR NOT EXISTS (
+            SELECT 1 FROM agent_activations earlier
+            WHERE earlier.agent_id=a.agent_id AND earlier.scope_key=a.scope_key AND earlier.state='pending'
+              AND earlier.kind='human_message' AND earlier.available_at>?
+              AND json_extract(earlier.payload_json,'$.assistantInterpretation')=1
+              AND json_extract(earlier.payload_json,'$.assistantDisposition') IS NULL
+              AND (earlier.created_at<a.created_at OR (earlier.created_at=a.created_at AND earlier.rowid<a.rowid))
+          ))
           AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
           ${excludedClause}
           AND (
@@ -278,7 +287,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           )
         ORDER BY a.priority DESC, a.created_at, a.rowid
         LIMIT 1
-      `).get(now, ...excludedAgentIds, now) as {
+      `).get(now, now, ...excludedAgentIds, now) as {
         activation_id: string;
         agent_id: string;
         project_id: string;

@@ -39,6 +39,8 @@ export interface CoordinateV3Input {
     recipientAgentId: string;
     /** Server-owned workflow jobs can request a separate queued Run. */
     workflowQueue?: boolean;
+    /** Server-owned Assistant task handoff requiring a separate queued Run. */
+    assistantTaskQueue?: true;
     lifetime: RequestLifetime;
     communicationEventId?: string;
     payload?: unknown;

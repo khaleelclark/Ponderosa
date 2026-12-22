@@ -1131,9 +1131,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let sourceAdmission:boolean|undefined;
   const nextDiagnosticRecheck = new Map<string, number>();
   let reconcileNativeAssistantDeadlines = (_force = false) => 0;
-  let beginAssistantIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
+  let assistantMessageIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
-    beginAssistantIntake: signal => beginAssistantIntake?.(signal),
+    beginAssistantIntake: signal => assistantMessageIntake?.begin(signal),
+    releaseAssistantIntakeReservations: () => assistantMessageIntake?.releaseFinishedReservations(),
     reconcileAssistantDeadlines: () => { reconcileNativeAssistantDeadlines(); },
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
@@ -1342,6 +1343,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     notifyScheduler: () => coordinationV3Scheduler.notify(),
   });
   registerLocalMemory(app,{opts,store,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
+    isAssistant:(agentId,chatId)=>{const assistant=outputApps.status().app;return assistant?.agentId===agentId&&assistant.chatId===chatId;},
     beforeGlobalMemoryRevocation:activeAccessRevocation.beforeGlobalMemoryRevocation,
     publishInvalidation:(agentId,event)=>publish(agentId,store.appendEvent(agentId,event))});
 
@@ -1427,6 +1429,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     authoritativeCommunicationDocument,
     managedProjectArtifactAgreesWithRuntime,
   } = registerAgentSurface(app, {
+    assistantTaskStore: () => assistantTasks,
     pocketVoice,
     liveSseClosures,
     providerEnabled,
@@ -1899,7 +1902,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     nextExternalCron: (recurrence,after) => normalizeTriggerSourceConfig("schedule",{scheduleKind:"cron",...recurrence},new Date(after)).nextFireAt,
     canCheckExternal: (owner,target) => assistantWorkspaceRead(owner.agentId) && assistantExternalTargetGranted(owner.agentId,target.id),
   });
-  beginAssistantIntake = createAssistantMessageIntake({
+  assistantMessageIntake = createAssistantMessageIntake({
     store, coordination:coordinationV3, workerId:coordinationV3WorkerId, tasks:() => assistantTasks,
     owner:() => {
       const speaker = outputApps.status().app;
@@ -1909,6 +1912,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
       !deletingProjectIds.has(owner.projectId) && !deletingConversationIds.has(owner.conversationId) &&
       !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.some(
         id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate),
+    hasBlockingDecision: (owner, runId) => workspace.listDecisions({...owner,status:"pending"})
+      .some(decision => decision.blocking && decision.coordinationRunId === runId),
     interpret: async (engineId, input) => {
       if (!assignmentProviderAvailable(engineId) || (await resourceAdmission.observe()).state === "held" ||
           closed || !coordinationV3Scheduler.isLeasingRuns()) return;
@@ -1986,11 +1991,14 @@ app.server.on("upgrade", linkPreviewUpgrade);
   observeAssistantChatDeletion = id => {
     if (assistantChatDeletion.observe(id)) wakeConversationDeletionCleanup();
   };
-  registerAgentWorkspaceActions(app,{store,coordinationV3,workspace,outputApps,assistantChatDeletion,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
-  dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,tasks:assistantTasks,coordination:coordinationV3,outputApps,
+  registerAgentWorkspaceActions(app,{store,tasks:assistantTasks,coordinationV3,workspace,outputApps,assistantChatDeletion,commitAgentDeletion,publishWorkspaceSince,createChat:application.createChat,capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,recordCommunication,reconcile:reconcileRuntimeCommunicationProjections,notify:()=>coordinationV3Scheduler.notify(),providerEnabled:id=>engines.has(id)&&providerEnabled(id),agentHealth});
+  dispatchAssistantAssignment = registerAssistantTaskRoutes(app,{store,assets,tasks:assistantTasks,coordination:coordinationV3,outputApps,
     availableCapacity:()=>coordinationV3Scheduler.isLeasingRuns() && coordinationV3.activeRunCount()<coordinationV3Scheduler.getMaxConcurrentRuns(),
+    hasPendingWorkerDecision:agentId=>workspace.listDecisions({agentId,status:"pending"}).length>0,
     readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),
     assignmentWait:assistantAssignmentWait,
+    hasBlockingDecision:(owner,runId)=>workspace.listDecisions({...owner,status:"pending"})
+      .some(decision=>decision.blocking&&decision.coordinationRunId===runId),
     reconcile:reconcileRuntimeCommunicationProjections,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     notify:()=>coordinationV3Scheduler.notify()});

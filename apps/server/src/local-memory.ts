@@ -1,3 +1,4 @@
+import type {AssistantMemoryRetirement} from "./assistant-memory-retirement.js";
 import {globalMemoryHash,selectGlobalMemory} from './portable-global-memory.js';
 import {MEMORY_SNAPSHOT_MAX_BYTES} from './portable-memory-snapshot.js';
 import type {GlobalMemorySelectionDto} from '@ponderosa/core';
@@ -10,7 +11,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {CapabilityPolicyStore,CoordinationV3Store,readBranchExpertCopy,hasRetainedTemporaryChatScope,sourceMutationState,type AgentStore,type AgentDeletionReceipt,type BranchExpertCopyReceipt} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {type Chunk,type Inference} from '@local-memory/mcp-node-private';
-import {HostMemoryRuntime,checkedCollection,createPlannedCollection,MemoryCollectionHold,MEMORY_CLEANUP_HOLD_REASONS,MEMORY_CLEANUP_UNKNOWN_HOLD,MEMORY_CLEANUP_PROVISION_HOLD,MEMORY_CLEANUP_RECEIPT_HOLD,type MemoryAuthority} from './local-memory-authority.js';
+import {HostMemoryRuntime,checkedCollection,createPlannedCollection,MemoryCollectionHold,MEMORY_CLEANUP_HOLD_REASONS,MEMORY_CLEANUP_UNKNOWN_HOLD,MEMORY_CLEANUP_PROVISION_HOLD,MEMORY_CLEANUP_RECEIPT_HOLD,type MemoryAuthority,type SourceStamp} from './local-memory-authority.js';
 import {PonderosaMemory} from '@local-memory/mcp-node-private/ponderosa';
 import {MemoryArgumentError,validateMemoryCall} from './local-memory-catalog.js';
 const MEMORY_SCOPE_RECEIPT_MISMATCH='Memory scope creation receipt does not match current scope and installation';
@@ -19,8 +20,11 @@ import type {CreateServerOptions,AgentMessageCapability,ActiveRun} from './app-c
 import {activeChatResourceOwner} from './branch-resource-owner.js';
 import {requestProduct,resourceInProduct,type ProductScope} from './product-scope.js';
 
-type Ports={opts:CreateServerOptions;store:AgentStore;capabilities:Map<string,AgentMessageCapability>;activeRuns:Map<string,ActiveRun>;ownsRun:(capability:AgentMessageCapability,run:ActiveRun|undefined)=>boolean;publishInvalidation?:(agentId:string,event:import('@ponderosa/core').MemoryChangedEvent)=>void;beforeGlobalMemoryRevocation?:(chatId:string)=>void};
+type Ports={opts:CreateServerOptions;store:AgentStore;capabilities:Map<string,AgentMessageCapability>;activeRuns:Map<string,ActiveRun>;ownsRun:(capability:AgentMessageCapability,run:ActiveRun|undefined)=>boolean;isAssistant?:(agentId:string,chatId:string)=>boolean;publishInvalidation?:(agentId:string,event:import('@ponderosa/core').MemoryChangedEvent)=>void;beforeGlobalMemoryRevocation?:(chatId:string)=>void};
 class MemoryDenied extends Error{constructor(message:string,readonly statusCode=403){super(message);}}
+class MemoryRetirementAlreadyConfirmed extends MemoryDenied {
+ constructor(){super('This exact memory source already has a confirmed retirement',409);}
+}
 export class MemoryHostClosing extends MemoryDenied{constructor(){super('Local memory host is closing');}}
 /** Only canonical settings lineage or a fully bound folder intent may carry
  * inherited memory. Ambiguous/malformed payloads remain fail-closed. */
@@ -184,7 +188,12 @@ export class LocalMemoryService{
    this.core.database.onRead=(a,row)=>this.noteSpeechRead(a,row);
    this.core.database.onMutation=(scope,id)=>{
     this.ports.store.sqlite.prepare(`UPDATE memory_exposure_runs SET mutation_epoch=mutation_epoch+1 WHERE run_id IN
-     (SELECT run_id FROM memory_exposure_sources WHERE scope=? AND source_id=?)`).run(scope,id);
+     (SELECT run_id FROM memory_exposure_sources WHERE scope=? AND source_id=?
+       UNION SELECT e.run_id FROM agents a JOIN scheduler_runs r ON r.agent_id=a.id
+        JOIN memory_exposure_runs e ON e.run_id=r.id
+        WHERE a.conversation_id=? AND e.assistant_retirement_json IS NOT NULL
+         AND (json_extract(e.assistant_retirement_json,'$.source_id')=?
+          OR json_extract(e.assistant_retirement_json,'$.replacement_id')=?))`).run(scope,id,scope.startsWith('chat:')?scope.slice(5):null,id,id);
     for(const entry of this.speech.values())if(entry.refs.has(JSON.stringify([scope,id])))this.invalidateSpeech(entry,scope==='global'?'global':'chat');
    };
  }
@@ -732,7 +741,7 @@ export class LocalMemoryService{
 
  /** Inspect the actual previously disclosed sources before reusing a retained
   * provider session after authorization changes. No source text is persisted. */
- async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>(),recoveredTurns=new Map<string,string>()):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
+ async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>(),recoveredTurns=new Map<string,string>(),retirement?:AssistantMemoryRetirement):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
   let recordedSources=false;
   try{
    const db=this.ports.store.sqlite,origin=db.prepare('SELECT fencing_token,scope_key FROM scheduler_runs WHERE id=? AND agent_id=?').get(originRunId,agentId) as {fencing_token:number;scope_key:string}|undefined;
@@ -758,6 +767,7 @@ export class LocalMemoryService{
    let inheritedUnknown=false;
    if(parents.length>1)return 'unavailable';
    if(parents.length){
+    if(retirement)return 'unavailable';
     const parent=parents[0]!,payload=JSON.parse(parent.payload_json),marker=memoryTransitionMarker(payload);
     if(parent.state!=='completed'||parent.completion_reason!=='replacement_verified'||parent.scope_key!==origin.scope_key||
        parent.conversation_id!==chatId||parent.replacement_session_id!==sessionId||!marker||
@@ -810,9 +820,24 @@ export class LocalMemoryService{
    const guard=async()=>{if(this.unusedMemorySignature(agentId,chatId,sourceRunId)!==signature)throw new MemoryDenied('Memory authority changed');};
    const authority:MemoryAuthority={chatId,actor:{kind:'agent',id:agentId},runId:sourceRunId,fenceToken:String(source.fencing_token),
     sourceType:'ai_inference',readChat:true,readGlobal:refs.some(ref=>ref.scope==='global'),observeExposure:false,guard};
+   const retirementScope=`chat:${chatId}`;
+   if(retirement&&(!refs.some(ref=>ref.scope===retirementScope&&ref.source_id===retirement.source_id&&ref.content_hash===retirement.old_hash)||
+      retirement.run_id!==sourceRunId||retirement.fencing_token!==source.fencing_token||
+      retirement.agent_id!==agentId||retirement.chat_id!==chatId||retirement.provider_session_id!==sessionId||
+      !this.ports.isAssistant?.(agentId,chatId)||createHash('sha256').update(signature).digest('hex')!==retirement.authorization_hash||
+      !rows.every(row=>row.authorization_hash===retirement.authorization_hash)))return 'unavailable';
    let changed=false;
-   await this.core.database.run(authority,async()=>{
-    for(const ref of refs){const row=await this.core.database.get(ref.source_id,[ref.scope]);if(!row||this.transitionChunkHash(row)!==ref.content_hash){changed=true;break;}}
+   await this.core.database.run(retirement?{...authority,forget:true,targetId:retirement.source_id}:authority,async()=>{
+    for(const ref of refs){
+     const row=await this.core.database.get(ref.source_id,[ref.scope]);
+     const retired=retirement&&ref.scope===retirementScope&&ref.source_id===retirement.source_id;
+     const expected=retired&&ref.content_hash===retirement.old_hash?retirement.retired_hash:ref.content_hash;
+     if(!row||this.transitionChunkHash(row)!==expected){changed=true;break;}
+    }
+    if(!changed&&retirement?.replacement_id){
+     const replacement=await this.core.database.get(retirement.replacement_id,[retirementScope]);
+     if(!replacement||this.transitionChunkHash(replacement)!==retirement.replacement_hash)changed=true;
+    }
    });
    await guard();
    if([...recoveredTurns].some(([run,boundary])=>!this.recoveredUnusedMemoryTurn(run,boundary)))return 'unavailable';
@@ -823,11 +848,11 @@ export class LocalMemoryService{
   * The returned synchronous fence is suitable for the native open/write
   * boundaries; it stores only source scopes and mutation epochs. The caller
   * must separately fence the exact current Run and lease at each boundary. */
- async prepareRetainedInputProof(input:{agentId:string;chatId:string;sessionId:string;originRunId:string;sourceRunId:string;currentRunId:string}):
+ async prepareRetainedInputProof(input:{agentId:string;chatId:string;sessionId:string;originRunId:string;sourceRunId:string;currentRunId:string;retirement?:AssistantMemoryRetirement}):
   Promise<{status:'valid'|'unknown'|'changed'|'unavailable';isCurrent:()=>boolean}>{
-  const {agentId,chatId,sessionId,originRunId,sourceRunId,currentRunId}=input;
+  const {agentId,chatId,sessionId,originRunId,sourceRunId,currentRunId,retirement}=input;
   const recoveredTurns=new Map<string,string>();
-  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId,new Set(),recoveredTurns);
+  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId,new Set(),recoveredTurns,retirement);
   if(status==='changed'||status==='unavailable')return {status,isCurrent:()=>false};
   try{
    const db=this.ports.store.sqlite,agent=this.ports.store.getAgent(agentId),owner=activeChatResourceOwner(this.ports.store,'agent',agentId);
@@ -887,6 +912,9 @@ export class LocalMemoryService{
    const global=refs.some(row=>row.scope==='global');
    return {status,isCurrent:()=>{try{
     this.live();if(!sameOwner())return false;
+    if(retirement&&(!this.ports.isAssistant?.(agentId,chatId)||
+      createHash('sha256').update(this.unusedMemorySignature(agentId,chatId,sourceRunId)).digest('hex')!==retirement.authorization_hash||
+      this.assistantRetirementChanged(retirement)))return false;
     if(refs.length&&new CapabilityPolicyStore(db).resolveForAgent(agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead))return false;
     if(global&&!this.getGrant(chatId,product).readGlobal)return false;
     const check=db.prepare('SELECT mutation_epoch,checked_epoch FROM memory_exposure_runs WHERE run_id=?');
@@ -1037,7 +1065,22 @@ export class LocalMemoryService{
   dispatched=true;
   const promise=this.sourceCapture.run(captured,()=>this.perform(operation,parsed,authority));this.calls.add(promise);
   try{
-   const result=await promise,value=result.structuredContent.result as any;
+   let result=await promise;
+   if(!write&&this.ports.isAssistant?.(authority.actor.id,authority.chatId)){
+    const retired=this.ports.store.sqlite.prepare(`SELECT 1 FROM scheduler_runs r
+      JOIN memory_exposure_runs e ON e.run_id=r.id
+      WHERE r.agent_id=? AND r.scope_key=? AND r.fencing_token<? AND e.assistant_retirement_json IS NOT NULL
+        AND json_extract(e.assistant_retirement_json,'$.source_id')=? LIMIT 1`);
+    const isRetired=(value:unknown) => {
+     const item=value as {chunk_id?:unknown;memory_scope?:unknown}|null;
+     return typeof item?.chunk_id==='string' && item.memory_scope===`chat:${authority.chatId}` &&
+      retired.get(authority.actor.id,`conversation:${authority.chatId}`,Number(authority.fenceToken),item.chunk_id);
+    };
+    const value=result.structuredContent.result as {chunk_id?:string;memory_scope?:string;found?:boolean}|unknown[];
+    const visible=Array.isArray(value)?value.filter(item=>!isRetired(item)):value?.found&&isRetired(value)?{chunk_id:value.chunk_id,found:false}:value;
+    if(visible!==value)result={...result,content:[{type:'text',text:JSON.stringify(visible)}],structuredContent:{result:visible}};
+   }
+   const value=result.structuredContent.result as any;
    const visible=operation==='search'||operation==='history'?(Array.isArray(value)?value:[]):
     operation==='get'?(value?.found?[value]:[]):[
      ...(Array.isArray(value?.candidate_update_targets)?value.candidate_update_targets:[]),
@@ -1049,11 +1092,23 @@ export class LocalMemoryService{
      const id=item?.chunk_id,ref=typeof id==='string'&&typeof scope==='string'?captured.get(JSON.stringify([scope,id])):undefined;
      if(!ref){db.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(authority.runId);continue;}
      const prior=db.prepare('SELECT content_hash FROM memory_exposure_sources WHERE run_id=? AND scope=? AND source_id=?').get(authority.runId,ref.scope,ref.id) as {content_hash:string}|undefined;
-     if(prior&&prior.content_hash!==ref.hash)db.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(authority.runId);
-     else if(!prior)db.prepare('INSERT INTO memory_exposure_sources VALUES(?,?,?,?)').run(authority.runId,ref.scope,ref.id,ref.hash);
+     if(!prior)db.prepare('INSERT INTO memory_exposure_sources VALUES(?,?,?,?)').run(authority.runId,ref.scope,ref.id,ref.hash);
+     else if(prior.content_hash!==ref.hash){
+      // Keep the original exposure when this turn reads back its own confirmed retirement.
+      const confirmedVersion=ref.scope===`chat:${authority.chatId}`&&db.prepare(`SELECT 1 FROM memory_exposure_runs
+        WHERE run_id=? AND fencing_token=? AND chat_id=?
+          AND json_extract(assistant_retirement_json,'$.source_id')=?
+          AND json_extract(assistant_retirement_json,'$.old_hash')=?
+          AND json_extract(assistant_retirement_json,'$.retired_hash')=?`)
+        .get(authority.runId,Number(authority.fenceToken),authority.chatId,ref.id,prior.content_hash,ref.hash);
+      if(!confirmedVersion)db.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(authority.runId);
+     }
     }
    })();
    completed=true;return result;
+  }catch(error){
+   if(error instanceof MemoryRetirementAlreadyConfirmed)completed=true;
+   throw error;
   }finally{this.calls.delete(promise);}
   }finally{if(observed){
    const {state,entry,runId}=observed;
@@ -1062,11 +1117,83 @@ export class LocalMemoryService{
     if(state.unsafe&&!state.pending){entry.earliestUnsafeFence=Math.min(entry.earliestUnsafeFence??state.fence,state.fence);entry.runs.delete(runId);}}
   }}
  }
+ private assistantRetirementChanged(retirement:AssistantMemoryRetirement):boolean {
+  const row=this.ports.store.sqlite.prepare(`SELECT assistant_retirement_json AS receipt FROM memory_exposure_runs WHERE run_id=?`)
+   .get(retirement.run_id) as {receipt:string|null}|undefined;
+  const current=row?.receipt&&JSON.parse(row.receipt) as AssistantMemoryRetirement;
+  return !current||JSON.stringify({...current,cutoff_ordinal:null})!==JSON.stringify({...retirement,cutoff_ordinal:null});
+ }
+
+ private assistantMutationSource(authority:MemoryAuthority,operation:string) {
+  const {actor,chatId,runId,fenceToken,writeScope,targetId}=authority;
+  if(actor.kind!=='agent'||!targetId||writeScope!==`chat:${chatId}`||
+     !['update','forget'].includes(operation)||!this.ports.isAssistant?.(actor.id,chatId))return;
+  const db=this.ports.store.sqlite;
+  const run=db.prepare(`SELECT r.project_id,r.provider_session_id,e.authorization_hash FROM scheduler_runs r
+    JOIN memory_exposure_runs e ON e.run_id=r.id AND e.fencing_token=r.fencing_token
+     AND e.agent_id=r.agent_id AND e.chat_id=?
+    WHERE r.id=? AND r.agent_id=? AND r.scope_key=? AND r.fencing_token=?
+     AND r.status='running' AND r.provider_session_id IS NOT NULL AND r.prompt_injection_state='injected'`)
+    .get(chatId,runId,actor.id,`conversation:${chatId}`,Number(fenceToken)) as
+    {project_id:string;provider_session_id:string;authorization_hash:string}|undefined;
+  if(!run)return;
+  if(db.prepare(`SELECT 1 FROM scheduler_runs r JOIN memory_exposure_runs e ON e.run_id=r.id
+    WHERE r.agent_id=? AND r.project_id=? AND r.scope_key=? AND e.assistant_retirement_json IS NOT NULL
+      AND json_extract(e.assistant_retirement_json,'$.source_id')=? LIMIT 1`)
+    .get(actor.id,run.project_id,`conversation:${chatId}`,targetId))
+   throw new MemoryRetirementAlreadyConfirmed();
+  if(db.prepare('SELECT 1 FROM memory_exposure_runs WHERE run_id=? AND assistant_retirement_json IS NOT NULL').get(runId))return;
+  const originId=this.ports.store.providerSessionOriginRunId(actor.id,run.provider_session_id);
+  const floor=originId&&memoryLineageStart(this.ports.store,actor.id,chatId,originId);
+  if(typeof floor!=='number')return;
+  const exposed=db.prepare(`SELECT DISTINCT e.content_hash FROM memory_exposure_sources e
+    JOIN scheduler_runs r ON r.id=e.run_id
+    WHERE r.agent_id=? AND r.project_id=? AND r.scope_key=? AND r.fencing_token BETWEEN ? AND ?
+     AND e.scope=? AND e.source_id=?`).all(actor.id,run.project_id,`conversation:${chatId}`,floor,Number(fenceToken),writeScope,targetId) as
+    Array<{content_hash:string}>;
+  if(exposed.length===1)return {...run,oldHash:exposed[0]!.content_hash,scope:writeScope,id:targetId};
+ }
+
+ private async confirmAssistantMutation(authority:MemoryAuthority, witness:NonNullable<ReturnType<LocalMemoryService['assistantMutationSource']>>,
+  original:Chunk,operation:string,result:{chunk_id?:string;updated_from_chunk_id?:string;deleted?:boolean;found?:boolean;hard_delete?:boolean}) {
+  const {actor,chatId,runId,fenceToken}=authority;
+  const retired=await this.core.database.get(witness.id,[witness.scope]);
+  if(!retired||!retired.metadata.deprecated)return;
+  const oldMetadata={...retired.metadata,deprecated:false} as Record<string,unknown>;
+  delete oldMetadata.host_forgotten;
+  if(this.transitionChunkHash({...retired,metadata:oldMetadata as Chunk['metadata']})!==witness.oldHash)return;
+  const forgotten=(retired.metadata as Record<string,unknown>).host_forgotten===true;
+  let replacement:Chunk|null=null;
+  if(operation==='forget'){
+   if(!forgotten||result.deleted!==true||result.found!==true||result.hard_delete!==false||result.chunk_id!==witness.id)return;
+  }else{
+   if(forgotten||result.updated_from_chunk_id!==witness.id||!result.chunk_id||result.chunk_id===witness.id)return;
+   replacement=await this.core.database.get(result.chunk_id,[witness.scope]);
+   if(!replacement||replacement.metadata.deprecated||replacement.metadata.supersedes!==original.id)return;
+   const stamp=JSON.parse(String((replacement.metadata as unknown as Record<string,unknown>).host_source_authority)) as SourceStamp;
+   if(stamp.provenance.actor.kind!=='agent'||stamp.provenance.actor.id!==actor.id||
+      stamp.provenance.runId!==runId||stamp.provenance.fenceToken!==fenceToken)return;
+  }
+  await authority.guard();
+  if(!this.ports.isAssistant?.(actor.id,chatId)||
+     createHash('sha256').update(this.unusedMemorySignature(actor.id,chatId,runId)).digest('hex')!==witness.authorization_hash)return;
+  const receipt:AssistantMemoryRetirement={run_id:runId,source_id:witness.id,agent_id:actor.id,
+   project_id:witness.project_id,chat_id:chatId,fencing_token:Number(fenceToken),provider_session_id:witness.provider_session_id,
+   authorization_hash:witness.authorization_hash,old_hash:witness.oldHash,retired_hash:this.transitionChunkHash(retired),
+   replacement_id:replacement?.id??null,replacement_hash:replacement?this.transitionChunkHash(replacement):null,cutoff_ordinal:null};
+  if(this.ports.store.sqlite.prepare(`UPDATE memory_exposure_runs SET assistant_retirement_json=?
+   WHERE run_id=? AND agent_id=? AND fencing_token=? AND assistant_retirement_json IS NULL`)
+   .run(JSON.stringify(receipt),runId,actor.id,Number(fenceToken)).changes!==1)
+   throw new MemoryDenied('Memory retirement receipt could not be committed',409);
+ }
+
  private async perform(operation:string,args:Record<string,any>,authority:MemoryAuthority){
   return this.core.database.run(operation==='forget'?{...authority,forget:true}:authority,async()=>{await authority.guard();const scope=args.source==='global'||args.destination==='global'?'global':'chat:'+authority.chatId;
    const receiptKey=createHash('sha256').update(JSON.stringify([authority.chatId,authority.actor,authority.runId,authority.fenceToken,authority.writeScope?args.visibility??'write':'read',scope])).digest('hex');
    const tool=({save:'store',update:'update',forget:'delete',get:'get_chunk',search:'search',history:'get_evolution_chain'}as Record<string,string>)[operation];
    const parameters=operation==='save'?{text:args.text,source_type:authority.sourceType}:operation==='update'?{chunk_id:args.chunk_id,new_text:args.text,strategy:'version',source_type:authority.sourceType}:operation==='forget'?{chunk_id:args.chunk_id,hard_delete:false}:operation==='search'?{query:args.query,top_k:args.top_k??5,include_deprecated:args.include_history??false}: {chunk_id:args.chunk_id};
+   const witness=this.assistantMutationSource(authority,operation);
+   const original=witness?await this.core.database.get(witness.id,[witness.scope]):null;
    const bound=new PonderosaMemory(this.core).bindChat({chatId:authority.chatId,authorize:async()=>{await authority.guard();return{readGlobal:authority.readGlobal,writeChat:authority.writeScope===`chat:${authority.chatId}`,writeGlobal:authority.writeScope==='global'};},sourceType:()=>authority.sourceType});const result=await bound.call({tool:tool!,arguments:parameters,destination:args.destination,source:args.source},receiptKey);
    // A reaffirmation warning derives a judgment from the old source before
    // the update mutates it. Until that prior observation can be bound, only
@@ -1082,6 +1209,10 @@ export class LocalMemoryService{
      else {this.denySpeech(authority);this.ports.store.sqlite.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(authority.runId);}
     }catch{this.denySpeech(authority);this.ports.store.sqlite.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(authority.runId);} // Preserve the committed write even if its preview cannot be verified.
    }
+   if(witness&&original&&!original.metadata.deprecated&&this.transitionChunkHash(original)===witness.oldHash&&
+      (JSON.parse(String((original.metadata as unknown as Record<string,unknown>).host_source_authority)) as SourceStamp).audience===
+       `${witness.scope}:agent:${authority.actor.id}`)
+    await this.confirmAssistantMutation(authority,witness,original,operation,result);
    await authority.guard();return {content:[{type:'text',text:JSON.stringify(result)}],structuredContent:{result},isError:false};
   },operation==='get'?args.chunk_id:undefined);
  }

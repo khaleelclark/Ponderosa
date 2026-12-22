@@ -265,7 +265,7 @@ export function registerAgentRuntimeToolRoutes(
     const requestedAction = request.body?.action;
     if (requestedSource === "imported") {
       const archiveVersion = capability.importedHistoryArchiveVersion;
-      if (!archiveVersion) {
+      if (!archiveVersion || store.assistantMemoryHistoryFloor(agent.id,agent.projectId)) {
         return reply.code(403).send({ error: "Imported history is not authorized by this Run’s archive grant." });
       }
       if (active.conversationId !== agent.conversationId || capability.conversationId !== agent.conversationId) {

@@ -1,3 +1,4 @@
+import { assistantMemoryRetirements } from "../assistant-memory-retirement.js";
 import { newlyRestrictedRuntimeAccess } from "../provider-access-restrictions.js";
 import { restrictedInternalExceptionDiagnostic } from "../provider-exception-properties.js";
 import { hasKnownRetainedMemory, returnSettingsContractClaim } from "../context-transition-admission.js";
@@ -146,6 +147,7 @@ export interface ProviderRunExecutionInput {
   retainedVerifiedContext: boolean;
   assertOrdinaryResumeCurrent?: () => void;
   assertRetainedContextPolicy?:()=>void;
+  memoryRefreshSession?:string;
   assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
@@ -269,6 +271,7 @@ export function startProviderRunExecution(
     assertOrdinaryResumeCurrent,
     assertRetainedContextPolicy,
     assertIndependentWorkflowRefresh,
+    memoryRefreshSession,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,
@@ -424,6 +427,11 @@ export function startProviderRunExecution(
         runId, engineId: runtimeEngineId,
       });
       const assertRefreshCurrent = () => {
+        if (memoryRefreshSession) {
+          if (!assertOrdinaryResumeCurrent) throw new Error("Memory retirement has no submission guard.");
+          checkOrdinaryResume();
+          return true;
+        }
         if (!independentWorkflowMarker && !assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
         if (!assertIndependentWorkflowRefresh)
           throw new Error("Independent workflow refresh has no submission guard.");
@@ -1089,8 +1097,8 @@ export function startProviderRunExecution(
                       effort: effectiveEffort,
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
-                      ...(assertSettingsTransitionPolicy && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if(assertSettingsTransitionPolicy&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
+                      onVerifiedInput:()=>{if((assertSettingsTransitionPolicy||memoryRefreshSession)&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       ...(guardedRefresh ? { beforeSubmit: () => {
                         if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
@@ -1100,8 +1108,11 @@ export function startProviderRunExecution(
                         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
                         const session = readProviderSessionIdentifier(persistentRuntime!.session);
                         assertIndependentWorkflowRefresh?.(session);
+                        if (memoryRefreshSession && (!session || session===memoryRefreshSession))
+                          throw new Error("Memory retirement requires a distinct native session.");
                         submitInput(session);
                         guardedRefreshSubmitted = true;
+                        if (memoryRefreshSession) ordinaryResumeSubmitted = true;
                       } } : {}),
                       assertCurrent: () => {
                         if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) || deletingProjectIds.has(project.id) || !ownsActiveRun(agent.id, activeRun) || !renewExecutionLease(agent.id, activeRun)) throw new Error("Native turn lost current Run authority");
@@ -1476,7 +1487,7 @@ export function startProviderRunExecution(
                 if (shouldRequestAutomaticContextRollover(
                   pressure,
                   coordinationV3.activeContextRollover(agent.id),
-                )) {
+                ) && !assistantMemoryRetirements(store,agent.id,event.providerSessionId).length) {
                   let rolloverBoundary: ReturnType<typeof store.bindContextRolloverBoundary>;
                   try {
                     const acceptedSessionTail =

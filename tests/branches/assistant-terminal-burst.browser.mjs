@@ -52,8 +52,10 @@ const f=await fixture({webDist:fileURLToPath(new URL("../../apps/web/dist",impor
           const updated=c.updateRequest({requestId,updateId,kind:'completed',actor:{kind:'agent',id:agentId},
             runAuthorization:{runId:run.id,agentId,fencingToken:run.fencingToken},
             payload:{text,executionId:run.executionId,canonicalHandoff:true}});
-          await until(()=>store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE source_key=?')
-            .get(`request:${requestId}:${updated.version}`)?.id?.startsWith('assistant-watch-update:'),'watch wins delayed native delivery',20000);
+          await until(()=>store.sqlite.prepare(`SELECT 1 FROM assistant_report_sources s
+            JOIN runtime_communications c ON c.id=s.communication_id
+            WHERE s.speaker_agent_id=? AND json_extract(c.payload_json,'$.assistantWatch.sourceKey')=?`)
+            .get(rootId,`request:${requestId}:${updated.version}`),'watch wins delayed native delivery',20000);
         }
         const reply=await session.tool('ponderosa_update_request',args);
         assert(reply.success,reply.text);
@@ -79,12 +81,14 @@ const f=await fixture({webDist:fileURLToPath(new URL("../../apps/web/dist",impor
       const result=requestResults.find(item=>item.state==='completed'&&item.text);
       const evidence=task.evidence.find(item=>item.referenceId===result?.requestId);
       if(!evidence||task.state==='completed')continue;
-      await call({operation:'update',taskId,revision:task.revision,patch:{state:'completed',result:result.text}});
+      await call({operation:'update',taskId,revision:task.revision,patch:{result:result.text}});
       const args={operation:'notify',taskId,evidenceId:evidence.id,text:result.text};
       const first=await call(args);
       // Discard the first receipt and replay the exact handoff.
       assert.deepEqual(await call(args),{...first,replayed:true});
-      assert(first.communicationEventId.startsWith('assistant-watch-update:'));
+      assert(first.communicationEventId.startsWith('assistant-watch-task-result:'));
+      const {task:published} = await call({operation:'get',taskId});
+      await call({operation:'update',taskId,revision:published.revision,patch:{state:'completed'}});
       rootReceipts++;
     }
   }};
@@ -118,7 +122,7 @@ try{
     for (const marker of items) {
       const result=messages.filter(m=>m.role==='assistant'&&m.text.includes('Verified '+marker));
       assert.equal(result.length,1,marker);
-      assert(result[0].communicationEventId.startsWith('assistant-watch-update:'));
+      assert(result[0].communicationEventId.startsWith('assistant-watch-task-result:'));
     }
   };
   await verify();

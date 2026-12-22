@@ -966,7 +966,7 @@ type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
       /** Priority only; use messagePurpose to choose whether collaboration interrupts. */
       urgency?: "ordinary" | "urgent";
     }
-) & { delivery?: never; expiresAt?: never; taskDelivery?: "final" | "blocked" };
+) & { delivery?: never; expiresAt?: never; taskDelivery?: "final" | "blocked"; assistantCorrectionSourceEventId?: string };
 
 type NextRunAgentMessageRequest = Omit<
   AgentMessageRequestBase,

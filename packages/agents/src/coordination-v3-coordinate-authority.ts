@@ -170,6 +170,16 @@ export class CoordinationV3CoordinateAuthority {
       const requestActivationIds = new Map<string, string>();
       for (const request of input.requests) {
         if (request.workflowQueue !== undefined && (request.workflowQueue !== true || !input.actorScope.startsWith("branch:") || input.runAuthorization)) throw new Error("workflow queue requires server-owned Branch coordination");
+        if (request.assistantTaskQueue !== undefined) {
+          const taskId = (request.payload as {assistantTaskId?:unknown} | undefined)?.assistantTaskId;
+          if (request.assistantTaskQueue !== true || typeof taskId !== "string" ||
+              (input.runAuthorization ? input.actorScope !== `agent:${input.requesterAgentId}` : input.actorScope !== "user:local-operator") ||
+              !this.sqlite.prepare("SELECT 1 FROM assistant_tasks WHERE id=? AND project_id=? AND conversation_id=? AND agent_id=?")
+                .get(taskId,input.projectId,input.conversationId??null,input.requesterAgentId??null)) {
+            throw new Error("Assistant task queue requires an exact server-owned task");
+          }
+        }
+        const queue = request.workflowQueue || request.assistantTaskQueue;
         this.support.requireAgent(
           input.projectId,
           request.recipientAgentId,
@@ -258,10 +268,10 @@ export class CoordinationV3CoordinateAuthority {
           ),
           kind: "coordination_request",
           priority: PRIORITY.request,
-          dispatchPolicy: request.workflowQueue ? "next_run" : "steer_or_run",
+          dispatchPolicy: queue ? "next_run" : "steer_or_run",
           dedupeKey: `request:${requestId}:created`,
           payload: {
-            ...(request.workflowQueue ? { dispatch: { activeRunDelivery: "queue" } } : {}),
+            ...(queue ? { dispatch: { activeRunDelivery: "queue" } } : {}),
             requestId,
             requesterAgentId: input.requesterAgentId ?? null,
             request: request.payload ?? null,

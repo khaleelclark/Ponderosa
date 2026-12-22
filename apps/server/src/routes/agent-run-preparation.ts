@@ -1,4 +1,6 @@
+import { afterAssistantMemoryHistoryFloor, assistantMemoryRefreshInput, assistantMemoryRetirements, unfinishedAssistantMemoryRetirement } from "../assistant-memory-retirement.js";
 import { independentWorkflowRefreshProof } from "../independent-workflow-refresh.js";
+import { freshAssistantSpecialistAssignment } from "../assistant-specialists.js";
 import { assistantAssignmentSource } from "../assistant-assignment-source.js";
 import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
 import {prepareWorkingCopyTransition} from "../working-copy-context-transition.js";
@@ -48,6 +50,7 @@ import {
 } from "../app-contracts.js";
 import {
   HISTORY_SOURCE_PAGE_SIZE,
+  assistantOperatingGuidance,
   readContextHistoryPages,
   boundedHistoryOmitted,
   continuationPrompt,
@@ -309,13 +312,20 @@ export async function prepareAgentRun(
   const workflowProofCurrent = () => Boolean(independentWorkflowRefresh && workflowSession &&
     independentWorkflowRefreshProof(store,coordinationV3,independentWorkflowRefresh.activation_id,workflowSession.sessionId,runId)===independentWorkflowRefresh.proof);
 
+  const memoryRefresh = internalV3Dispatch ? store.sqlite.prepare(`
+    SELECT source.activation_id,source.source_id FROM scheduler_run_activations attached
+    JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='assistant_memory_refresh'
+    WHERE attached.run_id=?`).get(runId) as {activation_id:string;source_id:string}|undefined : undefined;
+  const historyFloor = store.assistantMemoryHistoryFloor(agent.id,project.id);
+  const afterHistoryFloor = (message:{communicationEventId?:string}) =>
+    afterAssistantMemoryHistoryFloor(store,project.id,historyFloor,message.communicationEventId);
   const workspacePreferences = workspace.getPreferences();
   const sourceBudget = workspacePreferences.contextRolloverTokens;
   const importedHistory = store.getImportedHistoryAvailability(agent.id);
-  const importedHistoryArchiveVersion = !independentWorkflowRefresh && importedHistory.status !== "unavailable"
+  const importedHistoryArchiveVersion = !independentWorkflowRefresh && !historyFloor && importedHistory.status !== "unavailable"
     ? importedHistory.archiveVersion : undefined;
   const importedArchiveUnchanged = () => {
-    if (independentWorkflowRefresh) return;
+    if (independentWorkflowRefresh || historyFloor) return;
     const current = store.getImportedHistoryAvailability(agent.id);
     if ((current.status !== "unavailable" ? current.archiveVersion : undefined) !== importedHistoryArchiveVersion) {
       throw new Error("Imported History changed while preparing context; no mixed archive packet was accepted");
@@ -339,7 +349,7 @@ export async function prepareAgentRun(
         includeAuthoredBroadcasts: sourceChannel !== "main",
       }), sourceBudget)
     : { items: [], hasMore: false };
-  const importedHistoryPage = independentWorkflowRefresh ? {items:[],hasMore:false} : readContextHistoryPages(before => {
+  const importedHistoryPage = independentWorkflowRefresh || historyFloor ? {items:[],hasMore:false} : readContextHistoryPages(before => {
     importedArchiveUnchanged();
     return store.getImportedHistoryMessagePage(agent.id, { limit: HISTORY_SOURCE_PAGE_SIZE, before, maxTextUtf8Bytes: sourceBudget });
   }, sourceBudget);
@@ -354,7 +364,7 @@ export async function prepareAgentRun(
       ...currentChatPrivateHistoryPage.items,
       ...secondaryPrivateHistory.newest.filter((message) =>
         !currentChatIds.has(message.communicationEventId ?? message.id)),
-    ].sort((left, right) =>
+    ].filter(afterHistoryFloor).sort((left, right) =>
       right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id)),
     hasMore: currentChatPrivateHistoryPage.hasMore || secondaryPrivateHistory.hasMore,
   };
@@ -513,7 +523,7 @@ export async function prepareAgentRun(
     effectiveEffort,
     providerToolHash,
   );
-  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh
+  const pendingCommunicationV4NextRunDeliveryCandidates = routingConversationId && !replacementCandidateRollover && !pauseRecovery && !incompatibleHandoff && !independentWorkflowRefresh && !memoryRefresh
     ? coordinationV3.pendingCommunicationV4NextRunDeliveries({
         projectId: project.id,
         conversationId: routingConversationId,
@@ -548,7 +558,7 @@ export async function prepareAgentRun(
     ? acceptedPacket.sourceManifest.normalRuntimeContract : undefined;
   const acceptedPrompt = acceptedPacket?.exactSystemPrompt;
   const acceptedPromptHash = acceptedPrompt === undefined ? undefined : createHash("sha256").update(acceptedPrompt).digest("hex");
-  const retainPrompt = acceptedContract && acceptedPrompt !== undefined && acceptedPromptHash &&
+  const retainPrompt = !memoryRefresh && acceptedContract && acceptedPrompt !== undefined && acceptedPromptHash &&
     acceptedPromptHash === acceptedPacket?.systemPromptHash &&
     acceptedContract.contractHash === preflightResumeSessionState?.toolContractHash &&
     acceptedContract.engineId === runtimeEngineId && acceptedContract.model === effectiveModel &&
@@ -601,9 +611,11 @@ export async function prepareAgentRun(
       }),
     });
   }
+  const freshSpecialist = internalV3Dispatch && manifestActivationPayloads.some(({kind}) => kind === "coordination_request") &&
+    freshAssistantSpecialistAssignment(store,agent,runId);
   // The reviewed turn forces retirement of the old session after this point.
   // Keep its copies Run-scoped so retirement cannot remove the new input.
-  const runtimeAttachmentsFollowSession = Boolean(engine.adapter.openSession) &&
+  const runtimeAttachmentsFollowSession = !freshSpecialist && Boolean(engine.adapter.openSession) &&
     !(v3SchedulerRunId && coordinationV3.isReviewedSteeringRun(v3SchedulerRunId));
   let runtimeAttachmentDirectory: string | undefined;
   const runtimeAttachmentCopies = new Map<
@@ -616,10 +628,11 @@ export async function prepareAgentRun(
     ? assistantAssignmentSource(store, agent, runId) : undefined;
   if (assignment && !assignment.authorized) throw new Error("Assistant task source is no longer authorized for this worker.");
   const delegatedAssignment = assignment?.communication;
-  const assertAssistantAssignmentCurrent = delegatedAssignment ? () => {
+  const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist ? () => {
     const currentAgent = store.getAgent(agent.id);
-    const current = currentAgent && assistantAssignmentSource(store, currentAgent, runId);
-    if (!current?.authorized || current.communication.eventId !== delegatedAssignment.eventId) {
+    const current = delegatedAssignment && currentAgent && assistantAssignmentSource(store, currentAgent, runId);
+    if (!currentAgent || (freshSpecialist && !freshAssistantSpecialistAssignment(store,currentAgent,runId)) ||
+        (delegatedAssignment && (!current?.authorized || current.communication.eventId !== delegatedAssignment.eventId))) {
       throw new Error("Assistant task source is no longer authorized for this worker.");
     }
   } : undefined;
@@ -710,8 +723,31 @@ export async function prepareAgentRun(
       !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId))) {
     throw new PromptContractAdmissionChanged("The workflow or saved provider context changed before refresh.");
   }
+  const memoryRetirements = acceptedState ? assistantMemoryRetirements(store,agent.id,acceptedState.sessionId) : [];
+  const retirement = memoryRetirements[0];
+  if(!acceptedState&&unfinishedAssistantMemoryRetirement(store,agent.id,project.id))
+    throw new PromptContractAdmissionChanged("The saved provider session for the memory retirement is unavailable.");
+  const assertMemoryRefreshReserved = () => Boolean(memoryRefresh&&retirement&&memoryRetirements.length===1&&
+    retirement.run_id===memoryRefresh.source_id&&retirement.cutoff_ordinal&&
+    store.assistantMemoryHistoryFloor(agent.id,project.id)===historyFloor&&
+    retirement.agent_id===agent.id&&retirement.project_id===project.id&&retirement.chat_id===agent.conversationId&&
+    !coordinationV3.activeContextRollover(agent.id)&&!coordinationV3.contextRecovery.active(agent.id)&&
+    assistantMemoryRefreshInput(store,memoryRefresh.activation_id,agent.id,project.id,agent.conversationId));
+  let memoryRefreshProof: (()=>boolean)|undefined;
+  if(memoryRefresh||retirement){
+    const origin=acceptedState&&store.providerSessionOriginRunId(agent.id,acceptedState.sessionId);
+    if(!assertMemoryRefreshReserved()||!retirement||!origin||!acceptedState||!memory||!memoryRefresh||
+       runtimeEngineId!==agent.activeEngine||pauseRecovery||preflightActiveRollover||providerSwitch||folderTransition||
+       replacementCandidateRollover||manifestActivationIds.length!==1||manifestActivationIds[0]!==memoryRefresh.activation_id)
+      throw new PromptContractAdmissionChanged("The retired memory context requires an exact ordinary Assistant delivery.");
+    const proof=await memory.prepareRetainedInputProof({agentId:agent.id,chatId:agent.conversationId,
+      sessionId:acceptedState.sessionId,originRunId:origin,sourceRunId:retirement.run_id,currentRunId:runId,retirement});
+    if(proof.status!=="valid"||!proof.isCurrent())
+      throw new PromptContractAdmissionChanged("The exact memory retirement receipt no longer matches.");
+    memoryRefreshProof=proof.isCurrent;
+  }
   const requestContextRollover = Boolean(
-    internalV3Dispatch && (v3FreshProviderSession || (workflowRefresh || incompatibleHandoff) && acceptedState) && !pauseRecovery,
+    internalV3Dispatch && (v3FreshProviderSession || freshSpecialist || (workflowRefresh || incompatibleHandoff || memoryRefresh) && acceptedState) && !pauseRecovery,
   );
   const nativeAdapter = [CodexAdapter.prototype, ClaudeAdapter.prototype].includes(Object.getPrototypeOf(engine.adapter)) &&
     !Object.hasOwn(engine.adapter, 'openSession');
@@ -766,8 +802,15 @@ export async function prepareAgentRun(
   }
   // A generic handoff may contain the uncertain old provider's own account of
   // its work. The reviewed continuation instead reconstructs canonical context.
-  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh || incompatibleHandoff ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
-  const genericHandoff = candidateHandoff && !historicalRunIds.includes(candidateHandoff.executionId) ? candidateHandoff : undefined;
+  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh || incompatibleHandoff || memoryRefresh || freshSpecialist ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
+  const handoffAfterMemoryRetirement = candidateHandoff && (!historyFloor || store.sqlite.prepare(`
+    SELECT 1 FROM scheduler_runs later WHERE later.id=? AND later.agent_id=? AND later.project_id=?
+      AND NOT EXISTS (SELECT 1 FROM scheduler_runs previous JOIN memory_exposure_runs memory ON memory.run_id=previous.id
+        WHERE previous.agent_id=later.agent_id AND previous.project_id=later.project_id
+         AND previous.fencing_token>=later.fencing_token AND memory.assistant_retirement_json IS NOT NULL)
+  `).get(candidateHandoff.executionId,agent.id,project.id));
+  const genericHandoff = candidateHandoff && handoffAfterMemoryRetirement && !historicalRunIds.includes(candidateHandoff.executionId)
+    ? candidateHandoff : undefined;
   const eligibleContinuationHandoff = rolloverContinuationHandoff
     ?? rolloverRecoveryHandoff
     ?? (genericHandoff && !coordinationV3.rolloverOwnsContinuationHandoff(agent.id, genericHandoff.id)
@@ -840,7 +883,7 @@ export async function prepareAgentRun(
     // Scope/privacy changes retire opaque context; a new same-scope Request
     // alone is compatible. Close only idle owned runtime authority.
     const staleRuntime = reusableRuntime(agent.id);
-    if (workflowRefresh || incompatibleHandoff) {
+    if (workflowRefresh || incompatibleHandoff || memoryRefresh) {
       if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "canonical context refresh", project.id);
       await runContext.providerProcessAuthority.terminateAgents(new Set([agent.id]),"canonical context refresh");
       const lease = coordinationV3.activeAgentRun(agent.id);
@@ -848,6 +891,7 @@ export async function prepareAgentRun(
           store.resumeSessionId(agent.id) !== acceptedState?.sessionId ||
           runContext.providerProcessAuthority.count({agentId:agent.id}) !== 0 ||
           runContext.isClosed() || runContext.deletingAgentIds.has(agent.id) || runContext.deletingProjectIds.has(project.id) ||
+          (memoryRefresh && (!assertMemoryRefreshReserved() || !memoryRefreshProof?.())) ||
           (workflowRefresh && !ownsPendingWorkflowRequest(store,workflowRefresh.activation_id,agent.conversationId)) ||
           (independentWorkflowRefresh && !workflowProofCurrent()) ||
           (incompatibleHandoff && (coordinationV3.activeContextRollover(agent.id) || coordinationV3.contextRecovery.active(agent.id) ||
@@ -857,10 +901,10 @@ export async function prepareAgentRun(
     }
     scheduledSessionRollovers.delete(agent.id);
     // Keep the old pointer through pre-submission failures; the verified fresh turn replaces it.
-    if (!independentWorkflowRefresh) clearAgentResumeSession(agent.id, "request_context_rollover");
+    if (!independentWorkflowRefresh && !memoryRefresh) clearAgentResumeSession(agent.id, "request_context_rollover");
     organizationEnvelopeStates.delete(agent.id);
     resumeSessionState = undefined;
-    if (staleRuntime && !workflowRefresh && !incompatibleHandoff) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
+    if (staleRuntime && !workflowRefresh && !incompatibleHandoff && !memoryRefresh) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
   } else if (resumeSessionState && resumeSessionState.toolContractHash !== effectiveRuntimeSessionContractHash &&
       !(retainedVerifiedContext = canRetainRuntimeSettings())) {
     if (ownsFrozenHandoff) throw new Error("context rollover handoff contract changed; original accepted context retained");
@@ -937,7 +981,8 @@ export async function prepareAgentRun(
        runtimePromptCompatibilityHash(runtimeSystemPrompt(current,managedRules))!==runtimePromptCompatibilityHash(currentSystemPrompt) ||
        current.workingCopy.state!=='ready' || current.workingCopy.id!==workingCopy.id ||
        current.workingCopy.rootPath!==workingCopy.rootPath ||
-       (!(independentWorkflowRefresh && saved?.sessionId===workflowSession?.sessionId &&
+       (!(memoryRefresh && saved?.sessionId===acceptedState?.sessionId && saved?.toolContractHash===acceptedState?.toolContractHash) &&
+         !(independentWorkflowRefresh && saved?.sessionId===workflowSession?.sessionId &&
            saved?.toolContractHash===workflowSession?.toolContractHash) &&
          !updatedNativeSnapshot && !switchSnapshotMatches && !(saved?.sessionId===(settingsTransition?preflightResumeSessionState?.sessionId:resumeSessionState?.sessionId) &&
          saved?.toolContractHash===(settingsTransition?preflightResumeSessionState?.toolContractHash:resumeSessionState?.toolContractHash)) &&
@@ -1095,7 +1140,7 @@ export async function prepareAgentRun(
         communicationEventId: message.event.eventId,
         sourceContentSha256: message.contentSha256,
       }))
-    : pauseRecovery ? [] : [...mergedPrivateHistory.newest].reverse();
+    : pauseRecovery || freshSpecialist ? [] : [...mergedPrivateHistory.newest].reverse();
   const fullHistory: SeedHistoryCandidate[] = await Promise.all(
     historyInputs.map(async (message) => {
       const sourceCommunication = message.communicationEventId
@@ -1273,12 +1318,12 @@ export async function prepareAgentRun(
   const pendingRoomMessages = incremental
     ? roomDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(roomSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
-  let roomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : [...pendingRoomMessages];
+  let roomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingRoomMessages.filter(afterHistoryFloor);
   const pendingFreshRoomMessages = withoutSeedHistoryDuplicates(
     [...(freshRoomSeedPage?.items ?? [])].reverse(),
     seedHistoryCommunicationEventIds,
   );
-  let freshRoomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : [...pendingFreshRoomMessages];
+  let freshRoomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshRoomMessages.filter(afterHistoryFloor);
   const roomCanonicalTipId = roomDeltaPage?.latestMessageId
     ?? (sharedCommunication && sourceMasterMessage ? sourceMasterMessage.id : roomSeedPage?.items[0]?.id);
   const broadcastCursorScope = resumeSessionId && routingConversationId && sourceChannel !== "main"
@@ -1300,16 +1345,16 @@ export async function prepareAgentRun(
   const pendingBroadcastMessages = broadcastIncremental
     ? broadcastDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(broadcastSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
-  let initialBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : [...pendingBroadcastMessages];
+  let initialBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingBroadcastMessages.filter(afterHistoryFloor);
   const pendingFreshBroadcastMessages = withoutSeedHistoryDuplicates(
     [...(freshBroadcastSeedPage?.items ?? [])].reverse(),
     seedHistoryCommunicationEventIds,
   );
-  let freshBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : [...pendingFreshBroadcastMessages];
+  let freshBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshBroadcastMessages.filter(afterHistoryFloor);
   const broadcastCanonicalTipId = broadcastDeltaPage?.latestMessageId
     ?? (sharedCommunication && sourceMasterMessage ? sourceMasterMessage.id : broadcastSeedPage?.items[0]?.id);
   const canonicalRetrievalAvailable = availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && Boolean(historyRetrievalBoundary?.canonicalOrdinal);
-  const importedRetrievalAvailable = !independentWorkflowRefresh && availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && importedHistory.status === "ready";
+  const importedRetrievalAvailable = !independentWorkflowRefresh && !historyFloor && availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && importedHistory.status === "ready";
   const historyNotice = (omitted: boolean) => omitted
     ? "[BOUNDED HISTORICAL CONTEXT] Additional older messages or parts of messages were omitted from this packet. " +
       (canonicalRetrievalAvailable ? "Use ponderosa_history to search/read authorized retained canonical history. " : "Canonical history retrieval is unavailable in this Run's authorized tools. ") +
@@ -1520,9 +1565,28 @@ export async function prepareAgentRun(
       AND member.value IN (SELECT value FROM json_each(?)) LIMIT 1
   `).get(agent.id,project.id,schedulerRunScopeKey,resumeSessionId,JSON.stringify(manifestActivationIds));
   const assistantTaskContext = availableRuntimeToolNames.includes('ponderosa_assistant_task') ? (() => {
+    const assignmentReceipts = manifestActivationPayloads.flatMap(({kind,payload}) => {
+      const input = payload as {communication?: CommunicationEvent; assistantAcknowledgementTaskId?: unknown} | undefined;
+      const source = input?.communication;
+      const taskId = input?.assistantAcknowledgementTaskId;
+      const tasks = runContext.assistantTaskStore();
+      if (kind !== "human_message" || typeof taskId !== "string" || source?.sender.kind !== "user" ||
+          !agent.conversationId || !runContext.isAssistantChatAgent(agent.id,agent.conversationId) || !tasks) return [];
+      const owner = {agentId:agent.id,projectId:project.id,conversationId:agent.conversationId};
+      if (tasks.taskForSource(owner,source.eventId) !== taskId) return [];
+      const task = tasks.get(owner,taskId);
+      if (!task || !tasks.composerAssignment(task)) return [];
+      const requestId = "assistant-assignment:" + taskId;
+      const request = coordinationV3.getRequest(requestId);
+      const requestTask = (request?.payload as {assistantTaskId?: unknown} | undefined)?.assistantTaskId;
+      const delivery = requestTask === taskId ? coordinationV3.requestDelivery(requestId) : undefined;
+      return [{sourceId:source.eventId,taskId,revision:task.revision,state:task.state,
+        ...(delivery ? {workerDelivery:delivery.deliveryState,requestState:delivery.requestState} : {})}];
+    });
     const sourceIds = manifestActivationPayloads.flatMap(({payload}) => {
       const communication = (payload as {communication?: CommunicationEvent} | undefined)?.communication;
-      return communication?.sender.kind === 'user' ? [communication.eventId] : [];
+      return communication?.sender.kind === 'user' && !assignmentReceipts.some(receipt => receipt.sourceId === communication.eventId)
+        ? [communication.eventId] : [];
     });
     const taskIds = manifestActivationPayloads.flatMap(({kind, payload}) => {
       const taskId = (payload as {taskId?: unknown} | undefined)?.taskId;
@@ -1545,9 +1609,11 @@ export async function prepareAgentRun(
     return [
       timeZone ? 'Assistant scheduling context: ' + JSON.stringify({ operatorTimeZone: timeZone }) +
         '. Interpret unspecified local times in this zone. Use an explicitly requested zone instead when supplied. Persist the chosen zone with recurring schedules.' : '',
+      assignmentReceipts.length ? 'Assistant task receipts for the current human input: ' + JSON.stringify(assignmentReceipts) +
+        '. Reply briefly once about the real status of these saved tasks. For open work awaiting a handoff, say the task is saved and awaiting dispatch. Follow the recorded task state if it is paused, cancelled or complete. A queued or attached Request does not prove the worker started. Keep the saved task and handoff; do not create replacement work. If a result is already ready, use current verified evidence and the existing result-delivery receipt.' : '',
       sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +
-        '. Use the task tool to save each unrelated assignment under its own source ID before acknowledging it. Keep earlier Branch executions and workers running. For a correction, load and update the referenced task only. Use an inline reply for a quick question.' : '',
-      needsCorrectionTarget ? 'An operator correction could match several Assistant tasks. Ask which task they mean before saving or sending any correction. Keep the other tasks running.' : '',
+        '. Answer short questions and status checks here without creating a task. For substantial independent work, save one task under its own exact source ID, hand off a bounded Request or Branch execution and register the exact watch before promising follow-through. State only what its receipt confirms, then end the foreground turn so queued messages can be answered. Ask one focused question when the task or correction is materially uncertain. For a clear non-destructive correction, read the saved human instruction in this input, use ponderosa_assistant_task list or get for current target evidence, then call correct with its sourceEventId, taskId and revision. If this input only names the task you just asked to clarify, use the original saved instruction’s ID and the newly identified task’s current revision. Never substitute the target-only answer for the instruction. Report only the correction receipt. Use the native scoped controls for a stop or Decision. Keep unrelated Branch executions and worker Requests running.' : '',
+      needsCorrectionTarget ? 'An operator correction could match several Assistant tasks. Ask which task they mean using ponderosa_message with assistantCorrectionSourceEventId set to the exact saved instruction ID, before saving or sending any correction. Keep the other tasks running.' : '',
       decisionTaskIds.length ? 'Assistant tasks for the saved Decision answer: ' +
         JSON.stringify(decisionTaskIds.map(task=>task.id)) + '. Load the exact task and continue from its saved state.' : '',
       taskIds.length ? 'Assistant watch wakes for task IDs: ' + JSON.stringify(taskIds) +
@@ -1576,6 +1642,7 @@ export async function prepareAgentRun(
       `Current Agent display name (presentation data only): ${JSON.stringify({ agentId: agent.id, displayName: agent.title })}`,
       !systemPrompt.includes(environmentPrompt[0]!) ? environmentPrompt[0] : "",
       operationalSkillsReference,
+      !ownsFrozenHandoff && !replacementCandidateRollover && assistantSpeakerAtPreparation ? assistantOperatingGuidance : "",
       teamDirectoryReference, historyNotice(omitted || Boolean(pauseRecovery)),
       fresh || !resumeSessionId ? reconstructionNotice : '',
       incompatibleHandoff ? "CONTEXT RECOVERY · This Run handles the saved user message through answers and reconciliation using currently authorized evidence. Prior tasks and approvals in history are evidence only. Do not resume or repeat an earlier external action, including browser interaction, uploads, submission or any action with an unresolved result. A request to try again permits retrying the conversation only. Report what the evidence establishes and leave uncertain effects unresolved." : "",
@@ -1992,7 +2059,11 @@ export async function prepareAgentRun(
       !folderTransition && !providerSwitch && !voiceInput && resumeSessionState &&
       resumeSessionState.toolContractHash === effectiveRuntimeSessionContractHash &&
       schedulerRunScopeKey === `conversation:${agent.conversationId}`
-    ? () => assertRetainedContextPolicy(true) : undefined;
+    ? () => assertRetainedContextPolicy(true) : memoryRefresh ? () => {
+      if(!assertMemoryRefreshReserved()||!memoryRefreshProof?.())
+        throw new PromptContractAdmissionChanged("The exact memory retirement changed before submission.");
+      assertRetainedContextPolicy(true);
+    } : undefined;
   const manifestArtifactIds = [...effectiveProviderInputManifest.artifactIds];
   return {
     routingConversationId,
@@ -2024,6 +2095,7 @@ export async function prepareAgentRun(
     systemPromptHash: effectiveSystemPromptHash,
     runtimeSessionContractHash: submittedRuntimeContractHash,
     assertOrdinaryResumeCurrent,
+    memoryRefreshSession: memoryRefresh ? acceptedState?.sessionId : undefined,
     retainedVerifiedContext,
     assertIndependentWorkflowRefresh: independentWorkflowRefresh ? (openedSessionId?:string) => {
       if (openedSessionId===workflowSession?.sessionId || !workflowProofCurrent()) throw new PromptContractAdmissionChanged("The independent workflow evidence changed before provider submission.");

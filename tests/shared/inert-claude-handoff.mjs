@@ -59,11 +59,30 @@ setInterval(async()=>{
   }
   record({kind:'probe',phase:instruction.probe,results});
  }
+ if(instruction.memory&&current){
+  const url=new URL(process.env.PONDEROSA_AGENT_MESSAGE_URL);
+  if(!process.env.TEST_CLAUDE_EXPECTED_ORIGIN||url.origin!==process.env.TEST_CLAUDE_EXPECTED_ORIGIN)throw new Error('Synthetic memory target is not the owned fixture origin');
+  url.pathname='/api/agent-local-memory';
+  const response=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+process.env.PONDEROSA_AGENT_MESSAGE_TOKEN,'content-type':'application/json'},body:JSON.stringify(instruction.memory)});
+  record({kind:'memory',status:response.status,result:await response.json()});
+ }
  if(instruction.answer&&current){
   if(instruction.publish){const target=process.env.PONDEROSA_AGENT_MESSAGE_URL;if(!process.env.TEST_CLAUDE_EXPECTED_ORIGIN||new URL(target).origin!==process.env.TEST_CLAUDE_EXPECTED_ORIGIN)throw new Error('Synthetic publication target is not the owned fixture origin');const response=await fetch(target,{method:'POST',headers:{authorization:'Bearer '+process.env.PONDEROSA_AGENT_MESSAGE_TOKEN,'content-type':'application/json'},body:JSON.stringify({intent:'direct_to_user',text:instruction.answer})});record({kind:'publication',status:response.status});await response.text();}
   const msg={id:crypto.randomUUID(),role:'assistant',model:resolved(),content:[{type:'text',text:instruction.answer}],usage:{input_tokens:15,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:2}};
   emit({type:'assistant',session_id:session,parent_tool_use_id:null,message:msg});
   emit({type:'result',subtype:'success',session_id:session,is_error:false,result:instruction.answer});current=undefined;
+ }
+ if(instruction.workspace&&current){
+  const url=process.env.PONDEROSA_AGENT_MESSAGE_URL;
+  if(!process.env.TEST_CLAUDE_EXPECTED_ORIGIN||new URL(url).origin!==process.env.TEST_CLAUDE_EXPECTED_ORIGIN)throw new Error('Workspace tool target is outside the owned fixture');
+  const config=JSON.parse(process.argv[idx('--mcp-config')+1]).mcpServers.ponderosa;
+  const mcp=require('node:child_process').spawn(config.command,config.args,{env:{...process.env,...config.env},stdio:['pipe','pipe','inherit']});
+  try{
+   mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:'workspace',method:'tools/call',params:{name:'workspace_manage',arguments:instruction.workspace}})+'\\n');
+   const [line]=await require('node:events').once(readline.createInterface({input:mcp.stdout}),'line');
+   const {result}=JSON.parse(line);
+   record({kind:'workspace-result',result});
+  }finally{mcp.stdin.end();}
  }
  if(instruction.voice&&current){
   const id='fixture-voice-call';
@@ -88,5 +107,6 @@ setInterval(async()=>{
   async frames(){try{return (await readFile(log,'utf8')).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));}catch(error){if(error.code==='ENOENT')return [];throw error;}},
   setStartup:mode=>writeFile(command+'.startup',mode),
   releaseStartup:()=>send({releaseStartup:true}),exitIdle:()=>send({exitIdle:true}),workResult:text=>send({workResult:text}),
-  answer:text=>send({answer:text}),publishAnswer:text=>send({answer:text,publish:true}),voice:text=>send({voice:text}),releaseEcho:()=>send({releaseEcho:true}),preEchoTool:()=>send({preEchoTool:true}),echoAndTool:()=>send({echoAndTool:true}),preEchoStop:()=>send({preEchoStop:true}),corruptEcho:()=>send({corruptEcho:true}),probe:phase=>send({probe:phase})};
+  memory:(operation,args)=>send({memory:{...args,operation}}),
+  answer:text=>send({answer:text}),publishAnswer:text=>send({answer:text,publish:true}),voice:text=>send({voice:text}),workspace:args=>send({workspace:args}),releaseEcho:()=>send({releaseEcho:true}),preEchoTool:()=>send({preEchoTool:true}),echoAndTool:()=>send({echoAndTool:true}),preEchoStop:()=>send({preEchoStop:true}),corruptEcho:()=>send({corruptEcho:true}),probe:phase=>send({probe:phase})};
 }

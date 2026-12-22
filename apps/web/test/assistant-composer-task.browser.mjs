@@ -4,12 +4,185 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomUUID} from 'node:crypto';
 import test from 'node:test';
+import { MESSAGE_ARTIFACT_MIN_CODE_POINTS } from '@ponderosa/core';
 
 const {chromium} = createRequire(new URL('../../server/package.json', import.meta.url))('playwright-core');
 
 const oracleInput = prompt => JSON.parse(prompt.split("\n").at(-1));
 const assignment = JSON.stringify({kind:"assignment"});
 const flightCorrection = 'For “Look into flights”, depart on Friday.';
+
+test('A3/A4 ordinary Send applies a clear named correction through native authority', {timeout:30_000}, async t => {
+  const {AgentStore} = await import('../../../packages/agents/dist/index.js');
+  const {fixture, until} = await import('../../../tests/shared/fixture.mjs');
+  let store;
+  const f = await fixture({
+    webDist:fileURLToPath(new URL('../dist', import.meta.url)),
+    storeFactory:directory => (store = new AgentStore(directory)),
+    providerRunPlan:() => ({hold:true}),
+    assistantIntakeOracle:async ({prompt}) => {
+      const {tasks} = oracleInput(prompt);
+      const rent = tasks.find(task=>task.outcome==='Rent calculator');
+      return JSON.stringify({kind:'follow_up',taskId:rent.id,revision:rent.revision,sourceId:rent.sourceId});
+    },
+  });
+  let browser;
+  t.after(async () => {await browser?.close(); await f.dispose();});
+  const {app} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+  f.ok(await f.api('PUT','/api/branches/output-apps/'+app.agentId+'/schedule',{
+    expectedVersionId:app.versionId,expectedSettingsRevision:app.settingsRevision,automatic:false,everyMs:600_000,
+  }));
+  const path = '/api/branches/assistant/tasks';
+  const headers = {'x-ponderosa-assistant':app.agentId};
+  const messagePath = '/api/branches/engine/agents/'+app.agentId+'/messages';
+  f.ok(await f.api('POST',messagePath,{text:'Keep the original turn open.',idempotencyKey:randomUUID()}));
+  await until(()=>f.turns.some(turn=>turn.agentId===app.agentId),'foreground started');
+  const rent = f.ok(await f.api('POST',path,{text:'Rent calculator',idempotencyKey:'rent-assignment'},headers)).task;
+  const desk = f.ok(await f.api('POST',path,{text:'Desk plan',idempotencyKey:'desk-assignment'},headers)).task;
+  const list = async () => f.ok(await f.api('GET',path,undefined,headers)).tasks;
+  await until(()=>f.turns.length>=3,'both workers started');
+  const origin = await f.listen();
+  browser = await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+  const mobile = process.env.TEST_WIDTH === '390';
+  const context = await browser.newContext({viewport:{width:mobile ? 390 : 1280,height:900},hasTouch:mobile,isMobile:mobile,serviceWorkers:'block'});
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  await page.route('**/*', route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
+  await page.goto(origin+'/assistant');
+  const send = async (text, waitForClassification = true) => {
+    await page.getByLabel('Message',{exact:true}).fill(text);
+    const receipt = page.waitForResponse(response=>response.url().endsWith(messagePath) && response.request().method()==='POST');
+    await page.getByRole('button',{name:'Send Message',exact:true}).click();
+    const response = await receipt;
+    assert.equal(response.status(),202);
+    const {communicationEventId} = await response.json();
+    const read = store.sqlite.prepare(`SELECT json_extract(a.payload_json,'$.assistantCorrectionNeedsTarget') clarification
+      FROM agent_activations a JOIN activation_sources s ON s.activation_id=a.id
+      JOIN runtime_communications r ON r.id=s.source_id
+      WHERE json_extract(r.payload_json,'$.communication.eventId')=? AND a.kind='human_message'`);
+    const [row] = await until(()=>{
+      const rows = read.all(communicationEventId);
+      return rows.length && (!waitForClassification || rows[0].clarification !== null) && rows;
+    },'one durable ordinary Send');
+    assert.equal(read.all(communicationEventId).length,1);
+    return {communicationEventId,clarification:row.clarification};
+  };
+  const text = 'Rent calculator should use 716';
+  const sent = await send(text);
+  assert.equal(sent.clarification,0);
+  const row = page.locator('.chat-message-frame').filter({hasText:text});
+  await row.waitFor();
+  assert.equal(await row.getByRole('button',{name:'Use as task correction',exact:true}).count(),0);
+  const original = f.sessions.get(app.agentId);
+  f.ok(await f.tool(original,'ponderosa_message',{text:'Original question answered.'}));
+  original.finish();
+  const foreground = await until(()=>f.turns.find(turn=>turn.agentId===app.agentId && turn.input.prompt.includes(text)),
+    'the original saved correction reaches the foreground');
+  const live = f.sessions.get(app.agentId);
+  const sourceIds = JSON.parse(foreground.input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+  assert.ok(sourceIds.includes(sent.communicationEventId));
+  const call = input => live.tool('ponderosa_assistant_task',input);
+  const {task: observed} = f.ok(await f.tool(live,'ponderosa_assistant_task',{operation:'get',taskId:rent.id}));
+  assert.equal(observed.outcome,'Rent calculator');
+  const exact = {operation:'correct',taskId:observed.id,revision:observed.revision,sourceEventId:sent.communicationEventId};
+  const stale = await call({...exact, revision:exact.revision+1});
+  assert.equal(stale.success,false);
+  assert.match(stale.text,/exact revision/);
+  assert.equal((await call({...exact,sourceEventId:randomUUID()})).success,false);
+  assert.equal((await call({...exact,taskId:desk.id,revision:desk.revision})).success,false);
+  assert.equal((await list()).find(task=>task.id===rent.id).revision,observed.revision);
+  const saved = f.ok(await f.tool(live,'ponderosa_assistant_task',exact));
+  assert.equal(saved.replayed,false);
+  assert.equal(saved.correction.sourceId,sent.communicationEventId);
+  assert.equal(saved.correction.previousRevision,observed.revision);
+  assert.equal(saved.correction.revision,observed.revision+1);
+  const replay = f.ok(await f.tool(live,'ponderosa_assistant_task',exact));
+  assert.equal(replay.replayed,true);
+  assert.equal(replay.correction.requestId,saved.correction.requestId);
+  assert.equal((await call({...exact,revision:saved.correction.revision})).success,false);
+  const updated = await list();
+  assert.equal(updated.find(task=>task.id===rent.id).corrections.length,1);
+  assert.equal(updated.find(task=>task.id===desk.id).revision,desk.revision);
+  const handoff = store.sqlite.prepare('SELECT payload_json FROM coordination_requests WHERE id=?')
+    .all(saved.correction.requestId);
+  assert.equal(handoff.length,1);
+  const payload = JSON.parse(handoff[0].payload_json);
+  assert.equal(payload.assistantTaskId,rent.id);
+  assert.equal(payload.assistantTaskRevision,observed.revision+1);
+  assert.equal(payload.assistantCorrectionSource,sent.communicationEventId);
+  assert.ok(payload.text.endsWith('Correction: '+text));
+
+  const current = rent.revision+1;
+  const replyAndFinish = async (session, text) => {
+    const reply = f.ok(await f.tool(session,'ponderosa_message',{text}));
+    session.finish();
+    return reply;
+  };
+  const turnFor = async (sent, text) => {
+    await until(()=>f.turns.some(turn=>turn.agentId===app.agentId &&
+      turn.input.prompt.includes(sent.communicationEventId) && turn.input.prompt.includes(text)), 'saved current input');
+    return f.sessions.get(app.agentId);
+  };
+  const beginClarification = async (session, instruction, typed = true) => {
+    const sent = await send(instruction);
+    assert.equal(sent.clarification,1);
+    await replyAndFinish(session,'I answered the preceding message.');
+    const clarificationRun = await turnFor(sent,instruction);
+    const correction = {operation:'correct',taskId:rent.id,revision:current,sourceEventId:sent.communicationEventId};
+    assert.equal((await clarificationRun.tool('ponderosa_assistant_task',correction)).success,false);
+    const text = 'Which task should this change?';
+    if (typed) {
+      const question = {text, assistantCorrectionSourceEventId:sent.communicationEventId};
+      assert.equal((await clarificationRun.tool('ponderosa_message',{
+        ...question, assistantCorrectionSourceEventId:'unrelated-saved-source',
+      })).success,false);
+      const saved = f.ok(await f.tool(clarificationRun,'ponderosa_message',question));
+      const retry = f.ok(await f.tool(clarificationRun,'ponderosa_message',question));
+      assert.equal(retry.eventId,saved.eventId);
+      assert.equal(retry.replayed,true);
+      clarificationRun.finish();
+    } else {
+      await replyAndFinish(clarificationRun,text);
+    }
+    return correction;
+  };
+  const staleExchange = await beginClarification(live,'Use 717 for that one.');
+  const unrelatedText = 'Tell me the weather.';
+  const unrelated = await send(unrelatedText,false);
+  const unrelatedRun = await turnFor(unrelated,unrelatedText);
+  assert.equal((await unrelatedRun.tool('ponderosa_assistant_task',staleExchange)).success,false);
+  await replyAndFinish(unrelatedRun,'The weather reading is not available.');
+  const tooLateText = 'The Rent calculator.';
+  const tooLate = await send(tooLateText,false);
+  const tooLateRun = await turnFor(tooLate,tooLateText);
+  assert.equal((await tooLateRun.tool('ponderosa_assistant_task',staleExchange)).success,false);
+
+  const untyped = await beginClarification(tooLateRun,'Use 719 for that one.',false);
+  const untypedAnswer = await send(tooLateText,false);
+  const untypedAnswerRun = await turnFor(untypedAnswer,tooLateText);
+  assert.equal((await untypedAnswerRun.tool('ponderosa_assistant_task',untyped)).success,false);
+
+  const newInstruction = 'Use 718 for that one.';
+  const clarified = await beginClarification(untypedAnswerRun,newInstruction);
+  const answerText = 'Rent calculator.';
+  const answer = await send(answerText,false);
+  const answerRun = await turnFor(answer,answerText);
+  const correct = args => answerRun.tool('ponderosa_assistant_task',args);
+  assert.equal((await correct({...clarified,taskId:desk.id,revision:desk.revision})).success,false);
+  assert.equal((await correct({...clarified,revision:current-1})).success,false);
+  assert.equal((await correct({...clarified,sourceEventId:answer.communicationEventId})).success,false);
+  const receipt = f.ok(await f.tool(answerRun,'ponderosa_assistant_task',clarified));
+  assert.equal(receipt.correction.sourceId,clarified.sourceEventId);
+  assert.equal(receipt.correction.resolution.answerId,answer.communicationEventId);
+  assert.equal(receipt.correction.revision,current+1);
+  const retried = f.ok(await f.tool(answerRun,'ponderosa_assistant_task',clarified));
+  assert.equal(retried.replayed,true);
+  assert.deepEqual(retried.correction.resolution,receipt.correction.resolution);
+  const request = store.sqlite.prepare('SELECT payload_json FROM coordination_requests WHERE id=?')
+    .get(receipt.correction.requestId);
+  assert.ok(JSON.parse(request.payload_json).text.endsWith('Correction: '+newInstruction));
+
+});
 
 test('Assistant composer saves separate work while Josh stays busy', {timeout: 120_000}, async t => {
   const {AgentStore} = await import("../../../packages/agents/dist/index.js");
@@ -159,6 +332,8 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     }, 'exact completed Request evidence');
     const milestone = 'Milestone: ' + text.replace('Verified ', 'Checked ');
     milestones.push(milestone);
+    const {task} = await tool('ponderosa_assistant_task', {operation:'get',taskId:sent.taskId});
+    await tool('ponderosa_assistant_task', {operation:'update',taskId:task.id,revision:task.revision,patch:{result:milestone}});
     await tool('ponderosa_assistant_task', {operation:'notify', taskId:sent.taskId, evidenceId:evidence.id, text:milestone});
     const message = resultFrame(milestone);
     await message.waitFor().catch(async error => {
@@ -185,11 +360,11 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
       const row = store.sqlite.prepare("SELECT state,available_at FROM agent_activations WHERE id=?").get(accepted.body.deliveryId);
       return row.state === 'consumed' || Date.parse(row.available_at) <= Date.now() ? row.state : undefined;
     }, 'ordinary message resolved to the existing lane');
-    assert.equal(state, text === flightCorrection ? 'consumed' : 'pending');
+    assert.equal(state, 'pending');
     assert.equal((await list()).length, 4);
-    if (state === 'consumed') {
-      const task = store.sqlite.prepare("SELECT details_json FROM assistant_tasks WHERE id=?").get(first.taskId);
-      assert(JSON.parse(task.details_json).feedbackEventIds.includes(accepted.body.communicationEventId));
+    if (text === flightCorrection) {
+      const before = store.sqlite.prepare("SELECT details_json FROM assistant_tasks WHERE id=?").get(first.taskId);
+      assert(!JSON.parse(before.details_json).feedbackEventIds.includes(accepted.body.communicationEventId));
     }
   }
 
@@ -234,6 +409,7 @@ test('Assistant composer saves separate work while Josh stays busy', {timeout: 1
     const {task} = await call({operation:'get', taskId:watched.id});
     const evidence = task.evidence.find(item => item.referenceId === executionId && item.state === 'completed');
     assert(evidence);
+    await call({operation:'update',taskId:task.id,revision:task.revision,patch:{result:noticeText}});
     const notify = {operation:'notify', taskId:watched.id, evidenceId:evidence.id, text:noticeText};
     assert.equal((await call(notify)).replayed, false);
     assert.equal((await call(notify)).replayed, true);
@@ -396,7 +572,7 @@ test('Document previews and fenced Runs cannot authorize an independent Send', {
   const activation = id => store.sqlite.prepare("SELECT state,payload_json FROM agent_activations WHERE id=?").get(id);
   await send('Keep the original fixture running.');
   await until(() => f.sessions.get(app.agentId),'original Josh Run');
-  const longText = 'Review this separate sample. ' + 'Synthetic document body. '.repeat(510) +
+  const longText = 'Review this separate sample. ' + 'Synthetic document body. '.repeat(Math.ceil(MESSAGE_ARTIFACT_MIN_CODE_POINTS / 'Synthetic document body. '.length)) +
     'Correction: keep this in the current conversation and do not create a task.';
   const document = await send(longText);
   const source = JSON.parse(activation(document.deliveryId).payload_json);
@@ -420,4 +596,126 @@ test('Document previews and fenced Runs cannot authorize an independent Send', {
   assert.deepEqual(probed,[racing.communicationEventId]);
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
   for (const receipt of [document,racing,late]) assert.equal(activation(receipt.deliveryId).state,'pending');
+});
+
+test('Warm Assistant foreground replies paint while two independent workers remain active', {timeout:45_000}, async t => {
+  const {fixture,until}=await import('../../../tests/shared/fixture.mjs');
+  const {AgentStore}=await import('../../../packages/agents/dist/index.js');
+  let root,store,browser;
+  const f=await fixture({
+    webDist:fileURLToPath(new URL('../dist',import.meta.url)),
+    storeFactory:directory=>(store=new AgentStore(directory)),
+    assistantIntakeOracle:async ()=>assignment,
+    providerRunPlan:({agentId,input})=>({
+      hold:agentId!==root || input.prompt.includes('Hold the warm fixture briefly'),
+      output:false,
+      run:async session=>f.ok(await f.tool(session,'ponderosa_message',{text:'The fixture work is saved and assigned.'})),
+    }),
+  });
+  t.after(async()=>{await browser?.close();await f.dispose();});
+  root=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app.agentId;
+  const path='/api/branches/engine/agents/'+root+'/messages';
+  const origin=await f.listen();
+  browser=await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+  const page=await browser.newPage({viewport:{width:1280,height:900},serviceWorkers:'block'});
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.goto(origin+'/assistant');
+  const edit=page.getByLabel('Message',{exact:true});
+  const send=page.getByRole('button',{name:'Send Message',exact:true});
+  const submit=async text=>{
+    await edit.fill(text);
+    const pending=page.waitForResponse(response=>response.url()===origin+path && response.request().method()==='POST');
+    await send.click();
+    const response=await pending;
+    assert.equal(response.status(),202);
+    return response;
+  };
+  const turns=()=>f.turns.filter(turn=>turn.agentId===root);
+  const settled=()=>until(()=>!store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(root),
+    'foreground Run settled');
+  const activeWorkers=()=>store.sqlite.prepare("SELECT count(*) n FROM scheduler_runs WHERE agent_id<>? AND status='running'").get(root).n;
+  const orderedQuestions=[
+    ['Compute eleven plus six.','The sum is 17.'],['Compute twenty minus three.','The difference is 17.'],
+    ['Compute five times nine.','The product is 45.'],['Compute ninety divided by five.','The quotient is 18.'],
+  ];
+  const samples={};
+  await submit('Warm the otherwise idle foreground session.');
+  await until(()=>turns().length===1,'initial warm session');
+  await settled();
+  for (const [mode,workerCount] of [['idle',0],['overlap',2]]) {
+    if (workerCount) {
+      await submit('Hold the warm fixture briefly');
+      await until(()=>turns().length===6,'bounded foreground hold');
+      await submit('Build the isolated rail comparison.');
+      await submit('Build the isolated lodging comparison.');
+      await until(()=>activeWorkers()===2,'both independent native Requests started');
+      const foreground=f.sessions.get(root);
+      f.ok(await f.tool(foreground,'ponderosa_message',{text:'Foreground released.'}));
+      foreground.finish();
+      await until(()=>turns().length===8,'both receipt turns got the warm foreground');
+      await settled();
+    }
+    samples[mode]=[];
+    for (const [question,answer] of orderedQuestions) {
+      let providerAt;
+      f.plans.set(root,[{output:false,run:async session=>{
+        providerAt=Date.now();
+        f.ok(await f.tool(session,'ponderosa_message',{text:answer}));
+      }}]);
+      const frame=page.locator('.chat-message-frame').filter({hasText:answer});
+      const before=await frame.count();
+      const browserSample=await page.evaluateHandle(({question,answer})=>{
+        const count=text=>[...document.querySelectorAll('.chat-message-frame')].filter(row=>row.textContent.includes(text)).length;
+        const originals=new Map([[question,count(question)],[answer,count(answer)]]);
+        const timing={sentAt:0,questionAt:0,answerAt:0};
+        document.querySelector('[aria-label="Send Message"]').addEventListener('click',()=>{timing.sentAt=Date.now();},{capture:true,once:true});
+        const observer=new MutationObserver(()=>{
+          if (!timing.sentAt) return;
+          if (!timing.questionAt && count(question)>originals.get(question)) timing.questionAt=Date.now();
+          if (count(answer)<=originals.get(answer)) return;
+          observer.disconnect();
+          requestAnimationFrame(()=>requestAnimationFrame(()=>{timing.answerAt=Date.now();}));
+        });
+        observer.observe(document.body,{subtree:true,childList:true,characterData:true});
+        return timing;
+      },{question,answer});
+      const response=await submit(question);
+      const {communicationEventId,deliveryId}=await response.json();
+      await until(async()=>await frame.count()===before+1,'one new visible answer');
+      const timing=await until(async()=>{
+        const sample=await browserSample.jsonValue();
+        return sample.answerAt && sample;
+      },'observed first answer paint');
+      await browserSample.dispose();
+      const requestTiming=response.request().timing();
+      const admission=store.sqlite.prepare(`SELECT activation.created_at acceptedAt, run.created_at leasedAt
+        FROM agent_activations activation JOIN scheduler_run_activations attached ON attached.activation_id=activation.id
+        JOIN scheduler_runs run ON run.id=attached.run_id WHERE activation.id=?`).get(deliveryId);
+      samples[mode].push({sourceId:communicationEventId,localMs:timing.questionAt-timing.sentAt,
+        receiptMs:Math.round(requestTiming.startTime+requestTiming.responseStart-timing.sentAt),
+        leaseWaitMs:Date.parse(admission.leasedAt)-Date.parse(admission.acceptedAt),
+        leaseToProviderMs:providerAt-Date.parse(admission.leasedAt),
+        providerMs:providerAt-timing.sentAt,paintMs:timing.answerAt-timing.sentAt});
+      assert.ok(timing.questionAt && providerAt);
+      assert.equal(activeWorkers(),workerCount);
+      assert.equal(turns().at(-1).sessionId,turns()[0].sessionId);
+      await settled();
+    }
+  }
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,2);
+  assert.equal(f.steers.length,0);
+  const stats=(rows,key)=>{
+    const sorted=rows.map(row=>row[key]).sort((a,b)=>a-b);
+    return {median:(sorted[1]+sorted[2])/2,p95:sorted[3],max:sorted[3]};
+  };
+  const handoffs=store.sqlite.prepare(`SELECT task.id taskId, task.communication_id sourceId, request.id requestId,
+      run.agent_id workerId, task.created_at taskAt, request.created_at requestAt, run.created_at leaseAt
+    FROM assistant_tasks task JOIN coordination_requests request ON request.id='assistant-assignment:'||task.id
+    JOIN activation_sources source ON source.source_kind='request' AND source.source_id=request.id
+    JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
+    JOIN scheduler_runs run ON run.id=attached.run_id AND run.agent_id=request.recipient_agent_id ORDER BY task.created_at`).all();
+  assert.equal(handoffs.length,2);
+  t.diagnostic(JSON.stringify({harness:'inert persistent provider fixture',samples,handoffs,timings:Object.fromEntries(
+    Object.entries(samples).map(([mode,rows])=>[mode,Object.fromEntries(
+      ['localMs','receiptMs','leaseWaitMs','leaseToProviderMs','providerMs','paintMs'].map(key=>[key,stats(rows,key)]))]))}));
 });

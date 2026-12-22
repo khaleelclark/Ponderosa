@@ -240,6 +240,7 @@ export interface AgentManagementAuthorization {
   scopeHash: string;
   permission: "deletion" | "reorganization";
   approvalDecisionId?: string;
+  assistantTargetChatId?: string;
 }
 
 export interface ManagementOperation {
@@ -273,6 +274,7 @@ export interface ManagementPlan {
   requestHash: string;
   operations: ManagementOperation[];
   deletionPreview?: AgentDeletionPreviewDto;
+  assistantDeletion?: { chatId: string; epoch: number };
   scopeHash: string;
   approvalRequired: boolean;
   approvalDecisionId?: string;

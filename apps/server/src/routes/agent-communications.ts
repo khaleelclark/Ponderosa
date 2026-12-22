@@ -2,7 +2,7 @@ import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
-import { assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion } from "../assistant-result-delivery.js";
+import { assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey } from "../assistant-result-delivery.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -17,6 +17,7 @@ import {
 } from "@ponderosa/core";
 import type {
   AgentStore,
+  AssistantTaskStore,
   ConversationDeliveryIntent,
   CoordinationV3Store,
   StoredLogEvent,
@@ -48,6 +49,7 @@ type AgentEventService = ReturnType<typeof createAgentEventService>;
 type CommunicationArtifactAuthority = ReturnType<typeof createCommunicationArtifactAuthority>;
 
 interface AgentCommunicationRoutesContext {
+  assistantTaskStore(): AssistantTaskStore | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
   workspace: WorkspaceStore;
@@ -94,7 +96,7 @@ interface AgentCommunicationRoutesContext {
 const AGENT_MESSAGE_FIELDS = new Set([
   "intent", "text", "artifactIds", "steeringInjectionId", "recipientAgentIds",
   "urgency", "messagePurpose", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
-  "taskDelivery", "terminalResults",
+  "taskDelivery", "terminalResults", "assistantCorrectionSourceEventId",
 ]);
 
 export function validateAgentMessageBodyShape(body: unknown): string | undefined {
@@ -112,6 +114,14 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
   if (candidate.intent !== undefined &&
       !["broadcast", "direct_to_user", "collaboration"].includes(candidate.intent as string)) {
     return "intent must be broadcast, direct_to_user, or collaboration";
+  }
+  if (candidate.assistantCorrectionSourceEventId !== undefined &&
+      (typeof candidate.assistantCorrectionSourceEventId !== "string" ||
+        !candidate.assistantCorrectionSourceEventId.trim() || candidate.assistantCorrectionSourceEventId.length > 200 ||
+        (candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
+        candidate.taskDelivery !== undefined || candidate.terminalResults !== undefined ||
+        candidate.document !== undefined || candidate.artifactIds !== undefined || candidate.citations !== undefined)) {
+    return "assistantCorrectionSourceEventId requires a plain private Assistant task-target question";
   }
   if (candidate.terminalResults !== undefined &&
       ((candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
@@ -517,6 +527,13 @@ export function registerAgentCommunicationRoutes(
     if (terminalResults && intent !== "direct_to_user") {
       return reply.code(400).send({ error: "Terminal milestone coverage requires an authorized private reply" });
     }
+    const assistantCorrectionSourceEventId = "assistantCorrectionSourceEventId" in request.body
+      ? request.body.assistantCorrectionSourceEventId
+      : undefined;
+    if (assistantCorrectionSourceEventId && (intent !== "direct_to_user" || fallback !== undefined ||
+        !text || shouldBackTextWithArtifact(text))) {
+      return reply.code(400).send({error: "Send a short private task-target question for the exact saved instruction"});
+    }
     const candidateRequiredReplyFingerprint = createHash("sha256").update(JSON.stringify({
       intent, text, recipientAgentIds: inferredRecipientAgentIds,
       artifactIds: artifactIds ?? [],
@@ -526,6 +543,7 @@ export function registerAgentCommunicationRoutes(
       ...(taskDelivery ? { taskDelivery } : {}),
       ...(messagePurpose ? { messagePurpose } : {}),
       ...(terminalResults ? { terminalResults } : {}),
+      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId } : {}),
     })).digest("hex");
     const baseRequestFingerprint = conversationDeliveryRequestFingerprint({
       version: 1,
@@ -543,6 +561,7 @@ export function registerAgentCommunicationRoutes(
       baseRequestFingerprint, steeringInjectionId: suppliedSteeringFence ?? null, taskDelivery: taskDelivery ?? null,
       ...(messagePurpose ? { messagePurpose } : {}),
       ...(terminalResults ? { terminalResults } : {}),
+      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId } : {}),
     })).digest('hex');
     const requestedIdempotencyKey = request.body?.idempotencyKey?.trim();
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
@@ -733,7 +752,6 @@ export function registerAgentCommunicationRoutes(
       }
       return (terminalResults ?? []).map(({requestId, version}, index) => {
         const result = requestResultVersion(store, requestId, version);
-        const key = requestResultKey(requestId, version);
         const owner = result?.chatId ? activeChatResourceOwner(store, "chat", result.chatId) : undefined;
         const worker = result && store.getAgent(result.agentId);
         if (!result?.chatId || !result.text?.trim() || !owner || owner.executionId ||
@@ -745,6 +763,8 @@ export function registerAgentCommunicationRoutes(
             !allowed(policies.resolveForAgent(result.agentId).restrictedCapabilityIds)) {
           throw Error("Exact terminal Request result unavailable");
         }
+        const key = assistantRequestDeliveryKey(store, context.assistantTaskStore(),
+          {agentId:speaker, projectId:currentAuthor.projectId, conversationId:capability.conversationId!}, requestId, version, text);
         const already = reportedAssistantResult(store, speaker, key) ?? previouslyProjectedRequestResult(store, speaker, key);
         if (already && already !== communicationEventId) throw Error(`Terminal result already reported: ${key}`);
 
@@ -880,6 +900,8 @@ export function registerAgentCommunicationRoutes(
           payload: {
             communication: proposedCommunication,
             ...(terminalResults ? {terminalResults} : {}),
+            ...(verifiedResults.some(result => result.key.startsWith("task-result:")) ? {assistantResultText:text} : {}),
+            ...(assistantCorrectionSourceEventId ? {assistantCorrectionSourceEventId} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint
@@ -894,13 +916,50 @@ export function registerAgentCommunicationRoutes(
           ...(taskDelivery ? { taskDelivery } : {}),
           now: proposedCommunication.createdAt,
         });
-        intake = terminalResults ? store.sqlite.transaction(() => {
+        intake = assistantCorrectionSourceEventId ? store.sqlite.transaction(() => {
+          const authorization = runAuthorization(capability);
+          coordinationV3.requireCurrentPromptInjection(authorization, suppliedSteeringFence ?? null);
+          const prompt = coordinationV3.latestAcknowledgedPromptInjection(authorization.runId);
+          const speaker = workspace.getPreferences().outputApps?.speakerAgentId;
+          const restrictions = new CapabilityPolicyStore(store.sqlite).resolveForAgent(capability.agentId, capability.runId);
+          const source = store.getCommunicationEvent(currentAuthor.projectId, assistantCorrectionSourceEventId);
+          const scope = `conversation:${capability.conversationId}`;
+          if (!prompt || !capability.conversationId || speaker !== capability.agentId ||
+              restrictions.restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead) ||
+              !inferredReplyFingerprint || !source || source.sender.kind !== "user" ||
+              source.conversationId !== capability.conversationId || source.intent !== "user_dm" ||
+              source.audience.kind !== "user_agent" || source.audience.agentId !== capability.agentId ||
+              source.sender.userId !== proposedCommunication.audience.userId) {
+            throw Error("Task-target clarification requires the current Assistant and exact human input");
+          }
+          const admission = store.sqlite.prepare(`
+            SELECT a.id FROM scheduler_prompt_injections injection
+            JOIN json_each(injection.activation_ids_json) member
+            JOIN agent_activations a ON a.id=member.value
+            JOIN required_reply_obligations obligation ON obligation.source_activation_id=a.id
+              AND obligation.run_id=injection.run_id AND obligation.state='pending'
+            WHERE injection.id=? AND a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message'
+              AND json_extract(a.payload_json,'$.assistantForegroundInput')=1
+              AND json_extract(a.payload_json,'$.assistantCorrectionNeedsTarget')=1
+              AND json_extract(a.payload_json,'$.communication.eventId')=?
+          `).get(prompt.id,capability.agentId,currentAuthor.projectId,scope,assistantCorrectionSourceEventId) as {id:string} | undefined;
+          if (!admission || !replyRequest.sourceActivationIds.includes(admission.id)) {
+            throw Error("Task-target clarification requires the current unresolved correction");
+          }
+          const receipt = publishDirect();
+          const bound = coordinationV3.requiredReplyObligationsForRun(capability.v3SchedulerRunId)
+            .some(item => item.sourceActivationId === admission.id && item.state === "satisfied" &&
+              item.satisfiedCommunicationId === proposedCommunication.eventId);
+          if (!bound) throw Error("Task-target clarification did not satisfy the exact human instruction");
+          return receipt;
+        }).immediate() : terminalResults ? store.sqlite.transaction(() => {
           const verified = verifyTerminalResults();
-          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown)) {
+          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown || result.key !== verifiedResults[index]?.key)) {
             throw Error("Terminal results changed before publication");
           }
           const receipt = publishDirect();
-          for (const {key,already} of verified) if (!already) recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
+          const newKeys = new Set(verified.filter(result => !result.already).map(result => result.key));
+          for (const key of newKeys) recordAssistantResult(store,capability.agentId,key,proposedCommunication.eventId,proposedCommunication.createdAt);
           return receipt;
         }).immediate() : publishDirect();
         artifactsCommitted = true;

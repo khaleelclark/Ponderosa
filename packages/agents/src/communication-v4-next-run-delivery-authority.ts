@@ -396,6 +396,15 @@ export class CommunicationV4NextRunDeliveryAuthority {
       WHERE recipient.agent_id = ? AND recipient.state = 'pending'
         AND delivery.project_id = ? AND delivery.conversation_id = ?
         AND (delivery.expires_at IS NULL OR delivery.expires_at > ?)
+        -- An earlier retirement without an exact recipient boundary cannot admit passive context.
+        AND NOT EXISTS(SELECT 1 FROM scheduler_runs retired
+          JOIN memory_exposure_runs exposure ON exposure.run_id=retired.id
+          WHERE retired.agent_id=recipient.agent_id AND retired.project_id=delivery.project_id
+            AND exposure.chat_id=delivery.conversation_id
+            AND json_type(exposure.assistant_retirement_json,'$.cutoff_ordinal') IN ('integer','real')
+            AND (json_type(exposure.assistant_retirement_json,'$.pending_delivery_cutoff') IS NOT 'array'
+              OR EXISTS(SELECT 1 FROM json_each(exposure.assistant_retirement_json,'$.pending_delivery_cutoff') boundary
+                WHERE boundary.value=delivery.id)))
         AND NOT EXISTS(SELECT 1 FROM provider_inputs prior
           JOIN json_each(prior.source_manifest_json,'$.sources') reference
           WHERE prior.execution_id IN (SELECT value FROM json_each(?))

@@ -154,8 +154,11 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
         const evidence = current.evidence.find(item=>item.referenceId===second);
         assert.ok(evidence);
         const result = 'Verified that all five residents read their first entries on the second heartbeat.';
-        await task({operation:'update',taskId,revision:current.revision,patch:{state:'completed',result}});
-        await task({operation:'notify',taskId,evidenceId:evidence.id,text:result});
+        await task({operation:'update',taskId,revision:current.revision,patch:{result}});
+        const delivered = await task({operation:'notify',taskId,evidenceId:evidence.id,text:result});
+        const {task:publishedTask,deliveries} = await task({operation:'get',taskId});
+        assert.equal(deliveries[0].communicationEventId,delivered.communicationEventId);
+        await task({operation:'update',taskId,revision:publishedTask.revision,patch:{state:'completed'}});
         finished = true;
       }
     }};

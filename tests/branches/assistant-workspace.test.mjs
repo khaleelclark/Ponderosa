@@ -10,6 +10,8 @@ import {inertCodex} from '../shared/inert-codex.mjs';
 import {inertClaudeHandoff} from '../shared/inert-claude-handoff.mjs';
 import {createServer as createTcpServer} from 'node:net';
 import {fileURLToPath} from 'node:url';
+import {writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
 
 async function assistant(f){return f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;}
 async function run(f,store,agent,work){
@@ -572,8 +574,8 @@ test('workspace schema upgrade refuses hybrid predecessors and preserves malform
 
 test('bundled MCP forwards every workspace tool through the dedicated Run-capability endpoint',options,async()=>{
  const {createServer}=await import('node:http'),{spawn}=await import('node:child_process'),{createInterface}=await import('node:readline'),{once}=await import('node:events'),{fileURLToPath}=await import('node:url');
- const {PONDEROSA_WORKSPACE_TOOLS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL}=await import('@ponderosa/core'),{encodeSessionTools}=await import('../../packages/engines/dist/ponderosa-mcp-contract.js');
- const workspaceTools = [...PONDEROSA_WORKSPACE_TOOLS, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL];
+ const {PONDEROSA_WORKSPACE_TOOLS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_MANAGE_TOOL}=await import('@ponderosa/core'),{encodeSessionTools}=await import('../../packages/engines/dist/ponderosa-mcp-contract.js');
+ const workspaceTools = [...PONDEROSA_WORKSPACE_TOOLS, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL, PONDEROSA_WORKSPACE_MANAGE_TOOL];
  const requests=[],pending=new Map();let child,exited;
  const server=createServer(async(req,res)=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);requests.push({url:req.url,authorization:req.headers.authorization,body:JSON.parse(Buffer.concat(chunks).toString())});res.setHeader('content-type','application/json');res.end(JSON.stringify({forwarded:true}));});
  try{
@@ -583,7 +585,7 @@ test('bundled MCP forwards every workspace tool through the dedicated Run-capabi
   const rpc=(id,method,params)=>new Promise(resolve=>{pending.set(id,resolve);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
   const list=await rpc('list','tools/list');assert.deepEqual(list.result.tools.map(t=>t.name),workspaceTools.map(t=>t.name.replace('ponderosa_','')));
   for(const tool of workspaceTools){const response=await rpc(tool.name,'tools/call',{name:tool.name.replace('ponderosa_',''),arguments:{fixtureMarker:tool.name}});assert.notEqual(response.result.isError,true);}
-  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check','delete_chats']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),workspaceTools.map(t=>t.name));assert.equal(errors,'');
+  assert.deepEqual(requests.map(r=>r.body.operation),['projects','chat_status','create_chat','start_work','check','delete_chats','manage']);assert.ok(requests.every(r=>r.url==='/api/agent-workspace'&&r.authorization==='Bearer inert-test-only'));assert.deepEqual(requests.map(r=>r.body.fixtureMarker),workspaceTools.map(t=>t.name));assert.equal(errors,'');
   child.stdin.end();await exited;child=undefined;
  }finally{if(child){child.kill();await exited;}server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
@@ -632,14 +634,27 @@ test('normal Assistant reply covers the exact result before a native replay and 
     const josh = await until(() => f.sessions.get(rootId) && f.turns.some(turn=>turn.agentId===rootId) &&
       f.sessions.get(rootId), 'foreground Assistant held');
     try {
-      f.ok(await f.api('POST','/api/branches/assistant/tasks',
+      const {task} = f.ok(await f.api('POST','/api/branches/assistant/tasks',
         {text:'Verify the Friday itinerary',idempotencyKey:'flights-milestone-task'},
         {'x-ponderosa-assistant':rootId}));
       const reference = await until(() => terminal, 'terminal result saved before native publication');
+      assert.equal((await f.tool(josh,'ponderosa_message',{text:editorialText,terminalResults:[reference]})).status,409);
+      const {task:verified} = f.ok(await f.tool(josh,'ponderosa_assistant_task',{operation:'update',
+        taskId:task.id,revision:task.revision,patch:{result:editorialText}}));
+      const promise = 'I will report the verified itinerary after review.';
+      assert.equal((await f.tool(josh,'ponderosa_message',{text:promise,terminalResults:[reference]})).status,409);
       const reply = f.ok(await f.tool(josh,'ponderosa_message',{text:editorialText,terminalResults:[reference]}));
-      const key = `request:${reference.requestId}:${reference.version}`;
+      const key = `task-result:${task.id}:${verified.resultVerification.receiptId}`;
       const coverage = () => store.sqlite.prepare('SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?').get(rootId,key);
       assert.deepEqual(coverage(), {id:reply.eventId});
+      const readDelivery = async () => {
+        const {deliveries} = f.ok(await f.tool(josh,'ponderosa_assistant_task',{operation:'get',taskId:task.id}));
+        assert.equal(deliveries[0].communicationEventId,reply.eventId);
+        assert.equal(deliveries[0].result,editorialText);
+      };
+      await readDelivery();
+      store.sqlite.prepare("UPDATE runtime_communications SET payload_json=json_remove(payload_json,'$.assistantResultText') WHERE id=?").run(reply.eventId);
+      await readDelivery();
       completeWorker();
       await until(() => nativeReplay, 'identical native result replay reached its adapter');
       assert(nativeReplay.success,nativeReplay.text);
@@ -1033,3 +1048,563 @@ test('management holds an ordinary relay when its durable source binding does no
   if(problem) throw problem;
  },{storeFactory:dir=>store=new AgentStore(dir)});
 });
+
+test('native Assistant workspace management scopes mutations, files, receipts and exact Runs', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const current = await assistant(f);
+    const ordinary = await f.createChat('Native management target');
+    const other = await f.createChat('Native management target');
+    const agent = await f.createIdleAgent(ordinary, 'Original role holder');
+    const unrelated = await f.createIdleAgent(other, 'Unrelated worker');
+    const denied = await f.createIdleAgent(ordinary, 'Restricted worker');
+    const branch = f.ok(await f.api('POST', '/api/branches', { name: 'Native management Branch', idempotencyKey: randomUUID() }));
+    const branchChat = f.ok(await f.api('POST', `/api/branches/${branch.id}/chats`, { label: 'Resident Chat', defaultEngine: 'codex' },
+      { 'idempotency-key': randomUUID() }));
+    await restrict(f, `/api/agents/${denied.id}/capabilities`, [CAPABILITY_IDS.workspaceManage]);
+    await writeFile(join(ordinary.workingDirectory, 'fixture.txt'), 'exact workspace evidence\n');
+    await writeFile(join(ordinary.workingDirectory, '.env.test'), 'synthetic excluded file\n');
+    await f.hold(unrelated.id);
+    const coordinator = new CoordinationV3Store(store.sqlite);
+    const currentRun = coordinator.agentSnapshot(unrelated.id).activeRun.id;
+    const update = { action: 'update_agent_role', chatId: ordinary.id, agentId: agent.id,
+      role: 'Use the current fixture.', expectedRole: null, idempotencyKey: randomUUID() };
+    await run(f, store, current, async session => {
+      const manage = args => f.tool(session, 'ponderosa_workspace_manage', { chatId: ordinary.id, ...args });
+      const status = f.ok(await f.tool(session, 'ponderosa_workspace_chat_status', { title: ordinary.title }));
+      assert.equal(status.needsSelection, true);
+      assert.deepEqual(new Set(status.choices.map(x => x.id)), new Set([other.id, ordinary.id]));
+      assert.equal(f.ok(await manage({ action: 'inspect_agent', agentId: agent.id })).agent.role, null);
+      const opened = f.ok(await f.tool(session, 'ponderosa_workspace_start_work', { chatId: branchChat.id,
+        title: 'Branch resident with standing role', role: 'Keep the fixture board.', engine: 'codex',
+        text: 'Complete the fixture check.', idempotencyKey: randomUUID() }));
+      const resident = f.ok(await manage({ action: 'inspect_agent', chatId: branchChat.id, agentId: opened.agentId }));
+      assert.equal(resident.agent.role, 'Keep the fixture board.');
+      assert.equal(store.getConversation(resident.agent.chatId).branchId, branch.id);
+      const edited = f.ok(await manage({ action: 'update_agent_role', chatId: branchChat.id, agentId: opened.agentId,
+        expectedRole: resident.agent.role, role: 'Use the revised board.', idempotencyKey: randomUUID() }));
+      assert.equal(edited.role, 'Use the revised board.');
+      assert.equal((await manage({ action: 'archive_chat', chatId: branchChat.id, idempotencyKey: randomUUID() })).status, 409);
+      const work = await until(async () => {
+        const result = f.ok(await manage({ action: 'inspect_request', chatId: branchChat.id, requestId: opened.requestId }));
+        return result.state === 'completed' && result;
+      }, 'exact Branch resident Request settles');
+      assert.equal(work.result.text, 'Controlled worker result');
+      assert.equal((await manage({ action: 'inspect_agent', agentId: unrelated.id })).status, 404);
+      assert.equal((await manage({ action: 'inspect_agent', agentId: denied.id })).status, 403);
+      const saved = f.ok(await manage(update));
+      const replay = f.ok(await manage(update));
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.actionId, saved.actionId);
+      assert.equal((await manage({ ...update, role: 'Conflicting input' })).status, 409);
+      assert.equal((await manage({ ...update, idempotencyKey: randomUUID(), role: 'Stale edit' })).status, 409);
+      assert.equal(store.getAgent(agent.id).role, update.role);
+      assert.equal((await manage({ action: 'read_file', agentId: agent.id, path: '.env.test' })).status, 400);
+      assert.equal(f.ok(await manage({ action: 'read_file', agentId: agent.id, path: 'fixture.txt' })).content, 'exact workspace evidence\n');
+      const recover = {action:'read_file',agentId:agent.id,path:'late.txt'};
+      assert.equal(f.ok(await manage(recover)).exists,false);
+      await writeFile(join(ordinary.workingDirectory,'late.txt'),'Recovered exact file');
+      assert.equal(f.ok(await manage(recover)).content,'Recovered exact file');
+      assert.equal((await manage({action:'transfer_chat'})).status,400);
+      assert.equal((await manage({ action: 'stop_run', chatId: other.id, agentId: unrelated.id,
+        targetRunId: 'obsolete-run', idempotencyKey: randomUUID() })).status, 409);
+      assert.equal(coordinator.agentSnapshot(unrelated.id).activeRun.id, currentRun);
+      const stop = { action: 'stop_run', chatId: other.id, agentId: unrelated.id, targetRunId: currentRun, idempotencyKey: randomUUID() };
+      assert.equal(f.ok(await manage(stop)).cancelled, true);
+      assert.equal(f.ok(await manage(stop)).replayed, true);
+      const rename = { action: 'rename_chat', expectedTitle: ordinary.title, title: 'Renamed native Chat', idempotencyKey: randomUUID() };
+      assert.equal(f.ok(await manage(rename)).title, rename.title);
+      assert.equal((await manage({ ...rename, title: 'Wrong prior title', idempotencyKey: randomUUID() })).status, 409);
+      assert.equal((await manage({ action: 'archive_chat', idempotencyKey: randomUUID() })).status, 403);
+      await restrict(f, `/api/agents/${denied.id}/capabilities`, []);
+      assert.equal(f.ok(await manage({ action: 'archive_chat', idempotencyKey: randomUUID() })).archived, true);
+      assert.equal(f.ok(await manage({ action: 'inspect_chat' })).chat.archive, 'archived');
+      assert.equal(f.ok(await manage({ action: 'restore_chat', idempotencyKey: randomUUID() })).restored, true);
+    });
+    await run(f, store, agent, async session => {
+      const response = await f.tool(session, 'ponderosa_workspace_manage', { action: 'inspect_chat', chatId: ordinary.id });
+      assert.match(String(response.body), /unavailable/i);
+      assert.ok(f.ok(await f.tool(session, 'ponderosa_manage', { action: 'describe' })).descendants.length === 0);
+    });
+    const forged = await f.api('PATCH', `/api/agents/${agent.id}`, { role: 'forged internal route' },
+      { 'x-ponderosa-assistant-workspace-dispatch': 'invalid' });
+    assert.equal(forged.status, 403);
+    assert.equal(store.getAgent(agent.id).role, update.role);
+  }, { storeFactory: directory => store = new AgentStore(directory) });
+});
+
+test('native Assistant Decision relay uses the exact accepted human message', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const current = await assistant(f);
+    const chat = await f.createChat('Decision relay target');
+    const worker = await f.createIdleAgent(chat, 'Decision worker');
+    const held = await f.hold(worker.id);
+    const created = f.ok(await f.tool(held, 'ponderosa_decision', {
+      mode: 'choice', question: 'Which rendering?', options: [{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }],
+    }));
+    const base = { action: 'answer_decision', chatId: chat.id, decisionId: created.id, idempotencyKey: randomUUID() };
+    let answer, settled = false, failure;
+    f.plans.set(current.agentId, [{ output: false, run: async session => {
+      try {
+        const pending = f.ok(await f.tool(session, 'ponderosa_workspace_chat_status', { chatId: chat.id })).decisions[0];
+        assert.equal(pending.id, base.decisionId);
+        const send = extra => f.tool(session, 'ponderosa_workspace_manage', {
+          ...base, expectedUpdatedAt: pending.updatedAt, sourceEventId: answer.communicationEventId, ...extra,
+        });
+        assert.equal((await send({ sourceEventId: 'invented-human-source' })).status, 403);
+        assert.equal((await send({ expectedUpdatedAt: 'obsolete-revision' })).status, 409);
+        assert.equal(f.ok(await send()).status, 'resolved');
+        assert.equal(f.ok(await send()).replayed, true);
+      } catch (error) { failure = error; }
+      finally { settled = true; }
+    }}]);
+    answer = f.ok(await f.api('POST', `/api/branches/engine/agents/${current.agentId}/messages`, {
+      text: `Choose two for Decision ${base.decisionId}`, idempotencyKey: randomUUID(),
+    }));
+    await until(() => settled, 'native Decision relay finishes');
+    if (failure) throw failure;
+    const result = f.ok(await f.api('GET', `/api/decisions?id=${base.decisionId}`))[0];
+    assert.equal(result.response.optionId, 'two');
+    assert.equal(result.status, 'resolved');
+  }, { storeFactory: directory => store = new AgentStore(directory) });
+});
+
+test('native Assistant Agent deletion consumes the exact human-approved plan', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const current = await assistant(f);
+    const chat = await f.createChat('Disposable deletion scope');
+    const other = await f.createChat('Unrelated project');
+    const root = await f.createIdleAgent(chat, 'Reviewed worker');
+    const child = await f.createIdleAgent(chat, 'Reviewed descendant', root.id);
+    const unrelated = await f.createIdleAgent(other, 'Unrelated worker');
+    const key = randomUUID();
+    const plan = await run(f, store, current, async session => {
+      const manage = args => f.tool(session, 'ponderosa_workspace_manage', { chatId: chat.id, ...args });
+      const planned = f.ok(await manage({ action: 'plan_agent_deletion', agentId: root.id, idempotencyKey: key }));
+      assert.equal(planned.approvalStatus, 'pending');
+      assert.equal(f.ok(await manage({ action: 'plan_agent_deletion', agentId: root.id, idempotencyKey: key })).decisionId, planned.decisionId);
+      assert.equal((await manage({ action: 'apply_agent_deletion', planId: planned.planId })).status, 409);
+      assert.equal((await f.tool(session, 'ponderosa_manage', { action: 'apply', planId: planned.planId })).status, 403);
+      assert.ok(store.getAgent(root.id));
+      return planned;
+    });
+    let applied, failure, settled = false;
+    f.plans.set(current.agentId, [{ output: false, run: async session => {
+      try {
+        const apply = (target = chat.id) => f.tool(session, 'ponderosa_workspace_manage', {
+          action: 'apply_agent_deletion', chatId: target, planId: plan.planId,
+        });
+        assert.equal((await apply(other.id)).status, 409);
+        applied = f.ok(await apply());
+        const replay = f.ok(await apply());
+        assert.equal(applied.deletionReceiptId, replay.deletionReceiptId);
+        assert.equal(replay.replayed, true);
+      } catch (error) { failure = error; }
+      finally { settled = true; }
+    }}]);
+    f.ok(await f.api('POST', `/api/branches/engine/decisions/${plan.decisionId}/respond`, { optionId: 'approve' }));
+    await until(() => settled, 'human approval resumes exact native Agent deletion', 20000);
+    if (failure) throw failure;
+    assert.deepEqual(new Set(applied.deletedAgentIds), new Set([root.id, child.id]));
+    assert.equal(store.getAgent(root.id), undefined);
+    assert.ok(store.getAgent(unrelated.id));
+    const row = store.sqlite.prepare("SELECT status FROM agent_management_approvals WHERE decision_id=?").get(plan.decisionId);
+    assert.equal(row.status, 'consumed');
+
+    const staleTarget = await f.createIdleAgent(chat, 'Changes after review');
+    const stale = await run(f, store, current, async session => f.ok(await f.tool(session, 'ponderosa_workspace_manage', {
+      action: 'plan_agent_deletion', chatId: chat.id, agentId: staleTarget.id, idempotencyKey: randomUUID(),
+    })));
+    f.ok(await f.api('PATCH', `/api/agents/${staleTarget.id}`, { title: 'Changed after review' }));
+    let staleResult;
+    f.plans.set(current.agentId, [{ output: false, run: async session => {
+      staleResult = await f.tool(session, 'ponderosa_workspace_manage', {
+        action: 'apply_agent_deletion', chatId: chat.id, planId: stale.planId,
+      });
+    }}]);
+    f.ok(await f.api('POST', `/api/branches/engine/decisions/${stale.decisionId}/respond`, { optionId: 'approve' }));
+    await until(() => staleResult, 'stale plan fails without deletion', 20000);
+    assert.equal(staleResult.status, 409);
+    assert.equal(store.getAgent(staleTarget.id).title, 'Changed after review');
+    assert.equal(store.sqlite.prepare("SELECT status FROM agent_management_approvals WHERE decision_id=?").get(stale.decisionId).status, 'approved');
+  }, { storeFactory: directory => store = new AgentStore(directory) });
+});
+
+for (const engine of ['codex', 'claude']) test(`native Assistant workspace management on the controlled ${engine} harness`, { timeout: 60000 }, async t => {
+  let native;
+  const listener = createTcpServer();
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const { port } = listener.address();
+  await new Promise(resolve => listener.close(resolve));
+  const agentBaseUrl = `http://127.0.0.1:${port}`;
+  await withFixture(t, async f => {
+    await f.listen({ host: '127.0.0.1', port });
+    const app = await assistant(f);
+    const target = f.ok(await f.api('POST', '/api/chats', {
+      label: 'Provider-neutral workspace target', defaultEngine: engine, defaultModel: engine === 'codex' ? 'fixture' : 'sonnet',
+    }, { 'idempotency-key': randomUUID() }));
+    const path = `/api/branches/engine/agents/${app.agentId}/messages`;
+    f.ok(await f.api('POST', path, { text: 'Rename the workspace fixture.', idempotencyKey: randomUUID() }));
+    const args = { action: 'rename_chat', chatId: target.id, expectedTitle: target.title, title: `${engine} native rename`, idempotencyKey: randomUUID() };
+    if (engine === 'codex') {
+      await until(async () => (await native.requests()).some(frame => frame.method === 'turn/start'), 'Codex received the Assistant turn', 25000);
+      await native.sendTool('ponderosa_workspace_manage', args);
+      const frame = await until(async () => (await native.requests()).find(frame => frame.toolResponse), 'Codex workspace tool receipt', 25000);
+      assert.equal(frame.toolResponse.result.success, true, JSON.stringify(frame.toolResponse));
+    } else {
+      await until(async () => (await native.frames()).some(frame => frame.kind === 'input' && frame.frame.type === 'user'), 'Claude received the Assistant turn', 25000);
+      await native.workspace(args);
+      const frame = await until(async () => (await native.frames()).find(frame => frame.kind === 'workspace-result'), 'Claude workspace MCP receipt', 25000);
+      assert.notEqual(frame.result.isError, true, JSON.stringify(frame.result));
+      await native.answer('Renamed the workspace fixture.');
+    }
+    const verified = f.ok(await f.api('GET', `/api/conversations/${target.id}`));
+    assert.equal(verified.conversation.title, args.title);
+  }, { agentBaseUrl, nativeAdapterForEngine: async root => {
+    native = engine === 'codex' ? await inertCodex(root, { uniqueThreads: true, advertiseModels: true }) : await inertClaudeHandoff(root, { expectedOrigin: agentBaseUrl });
+    return native.adapter;
+  } });
+});
+
+test('native Assistant Task actions require current human intent and revision', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const current = await assistant(f);
+    const path = '/api/branches/assistant/tasks';
+    const headers = { 'x-ponderosa-assistant': current.agentId };
+    const created = f.ok(await f.api('POST', path, {
+      text: 'Keep the disposable verification open.', idempotencyKey: randomUUID(),
+    }, headers)).task;
+    let response, failure, settled = false;
+    f.plans.set(current.agentId, [{ output: false, run: async session => {
+      try {
+        const task = f.ok(await f.api('GET', path, undefined, headers)).tasks.find(item => item.id === created.id);
+        const args = { action: 'change_task_state', chatId: current.chatId, taskId: task.id, taskAction: 'cancel',
+          expectedRevision: task.revision, sourceEventId: response.communicationEventId, idempotencyKey: randomUUID() };
+        const manage = params => f.tool(session, 'ponderosa_workspace_manage', params);
+        assert.equal((await manage({ ...args, taskAction: 'pause' })).status, 403);
+        assert.equal((await manage({ ...args, expectedRevision: task.revision + 1, idempotencyKey: randomUUID() })).status, 409);
+        assert.equal(f.ok(await manage(args)).task.state, 'cancelled');
+        assert.equal(f.ok(await manage(args)).replayed, true);
+      } catch (error) { failure = error; }
+      finally { settled = true; }
+    }}]);
+    response = f.ok(await f.api('POST', `/api/branches/engine/agents/${current.agentId}/messages`, {
+      text: `Cancel Task ${created.id}`, idempotencyKey: randomUUID(),
+    }));
+    await until(() => settled, 'native Task action finishes');
+    if (failure) throw failure;
+    assert.equal(f.ok(await f.api('GET', path, undefined, headers)).tasks.find(item => item.id === created.id).state, 'cancelled');
+  }, { storeFactory: directory => store = new AgentStore(directory), providerRunPlan: () => ({ hold: true, output: false }) });
+});
+
+test('native Assistant Claude transport round-trips the complete Local Memory and history contract', async () => {
+  const { providerDynamicTools } = await import('../../apps/server/dist/runtime-selection.js');
+  const { PONDEROSA_HISTORY_TOOL } = await import('@ponderosa/core');
+  const { encodeSessionTools, decodeSessionTools } = await import('../../packages/engines/dist/ponderosa-mcp-contract.js');
+  const selected = [...providerDynamicTools(true, false, true), PONDEROSA_HISTORY_TOOL];
+  const encoded = encodeSessionTools(selected);
+  assert.ok(encoded.length <= 20 * 1024);
+  assert.deepEqual(decodeSessionTools(encoded), selected);
+});
+
+test('native Task mutation and exact receipt commit atomically and replay across Runs', options, t => {
+  let store;
+  return withFixture(t, async f => {
+    const current = await assistant(f);
+    const path = '/api/branches/assistant/tasks';
+    const headers = {'x-ponderosa-assistant':current.agentId};
+    const task = f.ok(await f.api('POST',path,{text:'Disposable receipt fixture.',idempotencyKey:randomUUID()},headers)).task;
+    const read = async () => f.ok(await f.api('GET',path,undefined,headers)).tasks.find(item=>item.id===task.id);
+    let sent, args, receipt, error, done;
+    f.plans.set(current.agentId,[{output:false,run:async session=>{
+      try {
+        args = {action:'change_task_state',chatId:current.chatId,taskId:task.id,taskAction:'pause',
+          expectedRevision:(await read()).revision,sourceEventId:sent.communicationEventId,idempotencyKey:randomUUID()};
+        const invoke = () => f.tool(session,'ponderosa_workspace_manage',args);
+        store.sqlite.exec(`CREATE TEMP TRIGGER interrupt_task_receipt BEFORE UPDATE OF result_json ON workspace_agent_actions
+          WHEN NEW.operation='manage' BEGIN SELECT RAISE(ABORT,'fixture lost receipt commit'); END`);
+        try {
+          const refused = await invoke();
+          assert.equal(refused.status,409,JSON.stringify(refused.body));
+          assert.equal((await read()).state,'open');
+          assert.equal((await read()).revision,args.expectedRevision);
+        } finally {store.sqlite.exec('DROP TRIGGER interrupt_task_receipt');}
+        receipt = f.ok(await invoke());
+        assert.equal(receipt.task.state,'paused');
+      } catch (cause) {error=cause;}
+      finally {done=true;}
+    }}]);
+    sent = f.ok(await f.api('POST',`/api/branches/engine/agents/${current.agentId}/messages`,{
+      text:`Pause Task ${task.id}`,idempotencyKey:randomUUID(),
+    }));
+    await until(()=>done,'Task receipt saved');
+    if(error)throw error;
+    await f.settled(current.agentId,[],'/api/branches/engine');
+    await f.reopen();
+    const currentTask = f.ok(await f.api('PATCH',path+'/'+task.id,{action:'resume',revision:receipt.task.revision},headers)).task;
+    assert.equal(currentTask.state,'open');
+    await run(f,store,current,async session=>{
+      const invoke = input=>f.tool(session,'ponderosa_workspace_manage',input);
+      assert.deepEqual(f.ok(await invoke(args)),{...receipt,replayed:true});
+      assert.equal((await invoke({...args,expectedRevision:args.expectedRevision+1})).status,409);
+      assert.equal((await invoke({...args,idempotencyKey:randomUUID()})).status,403);
+    });
+    assert.equal((await read()).revision,currentTask.revision);
+  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('native workspace move accepts a managerless Agent and checks the exact subtree', options, t => {
+  let store;
+  return withFixture(t,async f=>{
+    const current = await assistant(f);
+    const chat = await f.createChat('Move target');
+    const root = await f.createIdleAgent(chat,'Managerless root');
+    const child = await f.createIdleAgent(chat,'Protected child',root.id);
+    const manager = await f.createIdleAgent(chat,'New manager');
+    await restrict(f,`/api/agents/${child.id}/capabilities`,[CAPABILITY_IDS.workspaceManage]);
+    let sent,error,done;
+    f.plans.set(current.agentId,[{output:false,run:async session=>{
+      try {
+        const args = {action:'move_agent',chatId:chat.id,agentId:root.id,managerAgentId:manager.id,
+          expectedManagerAgentId:null,sourceEventId:sent.communicationEventId,idempotencyKey:randomUUID()};
+        const invoke = input=>f.tool(session,'ponderosa_workspace_manage',input);
+        const denied = await invoke(args);
+        assert.equal(denied.status,403,JSON.stringify(denied.body));
+        assert.equal(store.getAgent(root.id).managerAgentId,undefined);
+        await restrict(f,`/api/agents/${child.id}/capabilities`,[]);
+        assert.equal((await invoke({...args,expectedManagerAgentId:manager.id,idempotencyKey:randomUUID()})).status,409);
+        const moved = f.ok(await invoke(args));
+        assert.equal(moved.managerAgentId,manager.id);
+        assert.equal(store.getAgent(child.id).managerAgentId,root.id);
+        await restrict(f,`/api/agents/${child.id}/capabilities`,[CAPABILITY_IDS.workspaceManage]);
+        assert.equal((await invoke(args)).status,403);
+      } catch (cause) {error=cause;}
+      finally {done=true;}
+    }}]);
+    sent = f.ok(await f.api('POST',`/api/branches/engine/agents/${current.agentId}/messages`,{
+      text:`Move Agent ${root.id} under Agent ${manager.id}`,idempotencyKey:randomUUID(),
+    }));
+    await until(()=>done,'native managerless move');
+    if(error)throw error;
+    assert.equal(store.getAgent(root.id).managerAgentId,manager.id);
+  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('native Chat folders create, rename and move under exact product and revision scope', options, t => {
+  let store;
+  return withFixture(t,async f=>{
+    const current = await assistant(f);
+    const chat = await f.createChat('Folder member');
+    const other = await f.createChat('Another member');
+    await run(f,store,current,async session=>{
+      const manage = (args,chatId=chat.id)=>f.tool(session,'ponderosa_workspace_manage',{chatId,...args});
+      const initial = f.ok(await manage({action:'inspect_chat'}));
+      const create = {action:'create_chat_folder',name:'First folder',expectedRevision:initial.folderRevision,idempotencyKey:randomUUID()};
+      const folder = f.ok(await manage(create));
+      assert.equal(f.ok(await manage(create)).folderId,folder.folderId);
+      assert.equal(f.ok(await manage({action:'inspect_chat'})).folders.find(x=>x.id===folder.folderId).containsChat,true);
+      const rename = {action:'rename_chat_folder',folderId:folder.folderId,name:'Reviewed folder',
+        expectedRevision:folder.folderRevision,idempotencyKey:randomUUID()};
+      assert.equal((await manage({...rename,expectedRevision:initial.folderRevision,idempotencyKey:randomUUID()})).status,409);
+      assert.equal(f.ok(await manage(rename)).name,'Reviewed folder');
+      const currentFolder = f.ok(await manage({action:'inspect_chat'}));
+      const moved = f.ok(await manage({action:'move_chat_to_folder',folderId:folder.folderId,
+        expectedRevision:currentFolder.folderRevision,idempotencyKey:randomUUID()},other.id));
+      await restrict(f,`/api/conversations/${other.id}/capabilities`,[CAPABILITY_IDS.workspaceManage]);
+      const latest = f.ok(await manage({action:'inspect_chat'}));
+      assert.ok(latest.folderRevision >= moved.folderRevision);
+      assert.equal((await manage({...rename,expectedRevision:latest.folderRevision,idempotencyKey:randomUUID()})).status,404);
+      assert.equal((await manage(rename)).status,404);
+      assert.equal(f.ok(await manage({action:'inspect_chat'})).folders.find(x=>x.id===folder.folderId).name,'Reviewed folder');
+    });
+  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('native cross-workspace Request steers the exact active destination with durable receipt', options, t => {
+  let store;
+  return withFixture(t,async f=>{
+    const current = await assistant(f);
+    const chat = await f.createChat('Separate steering workspace');
+    const worker = await f.createIdleAgent(chat,'Working Agent');
+    const session = await f.hold(worker.id);
+    const coordination = new CoordinationV3Store(store.sqlite);
+    const active = coordination.agentSnapshot(worker.id).activeRun.id;
+    await run(f,store,current,async assistantSession=>{
+      const args = {chatId:chat.id,agentId:worker.id,text:'Verify the updated synthetic acceptance criterion.',idempotencyKey:randomUUID()};
+      const invoke = ()=>f.tool(assistantSession,'ponderosa_workspace_start_work',args);
+      const request = f.ok(await invoke());
+      assert.equal(request.agentId,worker.id);
+      assert.equal(f.ok(await invoke()).requestId,request.requestId);
+      const delivered = await until(()=>f.steers.find(item=>item.agentId===worker.id),'cross-workspace tracked steering');
+      assert.equal(coordination.agentSnapshot(worker.id).activeRun.id,active);
+      assert.ok(delivered.input.prompt.includes(args.text));
+      const row = coordination.getRequest(request.requestId);
+      assert.equal(row.conversationId,chat.id);
+      assert.equal(row.recipientAgentId,worker.id);
+      assert.equal(row.payload.workspaceOrigin.agentId,current.agentId);
+    });
+    session.finish();
+  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('exact workspace artifact lookup uses current visibility and native import preserves captured bytes', options, t => {
+  let store;
+  return withFixture(t,async f=>{
+    const current = await assistant(f);
+    const chat = await f.createChat('Artifact owner');
+    const other = await f.createChat('Another artifact scope');
+    const worker = await f.createIdleAgent(chat,'Artifact producer');
+    await writeFile(join(chat.workingDirectory,'proof.txt'),'Exact retained fixture');
+    const workerSession = await f.hold(worker.id);
+    const {artifact} = f.ok(await f.tool(workerSession,'ponderosa_import_file',{path:'proof.txt'}));
+    await writeFile(join(chat.workingDirectory,'proof.txt'),'Changed workspace file');
+    assert.equal((await f.api('GET',artifact.downloadUrl)).body,'Exact retained fixture');
+
+    // An operator document belongs to one Chat, and private Agent evidence
+    // keeps its audience even when the Assistant knows its exact ID.
+    const {publishManagedArtifactContent} = await import('@ponderosa/agents');
+    const docId = 'fixture-'+randomUUID();
+    const bytes = Buffer.from('Reviewed Chat document');
+    const published = publishManagedArtifactContent(f.dataDir,chat.projectId,docId,bytes);
+    store.recordOperatorChatArtifact({id:docId,projectId:chat.projectId,agentId:chat.id,
+      origin:{kind:'operator',conversationId:chat.id},kind:'document',visibility:'project',path:'reviewed.txt',summary:'Reviewed fixture document',
+      createdAt:new Date().toISOString(),mediaType:'text/plain',size:published.size,sha256:published.sha256});
+    const privateId = 'private-'+randomUUID();
+    const privateBytes = publishManagedArtifactContent(f.dataDir,chat.projectId,privateId,'Private fixture document');
+    store.recordProjectArtifact({id:privateId,projectId:chat.projectId,agentId:worker.id,originAgentId:worker.id,
+      kind:'generated_file',visibility:'project',path:'private.txt',summary:'Private fixture document',
+      createdAt:new Date().toISOString(),mediaType:'text/plain',size:privateBytes.size,sha256:privateBytes.sha256},
+    {ownerKind:'communication',ownerId:randomUUID(),audience:{kind:'user_agent',agentId:worker.id,userId:'local-operator'}});
+    await run(f,store,current,async session=>{
+      const inspect = (chatId,artifactId)=>f.tool(session,'ponderosa_workspace_manage',{action:'inspect_artifact',chatId,artifactId});
+      const visible = f.ok(await inspect(chat.id,docId)).artifact;
+      assert.equal(visible.id,docId);
+      assert.equal((await f.api('GET',visible.downloadUrl)).body,bytes.toString());
+      assert.equal((await inspect(other.id,docId)).status,404);
+      assert.equal(f.ok(await inspect(chat.id,artifact.id)).artifact.id,artifact.id);
+      assert.equal((await inspect(chat.id,privateId)).status,404);
+      const {artifacts} = f.ok(await f.tool(session,'ponderosa_workspace_manage',{action:'list_artifacts',chatId:chat.id}));
+      assert.deepEqual(new Set(artifacts.map(item=>item.id)),new Set([docId,artifact.id]));
+    });
+    workerSession.finish();
+  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+for (const action of ['rename_chat_folder', 'move_agent']) {
+  for (const lostAfterWrite of [false, true]) {
+    test(`native Gateway ${action} ${lostAfterWrite ? 'replays its committed dispatch' : 'refuses to claim an operator edit'}`, options, t => {
+      let store;
+      return withFixture(t, async f => {
+        const current = await assistant(f);
+        const chat = await f.createChat('Dispatch receipt fixture');
+        const folderAction = action === 'rename_chat_folder';
+        const peer = folderAction ? null : await f.createIdleAgent(chat, 'Managerless peer');
+        const manager = folderAction ? null : await f.createIdleAgent(chat, 'New manager');
+        const method = folderAction ? 'PATCH' : 'PUT';
+        const url = folderAction ? '/api/workspace/preferences' : `/api/agents/${peer.id}/manager`;
+        const name = 'Reviewed folder';
+        const initial = folderAction ? f.ok(await f.api('GET', url)) : null;
+        const folder = {id: randomUUID(), name: 'Original folder', conversationIds: [chat.id], expanded: true};
+        const patch = (revision, folderName) => ({
+          chatFoldersRevision: revision, chatFolders: [{...folder, name: folderName}],
+        });
+        const seeded = folderAction
+          ? f.ok(await f.api(method, url, patch(initial.revision, folder.name)))
+          : null;
+        const read = async () => folderAction
+          ? f.ok(await f.api('GET', url)).chatFolders.find(item => item.id === folder.id).name
+          : store.getAgent(peer.id).managerAgentId ?? null;
+        const expected = folderAction ? name : manager.id;
+        const key = randomUUID();
+        const receipts = () => store.sqlite.prepare(
+          "SELECT result_json FROM workspace_agent_actions WHERE operation='manage' AND idempotency_key=?",
+        ).all(key).map(row => JSON.parse(row.result_json));
+        let sent, done, problem, args, committed;
+        f.plans.set(current.agentId, [{output: false, run: async session => {
+          try {
+            args = {action, chatId: chat.id, idempotencyKey: key, ...(folderAction
+              ? {folderId: folder.id, name, expectedRevision: seeded.revision}
+              : {agentId: peer.id, managerAgentId: manager.id, expectedManagerAgentId: null,
+                sourceEventId: sent.communicationEventId})};
+            const invoke = () => f.tool(session, 'ponderosa_workspace_manage', args);
+            const inject = f.app.inject;
+            let dispatched = 0;
+            f.app.inject = async function(options, ...rest) {
+              if (options.method !== method || options.url !== url ||
+                  !options.headers?.['x-ponderosa-assistant-workspace-dispatch']) {
+                return inject.call(this, options, ...rest);
+              }
+              dispatched++;
+              if (lostAfterWrite || dispatched > 1) {
+                const response = await inject.call(this, options, ...rest);
+                if (dispatched > 1) return response;
+                assert.equal(response.statusCode, 200, response.body);
+              }
+              return {statusCode: 503, json: () => ({error: 'Synthetic dispatch response loss'})};
+            };
+            try {
+              assert.equal((await invoke()).status, 503);
+              assert.equal(await read(), lostAfterWrite ? expected : folderAction ? folder.name : null);
+              const [firstReceipt] = receipts();
+              if (!lostAfterWrite) {
+                assert.equal(firstReceipt.pending, true);
+                f.ok(await f.api(method, url, folderAction
+                  ? patch(seeded.revision, name)
+                  : {managerAgentId: manager.id}));
+              } else {
+                assert.equal(firstReceipt.pending, undefined);
+                committed = firstReceipt;
+              }
+              const retried = await invoke();
+              if (lostAfterWrite) {
+                assert.deepEqual(f.ok(retried), {...committed, replayed: true});
+                assert.equal(committed.recoveredByReadback, undefined);
+                if (folderAction) assert.equal(committed.folderRevision, seeded.revision + 1);
+                else assert.equal(committed.sourceEventId, sent.communicationEventId);
+              } else {
+                assert.equal(retried.status, 409, JSON.stringify(retried.body));
+                assert.match(retried.body.error, /could not verify.*committed/i);
+                assert.deepEqual(receipts(), [firstReceipt]);
+                const {pending, ...identity} = firstReceipt;
+                const legacy = {...identity, recoveredByReadback: true, ...(folderAction
+                  ? {folderId: folder.id, name, folderRevision: seeded.revision + 1}
+                  : {agentId: peer.id, managerAgentId: manager.id, sourceEventId: sent.communicationEventId})};
+                store.sqlite.prepare("UPDATE workspace_agent_actions SET result_json=? WHERE id=?")
+                  .run(JSON.stringify(legacy), firstReceipt.actionId);
+                assert.equal((await invoke()).status, 409, 'legacy state-only receipt also refuses replay');
+                assert.deepEqual(receipts(), [legacy]);
+              }
+              assert.equal(receipts().length, 1);
+              assert.equal(dispatched, 1);
+              assert.equal(await read(), expected);
+              if (folderAction) assert.equal(f.ok(await f.api('GET', url)).revision, seeded.revision + 1);
+            } finally {
+              f.app.inject = inject;
+            }
+          } catch (error) {
+            problem = error;
+          } finally {
+            done = true;
+          }
+        }}]);
+        sent = f.ok(await f.api('POST', `/api/branches/engine/agents/${current.agentId}/messages`, {
+          text: folderAction ? 'Rename the reviewed folder' : `Move Agent ${peer.id} under Agent ${manager.id}`,
+          idempotencyKey: randomUUID(),
+        }));
+        await until(() => done, 'Gateway dispatch receipt');
+        if (problem) throw problem;
+        if (lostAfterWrite) {
+          await f.settled(current.agentId, [], '/api/branches/engine');
+          await f.reopen();
+          await run(f, store, current, async session => {
+            const replay = f.ok(await f.tool(session, 'ponderosa_workspace_manage', args));
+            assert.deepEqual(replay, {...committed, replayed: true});
+          });
+        }
+      }, {storeFactory: directory => store = new AgentStore(directory)});
+    });
+  }
+}

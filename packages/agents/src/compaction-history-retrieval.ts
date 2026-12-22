@@ -75,6 +75,7 @@ interface HistoryAuthorityInput {
   getAgent(id: string): AgentDto | undefined;
   getCommunicationEvent(projectId: string, eventId: string): CommunicationEvent | undefined;
   getLatestCommunicationRevision(projectId: string, targetEventId: string): CommunicationRevisionEvent | undefined;
+  providerHistoryFloor?: number;
   readableArtifactReferences?(event: CommunicationEvent, chunk: {
     text: string; start: number; end: number;
   }): Pick<HistoryMessageProvenanceDto, "referencedFiles" | "referencedFilesOmitted">;
@@ -445,6 +446,7 @@ function authoritySql(input: HistoryAuthorityInput, alias = "m"): { sql: string;
     sql: `
       ${alias}.project_id = ?
       AND ${alias}.canonical_ordinal <= ?
+      AND ${alias}.canonical_ordinal > ?
       AND (
         ${alias}.conversation_id IS NULL OR EXISTS (
           SELECT 1 FROM conversations visible_conversation
@@ -479,6 +481,7 @@ function authoritySql(input: HistoryAuthorityInput, alias = "m"): { sql: string;
     params: [
       input.agent.projectId,
       input.boundary.canonicalOrdinal,
+      input.providerHistoryFloor ?? 0,
       input.currentConversationId ?? null,
       input.agent.id,
       input.agent.id,
@@ -574,6 +577,7 @@ function hydrateIndexedMessage(row: IndexedHistoryRow, input: HistoryAuthorityIn
     throw new CompactionHistoryQueryError("compaction-history index is inconsistent with canonical Communication");
   }
   if (row.canonicalOrdinal > input.boundary.canonicalOrdinal ||
+      row.canonicalOrdinal <= (input.providerHistoryFloor ?? 0) ||
       input.excludedCommunicationEventIds.has(event.eventId) ||
       !canonicalAuthorizedScope(event, input)) {
     throw new CompactionHistoryQueryError("compaction-history index authority is inconsistent with canonical Communication");
