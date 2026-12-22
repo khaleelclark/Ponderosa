@@ -1509,6 +1509,14 @@
       "origin": "Current-master Branch-only schedule, signed webhook, durable filesystem and source replacement qualification"
     },
     {
+      "path": "tests/branches/alder-crossing-e1-baseline.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server workspaces, controlled provider fixture; no provider account",
+      "origin": "Alder Crossing original heartbeat and sanitized wrong-owner control"
+    },
+    {
       "path": "tests/branches/api.test.mjs",
       "feature": "branches",
       "lane": "server",
