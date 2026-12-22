@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, stableJson, type AgentStore, type AssistantTaskStore, type BranchStore } from '@ponderosa/agents';
-import { BUILT_IN_CAPABILITIES, CAPABILITY_IDS, type BranchActivationReviewDto, type DeployBranchRequest } from '@ponderosa/core';
+import { BUILT_IN_CAPABILITIES, CAPABILITY_IDS, resolveCapabilityPolicy, type BranchActivationReviewDto, type DeployBranchRequest } from '@ponderosa/core';
 import { assertBranchEditable, validateLocalBranchDeployment } from './branch-deployment-validation.js';
 import { normalizeTriggerSourceConfig } from './branch-trigger-service.js';
 import { activeChatResourceOwner } from './branch-resource-owner.js';
@@ -71,10 +71,13 @@ export function reviewedAssistantBranch(context:Context, pins:Pins, assistantId:
   const labels=restrictions.map(id=>BUILT_IN_CAPABILITIES.find(entry=>entry.id===id)?.label??id);
   const policyRevisions=[source,destination,...agents.map(agent=>agent.policy),...calls.map(call=>call.policy)]
     .map(policy=>policy.layers.map(layer=>policies.get(layer.scopeKind,layer.scopeId)?.revision??0));
+  // The applying Run rechecks its own policy. Only its ephemeral identity is outside the review.
+  const reviewedSource=runId ? resolveCapabilityPolicy(source.layers.map(layer=>
+    layer.scopeKind==='run' ? {...layer,scopeId:''} : layer)) : source;
   const reviewHash=createHash('sha256').update(stableJson({pins,draftRevision:draft?.revision,triggerId:live?.id,
     sourceConfig:trigger?.sourceConfig,automatic,configuration:branches.configuration(branch.id),
     configurationRevision:store.sqlite.prepare('SELECT configuration_revision FROM branches WHERE id=?').pluck().get(branch.id),
-    source,destination,agents,calls,policyRevisions})).digest('hex');
+    source:reviewedSource,destination,agents,calls,policyRevisions})).digest('hex');
   const review:BranchActivationReviewDto={reviewHash,versionId:branch.versionId,bindingRevisionId:branch.bindingRevisionId,
     sourceKind,sourceConfig:trigger?.sourceConfig,automatic,actions,grants,restrictions:labels,results};
   return { branch, review };

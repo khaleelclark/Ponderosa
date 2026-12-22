@@ -2121,6 +2121,13 @@
       "requirements": "Node24, built native workspaces, inert provider fixture; no provider account"
     },
     {
+      "path": "tests/branches/assistant-lifecycle-approval.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built workspaces, inert provider fixture; no provider account"
+    },
+    {
       "path": "tests/branches/assistant-branches.test.mjs",
       "feature": "branches",
       "lane": "server",

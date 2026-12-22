@@ -32,6 +32,17 @@ export function branchDeletionReview(store:AgentStore, branches:BranchStore, wor
       throw refusal('The workflow contains an Agent unavailable for deletion review.');
     }
   }
+  // Native cancellation walks called executions across Branch owners.
+  const foreignExecution = store.sqlite.prepare(`WITH RECURSIVE callers(id) AS (
+    SELECT parent_execution_id FROM branch_executions
+      WHERE branch_id!=@branch AND parent_execution_id IS NOT NULL AND state IN ('queued','running','waiting')
+    UNION
+    SELECT e.parent_execution_id FROM branch_executions e JOIN callers c ON e.id=c.id
+      WHERE e.parent_execution_id IS NOT NULL AND e.branch_id!=@branch
+  ) SELECT 1 FROM callers c JOIN branch_executions e ON e.id=c.id WHERE e.branch_id=@branch LIMIT 1`).get({branch:branch.id});
+  if (foreignExecution) {
+    throw refusal('A called execution in another workflow is still active. Let it settle before reviewing deletion.');
+  }
   const executions = store.sqlite.prepare(`SELECT id,state,revision FROM branch_executions
     WHERE branch_id=? AND state IN ('queued','running','waiting') ORDER BY id LIMIT 101`).all(branch.id);
   const providerRuns = store.sqlite.prepare(`SELECT r.id,r.status FROM scheduler_runs r JOIN agents a ON a.id=r.agent_id

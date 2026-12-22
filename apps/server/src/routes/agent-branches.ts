@@ -417,12 +417,14 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           const pending = Boolean(branches.getBranch(branchId!));
           return {branchId,deleted:!pending,pending,replayed:true};
         }
-        const current = exactEditableBranch();
-        if (branchDeletionReview(store,branches,context.workspace,current).reviewHash !== expected.reviewHash)
-          throw failure('Workflow or affected resources changed. Request a fresh deletion review.',409);
-        const result = await context.installations.delete(current.id,()=>record(branchReceipt(current)));
+        const result = await context.installations.delete(branchId!,()=>{
+          const current = exactEditableBranch();
+          if (branchDeletionReview(store,branches,context.workspace,current).reviewHash !== expected.reviewHash)
+            throw failure('Workflow or affected resources changed. Request a fresh deletion review.',409);
+          record(branchReceipt(current));
+        });
         let triggerSync: 'pending' | undefined;
-        try { await context.sources.reconcileBranch(current.id); }
+        try { await context.sources.reconcileBranch(branchId!); }
         catch { triggerSync = 'pending'; }
         context.notify();
         return {branchId,...result,replayed:false,triggerSync};
