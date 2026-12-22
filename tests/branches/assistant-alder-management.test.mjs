@@ -12,7 +12,7 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
   const residents = new Map(), visited = new Map();
   const userText = 'Make the five residents remember the board.';
   let store, branches, assistantId, original, coreChat, coreAgent, published, board, chatId, createChat, createResident;
-  let taskId, first, second, finished = false;
+  let taskId, first, second, setChatProviderEnabled, finished = false;
   const pins = ({id, branchId, versionId, bindingRevisionId}) => ({branchId:branchId ?? id,versionId,bindingRevisionId});
   const invoke = async (session, name, args) => {
     const result = await session.tool(name,args);
@@ -67,7 +67,8 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
         const wrong = await reject({operation:'validate',...exact,definition,
           bindings:{...before.bindings,agents:Object.fromEntries(people.map(name=>[name.toLowerCase(),coreAgent.id]))}},400);
         assert.match(wrong.error,/persistent Chat in this Branch/);
-        createChat = {operation:'create_chat',...exact,label:'Alder Crossing Board',engine,idempotencyKey:'board-chat'};
+        const chatEngine = 'claude';
+        createChat = {operation:'create_chat',...exact,label:'Alder Crossing Board',engine:chatEngine,idempotencyKey:'board-chat'};
         await reject({...createChat,bindingRevisionId:'stale'},409);
         const policy = new CapabilityPolicyStore(store.sqlite);
         policy.put({scopeKind:'branch',scopeId:original.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.workspaceCreateChat]});
@@ -81,7 +82,33 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
         assert.deepEqual(both.map(item=>item.replayed).sort(),[false,true]);
         chatId = both[0].chatId;
         assert.equal(both[1].chatId,chatId);
+        const {actionId} = both[0];
+        assert.equal(both[1].actionId,actionId);
+        const chatReceipts = store.sqlite.prepare("SELECT id FROM workspace_agent_actions WHERE operation='branches.create_chat'");
+        assert.deepEqual(chatReceipts.all(),[{id:actionId}]);
+        t.diagnostic(JSON.stringify({concurrentChatCreate:both.map(({chatId,actionId,replayed})=>({chatId,actionId,replayed})),
+          durableReceipts:chatReceipts.all().length}));
         assert.equal(store.getConversation(chatId).branchId,original.id);
+        if (engine !== chatEngine) {
+          await setChatProviderEnabled(false);
+          try {
+            const replay = await branch(createChat);
+            assert.equal(replay.replayed,true);
+            assert.equal(replay.chatId,chatId);
+            assert.equal(replay.actionId,actionId);
+            assert.match((await reject({...createChat,label:'Changed board'},409)).error,/idempotency conflict/);
+            assert.match((await reject({...createChat,idempotencyKey:'new-while-disabled'},409)).error,/provider is unavailable/);
+            policy.put({scopeKind:'branch',scopeId:original.id,expectedRevision:2,restrictedCapabilityIds:[CAPABILITY_IDS.workspaceCreateChat]});
+            try { await reject(createChat,404); }
+            finally { policy.put({scopeKind:'branch',scopeId:original.id,expectedRevision:3,restrictedCapabilityIds:[]}); }
+            policy.put({scopeKind:'chat',scopeId:chatId,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.workspaceRead]});
+            try { await reject(createChat,404); }
+            finally { policy.put({scopeKind:'chat',scopeId:chatId,expectedRevision:1,restrictedCapabilityIds:[]}); }
+            assert.deepEqual((await branch({operation:'list_chats',branchId:original.id})).items.map(chat=>chat.id),[chatId]);
+            assert.deepEqual(chatReceipts.all(),[{id:actionId}]);
+            t.diagnostic('Disabled Chat provider: exact receipt replayed. Changed payload, revoked creation grant, restricted Chat, and fresh creation were refused.');
+          } finally { await setChatProviderEnabled(true); }
+        }
         assert.equal(store.getConversation(chatId).executionId,undefined);
         board = join(store.getChatContext(chatId).hostPath,'board.txt');
         assert.deepEqual((await branch({operation:'list_residents',branchId:original.id,chatId})).items,[]);
@@ -134,6 +161,7 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
     }};
   };
   await withFixture(t,async f => {
+    setChatProviderEnabled = async enabled => f.ok(await f.api('PATCH','/api/engines/claude',{enabled}));
     const assistant = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     assistantId = assistant.agentId;
     assert.equal(assistant.engine,engine);
@@ -182,7 +210,7 @@ for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send
     store = new AgentStore(directory);
     branches = new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite));
     return store;
-  },diagnosticProvider:engine==='claude',providerInstalled:id=>id===engine,providerRunPlan:run});
+  },diagnosticProvider:true,providerInstalled:id=>id===engine,providerRunPlan:run});
 });
 
 test('Assistant workflow lifecycle requires fresh native Decisions and keeps retry on the admitted execution', {timeout:90_000},async t=>{

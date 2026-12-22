@@ -457,11 +457,12 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         const current = prior ? branch! : exactEditableBranch();
         if (prior) requireChat(prior.chatId!, [CAPABILITY_IDS.workspaceRead]);
         const engine = text(body, 'engine');
-        if (!context.engineAvailable(engine)) throw failure('Selected provider is unavailable', 409);
+        if (!prior && !context.engineAvailable(engine)) throw failure('Selected provider is unavailable', 409);
         let created = false;
         const chat = await context.createChat({label:text(body,'label',240),defaultEngine:engine},
           'branch-chat-' + hash(actionId), {branchId:current.id}, undefined, id => {
             exactEditableBranch();
+            if (!context.engineAvailable(engine)) throw failure('Selected provider is unavailable', 409);
             record({...branchReceipt(current), chatId:id});
             created = true;
           });
