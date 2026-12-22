@@ -18,7 +18,11 @@ Download the package for your OS from the release you intend to install. Check i
 
 v0.1.1 has no AppImage or Intel Mac package. Release qualification applies to the listed artifacts and environments. [Ponderosa v0.1.1 release notes](https://github.com/khaleelclark/Ponderosa/releases/tag/v0.1.1)
 
-When Engine is running, choose **Open Ponderosa**. Use that action again if you close the tab. Engine shows **Version**, **Revision**, **Data**, **Work intake**, and **Live logs**. **Quit Engine** stops the service and can interrupt ongoing work. For access from another device, see the [host and network setup](../../deploy/README.md).
+Calculate the checksum in the download directory, then compare the full value to the line for the same filename in `SHA256SUMS.txt`. Use `shasum -a 256 Ponderosa-0.1.1-darwin-arm64.dmg` on macOS, `sha256sum Ponderosa-0.1.1-linux-x64.deb` on Linux, or `Get-FileHash -Algorithm SHA256 .\Ponderosa-0.1.1-win32-x64.exe` in Windows PowerShell. Get a fresh copy from the release if the values differ.
+
+When Engine is running, choose **Open Ponderosa**. Use that action again if you close the tab. Engine shows **Version**, **Revision**, **Data**, **Work intake**, and **Live logs**. **Quit Engine** stops the service and can interrupt ongoing work.
+
+By default, Engine listens only on its own computer at a loopback address. The web app and operator API have no built-in operator login. Provider sign-in authorizes AI requests through that provider. For access from another device, use a network path restricted to trusted operators or an authenticated proxy, and follow the host and origin settings in the [host and network setup](../../deploy/README.md).
 
 ## Set up Codex or Claude Code
 
@@ -44,7 +48,7 @@ If Engine cannot find the CLI, check its status before changing paths. [Provider
 4. Reopen Engine using the original launcher root. Earlier private builds used `Ponderosa Beta` on macOS and Windows or `ponderosa-beta` on Linux. If **Data** points to a different root, quit and [select the original root](troubleshooting.md#find-your-data).
 5. Check the new **Version** and **Revision**, then open a known Chat. Check its messages, settings, an attachment or result, and its working-folder files. Keep the backup until verification passes.
 
-Treat this as a manual update. Compatibility and downgrade support depend on the exact builds and the saved data. If startup refuses the data, preserve the existing folders and both version numbers. [Installation and replacement evidence for earlier packages](../installation-checks.md)
+Treat this as a manual update. Compatibility and downgrade support depend on the exact builds and the saved data. PR #125 recognizes the exact `0024` database shape used by v0.1.1. A populated v0.1.1-to-candidate install and rollback still need qualification with the exact packages. If startup refuses your data, preserve both version numbers and follow [refusal and rollback](troubleshooting.md#recover-from-an-upgrade-refusal). [Earlier installation and replacement evidence](../installation-checks.md)
 
 ## Remove the application
 

@@ -45,7 +45,7 @@ For ordinary Chats, **Chat Actions → Archive** keeps history, Agents and files
 
 ## Queue, steer or stop a Run
 
-- **Queue message** saves a follow-up for later execution. Inspect its receipt. The queue may offer editing, removal or **Steer now**.
+- To save a follow-up while an Agent works, open **Send Options** by right-clicking or long-pressing the send or steer control, or pressing **Shift+F10** while it has focus. Choose **Queue After Active Response**. When the composer offers **Queue Message** directly, that action also saves a follow-up. Check the queued message and use its edit, remove or **Steer** controls as needed.
 - **Steer** sends new guidance to active work when supported. Earlier effects remain. If steering stays unconfirmed, **Let Current Run Finish** keeps that instruction held. Inspect the Run before sending another instruction.
 - **Pause** holds unfinished work where offered. **Resume** prepares a continuation after cleanup. Read any recovery error before trying again.
 - **Stop** cancels the selected work, including paused work where offered. Changes to files and external services remain. An uncertain effect needs review before retry.

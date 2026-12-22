@@ -39,6 +39,11 @@ test('shared and Assistant skill discovery follows the active tool grant', optio
     assert.ok(!workerPrompt.includes(skillPath('ponderosa-assistant')));
     assert.ok(assistantPrompt.includes(skillPath('ponderosa')));
     assert.ok(assistantPrompt.includes(skillPath('ponderosa-assistant')));
+    await restrict(f, `/api/branches/${app.branchId}/agents/${app.agentId}/capabilities`, [CAPABILITY_IDS.workspaceRead]);
+    await run(f, store, app, () => {});
+    const restrictedPrompt = f.turns.filter(turn => turn.agentId === app.agentId).at(-1).input.prompt;
+    assert.ok(restrictedPrompt.includes(skillPath('ponderosa')));
+    assert.ok(!restrictedPrompt.includes(skillPath('ponderosa-assistant')));
   }, {storeFactory: directory => store = new AgentStore(directory)});
 });
 

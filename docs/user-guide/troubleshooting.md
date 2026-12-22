@@ -52,6 +52,12 @@ To reopen a custom or older private root, quit Engine and set `PONDEROSA_LAUNCHE
 
 A complete folder copy includes launcher configuration. Provider credentials live in the provider's own storage. Agent packages serve a different purpose. The folder-copy procedure has historical evidence from disposable macOS, Linux and Windows fixtures. The separately packaged offline tool's combined external-folder restore failed on the Windows packages exercised there. [Exact installation and restore checks](../installation-checks.md)
 
+## Recover from an upgrade refusal
+
+1. Quit Engine. Record both versions, the **Data** path and the exact refusal. Keep the refused root and the pre-upgrade backup separate.
+2. To return to the earlier version, reinstall the build known to open the backup. With Engine quit, restore the complete pre-upgrade backup using [Back up and restore](#back-up-and-restore). Use a fresh copy of that backup for any later upgrade rehearsal.
+3. Reopen the earlier build and verify a known Chat, its attachments and working files. Preserve the refused root until its recovery is settled.
+
 ## Report a problem
 
 Include the Engine version and revision, OS, installation method, provider and CLI version, what you did, what you expected, and the exact failure. For browser problems also include the host browser and surface in use. Use **Copy** in Engine's logs for a short relevant excerpt and remove secrets, private content and personal paths before sharing. [Bug-report template](../../.github/ISSUE_TEMPLATE/bug_report.md) · [Private security reporting](../../SECURITY.md)
