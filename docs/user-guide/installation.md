@@ -22,7 +22,9 @@ Calculate the checksum in the download directory, then compare the full value to
 
 When Engine is running, choose **Open Ponderosa**. Use that action again if you close the tab. Engine shows **Version**, **Revision**, **Data**, **Work intake**, and **Live logs**. **Quit Engine** stops the service and can interrupt ongoing work.
 
-By default, Engine listens only on its own computer at a loopback address. The web app and operator API have no built-in operator login. Provider sign-in authorizes AI requests through that provider. For access from another device, use a network path restricted to trusted operators or an authenticated proxy, and follow the host and origin settings in the [host and network setup](../../deploy/README.md).
+**PR #125 source builds.** Engine defaults to a loopback address on its own computer. The web app and operator API have no built-in operator login. Provider sign-in authorizes AI requests through that provider. For access from another device, use a network path restricted to trusted operators or an authenticated proxy and follow the [PR #125 host and origin settings](../../deploy/README.md).
+
+**v0.1.1 packages.** Use **Open Ponderosa** in Engine to establish the launcher-managed browser session. For access from another device, follow the [v0.1.1 network setup](https://github.com/khaleelclark/Ponderosa/blob/2406934dd908ca323651ddecd7683f3b7f7462a8/deploy/README.md#choose-the-network-boundary-explicitly).
 
 ## Set up Codex or Claude Code
 
