@@ -160,3 +160,112 @@ test('Delete review and admission refuse an active execution in a called workflo
     assert.equal(branches().execution(called.id).state,'completed');
   });
 });
+
+test('A later Assistant Run refuses Delete when the operator removed the reviewed workflow', async t => {
+  await withAssistant(t, async ({f, send, approve, plan, wait, currentRun, store, branches, assistant}) => {
+    const target = branches().create('Operator deletion race',randomUUID());
+    const pins = pinsOf(target);
+    let review, reviewRun, applyRun, operatorDeleted, checked;
+    plan(async session => {
+      review = await branchTool(f,session,{operation:'request_delete',...pins,idempotencyKey:'review'});
+      reviewRun = currentRun();
+    });
+    await send();
+    await wait(()=>reviewRun,'requesting Run saved its Delete review');
+    await f.settled(assistant.agentId,[],'/api/branches/engine');
+
+    plan(async session => {
+      applyRun = currentRun();
+      assert.notEqual(applyRun,reviewRun);
+      await wait(()=>operatorDeleted,'operator removed workflow before Assistant admission');
+      const args = {operation:'delete',...pins,decisionId:review.decisionId};
+      for (let retry=0;retry<2;retry++) {
+        const refusal = await branchTool(f,session,args,404);
+        assert.match(refusal.error,/already absent and has no matching deletion receipt/);
+      }
+      checked = true;
+    });
+    await approve(review.decisionId);
+    await wait(()=>applyRun,'approved Delete reached a later Run');
+    const decisionPath = '/api/branches/engine/decisions?id='+review.decisionId;
+    const approved = f.ok(await f.api('GET',decisionPath));
+    assert.equal(approved[0].response.optionId,'approve');
+    const operatorPath = '/api/branches/'+target.id;
+    f.ok(await f.api('DELETE',operatorPath));
+    await wait(()=>!branches().getBranch(target.id),'operator deletion complete');
+    assert.deepEqual(f.ok(await f.api('DELETE',operatorPath)),{deleted:true,pending:false});
+    operatorDeleted = true;
+    await wait(()=>checked,'later Run refused both exact attempts');
+    assert.deepEqual(f.ok(await f.api('GET',decisionPath)),approved);
+    assert.equal(store().sqlite.prepare("SELECT count(*) FROM workspace_agent_actions WHERE operation='branches.delete'").pluck().get(),0);
+    t.diagnostic('Both exact Assistant calls returned 404 after the operator removed the reviewed target. The operator retry succeeded.');
+  });
+});
+
+test('Assistant Delete rechecks native admission after review and rolls back its receipt on admission failure', async t => {
+  await withAssistant(t, async ({f, send, approve, plan, wait, store, branches}) => {
+    const marker = join(f.root,'local-deletion-race');
+    const target = branches().create('Native deletion race',randomUUID());
+    const deployed = branches().deploy({chatId:'',branchId:target.id,expectedVersionId:'',idempotencyKey:'publish',
+      definition:definition(target.name,[script('hold',`import {writeFileSync} from 'node:fs';
+        writeFileSync(${JSON.stringify(marker)},'started');
+        await new Promise(resolve=>setTimeout(resolve,25_000));`)]),
+      bindings:{agents:{},directories:{root:f.root}}});
+    branches().setEnabled(target.id,true);
+    const pins = pinsOf(deployed);
+    const reviews = new Map(), injections = new Map();
+    let execution, completed;
+    const noAdmission = () => {
+      assert.equal(store().sqlite.prepare("SELECT count(*) FROM workspace_agent_actions WHERE operation='branches.delete'").pluck().get(),0);
+      assert.equal(store().sqlite.prepare('SELECT deleting FROM branches WHERE id=?').pluck().get(target.id),0);
+      assert.equal(store().sqlite.prepare('SELECT cancel_requested FROM branch_executions WHERE id=?').pluck().get(execution.id),0);
+      assert.equal(branches().execution(execution.id).state,'running');
+    };
+    plan(async session => {
+      const reviewedCommand = async (key, steeringInjectionId) => {
+        const decision = await branchTool(f,session,{operation:'request_delete',...pins,idempotencyKey:key,
+          ...(steeringInjectionId?{steeringInjectionId}:{})});
+        reviews.set(key,decision.decisionId);
+        return {operation:'delete',...pins,decisionId:decision.decisionId,
+          steeringInjectionId:await wait(()=>injections.get(key),'operator approved '+key)};
+      };
+
+      const stale = await reviewedCommand('before-execution');
+      assert.match((await branchTool(f,session,stale,409)).error,/affected resources changed/);
+      noAdmission();
+
+      const fresh = await reviewedCommand('after-execution',stale.steeringInjectionId);
+      store().sqlite.exec(`CREATE TEMP TRIGGER reject_review_delete BEFORE UPDATE OF deleting ON branches
+        WHEN NEW.id='${target.id}' AND NEW.deleting=1 AND EXISTS (
+          SELECT 1 FROM workspace_agent_actions WHERE operation='branches.delete'
+        ) BEGIN SELECT RAISE(ABORT,'fixture interrupted after receipt insertion'); END`);
+      try {
+        assert.match((await branchTool(f,session,fresh,400)).error,/fixture interrupted after receipt insertion/);
+        noAdmission();
+      } finally { store().sqlite.exec('DROP TRIGGER reject_review_delete'); }
+
+      const admitted = await branchTool(f,session,fresh);
+      assert.equal(admitted.replayed,false);
+      assert.ok(admitted.deleted || admitted.pending);
+      await wait(()=>!branches().getBranch(target.id),'reviewed active workflow drained');
+      const replay = await branchTool(f,session,fresh);
+      assert.deepEqual(replay,{branchId:target.id,deleted:true,pending:false,replayed:true});
+      assert.equal(store().sqlite.prepare("SELECT count(*) FROM workspace_agent_actions WHERE operation='branches.delete'").pluck().get(),1);
+      completed = true;
+    });
+    await send();
+    const respond = async key => {
+      const id = await wait(()=>reviews.get(key),'review '+key);
+      const before = f.steers.length;
+      await approve(id);
+      injections.set(key,(await wait(()=>f.steers[before],'operator answer '+key)).input.clientMessageId);
+    };
+    await wait(()=>reviews.get('before-execution'),'review before execution admission');
+    execution = branches().accept(target.id,'race-execution','');
+    await wait(()=>existsSync(marker),'new execution reached Script after review');
+    await respond('before-execution');
+    await respond('after-execution');
+    await wait(()=>completed,'native Delete passed fresh review, rollback and exact replay');
+    t.diagnostic('A new execution invalidated the first review. A native failure rolled back the second receipt, and the same Decision then safely admitted one deletion.');
+  });
+});

@@ -713,8 +713,11 @@ export class BranchInstallationService {
   return {branchId:plan.branch_id??undefined,state:plan.state,...(plan.error?{error:plan.error}:{})};
  }
  async delete(branchId:string,admit?:()=>void):Promise<{deleted:boolean;pending:boolean}>{
-  if(!this.branches.getBranch(branchId))return {deleted:true,pending:false};
-  this.store.sqlite.transaction(()=>{
+  const admitted=this.store.sqlite.transaction(()=>{
+   if(!this.branches.getBranch(branchId)){
+    if(admit)throw Object.assign(new Error('Reviewed workflow is already absent and has no matching deletion receipt.'),{statusCode:404});
+    return false;
+   }
    admit?.();
    // A root deletion must not retire resources owned by another Branch,
    // even when the saved tree metadata is incomplete.
@@ -733,7 +736,9 @@ export class BranchInstallationService {
    for(const plan of this.rows("SELECT id FROM branch_installation_plans WHERE branch_id=? AND state='applying'",branchId))this.run("UPDATE branch_installation_plans SET state='canceling',error=?,next_attempt_at=NULL,updated_at=? WHERE id=?",'Branch deletion stopped this update',new Date().toISOString(),plan.id);
    for(const plan of this.rows("SELECT id,state,error FROM branch_installation_plans WHERE branch_id=? AND state NOT IN ('applying','canceling')",branchId))this.compactPlan(plan.id,plan.state==='preview'?'expired':plan.state,plan.state==='preview'?'Branch deletion invalidated this preview':plan.error??undefined);
    if(!this.row("SELECT 1 FROM branch_installation_plans WHERE branch_id=? AND state='canceling'",branchId))for(const c of this.rows('SELECT id FROM conversations WHERE branch_id=?',branchId)){const identity=this.identity(branchId,c.id);this.run("UPDATE branch_installation_resources SET state='retiring' WHERE branch_id=? AND package_id=? AND chat_ref=?",branchId,identity.packageId,identity.chatRef);}
-  })();
+   return true;
+  }).immediate();
+  if(!admitted)return {deleted:true,pending:false};
   this.settleNotifications?.(branchId);
   this.activeImports.forEach((controller,id)=>{if(this.row('SELECT branch_id FROM branch_installation_plans WHERE id=?',id)?.branch_id===branchId)controller.abort(new Error('Branch deletion stopped this update'));});
   if(this.pending)void this.tick().then(()=>this.tick()).catch(()=>undefined);
