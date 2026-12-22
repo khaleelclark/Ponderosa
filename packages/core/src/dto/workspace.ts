@@ -748,6 +748,12 @@ export interface DecisionDto {
       openRequestIds: string[];
     }>;
   } | {
+    kind: "assistant_branch_lifecycle";
+    action: "enable" | "delete";
+    branchId: string;
+    assistantEpoch: number;
+    reviewHash: string;
+  } | {
     kind: "saved_browser";
     profileId: string;
     projectId: string;

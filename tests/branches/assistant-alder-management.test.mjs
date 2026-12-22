@@ -7,7 +7,7 @@ import {AgentStore, BranchStore, CapabilityPolicyStore, CoordinationV3Store} fro
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {until, withFixture} from '../shared/fixture.mjs';
 
-test('ordinary Assistant Send repairs exact Alder ownership and verifies two native resident heartbeats', {timeout:90_000}, async t => {
+for (const engine of ['codex','claude']) test(`ordinary ${engine} Assistant Send repairs Alder ownership and verifies two resident heartbeats`, {timeout:90_000}, async t => {
   const people = ['Mara', 'Ivo', 'Nell', 'Tess', 'Ren'];
   const residents = new Map(), visited = new Map();
   const userText = 'Make the five residents remember the board.';
@@ -67,7 +67,7 @@ test('ordinary Assistant Send repairs exact Alder ownership and verifies two nat
         const wrong = await reject({operation:'validate',...exact,definition,
           bindings:{...before.bindings,agents:Object.fromEntries(people.map(name=>[name.toLowerCase(),coreAgent.id]))}},400);
         assert.match(wrong.error,/persistent Chat in this Branch/);
-        createChat = {operation:'create_chat',...exact,label:'Alder Crossing Board',engine:'codex',idempotencyKey:'board-chat'};
+        createChat = {operation:'create_chat',...exact,label:'Alder Crossing Board',engine,idempotencyKey:'board-chat'};
         await reject({...createChat,bindingRevisionId:'stale'},409);
         const policy = new CapabilityPolicyStore(store.sqlite);
         policy.put({scopeKind:'branch',scopeId:original.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.workspaceCreateChat]});
@@ -78,13 +78,14 @@ test('ordinary Assistant Send repairs exact Alder ownership and verifies two nat
         try { await reject(createChat,400); } finally { store.sqlite.exec('DROP TRIGGER interrupt_chat_receipt'); }
         assert.deepEqual((await branch({operation:'list_chats',branchId:original.id})).items,[]);
         const both = await Promise.all([branch(createChat),branch(createChat)]);
+        assert.deepEqual(both.map(item=>item.replayed).sort(),[false,true]);
         chatId = both[0].chatId;
         assert.equal(both[1].chatId,chatId);
         assert.equal(store.getConversation(chatId).branchId,original.id);
         assert.equal(store.getConversation(chatId).executionId,undefined);
         board = join(store.getChatContext(chatId).hostPath,'board.txt');
         assert.deepEqual((await branch({operation:'list_residents',branchId:original.id,chatId})).items,[]);
-        const baseCreate = {operation:'create_resident',...exact,chatId,engine:'codex'};
+        const baseCreate = {operation:'create_resident',...exact,chatId,engine};
         await reject({...baseCreate,chatId:coreChat.id,name:'Mara',idempotencyKey:'wrong-owner'},404);
         store.sqlite.exec(`CREATE TEMP TRIGGER interrupt_resident_receipt BEFORE INSERT ON workspace_agent_actions
           WHEN NEW.operation='branches.create_resident' BEGIN SELECT RAISE(ABORT,'fixture interruption before commit'); END`);
@@ -135,8 +136,11 @@ test('ordinary Assistant Send repairs exact Alder ownership and verifies two nat
   await withFixture(t,async f => {
     const assistant = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     assistantId = assistant.agentId;
-    coreChat = await f.createChat('Wrong-owner Alder Chat');
-    coreAgent = await f.createIdleAgent(coreChat,'Wrong-owner Mara');
+    assert.equal(assistant.engine,engine);
+    coreChat = f.ok(await f.api('POST','/api/chats',{label:'Wrong-owner Alder Chat',defaultEngine:engine},{'idempotency-key':randomUUID()}));
+    coreAgent = f.ok(await f.api('POST',`/api/projects/${coreChat.projectId}/agents`,{
+      title:'Wrong-owner Mara',engine,conversationId:coreChat.id,idempotencyKey:randomUUID(),
+    }));
     const branch = branches.create('Alder Crossing','alder-fixture');
     const definition = {schema:'ponderosa.branch.v1',name:'Alder Crossing',entry:'temporary',
       trigger:{kind:'schedule',configRef:'cadence'},templates:{local:{
@@ -147,7 +151,7 @@ test('ordinary Assistant Send repairs exact Alder ownership and verifies two nat
       edges:[],controls:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
     const sourceConfig = {scheduleKind:'interval',everyMs:600_000,startsAt:'2035-01-01T00:00:00.000Z'};
     original = branches.deploy({chatId:'',branchId:branch.id,expectedVersionId:'',idempotencyKey:'seed-temporary',definition,
-      bindings:{agents:{},directories:{},engines:{default:'codex'},triggers:{cadence:{enabled:false,sourceConfig}}}},
+      bindings:{agents:{},directories:{},engines:{default:engine},triggers:{cadence:{enabled:false,sourceConfig}}}},
       undefined,{sourceConfig,nextFireAt:sourceConfig.startsAt});
     branches.setEnabled(original.id,false);
     f.ok(await f.api('POST',`/api/branches/engine/agents/${assistantId}/messages`,{text:userText,idempotencyKey:randomUUID()}));
@@ -166,10 +170,128 @@ test('ordinary Assistant Send repairs exact Alder ownership and verifies two nat
     assert.deepEqual([...visited.values()],[2,2,2,2,2]);
     assert.equal(store.getConversation(coreChat.id).branchId,undefined);
     assert.equal(store.sqlite.prepare('SELECT COUNT(*) AS n FROM conversations WHERE branch_id=?').get(original.id).n,1);
+    await f.settled(assistantId,[],'/api/branches/engine');
+    await f.reopen();
+    assert.equal(branches.listExecutions(original.id).length,2);
+    assert.equal(store.sqlite.prepare('SELECT COUNT(*) AS n FROM conversations WHERE branch_id=?').get(original.id).n,1);
+    assert.equal(store.getConversation(chatId).branchId,original.id);
+    for (const id of residents.keys()) assert.equal(store.getAgent(id).conversationId,chatId);
+    assert.equal(readFileSync(board,'utf8').trim().split('\n').length,10);
     t.diagnostic(JSON.stringify({branchId:original.id,chatId,published,residents:[...residents],first,second}));
   },{storeFactory:directory=>{
     store = new AgentStore(directory);
     branches = new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite));
     return store;
-  },providerRunPlan:run});
+  },diagnosticProvider:engine==='claude',providerInstalled:id=>id===engine,providerRunPlan:run});
+});
+
+test('Assistant workflow lifecycle requires fresh native Decisions and keeps retry on the admitted execution', {timeout:90_000},async t=>{
+  let store, branches;
+  await withFixture(t,async f=>{
+    const assistant = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    const decisions = new Map();
+    let completed = false, runError;
+    const runPath = `/api/branches/engine/agents/${assistant.agentId}/messages`;
+    const send = text=>f.api('POST',runPath,{text,idempotencyKey:randomUUID()});
+    f.plans.set(assistant.agentId,[{output:false,run:async (session,input)=>{
+      try {
+        async function tool(name,args,status=200) {
+          const result = await f.tool(session,name,args);
+          assert.equal(result.status,status,JSON.stringify(result.body));
+          return result.body;
+        }
+        let steeringInjectionId;
+        const branch = (args,status) => tool('ponderosa_branches',{...args,...(steeringInjectionId?{steeringInjectionId}:{})},status);
+        const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+        const {task} = await tool('ponderosa_assistant_task',{operation:'create',assignment:{communicationEventId,
+          outcome:'Exercise controlled workflow lifecycle',acceptanceCriteria:['Verified native lifecycle and bounded recovery']}});
+        const draft = await branch({operation:'create',name:'Lifecycle fixture',idempotencyKey:'life-create'});
+        const {branchId} = draft;
+        const original = {branchId,versionId:'',bindingRevisionId:'',draftRevision:draft.draftRevision};
+        const marker = join(f.root,'retry-ready');
+        const sourceConfig = {scheduleKind:'interval',everyMs:600_000,startsAt:'2035-01-01T00:00:00.000Z'};
+        const definition = {schema:'ponderosa.branch.v1',name:'Reviewed lifecycle fixture',entry:'render',
+          trigger:{kind:'schedule',configRef:'cadence'},parameters:{word:{type:'text',default:'sample'}},
+          steps:[{id:'render',kind:'script',runtime:'node',cwdRef:'root',timeoutMs:2000,
+            source:`import {existsSync} from 'node:fs'; if (!existsSync(${JSON.stringify(marker)})) process.exit(5); console.log('verified');`}],
+          controls:[],edges:[],policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
+        const bindings = {agents:{},directories:{root:f.root},triggers:{cadence:{enabled:true,sourceConfig}}};
+        const diff = await branch({operation:'diff',...original,definition,bindings});
+        assert(diff.preview.operations.some(op=>op.ref==='render'));
+        const saved = await branch({operation:'save',...original,definition,bindings,idempotencyKey:'life-save'});
+        const version = await branch({operation:'publish',...original,draftRevision:saved.draftRevision,idempotencyKey:'life-publish'});
+        const pins = {branchId,versionId:version.versionId,bindingRevisionId:version.bindingRevisionId};
+        const inspect = await branch({operation:'inspect',branchId});
+        const configuration = {...inspect.configuration,parameters:{word:'reviewed'}};
+        assert.equal(inspect.schedule.enabled,false);
+        const approved = async (operation,idempotencyKey) => {
+          const plan = await branch({operation,...pins,idempotencyKey});
+          assert.equal(plan.state,'awaiting_approval');
+          decisions.set(idempotencyKey,plan.decisionId);
+          const acknowledged = await until(()=>decisions.get(idempotencyKey)?.acknowledged,idempotencyKey+' human approval');
+          steeringInjectionId = acknowledged;
+          return plan.decisionId;
+        };
+        await branch({operation:'enable',...pins,decisionId:'unrelated'},404);
+        const stale = await approved('request_enable','stale-review');
+        const command = {operation:'configure',...pins,configurationRevision:inspect.configurationRevision,configuration,idempotencyKey:'variables'};
+        const configured = await branch(command);
+        assert.equal(configured.configurationRevision,inspect.configurationRevision+1);
+        assert.equal((await branch({operation:'inspect',branchId})).configuration.parameters.word,'reviewed');
+        await branch({...command,idempotencyKey:'stale-config'},400);
+        await branch({operation:'enable',...pins,decisionId:stale},400);
+        const admitted = await branch({operation:'test',...pins,taskId:task.id,input:'Controlled sample',idempotencyKey:'test'});
+        t.diagnostic('Admitted test '+admitted.executionId);
+        const failed = await until(()=> {
+          const execution = branches.execution(admitted.executionId);
+          return execution?.state==='failed' && execution;
+        },'failed first attempt');
+        t.diagnostic('First attempt failed at revision '+failed.revision);
+        const result = await branch({operation:'execution',branchId,executionId:admitted.executionId});
+        assert.equal(result.attempts.length,1);
+        const retry = {operation:'retry_attempt',branchId,executionId:admitted.executionId,
+          executionRevision:failed.revision,attemptId:result.attempts[0].id,reason:'Fixture verified the local prerequisite',idempotencyKey:'retry'};
+        await branch({...retry,executionRevision:failed.revision+1},400);
+        appendFileSync(marker,'ready');
+        await branch(retry);
+        t.diagnostic('Retry admitted for the original execution');
+        await until(()=>branches.execution(admitted.executionId)?.state==='completed','exact retry completion');
+        await branch(retry);
+        assert.equal((await branch({operation:'execution',branchId,executionId:admitted.executionId})).attempts.length,2);
+        assert.equal((await branch({operation:'history',branchId,historyKind:'executions'})).items.length,1);
+        assert.equal((await branch({operation:'history',branchId,historyKind:'versions'})).items[0].id,version.versionId);
+        const enable = await approved('request_enable','fresh-enable');
+        assert.equal((await branch({operation:'enable',...pins,decisionId:enable})).enabled,true);
+        assert.equal(branches.trigger(branchId).enabled,true);
+        const enabledRemoval = await approved('request_delete','enabled-delete');
+        assert.equal((await branch({operation:'disable',...pins,idempotencyKey:'disable'})).enabled,false);
+        assert.equal(branches.trigger(branchId).enabled,false);
+        await branch({operation:'delete',...pins,decisionId:enabledRemoval},409);
+        const obsoleteRemoval = await approved('request_delete','stale-delete');
+        const chat = await branch({operation:'create_chat',...pins,label:'New exact owned Chat',engine:'codex',idempotencyKey:'new-owner'});
+        await branch({operation:'delete',...pins,decisionId:obsoleteRemoval},409);
+        assert.equal(store.getConversation(chat.chatId).branchId,branchId);
+        const removal = await approved('request_delete','delete');
+        const deleted = await branch({operation:'delete',...pins,decisionId:removal});
+        assert.ok(deleted.deleted || deleted.pending);
+        await until(()=>!branches.getBranch(branchId),'native Branch deletion');
+        assert.equal(store.getConversation(chat.chatId),undefined);
+        assert.equal((await branch({operation:'delete',...pins,decisionId:removal})).replayed,true);
+        completed = true;
+      } catch (error) { runError=error; throw error; }
+    }}]);
+    f.ok(await send('Set up and verify the disposable lifecycle workflow.'));
+    for (const key of ['stale-review','fresh-enable','enabled-delete','stale-delete','delete']) {
+      const id = await until(()=>{if(runError)throw runError;return decisions.get(key);},key+' Decision',30_000);
+      const before = f.steers.length;
+      f.ok(await f.api('POST',`/api/branches/engine/decisions/${id}/respond`,{optionId:'approve'}));
+      const delivered = await until(()=>f.steers[before],key+' answer delivery');
+      decisions.set(key,{acknowledged:delivered.input.clientMessageId});
+    }
+    await until(()=>{if(runError)throw runError;return completed;},'Assistant lifecycle verified');
+  },{storeFactory:directory=>{
+    store = new AgentStore(directory);
+    branches = new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite));
+    return store;
+  }});
 });
