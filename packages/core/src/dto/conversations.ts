@@ -953,6 +953,12 @@ interface AgentMessageRequestBase {
   idempotencyKey?: string;
 }
 
+export interface AssistantCorrectionChoice {
+  taskId: string;
+  revision: number;
+  label: string;
+}
+
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
   | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
   | { intent: "broadcast"; recipientAgentIds?: never }
@@ -966,7 +972,10 @@ type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
       /** Priority only; use messagePurpose to choose whether collaboration interrupts. */
       urgency?: "ordinary" | "urgent";
     }
-) & { delivery?: never; expiresAt?: never; taskDelivery?: "final" | "blocked"; assistantCorrectionSourceEventId?: string };
+) & { delivery?: never; expiresAt?: never; taskDelivery?: "final" | "blocked"; assistantCorrectionSourceEventId?: string;
+  assistantCorrectionChoices?: AssistantCorrectionChoice[];
+  assistantCorrectionAnswerEventId?: string;
+};
 
 type NextRunAgentMessageRequest = Omit<
   AgentMessageRequestBase,

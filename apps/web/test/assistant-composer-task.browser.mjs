@@ -133,7 +133,11 @@ test(`A3/A4 ordinary Send applies a clear named correction through native author
     if (classifier) assert.equal((await clarificationRun.tool('ponderosa_assistant_task',correction)).success,false);
     const text = 'Which task should this change?';
     if (typed) {
-      const question = {text, assistantCorrectionSourceEventId:sent.communicationEventId};
+      const question = {text, assistantCorrectionSourceEventId:sent.communicationEventId,
+        assistantCorrectionChoices:[
+          {taskId:desk.id,revision:desk.revision,label:'Desk plan'},
+          {taskId:rent.id,revision:current,label:'Rent calculator'},
+        ]};
       assert.equal((await clarificationRun.tool('ponderosa_message',{
         ...question, assistantCorrectionSourceEventId:'unrelated-saved-source',
       })).success,false);
@@ -196,6 +200,7 @@ test(`A3/A4 ordinary Send applies a clear named correction through native author
   assert.equal((await labelRun.tool('ponderosa_assistant_task',labelCorrection)).success,false);
   f.ok(await f.tool(labelRun,'ponderosa_message', {
     text:'Which task should this change?', assistantCorrectionSourceEventId:labelOnly.communicationEventId,
+    assistantCorrectionChoices:[{taskId:rent.id,revision:current+1,label:'Rent calculator'}],
   }));
   labelRun.finish();
 
@@ -203,7 +208,7 @@ test(`A3/A4 ordinary Send applies a clear named correction through native author
   const labelAnswerRun = await turnFor(labelAnswer,tooLateText);
   const refused = await labelAnswerRun.tool('ponderosa_assistant_task',labelCorrection);
   assert.equal(refused.success,false,'a task label alone cannot become a correction through clarification');
-  assert.match(refused.text,/clarify the correction/);
+  assert.match(refused.text,/clarify the correction/i);
   assert.equal((await list()).find(task=>task.id===rent.id).revision,current+1);
   assert.equal((await list()).find(task=>task.id===desk.id).revision,desk.revision);
   assert.equal(store.sqlite.prepare(`SELECT count(*) count FROM coordination_requests

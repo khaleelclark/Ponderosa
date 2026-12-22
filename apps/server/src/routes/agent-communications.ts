@@ -1,3 +1,4 @@
+import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
@@ -94,10 +95,12 @@ interface AgentCommunicationRoutesContext {
   publish(agentId: string, stored: StoredLogEvent): void;
 }
 
+const escapeChoiceText = (text: string) => text.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/gu,"\\$&");
+
 const AGENT_MESSAGE_FIELDS = new Set([
   "intent", "text", "artifactIds", "steeringInjectionId", "recipientAgentIds",
   "urgency", "messagePurpose", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
-  "taskDelivery", "terminalResults", "assistantCorrectionSourceEventId",
+  "taskDelivery", "terminalResults", "assistantCorrectionSourceEventId", "assistantCorrectionChoices", "assistantCorrectionAnswerEventId",
 ]);
 
 export function validateAgentMessageBodyShape(body: unknown): string | undefined {
@@ -123,6 +126,22 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
         candidate.taskDelivery !== undefined || candidate.terminalResults !== undefined ||
         candidate.document !== undefined || candidate.artifactIds !== undefined || candidate.citations !== undefined)) {
     return "assistantCorrectionSourceEventId requires a plain private Assistant task-target question";
+  }
+  if (candidate.assistantCorrectionSourceEventId !== undefined || candidate.assistantCorrectionChoices !== undefined ||
+      candidate.assistantCorrectionAnswerEventId !== undefined) {
+    const choices = candidate.assistantCorrectionChoices;
+    const answerId = candidate.assistantCorrectionAnswerEventId;
+    if (!candidate.assistantCorrectionSourceEventId ||
+        (answerId !== undefined && (typeof answerId !== "string" || !answerId.trim() || answerId.length > 200)) ||
+        !Array.isArray(choices) || choices.length < 1 || choices.length > 10 ||
+        choices.some(choice => !choice || typeof choice !== "object" || Array.isArray(choice) ||
+          Object.keys(choice).length !== 3 || typeof choice.taskId !== "string" || !choice.taskId.trim() ||
+          choice.taskId.length > 200 || !Number.isSafeInteger(choice.revision) || choice.revision < 0 ||
+          typeof choice.label !== "string" || !choice.label.trim() || choice.label.length > 160 ||
+          /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(choice.label)) ||
+        new Set(choices.map(choice => choice.taskId)).size !== choices.length) {
+      return "Task-target clarification requires distinct exact task revisions and short single-line choice labels";
+    }
   }
   if (candidate.terminalResults !== undefined &&
       ((candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
@@ -247,9 +266,19 @@ export function registerAgentCommunicationRoutes(
       !coordinationV3.runHasSteeredPeerWork(capability.runId);
     const inferredReply = request.body?.intent === undefined;
     const candidateIntent = request.body?.intent ?? capability.defaultReply?.intent;
-    const text = request.body?.text === undefined
+    const questionText = request.body?.text === undefined
       ? ""
       : canonicalizeProviderText(request.body.text, steeringInjectionIds).trim();
+    const assistantCorrectionChoices = "assistantCorrectionChoices" in request.body
+      ? request.body.assistantCorrectionChoices?.map(({taskId,revision,label}) => ({taskId,revision,label:label.trim()}))
+      : undefined;
+    const assistantCorrectionAnswerEventId = "assistantCorrectionAnswerEventId" in request.body
+      ? request.body.assistantCorrectionAnswerEventId
+      : undefined;
+    const text = assistantCorrectionChoices && questionText
+      ? escapeChoiceText(questionText.replace(/\s+/gu, " ")) + "\n\n" +
+        assistantCorrectionChoices.map(({label}, index) => `${index + 1}. ${escapeChoiceText(label)}`).join("\n")
+      : questionText;
     const artifactIds = request.body && "artifactIds" in request.body
       ? request.body.artifactIds
       : undefined;
@@ -261,21 +290,6 @@ export function registerAgentCommunicationRoutes(
     const v3Urgency = (request.body as SendAgentMessageRequest & { urgency?: "ordinary" | "urgent" })?.urgency;
     const messagePurpose = (request.body as SendAgentMessageRequest & { messagePurpose?: "instruction" | "question" | "progress" | "fyi" })?.messagePurpose;
     const currentAuthor = store.getAgent(capability.agentId);
-    const fallback = request.headers["x-ponderosa-final-answer-fallback"];
-    if (fallback !== undefined && (!active?.finalAnswerFallbackToken || fallback !== active.finalAnswerFallbackToken)) {
-      return reply.code(403).send({ error: "Final-answer fallback is host-owned" });
-    }
-    const alreadyReplied = () => fallback !== undefined && Boolean(currentAuthor && store.sqlite.prepare(`
-      SELECT 1 FROM runtime_communications
-      WHERE project_id = ? AND intent = ?
-        AND json_extract(sender_json, '$.kind') = 'agent'
-        AND json_extract(sender_json, '$.agentId') = ?
-        AND json_extract(sender_json, '$.executionId') = ?
-        AND json_extract(payload_json, '$.communication.conversationId') IS ?
-      LIMIT 1
-    `).get(currentAuthor.projectId, candidateIntent === "direct_to_user" ? "user_dm" : "broadcast",
-      capability.agentId, capability.runId, capability.conversationId ?? null));
-    if (alreadyReplied()) return reply.code(204).send();
     if (request.body?.delivery === "next_run") {
       const suppliedSteeringFence = request.body.steeringInjectionId?.trim();
       const recipientAgentIds = request.body.recipientAgentIds;
@@ -521,6 +535,12 @@ export function registerAgentCommunicationRoutes(
        ...(documentTitle?{documentTitle}:{}),...(taskDelivery?{taskDelivery}:{})},suppliedSteeringFence); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
     const replyRequest = requiredReplyRequest(coordinationV3, capability.runId, selectedReplyAuthority, taskDelivery);
+    let nativeSource = replyStream ? active?.voiceReply?.nativeSource : undefined;
+    const nativeTextCommitCurrent = () => !nativeSource || (
+      replyRequest.sourceActivationIds.length === 1 && replyRequest.sourceActivationIds[0] === nativeSource.activationId &&
+      active?.voiceReply?.nativeSource === nativeSource && active.nativeTextReplyCurrent?.() === true &&
+      active.validateVoiceReplyCommit?.() === true);
+
     const terminalResults = "terminalResults" in request.body
       ? request.body.terminalResults?.map(ref => ({requestId: ref.requestId, version: ref.version}))
         .sort((a,b) => requestResultKey(a.requestId,a.version).localeCompare(requestResultKey(b.requestId,b.version)))
@@ -531,7 +551,7 @@ export function registerAgentCommunicationRoutes(
     const assistantCorrectionSourceEventId = "assistantCorrectionSourceEventId" in request.body
       ? request.body.assistantCorrectionSourceEventId
       : undefined;
-    if (assistantCorrectionSourceEventId && (intent !== "direct_to_user" || fallback !== undefined ||
+    if (assistantCorrectionSourceEventId && (intent !== "direct_to_user" ||
         !text || shouldBackTextWithArtifact(text))) {
       return reply.code(400).send({error: "Send a short private task-target question for the exact saved instruction"});
     }
@@ -544,7 +564,7 @@ export function registerAgentCommunicationRoutes(
       ...(taskDelivery ? { taskDelivery } : {}),
       ...(messagePurpose ? { messagePurpose } : {}),
       ...(terminalResults ? { terminalResults } : {}),
-      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId } : {}),
+      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId, assistantCorrectionChoices, assistantCorrectionAnswerEventId } : {}),
     })).digest("hex");
     const baseRequestFingerprint = conversationDeliveryRequestFingerprint({
       version: 1,
@@ -562,7 +582,7 @@ export function registerAgentCommunicationRoutes(
       baseRequestFingerprint, steeringInjectionId: suppliedSteeringFence ?? null, taskDelivery: taskDelivery ?? null,
       ...(messagePurpose ? { messagePurpose } : {}),
       ...(terminalResults ? { terminalResults } : {}),
-      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId } : {}),
+      ...(assistantCorrectionSourceEventId ? { assistantCorrectionSourceEventId, assistantCorrectionChoices, assistantCorrectionAnswerEventId } : {}),
     })).digest('hex');
     const requestedIdempotencyKey = request.body?.idempotencyKey?.trim();
     if (requestedIdempotencyKey && requestedIdempotencyKey.length > 200) {
@@ -677,6 +697,18 @@ export function registerAgentCommunicationRoutes(
     const inferredReplyFingerprint = requiredReplyAction
       ? candidateRequiredReplyFingerprint
       : undefined;
+    const nativeReply = active?.voiceReply;
+    const nativeSnapshot = nativeReply?.snapshot;
+    if (!replyStream && inferredReplyFingerprint && !taskDelivery && nativeReply?.nativeSource &&
+        nativeSnapshot?.publication?.kind === "message" && nativeSnapshot.publication.intent === intent &&
+        active?.nativeTextReplyCurrent?.() && active.validateVoiceReplyCommit?.() &&
+        replyRequest.sourceActivationIds.length === 1 && replyRequest.sourceActivationIds[0] === nativeReply.nativeSource.activationId) {
+      // An explicit publication that satisfies this exact pending obligation
+      // adopts the host preview. A tool caller cannot pass a stream identity.
+      nativeSource = nativeReply.nativeSource;
+      replyStream = {streamId:nativeSnapshot.streamId,sourceId:nativeSnapshot.messageId,
+        runId:nativeSnapshot.runId,fence:nativeSnapshot.fence};
+    }
     const previousRequiredReplyFingerprint = requiredReplyAction
       ? publishedReplyFingerprints[selectedReplyAuthorityKey]
       : undefined;
@@ -890,13 +922,13 @@ export function registerAgentCommunicationRoutes(
         ...(idempotencyKey ? { idempotencyKey } : {}),
       };
       let intake;
+      let publishedReplyKey = replyRequest.key;
       try {
-        if (active?.voiceReply && (await active.validateVoiceReplyContext?.() === false || active.validateVoiceReplyCommit?.() === false)) {
+        if (active?.voiceReply && (!active.voiceReply.nativeSource || nativeSource) && (await active.validateVoiceReplyContext?.() === false || active.validateVoiceReplyCommit?.() === false)) {
           return reply.code(409).send({ error: "Memory changed during the voice reply; start a fresh turn" });
         }
-        if (alreadyReplied()) return reply.code(204).send();
-        if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
-        const publishDirect = () => coordinationV3.recordRuntimeCommunication({
+        if (!nativeTextCommitCurrent()) return reply.code(409).send({ error: "Native text reply authority changed before publication" });
+        const publishDirect = (sourceIds = replyRequest.sourceActivationIds, assistantCorrectionPromptId?: string) => coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
           sender: proposedCommunication.sender,
@@ -906,17 +938,17 @@ export function registerAgentCommunicationRoutes(
             communication: proposedCommunication,
             ...(terminalResults ? {terminalResults} : {}),
             ...(verifiedResults.some(result => result.key.startsWith("task-result:")) ? {assistantResultText:text} : {}),
-            ...(assistantCorrectionSourceEventId ? {assistantCorrectionSourceEventId} : {}),
+            ...(assistantCorrectionSourceEventId ? {assistantCorrectionSourceEventId, assistantCorrectionChoices, assistantCorrectionAnswerEventId, assistantCorrectionPromptId} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint
-              ? { requiredReplyFingerprint: inferredReplyFingerprint, requiredReplyRequestKey: replyRequest.key, requiredReplySourceActivationIds: replyRequest.sourceActivationIds }
+              ? { requiredReplyFingerprint: inferredReplyFingerprint, requiredReplyRequestKey: publishedReplyKey, requiredReplySourceActivationIds: sourceIds }
               : {}),
           },
           ...(preparedArtifacts.length ? { artifacts: preparedArtifacts.map(runtimeArtifactMetadata) } : {}),
           scopeKey: capability.conversationId ? `conversation:${capability.conversationId}` : `agent:${capability.agentId}`,
           runAuthorization: runAuthorization(capability),
-          ...(inferredReplyFingerprint ? { satisfiesRequiredReply: true, requiredReplySourceActivationIds: replyRequest.sourceActivationIds } : {}),
+          ...(inferredReplyFingerprint ? { satisfiesRequiredReply: true, requiredReplySourceActivationIds: sourceIds } : {}),
         steeringInjectionId: suppliedSteeringFence ?? null,
           ...(taskDelivery ? { taskDelivery } : {}),
           now: proposedCommunication.createdAt,
@@ -950,11 +982,42 @@ export function registerAgentCommunicationRoutes(
               AND json_extract(a.payload_json,'$.assistantForegroundInput')=1
               AND json_extract(a.payload_json,'$.assistantAcknowledgementTaskId') IS NULL
               AND json_extract(a.payload_json,'$.communication.eventId')=?
-          `).get(prompt.id,capability.agentId,currentAuthor.projectId,scope,assistantCorrectionSourceEventId) as {id:string} | undefined;
+          `).get(prompt.id,capability.agentId,currentAuthor.projectId,scope,assistantCorrectionAnswerEventId ?? assistantCorrectionSourceEventId) as {id:string} | undefined;
           if (!admission || !replyRequest.sourceActivationIds.includes(admission.id)) {
             throw Error("Task-target clarification requires the exact current unanswered human instruction");
           }
-          const receipt = publishDirect();
+          const currentTask = store.sqlite.prepare(`
+            SELECT id, revision, state FROM assistant_tasks
+            WHERE id=? AND agent_id=? AND project_id=? AND conversation_id=?
+          `);
+          const readTask = (taskId: string) => currentTask.get(taskId,capability.agentId,currentAuthor.projectId,
+            capability.conversationId) as {id:string;revision:number;state:string} | undefined;
+          const active = (task: ReturnType<typeof readTask>) => task?.state === "open" || task?.state === "waiting";
+          if (assistantCorrectionChoices!.some(choice => {
+            const task = readTask(choice.taskId);
+            return !task || !active(task) || task.revision !== choice.revision;
+          })) throw Error("A proposed task choice is unavailable or changed. Load the current task revisions.");
+          if (assistantCorrectionAnswerEventId) {
+            const owner = {agentId:capability.agentId,projectId:currentAuthor.projectId,conversationId:capability.conversationId};
+            const previous = correctionExchangeForAnswer(store.sqlite,owner,assistantCorrectionAnswerEventId);
+            const answer = store.getCommunicationEvent(currentAuthor.projectId,assistantCorrectionAnswerEventId);
+            const matches = correctionSelectionForAnswer(previous?.choices,answer?.text ?? "");
+            const selected = matches?.length === 1 ? matches[0] : undefined;
+            const task = selected ? readTask(selected.taskId) : undefined;
+            if (previous?.sourceId !== assistantCorrectionSourceEventId || !matches ||
+                !answer || answer.sender.kind !== "user" || answer.sender.userId !== source.sender.userId ||
+                answer.conversationId !== capability.conversationId || answer.intent !== "user_dm" ||
+                answer.audience.kind !== "user_agent" || answer.audience.agentId !== capability.agentId ||
+                answer.document || answer.attachments?.length ||
+                (selected && active(task) && task?.revision === selected.revision) ||
+                store.sqlite.prepare(`SELECT 1 FROM assistant_tasks t, json_each(t.details_json,'$.corrections') c
+                  WHERE t.agent_id=? AND t.project_id=? AND t.conversation_id=? AND json_extract(c.value,'$.sourceId')=?`)
+                  .get(owner.agentId,owner.projectId,owner.conversationId,assistantCorrectionSourceEventId)) {
+              throw Error("Choices can be refreshed only for the exact unresolved answer and original instruction");
+            }
+          }
+          if (replyRequest.sourceActivationIds.length > 1) publishedReplyKey = JSON.stringify([replyRequest.key,admission.id]);
+          const receipt = publishDirect([admission.id],prompt.id);
           const bound = coordinationV3.requiredReplyObligationsForRun(capability.v3SchedulerRunId)
             .some(item => item.sourceActivationId === admission.id && item.state === "satisfied" &&
               item.satisfiedCommunicationId === proposedCommunication.eventId);
@@ -986,7 +1049,7 @@ export function registerAgentCommunicationRoutes(
       try {
         if (inferredReplyFingerprint) {
           capability.requiredReplyFingerprints ??= {};
-          capability.requiredReplyFingerprints[replyRequest.key] = inferredReplyFingerprint;
+          capability.requiredReplyFingerprints[publishedReplyKey] = inferredReplyFingerprint;
           capability.inferredReplyCommunicationEventId = communicationEventId;
           coordinationV3.markContextRolloverVisibleResponseCommitted(capability.agentId, capability.runId);
         }
@@ -1084,8 +1147,9 @@ export function registerAgentCommunicationRoutes(
     };
     let intake;
     try {
-      if (alreadyReplied()) return reply.code(204).send();
-      if (fallback && !active?.validateVoiceReplyCommit?.()) return reply.code(409).send({ error: "Retained context changed before publication" });
+      if ((nativeSource && await active?.validateVoiceReplyContext?.() !== true) || !nativeTextCommitCurrent()) {
+        return reply.code(409).send({ error: "Native text reply authority changed before publication" });
+      }
       const inputSequence = intent === "collaboration"
         ? acknowledgedInputSequence(store.sqlite, capability.runId, suppliedSteeringFence) : undefined;
       intake = coordinationV3.recordRuntimeCommunication({

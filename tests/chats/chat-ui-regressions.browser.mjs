@@ -114,6 +114,43 @@ try {
   await latest.waitFor();
   assert.equal(await historyWindowButton.count(), 0);
 
+  const reading = desktop.getByRole('region', { name: 'Chat Messages' });
+  const read = () => reading.evaluate(element=>{
+    const top=element.getBoundingClientRect().top;
+    const rows=[...element.querySelectorAll('.chat-message-frame[id]')];
+    const first=rows.find(row=>row.getBoundingClientRect().bottom>top);
+    return {id:first?.id,offset:first?.getBoundingClientRect().top-top,top:element.scrollTop,rows:rows.length};
+  });
+  const releasePage=Promise.withResolvers(), cursorLoads=[];
+  const historyRequests=origin+endpoint(history)+'*';
+  await desktop.route(historyRequests, async route=>{
+    const cursor=new URL(route.request().url()).searchParams.get('cursor');
+    if(cursor){
+      cursorLoads.push(cursor);
+      await releasePage.promise;
+    }
+    return route.continue();
+  });
+  try {
+    await until(async()=>(await read()).rows===100,'recent ordinary Chat transcript mounted');
+    await reading.hover();
+    await desktop.mouse.wheel(0,125-(await read()).top);
+    await until(()=>cursorLoads.length===1,'ordinary Chat cursor requested');
+    await desktop.mouse.wheel(0,510);
+    await until(async()=>(await read()).top>500,'ordinary Chat reader moved during fetch');
+    const before=await read();
+    releasePage.resolve();
+    await until(async()=>(await read()).rows===200,'actual server cursor applied in ordinary Chat');
+    const after=await read();
+    console.log(JSON.stringify({case:'ordinary-chat-cursor',before,after,requests:cursorLoads.length}));
+    assert.equal(after.id,before.id);
+    assert(Math.abs(after.offset-before.offset)<=2);
+    assert.equal(cursorLoads.length,1);
+  } finally {
+    releasePage.resolve();
+    await desktop.unroute(historyRequests);
+  }
+
   await go(phone, '/manage/chats');
   const title = phone.getByRole('link', { name: longTitle, exact: true });
   await title.waitFor();

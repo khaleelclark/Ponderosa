@@ -6,10 +6,12 @@ import { pauseOwnedNativeGoal } from "../native-goal-stop.js";
 import { requireCurrentRuntimeInputAccess } from "../runtime-input-files.js";
 import { NativeHistoryAuthority } from "../native-history-authority.js";
 import { committedTextReply } from "../text-reply-receipt.js";
+import { VoiceReplyStream } from "../voice-reply-stream.js";
+import { requiredReplyRequest } from "../required-reply-route.js";
 import { replyStreamCommit } from "../reply-stream-publication.js";
 import { canonicalProviderFailureEvent, redactKnownProviderValues } from "../provider-failure-event.js";
 import {localMemoryFor} from "../local-memory.js";
-import {canonicalVoiceReplyInput} from "../voice-reply-input.js";
+import {canonicalTextReplyInput, canonicalVoiceReplyInput} from "../voice-reply-input.js";
 import {
   type AgentDto,
   type AgentEvent,
@@ -318,7 +320,6 @@ export function startProviderRunExecution(
     let internalFailureCode: "run_orchestration" | "context_rollover_conflict"
       | "context_rollover_boundary" | undefined;
     let finalText = "";
-    let finalAnswer: string | undefined;
     let nativeTurnId: string | undefined;
     let finalResultSnapshot: {text:string;providerTurnId:string;injectionId:string} | undefined;
     let firstTextSeq: number | undefined;
@@ -357,46 +358,53 @@ export function startProviderRunExecution(
     // Candidate/final boundaries await the same validation; canonical commit also
     // rechecks synchronous host authority after the asynchronous storage read.
     let retainedMemoryInputProof: (() => boolean) | undefined;
-    let checkingVoice:Promise<boolean>|undefined;
+    let checkingVoice: {stream:VoiceReplyStream; promise:Promise<boolean>} | undefined;
     type VoiceCheckStage = "watchdog" | "streaming" | "publication" | "commit";
     type VoiceContextCheck = "settings_sources" | "settings_policy" | "retained_session_policy" |
-      "retained_memory_proof" | "speech_exposure";
+      "retained_memory_proof" | "speech_exposure" | "native_text_exposure";
     const reportVoiceContextFailure = (check: VoiceContextCheck, stage: VoiceCheckStage,
       snapshot = activeRun.voiceReply?.snapshot) => {
       if (!snapshot) return;
       app.log.warn({
         check, stage, runId, agentId: agent.id, messageId: snapshot.messageId,
         streamId: snapshot.streamId, steeringInjectionId: snapshot.steeringInjectionId,
-      }, "voice reply context validation failed");
+      }, snapshot.presentation === "text" ? "text reply context validation failed" : "voice reply context validation failed");
     };
-    const validateVoiceReplyContext = (stage: VoiceCheckStage = "streaming"): Promise<boolean> => checkingVoice ??= (async () => {
-      if (voiceContextInvalid) return false;
+    const validateVoiceReplyContext = (stage: VoiceCheckStage = "streaming"): Promise<boolean> => {
+      if (voiceContextInvalid) return Promise.resolve(false);
       const stream = activeRun.voiceReply;
-      if (!stream) return true;
-      let check: VoiceContextCheck = "settings_sources";
-      try {
-        await validateSettingsTransitionSources?.();
-        check = "settings_policy";
-        assertSettingsTransitionPolicy?.();
-        check = "retained_session_policy";
-        assertRetainedContextPolicy?.();
-        check = "retained_memory_proof";
-        if (retainedMemoryInputProof && !retainedMemoryInputProof()) throw new Error();
-        check = "speech_exposure";
-        const memory = localMemoryFor(app);
-        if (memory && !await memory.validateSpeech(runId)) throw new Error();
-        return true;
-      } catch {
-        reportVoiceContextFailure(check, stage, stream.snapshot);
-        voiceContextInvalid = true;
-        if (activeRun.voiceReply?.invalidate("context_changed") && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted) {
-          voiceContextNotice = persistRuntimeEvent(agent.id, activeRun,
-            { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } })
-            .catch(error => app.log.error({ err: error, runId }, "voice context invalidation notice failed"));
+      if (!stream) return Promise.resolve(true);
+      if (checkingVoice?.stream === stream) return checkingVoice.promise;
+      const promise = (async () => {
+        let check: VoiceContextCheck = "settings_sources";
+        try {
+          await validateSettingsTransitionSources?.();
+          check = "settings_policy";
+          assertSettingsTransitionPolicy?.();
+          check = "retained_session_policy";
+          assertRetainedContextPolicy?.();
+          check = "retained_memory_proof";
+          if (retainedMemoryInputProof && !retainedMemoryInputProof()) throw new Error();
+          check = stream.nativeSource ? "native_text_exposure" : "speech_exposure";
+          const memory = localMemoryFor(app);
+          if (memory && !await (stream.nativeSource ? memory.validateNativeText(runId) : memory.validateSpeech(runId))) throw new Error();
+          if (activeRun.voiceReply !== stream) return false;
+          return true;
+        } catch {
+          if (activeRun.voiceReply !== stream) return false;
+          reportVoiceContextFailure(check, stage, stream.snapshot);
+          voiceContextInvalid = true;
+          if (activeRun.voiceReply?.invalidate("context_changed") && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted) {
+            voiceContextNotice = persistRuntimeEvent(agent.id, activeRun,
+              { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } })
+              .catch(error => app.log.error({ err: error, runId }, "voice context invalidation notice failed"));
+          }
+          return false;
         }
-        return false;
-      }
-    })().finally(() => { checkingVoice = undefined; });
+      })().finally(() => { if (checkingVoice?.promise === promise) checkingVoice = undefined; });
+      checkingVoice = {stream,promise};
+      return promise;
+    };
     activeRun.validateVoiceReplyContext = validateVoiceReplyContext;
     activeRun.validateVoiceReplyCommit = () => {
       let check: VoiceContextCheck = "settings_policy";
@@ -407,12 +415,71 @@ export function startProviderRunExecution(
         if (voiceContextInvalid) return false;
         check = "retained_memory_proof";
         if (retainedMemoryInputProof && !retainedMemoryInputProof()) throw new Error();
-        check = "speech_exposure";
-        if (!(localMemoryFor(app)?.speechCommitValid(runId) ?? true)) throw new Error();
+        check = activeRun.voiceReply?.nativeSource ? "native_text_exposure" : "speech_exposure";
+        const memory = localMemoryFor(app);
+        if (memory && !(activeRun.voiceReply?.nativeSource ? memory.nativeTextCommitValid(runId) : memory.speechCommitValid(runId))) throw new Error();
         return true;
       } catch {
         reportVoiceContextFailure(check, "commit");
         return false;
+      }
+    };
+    const nativeTextSource = () => {
+      const capability = agentMessageCapabilities.get(messageCapability);
+      const route = capability?.defaultReply;
+      if (!capability || capability.inputVerificationPending || !capability.availableToolNames.includes("ponderosa_message") ||
+          !route || (route.intent !== "direct_to_user" && route.intent !== "broadcast") ||
+          !v3PromptInjected || input.nativeAction || controller.signal.aborted || voiceContextInvalid ||
+          !ownsActiveRun(agent.id, activeRun) || coordinationV3.requestIdsAttachedToRun(runId, agent.id).length ||
+          (route.intent === "broadcast" && store.getAgent(agent.id)?.managerAgentId)) return;
+      const injection = coordinationV3.latestAcknowledgedPromptInjection(runId);
+      if (injection?.kind !== "turn" || injection.id !== v3InjectionId ||
+          coordinationV3.latestAcknowledgedSteeringInjection(runId)) return;
+      const ids = coordinationV3.activationIdsForInjection(injection.id, runId);
+      if (ids.length !== 1) return;
+      const activation = coordinationV3.activationPayloads(agent.id, ids, runId)[0];
+      if (activation?.kind !== "human_message" ||
+          (activation.payload as {assistantCorrectionNeedsTarget?: unknown} | undefined)?.assistantCorrectionNeedsTarget === 1) return;
+      const source = canonicalTextReplyInput(store, coordinationV3, capability);
+      const required = requiredReplyRequest(coordinationV3, runId, route);
+      if (!source || source.activationId !== ids[0] || required.sourceActivationIds.length !== 1 ||
+          required.sourceActivationIds[0] !== source.activationId ||
+          !coordinationV3.requiredReplyObligationsForRun(runId).some(o => o.sourceActivationId === source.activationId &&
+            o.state === "pending" && o.deliveryPhase === "initial")) return;
+      return { ...source, injectionId: injection.id, publication: { kind:"message" as const, ...route } };
+    };
+    activeRun.nativeTextReplyCurrent = () => {
+      const stream = activeRun.voiceReply;
+      if (!stream?.nativeSource || stream.snapshot.state === "failed") return false;
+      const source = nativeTextSource();
+      return source?.activationId === stream.nativeSource.activationId && source.injectionId === stream.nativeSource.injectionId &&
+        source.input.eventId === stream.snapshot.messageId;
+    };
+    let nativeTextAdmissionDenied = false;
+    const openNativeTextReply = async () => {
+      if (nativeTextAdmissionDenied || activeRun.voiceReply) return;
+      const source = nativeTextSource();
+      if (!source || !source.input.conversationId || activeRun.v3FencingToken === undefined) return;
+      const timing = coordinationV3.voiceReplyRunTiming(source.input.eventId, agent.id, "text");
+      if (timing?.runId !== runId || timing.sourceActivationId !== source.activationId) return;
+      try { localMemoryFor(app)?.beginNativeText(messageCapability); }
+      catch {
+        nativeTextAdmissionDenied = true;
+        app.log.warn({runId,stage:"memory_admission"},"Native text publication unavailable");
+        return;
+      }
+      const stream = new VoiceReplyStream({
+        presentation:"text",purpose:"answer",publication:source.publication,replyIntent:source.publication.intent,
+        projectId:source.input.projectId,conversationId:source.input.conversationId,agentId:agent.id,messageId:source.input.eventId,
+        runId,fence:activeRun.v3FencingToken,streamId:randomUUID(),sequence:0,text:"",state:"open",acceptedAt:source.input.createdAt,
+        leasedAt:timing.leasedAt,runStartedAt:timing.runStartedAt,...activeRun.voiceReplyTiming,
+      },coordinationV3.steeringInjectionIds(runId),undefined,undefined,{
+        activationId:source.activationId,injectionId:source.injectionId,
+        redactPreview:text=>redactKnownProviderValues(text,knownProviderSecrets,true),
+      });
+      activeRun.voiceReply = stream;
+      if (await validateVoiceReplyContext() && activeRun.voiceReply === stream && activeRun.nativeTextReplyCurrent?.()) {
+        await persistRuntimeEvent(agent.id,activeRun,{type:"voice_reply",reply:{...stream.snapshot}});
       }
     };
     const voiceContextTimer = activeRun.voiceReplyStreamSupported
@@ -1320,18 +1387,16 @@ export function startProviderRunExecution(
           }
           if (event.type === "response_text") {
             const receivedAt = new Date().toISOString();
-            if (event.kind === "complete" && event.phase === "final_answer") {
-              finalAnswer = Buffer.byteLength(event.text) <= LONG_TEXT_MAX_UTF8_BYTES ? event.text : undefined;
-            }
+            if (!activeRun.voiceReply && event.phase !== "commentary" && event.kind === "start") await openNativeTextReply();
             if (!await validateVoiceReplyContext()) continue;
             if (activeRun.voiceReply && coordinationV3.latestAcknowledgedSteeringInjection(runId) !== activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate()) {
               await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } });
             }
             const stream = activeRun.voiceReply;
-            if (stream && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && stream.accept(event, receivedAt, new Date().toISOString(),
+            if (stream && (!stream.nativeSource || activeRun.nativeTextReplyCurrent?.() === true) && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && stream.accept(event, receivedAt, new Date().toISOString(),
               () => activeRun.voiceReply === stream && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted &&
                 coordinationV3.latestAcknowledgedSteeringInjection(runId) === stream.snapshot.steeringInjectionId &&
-                activeRun.validateVoiceReplyCommit?.() === true)) {
+                (!stream.nativeSource || activeRun.nativeTextReplyCurrent?.() === true) && activeRun.validateVoiceReplyCommit?.() === true)) {
               await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...stream.snapshot } });
             }
             continue;
@@ -1342,13 +1407,13 @@ export function startProviderRunExecution(
             if(coordinationV3.latestAcknowledgedSteeringInjection(runId)!==activeRun.voiceReply.snapshot.steeringInjectionId && activeRun.voiceReply.invalidate())
               await persistRuntimeEvent(agent.id,activeRun,{type:"voice_reply",reply:{...activeRun.voiceReply.snapshot}});
           }
-          if (activeRun.voiceReply?.observeWork(event)) {
-            await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...activeRun.voiceReply.snapshot } });
+          const interruptedStream = activeRun.voiceReply;
+          if (interruptedStream?.observeWork(event)) {
+            await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...interruptedStream.snapshot } });
           }
           // Retain payload-free native-work evidence for context accounting in
           // the internal audit only; it is not Chat or ordinary activity output.
           if (event.type === "work_start") {
-            finalAnswer = undefined;
             if (!await persistRuntimeEvent(agent.id, activeRun, { ...event, executionId: runId })) break;
             continue;
           }
@@ -1583,11 +1648,23 @@ export function startProviderRunExecution(
           app.log.error({err:error,agentId:agent.id,runId},'provider failure cleanup remains pending');
         }
       }
+      if (finalResultSnapshot?.text.trim() && !runError && !activeRun.voiceReply) await openNativeTextReply();
       if (activeRun.voiceReply && activeRun.voiceReply.snapshot.purpose !== "acknowledgement" && ownsActiveRun(agent.id, activeRun) && !controller.signal.aborted && !runError &&
           activeRun.observedProviderTerminalStatus === "completed") {
         const committingStream=activeRun.voiceReply;
-        const answer = await validateVoiceReplyContext("publication") && activeRun.voiceReply===committingStream && coordinationV3.latestAcknowledgedSteeringInjection(runId) === committingStream.snapshot.steeringInjectionId
-          ? committingStream.finalText() : undefined;
+        const native = committingStream.nativeSource;
+        const sourceReceipt = () => native && coordinationV3.requiredReplyObligationsForRun(runId)
+          .find(o => o.sourceActivationId === native.activationId && o.deliveryPhase === "initial" && o.state === "satisfied");
+        const existing = sourceReceipt()?.satisfiedCommunicationId;
+        const nativeFinal = native && finalResultSnapshot?.injectionId === native.injectionId ? finalResultSnapshot.text : undefined;
+        const answer = !existing && await validateVoiceReplyContext("publication") &&
+          activeRun.voiceReply === committingStream &&
+          coordinationV3.latestAcknowledgedSteeringInjection(runId) === committingStream.snapshot.steeringInjectionId &&
+          (!native || activeRun.nativeTextReplyCurrent?.())
+          ? native ? nativeFinal && redactRunDiagnostic(nativeFinal).trim() : committingStream.finalText() : undefined;
+        if (native && !answer && !existing) app.log.warn({runId,
+          stage: !nativeFinal ? "terminal_attestation" : !activeRun.nativeTextReplyCurrent?.() ? "source_authority" : "context_validation",
+        },"Native text publication unavailable");
         if (answer) {
           const fence = coordinationV3.latestAcknowledgedSteeringInjection(runId);
           const publication=committingStream.snapshot.publication;
@@ -1612,42 +1689,21 @@ export function startProviderRunExecution(
               activeRun.voiceReply === committingStream) {
             if ("at" in committed) committingStream.complete(committed.at, committed);
             else committingStream.complete(committed.createdAt);
-          } else committingStream.invalidate();
+          } else {
+            if (native && !sourceReceipt()) app.log.warn({runId,stage:"canonical_receipt"},"Native text publication unconfirmed");
+            committingStream.invalidate();
+          }
+        } else if (existing) {
+          const receipt = coordinationV3.runtimeCommunication(existing);
+          if (receipt) committingStream.complete(receipt.createdAt,{eventId:existing});
+          else committingStream.invalidate();
         } else committingStream.invalidate();
         await persistRuntimeEvent(agent.id, activeRun, { type: "voice_reply", reply: { ...committingStream.snapshot } });
       }
       if (activeRun.v3SchedulerRunId && !v3PromptInjected && !runError) {
         runError = "The provider ended before Ponderosa could confirm it received the prompt. Review this Run before retrying.";
       }
-      if (finalAnswer?.trim() && !runError && v3PromptInjected && !activeRun.voiceReply && !input.nativeAction &&
-          activeRun.observedProviderTerminalStatus === "completed" && !controller.signal.aborted && ownsActiveRun(agent.id, activeRun)) {
-        const capability = agentMessageCapabilities.get(messageCapability);
-        const intent = capability?.defaultReply?.intent;
-        const latest = coordinationV3.latestAcknowledgedPromptInjection(runId);
-        const ids = latest ? coordinationV3.activationIdsForInjection(latest.id, runId) : [];
-        const source = ids.length === 1 ? coordinationV3.activationPayloads(agent.id, ids, runId)[0]?.payload as {
-          communication?: { sender?: {kind?:string}; intent?:string }; dispatch?: {voiceReply?:boolean};
-        } | undefined : undefined;
-        if ((intent === "broadcast" || intent === "direct_to_user") && latest?.kind !== "steer" &&
-            source?.communication?.sender?.kind === "user" && !source.dispatch?.voiceReply &&
-            source.communication.intent === (intent === "broadcast" ? "broadcast" : "user_dm") &&
-            coordinationV3.requestIdsAttachedToRun(runId, agent.id).length === 0) {
-          try {
-            await validateSettingsTransitionSources?.();
-            assertSettingsTransitionPolicy?.();
-            assertRetainedContextPolicy?.();
-            if (!activeRun.validateVoiceReplyCommit?.()) throw new Error("Retained context changed before final-answer publication");
-            const token = randomUUID();
-            activeRun.finalAnswerFallbackToken = token;
-            try {
-              const result = await app.inject({ method:"POST", url:"/api/agent-messages",
-                headers:{authorization:`Bearer ${messageCapability}`,"x-ponderosa-final-answer-fallback":token},
-                payload:{text:redactRunDiagnostic(finalAnswer),idempotencyKey:`final-answer-${latest!.id}`} });
-              if (result.statusCode >= 400) app.log.warn({runId,statusCode:result.statusCode},"Final-answer publication refused");
-            } finally { activeRun.finalAnswerFallbackToken = undefined; }
-          } catch { app.log.warn({runId},"Final-answer publication could not be confirmed"); }
-        }
-      }
+
     } catch (err) {
       const cleanupFailure = takeProviderRuntimeCleanupFailure(err);
       if (cleanupFailure) {
@@ -1663,9 +1719,13 @@ export function startProviderRunExecution(
       if (isClosed() || controller.signal.aborted || !ownsActiveRunForAuditDrain(agent.id, activeRun)) return;
       schedulerCancelled = Boolean(activeRun.v3SchedulerRunId && coordinationV3?.isSchedulerRunCancelled(activeRun.v3SchedulerRunId));
       if (schedulerCancelled) return;
-      if (ordinaryResumeRejected && !ordinaryResumeSubmitted && !v3PromptInjected &&
+      if ((ordinaryResumeRejected || memoryRefreshSession) && !ordinaryResumeSubmitted && !v3PromptInjected &&
           activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined) {
         try {
+          // A failed fresh open can be retried only after the exact process exits.
+          // The scheduler also verifies the committed packet and absence of a write.
+          if (memoryRefreshSession)
+            await context.providerProcessAuthority.terminateRun(runId);
           const returned = returnSettingsContractClaim({ app, store, workspace, coordinationV3 }, {
             projectId: project.id, agentId: agent.id, runId, fencingToken: activeRun.v3FencingToken,
             continuationWorkerId: coordinationV3WorkerId,
@@ -1674,7 +1734,7 @@ export function startProviderRunExecution(
           agentMessageCapabilities.delete(messageCapability);
           publishMessageDeliveryChanged(agent.id);
           app.log.info({ runId, agentId: agent.id }, returned
-            ? "Retained prompt admission changed before native submission"
+            ? memoryRefreshSession ? "Memory replacement deferred before native submission" : "Retained prompt admission changed before native submission"
             : "Scheduler claim ownership changed before the native continuation return");
           return;
         } catch {
@@ -1734,7 +1794,8 @@ export function startProviderRunExecution(
     } finally {
       clearInterval(voiceContextTimer);
       if (activeRun.voiceReply?.snapshot.presentation === "text" && activeRun.voiceReply.snapshot.state !== "completed") activeRun.voiceReply.invalidate();
-      await checkingVoice;
+      await checkingVoice?.promise;
+      localMemoryFor(app)?.endNativeText(runId);
       await voiceContextNotice;
       runtimeElicitations.clearRun(runId);
       const owned = ownsActiveRunForAuditDrain(agent.id, activeRun);

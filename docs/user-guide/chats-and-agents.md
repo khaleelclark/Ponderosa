@@ -25,6 +25,10 @@ Check the destination chips, especially when replying after background activity.
 
 Use **Inbox** to revisit activity across Chats. In an Agent's detail view, start with **Chat** for authored messages. Use **Technical details** to inspect execution, including the **Work log** and Run history. A Run may finish with execution output only. Ask for a Chat reply or a saved result as part of the task.
 
+## Read older messages
+
+Scroll up in Chat or Assistant to load earlier messages. As older messages arrive, the view keeps your current reading position. While you read away from the bottom, new messages leave you where you are. Use **Scroll to latest** in Assistant or **Jump to latest message** in Chat to follow new replies again. Reopening the conversation can restore its saved reading position.
+
 ## Add an Agent or build a team
 
 1. Open the Chat's **Agents** tab and choose **Add Agents**. You can also open **Chat Actions → Add Agents…**.

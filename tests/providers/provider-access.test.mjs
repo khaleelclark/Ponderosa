@@ -987,6 +987,8 @@ test('known value filter handles overlap, short values, and keeps benign cause',
   assert.ok(value.includes('network failed'));assert.ok(!value.includes('SYNTHETIC'));
   assert.ok(!redactKnownProviderValues('error x middle y', ['x','y']).includes('x'));
   assert.equal(redactKnownProviderValues('unchanged cause', ['not-present']), 'unchanged cause');
+  assert.equal(redactKnownProviderValues('Reply: SYNTHETIC12', ['SYNTHETIC123'],true),'Reply: ');
+  assert.equal(redactKnownProviderValues('Reply: ABCDE', ['ABCDE','DEFG'],true),'Reply: [REDACTED]');
   const markerCollision=redactKnownProviderValues('bad X', ['X','[REDACTED]']);
   assert.ok(!markerCollision.includes('X') && !markerCollision.includes('[REDACTED]'));
 });

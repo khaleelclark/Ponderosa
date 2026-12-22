@@ -44,14 +44,14 @@ export function noteBackgroundRateLimit(retryAfter: string | null, now = Date.no
   return localUntil - now;
 }
 
-export async function waitForBackgroundCooldown(signal?: AbortSignal): Promise<void> {
+export async function waitForBackgroundCooldown(signal?: AbortSignal, yieldToForeground = true): Promise<void> {
   for (;;) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const now = Date.now();
     const deadline = backgroundCooldownDeadline();
     const remaining = Math.max(
       Math.min(MAX_COOLDOWN_MS, deadline - now) + (deadline ? resumeOffsetMs : 0),
-      foregroundUntil - now,
+      yieldToForeground ? foregroundUntil - now : 0,
     );
     if (remaining <= 0) return;
     await new Promise<void>((resolve, reject) => {

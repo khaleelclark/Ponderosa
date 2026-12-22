@@ -18,7 +18,10 @@ export class VoiceReplyStream {
   private readonly textSubscribers = new Set<() => void>();
   private firstSentenceEnd = 0;
   private firstSentenceConfirmed = false;
-  constructor(initial: VoiceReplySnapshot, private readonly steeringIds: readonly string[] = [], private readonly authorizingOperationId?: string, private readonly acknowledgementText?: string) { this.snapshot = initial; }
+  constructor(initial: VoiceReplySnapshot, private readonly steeringIds: readonly string[] = [], private readonly authorizingOperationId?: string, private readonly acknowledgementText?: string, readonly nativeSource?: { activationId:string; injectionId:string; redactPreview:(text:string)=>string }) {
+    this.snapshot = initial;
+    this.acknowledged = Boolean(nativeSource);
+  }
   subscribeText(listener: () => void): (() => void) | undefined {
     if (this.textSubscribers.size >= 8) return;
     this.textSubscribers.add(listener);
@@ -65,14 +68,29 @@ export class VoiceReplyStream {
         (event.id === this.authorizingOperationId || event.voiceReplyOperationId === this.authorizingOperationId);
       return (event.type === "error" || authorizingResult) && this.invalidate();
     }
-    return ["work_start", "command", "file_change", "tool_call", "tool_result", "error"].includes(event.type) && this.invalidate();
+    if (!["work_start", "command", "file_change", "tool_call", "tool_result", "error"].includes(event.type)) return false;
+    if (!this.nativeSource || event.type === "error") return this.invalidate();
+    // A provider can continue working after a provisional text block. Reuse
+    // the exact stream, withdrawing that block until the next eligible item.
+    this.clearPreviewTimer();
+    this.rawText = "";
+    this.textPreviewFrozen = false;
+    this.items = 0;
+    delete this.snapshot.itemId;
+    delete this.snapshot.providerTurnId;
+    if (!this.snapshot.text) return false;
+    this.snapshot.text = "";
+    this.snapshot.state = "open";
+    this.snapshot.sequence++;
+    this.publishText();
+    return true;
   }
   accept(event: Extract<AgentEvent, { type: "response_text" }>, now: string, publishingAt = now, canFlush?: () => boolean): boolean {
     const s = this.snapshot;
     if (this.snapshot.purpose === "acknowledgement" || event.phase === "commentary" || this.broken) return false;
     if (!this.acknowledged) return this.invalidate();
     if (event.kind === "start") {
-      if (++this.items !== 1) { this.invalidate(); return true; }
+      if (++this.items !== 1) return this.nativeSource ? false : this.invalidate();
       s.itemId = event.itemId; s.providerTurnId = event.providerTurnId;
     }
     if (s.itemId !== event.itemId || s.providerTurnId !== event.providerTurnId) return false;
@@ -126,6 +144,7 @@ export class VoiceReplyStream {
   private acceptTextPreview(event: Extract<AgentEvent, { type: "response_text" }>, now: string, canFlush?: () => boolean): boolean {
     if (this.completeText !== undefined || event.kind === "start") return false;
     if (event.kind === "complete") {
+      if (this.nativeSource) return false; // The verified provider terminal result owns canonical bytes.
       if (utf8ByteLength(event.text) > LONG_TEXT_MAX_UTF8_BYTES) return this.invalidate();
       const final = canonicalizeProviderText(event.text, this.steeringIds).trim();
       if (!final || utf8ByteLength(final) > LONG_TEXT_MAX_UTF8_BYTES) return this.invalidate();
@@ -133,7 +152,7 @@ export class VoiceReplyStream {
       this.clearPreviewTimer();
     }
 
-    if (event.phase !== "final_answer") return false;
+    if (event.phase !== "final_answer" && !this.nativeSource) return false;
     if (event.kind === "delta" && !this.textPreviewFrozen) {
       // Bound raw UTF-16 separately from the displayed code-point limit.
       this.rawText += event.text.slice(0, MESSAGE_ARTIFACT_MIN_CODE_POINTS * 2 - this.rawText.length);
@@ -158,8 +177,9 @@ export class VoiceReplyStream {
 
   private flushTextPreview(now: string): void {
     if (this.textPreviewFrozen && this.completeText === undefined) return;
+    const raw = this.rawText.replace(/[\uD800-\uDBFF]$/u, "");
     const text = this.completeText ?? canonicalizeProviderText(
-      this.rawText.replace(/[\uD800-\uDBFF]$/u, ""), this.steeringIds,
+      this.nativeSource?.redactPreview(raw) ?? raw, this.steeringIds,
     ).trimStart();
     let units = 0, points = 0;
     for (const point of text) {

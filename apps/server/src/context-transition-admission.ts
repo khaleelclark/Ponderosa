@@ -1,4 +1,4 @@
-import { assistantMemoryRefreshInput, assistantMemoryRetirements, unfinishedAssistantMemoryRetirement } from "./assistant-memory-retirement.js";
+import { assistantMemoryRefreshInput, assistantMemoryRetirements, oldestAssistantMemoryRefreshInput, unfinishedAssistantMemoryRetirement } from "./assistant-memory-retirement.js";
 import { independentWorkflowRefreshProof } from "./independent-workflow-refresh.js";
 import { ContextTransitionWake } from "./context-transition-wake.js";
 import { branchAdmissionHoldActivationSql, branchAdmissionHoldsRun, stableJson, type DirectMessageHistoryProof } from "@ponderosa/agents";
@@ -136,6 +136,13 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
   row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId)];
+ // A persisted pre-fix hold gets one new admission check on startup. The
+ // oldest eligible exact input stays ahead of later inputs through backoff.
+ if(memory&&agent&&session&&row?.kind==='human_message'&&assistantMemoryRefreshInput(store,activationId,agentId,projectId,agent.conversationId)){
+  const retirements=assistantMemoryRetirements(store,agentId,session.sessionId);
+  if(retirements.length)fingerprint.push('assistant-memory-retirement-lineage-v1',retirements,
+   oldestAssistantMemoryRefreshInput(store,agentId,projectId,agent.conversationId,agent.activeEngine));
+ }
  // A newly drained interrupted session changes admission only for independent input.
  if(ctx.coordinationV3 && agent && row) {
   const boundary=interruptedProviderSwitch({...ctx,coordinationV3:ctx.coordinationV3},agent,(row as {scope_key:string}).scope_key);
@@ -561,7 +568,10 @@ export async function requestSettingsTransition(input: {
     shouldHold=true;
     const retirement=retirements[0]!,memory=localMemoryFor(app);
     const origin=agent&&accepted&&store.providerSessionOriginRunId(agent.id,accepted.sessionId);
-    const blocked=()=>hold('The earlier memory source changed. Its native session cannot be reused and the original work remains queued for review.');
+    const blocked=(detail='The saved memory transition authority is incomplete or no longer current.')=>
+     hold(`${detail} The original message remains queued. Use Retry on its delivery after the missing evidence or access is restored.`);
+    if(agent&&row&&!assistantMemoryRefreshInput(store,pending.id,agent.id,pending.projectId,retirement.chat_id))
+     return hold('This delivery has no exact Assistant Send for the memory refresh. It remains queued for separate review.');
     if(!row||!agent||!accepted||!memory||!nativeAdapter||!boundary||!origin||retirements.length!==1||
        !contract||contract.version!==1||contract.engineId!==agent.activeEngine||typeof packet?.exactSystemPrompt!=='string'||
        boundary.providerSessionId!==accepted.sessionId||boundary.toolContractHash!==contract.contractHash||
@@ -571,15 +581,18 @@ export async function requestSettingsTransition(input: {
        stopped||recovered||coordinationV3.activeContextRollover(agent.id)||
        retirement.run_id!==boundary.executionId||retirement.fencing_token!==boundary.fencingToken||
        retirement.chat_id!==agent.conversationId||retirement.project_id!==pending.projectId||
-       !assistantMemoryRefreshInput(store,pending.id,agent.id,pending.projectId,retirement.chat_id)||
        (typeof dispatch?.engine==='string'&&dispatch.engine!==agent.activeEngine))return blocked();
+    const oldest=()=>oldestAssistantMemoryRefreshInput(store,agent.id,pending.projectId,retirement.chat_id,agent.activeEngine);
+    if(oldest()!==pending.id)return hold('An earlier Assistant message owns the memory refresh. This message remains queued behind it.');
     const proof=await memory.prepareRetainedInputProof({agentId:agent.id,chatId:retirement.chat_id,
      sessionId:accepted.sessionId,originRunId:origin,sourceRunId:retirement.run_id,currentRunId:retirement.run_id,retirement});
     if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
-    if(proof.status!=='valid'||!proof.isCurrent())return blocked();
+    if(proof.status!=='valid'||!proof.isCurrent())return blocked(proof.issue??(proof.status==='changed'
+     ? 'A disclosed memory version or its access changed outside the confirmed update or forget.'
+     : 'The saved memory version, rollover lineage, or exposure receipt could not be verified.'));
     return store.sqlite.transaction(()=>{
      const selected=coordinationV3.peekNextRunnable({excludedAgentIds});
-     if(selected?.activationId!==pending.id||selected.scopeKey!==row.scope_key||!proof.isCurrent()||
+     if(selected?.activationId!==pending.id||selected.scopeKey!==row.scope_key||oldest()!==pending.id||!proof.isCurrent()||
         !coordinationV3.settingsTransitionUnsubmittedActivation({projectId:pending.projectId,agentId:agent.id,activationId:pending.id,scopeKey:row.scope_key}))return false;
      const cutoff=store.communicationHistoryBoundary(pending.projectId)?.canonicalOrdinal;
      if(!cutoff)return blocked();

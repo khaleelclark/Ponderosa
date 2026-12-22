@@ -40,7 +40,7 @@ function memoryTransitionMarker(payload:any):any|undefined{
     typeof m.authorizationOriginRunId!=='string'||!m.authorizationOriginRunId)return undefined;
  return m;
 }
-export function memoryLineageStart(store:AgentStore,agentId:string,chatId:string,originRunId:string):number|undefined{
+export function memoryLineageStart(store:AgentStore,agentId:string,chatId:string,originRunId:string,trace?:unknown[]):number|undefined{
  const db=store.sqlite,seen=new Set<string>();
  let cursor=originRunId;
  while(!seen.has(cursor)){
@@ -48,20 +48,24 @@ export function memoryLineageStart(store:AgentStore,agentId:string,chatId:string
   const run=db.prepare('SELECT fencing_token,scope_key,provider_session_id FROM scheduler_runs WHERE id=? AND agent_id=?')
    .get(cursor,agentId) as {fencing_token:number;scope_key:string;provider_session_id:string|null}|undefined;
   if(!run)return undefined;
-  const parents=db.prepare(`SELECT r.old_provider_session_id,r.source_run_id,r.scope_key,r.conversation_id,r.replacement_session_id,
+  const parents=db.prepare(`SELECT r.id,r.old_provider_session_id,r.source_run_id,r.scope_key,r.conversation_id,r.replacement_session_id,
       r.state,r.completion_reason,h.payload_json FROM context_rollovers r
      JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
      JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
      WHERE r.agent_id=? AND r.replacement_run_id=?`).all(agentId,cursor) as Array<any>;
+  trace?.push([cursor,run,parents]);
   if(!parents.length)return run.fencing_token;
   if(parents.length!==1)return undefined;
   const p=parents[0],payload=JSON.parse(p.payload_json),m=memoryTransitionMarker(payload);
   if(p.state!=='completed'||p.completion_reason!=='replacement_verified'||p.scope_key!==run.scope_key||
      p.conversation_id!==chatId||p.replacement_session_id!==run.provider_session_id||!m||
      m.oldSessionId!==p.old_provider_session_id||m.sourceRunId!==p.source_run_id||
-     typeof m.authorizationOriginRunId!=='string')return undefined;
-  const prior=db.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?').get(p.source_run_id,agentId) as {fencing_token:number}|undefined;
-  if(!prior||prior.fencing_token>=run.fencing_token||payload?.workingCopyTransition&&m.sourceFence!==prior.fencing_token)return undefined;
+     typeof m.authorizationOriginRunId!=='string'||
+     store.providerSessionOriginRunId(agentId,p.old_provider_session_id)!==m.authorizationOriginRunId)return undefined;
+  const prior=db.prepare('SELECT fencing_token,scope_key,provider_session_id FROM scheduler_runs WHERE id=? AND agent_id=?')
+   .get(p.source_run_id,agentId) as typeof run|undefined;
+  if(!prior||prior.provider_session_id!==p.old_provider_session_id||prior.scope_key!==run.scope_key||
+     prior.fencing_token>=run.fencing_token||payload?.workingCopyTransition&&m.sourceFence!==prior.fencing_token)return undefined;
   cursor=m.authorizationOriginRunId;
  }
  return undefined;
@@ -86,7 +90,7 @@ export class LocalMemoryService{
  private readonly unobservedMemoryAttempts=new WeakSet<ActiveRun>();
  private readonly sourceCapture=new AsyncLocalStorage<Map<string,{id:string;scope:string;hash:string}>>();
  private deniedSpeech=new WeakSet<ActiveRun>();
- private speech=new Map<string,{authority:MemoryAuthority;signature:string;refs:Map<string,{id:string;scope:string;hash:string}>;invalid:boolean;expires:number;started:boolean}>();
+ private speech=new Map<string,{authority:MemoryAuthority;signature:string;refs:Map<string,{id:string;scope:string;hash:string}>;invalid:boolean;expires:number;started:boolean;textStarted?:boolean}>();
  constructor(readonly ports:Ports,inference?:Inference){
   this.coordination=new CoordinationV3Store(ports.store.sqlite);
   const c=ports.opts.localMemory!;if('journalDirectory'in c)throw Error('Legacy journalDirectory is unsupported; preserve old files and configure a fresh ordinary stateDirectory');
@@ -201,11 +205,11 @@ export class LocalMemoryService{
 
  // ponytail: bounded ephemeral speech exposure:128 Runs,100 sources each,one hour.
  // No operation journal, replay receipt, logical revision or crash recovery.
- private invalidateSpeech(entry:{authority:MemoryAuthority;invalid:boolean;started:boolean},scope:'chat'|'global'='chat'){
+ private invalidateSpeech(entry:{authority:MemoryAuthority;invalid:boolean;started:boolean;textStarted?:boolean},scope:'chat'|'global'='chat'){
   const prior=entry.invalid;entry.invalid=true;
-  if(!prior&&entry.started){const agent=this.ports.store.getAgent(entry.authority.actor.id);if(agent)try{this.ports.publishInvalidation?.(agent.id,{type:'memory_changed',projectId:agent.projectId,conversationId:entry.authority.chatId,runId:entry.authority.runId,scope});}catch{/* Invalid authority remains fenced even if telemetry cannot be published. */}}
+  if(!prior&&(entry.started||entry.textStarted)){const agent=this.ports.store.getAgent(entry.authority.actor.id);if(agent)try{this.ports.publishInvalidation?.(agent.id,{type:'memory_changed',projectId:agent.projectId,conversationId:entry.authority.chatId,runId:entry.authority.runId,scope});}catch{/* Invalid authority remains fenced even if telemetry cannot be published. */}}
  }
- checkSpeechAuthorities(){for(const [runId,e]of this.speech)if(e.started&&!this.speechCommitValid(runId))this.invalidateSpeech(e);}
+ checkSpeechAuthorities(){for(const [runId,e]of this.speech)if((e.started&&!this.speechCommitValid(runId))||(e.textStarted&&!this.exposureValid(runId,false)))this.invalidateSpeech(e);}
  private speechSignature(a:MemoryAuthority):string{
   this.live();const agent=this.ports.store.getAgent(a.actor.id),owner=activeChatResourceOwner(this.ports.store,'agent',a.actor.id);
   if(!agent||!owner||agent.conversationId!==a.chatId||owner.executionId)throw new MemoryDenied('Speech Chat authority changed');
@@ -260,29 +264,56 @@ export class LocalMemoryService{
   if(prior&&prior.hash!==hash)entry.invalid=true;
   if(!prior){if(entry.refs.size>=100){entry.invalid=true;return;}entry.refs.set(key,{id:row.id,scope:row.scope,hash});}
  }
- beginSpeech(token:string){
+ beginSpeech(token:string){this.beginReplyExposure(token,"voice");}
+ beginNativeText(token:string){this.beginReplyExposure(token,"text");}
+ private beginReplyExposure(token:string,presentation:"voice"|"text"){
   const cap=this.ports.capabilities.get(token),run=cap?this.ports.activeRuns.get(cap.agentId):undefined;
   if(!cap||!run||!this.ports.ownsRun(cap,run)||run.messageCapability!==token||!cap.conversationId)throw new MemoryDenied('Invalid speech Run');
   if(this.deniedSpeech.has(run))throw new MemoryDenied('Speech exposure unavailable for this Run; start a fresh voice request');
   const policy=new CapabilityPolicyStore(this.ports.store.sqlite).resolveForAgent(cap.agentId,cap.runId),readChat=!policy.restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead);
   const owner=activeChatResourceOwner(this.ports.store,'agent',cap.agentId),grant=this.getGrant(cap.conversationId,owner?.branchId?'branches':'dev');
   const authority:MemoryAuthority={chatId:cap.conversationId,actor:{kind:'agent',id:cap.agentId},runId:cap.runId,fenceToken:String(cap.v3FencingToken),sourceType:'ai_inference',readChat,readGlobal:readChat&&grant.readGlobal,guard:async()=>{}};
-  const entry=this.speechEntry(authority);entry.started=true;if(entry.invalid)throw new MemoryDenied('Memory changed before speech authorization');
+  const entry=this.speechEntry(authority);
+  if(entry.invalid)throw new MemoryDenied('Memory changed before reply authorization');
+  if(presentation==="voice")entry.started=true;
+  else entry.textStarted=true;
  }
  private exposureValid(runId:string,requireStarted:boolean){
   const e=this.speech.get(runId);if(!e||(requireStarted&&!e.started)||e.invalid||e.expires<Date.now())return false;
   try{if(e.signature!==this.speechSignature(e.authority))this.invalidateSpeech(e);}catch{this.invalidateSpeech(e);}return !e.invalid;
  }
  speechCommitValid(runId:string){return this.exposureValid(runId,true);}
- async speechStatus(runId:string):Promise<boolean|undefined>{
-  if(!this.speech.get(runId)?.started){
+ nativeTextCommitValid(runId:string){
+  const entry=this.speech.get(runId);
+  if(!entry?.textStarted||!this.exposureValid(runId,false))return false;
+  const {actor,chatId,fenceToken}=entry.authority;
+  try{
+   const hash=createHash('sha256').update(this.unusedMemorySignature(actor.id,chatId,runId)).digest('hex');
+   return Boolean(this.ports.store.sqlite.prepare(`SELECT 1 FROM memory_exposure_runs
+     WHERE run_id=? AND agent_id=? AND chat_id=? AND fencing_token=? AND authorization_hash=?
+       AND pending=0 AND uncertain=0 AND unverified=0`).get(runId,actor.id,chatId,fenceToken,hash));
+  }catch{return false;}
+ }
+ endNativeText(runId:string){
+  const entry=this.speech.get(runId);
+  // Allow a reconnect to reconcile the terminal snapshot during canonical
+  // readback, without occupying a full speech exposure slot for an hour.
+  if(entry?.textStarted&&!entry.started)entry.expires=Math.min(entry.expires,Date.now()+5000);
+ }
+ async speechStatus(runId:string,presentation:"voice"|"text"="voice"):Promise<boolean|undefined>{
+  const entry=this.speech.get(runId);
+  if(presentation==="text"&&entry?.textStarted&&!entry.started)return this.validateNativeText(runId);
+  if(!entry?.started){
    const row=this.ports.store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(runId) as {status:string}|undefined;
    return row&&['completed','failed','cancelled'].includes(row.status)?false:undefined;
   }
   return this.validateSpeech(runId);
  }
- async validateSpeech(runId:string):Promise<boolean>{
-  const pending=this.validateSpeechNow(runId);this.calls.add(pending);
+ validateNativeText(runId:string):Promise<boolean>{
+  return this.nativeTextCommitValid(runId)?this.validateSpeech(runId,false):Promise.resolve(false);
+ }
+ async validateSpeech(runId:string,requireStarted=true):Promise<boolean>{
+  const pending=this.validateSpeechNow(runId,requireStarted);this.calls.add(pending);
   try{return await pending;}finally{this.calls.delete(pending);}
  }
  private async validateSpeechNow(runId:string,requireStarted=true):Promise<boolean>{
@@ -741,12 +772,29 @@ export class LocalMemoryService{
 
  /** Inspect the actual previously disclosed sources before reusing a retained
   * provider session after authorization changes. No source text is persisted. */
- async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>(),recoveredTurns=new Map<string,string>(),retirement?:AssistantMemoryRetirement):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
+ async retainedMemoryExposureStatus(agentId:string,chatId:string,sessionId:string,originRunId:string,sourceRunId:string,seen=new Set<string>(),recoveredTurns=new Map<string,string>(),retirement?:{receipt:AssistantMemoryRetirement;matchedOldVersion:boolean;issue?:string}):Promise<'valid'|'changed'|'unknown'|'unavailable'>{
   let recordedSources=false;
+  const refuse=(status:'unavailable'|'changed',issue:string)=>{
+   if(retirement)retirement.issue=issue;
+   return status;
+  };
   try{
-   const db=this.ports.store.sqlite,origin=db.prepare('SELECT fencing_token,scope_key FROM scheduler_runs WHERE id=? AND agent_id=?').get(originRunId,agentId) as {fencing_token:number;scope_key:string}|undefined;
-   const source=db.prepare('SELECT fencing_token,scope_key FROM scheduler_runs WHERE id=? AND agent_id=?').get(sourceRunId,agentId) as {fencing_token:number;scope_key:string}|undefined;
+   const store=this.ports.store,db=store.sqlite;
+   const runRow=db.prepare('SELECT fencing_token,scope_key,provider_session_id FROM scheduler_runs WHERE id=? AND agent_id=?');
+   const origin=runRow.get(originRunId,agentId) as {fencing_token:number;scope_key:string;provider_session_id:string|null}|undefined;
+   const source=runRow.get(sourceRunId,agentId) as typeof origin;
    if(!origin||!source||origin.scope_key!==source.scope_key||origin.fencing_token>source.fencing_token||seen.has(originRunId))return 'unknown';
+   const receipt=retirement?.receipt;
+   const mutationGeneration=receipt?.run_id===sourceRunId;
+   const signature=this.unusedMemorySignature(agentId,chatId,sourceRunId);
+   if(receipt&&seen.size===0&&(!mutationGeneration||receipt.fencing_token!==source.fencing_token||
+     receipt.agent_id!==agentId||receipt.chat_id!==chatId||receipt.provider_session_id!==sessionId||
+     this.ports.store.getAgent(agentId)?.projectId!==receipt.project_id||source.scope_key!==`conversation:${chatId}`||
+     !this.ports.isAssistant?.(agentId,chatId)||this.assistantRetirementChanged(receipt)||
+     createHash('sha256').update(signature).digest('hex')!==receipt.authorization_hash))
+    return refuse('unavailable','The mutation receipt does not match the original Assistant Run or its current memory authority.');
+   if(receipt&&seen.size===0&&this.core.database.scopeHasUnsettledMutation(`chat:${chatId}`))
+    return refuse('unavailable','A Chat memory write is still unsettled. Review Local Memory health before retrying.');
    seen.add(originRunId);
    // A verified replacement may inherit memory through its managed handoff.
    // Recheck the exact recorded source generation instead of treating the
@@ -765,26 +813,28 @@ export class LocalMemoryService{
     .get(agentId,origin.scope_key,origin.fencing_token));
    recordedSources=parents.length>0&&inheritedRecorded;
    let inheritedUnknown=false;
-   if(parents.length>1)return 'unavailable';
+   if(parents.length>1)return refuse('unavailable','More than one rollover claims the saved session ancestry.');
    if(parents.length){
-    if(retirement)return 'unavailable';
     const parent=parents[0]!,payload=JSON.parse(parent.payload_json),marker=memoryTransitionMarker(payload);
     if(parent.state!=='completed'||parent.completion_reason!=='replacement_verified'||parent.scope_key!==origin.scope_key||
        parent.conversation_id!==chatId||parent.replacement_session_id!==sessionId||!marker||
        marker.oldSessionId!==parent.old_provider_session_id||marker.sourceRunId!==parent.source_run_id||
-       typeof marker.authorizationOriginRunId!=='string')return 'unavailable';
-    const parentSource=db.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?').get(parent.source_run_id,agentId) as {fencing_token:number}|undefined;
-    if(!parentSource||parentSource.fencing_token>=origin.fencing_token||payload?.workingCopyTransition&&marker.sourceFence!==parentSource.fencing_token)return 'unavailable';
+       typeof marker.authorizationOriginRunId!=='string')return refuse('unavailable','The preceding rollover has no matching verified memory lineage.');
+    if(store.providerSessionOriginRunId(agentId,parent.old_provider_session_id)!==marker.authorizationOriginRunId)
+     return refuse('unavailable','The preceding rollover does not name the canonical provider session origin.');
+    const parentSource=runRow.get(parent.source_run_id,agentId) as typeof origin|undefined;
+    if(!parentSource||parentSource.provider_session_id!==parent.old_provider_session_id||parentSource.scope_key!==origin.scope_key||
+       parentSource.fencing_token>=origin.fencing_token||payload?.workingCopyTransition&&marker.sourceFence!==parentSource.fencing_token)
+     return refuse('unavailable','The verified rollover is missing its exact preceding Run or fence.');
     const inherited=await this.retainedMemoryExposureStatus(agentId,chatId,parent.old_provider_session_id,
-      marker.authorizationOriginRunId,parent.source_run_id,seen,recoveredTurns);
+      marker.authorizationOriginRunId,parent.source_run_id,seen,recoveredTurns,retirement);
     if(inherited==='changed'||inherited==='unavailable')return inherited;
-    if(inherited==='unknown'&&inheritedRecorded)return 'unavailable';
+    if(inherited==='unknown'&&(inheritedRecorded||retirement))return refuse('unavailable','The preceding rollover is missing complete exposure receipts.');
     inheritedUnknown=inherited==='unknown';
    }
    recordedSources=recordedSources||Boolean(db.prepare(`SELECT 1 FROM memory_exposure_sources e JOIN scheduler_runs r ON r.id=e.run_id
     WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=? LIMIT 1`).get(agentId,origin.fencing_token,source.fencing_token));
    const incomplete=()=>recordedSources?'unavailable' as const:'unknown' as const;
-   const signature=this.unusedMemorySignature(agentId,chatId,sourceRunId);
    const epochs=this.transitionSourceEpochs(agentId,origin.fencing_token,source.fencing_token);
    const rows=db.prepare(`SELECT r.id,r.scope_key,r.status,r.provider_session_id,r.prompt_injection_state,r.fencing_token,
     e.agent_id AS receipt_agent,e.chat_id,e.fencing_token AS receipt_fence,e.authorization_hash,e.pending,e.uncertain,e.unverified
@@ -795,7 +845,8 @@ export class LocalMemoryService{
     .all(agentId,origin.fencing_token,source.fencing_token) as Array<any>;
    // Legacy receipts may be absent, but that cannot bypass a known cancellation.
    for(const row of rows){
-    if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))return 'unavailable';
+    if(row.receipt_agent!=null&&(row.pending!==0||row.uncertain!==0||row.unverified!==0))
+     return refuse('unavailable','An earlier memory exposure is still in flight, uncertain, or unverified.');
     if(row.status==='cancelled'){
      if(!this.recoveredUnusedMemoryTurn(row.id,sourceRunId))return 'unavailable';
      recoveredTurns.set(row.id,sourceRunId);
@@ -808,54 +859,89 @@ export class LocalMemoryService{
      row.prompt_injection_state!=='injected'||row.receipt_agent!==agentId||row.chat_id!==chatId||
      (!recoveredTurn&&row.receipt_fence!==row.fencing_token)||! /^[0-9a-f]{64}$/.test(row.authorization_hash??''))return incomplete();
    }
-   const refs=db.prepare(`SELECT DISTINCT e.scope,e.source_id,e.content_hash FROM memory_exposure_sources e
+   const refs=db.prepare(`SELECT DISTINCT e.run_id=? AS mutation_run,e.scope,e.source_id,e.content_hash FROM memory_exposure_sources e
     JOIN scheduler_runs r ON r.id=e.run_id WHERE r.agent_id=? AND r.fencing_token>=? AND r.fencing_token<=?`)
-    .all(agentId,origin.fencing_token,source.fencing_token) as Array<{scope:string;source_id:string;content_hash:string}>;
+    .all(receipt?.run_id??'',agentId,origin.fencing_token,source.fencing_token) as Array<{mutation_run:number;scope:string;source_id:string;content_hash:string}>;
    recordedSources ||= refs.length>0;
    const owner=activeChatResourceOwner(this.ports.store,'agent',agentId);
    if(!owner)return recordedSources?'unavailable':'unknown';
    const policy=new CapabilityPolicyStore(db).resolveForAgent(agentId,sourceRunId);
-   if(refs.length&&policy.restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead))return 'changed';
-   if(refs.some(ref=>ref.scope==='global')&&!this.getGrant(chatId,owner.branchId?'branches':'dev').readGlobal)return 'changed';
+   if(refs.length&&policy.restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead))
+    return refuse('changed','Memory read access was removed after an earlier disclosure.');
+   if(refs.some(ref=>ref.scope==='global')&&!this.getGrant(chatId,owner.branchId?'branches':'dev').readGlobal)
+    return refuse('changed','Global memory access was removed after an earlier disclosure.');
+   if(receipt&&refs.some(ref=>ref.scope==='global')&&this.core.database.scopeHasUnsettledMutation('global'))
+    return refuse('unavailable','A global memory write is still unsettled. Review Local Memory health before retrying.');
    const guard=async()=>{if(this.unusedMemorySignature(agentId,chatId,sourceRunId)!==signature)throw new MemoryDenied('Memory authority changed');};
    const authority:MemoryAuthority={chatId,actor:{kind:'agent',id:agentId},runId:sourceRunId,fenceToken:String(source.fencing_token),
     sourceType:'ai_inference',readChat:true,readGlobal:refs.some(ref=>ref.scope==='global'),observeExposure:false,guard};
    const retirementScope=`chat:${chatId}`;
-   if(retirement&&(!refs.some(ref=>ref.scope===retirementScope&&ref.source_id===retirement.source_id&&ref.content_hash===retirement.old_hash)||
-      retirement.run_id!==sourceRunId||retirement.fencing_token!==source.fencing_token||
-      retirement.agent_id!==agentId||retirement.chat_id!==chatId||retirement.provider_session_id!==sessionId||
-      !this.ports.isAssistant?.(agentId,chatId)||createHash('sha256').update(signature).digest('hex')!==retirement.authorization_hash||
-      !rows.every(row=>row.authorization_hash===retirement.authorization_hash)))return 'unavailable';
+   if(mutationGeneration&&!rows.every(row=>row.authorization_hash===receipt?.authorization_hash))return 'unavailable';
    let changed=false;
-   await this.core.database.run(retirement?{...authority,forget:true,targetId:retirement.source_id}:authority,async()=>{
+   await this.core.database.run(receipt?{...authority,forget:true,targetId:receipt.source_id}:authority,async()=>{
     for(const ref of refs){
      const row=await this.core.database.get(ref.source_id,[ref.scope]);
-     const retired=retirement&&ref.scope===retirementScope&&ref.source_id===retirement.source_id;
-     const expected=retired&&ref.content_hash===retirement.old_hash?retirement.retired_hash:ref.content_hash;
+     const retired=receipt&&ref.scope===retirementScope&&ref.source_id===receipt.source_id;
+     let expected=ref.content_hash;
+     if(retired&&receipt){
+      if(ref.content_hash===receipt.old_hash){
+       retirement!.matchedOldVersion=true;
+       expected=receipt.retired_hash;
+      }else if(!ref.mutation_run||ref.content_hash!==receipt.retired_hash){changed=true;break;}
+     }
      if(!row||this.transitionChunkHash(row)!==expected){changed=true;break;}
     }
-    if(!changed&&retirement?.replacement_id){
-     const replacement=await this.core.database.get(retirement.replacement_id,[retirementScope]);
-     if(!replacement||this.transitionChunkHash(replacement)!==retirement.replacement_hash)changed=true;
+    if(!changed&&mutationGeneration&&receipt?.replacement_id){
+     const replacement=await this.core.database.get(receipt.replacement_id,[retirementScope]);
+     if(!replacement||this.transitionChunkHash(replacement)!==receipt.replacement_hash)changed=true;
     }
    });
    await guard();
    if([...recoveredTurns].some(([run,boundary])=>!this.recoveredUnusedMemoryTurn(run,boundary)))return 'unavailable';
-   return changed?'changed':this.acceptTransitionSourceEpochs(epochs)?'valid':recordedSources?'unavailable':'unknown';
+   // Successful retirement validation authorizes a fresh packet only. A
+   // retired version must never certify the old session for ordinary reuse.
+   if(changed)return refuse('changed','A previously disclosed memory version does not match the saved exposure and mutation receipts.');
+   return retirement||this.acceptTransitionSourceEpochs(epochs)?'valid':recordedSources?'unavailable':'unknown';
   }catch{return recordedSources?'unavailable':'unknown';}
+ }
+ // Snapshot the exact visited lineage and receipt evidence before any awaited
+ // source read. Checked epochs are outputs of verification, not evidence inputs.
+ private retirementEvidence(agentId:string,chatId:string,originRunId:string,sourceRunId:string):string|undefined{
+  const db=this.ports.store.sqlite,trace:unknown[]=[];
+  const floor=memoryLineageStart(this.ports.store,agentId,chatId,originRunId,trace);
+  const fence=(db.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?')
+   .get(sourceRunId,agentId) as {fencing_token:number}|undefined)?.fencing_token;
+  if(floor===undefined||fence===undefined)return;
+  const runs=db.prepare(`SELECT r.id,r.project_id,r.scope_key,r.fencing_token,r.provider_session_id,r.status,r.prompt_injection_state,
+    e.agent_id,e.chat_id,e.fencing_token AS receipt_fence,e.authorization_hash,e.pending,e.uncertain,e.unverified,
+    e.mutation_epoch,e.assistant_retirement_json
+   FROM scheduler_runs r LEFT JOIN memory_exposure_runs e ON e.run_id=r.id
+   WHERE r.agent_id=? AND r.fencing_token BETWEEN ? AND ? ORDER BY r.fencing_token,r.id`).all(agentId,floor,fence);
+  const refs=db.prepare(`SELECT e.run_id,e.scope,e.source_id,e.content_hash FROM memory_exposure_sources e
+   JOIN scheduler_runs r ON r.id=e.run_id WHERE r.agent_id=? AND r.fencing_token BETWEEN ? AND ?
+   ORDER BY e.run_id,e.scope,e.source_id`).all(agentId,floor,fence);
+  return JSON.stringify([trace,runs,refs]);
  }
  /** Revalidate retained, actually disclosed memory before provider admission.
   * The returned synchronous fence is suitable for the native open/write
   * boundaries; it stores only source scopes and mutation epochs. The caller
   * must separately fence the exact current Run and lease at each boundary. */
  async prepareRetainedInputProof(input:{agentId:string;chatId:string;sessionId:string;originRunId:string;sourceRunId:string;currentRunId:string;retirement?:AssistantMemoryRetirement}):
-  Promise<{status:'valid'|'unknown'|'changed'|'unavailable';isCurrent:()=>boolean}>{
+  Promise<{status:'valid'|'unknown'|'changed'|'unavailable';issue?:string;isCurrent:()=>boolean}>{
   const {agentId,chatId,sessionId,originRunId,sourceRunId,currentRunId,retirement}=input;
   const recoveredTurns=new Map<string,string>();
-  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId,new Set(),recoveredTurns,retirement);
-  if(status==='changed'||status==='unavailable')return {status,isCurrent:()=>false};
+  const retirementProof=retirement&&{receipt:retirement,matchedOldVersion:false,issue:undefined as string|undefined};
+  const readEvidence=()=>this.retirementEvidence(agentId,chatId,originRunId,sourceRunId);
+  let evidence:string|undefined;
+  try{evidence=retirement&&readEvidence();}catch{return {status:'unavailable',isCurrent:()=>false};}
+  const status=await this.retainedMemoryExposureStatus(agentId,chatId,sessionId,originRunId,sourceRunId,new Set(),recoveredTurns,retirementProof);
+  if(status==='changed'||status==='unavailable')return {status,issue:retirementProof?.issue,isCurrent:()=>false};
   try{
    const db=this.ports.store.sqlite,agent=this.ports.store.getAgent(agentId),owner=activeChatResourceOwner(this.ports.store,'agent',agentId);
+   if(retirementProof&&!retirementProof.matchedOldVersion)
+    return {status:'unavailable',issue:'The retirement receipt has no matching disclosure of the exact prior memory version.',isCurrent:()=>false};
+   if(retirementProof&&(!evidence||readEvidence()!==evidence))
+    return {status:'unavailable',issue:'Memory lineage or its mutation epoch changed during verification.',isCurrent:()=>false};
    const runRow=db.prepare('SELECT fencing_token,scope_key,provider_session_id,status,prompt_injection_state FROM scheduler_runs WHERE id=? AND agent_id=?');
    const origin=runRow.get(originRunId,agentId) as {fencing_token:number;scope_key:string;provider_session_id:string|null;status:string;prompt_injection_state:string}|undefined;
    const source=runRow.get(sourceRunId,agentId) as typeof origin;
@@ -905,7 +991,7 @@ export class LocalMemoryService{
    const refs=db.prepare(`SELECT DISTINCT e.scope FROM memory_exposure_sources e JOIN scheduler_runs r ON r.id=e.run_id
     WHERE r.agent_id=? AND r.scope_key=? AND r.fencing_token>=? AND r.fencing_token<=?`)
     .all(agentId,source.scope_key,floor,source.fencing_token) as Array<{scope:string}>;
-   const epochs=db.prepare(`SELECT e.run_id,e.mutation_epoch,e.checked_epoch FROM memory_exposure_runs e JOIN scheduler_runs r ON r.id=e.run_id
+   const epochs=retirement?[]:db.prepare(`SELECT e.run_id,e.mutation_epoch,e.checked_epoch FROM memory_exposure_runs e JOIN scheduler_runs r ON r.id=e.run_id
     WHERE r.agent_id=? AND r.scope_key=? AND r.fencing_token>=? AND r.fencing_token<=?`)
     .all(agentId,source.scope_key,floor,source.fencing_token) as Array<{run_id:string;mutation_epoch:number;checked_epoch:number}>;
    if(epochs.some(row=>row.mutation_epoch!==row.checked_epoch))return {status:'unavailable',isCurrent:()=>false};
@@ -914,9 +1000,12 @@ export class LocalMemoryService{
     this.live();if(!sameOwner())return false;
     if(retirement&&(!this.ports.isAssistant?.(agentId,chatId)||
       createHash('sha256').update(this.unusedMemorySignature(agentId,chatId,sourceRunId)).digest('hex')!==retirement.authorization_hash||
-      this.assistantRetirementChanged(retirement)))return false;
+      this.assistantRetirementChanged(retirement)||readEvidence()!==evidence||
+      this.core.database.scopeHasUnsettledMutation(`chat:${chatId}`)||
+      global&&this.core.database.scopeHasUnsettledMutation('global')))return false;
     if(refs.length&&new CapabilityPolicyStore(db).resolveForAgent(agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.memoryRead))return false;
     if(global&&!this.getGrant(chatId,product).readGlobal)return false;
+    if(retirement)return true;
     const check=db.prepare('SELECT mutation_epoch,checked_epoch FROM memory_exposure_runs WHERE run_id=?');
     return epochs.every(row=>{const live=check.get(row.run_id) as {mutation_epoch:number;checked_epoch:number}|undefined;
      return !!live&&live.mutation_epoch===row.mutation_epoch&&live.checked_epoch===row.mutation_epoch;});

@@ -38,6 +38,7 @@ interface AgentDetailPanelsProps {
   agentIdForHandle: NonNullable<ComponentProps<typeof ChatPane>["agentIdForHandle"]>;
   chatPreviewScope: ComponentProps<typeof ChatPane>["previewScope"];
   loadingOlder: boolean;
+  readingPosition?: ComponentProps<typeof ChatPane>["readingPosition"];
   olderChatError?: string;
   olderTelemetryError?: string;
   hasOlderTelemetry: boolean;
@@ -79,6 +80,7 @@ export function AgentDetailPanels({
   agentIdForHandle,
   chatPreviewScope,
   loadingOlder,
+  readingPosition,
   olderChatError,
   olderTelemetryError,
   hasOlderTelemetry,
@@ -156,6 +158,7 @@ export function AgentDetailPanels({
           fileOwnerAgentId={detail.agent.id}
           previewScope={chatPreviewScope}
           scrollStorageKey={chatStateKey("scroll", `agent.${agentId}`)}
+          readingPosition={readingPosition}
           hasOlder={Boolean(
             detail.history?.hasMore || hasOlderTelemetry,
           )}

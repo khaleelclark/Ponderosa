@@ -1,3 +1,4 @@
+import {correctionSelectionForAnswer, correctionExchangeForAnswer} from "./assistant-correction-choices.js";
 import {createHash} from "node:crypto";
 import {activeAgentProductSql, type AgentStore, type AssistantTaskStore, type CoordinationV3Store} from "@ponderosa/agents";
 import type {AgentRuntimeSettingsSnapshot, AssistantIntakeInput, CommunicationEvent} from "@ponderosa/core";
@@ -245,7 +246,9 @@ export function createAssistantMessageIntake(context: {
       const explicitControl = assistantForegroundControl(message.text, scope);
       const correction = !explicitControl && correctionInstruction(message.text, names);
       const foregroundControl = () => explicitControl ||
-        context.hasBlockingDecision(owner, activeRun.id) || Boolean(names.length && !correction);
+        context.hasBlockingDecision(owner, activeRun.id) || Boolean(names.length && !correction) ||
+        Boolean(completeText(message) && correctionSelectionForAnswer(
+          correctionExchangeForAnswer(db,owner,message.eventId)?.choices,message.text));
       let proposal: {kind?: unknown; taskId?: unknown; revision?: unknown; sourceId?: unknown} | undefined;
       let reason: Fallback | undefined = "input_boundary";
       const abort = new AbortController();

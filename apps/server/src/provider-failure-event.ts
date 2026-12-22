@@ -16,9 +16,20 @@ export function canonicalProviderFailureEvent(event: Parameters<typeof publicPro
 }
 
 /** Redact only values already known to the current Run. No values are stored. */
-export function redactKnownProviderValues(text: string, values: readonly (string | undefined)[]): string {
+export function redactKnownProviderValues(text: string, values: readonly (string | undefined)[], provisional = false): string {
   const secrets = [...new Set(values.filter((value): value is string => typeof value === "string" && value.length > 0))].sort((a, b) => b.length - a.length);
-  if (!secrets.some(secret => text.includes(secret))) return text;
+  const holdPartial = (value:string) => {
+    if (!provisional) return value;
+    // Hold a possible split credential at the end of a progressive preview.
+    let suffix = 0;
+    for (const secret of secrets) {
+      for (let n = Math.min(secret.length - 1, value.length); n > suffix; n--) {
+        if (value.endsWith(secret.slice(0,n))) { suffix = n; break; }
+      }
+    }
+    return value.slice(0,value.length - suffix);
+  };
+  if (!secrets.some(secret => text.includes(secret))) return holdPartial(text);
   const marker = ["[REDACTED]", "[hidden]", "*"].find(value => secrets.every(secret => !value.includes(secret))) ?? "";
   let result = "", offset = 0;
   while (offset < text.length) {
@@ -37,5 +48,5 @@ export function redactKnownProviderValues(text: string, values: readonly (string
     const withheld = "[Provider diagnostic omitted: known value could not be safely redacted]";
     return secrets.some(secret => withheld.includes(secret)) ? "" : withheld;
   }
-  return result;
+  return holdPartial(result);
 }

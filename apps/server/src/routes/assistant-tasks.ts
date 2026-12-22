@@ -1,3 +1,4 @@
+import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import {assistantForegroundControl, conflictsWithNamedCorrectionTarget} from "../assistant-message-intake.js";
 import { assistantProjectTitle, assistantWorkLink, executionResultKey, recordAssistantResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
@@ -88,28 +89,6 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           AND reply.project_id=a.project_id AND reply.scope_key=a.scope_key AND reply.state='satisfied'
       )`);
 
-  // The typed publication and the exact required reply must bind the same instruction.
-  const correctionResolution = store.sqlite.prepare(`
-    SELECT question.communication_event_id questionId, answer.communication_event_id answerId
-    FROM agent_activations original
-    JOIN required_reply_obligations reply ON reply.source_activation_id=original.id
-      AND reply.agent_id=original.agent_id AND reply.project_id=original.project_id AND reply.scope_key=original.scope_key
-      AND reply.state='satisfied'
-    JOIN messages instruction ON instruction.agent_id=original.agent_id AND instruction.role='user'
-      AND instruction.communication_event_id=json_extract(original.payload_json,'$.communication.eventId')
-    JOIN messages question ON question.agent_id=original.agent_id AND question.role='assistant'
-      AND question.communication_event_id=reply.satisfied_communication_id AND question.seq>instruction.seq
-    JOIN runtime_communications clarification ON clarification.id=question.communication_event_id
-      AND clarification.project_id=original.project_id
-      AND json_extract(clarification.payload_json,'$.assistantCorrectionSourceEventId')=instruction.communication_event_id
-    JOIN messages answer ON answer.agent_id=original.agent_id AND answer.role='user' AND answer.seq>question.seq
-    WHERE original.agent_id=? AND original.project_id=? AND original.scope_key=? AND original.kind='human_message'
-      AND json_extract(original.payload_json,'$.assistantForegroundInput')=1
-      AND instruction.communication_event_id=?
-      AND NOT EXISTS(SELECT 1 FROM messages intervening WHERE intervening.agent_id=original.agent_id
-        AND intervening.seq>instruction.seq AND intervening.seq<answer.seq
-        AND (intervening.role='user' OR intervening.seq>question.seq))
-    LIMIT 2`);
   const activeTaskTitles = store.sqlite.prepare(`
     SELECT id, json_extract(details_json,'$.outcome') outcome FROM assistant_tasks
     WHERE agent_id=? AND project_id=? AND conversation_id=? AND state IN ('open','waiting')`);
@@ -123,16 +102,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         return label === task.id || Boolean(title && (label === title || label === 'the '+title));
       });
   }
-  function resolveCorrection(owner: AssistantTaskOwner, promptId: string, instruction: CommunicationEvent,
-      taskId: string, prior?: {questionId:string;answerId:string}) {
-    const scope = 'conversation:'+owner.conversationId;
-    const exchange = (correctionResolution.all(owner.agentId,owner.projectId,scope,instruction.eventId) as
-      Array<{questionId:string;answerId:string}>).filter(({answerId}) =>
-        foregroundCorrectionSource.get(promptId,owner.agentId,owner.projectId,scope,answerId));
-    if (exchange.length !== 1) return;
-    const resolution = exchange[0]!;
-    const question = store.getCommunicationEvent(owner.projectId,resolution.questionId);
-    const answer = store.getCommunicationEvent(owner.projectId,resolution.answerId);
+  function scopedClarificationAnswer(owner: AssistantTaskOwner, instruction: CommunicationEvent,
+      questionId: string, answerId: string) {
+    const question = store.getCommunicationEvent(owner.projectId,questionId);
+    const answer = store.getCommunicationEvent(owner.projectId,answerId);
     if (!question || question.sender.kind !== 'agent' || question.sender.agentId !== owner.agentId ||
         question.conversationId !== owner.conversationId || question.intent !== 'user_dm' ||
         question.audience.kind !== 'user_agent' || question.audience.agentId !== owner.agentId ||
@@ -141,9 +114,57 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         question.audience.userId !== instruction.sender.userId || answer.sender.userId !== instruction.sender.userId || answer.conversationId !== owner.conversationId ||
         answer.intent !== 'user_dm' || answer.audience.kind !== 'user_agent' || answer.audience.agentId !== owner.agentId ||
         answer.document || answer.attachments?.length) return;
+    return answer;
+  }
+
+  const consumedCorrectionAnswer = store.sqlite.prepare(`
+    SELECT 1 FROM assistant_tasks task, json_each(task.details_json,'$.corrections') receipt
+    WHERE task.project_id=? AND task.conversation_id=? AND task.agent_id=?
+      AND json_extract(receipt.value,'$.resolution.answerId')=? LIMIT 1`);
+
+  function isCorrectionAnswer(owner: AssistantTaskOwner, communication: CommunicationEvent) {
+    if (communication.document || communication.attachments?.length) return false;
+    if (consumedCorrectionAnswer.get(owner.projectId,owner.conversationId,owner.agentId,communication.eventId)) return true;
+    const exchange = correctionExchangeForAnswer(store.sqlite,owner,communication.eventId);
+    if (!exchange) return false;
+    if (exchange.choices) return Boolean(correctionSelectionForAnswer(exchange.choices,communication.text));
+    if (tasks.taskForSource(owner,communication.eventId)) return false;
+    const original = store.getCommunicationEvent(owner.projectId,exchange.sourceId);
+    const answer = original && scopedClarificationAnswer(owner,original,exchange.questionId,exchange.answerId);
+    return Boolean(answer && targetsForAnswer(owner,answer.text).length === 1);
+  }
+
+  function resolveCorrection(owner: AssistantTaskOwner, promptId: string, runId: string, instruction: CommunicationEvent,
+      taskId: string, revision: number, prior?: {questionId:string;answerId:string}) {
+    const scope = 'conversation:'+owner.conversationId;
+    const sources = coordination.activationIdsForInjection(promptId,runId);
+    const exchange = coordination.activationPayloads(owner.agentId,sources,runId).flatMap(({payload}) => {
+      const answerId = (payload as {communication?: {eventId?: string}} | undefined)?.communication?.eventId;
+      if (!answerId || !foregroundCorrectionSource.get(promptId,owner.agentId,owner.projectId,scope,answerId)) return [];
+      const match = correctionExchangeForAnswer(store.sqlite,owner,answerId);
+      return match?.sourceId === instruction.eventId ? [match] : [];
+    });
+    if (exchange.length !== 1) return;
+    const {choices,questionId,answerId} = exchange[0]!;
+    const resolution = {questionId,answerId};
+    const answer = scopedClarificationAnswer(owner,instruction,questionId,answerId);
+    if (!answer) return;
     if (prior) return prior.questionId === resolution.questionId && prior.answerId === resolution.answerId ? resolution : undefined;
-    const matches = targetsForAnswer(owner,answer.text);
-    if (matches.length === 1 && matches[0]?.id === taskId) return resolution;
+    // Legacy typed receipts have no choice snapshot. Keep their original exact-title semantics.
+    if (!choices) {
+      const matches = targetsForAnswer(owner,answer.text);
+      if (matches.length === 1 && matches[0]?.id === taskId) return resolution;
+      return;
+    }
+    const matches = correctionSelectionForAnswer(choices,answer.text);
+    if (matches?.length !== 1 || matches[0]?.taskId !== taskId) return;
+    if (matches[0].revision !== revision) {
+      throw failure('The offered task revision changed. Keep the original instruction and refresh the choices.',409);
+    }
+    if (correctionSelectionForAnswer(choices,instruction.text)) {
+      throw failure('The original instruction only identifies a task. Clarify the correction.',409);
+    }
+    return resolution;
   }
 
   function owner(): AssistantTaskOwner {
@@ -613,13 +634,6 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       const runAuthorization = {runId: capability.v3SchedulerRunId, agentId: capability.agentId,
         fencingToken: capability.v3FencingToken};
       coordination.requireCurrentPromptInjection(runAuthorization, steeringInjectionId ?? null);
-      const requireAttachedSource = (id: unknown) => {
-        const source = typeof id === 'string' && id.length <= 200
-          ? coordination.runtimeCommunicationForEvent(id, capability.agentId) : undefined;
-        if (!source || !humanSourceAttached.get(capability.v3SchedulerRunId, source.id)) {
-          throw failure('The exact human request must belong to this Run.', 403);
-        }
-      };
       if (operation === 'retireWorker') {
         const workerId = body.workerAgentId;
         if (typeof workerId !== 'string' ||
@@ -653,8 +667,20 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (operation === 'create') {
         const assignment = validatedObject(body.assignment, 'Assignment');
         exactObjectFields(assignment, ['communicationEventId', 'outcome', 'acceptanceCriteria', 'constraints', 'nextAction'], 'Assignment');
-        requireAttachedSource(assignment.communicationEventId);
-        return {task: tasks.create(current, assignment as unknown as AssistantTaskCreate)};
+        return store.sqlite.transaction(() => {
+          coordination.requireCurrentPromptInjection(runAuthorization, steeringInjectionId ?? null);
+          const id = assignment.communicationEventId;
+          const source = typeof id === 'string' && id.length <= 200
+            ? coordination.runtimeCommunicationForEvent(id, capability.agentId) : undefined;
+          if (typeof id !== 'string' || !source || !humanSourceAttached.get(capability.v3SchedulerRunId, source.id)) {
+            throw failure('The exact human request must belong to this Run.', 403);
+          }
+          const communication = store.getCommunicationEvent(current.projectId, id);
+          if (communication && isCorrectionAnswer(current,communication)) {
+            throw failure('A task choice answers the pending correction and cannot start a new assignment.',409);
+          }
+          return {task: tasks.create(current, assignment as unknown as AssistantTaskCreate)};
+        }).immediate();
       }
       if (typeof taskId !== 'string' || taskId.length > 200) throw failure('An exact task ID is required.', 400);
       const task = tasks.get(current, taskId);
@@ -679,19 +705,21 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           const direct = foregroundCorrectionSource.get(prompt.id,current.agentId,current.projectId,
             'conversation:'+current.conversationId,sourceEventId);
           const source = store.getCommunicationEvent(current.projectId,sourceEventId);
-          const resolution = !direct && source ? resolveCorrection(current,prompt.id,source,taskId,prior?.resolution) : undefined;
+          const resolution = !direct && source ? resolveCorrection(current,prompt.id,runAuthorization.runId,source,taskId,revision,prior?.resolution) : undefined;
           if (!direct && !resolution) {
             throw failure('Use the current foreground input or its exact target-only clarification.',403);
           }
           const candidates = tasks.intakeCandidates(current);
+          const offered = direct ? correctionExchangeForAnswer(store.sqlite,current,sourceEventId)?.choices : undefined;
           if (!source || !source.text.trim() || assistantForegroundControl(source.text,candidates) || /[?？]$/u.test(source.text.trim()) ||
-              tasks.taskForSource(current,sourceEventId) || (!prior && targetsForAnswer(current,source.text).length)) {
+              tasks.taskForSource(current,sourceEventId) || (!prior && (targetsForAnswer(current,source.text).length ||
+                correctionSelectionForAnswer(offered,source.text)))) {
             throw failure('Use the exact operator task or Decision control for this source, or clarify the correction.',409);
           }
           if ((prior?.previousRevision ?? task.revision) !== revision) {
             throw failure('The task changed. Load its exact revision and reconsider the correction.',409);
           }
-          if (!prior && conflictsWithNamedCorrectionTarget(source.text,candidates,taskId)) {
+          if (!prior && !resolution && conflictsWithNamedCorrectionTarget(source.text,candidates,taskId)) {
             throw failure('The named task does not match this target. Clarify which task should change.',409);
           }
           if (!prior && task.state !== 'open' && task.state !== 'waiting') {

@@ -10,7 +10,7 @@
 | Deliver or clarify a correlated assignment | Use `ponderosa_update_request({text})` for the sole ordinary attached Request. Use `{question}` to ask the original requester. For steered or multiple attached Requests pass the exact `requestId`, and include the current steering reference when required. |
 | Ask the user | Use `ponderosa_decision({question})`. Add options for a choice or use `mode: "approval"` for permission. Use a blocking Decision for a genuine dependency and `blocking: false` when independent work can continue. |
 
-Use each required route once. A terminal Request result is the handoff. If the Run advertises `ponderosa_reply_stream` or `ponderosa_voice_reply`, follow its selected publication and final-item contract. A successful streamed publication already owns that route. Voice authorization applies only to the eligible voice message. If authorization is rejected, use ordinary publication.
+Use each required route once. A terminal Request result is the handoff. If the Run advertises `ponderosa_reply_stream` or `ponderosa_voice_reply`, follow its selected publication and final-item contract. For eligible ordinary text, the host can show a native preview and publish the verified final answer through the authorized reply route. A preview is provisional. A successful canonical publication already owns that route. Voice authorization applies only to the eligible voice message. If authorization is rejected, use ordinary publication.
 
 Broadcasts can become shared organizational context. A Direct Message, peer exchange, tool result or artifact does not become shared context by appearing in an audit view. Include the context and references the recipient needs and may read.
 

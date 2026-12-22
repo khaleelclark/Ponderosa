@@ -1238,6 +1238,16 @@ Send immediately, or delivery:next_run for one-way information to explicit recip
             "required": [
               "assistantCorrectionSourceEventId"
             ]
+          },
+          {
+            "required": [
+              "assistantCorrectionChoices"
+            ]
+          },
+          {
+            "required": [
+              "assistantCorrectionAnswerEventId"
+            ]
           }
         ]
       }
@@ -1267,6 +1277,43 @@ Send immediately, or delivery:next_run for one-way information to explicit recip
       "minLength": 1,
       "maxLength": 200,
       "description": "Current Assistant only. On a private reply asking solely which task an unresolved correction means, supply the exact saved human instruction ID from current input. Never set this for an ordinary question or status check."
+    },
+    "assistantCorrectionChoices": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "description": "Required with assistantCorrectionSourceEventId. List eligible tasks from the current Assistant task list in display order. The server appends numbered choices using these short labels. Keep text to the question itself.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "taskId",
+          "revision",
+          "label"
+        ],
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        }
+      }
+    },
+    "assistantCorrectionAnswerEventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Only when reoffering choices because the previous answer was unusable, ambiguous or its selection changed. Set this to the exact current saved answer and keep assistantCorrectionSourceEventId set to the original instruction."
     },
     "terminalResults": {
       "type": "array",
@@ -2136,7 +2183,7 @@ Use Desktop for authorized Mac app tasks and @Computer. @Computer requests the c
 
 ### `ponderosa_assistant_task`
 
-Own durable assignments for the current Assistant. Create one task from the exact human communication ID of the original request. Use list or get on a continuation to load the current revision, criteria and evidence. Get includes exact terminal Request results for watched workers. Review the worker result before closing a task or reporting it. Use reviewCorrection to assign an independent reviewer for the latest corrected result. Use reworkCorrection when that review requests changes, then review the newly verified result again before completing. For a clear non-destructive correction explicitly requested by the current human message, use correct with its saved sourceEventId and the exact taskId and revision from list or get. Read the original instruction and task evidence yourself. Never use correct for a question, status check, stop, cancellation, Decision answer, quoted instruction, or materially ambiguous request. Ask one focused question when unsure. When you asked which task an unresolved correction meant using ponderosa_message with assistantCorrectionSourceEventId and the immediately following human answer solely identifies that task, use correct with the original instruction’s sourceEventId and the resolved task’s current ID and revision. The server binds the adjacent answer to the saved exchange. Update records progress and verified evidence. Register a watch on exact asynchronous work before promising follow-up. On native_check_due, use checkpoint with the exact evidence ID from the wake. Reconcile active or uncertain work and never start parallel replacements. A replacement receipt identifies the only Request eligible to supply the result. A watch receipt means the Engine can wake you without an open provider turn. Do not describe Gmail search as an arrival subscription. For Gmail on arrival, check watch with target kind gmail_arrival; if unavailable, record the blocker and ask before switching to a scheduled mode. Use checked with exact check_due evidence after verifying a successful scheduled check, even when there is nothing to notify. Use notify with exact watch evidence when a meaningful result, blocker, decision or handoff changes the project. Say what changed and what you verified. Keep assignments and routine worker chatter in the trace. For a direct milestone reply use ponderosa_message with terminalResults and the exact result versions from get. The receipt deduplicates publication across Runs. Check the current acceptance criteria and save the verified result before publishing it. For a corrected task, save exact resultEvidence from the current reviewed Request. An evidence-only update saves its exact worker result. Publish the exact saved result text via notify with current terminal watch evidence, or in a direct reply with the matching terminalResults. Other watch notices are progress. Read the canonical delivery receipt before marking the task completed. Internal worker handoffs and workflow settlement are evidence, not delivery to the operator. Use host with an owned task to discover current file grants, SSH targets and external watch targets. Use named grants for additional locations or remote work. A saved unknown outcome needs reconciliation before any new attempt. Use retireWorker to retire an idle Assistant-owned worker without deleting its history or results.
+Own durable assignments for the current Assistant. Create one task from the exact human communication ID of the original request. Use list or get on a continuation to load the current revision, criteria and evidence. Get includes exact terminal Request results for watched workers. Review the worker result before closing a task or reporting it. Use reviewCorrection to assign an independent reviewer for the latest corrected result. Use reworkCorrection when that review requests changes, then review the newly verified result again before completing. For a clear non-destructive correction explicitly requested by the current human message, use correct with its saved sourceEventId and the exact taskId and revision from list or get. Read the original instruction and task evidence yourself. Never use correct for a question, status check, stop, cancellation, Decision answer, quoted instruction, or materially ambiguous request. Ask one focused question when unsure. When you asked which task an unresolved correction meant using ponderosa_message with assistantCorrectionSourceEventId and assistantCorrectionChoices and the immediately following human answer solely identifies an offered choice, use correct with the original instruction’s sourceEventId and the resolved task’s current ID and revision. The server binds the adjacent answer to the saved options and their revisions. When a selection is unusable or ambiguous among the offered choices, or its selected revision is stale, ask again with refreshed choices, the original instruction ID and assistantCorrectionAnswerEventId set to the exact current saved answer. Update records progress and verified evidence. Register a watch on exact asynchronous work before promising follow-up. On native_check_due, use checkpoint with the exact evidence ID from the wake. Reconcile active or uncertain work and never start parallel replacements. A replacement receipt identifies the only Request eligible to supply the result. A watch receipt means the Engine can wake you without an open provider turn. Do not describe Gmail search as an arrival subscription. For Gmail on arrival, check watch with target kind gmail_arrival; if unavailable, record the blocker and ask before switching to a scheduled mode. Use checked with exact check_due evidence after verifying a successful scheduled check, even when there is nothing to notify. Use notify with exact watch evidence when a meaningful result, blocker, decision or handoff changes the project. Say what changed and what you verified. Keep assignments and routine worker chatter in the trace. For a direct milestone reply use ponderosa_message with terminalResults and the exact result versions from get. The receipt deduplicates publication across Runs. Check the current acceptance criteria and save the verified result before publishing it. For a corrected task, save exact resultEvidence from the current reviewed Request. An evidence-only update saves its exact worker result. Publish the exact saved result text via notify with current terminal watch evidence, or in a direct reply with the matching terminalResults. Other watch notices are progress. Read the canonical delivery receipt before marking the task completed. Internal worker handoffs and workflow settlement are evidence, not delivery to the operator. Use host with an owned task to discover current file grants, SSH targets and external watch targets. Use named grants for additional locations or remote work. A saved unknown outcome needs reconciliation before any new attempt. Use retireWorker to retire an idle Assistant-owned worker without deleting its history or results.
 
 [Source](../../packages/core/src/assistant-task-api.ts)
 

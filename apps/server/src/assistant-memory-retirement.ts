@@ -1,4 +1,4 @@
-import type { AgentStore } from "@ponderosa/agents";
+import { branchAdmissionHoldActivationSql, transitionUnsubmittedActivationSql, type AgentStore } from "@ponderosa/agents";
 
 export interface AssistantMemoryRetirement {
   run_id: string;
@@ -42,15 +42,28 @@ export function afterAssistantMemoryHistoryFloor(store: AgentStore, projectId: s
     WHERE project_id=? AND communication_event_id=? AND canonical_ordinal>?`).get(projectId,eventId,floor));
 }
 
-export function assistantMemoryRefreshInput(store: AgentStore, activationId: string, agentId: string, projectId: string, chatId: string) {
-  return Boolean(store.sqlite.prepare(`SELECT 1 FROM agent_activations a
+const directAssistantInput = `FROM agent_activations a
     JOIN activation_sources source ON source.activation_id=a.id AND source.source_kind='communication'
     JOIN runtime_communications communication ON communication.id=source.source_id AND communication.project_id=a.project_id
-    WHERE a.id=? AND a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message'
+    WHERE a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message'
       AND json_extract(communication.payload_json,'$.communication.intent')='user_dm'
       AND json_extract(communication.payload_json,'$.communication.sender.kind')='user'
       AND json_extract(communication.payload_json,'$.communication.audience.kind')='user_agent'
       AND json_extract(communication.payload_json,'$.communication.audience.agentId')=a.agent_id
-      AND json_extract(communication.payload_json,'$.communication.conversationId')=?`)
-    .get(activationId,agentId,projectId,`conversation:${chatId}`,chatId));
+      AND json_extract(communication.payload_json,'$.communication.conversationId')=?`;
+
+export function assistantMemoryRefreshInput(store: AgentStore, activationId: string, agentId: string, projectId: string, chatId: string) {
+  return Boolean(store.sqlite.prepare(`SELECT 1 ${directAssistantInput} AND a.id=?`)
+    .get(agentId,projectId,`conversation:${chatId}`,chatId,activationId));
+}
+
+export function oldestAssistantMemoryRefreshInput(store:AgentStore,agentId:string,projectId:string,chatId:string,engine:string) {
+  const row=store.sqlite.prepare(`SELECT a.id ${directAssistantInput}
+    AND coalesce(json_extract(a.payload_json,'$.dispatch.engine'),?)=?
+    AND ${transitionUnsubmittedActivationSql('a')}
+    AND NOT ${branchAdmissionHoldActivationSql(store.sqlite,'a')}
+    AND NOT EXISTS (SELECT 1 FROM activation_sources hold WHERE hold.activation_id=a.id AND hold.source_kind IN
+      ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update','settings_transition_hold','reviewed_steering'))
+    ORDER BY a.created_at,a.rowid LIMIT 1`).get(agentId,projectId,`conversation:${chatId}`,chatId,engine,engine) as {id:string}|undefined;
+  return row?.id;
 }

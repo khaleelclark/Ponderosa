@@ -8,6 +8,7 @@ import { inertClaudeHandoff } from '../shared/inert-claude-handoff.mjs';
 import net from 'node:net';
 import { ownedChroma } from '../memory/portability-fixture.mjs';
 import { localMemoryFor } from '../../apps/server/dist/local-memory.js';
+import { memorySourceMutations } from '../../apps/server/dist/memory-source-mutations.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -732,11 +733,21 @@ test('memory-on generic parent with unverified zero-ID receipt holds ordinary wo
 });
 
 for (const operation of ['update', 'forget']) {
- for (const [engine,exposed,negative] of [['codex',false],['codex',true],['claude',true],
-  ...(operation==='forget'?['revoked','uncertain','foreign'].map(reason=>['codex',true,reason]):[])]) test(
-  `Assistant ordinary Send after native private memory ${operation} (${engine}, ${negative ?? (exposed ? 'exposed' : 'unexposed')} predecessor)`,
-  {timeout:90000}, async t => {
-   let store,native,origin,port;
+ for (const [engine,exposed,negative,ancestors=0,interruption] of [['codex',false],['codex',true],['claude',true],
+  ...(operation==='forget'?['revoked','uncertain','foreign'].map(reason=>['codex',true,reason]):
+   [['codex',true,undefined,1,'persisted hold'],['codex',false,undefined,2,'failed open'],
+    ['codex',true,undefined,1,'combined preview retirement'],
+    ['codex',true,undefined,1,'combined final publish retirement'],
+    ['codex',true,undefined,1,'combined callback startup'],
+    ['codex',true,undefined,1,'combined callback retry'],
+    ['codex',true,undefined,1,'restart during open'],['codex',true,undefined,1,'independent native-open recheck'],['codex',true,undefined,1,'ancestor epoch race'],
+    ['codex',true,undefined,1,'restart after reservation'],['codex',true,undefined,1,'restart after verified submission'],
+    ['codex',true,'ancestor-unverified',1],['codex',false,'independent-origin-suffix',1],
+    ['codex',true,'ancestor-source-mismatch',1],['codex',true,'unrelated-global-mutation',1],
+    ['codex',true,'ancestor-global-revoked',1],['codex',true,'inflight-chat-write',1]])]) test(
+  `Assistant ordinary Send after native private memory ${operation} (${engine}, ${negative ?? (exposed ? 'exposed' : 'unexposed')} predecessor)${ancestors ? ` after ${ancestors} verified rollovers` : ''}${interruption ? ` with ${interruption}` : ''}`,
+  {timeout:150000}, async t => {
+   let store,native,origin,port,reservationGate;
    if(engine==='claude'){
     const reservation=net.createServer();
     await new Promise(resolve=>reservation.listen(0,'127.0.0.1',resolve));
@@ -772,14 +783,23 @@ for (const operation of ['update', 'forget']) {
      assert.equal(response.result.success,expected,JSON.stringify(response.result));
      return JSON.parse(response.result.contentItems[0].text).structuredContent?.result;
     };
-    const reply=async text=>{
+    const reply=async (text,activationId)=>{
      if(engine==='claude')await native.publishAnswer(text);
      else await native.sendTool('ponderosa_message',{text},{threadId:sessionOf((await turns()).at(-1))});
-     await f.settled(agentId,undefined,prefix);
+     if(activationId)await until(()=>store.sqlite.prepare(`SELECT r.id FROM scheduler_run_activations a
+      JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='completed' AND a.consumed_at IS NOT NULL`)
+      .get(activationId),'exact reply Run completed');
+     else await f.settled(agentId,undefined,prefix);
     };
     const original='Synthetic ferry preference: take the red ferry at noon from the bluff.';
     const revised='For the synthetic crossing, board the blue ferry after dinner from the downtown pier.';
-    const checkPassive=engine==='codex'&&exposed&&operation==='update';
+    let globalSource;
+    if(['unrelated-global-mutation','ancestor-global-revoked','independent-origin-suffix'].includes(negative)){
+     f.ok(await f.api('PUT',`${prefix}/local-memory/grants/${chatId}`,{readGlobal:true,expectedRevision:0}));
+     globalSource=f.ok(await f.api('POST','/api/local-memory/global',{operation:'save',destination:'global',
+      text:'An unrelated synthetic source for ancestral memory verification.'})).structuredContent.result.chunk_id;
+    }
+    const checkPassive=engine==='codex'&&exposed&&operation==='update'&&!ancestors;
     const publishPassive=async text=>{
      const peer=f.ok(await f.api('POST',`${prefix}/projects/${chat.projectId}/agents`,{
       title:'Passive note peer',engine:'codex',conversationId:chatId,idempotencyKey:randomUUID(),
@@ -808,38 +828,136 @@ for (const operation of ['update', 'forget']) {
      const read=await invoke('get',{chunk_id:saved.chunk_id,source:'chat'});
      assert.equal(read.text,original);
     }
+    if(globalSource)assert.equal((await invoke('get',{chunk_id:globalSource,source:'global'})).found,true);
     await reply(exposed?original:'I saved the requested preference.');
     const exposureCount=store.sqlite.prepare('SELECT count(*) AS count FROM memory_exposure_sources WHERE source_id=?');
     assert.equal(exposureCount.get(saved.chunk_id).count,exposed?1:0);
+    const ancestorOrigin=store.providerSessionOriginRunId(agentId,sessionOf((await turns())[0]));
 
-    await send(operation==='update'?'Replace my fictional ferry preference.':'Forget my fictional ferry preference.');
-    await until(async()=>(await turns())[1],'native mutation turn');
-    if(exposed&&operation==='update')
+    let nextTurn=1;
+    if(negative==='independent-origin-suffix'){
+     await send('Complete another turn in the original generation without recalling the global source.');
+     await until(async()=>(await turns())[nextTurn],'later original-generation Run');
+     nextTurn++;
+     await reply('That independent turn is complete.');
+    }
+    for(let i=0;i<ancestors;i++){
+     f.ok(await f.api('PATCH',prefix+'/workspace/preferences',{globalInstructions:`Synthetic verified generation ${i+1}.`}));
+     const step=`Continue the fixture in verified generation ${i+1}.`;
+     await send(step);
+     const handoff=await until(async()=>(await turns())[nextTurn],'ancestor handoff',20000);
+     nextTurn++;
+     await native.sendAnswer('The fixture remains ready.',sessionOf(handoff));
+     const replacement=await until(async()=>(await turns())[nextTurn],'ancestor replacement',20000);
+     nextTurn++;
+     assert.notEqual(sessionOf(replacement),sessionOf(handoff));
+     await native.sendAnswer('New context ready.',sessionOf(replacement));
+     const continuation=await until(async()=>(await turns())[nextTurn],'ancestor continuation',20000);
+     nextTurn++;
+     assert.ok(JSON.stringify(continuation).includes(step));
+     await reply('Verified generation is active.');
+    }
+    assert.equal(store.sqlite.prepare("SELECT count(*) AS count FROM context_rollovers WHERE agent_id=? AND completion_reason='replacement_verified'").get(agentId).count,ancestors);
+
+    const previewRetirement=interruption==='combined preview retirement';
+    const finalRetirement=interruption==='combined final publish retirement';
+    const callbackStartup=interruption==='combined callback startup';
+    const callbackRetry=interruption==='combined callback retry';
+    if(callbackStartup||callbackRetry){
+     for(let i=1;i<=3;i++){
+      const warm=await send('Qualify a foreground turn '+i);
+      await until(async()=>(await turns())[nextTurn],'warm input');
+      nextTurn++;
+      await reply('Completed foreground turn '+i,warm.deliveryId);
+     }
+    }
+    const mutationSend=await send(operation==='update'?'Replace my fictional ferry preference.':'Forget my fictional ferry preference.');
+    await until(async()=>(await turns())[nextTurn],'native mutation turn');
+    nextTurn++;
+    const retirementExpected=exposed||ancestors>0;
+    if(retirementExpected&&operation==='update'&&!ancestors)
      assert.equal((await invoke('get',{chunk_id:saved.chunk_id,source:'chat'})).text,original);
-    const mutation=await invoke(operation,{
-     chunk_id:saved.chunk_id,destination:'chat',...(operation==='update'?{text:revised}:{}),
-    });
+    // One generation uses the ancestor's exposure alone. The other records its first exposure now.
+    if(ancestors&&!exposed)assert.equal((await invoke('get',{chunk_id:saved.chunk_id,source:'chat'})).text,original);
+    const mutationArgs={chunk_id:saved.chunk_id,destination:'chat',...(operation==='update'?{text:revised}:{})};
+    const mutationRun=store.sqlite.prepare(`SELECT r.id FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id
+     WHERE a.activation_id=? AND r.status='running'`).get(mutationSend.deliveryId)?.id;
+    const stale='Stale provisional answer about the inherited preference.';
+    const statusPath=prefix+'/conversations/'+chatId+'/reply-streams/'+encodeURIComponent(mutationSend.communicationEventId)+'/'+agentId;
+    const status=async()=>f.ok(await f.api('GET',statusPath));
+    let mutation, firstReplyEnd, withdrawnRecoveryId;
+    if(previewRetirement||finalRetirement){
+     assert.ok(mutationRun);
+     assert.equal(exposureCount.get(saved.chunk_id).count,1,'only the ancestor disclosed the exact source');
+     await native.replyFragment('start','');
+     await until(async()=>(await status()).reply?.state==='open','open native reply preview');
+     await native.replyFragment('delta',stale);
+     await until(async()=>(await status()).reply?.text===stale,'inherited preview visible');
+     if(previewRetirement) mutation=await invoke(operation,mutationArgs);
+     else {
+      const inject=f.app.inject.bind(f.app);
+      let publicationEntered=false, settleMutation;
+      firstReplyEnd=new Promise(resolve=>{settleMutation=resolve;});
+      f.app.inject=async input=>{
+       if(!publicationEntered&&input.headers?.['x-ponderosa-text-publication']){
+        publicationEntered=true;
+        const response=await inject({method:'POST',url:'/api/agent-local-memory',
+         headers:{authorization:input.headers.authorization},payload:{operation,...mutationArgs}});
+        settleMutation({status:response.statusCode,result:response.json()?.structuredContent?.result});
+       }
+       return inject(input);
+      };
+     }
+     await native.replyFragment('complete',stale);
+     if(firstReplyEnd){
+      const outcome=await Promise.race([firstReplyEnd,until(()=>store.sqlite.prepare(
+       "SELECT id FROM scheduler_runs WHERE id=? AND status<>'running'").get(mutationRun),'final publication boundary',15_000)]);
+      assert.equal(outcome.status,200,'actual owned mutation succeeded at canonical commit boundary');
+      mutation=outcome.result;
+     }
+    }else mutation=await invoke(operation,mutationArgs);
     if(operation==='update') {
      assert.equal(mutation.updated_from_chunk_id,saved.chunk_id);
      assert.notEqual(mutation.chunk_id,saved.chunk_id);
-     if(exposed){
+     if(exposed&&!ancestors){
       const history=await invoke('history',{chunk_id:mutation.chunk_id,source:'chat'});
       assert.ok(history.some(row=>row.chunk_id===saved.chunk_id&&row.text===original),'the mutation turn can inspect its predecessor');
      }
     } else assert.equal(mutation.deleted,true);
-    if(exposed)await invoke(operation,{chunk_id:saved.chunk_id,destination:'chat',...(operation==='update'?{text:revised}:{})},false);
-    await reply('The requested memory change succeeded.');
-    assert.equal(exposureCount.get(saved.chunk_id).count,exposed?(operation==='update'?2:1):0);
+    if(previewRetirement||finalRetirement){
+     const coordination=new CoordinationV3Store(store.sqlite);
+     await until(()=>store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE id=? AND terminal_at IS NOT NULL").get(mutationRun),
+      'withdrawn preview Run settles');
+     const withdrawn=await status();
+     const obligations=coordination.requiredReplyObligationsForRun(mutationRun);
+     const messages=(await f.detail(agentId,prefix)).messages;
+     t.diagnostic(JSON.stringify({withdrawn:withdrawn.reply?.state,textBytes:withdrawn.reply?.text?.length,
+      stalePublications:messages.filter(m=>m.authorAgentId===agentId&&m.text===stale).length,
+      obligations:obligations.map(o=>({state:o.state,recovery:!!o.recoveryActivationId}))}));
+     assert.equal(withdrawn.reply?.state,'failed','retirement withdraws the exact preview');
+     assert.equal(withdrawn.reply?.text,'');
+     assert.equal(messages.filter(m=>m.authorAgentId===agentId&&m.text===stale).length,0);
+     assert.equal(obligations.length,1);
+     assert.equal(obligations[0].sourceActivationId,mutationSend.deliveryId);
+     assert.equal(obligations[0].state,'recovery_pending','withdrawn output leaves the exact reply obligation recoverable');
+     withdrawnRecoveryId=obligations[0].recoveryActivationId;
+     assert.ok(withdrawnRecoveryId);
+     assert.notEqual(withdrawnRecoveryId,mutationSend.deliveryId);
+    } else {
+     if(retirementExpected)await invoke(operation,mutationArgs,false);
+     await reply('The requested memory change succeeded.',callbackStartup||callbackRetry?mutationSend.deliveryId:undefined);
+    }
+    assert.equal(exposureCount.get(saved.chunk_id).count,ancestors?1:exposed?(operation==='update'?2:1):0);
     const accepted=store.resumeSessionState(agentId)?.sessionId;
     assert.ok(accepted);
     await f.reopen();
     if(port)await f.listen({host:'127.0.0.1',port});
-    if(exposed)f.ok(await f.api('PATCH',prefix+'/workspace/preferences',{globalInstructions:'Fixture replacement guidance is active.'}));
+    if(retirementExpected)f.ok(await f.api('PATCH',prefix+'/workspace/preferences',{globalInstructions:'Fixture replacement guidance is active.'}));
     if(negative==='revoked')new CapabilityPolicyStore(store.sqlite).put({scopeKind:'agent',scopeId:agentId,expectedRevision:0,
       restrictedCapabilityIds:[CAPABILITY_IDS.memoryRead]});
     if(negative==='uncertain')store.sqlite.prepare(`UPDATE memory_exposure_runs SET uncertain=1
       WHERE agent_id=? AND assistant_retirement_json IS NOT NULL`).run(agentId);
-    if(exposed) {
+    if(retirementExpected) {
      const row=store.sqlite.prepare('SELECT assistant_retirement_json FROM memory_exposure_runs WHERE assistant_retirement_json IS NOT NULL').get();
      const receipt=row&&JSON.parse(row.assistant_retirement_json);
      assert.ok(receipt,'native mutation recorded exact source retirement');
@@ -851,31 +969,207 @@ for (const operation of ['update', 'forget']) {
      const history=store.getAgentPrivateContextSourcePage(agentId,{
       scope:'current_chat',conversationId:chatId,limit:20,includeAuthoredBroadcasts:true,
      });
-     assert.ok(history.items.some(item=>item.text===original),'canonical operator transcript retains original reply');
+     if(exposed)assert.ok(history.items.some(item=>item.text===original),'canonical operator transcript retains original reply');
     }
 
     if(negative==='foreign')store.sqlite.prepare(`UPDATE memory_exposure_runs
       SET assistant_retirement_json=json_set(assistant_retirement_json,'$.chat_id',?)
       WHERE agent_id=? AND assistant_retirement_json IS NOT NULL`).run(randomUUID(),agentId);
+    if(negative==='ancestor-unverified')store.sqlite.prepare('UPDATE memory_exposure_runs SET unverified=1 WHERE run_id=?').run(ancestorOrigin);
+    if(negative==='ancestor-source-mismatch')store.sqlite.prepare('UPDATE memory_exposure_sources SET content_hash=? WHERE run_id=? AND source_id=?')
+     .run('a'.repeat(64),ancestorOrigin,saved.chunk_id);
+    if(negative==='unrelated-global-mutation')f.ok(await f.api('POST','/api/local-memory/global',
+     {operation:'forget',destination:'global',chunk_id:globalSource}));
+    if(negative==='independent-origin-suffix'){
+     const parent=store.sqlite.prepare(`SELECT r.source_run_id,h.id activation_id,
+        json_extract(h.payload_json,'$.settingsTransition.authorizationOriginRunId') origin
+       FROM context_rollovers r JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
+       JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
+       WHERE r.agent_id=? AND r.completion_reason='replacement_verified'`).get(agentId);
+     assert.equal(parent.origin,ancestorOrigin);
+     assert.notEqual(parent.source_run_id,ancestorOrigin);
+     assert.equal(store.sqlite.prepare('SELECT count(*) n FROM memory_exposure_sources WHERE source_id=? AND run_id=?')
+       .get(globalSource,parent.source_run_id).n,0);
+     store.sqlite.prepare(`UPDATE agent_activations SET payload_json=json_set(payload_json,
+       '$.settingsTransition.authorizationOriginRunId',?) WHERE id=?`).run(parent.source_run_id,parent.activation_id);
+     f.ok(await f.api('POST','/api/local-memory/global',{operation:'forget',destination:'global',chunk_id:globalSource}));
+    }
+    if(negative==='ancestor-global-revoked')f.ok(await f.api('PUT',`${prefix}/local-memory/grants/${chatId}`,
+     {readGlobal:false,expectedRevision:1}));
+    let finishWrite;
+    if(negative==='inflight-chat-write'){
+     const journal=memorySourceMutations(path.join(f.root,'memory-policy','source-mutation-holds'));
+     let releaseWrite;
+     const hold=journal.run(()=>new Promise(resolve=>{releaseWrite=resolve;}),{scope:`chat:${chatId}`,log:false,operation:'update'});
+     finishWrite=async()=>{releaseWrite();await hold;};
+     t.after(finishWrite);
+    }
 
     const earlierDelivery=checkPassive ? await publishPassive(original) : undefined;
     if(earlierDelivery)assert.equal(passiveRecipient(earlierDelivery)?.state,'pending');
     const key=randomUUID(),query='What is my current fictional ferry preference?';
+    const dueCallback=callbackStartup||callbackRetry?randomUUID():null;
+    if(interruption==='persisted hold'||dueCallback)f.ok(await f.api('POST','/api/deployment/drain'));
+    if(dueCallback){
+     const db=store.sqlite, scope='conversation:'+chatId;
+     const recent=db.prepare(`SELECT r.id, r.created_at FROM scheduler_runs r
+      JOIN scheduler_prompt_injections i ON i.run_id=r.id AND i.sequence=0 AND i.state='acknowledged'
+      JOIN agent_activations a ON a.id=json_extract(i.activation_ids_json,'$[0]')
+      WHERE r.agent_id=? AND r.status='completed' AND a.kind='human_message'
+       AND json_extract(a.payload_json,'$.assistantForegroundInput')=1
+      ORDER BY r.fencing_token DESC LIMIT 4`).all(agentId);
+     assert.equal(recent.length,4,'four acknowledged native foreground Runs');
+     assert.equal(recent[0].id,mutationRun);
+     const due=recent.at(-1).created_at;
+     db.prepare(`INSERT INTO coordination_joins
+      (id,project_id,owner_agent_id,mode,quorum,satisfying_outcomes_json,state,created_at,updated_at,conversation_id)
+      VALUES(?,?,?,'all',1,'["completed"]','satisfied',?,?,?)`).run(dueCallback,agent.projectId,agentId,due,due,chatId);
+     db.prepare(`INSERT INTO agent_activations
+      (id,project_id,agent_id,scope_key,kind,priority,dispatch_policy,prompt_class,state,dedupe_key,payload_json,available_at,created_at,updated_at)
+      VALUES(?,?,?,?,'coordination_join_satisfied',70,'next_run','coordination','pending',?,?,?,?,?)`)
+      .run(dueCallback,agent.projectId,agentId,scope,dueCallback,JSON.stringify({joinId:dueCallback}),due,due,due);
+     db.prepare("INSERT INTO activation_sources VALUES(?,'join',?)").run(dueCallback,dueCallback);
+    }
+    if(interruption==='failed open')await native.failNextThreadStart();
+    if(['restart during open','independent native-open recheck'].includes(interruption))await native.holdNextThreadStart();
+    let epochChanged=false;
+    let releaseReservation;
+    if(interruption==='restart after reservation'){
+     reservationGate={entered:false,wait:new Promise(resolve=>{releaseReservation=resolve;})};
+     t.after(()=>releaseReservation());
+     const memory=localMemoryFor(f.app),prepare=memory.prepareRetainedInputProof.bind(memory);
+     memory.prepareRetainedInputProof=async input=>{
+      if(reservationGate&&input.retirement&&input.currentRunId!==input.sourceRunId){
+       reservationGate.entered=true;
+       await reservationGate.wait;
+      }
+      return prepare(input);
+     };
+    }
+    if(interruption==='ancestor epoch race'){
+     const database=localMemoryFor(f.app).core.database,read=database.get.bind(database);
+     database.get=async (id,...args)=>{
+      const value=await read(id,...args);
+      if(id===saved.chunk_id&&!epochChanged){
+       epochChanged=true;
+       store.sqlite.prepare('UPDATE memory_exposure_runs SET mutation_epoch=mutation_epoch+1 WHERE run_id=?').run(ancestorOrigin);
+      }
+      return value;
+     };
+    }
     const delivery=await send(query,key);
     assert.equal((await send(query,key)).deliveryId,delivery.deliveryId);
+    let queued;
+    if(interruption==='persisted hold'||dueCallback){
+     const coordination=new CoordinationV3Store(store.sqlite);
+     assert.equal(coordination.holdSettingsTransitionReservation({
+      agentId,activationId:delivery.deliveryId,projectId:agent.projectId,fingerprint:'a'.repeat(64),
+     }),true,'populate a pre-fix admission hold before startup');
+     queued=await send('Confirm the independent queued question after recovery.');
+     assert.equal((await turns()).length,nextTurn);
+     if(callbackRetry){
+      f.ok(await f.api('POST','/api/deployment/resume'));
+      const retry=f.ok(await f.api('POST',`${prefix}/projects/${agent.projectId}/message-deliveries/${delivery.deliveryId}/retry`,
+       {idempotencyKey:randomUUID()}));
+      assert.equal(retry.accepted,true);
+     }else await f.reopen();
+    }
+    let interruptedRun;
+    if(interruption==='restart after reservation'){
+     await until(()=>reservationGate.entered,'memory reservation entered leased preparation',20000);
+     interruptedRun=store.sqlite.prepare(`SELECT r.id,r.prompt_injection_state FROM scheduler_run_activations a
+      JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='leased'`).get(delivery.deliveryId);
+     assert.equal(interruptedRun?.prompt_injection_state,'not_injected');
+     assert.equal(store.getProviderInput(interruptedRun.id),undefined);
+     const stopping=f.app.prepareForShutdown();
+     releaseReservation();
+     reservationGate=undefined;
+     await stopping;
+     await f.reopen();
+    }
+    if(interruption==='restart during open'){
+     await until(()=>native.threadStartHeld(),'fresh native open staged before input',20000);
+     interruptedRun=store.sqlite.prepare(`SELECT r.id,r.prompt_injection_state FROM scheduler_run_activations a
+      JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='running'`).get(delivery.deliveryId);
+     assert.equal(interruptedRun?.prompt_injection_state,'not_injected');
+     assert.ok(store.getProviderInput(interruptedRun.id),'the exact packet was durable before restart');
+     assert.equal((await turns()).length,nextTurn);
+     await f.reopen();
+    }
+    if(interruption==='independent native-open recheck'){
+     await until(()=>native.threadStartHeld(),'fresh native open staged before input',20000);
+     const candidate=store.sqlite.prepare(`SELECT r.id FROM scheduler_run_activations a
+       JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='running'`).get(delivery.deliveryId);
+     assert.ok(store.getProviderInput(candidate.id),'exact input already persisted');
+     assert.equal((await turns()).length,nextTurn);
+     const previousHash=store.sqlite.prepare('SELECT content_hash FROM memory_exposure_sources WHERE run_id=? AND source_id=?')
+       .get(ancestorOrigin,saved.chunk_id).content_hash;
+     store.sqlite.prepare('UPDATE memory_exposure_sources SET content_hash=? WHERE run_id=? AND source_id=?')
+       .run('b'.repeat(64),ancestorOrigin,saved.chunk_id);
+     await native.releaseThread();
+     await until(()=>store.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
+       AND source_kind='settings_transition_reservation_wait'`).get(delivery.deliveryId),'synchronous receipt change held the exact delivery',20000);
+     const run=store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE id=?').get(candidate.id);
+     assert.ok(['failed','cancelled'].includes(run.status));
+     assert.equal(run.prompt_injection_state,'not_injected');
+     const queuedState=store.sqlite.prepare('SELECT state,last_delivery_error FROM agent_activations WHERE id=?').get(delivery.deliveryId);
+     t.diagnostic(JSON.stringify({run, queuedState}));
+     assert.equal((await turns()).length,nextTurn);
+     assert.equal(store.resumeSessionId(agentId),accepted);
+     t.diagnostic('The immutable packet existed before the ancestor receipt changed. No native turn write followed.');
+     store.sqlite.prepare('UPDATE memory_exposure_sources SET content_hash=? WHERE run_id=? AND source_id=?')
+       .run(previousHash,ancestorOrigin,saved.chunk_id);
+     const retry=f.ok(await f.api('POST',`${prefix}/projects/${agent.projectId}/message-deliveries/${delivery.deliveryId}/retry`,
+       {idempotencyKey:randomUUID()}));
+     assert.equal(retry.accepted,true);
+     interruptedRun=candidate;
+    }
+    if(interruption==='ancestor epoch race'){
+     await until(()=>store.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
+       AND source_kind='settings_transition_reservation_wait'`).get(delivery.deliveryId),'changed ancestor epoch keeps the initial input held');
+     assert.equal(epochChanged,true);
+     assert.equal((await turns()).length,nextTurn);
+     const retry=f.ok(await f.api('POST',`${prefix}/projects/${agent.projectId}/message-deliveries/${delivery.deliveryId}/retry`,
+      {idempotencyKey:randomUUID()}));
+     assert.equal(retry.accepted,true);
+    }
+    if(negative==='independent-origin-suffix'){
+     const result=await until(async()=>{
+      if((await turns()).length>nextTurn)return 'submitted';
+      return store.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
+        AND source_kind='settings_transition_reservation_wait'`).get(delivery.deliveryId)&&'held';
+     },'invalid ancestry admitted or refused');
+     assert.equal(result,'held','a later Run cannot substitute for the original session origin and hide a changed earlier disclosure');
+     return;
+    }
     if(negative){
      await until(()=>store.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
        AND source_kind='settings_transition_reservation_wait'`).get(delivery.deliveryId),`${negative} proof remains held`);
-     assert.equal((await turns()).length,2);
+     assert.equal((await turns()).length,nextTurn);
      assert.equal(store.resumeSessionId(agentId),accepted);
+     await finishWrite?.();
      return;
     }
-    const recall=await until(async()=>(await turns())[2],'ordinary native recall turn',20000);
+    const recall=await until(async()=>(await turns())[nextTurn],'ordinary native recall turn',20000);
+    nextTurn++;
+    if(interruption==='failed open'){
+     const attempts=store.sqlite.prepare(`SELECT r.status,r.prompt_injection_state,r.provider_session_id FROM scheduler_run_activations a
+      JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? ORDER BY a.attached_at,r.fencing_token`).all(delivery.deliveryId);
+     assert.equal(attempts.length,2);
+     assert.deepEqual(attempts[0],{status:'cancelled',prompt_injection_state:'not_injected',provider_session_id:null});
+    }
+    if(interruptedRun){
+     const interrupted=store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE id=?').get(interruptedRun.id);
+     assert.ok(['failed','cancelled'].includes(interrupted.status));
+     assert.equal(interrupted.prompt_injection_state,'not_injected');
+    }
     assert.ok(JSON.stringify(recall).includes(query));
-    if(exposed){
+    if(retirementExpected){
      assert.ok(!JSON.stringify(recall).includes(original),'fresh native packet excludes pre-retirement prose');
      assert.notEqual(sessionOf(recall),accepted);
-     const admitted=store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').get(delivery.deliveryId);
+     const admitted=await until(()=>store.sqlite.prepare(`SELECT input.run_id FROM prompt_injection_members member
+      JOIN scheduler_prompt_injections input ON input.id=member.injection_id
+      WHERE member.activation_id=? AND input.kind='turn' AND input.state='acknowledged'`).get(delivery.deliveryId),'exact recovery input acknowledgement');
      const packet=store.getProviderInput(admitted.run_id,true);
      assert.match(packet.exactSystemPrompt,/Fixture replacement guidance is active/);
      if(earlierDelivery)
@@ -902,21 +1196,143 @@ for (const operation of ['update', 'forget']) {
       assert.ok(!JSON.stringify(history).includes(original),'replacement version history excludes the retired predecessor');
      }
     }
+    if(interruption==='restart after verified submission'){
+     const acknowledged=()=>store.sqlite.prepare(`SELECT input.run_id FROM prompt_injection_members m
+      JOIN scheduler_prompt_injections input ON input.id=m.injection_id
+      WHERE m.activation_id=? AND input.kind='turn' AND input.state='acknowledged'`).all(delivery.deliveryId);
+     const verified=await until(()=>acknowledged()[0],'exact replacement input acknowledged');
+     await f.reopen();
+     const settled=store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE id=?').get(verified.run_id);
+     assert.equal(settled.status,'outcome_unknown','terminal effects are unresolved when the verified input loses its provider');
+     assert.notEqual(settled.prompt_injection_state,'not_injected');
+     assert.equal(acknowledged().length,1);
+     assert.equal((await turns()).filter(turn=>JSON.stringify(turn).includes(query)).length,1);
+     return;
+    }
     const current=await invoke('search',{query:'synthetic ferry crossing',source:'chat',top_k:20});
     assert.equal(current.some(row=>row.chunk_id===saved.chunk_id),false);
     if(operation==='update') assert.deepEqual(current.map(row=>[row.chunk_id,row.text]),[[mutation.chunk_id,revised]]);
     else assert.deepEqual(current,[]);
+    if(dueCallback)assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(dueCallback).state,'pending',
+     'routine callback does not overtake the recovered foreground');
     const verifiedReply=current[0]?.text??'No current fictional ferry preference remains.';
-    await reply(verifiedReply);
+    if(!withdrawnRecoveryId)await reply(verifiedReply,queued||interruptedRun?delivery.deliveryId:undefined);
+    if(withdrawnRecoveryId){
+     const freshStatus=async()=>f.ok(await f.api('GET',prefix+'/conversations/'+chatId+'/reply-streams/'+
+      encodeURIComponent(delivery.communicationEventId)+'/'+agentId));
+     const waitFresh=async (predicate,label)=>{
+      try{return await until(async()=>{const snapshot=await freshStatus();return predicate(snapshot)&&snapshot;},label,8000);}
+      catch(error){t.diagnostic(JSON.stringify({stage:label,status:await freshStatus()}));throw error;}
+     };
+     await native.replyFragment('start','');
+     await waitFresh(s=>s.reply?.state==='open'&&s.reply.itemId,'fresh native item opened');
+     const partial=verifiedReply.slice(0,24);
+     await native.replyFragment('delta',partial);
+     await waitFresh(s=>s.reply?.state==='streaming'&&s.reply.text===partial,'fresh native delta displayed');
+     await native.replyFragment('complete',verifiedReply);
+     const terminal=await waitFresh(s=>s.reply?.state==='completed','fresh automatic canonical publication');
+     const recoverySnapshot=()=>{
+      const db=store.sqlite;
+      const queued=db.prepare(`SELECT kind,state,last_delivery_error,terminal_outcome,
+       json_extract(payload_json,'$.requiredReplyRecovery.sourceRunId') source_run,
+       json_extract(payload_json,'$.requiredReplyRecovery.sourceActivationId') source_activation
+       FROM agent_activations WHERE id=?`).get(withdrawnRecoveryId);
+      const hold=db.prepare("SELECT source_kind FROM activation_sources WHERE activation_id=? ORDER BY source_kind")
+       .all(withdrawnRecoveryId).map(row=>row.source_kind);
+      return {...queued,hold};
+     };
+     t.diagnostic(JSON.stringify({freshNativeState:terminal.reply.state,recovery:recoverySnapshot()}));
+     const coordination=new CoordinationV3Store(store.sqlite);
+     const acknowledged=store.sqlite.prepare(`SELECT i.run_id FROM prompt_injection_members m
+      JOIN scheduler_prompt_injections i ON i.id=m.injection_id
+      WHERE m.activation_id=? AND i.kind='turn' AND i.state='acknowledged'`);
+     assert.equal(acknowledged.all(mutationSend.deliveryId).length,1,'the original input is never replayed');
+     const fresh=acknowledged.all(delivery.deliveryId);
+     assert.equal(fresh.length,1);
+     const [freshObligation]=coordination.requiredReplyObligationsForRun(fresh[0].run_id);
+     assert.equal(freshObligation.sourceActivationId,delivery.deliveryId);
+     assert.equal(freshObligation.state,'satisfied');
+     const freshMessages=(await f.detail(agentId,prefix)).messages.filter(m=>m.authorAgentId===agentId&&
+      m.replyStream?.sourceId===delivery.communicationEventId&&m.replyStream.streamId===terminal.reply.streamId);
+     assert.equal(freshMessages.length,1);
+     assert.equal(freshMessages[0].text,verifiedReply);
+     assert.equal(freshObligation.satisfiedCommunicationId,freshMessages[0].communicationEventId,
+      'the native stream and exact reply obligation share one canonical receipt');
+     assert.equal(recoverySnapshot().source_run,mutationRun);
+     assert.equal(recoverySnapshot().source_activation,mutationSend.deliveryId);
+     const recovery=await until(()=>acknowledged.all(withdrawnRecoveryId)[0],'original exact reply recovery input',8000);
+     const recoveryInput=store.sqlite.prepare(`SELECT activation_ids_json FROM scheduler_prompt_injections
+      WHERE run_id=? AND kind='turn' AND state='acknowledged'`).get(recovery.run_id);
+     assert.deepEqual(JSON.parse(recoveryInput.activation_ids_json),[withdrawnRecoveryId]);
+     const resumed=await until(async()=>(await turns())[nextTurn],'recovery native turn');
+     assert.equal(sessionOf(resumed),sessionOf(recall),'reply recovery runs only in the verified fresh context');
+     assert.ok(!JSON.stringify(resumed).includes(original));
+     assert.ok(!JSON.stringify(resumed).includes(stale));
+     const obligations=coordination.requiredReplyObligationsForRun(recovery.run_id);
+     assert.equal(obligations.length,1);
+     assert.equal(obligations[0].sourceActivationId,withdrawnRecoveryId);
+     assert.deepEqual(obligations[0].replyAuthority,coordination.requiredReplyObligationsForRun(mutationRun)[0].replyAuthority);
+     const recoveredReply='The requested change already succeeded. The current preference is the blue ferry.';
+     await reply(recoveredReply,withdrawnRecoveryId);
+     const detail=await f.detail(agentId,prefix);
+     const recoveryMessages=detail.messages.filter(m=>m.authorAgentId===agentId&&m.text===recoveredReply);
+     assert.equal(recoveryMessages.length,1);
+     const [settledRecovery]=coordination.requiredReplyObligationsForRun(recovery.run_id);
+     assert.equal(settledRecovery.state,'satisfied');
+     assert.equal(settledRecovery.satisfiedCommunicationId,recoveryMessages[0].communicationEventId);
+     assert.equal(coordination.requiredReplyObligationsForRun(mutationRun)[0].state,'superseded');
+     assert.equal(detail.messages.filter(m=>m.authorAgentId===agentId&&m.text===stale).length,0);
+     assert.equal(acknowledged.all(withdrawnRecoveryId).length,1);
+     assert.equal(acknowledged.all(mutationSend.deliveryId).length,1);
+     assert.equal(acknowledged.all(delivery.deliveryId).length,1);
+     assert.equal(store.sqlite.prepare("SELECT count(*) n FROM memory_exposure_runs WHERE agent_id=? AND assistant_retirement_json IS NOT NULL")
+      .get(agentId).n,1,'the original mutation was never repeated');
+     t.diagnostic(JSON.stringify({freshAcknowledged:fresh.length,originalAcknowledged:1,originalReplyRecoveryAcknowledged:1}));
+    }
     const privateHistory=store.getAgentPrivateContextSourcePage(agentId,{
      scope:'current_chat',conversationId:chatId,limit:20,includeAuthoredBroadcasts:true,
     });
     assert.equal(privateHistory.items.filter(row=>row.text===verifiedReply).length,1,'one canonical reply reports the verified current state');
-    assert.equal((await turns()).length,3,'the retry key and restart do not duplicate a provider turn');
+    if(!queued&&!withdrawnRecoveryId)assert.equal((await turns()).length,nextTurn,'the retry key and restart do not duplicate a provider turn');
     assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM prompt_injection_members members
       JOIN scheduler_prompt_injections input ON input.id=members.injection_id
       WHERE members.activation_id=? AND input.kind='turn' AND input.state='acknowledged'`).get(delivery.deliveryId).n,1);
-    if(engine==='codex'&&exposed&&operation==='update'){
+    if(queued){
+     const subsequent=await until(async()=>(await turns())[nextTurn],'second queued input after startup recovery',20000);
+     nextTurn++;
+     assert.equal(sessionOf(subsequent),sessionOf(recall));
+     assert.ok(JSON.stringify(subsequent).includes('Confirm the independent queued question after recovery.'));
+     assert.ok(!JSON.stringify(subsequent).includes(original));
+     await reply('I confirmed the second queued question.');
+     assert.equal((await turns()).length,nextTurn);
+     assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM prompt_injection_members members
+       JOIN scheduler_prompt_injections input ON input.id=members.injection_id
+       WHERE members.activation_id=? AND input.kind='turn' AND input.state='acknowledged'`).get(queued.deliveryId).n,1);
+     if(dueCallback){
+      const submitted=store.sqlite.prepare(`SELECT m.activation_id FROM prompt_injection_members m
+       JOIN scheduler_prompt_injections i ON i.id=m.injection_id JOIN scheduler_runs r ON r.id=i.run_id
+       WHERE m.activation_id IN (?,?,?) AND i.kind='turn' AND i.state='acknowledged'
+       ORDER BY r.fencing_token`).all(delivery.deliveryId,queued.deliveryId,dueCallback);
+      assert.deepEqual(submitted.slice(0,2).map(row=>row.activation_id),[delivery.deliveryId,queued.deliveryId]);
+      t.diagnostic(JSON.stringify({acknowledged:submitted.map(row=>row.activation_id),callback:dueCallback}));
+      return;
+     }
+     await send('Forget the updated fictional ferry preference.');
+     const forgetTurn=await until(async()=>(await turns())[nextTurn],'forget in the recovered generation',20000);
+     nextTurn++;
+     assert.equal(sessionOf(forgetTurn),sessionOf(recall));
+     assert.equal((await invoke('forget',{chunk_id:mutation.chunk_id,destination:'chat'})).deleted,true);
+     await reply('I forgot the updated preference.');
+     await send('Check for the forgotten preference and answer the unrelated question.');
+     const afterForget=await until(async()=>(await turns())[nextTurn],'fresh ordinary input after forget',20000);
+     nextTurn++;
+     assert.notEqual(sessionOf(afterForget),sessionOf(forgetTurn));
+     assert.ok(!JSON.stringify(afterForget).includes(revised));
+     assert.equal((await invoke('get',{chunk_id:mutation.chunk_id,source:'chat'})).found,false);
+     await reply('The preference is absent. The unrelated answer is four.');
+     assert.equal((await turns()).length,nextTurn);
+    }
+    if(checkPassive){
      const newNote='A newly authored passive note after recovery.';
      const laterDelivery=await publishPassive(newNote);
      await f.reopen();

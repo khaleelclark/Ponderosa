@@ -62,3 +62,20 @@ yield at resource start lets stop fence fresh Script and notification claims;
 claim and dispatch boundaries also check stop. Outstanding resource jobs drain
 at stop alongside installation/resource shutdown and active process cleanup.
 Resource failures remain retained and surface through later ticks and stop.
+
+## Assistant conversation and task follow-up
+
+An ordinary Assistant Send waits for the next eligible turn. The scheduler
+then gives queued conversation precedence over routine task watches and result
+callbacks for that Assistant. The current Run can reach its safe boundary and
+scheduler capacity and context admission still govern the next turn.
+
+After four consecutive foreground turns for the same Assistant Agent, Project
+and Chat, an eligible routine callback already due when the burst began can run
+before the next queued foreground turn. A completed or failed provider turn
+counts when the provider acknowledged its human input. Failures before submission
+do not count. A due callback makes this opportunity available. Eligible urgent
+coordination in the same scope can take it ahead of the routine callback, in its
+own Run. Work fenced to an interrupted provider generation stays queued.
+Ordinary human input and exact Decisions keep their native admission ordering.
+Tasks and continuations keep their original receipts. [Lease selection](../packages/agents/src/coordination-v3-scheduler-lease-authority.ts)

@@ -12,7 +12,7 @@ import {matchesTextReplyRoute,matchesRequestTextReplyRoute,type ReplySource} fro
 
 type Source={agentId:string;conversationId:string;sourceId:string;sent?:ReplySource;request?:{id:string;state:CoordinationRequestState}};
 type Canonical={replyStream?:ReplyStreamCorrelation;authorAgentId?:string;actorId?:string;executionId?:string;conversationId?:string;communicationIntent?:string;collaborationRecipients?:Array<{id:string}>};
-type Observed={owner:string;source:Source;reply?:VoiceReplySnapshot;exposure?:VoiceReplyStatus['memoryExposure'];blocked?:'authority'|'access';error?:unknown;success:boolean;settled?:boolean;authorityRun?:string;attempt?:ReturnType<typeof sourceAttempt>;refresh():Promise<void>;retry():Promise<void>;close():void};
+type Observed={owner:string;source:Source;reply?:VoiceReplySnapshot;exposure?:VoiceReplyStatus['memoryExposure'];blocked?:'authority'|'access';error?:unknown;success:boolean;settled?:boolean;authorityRun?:string;invalidatedRuns?:Set<string>;attempt?:ReturnType<typeof sourceAttempt>;refresh():Promise<void>;retry():Promise<void>;close():void};
 export const replyPresentationKey=(binding:ReplyStreamCorrelation,agentId:string)=>`reply:${JSON.stringify([binding.streamId,binding.sourceId,binding.runId,binding.fence,agentId,binding.steeringInjectionId])}`;
 const snapshotBinding=(reply:VoiceReplySnapshot):ReplyStreamCorrelation=>({streamId:reply.streamId,sourceId:reply.messageId,runId:reply.runId,fence:reply.fence,...(reply.steeringInjectionId?{steeringInjectionId:reply.steeringInjectionId}:{})});
 const sourceKey=(source:Source)=>JSON.stringify([source.conversationId,source.sourceId,source.agentId,Boolean(source.request)]);
@@ -59,7 +59,7 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
    const key=sourceKey(source),existing=entries.current.get(key);
    const run=expectedRun(source);
    const attempt=sourceAttempt(source);
-   const entry:Observed=existing?.owner===owner&&!changedAttempt(existing.attempt,attempt,existing.reply)&&(!run||!existing.authorityRun||run===existing.authorityRun)?existing:{owner,source,success:false,refresh:async()=>{},retry:async()=>{},close:()=>{}};
+   const entry:Observed=existing?.owner===owner&&!changedAttempt(existing.attempt,attempt,existing.reply)&&(!run||!existing.authorityRun||run===existing.authorityRun)?existing:{owner,source,invalidatedRuns:existing?.owner===owner?existing.invalidatedRuns:undefined,success:false,refresh:async()=>{},retry:async()=>{},close:()=>{}};
    entry.authorityRun=run??entry.authorityRun;entry.attempt=attempt;
    entry.source=source;entries.current.set(key,entry);owned.push(entry);
    if(!sourceAllowed(source,Boolean(entry.reply))){if(entry.reply){entry.reply=undefined;entry.blocked='authority';render();}continue;}
@@ -86,6 +86,8 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
      const liveSource=current.current.sources.find(item=>sourceKey(item)===key);
      if(!liveSource||changedAttempt(entry.attempt,sourceAttempt(liveSource),entry.reply)||!sourceAllowed(liveSource,Boolean(entry.reply))){invalidate();return;}
      const run=expectedRun(liveSource),next=status.reply,context=status.memoryExposure;
+     const invalidatedRuns=entry.invalidatedRuns;
+     if(invalidatedRuns&&[status.runId,next?.runId,context?.runId].some(id=>id!==undefined&&invalidatedRuns.has(id)))return;
      entry.error=undefined;entry.success=true;
      if(status.messageId!==source.sourceId||run&&status.runId&&status.runId!==run){rejectSnapshot();return;}
      if(['failed','cancelled','outcome_unknown'].includes(status.runStatus??'')||context?.state==='invalid'||next?.state==='failed'||next?.failureReason==='context_changed'){invalidate();return;}
@@ -190,8 +192,15 @@ function useReplyStreams(projectId:string,owner:string,sources:Source[],canonica
     const hint = (raw as CustomEvent<Extract<WorkspaceEvent, { type: 'agent_event' }>>).detail;
     if (!hint) return wake();
     if (hint.agentId !== source.agentId || hint.projectId !== projectId) return;
-    if (hint.eventType === 'session_reset' || hint.eventType === 'memory_changed') invalidate();
-    else wake();
+    if (hint.eventType === 'session_reset') return invalidate();
+    if (hint.eventType === 'memory_changed') {
+     if (!hint.executionId) return invalidate();
+     // Remember the withdrawal even while an earlier status read is in flight.
+     (entry.invalidatedRuns??=new Set()).add(hint.executionId);
+     if (hint.executionId === entry.authorityRun) return invalidate();
+     if (entry.authorityRun) return;
+    }
+    wake();
    };
    window.addEventListener('ponderosa:reply-hint', onHint);
    entry.close=()=>{disposed=true;live?.close();live=undefined;controller.abort();clearTimeout(scheduled);window.removeEventListener('ponderosa:reply-hint', onHint);};

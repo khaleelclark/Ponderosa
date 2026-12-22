@@ -31,6 +31,22 @@ The accepted-session event selects that record. Old capability tokens, credentia
 and callback closures are never stored in the retained contract. Legacy sessions
 without this record cannot be reconstructed from current settings or Chat.
 
+## Assistant admission after a private memory change
+
+An eligible private Chat memory update or forget records an exact retirement
+receipt. Before admitting the next eligible saved Assistant input, the managed
+context transition walks verified provider rollover ancestry and checks each
+generation's exposure receipts and current authorization. The exception applies
+to the exact retired source and previously disclosed version. A missing receipt,
+an unrelated version change or revoked access holds the saved input with its
+available reason. The transition rechecks the retained proof at reservation.
+
+The replacement context excludes material covered by the retirement while the
+same Assistant Agent and Chat keep their history. The transition works from the
+original eligible input in queue order. A retained-memory hold is separate from
+the explicit recovery of an unknown provider outcome described above. Inspect
+the held input and use its supported continuation when offered. [Retained proof](../apps/server/src/local-memory.ts) · [Admission](../apps/server/src/context-transition-admission.ts)
+
 ## Workspace guidance and profile changes
 
 Changing global instructions or the operator display name/handle retains the

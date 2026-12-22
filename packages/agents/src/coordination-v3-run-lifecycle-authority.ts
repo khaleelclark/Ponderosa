@@ -4,7 +4,7 @@ import { requireBranchGuidanceSubmission } from "./branch-guidance-authority.js"
 import { currentRequestAttachmentSql } from "./coordination-v3-request-lineage.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { requireBranchScheduleInjectionEligible } from "./coordination-v3-branch-schedule.js";
-import { transitionUnsubmittedActivationSql } from "./coordination-v3-transition-unsubmitted.js";
+import { assistantMemoryRefreshUnsubmittedSql, transitionUnsubmittedActivationSql } from "./coordination-v3-transition-unsubmitted.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
@@ -87,7 +87,8 @@ export class CoordinationV3RunLifecycleAuthority {
       const run = this.support.getFencedRun(runId, fencingToken);
       const packet = this.sqlite.prepare("SELECT 1 FROM provider_inputs WHERE scheduler_run_id=? LIMIT 1").get(runId);
       const preparedContinuation = continuationWorkerId !== undefined && run.status === "running" &&
-        run.lease_owner === continuationWorkerId && run.context_disposition === "continued_session" &&
+        run.lease_owner === continuationWorkerId && (run.context_disposition === "continued_session" ||
+          this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run WHERE run.id=? AND ${assistantMemoryRefreshUnsubmittedSql('run')}`).get(runId)) &&
         !run.side_effects_fenced_at && packet && !this.sqlite.prepare(`
           SELECT 1 FROM context_rollovers WHERE state IN ('requested','handoff_committed','session_retiring','continuation_ready')
             AND (source_run_id=? OR replacement_run_id=? OR continuation_activation_id IN

@@ -11,12 +11,14 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
 
  if(emitVoiceContextUsage)script=script.replace("if(instruction.releaseVoice && heldVoice){", "if(instruction.releaseVoice && heldVoice){emit({method:'thread/tokenUsage/updated',params:{...heldVoice,tokenUsage:{total:{totalTokens:1200},last:{totalTokens:1200},modelContextWindow:200000}}});");
 
+ script=script.replace("   result={thread", "   if(m.method==='thread/start'&&fs.existsSync(command+'.fail-start')){fs.unlinkSync(command+'.fail-start');emit({id:m.id,error:{code:-32000,message:'Controlled failure before fresh native turn'}});return;}\n   result={thread");
  if(uniqueThreads){
   script=script.replace("let heldThread, heldVoice, accountReads=0, lastTool;","let heldThread, heldVoice, accountReads=0, lastTool, currentThread='inert-reviewed-thread';");
   script=script.replaceAll("'inert-reviewed-thread'","currentThread");
   script=script.replace("lastTool, currentThread=currentThread;","lastTool, currentThread='inert-reviewed-thread';");
   script=script.replace("result={thread:{id:m.method==='thread/resume'", "currentThread=m.method==='thread/resume'?m.params.threadId:(()=>{let n=0;try{n=Number(fs.readFileSync(command+'.threads','utf8'));}catch{} fs.writeFileSync(command+'.threads',String(++n));return 'inert-reviewed-thread-'+n;})();\n   result={thread:{id:m.method==='thread/resume'");
  }
+ script=script.replace("   if(process.env.INERT_CODEX_HOLD_THREAD", "   if(m.method==='thread/start'&&fs.existsSync(command+'.hold-start')){fs.unlinkSync(command+'.hold-start');heldThread={id:m.id,result};return;}\n   if(process.env.INERT_CODEX_HOLD_THREAD");
  script=script.replace(" if(instruction.tool){", " if(instruction.partialAnswer){const base={threadId:"+(uniqueThreads?"currentThread":"'inert-reviewed-thread'")+",turnId:'inert-reviewed-turn'};emit({method:'item/started',params:{...base,item:{type:'agentMessage',id:'partial-answer',phase:'commentary',text:''}}});emit({method:'item/agentMessage/delta',params:{...base,itemId:'partial-answer',delta:instruction.partialAnswer}});emit({method:'item/completed',params:{...base,item:{type:'agentMessage',id:'partial-answer',phase:'commentary',text:instruction.partialAnswer}}});}\n if(instruction.tool){");
  script=script.replace(" if(instruction.tool){", " if(instruction.answer){const base={threadId:"+(uniqueThreads?"currentThread":"'inert-reviewed-thread'")+",turnId:'inert-reviewed-turn'};emit({method:'item/started',params:{...base,item:{type:'agentMessage',id:'answer',phase:'final_answer',text:''}}});emit({method:'item/agentMessage/delta',params:{...base,itemId:'answer',delta:instruction.answer}});emit({method:'item/completed',params:{...base,item:{type:'agentMessage',id:'answer',phase:'final_answer',text:instruction.answer}}});emit({method:'thread/tokenUsage/updated',params:{...base,tokenUsage:{total:{totalTokens:1200},last:{totalTokens:1200},modelContextWindow:200000}}});emit({method:'turn/completed',params:{threadId:base.threadId,turn:{id:'inert-reviewed-turn',status:'completed'}}});}\n if(instruction.tool){");
  script=script.replace(" if(instruction.tool){", " if(instruction.workResult){const base={threadId:"+(uniqueThreads?"currentThread":"'inert-reviewed-thread'")+",turnId:'inert-reviewed-turn'};emit({method:'item/completed',params:{...base,item:{type:'commandExecution',id:'synthetic-private-work',command:'synthetic-inspection',aggregatedOutput:instruction.workResult,exitCode:0}}});emit({method:'thread/tokenUsage/updated',params:{...base,tokenUsage:{total:{totalTokens:1200},last:{totalTokens:1200},modelContextWindow:200000}}});}\n if(instruction.tool){");
@@ -34,6 +36,19 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
  script=script.replace("record({toolResponse:m});","record({toolResponse:m});if(keepTurnOpen)return;")
   .replace("accountReads=0, lastTool, currentTurn","accountReads=0, keepTurnOpen=false, lastTool, currentTurn")
   .replace("lastTool=instruction.tool","lastTool=instruction.tool;keepTurnOpen=Boolean(instruction.keepTurnOpen)");
+ script=script.replace("instruction.answer||instruction.partialAnswer", "instruction.replyFragment||instruction.answer||instruction.partialAnswer");
+ script=script.replace(" if(instruction.tool){", ` if(instruction.replyFragment){
+  const {kind,text}=instruction.replyFragment,base={threadId:${uniqueThreads?"currentThread":"'inert-reviewed-thread'"},turnId:currentTurn};
+  const item={type:'agentMessage',id:'native-text-item',phase:'final_answer',text};
+  if(kind==='start')emit({method:'item/started',params:{...base,item}});
+  if(kind==='delta')emit({method:'item/agentMessage/delta',params:{...base,itemId:item.id,delta:text}});
+  if(kind==='complete'){
+   emit({method:'item/completed',params:{...base,item}});
+   emit({method:'turn/completed',params:{...base,turn:{id:currentTurn,status:'completed'}}});
+  }
+ }
+ if(instruction.tool){`);
+
  if(recordCwd)script=script.replace("readline.createInterface", "record({launchCwd:process.cwd()});\nreadline.createInterface");
  await writeFile(bin,'#!'+process.execPath+'\n'+'process.env.INERT_CODEX_LOG='+JSON.stringify(log)+';process.env.INERT_CODEX_COMMAND='+JSON.stringify(command)+';process.env.INERT_CODEX_HOLD_THREAD='+JSON.stringify(holdThreadStart?'1':'0')+';process.env.INERT_CODEX_HOLD_ACCOUNT='+JSON.stringify(holdSecondAccountRead?'1':'0')+';process.env.INERT_CODEX_MODELS='+JSON.stringify(advertiseModels?'1':'0')+';process.env.INERT_CODEX_MISMATCH_RESUME='+JSON.stringify(mismatchedResume?'1':'0')+';process.env.INERT_CODEX_REJECT_MODEL='+JSON.stringify(rejectChangedModelTurn?'1':'0')+';process.env.INERT_CODEX_HOLD_RESUME='+JSON.stringify(holdResume?'1':'0')+';process.env.INERT_CODEX_VOICE='+JSON.stringify(emitVoiceReply?'1':'0')+';process.env.INERT_CODEX_HOLD_MEMORY='+JSON.stringify(holdMemoryCompletion?'1':'0')+';process.env.INERT_CODEX_HOLD_HISTORY='+JSON.stringify(holdHistoryCompletion?'1':'0')+';process.env.INERT_CODEX_HOLD_IMPORT='+JSON.stringify(holdImportCompletion?'1':'0')+';process.env.INERT_CODEX_HOLD_VOICE='+JSON.stringify(holdVoiceCompletion?'1':'0')+';process.env.INERT_CODEX_HOLD_REPLACEMENT='+JSON.stringify(holdReplacementStart?'1':'0')+';\n'+script);
  await chmod(bin,0o700);
@@ -43,9 +58,13 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
   async sendTool(tool,args,options={}){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({tool,arguments:args,...options}));await rename(temporary,command);},
   async sendPartialAnswer(partialAnswer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({partialAnswer,threadId}));await rename(temporary,command);},
   async sendWorkResult(workResult){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({workResult}));await rename(temporary,command);},
+  async replyFragment(kind,text){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({replyFragment:{kind,text}}));await rename(temporary,command);},
   async sendAnswer(answer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({answer,threadId}));await rename(temporary,command);},
   async releaseThread(){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({releaseThread:true}));await rename(temporary,command);},
   async holdAccountRead(ordinal){await writeFile(command+'.hold-account',String(ordinal));},
+  async failNextThreadStart(){await writeFile(command+'.fail-start','1');},
+  async holdNextThreadStart(){await writeFile(command+'.hold-start','1');},
+  async threadStartHeld(){try{await readFile(command+'.hold-start');return false;}catch(error){if(error.code==='ENOENT')return true;throw error;}},
   async accountReadHeld(){try{await readFile(command+'.hold-account');return false;}catch(error){if(error.code==='ENOENT')return true;throw error;}},
   async releaseVoice(){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({releaseVoice:true}));await rename(temporary,command);},
  };

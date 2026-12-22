@@ -46,7 +46,7 @@ import { useAgentStream } from "../hooks/useAgentStream";
 import { useReportWorkspaceRefresh } from "./WorkspaceRefreshContext";
 import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import { agentIdForMentionHandle } from "../mentions";
-import { chatStateKey, readChatState, writeChatState } from "../chatState";
+import { chatStateKey, readChatScrollPosition, readChatState, writeChatState } from "../chatState";
 import {
   highlightFocusedMessage,
   projectedMessageIdForFocus,
@@ -169,6 +169,7 @@ export function AgentDetail({
   const [olderMessages, setOlderMessages] = useState<MessagePageState>();
   const [olderTelemetry, setOlderTelemetry] = useState<TelemetryPageState>({});
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderLoad = useRef(false);
   const [olderChatError, setOlderChatError] = useState<string>();
   const [olderTelemetryError, setOlderTelemetryError] = useState<string>();
   const focusedTelemetryRef = useRef<string>();
@@ -626,9 +627,10 @@ export function AgentDetail({
     const telemetryStreams = (
       ["runOutput", "activity", "runs"] as const
     ).filter(stream => detail?.telemetryHistory?.[stream]?.hasMore);
-    if ((!loadMessages && telemetryStreams.length === 0) || loadingOlder) {
+    if ((!loadMessages && telemetryStreams.length === 0) || olderLoad.current) {
       return;
     }
+    olderLoad.current = true;
     setLoadingOlder(true);
     try {
       const loaded = await loadRetainedData(
@@ -653,6 +655,10 @@ export function AgentDetail({
       if (!loaded) return;
       const [messagePage, telemetryPages] = loaded;
       if (messagePage) {
+        if (messagePage.history?.hasMore && messagePage.history.cursor === messageCursor) {
+          setOlderChatError("Older Agent history did not advance. Please retry.");
+          return;
+        }
         setOlderMessages(current =>
           mergeMessagePage(
             current,
@@ -670,6 +676,7 @@ export function AgentDetail({
         );
       }
     } finally {
+      olderLoad.current = false;
       setLoadingOlder(false);
     }
   }, [
@@ -678,8 +685,28 @@ export function AgentDetail({
     detail?.telemetryHistory,
     detail?.history?.cursor,
     detail?.history?.hasMore,
-    loadingOlder,
   ]);
+
+  const savedReadingAnchor = useMemo(() => readChatScrollPosition(chatStateKey("scroll", `agent.${agentId}`)).anchor, [agentId]);
+  const readingRestore = useRef<{owner: string; cursor?: string; done?: boolean}>({owner:agentId});
+  if (readingRestore.current.owner !== agentId) readingRestore.current = {owner:agentId};
+  const readingCursor = detail?.history?.cursor;
+  const restoringReadingAnchor = Boolean(tab === "chat" && savedReadingAnchor?.messageId.startsWith("message-") &&
+    !readingRestore.current.done && !focusMessageId && !focusTelemetry && !olderChatError &&
+    detail?.history?.hasMore && readingCursor &&
+    !detail.messages.some(message => `message-${message.id}` === savedReadingAnchor.messageId ||
+      (savedReadingAnchor.orderKey && message.createdAt < savedReadingAnchor.orderKey)));
+
+  useEffect(() => {
+    if (tab !== "chat" || !detail || readingRestore.current.done) return;
+    if (!restoringReadingAnchor || !readingCursor) {
+      readingRestore.current.done = true;
+      return;
+    }
+    if (loadingOlder || readingRestore.current.cursor === readingCursor) return;
+    readingRestore.current.cursor = readingCursor;
+    void loadOlderCombinedTimeline();
+  }, [detail, loadOlderCombinedTimeline, loadingOlder, readingCursor, restoringReadingAnchor, tab]);
 
   const agentIdForHandle = useCallback(
     (handle: string): string | undefined =>
@@ -726,7 +753,8 @@ export function AgentDetail({
     const streams = telemetryStreamsForTab(tab).filter(
       stream => detail?.telemetryHistory?.[stream]?.hasMore,
     );
-    if (!detail || streams.length === 0 || loadingOlder) return;
+    if (!detail || streams.length === 0 || olderLoad.current) return;
+    olderLoad.current = true;
     setLoadingOlder(true);
     try {
       const pages = await loadRetainedData(
@@ -746,6 +774,7 @@ export function AgentDetail({
         pages.reduce((state, page) => mergeTelemetryPage(state, page), current),
       );
     } finally {
+      olderLoad.current = false;
       setLoadingOlder(false);
     }
   };
@@ -1074,6 +1103,7 @@ export function AgentDetail({
         agentIdForHandle={agentIdForHandle}
         chatPreviewScope={chatPreviewScope}
         loadingOlder={loadingOlder}
+        readingPosition={{ anchor: savedReadingAnchor, loading: restoringReadingAnchor }}
         olderChatError={olderChatError}
         olderTelemetryError={olderTelemetryError}
         hasOlderTelemetry={hasOlderTelemetry}

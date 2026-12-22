@@ -1,4 +1,5 @@
 import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
+import { assistantMemoryRefreshUnsubmittedSql } from "./coordination-v3-transition-unsubmitted.js";
 import { assertCanonicalRefreshDispatch, canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
@@ -9,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { CoordinationRequestState } from "@ponderosa/core";
 import { stableJson } from "./coordination-v3-canonical-json.js";
+import { PRIORITY } from "./coordination-v3-activation.js";
 import { interruptedProviderSwitchSourceIds, openWorkerQuestionSql, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
 import type { CoordinationV3ActivationLifecycleAuthority } from "./coordination-v3-activation-lifecycle-authority.js";
 import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
@@ -36,6 +38,18 @@ const assistantTaskWakeEligible = (alias: string) => `(${alias}.kind <> 'assista
     AND task.wake_activation_id=${alias}.id AND task.project_id=${alias}.project_id AND task.agent_id=${alias}.agent_id
     AND ${alias}.scope_key='conversation:'||task.conversation_id AND task.state IN ('open','waiting')
 ))`;
+
+const assistantForegroundSql = (alias: string) =>
+  `${alias}.kind='human_message' AND json_extract(${alias}.payload_json,'$.assistantForegroundInput')=1`;
+
+const routineCallbackSql = (alias: string) =>
+  `(${alias}.kind IN ('assistant_task_watch','coordination_outcome') OR ${alias}.kind GLOB 'coordination_join_*')`;
+
+const decisionResponseSql = `a.kind='human_message' AND json_type(a.payload_json,'$.decision')='object'`;
+const urgentCoordinationSql = `a.priority>=${PRIORITY.urgent}
+  AND (a.kind='urgent_message' OR a.kind GLOB 'coordination_*')
+  AND NOT ${routineCallbackSql('a')}`;
+const foregroundBurst = 4;
 
 // A replacement opened to unblock a worker first delivers the exact question.
 const settingsQuestionTargetSql = `(SELECT wake.id FROM activation_sources binding
@@ -76,10 +90,10 @@ export class CoordinationV3SchedulerLeaseAuthority {
    * accounting rather than replaying its exact Activation. */
   canRetryUninjectedRun(runId: string): boolean {
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run WHERE run.id=?
-      AND run.prompt_injection_state='not_injected' AND run.started_at IS NULL
+      AND ((run.prompt_injection_state='not_injected' AND run.started_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM provider_inputs WHERE scheduler_run_id=run.id)
       AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections WHERE run_id=run.id
-        AND state NOT IN ('pending','cancelled'))`).get(runId));
+        AND state NOT IN ('pending','cancelled'))) OR ${assistantMemoryRefreshUnsubmittedSql('run')})`).get(runId));
   }
 
   recoverOrphanedRuns(
@@ -181,7 +195,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
   /** Read-only preview of the same eligibility query used by leaseNextRun.
    * A later lease may differ after asynchronous work or expiry recovery. */
   peekNextRunnable(input: { now?: string; excludedAgentIds?: readonly string[] } = {}):
-    { activationId:string; agentId:string; projectId:string; scopeKey:string } | undefined {
+    { activationId:string; agentId:string; projectId:string; scopeKey:string; relief?: "routine" | "urgent" } | undefined {
     const now=input.now ?? new Date().toISOString();
     const excludedAgentIds=[...new Set(input.excludedAgentIds ?? [])];
     const branchTables=branchInstallationTables(this.sqlite);
@@ -191,8 +205,15 @@ export class CoordinationV3SchedulerLeaseAuthority {
     for (;;) {
       const excludedClause=excludedAgentIds.length
         ? `AND a.agent_id NOT IN (${excludedAgentIds.map(()=>'?').join(', ')})` : '';
-      const candidate = this.sqlite.prepare(`
-        SELECT a.id activation_id, a.agent_id, a.project_id, a.scope_key
+      type Candidate = {activation_id:string; agent_id:string; project_id:string; scope_key:string;
+        foreground:number; routine:number; urgent:number};
+      const select = (relief?: {candidate:Candidate; readySince:string}) => {
+        const statement = this.sqlite.prepare(`
+        SELECT a.id activation_id, a.agent_id, a.project_id, a.scope_key,
+          (${assistantForegroundSql('a')} AND a.priority=${PRIORITY.human} AND NOT EXISTS (
+            SELECT 1 FROM activation_sources source WHERE source.activation_id=a.id
+              AND source.source_kind IN ('settings_transition_retry_pending','reviewed_steering','decision_ack_recovery')
+          )) foreground, ${routineCallbackSql('a')} routine, (${urgentCoordinationSql}) urgent
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
           AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
@@ -285,27 +306,81 @@ export class CoordinationV3SchedulerLeaseAuthority {
             WHERE r.agent_id = a.agent_id
               AND r.status IN ('leased', 'running')
           )
-        ORDER BY a.priority DESC, a.created_at, a.rowid
-        LIMIT 1
-      `).get(now, now, ...excludedAgentIds, now) as {
-        activation_id: string;
-        agent_id: string;
-        project_id: string;
-        scope_key: string;
-      } | undefined;
-      if (!candidate) return undefined;
-      const next = {activationId:candidate.activation_id, agentId:candidate.agent_id,
-        projectId:candidate.project_id, scopeKey:candidate.scope_key};
-      try {
-        assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
-          ...next, activationIds: [next.activationId],
-        });
-        return next;
-      } catch {
-        // An invalid review must not block unrelated Agents' eligible work.
-        excludedAgentIds.push(next.agentId);
+          ${relief ? `AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+            AND ((${routineCallbackSql('a')} AND a.available_at<=?) OR (${decisionResponseSql}) OR (${urgentCoordinationSql}))` : ''}
+        -- Older durable watches still carry the previous priority of 105.
+        ORDER BY ${relief ? `CASE WHEN ${decisionResponseSql} THEN 0 WHEN urgent THEN 1 ELSE 2 END, CASE WHEN urgent THEN a.priority ELSE 0 END DESC` :
+          `CASE WHEN a.kind='assistant_task_watch' THEN MIN(a.priority,${PRIORITY.satisfied}) ELSE a.priority END DESC`},
+          a.created_at, a.rowid
+        ${relief ? '' : 'LIMIT 1'}
+        `);
+        const params = [now, now, ...excludedAgentIds, now];
+        if (relief) {
+          const {candidate,readySince} = relief;
+          return statement.iterate(...params,candidate.agent_id,candidate.project_id,candidate.scope_key,readySince) as Iterable<Candidate>;
+        }
+        const first = statement.get(...params) as Candidate | undefined;
+        return first ? [first] : [];
+      };
+      const [first] = select();
+      if (!first) return undefined;
+      const readySince = first.foreground ? this.assistantForegroundBurstStart(first.agent_id,first.project_id,first.scope_key) : undefined;
+      let relief: Candidate | undefined;
+      if (readySince) {
+        const historicalSources = new Set(interruptedProviderSwitchSourceIds(this.sqlite,first.agent_id,first.project_id,first.scope_key));
+        let urgent: Candidate | undefined;
+        for (const alternate of select({candidate:first,readySince})) {
+          if (wakesInterruptedProviderWork(this.sqlite,alternate.activation_id,historicalSources)) continue;
+          if (alternate.routine) {
+            relief = urgent ?? alternate;
+            break;
+          }
+          // Exact Decisions keep their ordinary admission order.
+          if (!alternate.urgent) break;
+          urgent ??= alternate;
+        }
       }
+      for (const candidate of relief ? [relief,first] : [first]) {
+        const next = {activationId:candidate.activation_id, agentId:candidate.agent_id,
+          projectId:candidate.project_id, scopeKey:candidate.scope_key,
+          ...(candidate === relief ? {relief: candidate.urgent ? "urgent" as const : "routine" as const} : {})};
+        try {
+          assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
+            ...next, activationIds: [next.activationId],
+          });
+          return next;
+        } catch {
+          // A stale review cannot take an eligible turn away.
+        }
+      }
+      excludedAgentIds.push(first.agent_id);
     }
+  }
+
+  /** The recent fenced Runs give a durable, bounded fairness budget. Only
+   * a callback already due at the start can use the slot. An acknowledged
+   * provider failure still used a foreground turn. */
+  private assistantForegroundBurstStart(agentId:string, projectId:string, scopeKey:string): string | undefined {
+    // Once a memory mutation retires a generation, the next ordinary human
+    // input must reach existing refresh admission before routine callbacks.
+    const recent = this.sqlite.prepare(`
+      WITH recent AS (
+        SELECT id,project_id,scope_key,status,created_at FROM scheduler_runs
+        WHERE agent_id=? ORDER BY fencing_token DESC LIMIT ${foregroundBurst}
+      )
+      SELECT MIN(run.created_at) readySince FROM recent run
+      WHERE run.project_id=? AND run.scope_key=? AND run.status IN ('completed','failed')
+        AND NOT EXISTS (SELECT 1 FROM memory_exposure_runs memory WHERE memory.run_id=run.id
+          AND memory.assistant_retirement_json IS NOT NULL)
+        AND EXISTS (
+          SELECT 1 FROM scheduler_prompt_injections injection
+          JOIN agent_activations input ON input.id=json_extract(injection.activation_ids_json,'$[0]')
+          WHERE injection.run_id=run.id AND injection.sequence=0 AND injection.state='acknowledged'
+            AND ${assistantForegroundSql('input')}
+        )
+      HAVING COUNT(*)=${foregroundBurst}
+    `).get(agentId,projectId,scopeKey) as {readySince:string}|undefined;
+    return recent?.readySince;
   }
 
   leaseNextRun(input: {
@@ -340,6 +415,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         SELECT a.* FROM agent_activations a
         WHERE agent_id = ? AND scope_key = ?
           AND state IN ('pending', 'retry_pending') AND available_at <= ?
+          ${candidate.relief === "routine" ? `AND ${routineCallbackSql('a')}` : ''}
           AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
@@ -476,7 +552,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const candidateIsReviewedSteering = isReviewedSteering(queuedActivations[0]!);
       const historicalSources=new Set(interruptedProviderSwitchSourceIds(this.sqlite,candidate.agentId,candidate.projectId,candidate.scopeKey));
       if(wakesInterruptedProviderWork(this.sqlite,candidate.activationId,historicalSources)) return undefined;
-      const activations = guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || isRecoveredDecision(queuedActivations[0]!) || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
+      const activations = candidate.relief === "urgent" || guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || isRecoveredDecision(queuedActivations[0]!) || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
         ? [queuedActivations[0]!]
         : queuedActivations
           .filter((activation) =>

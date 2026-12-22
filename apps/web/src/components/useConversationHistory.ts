@@ -63,6 +63,7 @@ export function useConversationHistory(
     historySnapshot.current = { conversationId, activeView, olderMain, olderCollaboration };
   }, [conversationId, activeView, olderMain, olderCollaboration, historySnapshot]);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderLoad = useRef(false);
   const [olderError, setOlderError] = useState<string>();
   useEffect(() => setOlderError(undefined), [activeView, conversationId]);
 
@@ -165,7 +166,8 @@ export function useConversationHistory(
       collaborationQuery.data?.operationHistory?.hasMore ?? false,
   };
   const loadOlderHistory = async () => {
-    if (loadingOlder) return;
+    if (olderLoad.current) return;
+    olderLoad.current = true;
     setLoadingOlder(true);
     try {
       await loadRetainedData(async () => {
@@ -221,6 +223,7 @@ export function useConversationHistory(
         }
       }, setOlderError, "Older Chat history could not be loaded.");
     } finally {
+      olderLoad.current = false;
       setLoadingOlder(false);
     }
   };

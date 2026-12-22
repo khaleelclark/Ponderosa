@@ -81,6 +81,22 @@
       "origin": "Cold cache credit, hard-limit and pressure holds, and automatic queued recovery"
     },
     {
+      "path": "tests/chats/assistant-foreground-fairness.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; disposable scheduler state",
+      "origin": "Assistant callback fairness respects interrupted provider lineage, acknowledged failures, and urgent coordination"
+    },
+    {
+      "path": "tests/chats/assistant-foreground-priority.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; optional mounted mode needs built web and local Chrome",
+      "origin": "Assistant foreground lease ordering and durable follow-through under concurrent worker load"
+    },
+    {
       "path": "tests/chats/assistant-foreground-waits.test.mjs",
       "feature": "chats",
       "lane": "server",
@@ -430,6 +446,13 @@
       "testBodiesSha256": "a19f7f4df02720c7fcc8fed219845941d3ce41469ae35979ce10c025f870ea98",
       "beforeSha256": "cfb958d55621ee9932ad303a8f029e153a03d013fdeb1aa73d770a710dd31f25",
       "afterSha256": "245936b4484919a329ff4793520ba0d59ba9664871d9b550f6058d566bec6ce4"
+    },
+    {
+      "path": "tests/chats/native-text-publication.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and native provider adapters, inert Codex and Claude, isolated Chroma and offline memory models"
     },
     {
       "oldPath": "apps/server/test/messaging.test.mjs",
@@ -1443,6 +1466,14 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, built native server workspaces; disposable state; no provider account",
       "origin": "Assistant native deadlines, replacement fencing, restart and result deduplication"
+    },
+    {
+      "path": "tests/branches/assistant-correction-choices.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native server workspaces; no provider account",
+      "origin": "Assistant task clarification choice authority and exact revision handoff"
     },
     {
       "path": "tests/branches/assistant-task-storage.test.mjs",
@@ -3443,6 +3474,14 @@
       "lane": "manual",
       "moduleBase": "apps/server/package.json",
       "requirements": "Built server and web, local Chromium, inert timed provider and SQLite fixture",
+      "classification": "manual-qualification-entrypoint"
+    },
+    {
+      "path": "tests/chats/assistant-scroll-native.browser.mjs",
+      "feature": "chats",
+      "lane": "manual",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Built server and web with native text publication, Chromium or WebKit, inert Codex protocol and disposable Local Memory fixture",
       "classification": "manual-qualification-entrypoint"
     },
     {

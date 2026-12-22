@@ -75,7 +75,8 @@ export function createAgentEventService(context: AgentEventServiceContext) {
       seq: stored.seq,
       eventType: event.type,
       category,
-      ...("executionId" in event && typeof event.executionId === "string" ? { executionId: event.executionId } : {}),
+      ...(event.type === "memory_changed" && event.runId ? { executionId: event.runId }
+        : "executionId" in event && typeof event.executionId === "string" ? { executionId: event.executionId } : {}),
     });
   }
 

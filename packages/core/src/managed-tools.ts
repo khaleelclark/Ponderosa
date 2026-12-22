@@ -279,6 +279,8 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
             { required: ["taskDelivery"] },
             { required: ["terminalResults"] },
             { required: ["assistantCorrectionSourceEventId"] },
+            { required: ["assistantCorrectionChoices"] },
+            { required: ["assistantCorrectionAnswerEventId"] },
           ],
         },
       },
@@ -296,6 +298,17 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
       assistantCorrectionSourceEventId: {
         type: "string", minLength: 1, maxLength: 200,
         description: "Current Assistant only. On a private reply asking solely which task an unresolved correction means, supply the exact saved human instruction ID from current input. Never set this for an ordinary question or status check.",
+      },
+      assistantCorrectionChoices: {
+        type: "array", minItems: 1, maxItems: 10,
+        description: "Required with assistantCorrectionSourceEventId. List eligible tasks from the current Assistant task list in display order. The server appends numbered choices using these short labels. Keep text to the question itself.",
+        items: { type: "object", additionalProperties: false, required: ["taskId", "revision", "label"],
+          properties: { taskId: {type: "string", minLength: 1, maxLength: 200}, revision: {type: "integer", minimum: 0},
+            label: {type: "string", minLength: 1, maxLength: 160} } },
+      },
+      assistantCorrectionAnswerEventId: {
+        type: "string", minLength: 1, maxLength: 200,
+        description: "Only when reoffering choices because the previous answer was unusable, ambiguous or its selection changed. Set this to the exact current saved answer and keep assistantCorrectionSourceEventId set to the original instruction.",
       },
       terminalResults: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,

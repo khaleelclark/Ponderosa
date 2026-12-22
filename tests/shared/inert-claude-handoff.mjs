@@ -66,6 +66,21 @@ setInterval(async()=>{
   const response=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+process.env.PONDEROSA_AGENT_MESSAGE_TOKEN,'content-type':'application/json'},body:JSON.stringify(instruction.memory)});
   record({kind:'memory',status:response.status,result:await response.json()});
  }
+ if(instruction.replyFragment&&current){
+  const {kind,text}=instruction.replyFragment;
+  const message={id:'native-text-'+current.uuid,role:'assistant',model:resolved()};
+  const stream=event=>emit({type:'stream_event',session_id:session,parent_tool_use_id:null,event});
+  if(kind==='start'){
+   stream({type:'message_start',message});
+   stream({type:'content_block_start',index:0,content_block:{type:'text',text:''}});
+  }
+  if(kind==='delta')stream({type:'content_block_delta',index:0,delta:{type:'text_delta',text}});
+  if(kind==='complete'){
+   emit({type:'assistant',session_id:session,parent_tool_use_id:null,message:{...message,content:[{type:'text',text}]}});
+   const result={type:'result',uuid:crypto.randomUUID(),subtype:'success',session_id:session,is_error:false,result:text};
+   emit(result);emit(result);current=undefined;
+  }
+ }
  if(instruction.answer&&current){
   if(instruction.publish){const target=process.env.PONDEROSA_AGENT_MESSAGE_URL;if(!process.env.TEST_CLAUDE_EXPECTED_ORIGIN||new URL(target).origin!==process.env.TEST_CLAUDE_EXPECTED_ORIGIN)throw new Error('Synthetic publication target is not the owned fixture origin');const response=await fetch(target,{method:'POST',headers:{authorization:'Bearer '+process.env.PONDEROSA_AGENT_MESSAGE_TOKEN,'content-type':'application/json'},body:JSON.stringify({intent:'direct_to_user',text:instruction.answer})});record({kind:'publication',status:response.status});await response.text();}
   const msg={id:crypto.randomUUID(),role:'assistant',model:resolved(),content:[{type:'text',text:instruction.answer}],usage:{input_tokens:15,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:2}};
@@ -108,5 +123,6 @@ setInterval(async()=>{
   setStartup:mode=>writeFile(command+'.startup',mode),
   releaseStartup:()=>send({releaseStartup:true}),exitIdle:()=>send({exitIdle:true}),workResult:text=>send({workResult:text}),
   memory:(operation,args)=>send({memory:{...args,operation}}),
+  replyFragment:(kind,text)=>send({replyFragment:{kind,text}}),
   answer:text=>send({answer:text}),publishAnswer:text=>send({answer:text,publish:true}),voice:text=>send({voice:text}),workspace:args=>send({workspace:args}),releaseEcho:()=>send({releaseEcho:true}),preEchoTool:()=>send({preEchoTool:true}),echoAndTool:()=>send({echoAndTool:true}),preEchoStop:()=>send({preEchoStop:true}),corruptEcho:()=>send({corruptEcho:true}),probe:phase=>send({probe:phase})};
 }

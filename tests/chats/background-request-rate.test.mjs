@@ -1,8 +1,47 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import '../shared/web-typescript-loader.mjs';
-const {requestJson}=await import('../../apps/web/src/api/real.ts');
+const {requestJson,realApi}=await import('../../apps/web/src/api/real.ts');
 const {shouldRetryQuery}=await import('../../apps/web/src/api/queryRetry.ts');
+
+test('scoped reply reads bypass the local grace period and retain shared Retry-After',async t=>{
+ const now=Date.now();
+ t.mock.timers.enable({apis:['Date','setTimeout'],now});
+ const currentStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ let sharedDeadline=0;
+ Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+  getItem:()=>sharedDeadline?String(sharedDeadline):null,
+ }});
+ t.after(()=>{
+  if(currentStorage)Object.defineProperty(globalThis,'localStorage',currentStorage);
+  else delete globalThis.localStorage;
+ });
+ t.mock.method(globalThis,'fetch',async path=>Response.json({path}));
+ const seen=()=>globalThis.fetch.mock.calls.map(call=>call.arguments[0]);
+ const {prioritizeForegroundWork}=await import('../../apps/web/src/api/backgroundCooldown.ts');
+ prioritizeForegroundWork();
+ const backgroundController=new AbortController();
+ const background=requestJson('/api/conversations/chat',{signal:backgroundController.signal});
+ const immediate=realApi.getTextReplyStatus('chat','source','agent');
+ await Promise.resolve();
+ assert.deepEqual(seen(),['/api/conversations/chat/reply-streams/source/agent']);
+ await immediate;
+ backgroundController.abort();
+ await assert.rejects(background,{name:'AbortError'});
+
+ sharedDeadline=now+2_000;
+ const controller=new AbortController();
+ const cancelled=realApi.getTextReplyStatus('chat','old-source','agent',controller.signal);
+ const fresh=realApi.getTextReplyStatus('chat','new-source','agent');
+ controller.abort();
+ await assert.rejects(cancelled,{name:'AbortError'});
+ t.mock.timers.tick(1_999);
+ await Promise.resolve();
+ assert.equal(seen().length,1);
+ t.mock.timers.tick(701);
+ await fresh;
+ assert.deepEqual(seen().slice(1),['/api/conversations/chat/reply-streams/new-source/agent']);
+});
 
 test('activity reads share the Retry-After window across products and cancel before dispatch', async t=>{
  const storage=new Map();
